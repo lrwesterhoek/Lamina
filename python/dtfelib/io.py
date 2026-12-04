@@ -54,6 +54,77 @@ DEFAULT_LAMBDA_TH = 0.3
 # The family load(..., stream_average=True) serves: the stream average <grad v> under either gradient route
 STREAM_AVERAGE_NAMES = ("gradient", "divergence", "shear", "vorticity")
 
+# The mean-field divergence and shear of a whole output, written ONCE from its velocity grid (python/tools/
+# mean_field_grids.py: what mean_field() computes, raw u-units per Mpc, the binary's layout and component order) for
+# readers to take instead of computing them: '<prefix>.a_velDivMean' and '<prefix>.a_velShearMean' beside '<prefix>.a_vel'
+# (their own suffixes: a PS output's '.a_velDiv' is the stream average unless the face gradient wrote it), trusted only
+# while '<prefix>.meanfield.json' -- written last -- names the velocity grid as it is now (size, mtime) and the same box.
+MEAN_FIELD_FILES = {"divergence": "DivMean", "shear": "ShearMean"}
+
+
+def output_estimator(root, streams: bool | None = None) -> str:
+    """'ps' or 'dtfe' for the output '<dir>/<prefix>' (root): what its custom-snapshot job recorded
+    ('<prefix>.gui.json'), else whether it has a stream-count grid (only the phase-space binary writes one; 'streams'
+    says it when the caller knows), else its prefix (the run scripts' ps_*)."""
+    import json
+    root = Path(root)
+    try:
+        est = json.loads(Path(str(root) + ".gui.json").read_text()).get("estimator")
+    except (OSError, ValueError, AttributeError):
+        est = None
+    if est in ("ps", "dtfe"):
+        return est
+    if streams is None:
+        streams = any(root.with_name(f"{root.name}.{a}streams").is_file() for a in ("a_", ""))
+    return "ps" if streams or root.name.startswith("ps") else "dtfe"
+
+
+def mean_field_paths(velocity) -> dict:
+    """name -> where the mean-field grid of the velocity grid file 'velocity' ('<prefix>.a_vel') is written: beside
+    it, '<prefix>.a_velDivMean' and '<prefix>.a_velShearMean'."""
+    velocity = Path(velocity)
+    return {nm: velocity.with_name(velocity.name + sfx) for nm, sfx in MEAN_FIELD_FILES.items()}
+
+
+def mean_field_stamp_path(velocity) -> Path:
+    """The stamp vouching for mean_field_paths(velocity): '<prefix>.meanfield.json'."""
+    velocity = Path(velocity)
+    return velocity.with_name(f"{velocity.stem}.meanfield.json")
+
+
+def write_mean_field_stamp(velocity, box_mpc: float, names) -> Path:
+    """The stamp of the mean-field grids 'names' just written for 'velocity' (after them: the stamp makes them
+    trusted), atomically."""
+    import json
+    import os
+    velocity = Path(velocity)
+    st = velocity.stat()
+    stamp = mean_field_stamp_path(velocity)
+    tmp = stamp.with_name(stamp.name + ".partial")
+    tmp.write_text(json.dumps({"velocity": velocity.name, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
+                               "box_mpc": float(box_mpc),
+                               "fields": {nm: mean_field_paths(velocity)[nm].name for nm in names}}, indent=1) + "\n")
+    os.replace(tmp, stamp)
+    return stamp
+
+
+def mean_field_files(velocity, box_mpc: float) -> dict:
+    """name -> path of the mean-field grids written for the velocity grid file 'velocity' that its stamp vouches for
+    (the velocity grid's size and mtime and the box as stamped, the file present); {} when none."""
+    import json
+    velocity = Path(velocity)
+    try:
+        s = json.loads(mean_field_stamp_path(velocity).read_text())
+        st = velocity.stat()
+        if s["velocity"] != velocity.name or s["size"] != st.st_size or s["mtime_ns"] != st.st_mtime_ns \
+                or abs(float(s["box_mpc"]) - float(box_mpc)) > 1e-9 * abs(float(box_mpc)):
+            return {}
+        want = mean_field_paths(velocity)
+        return {nm: want[nm] for nm, fname in s["fields"].items()
+                if nm in want and fname == want[nm].name and want[nm].is_file()}
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
 # Fields the binary writes ONCE, with no 'a_' (averaged) counterpart: the deposit produces a
 # single grid for them regardless of the u/a pass (see writeOutputData in src/input_output.cc).
 # Without this, averaged=True (the default) would look for a nonexistent 'ps_output.a_caustic'.
@@ -554,6 +625,17 @@ class FieldSet:
         for nm in wanted:
             if nm not in MEAN_FIELD_NAMES:
                 raise ValueError(f"no mean-field derivative {nm!r}; known: {', '.join(MEAN_FIELD_NAMES)}")
+        written = mean_field_files(self._field_path("velocity"), self.meta.box_mpc)
+        if all(nm in written for nm in wanted):                           # written once for the whole grid: read
+            dt, n = self._dtype_of("velocity"), self.grid_n
+            out = {}
+            for nm in wanted:
+                k = _fields._MF_NCOMP[nm]
+                a = np.fromfile(written[nm], dtype=dt)
+                if a.size != n ** 3 * k:
+                    raise ValueError(f"{written[nm]}: {a.size} values is not a {n}^3 x {k} grid")
+                out[nm] = a.reshape((n, n, n, k) if k > 1 else (n, n, n))
+            return self._mean_field_scaled(out, wanted, single, scaled)
         vel = self.load("velocity", scaled=False, mode="memmap")          # raw u-units, never materialized whole
         peak = _fields.mean_field_peak_bytes(self.grid_n, wanted, vel.dtype.itemsize)
         if peak > _available_ram_bytes():
@@ -564,6 +646,10 @@ class FieldSet:
                                              hubble_h=self.meta.hubble_h,
                                              lambda_th=self.lambda_th if lambda_th is None else float(lambda_th))
         del vel
+        return self._mean_field_scaled(out, wanted, single, scaled)
+
+    def _mean_field_scaled(self, out: dict, wanted: tuple, single: bool, scaled: bool):
+        """mean_field()'s answer from its raw grids 'out'."""
         if scaled:
             for nm in out:
                 factor = self._scale_factor32(nm)                         # vweb/vweb_eigenvalues: none (as stored)

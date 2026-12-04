@@ -65,7 +65,8 @@ PS_GRADIENT_ITEMS = (("mean field ∇⟨v⟩: from the mean velocity, as standar
 PS_GRADIENT_TIP = ("How a phase-space output's velocity divergence, shear, vorticity, gradient and V-web are "
                    "shown. Mean field (the default, as in the figure scripts): the derivatives of its mean "
                    "velocity grid, ∇⟨v⟩, the quantity standard DTFE stores, computed slice by slice from the "
-                   "velocity grid (the V-web at the run's own threshold). Stream average: the grids the program "
+                   "velocity grid, or read whole where python/tools/mean_field_grids.py wrote the divergence and "
+                   "shear (the V-web at the run's own threshold). Stream average: the grids the program "
                    "stored, the average of each stream's own gradient ⟨∇v⟩, which differs in multi-stream cells "
                    "(its divergence does not average to zero over the box, its V-web finds few filaments): a Fast "
                    "run's, and an Exact run's in 2D or with the halo release. A standard-DTFE output, and a "
@@ -1929,7 +1930,9 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         elif fam == "stream" and grad == "mean-field":
             note = f"this output shows the stored stream average: {o.mean_field_reason()}"
         elif grad == "stored" and name in o.derived_fields():
-            note = "this output stores no grid of this field: the mean field, computed from its velocity"
+            note = ("this output stores no grid of this field: the mean field, "
+                    + ("written from its velocity for the whole grid" if o.mean_field_file(name) is not None
+                       else "computed from its velocity"))
         b = req.get("compare")
         fam_b = b.gradient_family(name, grad) if b is not None else fam
         if fam_b == "stream" and grad == "mean-field" and b is not None and not note:

@@ -399,6 +399,16 @@ v = fs.load("velocity")                         # (N, N, N, 3) in km/s
 div = fs.load("divergence", mean_field=True)    # div<v> for both estimators
 ```
 
+A phase-space output's mean-field divergence and shear are computed from its velocity grid, in Explore one plane at
+a time (at 1024^3 every plane is a pass over the 12.9 GB velocity grid). `python/tools/mean_field_grids.py` writes
+them once for the whole grid beside the velocity (`<prefix>.a_velDivMean`, `<prefix>.a_velShearMean` and the stamp
+`<prefix>.meanfield.json`); Explore and `FieldSet` then read them as grids, until the velocity grid is written again.
+A 1024^3 output takes about 34 GB of memory while they are written and 26 GB of disk beside it.
+
+```bash
+python3 python/tools/mean_field_grids.py /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
+```
+
 | variable | meaning | default |
 |---|---|---|
 | `DTFE_FIGURES_ROOT` | where every figure goes | `python/figures` |

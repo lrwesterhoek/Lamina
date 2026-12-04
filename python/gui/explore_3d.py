@@ -1649,8 +1649,8 @@ class View3DMixin:
             self._3d_pending = None
             self._3d_cancel()
             self._3d_res = None
-            text = ("This output stores no grid of this field: it is computed from the velocity one plane at a time, "
-                    "so the volume cannot show it. The Planes style does.")
+            text = ("This output's run stored no grid of this field (its mean field comes from the velocity), so "
+                    "the volume cannot show it. The Planes style does.")
             self.view3d_state.setText("")
             self.view.view3d.set_volume(None)
             self.view.view3d.message = text

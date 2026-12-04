@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 import numpy as np
@@ -289,6 +290,68 @@ def _run_py(args, env_extra=None, timeout=600):
     return res.returncode, res.stdout + res.stderr
 
 
+def t_written_grids():
+    """python/tools/mean_field_grids.py: the divergence and the shear written once are FieldSet's mean field byte for
+    byte (raw u-units, the binary's layout), read instead of computed while the stamp vouches for them, ignored once
+    the velocity grid is written again; skipped when up to date, for standard DTFE and a face-gradient run; nothing
+    written when the memory is short."""
+    from dtfelib import FieldSet, fields
+    from dtfelib import io as IO
+    n, box, z = 16, 50.0, 1.0
+    root = Path(tempfile.mkdtemp(prefix="mf_written_"))
+    tool = REPO / "python" / "tools" / "mean_field_grids.py"
+    env = {"DTFE_FREE_GB": "64"}
+    try:
+        d = _snapdir(root, z, 0.7, box, n)
+        v, _ = analytic_flow(n, box, np.float32, scale=400.0)
+        v += np.random.default_rng(4).normal(scale=50.0, size=v.shape).astype(np.float32)   # every mode
+        for prefix in ("ps_output", "output", "ps_face"):
+            v.tofile(str(d / f"{prefix}.a_vel"))
+            np.zeros((n, n, n), np.float32).tofile(str(d / f"{prefix}.a_velDiv"))
+        np.zeros((n, n, n), np.float32).tofile(str(d / "ps_face.a_velDivStreams"))     # the face gradient's marker
+        stage = root / "stage"
+        stage.mkdir()
+        rc, out = _run_py([tool, d / "ps_output", d / "output", d / "ps_face", "--stage-dir", stage], env)
+        assert rc == 0 and "wrote ps_output.a_velDivMean, ps_output.a_velShearMean" in out \
+            and "standard DTFE stores the mean field itself" in out and "the face gradient" in out, out
+        assert not list(stage.iterdir()), "the staged components are removed"
+        written = IO.mean_field_files(d / "ps_output.a_vel", box)
+        assert set(written) == {"divergence", "shear"} and not IO.mean_field_files(d / "output.a_vel", box) \
+            and not IO.mean_field_files(d / "ps_face.a_vel", box), written
+        want = fields.mean_field_derivatives(v, box, ("divergence", "shear"))
+        assert np.array_equal(np.fromfile(written["divergence"], np.float32).reshape(n, n, n), want["divergence"])
+        assert np.array_equal(np.fromfile(written["shear"], np.float32).reshape(n, n, n, 5), want["shear"])
+        assert not IO.mean_field_files(d / "ps_output.a_vel", box * 1.01), "another box: not trusted"
+        # read, not computed: a 1 kB memory budget would refuse the computation
+        ps = FieldSet(d, method="ps")
+        os.environ["DTFE_PY_RAM_GB"] = "0.000001"
+        try:
+            both = ps.mean_field(("divergence", "shear"), scaled=False)
+            scaled = ps.load("divergence", mean_field=True)
+        finally:
+            os.environ.pop("DTFE_PY_RAM_GB", None)
+        assert np.array_equal(both["divergence"], want["divergence"]) and np.array_equal(both["shear"], want["shear"])
+        assert np.array_equal(scaled, want["divergence"] * np.float32(np.sqrt(1.0 / (1.0 + z))))
+        # up to date: nothing written again
+        stamp_t = IO.mean_field_stamp_path(d / "ps_output.a_vel").stat().st_mtime_ns
+        rc, out = _run_py([tool, d / "ps_output", "--stage-dir", stage], env)
+        assert rc == 0 and "up to date" in out and \
+            IO.mean_field_stamp_path(d / "ps_output.a_vel").stat().st_mtime_ns == stamp_t, out
+        # the velocity written again: the grids are not trusted, the mean field follows the new velocity
+        time.sleep(0.01)
+        (2.0 * v).tofile(str(d / "ps_output.a_vel"))
+        assert not IO.mean_field_files(d / "ps_output.a_vel", box)
+        again = ps.mean_field("divergence", scaled=False)
+        assert np.allclose(again, 2.0 * want["divergence"], rtol=1e-5, atol=1e-6 * float(np.abs(want["divergence"]).max()))
+        # short of memory: refused before anything is written (the old grids stay untrusted)
+        rc, out = _run_py([tool, d / "ps_output", "--stage-dir", stage], {"DTFE_FREE_GB": "0.000001"})
+        assert rc != 0 and "GB of memory" in out and not IO.mean_field_files(d / "ps_output.a_vel", box), out
+        assert fields.mean_field_peak_bytes(512, ("divergence", "shear"), streamed=True) \
+            < fields.mean_field_peak_bytes(512, ("divergence", "shear")), "the writer holds one result at a time"
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def t_scripts_default():
     """The figure scripts read PS's mean field by default and the stored grids under '--ps-gradient stored'."""
     plot = REPO / "python" / "plot"
@@ -485,6 +548,9 @@ def main():
           "axis, faces and slab boundaries, float32 / float64, even / odd size, a minimal slab reader (an array in "
           "memory, threaded: the same bits)", t_plane)
     check("FieldSet: PS mean field == analytic x sqrt(a), standard DTFE's stored grid kept, has(), the run log's lambda_th, refusals, the memory gate", t_fieldset_api)
+    check("tools/mean_field_grids.py: the divergence and shear written once == FieldSet's mean field byte for byte, read "
+          "instead of computed while the stamp holds, ignored after the velocity is rewritten; up to date / standard / "
+          "face-gradient skipped; the memory gate", t_written_grids)
     check("figure scripts: plot_web_streams / plot_cosmic_web / plot_shear_triaxial read PS's mean field by default, '--ps-gradient stored' the grids", t_scripts_default)
     print("binary (acceptance)")
     check("standard DTFE: the mean field of its own a_vel reproduces its a_velDiv / gradient / shear / vorticity / V-web (32^3, 64^3)", t_binary_standard)

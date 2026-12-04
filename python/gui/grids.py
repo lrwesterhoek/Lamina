@@ -18,7 +18,7 @@ if str(REPO_ROOT / "python") not in sys.path:
 
 from dtfelib.cli import PS_GRADIENT_CHOICES  # noqa: E402,F401  (the figure scripts' '--ps-gradient' choices)
 from dtfelib.io import (FIELDS as _IO_FIELDS, LEGACY_SUFFIX, MEAN_FIELD_NAMES, _VELOCITY_SCALE_EXP,  # noqa: E402
-                        caustic_is_fold, run_lambda_th)
+                        caustic_is_fold, mean_field_files, output_estimator, run_lambda_th)
 
 # the launcher's field table: dtfelib's + the grids its analysis never reads but the Explore map can show: the
 # per-particle scalar a run with a scalar dataset writes ('.a_scalar', '--field scalar_a') and its gradient
@@ -456,11 +456,15 @@ def cached_cube(path: Path, dtype, shape, axis: int | None = None, read: bool = 
 _cached_cube = cached_cube              # the name the tests reach
 
 
-# The axis-2 planes cut from one pass over a grid file: a window of up to 16 neighbouring planes (at most
-# PLANE_WIN_BYTES), the last two windows kept, least recently used first, under _CUBES_LOCK. Keyed by cube_key, so a
-# grid written again is read again; drop_cubes() empties it.
+# The axis-2 planes cut from one pass over a grid file the cube cache does not keep whole (a 1024^3 shear, or any grid
+# while a job runs): a window of neighbouring planes centred on the one asked for, up to a 16th of the cube budget
+# (1 GiB: 51 planes of a 1024^3 shear; 62.5 MB while a job runs), the last two windows kept, least recently used
+# first, under _CUBES_LOCK, keyed (cube_key, first plane): a grid written again is read again; drop_cubes() empties it.
 _PLANE_WIN: dict[tuple, np.ndarray] = {}
-PLANE_WIN_BYTES = int(64e6)
+
+
+def _plane_win_bytes() -> int:
+    return _cube_budget() // 16
 
 
 def _read_plane(path: Path, dtype, n: int, ncomp: int, axis: int, index: int) -> np.ndarray:
@@ -487,15 +491,15 @@ def _read_plane(path: Path, dtype, n: int, ncomp: int, axis: int, index: int) ->
                 out[i] = block(i * layer + index * row, row).reshape(out.shape[1:])
             return out
         key = cube_key(Path(path), dt, (n, n, n, ncomp) if ncomp > 1 else (n, n, n))
-        w = max(1, min(16, PLANE_WIN_BYTES // (n * row * dt.itemsize)))     # planes in a window
-        w0 = index // w * w
-        w1 = min(n, w0 + w)
         if key is not None:
             with _CUBES_LOCK:
-                win = _PLANE_WIN.get((key, w0))
-                if win is not None:
-                    _PLANE_WIN[(key, w0)] = _PLANE_WIN.pop((key, w0))    # most recently used last
-                    return win[:, :, index - w0].copy()
+                for kw, win in _PLANE_WIN.items():
+                    if kw[0] == key and kw[1] <= index < kw[1] + win.shape[2]:
+                        _PLANE_WIN[kw] = _PLANE_WIN.pop(kw)          # most recently used last
+                        return win[:, :, index - kw[1]].copy()
+        w = max(1, min(n, _plane_win_bytes() // (n * row * dt.itemsize)))    # planes in a window
+        w0 = min(max(0, index - w // 2), n - w)         # centred on the plane asked for: the arrow keys go either way
+        w1 = w0 + w
         win = np.empty((n, n, w1 - w0, ncomp) if ncomp > 1 else (n, n, w1 - w0), dtype=dt)
         step = max(1, int(64e6 // (layer * dt.itemsize)))
         for i0 in range(0, n, step):
@@ -658,10 +662,10 @@ class OutputSet:
             out[2] = 0.0
         return out
 
-    def _memmap(self, name: str, axis: int | None = None, index: int = 0, cache: bool = True) -> np.ndarray:
-        """The field's array -- the cached cube when cached_cube() keeps one -- or, for a 3D grid, just the plane
-        'index' along 'axis', read from the file."""
-        ff = self.files[name]
+    def _memmap(self, name: str | FieldFile, axis: int | None = None, index: int = 0, cache: bool = True) -> np.ndarray:
+        """The field's array (a name of 'files', or a FieldFile) -- the cached cube when cached_cube() keeps one -- or,
+        for a 3D grid, just the plane 'index' along 'axis', read from the file."""
+        ff = name if isinstance(name, FieldFile) else self.files[name]
         shape = (self.n,) * self.dim + ((ff.ncomp,) if ff.ncomp > 1 else ())
         cube = cached_cube(ff.path, self.dtype, shape, axis if self.dim == 3 else None, read=cache)
         if cube is not None:
@@ -687,13 +691,14 @@ class OutputSet:
 
     _velocity_factor = velocity_factor          # the name the tests reach
 
-    def _raw_plane(self, name: str, axis: int, index: int, cache: bool = True) -> np.ndarray:
+    def _raw_plane(self, name: str | FieldFile, axis: int, index: int, cache: bool = True) -> np.ndarray:
         """One plane of a field as stored (the file's precision, components last); a 2D grid: the whole grid.
         cache False: no new cube read into the cache (_memmap)."""
-        mm = self._memmap(name, int(axis), index, cache)
+        ff = name if isinstance(name, FieldFile) else self.files[name]
+        mm = self._memmap(ff, int(axis), index, cache)
         if self.dim == 2:
             return np.array(mm)             # the file's precision: only the component shown is up-cast (slice)
-        if mm.ndim == self.dim + (1 if self.files[name].ncomp > 1 else 0):     # the cached cube: cut the plane
+        if mm.ndim == self.dim + (1 if ff.ncomp > 1 else 0):     # the cached cube: cut the plane
             sl = [slice(None)] * 3
             sl[axis] = index
             return np.array(mm[tuple(sl)])
@@ -750,6 +755,22 @@ class OutputSet:
             return "mean"
         return "mean" if gradient == "mean-field" and not self.mean_field_reason() else "stream"
 
+    def mean_field_file(self, name: str) -> FieldFile | None:
+        """The mean-field grid of 'name' written for this whole output (python/tools/mean_field_grids.py), which a map
+        of the mean field computed from the velocity reads instead of computing its planes: while its stamp vouches
+        for it (dtfelib.io.mean_field_files: the velocity grid as it is now, this box) and its size is this grid's."""
+        vel = self.files.get("velocity")
+        if vel is None or self.dim != 3 or self.box is None:
+            return None
+        p = mean_field_files(vel.path, float(self.length[0])).get(name)
+        nc = ncomp_of(name, 3)
+        try:
+            if p is None or p.stat().st_size != self.n ** 3 * nc * self.dtype.itemsize:
+                return None
+        except OSError:
+            return None
+        return FieldFile(name, p, nc, vel.averaged)
+
     def _mean_field_plane(self, name: str, axis: int, index: int) -> np.ndarray:
         """The mean-field 'name' on one plane in the stored grid's layout and units."""
         from dtfelib import fields as F
@@ -780,8 +801,13 @@ class OutputSet:
         three (slice)."""
         if name == "caustic" and self.fold_exact():
             names = ("caustic_class", "streams", "hidden_streams")
+        elif self._from_velocity(name, gradient):
+            written = self.mean_field_file(name)
+            if written is not None:
+                return (str(written.path),)
+            names = ("velocity",)
         else:
-            names = ("velocity" if self._from_velocity(name, gradient) else name,)
+            names = (name,)
         return tuple(str(self.files[n].path) for n in names if n in self.files)
 
     def _slice_source(self, name: str, axis: int, index: int, gradient: str = "stored") -> np.ndarray:
@@ -789,17 +815,19 @@ class OutputSet:
         the velocity -- the last one kept on the output, keyed by the field, plane, family and the file's
         version (mtime, size): a map and its arrows (two components of one vector), or a colour change."""
         mean = self._from_velocity(name, gradient)
-        ff = self.files.get("velocity") if mean else self.files.get(name)     # the file the plane comes from
+        written = self.mean_field_file(name) if mean else None        # the mean field written whole: read as a grid
+        ff = written or (self.files.get("velocity") if mean else self.files.get(name))    # the file the plane comes from
         try:
             st = ff.path.stat() if ff is not None else None
         except OSError:
             st = None
-        key = (name, int(axis), int(index), bool(mean), None if st is None else (st.st_mtime_ns, st.st_size),
-               _DROP_GEN)
+        key = (name, int(axis), int(index), bool(mean), None if ff is None else str(ff.path),
+               None if st is None else (st.st_mtime_ns, st.st_size), _DROP_GEN)
         kept = getattr(self, "_source_kept", None)
         if kept is not None and kept[0] == key and st is not None:
             return kept[1]
-        plane = self._mean_field_plane(name, int(axis), int(index)) if mean else self._raw_plane(name, int(axis), int(index))
+        plane = self._raw_plane(written, int(axis), int(index)) if written is not None else \
+            self._mean_field_plane(name, int(axis), int(index)) if mean else self._raw_plane(name, int(axis), int(index))
         self._source_kept = (key, plane)
         return plane
 
@@ -1131,7 +1159,8 @@ def _smooth3d_kind(o, name: str, gradient: str = "stored", hires: bool = False) 
         return "a class map is not smoothed"
     if name in derived or gradient == "mean-field" and o.gradient_family(name, gradient) == "mean" \
             and estimator_label(o) == "PS-DTFE" and not o.face_gradient:
-        return "this map is computed slice by slice from the velocity (the mean field)"
+        return ("this map is computed slice by slice from the velocity (the mean field)" if o.mean_field_file(name) is None
+                else "the mean field from the velocity is smoothed in 2D only")
     return ""
 
 
@@ -1862,13 +1891,7 @@ def estimator_label(o) -> str:
     cached = getattr(o, "_estimator", None)
     if cached:
         return cached
-    side = sidecar(o.root) or {}
-    if side.get("estimator") in ("ps", "dtfe"):
-        lab = "PS-DTFE" if side["estimator"] == "ps" else "DTFE"
-    elif "streams" in o.files:
-        lab = "PS-DTFE"
-    else:
-        lab = "PS-DTFE" if o.prefix.startswith("ps") else "DTFE"
+    lab = "PS-DTFE" if output_estimator(o.root, "streams" in o.files) == "ps" else "DTFE"
     o._estimator = lab
     return lab
 

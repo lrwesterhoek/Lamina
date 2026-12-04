@@ -4066,6 +4066,60 @@ def mean_field_pure():
           and abs(bare_o.value("divergence", (3, 4, 9)) - float(ref_o.slice("divergence", 0, 3)[4, 9]))
           <= 1e-5 * float(np.abs(ref_o.slice("divergence", 0, 3)).max()),
           "; ".join(dbad[:6]) + f" {bare_o.fields()} {bare_o.derived_fields()}")
+    # the mean field written once for the whole grid (python/tools/mean_field_grids.py): the map reads it as a grid
+    # -- dtfelib's mean field, so ref_o's planes exactly, on every axis -- and names it as the file the map reads; the
+    # list stays as it was; the velocity grid written again: its mean field computed plane by plane again
+    _sh.copyfile(d / "combined_050.hdf5", bare / "combined_050.hdf5")
+    res = subprocess.run([sys.executable, str(ROOT / "python" / "tools" / "mean_field_grids.py"), str(bare / "ps_bare")],
+                         capture_output=True, text=True, env=dict(os.environ, DTFE_FREE_GB="64"), timeout=300)
+    wrote = bare_o.mean_field_file("divergence"), bare_o.mean_field_file("shear")
+    wbad = [f"{name} [{comp}] axis {axis}" for name in ("divergence", "shear")
+            for comp in G.components(name, bare_o.ncomp(name)) for axis in range(3)
+            if not np.array_equal(bare_o.slice(name, axis, 9, comp), ref_o.slice(name, axis, 9, comp))]
+    srcs = bare_o.source_files("shear")
+    v_bare = np.fromfile(bare / "ps_bare.a_vel", dtype=np.float32)
+    before = bare_o.slice("divergence", 2, 9, "value")
+    time.sleep(0.01)
+    (2.0 * v_bare).tofile(str(bare / "ps_bare.a_vel"))
+    stale = bare_o.mean_field_file("divergence")
+    after = bare_o.slice("divergence", 2, 9, "value")
+    v_bare.tofile(str(bare / "ps_bare.a_vel"))
+    check("9. the mean field written for the whole grid (tools/mean_field_grids.py) is read as a grid: dtfelib's planes "
+          "exactly (every component, every axis), the busy line names its file, the list unchanged; once the velocity "
+          "is written again it is ignored (twice the velocity, twice the divergence, computed plane by plane)",
+          res.returncode == 0 and None not in wrote and not wbad and srcs == (str(wrote[1].path),)
+          and bare_o.fields() == ["density", "streams", "velocity", "divergence", "shear"]
+          and stale is None and np.allclose(after, 2.0 * before, rtol=1e-5, atol=1e-6 * np.abs(before).max()),
+          f"{res.stdout[-300:]} {res.stderr[-300:]} {wrote} {wbad[:4]} {srcs}")
+    # a grid the cube cache does not keep whole: one pass over the file gives a window of z-planes centred on the one
+    # asked for, the planes either side of it read nothing more
+    den = np.fromfile(bare / "ps_bare.a_den", dtype=np.float32).reshape((MF_N,) * 3)
+    real_win, real_read, real_run = G._plane_win_bytes, G._read_values, G.RUN_CUBE_BYTES
+    reads = []
+
+    def counted(*a, **k):
+        reads.append(a[3])
+        return real_read(*a, **k)
+    try:
+        G.drop_cubes()
+        G.RUN_CUBE_BYTES = 1000                         # below the 131 kB density: no cube kept, plane windows instead
+        G.cap_cubes(True)
+        G._plane_win_bytes = lambda: 8 * MF_N * MF_N * 4      # 8 planes a window
+        G._read_values = counted
+        got = {i: G._read_plane(bare / "ps_bare.a_den", np.float32, MF_N, 1, 2, i) for i in (9, 12, 5)}
+        n_first = len(reads)
+        win = [(kw[1], w.shape[2]) for kw, w in G._PLANE_WIN.items()]
+        edge = G._read_plane(bare / "ps_bare.a_den", np.float32, MF_N, 1, 2, MF_N - 1)
+        win_edge = [(kw[1], w.shape[2]) for kw, w in G._PLANE_WIN.items()][-1]
+    finally:
+        G._plane_win_bytes, G._read_values, G.RUN_CUBE_BYTES = real_win, real_read, real_run
+        G.cap_cubes(False)
+        G.drop_cubes()
+    check("9. a grid the cube cache does not keep whole: a z-plane's pass keeps the window of planes centred on it "
+          "(9: planes 5..12), whose planes then read nothing; at the grid's edge the window ends there",
+          all(np.array_equal(got[i], den[:, :, i]) for i in got) and np.array_equal(edge, den[:, :, MF_N - 1])
+          and n_first > 0 and set(reads) == {"ps_bare.a_den"} and win == [(5, 8)] and win_edge == (MF_N - 8, 8),
+          f"{n_first} {win} {win_edge}")
     # an exact zoom of an output that stored no velocity derivative takes the face gradient (the map's mean field);
     # one that stored the stream average keeps it; a face-gradient output takes it; the 3D-smoothing reason of a
     # hi-res slice comes first, as for every map

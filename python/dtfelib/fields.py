@@ -306,18 +306,20 @@ def _mf_max_spectra(jobs) -> int:
     return peak
 
 
-def mean_field_peak_bytes(n: int, names, itemsize: int = 4) -> int:
+def mean_field_peak_bytes(n: int, names, itemsize: int = 4, streamed: bool = False) -> int:
     """The peak memory of mean_field_derivatives(names) on an n^3 grid of itemsize-byte floats, an estimate: the
     larger of the FFT stage and the V-web's eigenvalue pass. Checked against the process's peak footprint at
-    256^3 and 320^3."""
+    256^3 and 320^3. 'streamed': mean_field_components' (no result kept, one more spectrum for the inverse FFT's
+    work; names without the V-web), 4.45 GB measured at 512^3."""
     names = (names,) if isinstance(names, str) else tuple(names)
     cells = int(n) ** 3
     spec = int(n) * int(n) * (int(n) // 2 + 1) * 2 * itemsize
     spectra = _mf_max_spectra(_mf_jobs(names))
-    plain = sum(_MF_NCOMP[nm] for nm in names if nm not in ("vweb", "vweb_eigenvalues")) * cells * itemsize
+    plain = 0 if streamed else \
+        sum(_MF_NCOMP[nm] for nm in names if nm not in ("vweb", "vweb_eigenvalues")) * cells * itemsize
     web = any(nm in ("vweb", "vweb_eigenvalues") for nm in names)
     tensor = 6 * cells * itemsize if web else 0
-    fft_stage = spectra * spec + 2 * spec + 2 * cells * itemsize + plain + tensor
+    fft_stage = spectra * spec + (3 if streamed else 2) * spec + 2 * cells * itemsize + plain + tensor
     if not web:
         return fft_stage
     web_out = (3 * cells * itemsize if "vweb_eigenvalues" in names else 0) + (cells * 4 if "vweb" in names else 0)
@@ -325,13 +327,9 @@ def mean_field_peak_bytes(n: int, names, itemsize: int = 4) -> int:
     return max(fft_stage, plain + tensor + web_out + 96 * min(cells, _EIG_SLAB_CELLS) * 8)
 
 
-def mean_field_derivatives(velocity, box_mpc: float, names=("divergence",), *, scale_factor: float | None = 1.0,
-                           hubble_h: float | None = None, lambda_th: float = 0.3, workers: int | None = None) -> dict:
-    """{name: grid} of the MEAN-FIELD velocity derivatives: the spectral gradient of the periodic (N,N,N,3) 'velocity'
-    grid of a box_mpc box (h-free Mpc), in the binary's component order. names: any of MEAN_FIELD_NAMES; 'vweb' and
-    'vweb_eigenvalues' need scale_factor and hubble_h (None or <= 0 = 1) and use lambda_th. May be a memmap."""
-    from scipy import fft as sfft
-
+def _mf_check(velocity, names) -> tuple:
+    """names as a tuple, each one of MEAN_FIELD_NAMES, and the (N,N,N,3) velocity grid's N (else KeyError /
+    ValueError)."""
     names = (names,) if isinstance(names, str) else tuple(names)
     for nm in names:
         if nm not in MEAN_FIELD_NAMES:
@@ -339,7 +337,16 @@ def mean_field_derivatives(velocity, box_mpc: float, names=("divergence",), *, s
     shape = tuple(np.shape(velocity))
     if len(shape) != 4 or shape[3] != 3 or not (shape[0] == shape[1] == shape[2]):
         raise ValueError(f"mean_field_derivatives needs an (N,N,N,3) velocity grid, got {shape}")
-    n = shape[0]
+    return names, shape[0]
+
+
+def mean_field_components(velocity, box_mpc: float, names=("divergence",), *, workers: int | None = None):
+    """mean_field_derivatives' inverse FFTs one at a time: (name, component index or None for a one-component
+    result, (N,N,N) grid) in _mf_jobs' order -- the V-web's g + g^T as 'vweb_tensor' -- each grid a new array the
+    caller keeps or drops, so a writer never holds more than one (tools/mean_field_grids.py)."""
+    from scipy import fft as sfft
+
+    names, n = _mf_check(velocity, names)
     real = np.float64 if np.dtype(getattr(velocity, "dtype", np.float32)) == np.float64 else np.float32
     cplx = np.complex128 if real == np.float64 else np.complex64
     w = _THREADS if workers is None else int(workers)
@@ -347,17 +354,7 @@ def mean_field_derivatives(velocity, box_mpc: float, names=("divergence",), *, s
     ik = [(1j * _wavenumbers(n, box_mpc, False)).astype(cplx).reshape(n, 1, 1),
           (1j * _wavenumbers(n, box_mpc, False)).astype(cplx).reshape(1, n, 1),
           (1j * _wavenumbers(n, box_mpc, True)).astype(cplx).reshape(1, 1, nh)]
-
-    # the jobs (_mf_jobs); the V-web's tensor goes into a (6,N,N,N) work array
     jobs = _mf_jobs(names)
-    want_web = any(nm == "vweb_tensor" for nm, _, _ in jobs)
-    out = {}
-    for nm, c, _ in jobs:
-        if nm != "vweb_tensor" and nm not in out:
-            k = _MF_NCOMP[nm]
-            out[nm] = np.empty((n, n, n) if k == 1 else (n, n, n, k), dtype=real)
-    tensor = np.empty((6, n, n, n), dtype=real) if want_web else None
-
     # each velocity component's spectrum is made when first needed and dropped after its last use (_mf_max_spectra:
     # 'divergence' alone holds one at a time, the V-web two, the shear three)
     uses = [sum(1 for _, _, t in jobs for a, _, _ in t if a == comp) for comp in range(3)]
@@ -375,6 +372,28 @@ def mean_field_derivatives(velocity, box_mpc: float, names=("divergence",), *, s
             if uses[a] == 0:
                 spec[a] = None
         res = sfft.irfftn(acc, s=(n, n, n), workers=w, overwrite_x=True).astype(real, copy=False)   # acc is refilled
+        yield nm, c, res
+        del res
+
+
+def mean_field_derivatives(velocity, box_mpc: float, names=("divergence",), *, scale_factor: float | None = 1.0,
+                           hubble_h: float | None = None, lambda_th: float = 0.3, workers: int | None = None) -> dict:
+    """{name: grid} of the MEAN-FIELD velocity derivatives: the spectral gradient of the periodic (N,N,N,3) 'velocity'
+    grid of a box_mpc box (h-free Mpc), in the binary's component order. names: any of MEAN_FIELD_NAMES; 'vweb' and
+    'vweb_eigenvalues' need scale_factor and hubble_h (None or <= 0 = 1) and use lambda_th. May be a memmap."""
+    names, n = _mf_check(velocity, names)
+    real = np.float64 if np.dtype(getattr(velocity, "dtype", np.float32)) == np.float64 else np.float32
+
+    # the results (mean_field_components); the V-web's tensor goes into a (6,N,N,N) work array
+    jobs = _mf_jobs(names)
+    want_web = any(nm == "vweb_tensor" for nm, _, _ in jobs)
+    out = {}
+    for nm, c, _ in jobs:
+        if nm != "vweb_tensor" and nm not in out:
+            k = _MF_NCOMP[nm]
+            out[nm] = np.empty((n, n, n) if k == 1 else (n, n, n, k), dtype=real)
+    tensor = np.empty((6, n, n, n), dtype=real) if want_web else None
+    for nm, c, res in mean_field_components(velocity, box_mpc, names, workers=workers):
         if nm == "vweb_tensor":
             tensor[c] = res
         elif c is None:
@@ -382,7 +401,6 @@ def mean_field_derivatives(velocity, box_mpc: float, names=("divergence",), *, s
         else:
             out[nm][..., c] = res
         del res
-    del acc, tmp, spec
 
     if want_web:
         norm = _vweb_norm(scale_factor, hubble_h)          # Sigma = norm (g + g^T): tensor holds g + g^T already
