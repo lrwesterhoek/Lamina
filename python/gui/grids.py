@@ -668,6 +668,8 @@ class OutputSet:
         for a 3D grid, just the plane 'index' along 'axis', read from the file."""
         ff = name if isinstance(name, FieldFile) else self.files[name]
         shape = (self.n,) * self.dim + ((ff.ncomp,) if ff.ncomp > 1 else ())
+        if self.dim == 3 and axis == 2:     # a z-plane is a pass over the file: the one loading in the background
+            _await_loading(("cube",) + (cube_key(ff.path, self.dtype, shape) or ()))     # serves it (full_load_plan)
         cube = cached_cube(ff.path, self.dtype, shape, axis if self.dim == 3 else None, read=cache)
         if cube is not None:
             return cube
@@ -790,6 +792,12 @@ class OutputSet:
         index = self.n // 2 if index is None else int(index)
         if name == "caustic" and self.fold_exact():
             return self._fold_plane(int(axis), index)
+        if self.dim == 3 and not self._from_velocity(name, gradient):
+            cc = component_cube(self, name, component, wait=int(axis) == 2)    # the map's values loaded whole
+            if cc is not None:
+                sl = [slice(None)] * 3
+                sl[int(axis)] = index
+                return np.asarray(cc[tuple(sl)], dtype=np.float64)
         return self.component_values(name, self._slice_source(name, int(axis), index, gradient), component)
 
     def _from_velocity(self, name: str, gradient: str = "stored") -> bool:
@@ -997,7 +1005,7 @@ def _preview_names(o, name: str) -> tuple[str, ...]:
     return (name,) if name in o.files else ()
 
 
-def plane_ready(o, name: str, axis: int, index: int, gradient: str = "stored") -> bool:
+def plane_ready(o, name: str, axis: int, index: int, gradient: str = "stored", component: str | None = None) -> bool:
     """Is the full plane of a map quick to read? Every plane but a z-plane is one block or one per row of the file; a
     z-plane is a pass over the whole file unless its grid is in the cube cache, its plane in the window kept
     (_read_plane), or the file is small."""
@@ -1005,6 +1013,8 @@ def plane_ready(o, name: str, axis: int, index: int, gradient: str = "stored") -
         return True
     if o._from_velocity(name, gradient):
         return True                     # (computed from the velocity: no coarse copy of it to show meanwhile)
+    if component is not None and component_cube(o, name, component) is not None:
+        return True
     names = _preview_names(o, name)
     total = 0
     for nm in names:
@@ -1036,6 +1046,142 @@ def preview_output(o, name: str, gradient: str = "stored") -> CoarseOutputSet | 
         if sum(c._nbytes(nm) for nm in names) <= PREVIEW_BYTES:
             return c
     return None
+
+
+# ---------------------------------------------------------------------- whole grids loaded in the background
+# A map's x-plane is one block of its file and quick at any size; its y- and z-planes need the whole grid in memory
+# (a z-plane read from the file is a pass over all of it: 22 s for a 1024^3 shear on an external disk). So once a map
+# is shown, Explore loads its grid whole in the background (full_load_plan, load_full): the file itself into the cube
+# cache where it fits there (a 1024^3 divergence or velocity), else the map's component computed for every cell, float32
+# (n^3: a 1024^3 shear's one component in 4.3 GB of its 21.5), kept in the same cache under its own key
+# (component_cube). A z-plane asked for while that load runs waits for it rather than reading the file a second time.
+_LOADING: dict[tuple, dict] = {}        # load key -> {'event': threading.Event, 'progress': the load's progress dict}
+
+
+def _comp_key(o, name: str, component: str) -> tuple | None:
+    ff = o.files.get(name) if o is not None else None
+    if ff is None or o.dim != 3:
+        return None
+    k = cube_key(ff.path, o.dtype, (o.n,) * 3 + ((ff.ncomp,) if ff.ncomp > 1 else ()))
+    if k is None:
+        return None
+    return (("component", k[0]),) + k[1:] + (name, component, round(float(o.velocity_factor(name)), 12))
+
+
+def _await_loading(key: tuple) -> None:
+    """Wait for the background load 'key' when one runs (its reads reported to this read's progress, a cancel of this
+    read honoured: LoadCancelled)."""
+    with _CUBES_LOCK:
+        job = _LOADING.get(key)
+    if job is None:
+        return
+    prog = getattr(_WATCH, "progress", None)
+    while not job["event"].wait(0.1):
+        if prog is not None:
+            if prog.get("cancel"):
+                raise LoadCancelled("the read was stopped")
+            bg = job["progress"]
+            for k in ("read_file", "read_done", "read_total"):
+                if k in bg:
+                    prog[k] = bg[k]
+
+
+def component_cube(o, name: str, component: str, wait: bool = False) -> np.ndarray | None:
+    """The map's values of 'name' and 'component' for every cell (float32 n^3), when load_full made them and the cache
+    still keeps them; 'wait': first wait for such a load that is running."""
+    key = _comp_key(o, name, component)
+    if key is None:
+        return None
+    if wait:
+        _await_loading(key)
+    with _CUBES_LOCK:
+        cube = _CUBES.get(key)
+        if cube is not None:
+            _CUBES[key] = _CUBES.pop(key)
+        return cube
+
+
+def full_load_plan(o, name: str, component: str, gradient: str = "stored") -> dict | None:
+    """What load_full loads so that every plane of a map is quick, or None: a 2D output, a mean field computed from the
+    velocity, grids small enough to be read whole when a plane asks (CUBE_EAGER_BYTES), already in memory, or no room.
+    {'key', 'kind': 'cube' (the files themselves) or 'component', 'names', 'bytes' (read), 'label'}."""
+    if o is None or o.dim != 3 or isinstance(o, CoarseOutputSet) or o._from_velocity(name, gradient):
+        return None
+    names = _preview_names(o, name)
+    if not names:
+        return None
+    budget = _cube_budget()
+    shapes = {nm: (o.n,) * 3 + ((o.files[nm].ncomp,) if o.files[nm].ncomp > 1 else ()) for nm in names}
+    read = sum(o._nbytes(nm) for nm in names)
+    if read <= CUBE_EAGER_BYTES:
+        return None
+    label = field_label(o, name)
+    if read <= budget * 3 // 4:
+        if all(cached_cube(o.files[nm].path, o.dtype, shapes[nm], read=False) is not None for nm in names):
+            return None
+        keys = [cube_key(o.files[nm].path, o.dtype, shapes[nm]) for nm in names]
+        if any(k is None for k in keys):
+            return None
+        return {"key": ("cube",) + keys[0], "keys": [("cube",) + k for k in keys], "kind": "cube", "names": names,
+                "bytes": read, "label": label, "output": o, "field": name, "component": component}
+    if names != (name,) or o.files[name].ncomp == 1 or o.n ** 3 * 4 > budget * 3 // 4:
+        return None
+    key = _comp_key(o, name, component)
+    if key is None or component_cube(o, name, component) is not None:
+        return None
+    return {"key": key, "keys": [key], "kind": "component", "names": names, "bytes": read, "label": label,
+            "output": o, "field": name, "component": component}
+
+
+def begin_loading(plan: dict, progress: dict) -> None:
+    """Register a load about to start (in the thread that asks for it, before any plane can): a z-plane of its grid then
+    waits for it (_await_loading)."""
+    with _CUBES_LOCK:
+        for k in plan["keys"]:
+            _LOADING[k] = {"event": threading.Event(), "progress": progress}
+
+
+def end_loading(plan: dict) -> None:
+    with _CUBES_LOCK:
+        for k in plan["keys"]:
+            job = _LOADING.pop(k, None)
+            if job is not None:
+                job["event"].set()
+
+
+def load_full(plan: dict, progress: dict | None = None) -> None:
+    """Load what full_load_plan planned (its reads report to 'progress' and stop on its 'cancel': LoadCancelled, nothing
+    partly read kept); end_loading when done either way."""
+    try:
+        o = plan["output"]
+        with watched(progress):
+            if plan["kind"] == "cube":
+                for nm in plan["names"]:
+                    ff = o.files[nm]
+                    shape = (o.n,) * 3 + ((ff.ncomp,) if ff.ncomp > 1 else ())
+                    cached_cube(ff.path, o.dtype, shape)
+                return
+            name, component, gen = plan["field"], plan["component"], _DROP_GEN
+            ff = o.files[name]
+            n, nc, item = o.n, ff.ncomp, o.dtype.itemsize
+            with _CUBES_LOCK:                   # room first: the cache and this cube never over the budget together
+                _make_room(n ** 3 * 4, _CUBES, _SMOOTH3D)
+            out = np.empty((n, n, n), dtype=np.float32)
+            step = max(1, int(READ_CHUNK // (n * n * nc * item)))
+            with open(ff.path, "rb") as f:
+                for i0 in range(0, n, step):
+                    k = min(step, n - i0)
+                    slab = _read_values(f, o.dtype, k * n * n * nc, ff.path.name, i0 * n * n * nc * item,
+                                        n ** 3 * nc * item).reshape(k, n, n, nc)
+                    out[i0:i0 + k] = o.component_values(name, slab, component, fresh=False)
+            key = plan["key"]
+            with _CUBES_LOCK:
+                if gen != _DROP_GEN or out.nbytes > _cube_budget() or key != _comp_key(o, name, component):
+                    return              # the caches were dropped (a job started) or the file changed meanwhile
+                _make_room(out.nbytes, _CUBES, _SMOOTH3D)
+                _CUBES[key] = out
+    finally:
+        end_loading(plan)
 
 def _mf_gradient_plane(o: OutputSet, axis: int, index: int) -> np.ndarray:
     """The mean-field velocity gradient g[..., a, b] = dv_a/dx_b on one plane of a phase-space output (raw u-units per

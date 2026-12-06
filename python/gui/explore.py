@@ -343,6 +343,21 @@ class SliceWorker(QObject):
             self.failed.emit(failure_text(e))
 
 
+class FullLoadWorker(QObject):
+    """Loads a map's grid whole in the background (grids.full_load_plan / load_full), so that its other planes are
+    quick; one load at a time, stopped by its progress dict's 'cancel'."""
+    done = Signal(object)       # the job: {'plan', 'progress'}
+    failed = Signal(object, str)
+
+    @Slot(object)
+    def run(self, job: dict):
+        try:
+            G.load_full(job["plan"], job["progress"])
+            self.done.emit(job)
+        except Exception as e:                  # stopped (another map), a vanished disk
+            self.failed.emit(job, failure_text(e))
+
+
 # ==================================================================== canvas
 
 # the finest virtual full grid an exact zoom of a phase-space run asks for along an axis (--grid-window
@@ -468,6 +483,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
     # queued into the worker threads
     _to_render = Signal(object)
     _to_preview = Signal(object)
+    _to_load = Signal(object)
     _to_render_grid = Signal(object)
     _to_render3d = Signal(object)
     _to_start = Signal(object)
@@ -739,7 +755,15 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         f.addRow("", self.slider)
         self.position = QLabel("")
         self.position.setStyleSheet("color: gray")
-        f.addRow("", self.position)
+        # the background load of the map's whole grid (its other planes quick once it is in): said quietly beside
+        # the slice's place while it runs, nothing otherwise
+        self.load_note = QLabel("")
+        self.load_note.setStyleSheet("color: gray; font-size: 10px")
+        pos = QHBoxLayout()
+        pos.addWidget(self.position)
+        pos.addStretch(1)
+        pos.addWidget(self.load_note)
+        f.addRow("", pos)
         cm = QHBoxLayout()
         self.cmap = QComboBox()
         self.cmap.addItems(CMAPS)
@@ -1000,6 +1024,15 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self._slice_worker.done.connect(self._rendered)
         self._slice_worker.failed.connect(self._render_failed)
         self._to_render.connect(self._slice_worker.render)
+        self._load_thread = None
+        self._load_worker = FullLoadWorker()    # the map's whole grid, in the background
+        self._load_worker.done.connect(self._full_loaded)
+        self._load_worker.failed.connect(self._full_failed)
+        self._to_load.connect(self._load_worker.run)
+        self._full_job = None                   # the load running: {'plan', 'progress'}
+        self._full_next = None                  # ... and the plan waiting for it to stop
+        self._full_tick = QTimer(self, interval=500)
+        self._full_tick.timeout.connect(self._full_note)
         self._preview_thread = None
         self._preview_worker = SliceWorker()    # the coarse previews: never behind a full read in the slice thread
         self._preview_worker.done.connect(self._preview_rendered)
@@ -1081,6 +1114,10 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
             self._preview_thread = QThread(self)
             self._preview_worker.moveToThread(self._preview_thread)
             self._preview_thread.start()
+        if self._load_thread is None:
+            self._load_thread = QThread(self)
+            self._load_worker.moveToThread(self._load_thread)
+            self._load_thread.start()
 
     @staticmethod
     def _note(text):
@@ -1605,6 +1642,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
                 and not G.smoothed3d_kept(o, req["field"], req["component"], req["smooth"]):
             self.status.emit(f"smoothing the whole {G.field_label(o, req['field'])} cube in 3D at "
                              f"{req['smooth']:g} cells (once per field and smoothing: a few seconds)")
+        self._maybe_load_full(req)          # BEFORE the map's own read: a z-plane of it then waits for this load
         self._maybe_preview(req)
         if self._busy:
             self._pending = req             # only the latest request is served; the one in flight stops reading
@@ -2040,6 +2078,77 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self.view.title.setText(self._title_make())
         self.changed.emit()
 
+    # ---------------------------------------------------------------- the whole grid in the background
+    def _maybe_load_full(self, req: dict) -> None:
+        """A map is asked for: load its grid whole in the background when its other planes would be long reads
+        (grids.full_load_plan); a load of another map's grid stops first (only the latest is wanted)."""
+        plan = None
+        if not (req.get("pts") or req.get("compare") is not None or self._shut):
+            try:
+                plan = G.full_load_plan(req["output"], req["field"], req["component"],
+                                        req.get("ps_gradient", "stored"))
+            except (OSError, ValueError, KeyError):
+                plan = None
+        job, nxt = self._full_job, self._full_next
+        if job is not None and plan is not None and job["plan"]["key"] == plan["key"]:
+            if nxt is not None:                 # (asked for again while another was to follow: that one is not)
+                G.end_loading(nxt["plan"])
+                self._full_next = None
+            job["progress"]["cancel"] = False
+            return                              # this grid is loading already
+        if nxt is not None:
+            if plan is not None and nxt["plan"]["key"] == plan["key"]:
+                return
+            G.end_loading(nxt["plan"])          # a load that was to follow is not wanted any more
+            self._full_next = None
+        if plan is None:
+            if job is not None:
+                job["progress"]["cancel"] = True
+            return
+        new = {"plan": plan, "progress": {"t0": time.monotonic()}}
+        G.begin_loading(plan, new["progress"])  # from now on a z-plane of this grid waits for the load
+        if job is not None:
+            job["progress"]["cancel"] = True    # another map's: it stops, then this one starts (_full_loaded)
+            self._full_next = new
+            return
+        self._full_start(new)
+
+    def _full_start(self, job: dict) -> None:
+        self._full_job = job
+        self._threads()
+        self._to_load.emit(job)
+        self._full_tick.start()
+        self._full_note()
+
+    def _full_loaded(self, job: dict) -> None:
+        self._full_job = None
+        nxt, self._full_next = self._full_next, None
+        if nxt is not None and not self._shut:
+            self._full_start(nxt)
+        else:
+            if nxt is not None:
+                G.end_loading(nxt["plan"])
+            self._full_tick.stop()
+            self._full_note()
+
+    def _full_failed(self, job: dict, _msg: str) -> None:
+        self._full_loaded(job)                  # (stopped for another map, or a read failed: the planes read as before)
+
+    def _full_note(self) -> None:
+        """The quiet line beside the slice's place: the other planes loading, how far; nothing otherwise."""
+        job = self._full_job
+        if job is None or self._shut:
+            self.load_note.setText("")
+            self.load_note.setToolTip("")
+            return
+        prog, plan = job["progress"], job["plan"]
+        done, total = prog.get("read_done", 0), prog.get("read_total", 0) or plan["bytes"]
+        axis = self.axis.currentIndex()
+        other = " and ".join(a for i, a in enumerate(AXES) if i != axis) if axis in (0, 1, 2) else "other"
+        self.load_note.setText(f"{other} planes loading… {min(100, int(100 * done / max(total, 1)))}%")
+        self.load_note.setToolTip(f"{plan['label']}: the whole grid is read in the background ({plan['bytes'] / 1e9:.1f} "
+                                  "GB), so that every plane along every axis shows at once")
+
     @staticmethod
     def _view_key(req: dict) -> tuple:
         """What a map request draws, for matching a preview to the map it stands in for."""
@@ -2057,7 +2166,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
             return
         o, grad = req["output"], req.get("ps_gradient", "stored")
         try:
-            if G.plane_ready(o, req["field"], req["axis"], req["index"], grad):
+            if G.plane_ready(o, req["field"], req["axis"], req["index"], grad, req["component"]):
                 return
             c = G.preview_output(o, req["field"], grad)
         except (OSError, ValueError, KeyError):
@@ -2249,9 +2358,13 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         """Stop the server and the threads (the window is closing). Idempotent."""
         self._shut = True
         self._3d_cancel()                               # a 3D volume being read: the slice thread comes back soon
-        for job in (self._inflight, self._grid_inflight):   # ... and so does a map's or the grid's grid being read
-            if job is not None:
+        for job in (self._inflight, self._grid_inflight, self._full_job):   # ... and so does a map's or the grid's
+            if job is not None:                                             # grid being read, and a whole-grid load
                 job["progress"]["cancel"] = True
+        if self._full_next is not None:
+            G.end_loading(self._full_next["plan"])
+        self._full_next = None
+        self._full_tick.stop()
         self._load_tick.stop()
         if self._server_log is not None:
             try:
@@ -2266,7 +2379,8 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
             self._server.stop()
             return
         self._to_stop.emit()
-        for th in (self._slice_thread, self._server_thread, self._exact_thread, self._preview_thread):
+        for th in (self._slice_thread, self._server_thread, self._exact_thread, self._preview_thread,
+                   self._load_thread):
             if th is None:
                 continue
             th.quit()
@@ -2274,3 +2388,4 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
                 if th.wait(5000):
                     break
         self._slice_thread = self._server_thread = self._exact_thread = self._preview_thread = None
+        self._load_thread = None

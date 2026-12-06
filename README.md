@@ -414,8 +414,11 @@ python3 python/tools/mean_field_grids.py /path/to/data/TNG100/TNG100-3-Dark/snap
 ```
 
 Explore opens a 3D output on an x-plane, which is one block of each grid file. A z-plane is a pass over the whole file
-(about 22 s for a 1024^3 shear grid on an external disk), so while one is read Explore shows it from a coarse copy of
-the grid, marked as a preview, and the 3D view averages a coarse copy wherever that gives the same cells.
+(about 22 s for a 1024^3 shear grid on an external disk), so once a map is shown Explore loads its grid whole in the
+background (the file where it fits the `DTFE_GUI_CUBE_GB` cache, else the map's component for every cell), said by a
+small 'y and z planes loading… n%' beside the slice's place; a y- or z-plane asked for meanwhile waits for that load
+rather than reading the file again. Until then Explore shows the plane from a coarse copy of the grid, marked as a
+preview, and the 3D view averages a coarse copy wherever that gives the same cells.
 `python/tools/coarse_grids.py` writes the copies: every grid at 512^3 and 256^3 in `<snapdir>/coarse512/` and
 `<snapdir>/coarse256/` (block means, exact for the cell averages a run writes; a bitwise OR for the bitmasks and
 flags; the block's first cell for the web classes), with a stamp that vouches for them only while the full grids are

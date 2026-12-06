@@ -6436,6 +6436,90 @@ def coarse_preview_gui():
         rs.dtfe_processes = real_procs
         x.shutdown()
 
+
+def full_load_gui():
+    """The map's whole grid loaded in the background once the map is on screen (grids.full_load_plan / load_full):
+    the file itself where it fits the cube cache, else the map's component for every cell; a quiet line beside the
+    slice's place while it runs; a z-plane asked for meanwhile waits for it (one pass over the file, not two); the
+    planes from it are the map's values."""
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError as e:
+        print(f"SKIP (whole-grid load): PySide6 is not importable ({e})")
+        return
+    import traceback
+    import explore as E
+    import runspec as rs
+    print("whole-grid load (window)")
+    qa = QApplication.instance() or QApplication([])
+    data = TMP / "full load data"
+    snap = make_snapdir(data, 99, 0.0, 41)
+    shear = np.random.default_rng(5).normal(size=(N, N, N, 5)).astype(np.float32)
+    shear.tofile(str(snap / "ps_output.a_velShear"))
+    np.zeros((N, N, N), np.float32).tofile(str(snap / "ps_output.a_velDivStreams"))   # a face-gradient run: its
+    eager, cache, real_rv = G.CUBE_EAGER_BYTES, G.CUBE_CACHE_BYTES, G._read_values
+    G.CUBE_EAGER_BYTES = 0                      # every grid of this test counts as large
+    G.CUBE_CACHE_BYTES = int(6.5e6)             # the shear (5.2 MB) not whole in the cache, one component (1 MB) is
+    passes = {}
+
+    def slow_rv(f, dtype, count, name, done=0, total=None):     # a slow disk; the map's own passes over a file counted
+        whole = (total if total is not None else count * np.dtype(dtype).itemsize) >= N ** 3 * 4
+        if done == 0 and whole and not any(fr.name == "load_full" for fr in traceback.extract_stack()):
+            passes[name] = passes.get(name, 0) + 1
+        time.sleep(0.15)
+        return real_rv(f, dtype, count, name, done, total)
+    view = E.ExploreView()
+    x = E.ExploreControls(view, lambda: str(data), lambda: [])
+    view.resize(800, 700)
+    view.show()
+    real_procs = rs.dtfe_processes
+    rs.dtfe_processes = lambda max_age=2.0: {"runs": [], "servers": []}
+    try:
+        G.drop_cubes()
+        x.refresh_outputs()
+        wait_for(qa, lambda: not x._busy and x._plane is not None, 30)
+        o = x.current
+        wait_for(qa, lambda: x._full_job is None, 30)
+        dens = o.files["density"]
+        check("the density map on its x-plane: its grid loaded whole in the background, into the cube cache",
+              x.axis.currentIndex() == 0
+              and G.cached_cube(dens.path, o.dtype, (N, N, N), read=False) is not None and x.load_note.text() == "")
+        G._read_values = slow_rv
+        G.READ_CHUNK = 1 << 18
+        x.field.setCurrentIndex(x.field.findData("shear"))
+        x.component.setCurrentIndex(x.component.findText("xy"))
+        noted = wait_for(qa, lambda: "y and z planes loading" in x.load_note.text(), 20)
+        plan = x._full_job["plan"] if x._full_job is not None else {}
+        passes.clear()
+        x.axis.setCurrentIndex(2)               # a z-plane while the shear's component loads: it waits for the load
+        x.index.setValue(10)
+        done = wait_for(qa, lambda: x._full_job is None and not x._busy and x._pending is None
+                        and x._plane is not None and x._req["axis"] == 2, 60)
+        spin(qa, 100)
+        cc = G.component_cube(o, "shear", "xy")
+        want = o.component_values("shear", shear[:, :, 10], "xy")
+        check("the shear (larger than the cache): its 'xy' component loaded for every cell, said beside the slice's "
+              "place while it ran ('y and z planes loading… n%'), gone after",
+              noted and plan.get("kind") == "component" and cc is not None and cc.shape == (N, N, N)
+              and x.load_note.text() == "", (noted, plan.get("kind"), x.load_note.text()))
+        check("... a z-plane asked for meanwhile waited for it (no pass over the shear file of its own), its values "
+              "the map's",
+              done and passes.get("ps_output.a_velShear", 0) == 0 and x._plane.shape == (N, N)
+              and float(np.abs(x._plane - want).max()) < 1e-5 * float(np.abs(want).max()),
+              (passes, None if x._plane is None else float(np.abs(x._plane - want).max())))
+        G._read_values = real_rv
+        t0 = time.time()
+        x.index.setValue(50)
+        wait_for(qa, lambda: not x._busy and x._pending is None and x._req["index"] == 50, 10)
+        check("... then every z-plane from memory", time.time() - t0 < 2.0 and G.plane_ready(o, "shear", 2, 50,
+                                                                                            component="xy"))
+    finally:
+        G._read_values = real_rv
+        G.READ_CHUNK = 64 << 20
+        G.CUBE_EAGER_BYTES, G.CUBE_CACHE_BYTES = eager, cache
+        rs.dtfe_processes = real_procs
+        x.shutdown()
+
 def fields_units_pure():
     """Units, class maps, component names and the extra grids (no window but the colour bar)."""
     print("fields: units, classes, components")
@@ -6647,6 +6731,7 @@ def main():
         contours_gui()
         contours_3d_gui()
         coarse_preview_gui()
+        full_load_gui()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
     print(f"\nRESULT: {len(PASS)} passed, {len(FAIL)} failed")
