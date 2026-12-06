@@ -18,6 +18,11 @@ struct PSFxState
     // --face-gradient: this pass accumulates the face sums (the exact CPU deposit): words faceS (9 per cell), faceN (NO_DIM),
     // outside the PSFxGrid set so the GPU's grids and counters are untouched, and the grid spacing their bound counts planes with
     bool face = false;
+    // the compact layout (a periodic box, no '--grid-window'): each face's sums once, at the cell above it (its lower
+    // face), NO_DIM x (3 + 1 + 1) words per cell instead of 2 x NO_DIM x (3 + 1 + 1) (Quantities::face_velocity_lo)
+    bool faceCompact = false;
+    // '--ps-no-mass-flux': no momentum words (faceP stays empty)
+    bool faceMomentum = true;
     PSFxWords faceS, faceN, faceP;   // (faceP: the normal momentum through each face, the mass flux)
     Real const *gridDx = nullptr;
     // the bounds the GPU extraction summed for this pass (same tets, same block order), kept for the face sums' units so no
@@ -388,7 +393,7 @@ static void psFaceWalk(PSPassCtx const &passCtx, PSFxState &fx, bool const psVer
             double const vTet = double(geo.cellAbsDet) / double(factorial(NO_DIM));
             double const rhoTet = ( vTet > 0. && avgDensity > 0. ) ? tetMass / ( vTet * avgDensity ) : 0.;
             psDepositFaces( geo.eulerPos, boxL, dxL, nGridL, periodic, subOriginL, subDimsL, 0L, LONG_MAX,
-                            velGrad, v0, S, N, P, rhoTet, atomic );
+                            velGrad, v0, S, N, P, rhoTet, atomic, fx.faceCompact );
         }
     };
     {

@@ -164,6 +164,9 @@ struct AutoTunePS
     bool faceGradient = false;     // --face-gradient: the face sums (both binaries)
     Field const *meanFlowField = nullptr;   // ... and the pass that then deposits the cell mean velocity unselected
                                             // (the '_a' field: autoTuneFaceVelocity; not set = either pass)
+    bool faceCompact = false;      // PS-DTFE: the face sums held once per face (a periodic box, no '--grid-window')
+    bool noMassFlux = false;       // '--ps-no-mass-flux': no momentum face sums, no mass flux grid
+    bool noStreamAverage = false;  // '--ps-no-stream-average': no per-tetrahedron gradient deposit, no stream-average grids
 };
 
 // '--face-gradient' in PS-DTFE: the pass deposits the face sums (ps_interpolation.cc fx.faceS, faceN, faceP; 2 x NO_DIM x
@@ -185,10 +188,24 @@ inline bool autoTuneFaceVelocity(Field &f, AutoTunePS const &ps)
     return autoTuneFaceOn( f, ps ) and ( ps.meanFlowField == nullptr or ps.meanFlowField == &f );
 }
 
+// the faces a cell holds the sums of (both of each axis, or the lower ones alone: ps.faceCompact) and the sums per face
+// (the velocity's 3, the coverage, and the momentum unless '--ps-no-mass-flux')
+inline double autoTuneFaceSlots(AutoTunePS const &ps) { return ps.faceCompact ? double(NO_DIM) : 2.*NO_DIM; }
+inline double autoTuneFaceComps(AutoTunePS const &ps) { return noVelComp + 1. + ( ps.noMassFlux ? 0. : 1. ); }
+
 // ... and the face sums' Real grids, in bytes per cell (their words: 8 B per component, x 8 / sizeof(Real))
 inline double autoTuneFaceBytes(Field &f, AutoTunePS const &ps)
 {
-    return autoTuneFaceOn( f, ps ) ? 2.*NO_DIM*(noVelComp + 2.)*double(sizeof(Real)) : 0.;
+    return autoTuneFaceOn( f, ps ) ? autoTuneFaceSlots( ps ) * autoTuneFaceComps( ps ) * double(sizeof(Real)) : 0.;
+}
+
+// ... where the gradient's fields ask for the deposit's own gradient: not beside the face sums under
+// '--ps-no-stream-average' (ps_interpolation.cc psFaceOnly)
+inline bool autoTuneGradDeposited(Field &f, AutoTunePS const &ps)
+{
+    bool const gradient = f.velocity_gradient or f.velocity_divergence or f.velocity_shear
+                          or f.velocity_vorticity or f.velocity_vweb;
+    return gradient and not ( ps.noStreamAverage and autoTuneFaceOn( f, ps ) );
 }
 
 // ... and the regular part's twins: the stream average's own gradient, shear and
@@ -198,7 +215,7 @@ inline double autoTuneFaceBytes(Field &f, AutoTunePS const &ps)
 // before DTFE_setup folds the derived fields into the gradient, so the flags here are the user's.)
 inline double autoTuneStreamsTwinBytes(Field &f, AutoTunePS const &ps)
 {
-    if ( not autoTuneFaceVelocity( f, ps ) ) return 0.;   // (the '_a' pass, the writer's; either pass when not set)
+    if ( not autoTuneFaceVelocity( f, ps ) or ps.noStreamAverage ) return 0.;   // (the '_a' pass, the writer's; either pass when not set)
     double const R = double(sizeof(Real));
     return ( ( f.velocity_gradient ? double(noGradComp) : 0. ) + ( f.velocity_shear ? double(noShearComp) : 0. )
              + ( f.velocity_vorticity ? double(noVortComp) : 0. ) ) * R;
@@ -212,7 +229,8 @@ inline double autoTuneFaceOutputBytes(Field &f, AutoTunePS const &ps, bool const
 {
     if ( not autoTuneFaceOn( f, ps ) ) return 0.;
     double const R = double(sizeof(Real));
-    return postPhase ? 2.*R : R;
+    double const div = ps.noStreamAverage ? 0. : R, flux = ps.noMassFlux ? 0. : R;   // (the two '--ps-no-*' options)
+    return postPhase ? div + flux : div;
 }
 
 // One pass's MOMENT accumulators in the PS deposit, in Real bytes per sub-grid cell: the grids ps_interpolation.cc holds as
@@ -232,7 +250,7 @@ inline double autoTuneFxMomentBytes(Field &f, AutoTunePS const &ps)
                             or f.velocity_vweb or f.scalar or f.scalar_gradient;
     double b = 0.;
     if ( f.velocity or autoTuneFaceVelocity( f, ps ) ) b += 3.*R;
-    if ( gradient ) b += 9.*R;
+    if ( gradient and autoTuneGradDeposited( f, ps ) ) b += 9.*R;
     if ( f.velocity_dispersion ) b += 6.*R;
     if ( f.scalar ) b += noScalarComp*R;
     if ( f.scalar_gradient ) b += noScalarGradComp*R;
@@ -262,7 +280,7 @@ inline std::vector<double> autoTuneFxGrids(Field &f, AutoTunePS const &ps)
     if ( f.velocity or autoTuneFaceVelocity( f, ps ) )
         g.push_back( 3.*R );                                                                  // PS_FX_MOM
     if ( f.velocity_dispersion ) g.push_back( 6.*R );                                         // PS_FX_M2
-    if ( gradient ) g.push_back( 9.*R );                                                      // PS_FX_GRAD
+    if ( gradient and autoTuneGradDeposited( f, ps ) ) g.push_back( 9.*R );                   // PS_FX_GRAD
     if ( needWeight ) g.push_back( R );                                                       // PS_FX_MOMW
     if ( ps.exactDeposit ) g.push_back( R );                                                  // PS_FX_SV
     if ( f.velocity_dispersion )
@@ -393,7 +411,7 @@ inline double autoTuneBytesPerCell(Field &f, AutoTunePS const &ps, int const pha
     // it per sub-domain, AutoTuneStdInputs::faceCell.)
     if ( phase == 0 and autoTuneFaceOn( f, ps ) )
         b += autoTuneFaceBytes( f, ps ) + ( ( f.velocity or not autoTuneFaceVelocity( f, ps ) ) ? 0. : 3.*R )
-             + R;                                                           // (+ the mass flux's output grid)
+             + ( ps.noMassFlux ? 0. : R );                                  // (+ the mass flux's output grid)
 
     if ( phase == 1 )   // the derived fields, the regular part's twins and a face pass's two output grids: allocated
                         // only after the deposit loop

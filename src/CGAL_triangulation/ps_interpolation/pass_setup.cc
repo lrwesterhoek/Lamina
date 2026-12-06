@@ -352,11 +352,11 @@ static inline void psDebugFxBoundsCheck(PSPassCtx const &passCtx, PSFxState cons
 }
 
 // The three units alone (S, N, P), the rule psFaceUnits applies: false when a bound gives none.
-static inline bool psFaceScales(PSFixedBounds const &fb, float (&sc)[3])
+static inline bool psFaceScales(PSFixedBounds const &fb, float (&sc)[3], bool const momentum = true)
 {
     float sS = 0.f, sN = 0.f, sP = 0.f;
-    bool const units = psMomentFixedScale( fb.faceS, sS ) && psMomentFixedScale( fb.faceN, sN )
-                       && psMomentFixedScale( fb.faceP, sP ) && sS > 0.f && sN > 0.f && sP > 0.f;
+    bool const units = psMomentFixedScale( fb.faceS, sS ) && psMomentFixedScale( fb.faceN, sN ) && sS > 0.f && sN > 0.f
+                       && ( !momentum || ( psMomentFixedScale( fb.faceP, sP ) && sP > 0.f ) );
     if ( !units ) return false;
     sc[0] = sS;
     sc[1] = sN;
@@ -369,14 +369,18 @@ static inline bool psFaceScales(PSFixedBounds const &fb, float (&sc)[3])
 static inline bool psFaceUnits(PSFxState &fx, PSFixedBounds const &fb, size_t const totalGrid)
 {
     float sc[3];
-    if ( !psFaceScales( fb, sc ) ) return false;
+    if ( !psFaceScales( fb, sc, fx.faceMomentum ) ) return false;
     float const sS = sc[0], sN = sc[1], sP = sc[2];
+    size_t const faces = fx.faceCompact ? NO_DIM : 2 * NO_DIM;   // per cell: its lower faces, or lower and upper
     fx.faceS.scale = sS;
-    fx.faceS.w.assign( totalGrid * 2 * NO_DIM * noVelComp, 0 );
+    fx.faceS.w.assign( totalGrid * faces * noVelComp, 0 );
     fx.faceN.scale = sN;
-    fx.faceN.w.assign( totalGrid * 2 * NO_DIM, 0 );
-    fx.faceP.scale = sP;
-    fx.faceP.w.assign( totalGrid * 2 * NO_DIM, 0 );
+    fx.faceN.w.assign( totalGrid * faces, 0 );
+    if ( fx.faceMomentum )
+    {
+        fx.faceP.scale = sP;
+        fx.faceP.w.assign( totalGrid * faces, 0 );
+    }
     return true;
 }
 
@@ -484,6 +488,9 @@ static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &g
     if ( fx.face && !fx.faceWalked )
     {
         bool const units = psFaceUnits( fx, bounds(), totalGrid );
+        if ( !units && userOptions.psNoStreamAverage )
+            throwError( "PS-DTFE: the face sums' bounds give no fixed-point unit, and '--ps-no-stream-average' left no "
+                        "stream-average gradient to fall back on: run without '--ps-no-stream-average'." );
         if ( !units )
         {
             PSFixedBounds const &fb = bounds();

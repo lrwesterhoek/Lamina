@@ -274,7 +274,8 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
     // ... and the regular part's own gradient, shear and vorticity are kept beside the mean flow's where the user's
     // '_a' fields write the mean flow's: the normalization reads this mask, since the copy
     // above keeps only the gradient
-    state.options.psStreamsTwins = userOptions.faceGradient
+    // ('--ps-no-stream-average': no regular part deposited, so no twins)
+    state.options.psStreamsTwins = userOptions.faceGradient and not userOptions.psNoStreamAverage
         ? ( ( userOptions.aField.velocity_gradient ? 1u : 0u ) | ( userOptions.aField.velocity_shear ? 2u : 0u )
             | ( userOptions.aField.velocity_vorticity ? 4u : 0u ) )
         : 0u;

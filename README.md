@@ -153,8 +153,10 @@ a binary format with a header instead). The density is rho/rho_bar.
 
 PS-DTFE also writes the stream count (`.streams`, `.a_streams`), a bitmask of streams the count misses
 (`.hidden_streams`), with the exact deposit the tetrahedra touching each cell (`.tetTouch`), with the face gradient
-the stream average's derivatives (`.a_velDivStreams`, ...) and with `--ps-caustics` the caustics (`.caustic`,
-`.causticClass`). `--sample-points FILE` evaluates the fields at arbitrary points (`x y z` per line or raw float64
+the stream average's derivatives (`.a_velDivStreams`, ...) and the mass flux divergence (`.a_massFluxDiv`), and with
+`--ps-caustics` the caustics (`.caustic`, `.causticClass`). `--ps-no-stream-average` and `--ps-no-mass-flux` leave the
+face gradient's extra grids out and lower the run's memory peak (in a periodic box the mean-flow grids stay the same
+to the byte). `--sample-points FILE` evaluates the fields at arbitrary points (`x y z` per line or raw float64
 triples, in Mpc) and writes one record per point (`.pts_den`, ...); `--serve` keeps the tessellation and answers
 point requests on stdin, which `dtfelib.Estimator` drives from Python.
 
@@ -339,6 +341,8 @@ nothing is deleted. A driver holds `<prefix>.runlog.lock` while it runs a snapsh
 | `TESSELLATION_CACHE` | a `--tessellation-cache` folder, made if missing | off |
 | `PS_VERTEX_MASS`, `PS_CAUSTICS` | PS-DTFE: `--ps-vertex-mass`; `--ps-caustics` | 1, 1 |
 | `PS_CAUSTIC_CUSPS` | PS-DTFE: `--ps-caustic-cusps`, with `PS_CAUSTICS` (the deposit then runs on the CPU) | 0 |
+| `PS_STREAM_AVERAGE`, `PS_MASS_FLUX` | PS-DTFE: `0` passes `--ps-no-stream-average`; `0` passes `--ps-no-mass-flux` | 1, 1 |
+| `COARSE_GRIDS` | PS-DTFE: after a run of 512³ or more, write the grids' 512³ and 256³ coarse copies (`python/tools/coarse_grids.py`, `<snapdir>/coarse512/`, `coarse256/`) that Explore previews from; `0` = not | 1 |
 | `PS_MERGE` | PS-DTFE: `--ps-merge`, `index-order` or `completion-order`, always passed | `index-order` |
 | `PS_LAGRANGIAN_INPUT` | PS-DTFE: the initial-positions file, passed when it exists | `combined_ics.hdf5` of the sim |
 | `PS_LAGRANGIAN_PADDING` | PS-DTFE: `--ps-lagrangian-padding` | unset: the program's 8 |
@@ -407,6 +411,18 @@ A 1024^3 output takes about 34 GB of memory while they are written and 26 GB of 
 
 ```bash
 python3 python/tools/mean_field_grids.py /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
+```
+
+Explore opens a 3D output on an x-plane, which is one block of each grid file. A z-plane is a pass over the whole file
+(about 22 s for a 1024^3 shear grid on an external disk), so while one is read Explore shows it from a coarse copy of
+the grid, marked as a preview, and the 3D view averages a coarse copy wherever that gives the same cells.
+`python/tools/coarse_grids.py` writes the copies: every grid at 512^3 and 256^3 in `<snapdir>/coarse512/` and
+`<snapdir>/coarse256/` (block means, exact for the cell averages a run writes; a bitwise OR for the bitmasks and
+flags; the block's first cell for the web classes), with a stamp that vouches for them only while the full grids are
+unchanged. `run_ps_dtfe.sh` runs it after each run of 512^3 or more (`COARSE_GRIDS=0`: not); for older outputs:
+
+```bash
+python3 python/tools/coarse_grids.py /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
 ```
 
 | variable | meaning | default |

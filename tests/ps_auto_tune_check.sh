@@ -908,7 +908,8 @@ try:
         E = float(re.findall(r"PS face walk beside the GPU deposit: face sums (\d+) B/cell", n[0])[-1])
         C = float(re.findall(r"booked sub-grid: (\d+) cells", n[0])[-1])
         fw = gb(n[1], "facewalk_gb")
-        ok = (E == 240. and fw is not None and abs(fw - E*C/1e9) <= 0.001
+        # a periodic box stores each face's sums once (3 faces x 5 sums x 8 B; 6 faces where it is not periodic)
+        ok = (E == 120. and fw is not None and abs(fw - E*C/1e9) <= 0.001
               and re.search(r" facewalk_gb=[0-9.]+ over_budget=[01]$", n[1]) is not None and W in n[2])
         out.append(f"{int(ok)}|U1 the default books the face sums ({E:.0f} B/cell x {C:.0f} cells = "
                    f"facewalk_gb {fw}) and says so on the AUTO-TUNE line")

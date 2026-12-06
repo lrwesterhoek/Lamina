@@ -94,7 +94,8 @@ run_settings() {
         BEGIN { split("--grid --padding --subsamples --field --lambda-th --scalar-dataset " \
                       "--ps-lagrangian-padding --ps-alpha-shape --ps-halo-release", v); for (i in v) val[v[i]] = 1
                 split("--periodic --ps-vertex-mass --exact " \
-                      "--ps-caustics --ps-caustic-cusps --pts-vel-grad --face-gradient --per-tet-gradient", b)
+                      "--ps-caustics --ps-caustic-cusps --pts-vel-grad --face-gradient --per-tet-gradient " \
+                      "--ps-no-mass-flux --ps-no-stream-average", b)
                 for (i in b) flag[b[i]] = 1 }
         { i = 1; if ($1 == "RUNNING:") i = 2
           bin = $i; sub(/.*\//, "", bin); print "binary " bin
@@ -125,7 +126,13 @@ older_log() {
 # (SCALAR_DATASET) needs grids made with the same one, a want that names none is content with either
 same_settings() {
     local skip='^--field |^--scalar-dataset '
-    [ "$(printf '%s\n' "$1" | grep -v -E "${skip}")" = "$(printf '%s\n' "$2" | grep -v -E "${skip}")" ] || return 1
+    # '--ps-no-mass-flux' / '--ps-no-stream-average' leave grids out: grids made WITH them serve a want with them only,
+    # grids made without serve either
+    local opt='^--ps-no-mass-flux$|^--ps-no-stream-average$' o
+    for o in $(printf '%s\n' "$1" | grep -E "${opt}"); do
+        printf '%s\n' "$2" | grep -q -x -e "${o}" || return 1
+    done
+    [ "$(printf '%s\n' "$1" | grep -v -E "${skip}|${opt}")" = "$(printf '%s\n' "$2" | grep -v -E "${skip}|${opt}")" ] || return 1
     local want_ds have_ds
     want_ds="$(printf '%s\n' "$2" | grep '^--scalar-dataset ' || true)"
     have_ds="$(printf '%s\n' "$1" | grep '^--scalar-dataset ' || true)"

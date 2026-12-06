@@ -239,6 +239,10 @@ struct User_options
                           // '--per-tet-gradient', 'DTFE_FACE_GRADIENT=0' or '=1', 'the default where it applies', or
                           // what keeps the default off (faceGradientBlocker) -- the reason the run log's 'velocity
                           // gradient' line gives
+    bool   psNoMassFlux = false;      // --ps-no-mass-flux (PS-DTFE face gradient): no momentum face sums, no '.a_massFluxDiv'
+    bool   psNoStreamAverage = false; // --ps-no-stream-average (PS-DTFE face gradient): no per-tetrahedron gradient deposit,
+                          // so no '.a_velDivStreams' and no '.a_vel*Streams' twins; an axis whose faces are not both covered
+                          // keeps a zero gradient (in a periodic box every face is covered)
     unsigned psStreamsTwins = 0u; // PS-DTFE face gradient: the regular part's twins the
                           // writer asks for, bit 0 'gradient_a', 1 'shear_a', 2 'vorticity_a'; set by DTFE_setup
                           // from the user's '_a' fields, never by an option (Quantities::psFaceGradientBegin)

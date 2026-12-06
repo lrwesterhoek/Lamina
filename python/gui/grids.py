@@ -18,7 +18,8 @@ if str(REPO_ROOT / "python") not in sys.path:
 
 from dtfelib.cli import PS_GRADIENT_CHOICES  # noqa: E402,F401  (the figure scripts' '--ps-gradient' choices)
 from dtfelib.io import (FIELDS as _IO_FIELDS, LEGACY_SUFFIX, MEAN_FIELD_NAMES, _VELOCITY_SCALE_EXP,  # noqa: E402
-                        caustic_is_fold, mean_field_files, output_estimator, run_lambda_th)
+                        caustic_is_fold, coarse_files, mean_field_files, output_estimator, run_lambda_th)
+from dtfelib.io import COARSE_LEVELS  # noqa: E402
 
 # the launcher's field table: dtfelib's + the grids its analysis never reads but the Explore map can show: the
 # per-particle scalar a run with a scalar dataset writes ('.a_scalar', '--field scalar_a') and its gradient
@@ -919,6 +920,122 @@ class OutputSet:
         ijk[axis], ijk[rest[0]], ijk[rest[1]] = index, row, col
         return np.asarray(ijk)
 
+
+
+# ---------------------------------------------------------------------- the coarse copies
+# A 3D output's grids block-averaged to 512^3 and 256^3 (python/tools/coarse_grids.py; dtfelib.io.coarse_files vouches
+# for each copy while its full grid is unchanged): Explore draws a z-plane from one at once while the full plane's read
+# -- a pass over the whole file -- is still going (preview_output), and the 3D view averages one instead of the whole
+# grid where that gives the same cells (volume3d.average_window).
+PREVIEW_BYTES = int(1.2e9)              # the copy a preview reads whole (and keeps in the cube cache) at most
+PREVIEW_MIN_BYTES = int(512e6)          # a z-plane read of fewer bytes than this is quick enough without a preview
+
+
+class CoarseOutputSet(OutputSet):
+    """The coarse copies of one level of an output 'parent', read as an output of their own (the same box, the files
+    dtfelib.io.coarse_files vouches for); what depends on the run rather than on the grids is the parent's."""
+
+    def __init__(self, parent: OutputSet, level: int, vouched: dict):
+        root = Path(next(iter(vouched.values()))).parent / parent.prefix
+        super().__init__(root, box=parent.box, redshift=parent.redshift, title=parent.title, dim=3,
+                         sim=parent.sim, snap=parent.snap)
+        keep = {str(Path(p)) for p in vouched.values()}
+        self.files = {nm: ff for nm, ff in self.files.items() if str(ff.path) in keep} if self.n == level else {}
+        self.parent, self.level = parent, int(level)
+        self._estimator = estimator_label(parent)
+
+    def velocity_factor(self, name: str) -> float:
+        return self.parent.velocity_factor(name)
+
+    _velocity_factor = velocity_factor
+
+    def mean_field_reason(self) -> str:
+        return self.parent.mean_field_reason()
+
+    def fold_exact(self) -> bool:
+        return self.parent.fold_exact()
+
+    @property
+    def face_gradient(self) -> bool:
+        return self.parent.face_gradient
+
+    def derived_fields(self) -> dict[str, int]:
+        return {}
+
+    def mean_field_file(self, name: str) -> FieldFile | None:
+        return None
+
+
+def coarse_output(o, level: int) -> CoarseOutputSet | None:
+    """The level-L coarse copies of the 3D output 'o' as an output (CoarseOutputSet), or None: none written, or none
+    of them vouched for any more. Kept on 'o' while the level's stamp is unchanged."""
+    if o is None or getattr(o, "dim", 3) != 3 or isinstance(o, CoarseOutputSet) or not o.n or int(level) >= o.n:
+        return None
+    from dtfelib.io import coarse_stamp_path
+    try:
+        st = coarse_stamp_path(o.root, level).stat()
+        stamp = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+    memo = o.__dict__.setdefault("_coarse", {})
+    vouched = coarse_files(o.root, level)
+    key = (stamp, tuple(sorted((k, str(v)) for k, v in vouched.items())))
+    hit = memo.get(int(level))
+    if hit is not None and hit[0] == key:
+        return hit[1]
+    c = CoarseOutputSet(o, level, vouched) if vouched else None
+    c = c if c else None
+    memo[int(level)] = (key, c)
+    return c
+
+
+def _preview_names(o, name: str) -> tuple[str, ...]:
+    """The grid files (field names) a map of 'name' reads as stored: () for the mean field computed from the velocity
+    (a coarse copy has no plane of it)."""
+    if name == "caustic" and o.fold_exact():
+        return tuple(n for n in ("caustic_class", "streams", "hidden_streams") if n in o.files)
+    return (name,) if name in o.files else ()
+
+
+def plane_ready(o, name: str, axis: int, index: int, gradient: str = "stored") -> bool:
+    """Is the full plane of a map quick to read? Every plane but a z-plane is one block or one per row of the file; a
+    z-plane is a pass over the whole file unless its grid is in the cube cache, its plane in the window kept
+    (_read_plane), or the file is small."""
+    if o is None or o.dim != 3 or int(axis) != 2:
+        return True
+    if o._from_velocity(name, gradient):
+        return True                     # (computed from the velocity: no coarse copy of it to show meanwhile)
+    names = _preview_names(o, name)
+    total = 0
+    for nm in names:
+        ff = o.files[nm]
+        shape = (o.n,) * 3 + ((ff.ncomp,) if ff.ncomp > 1 else ())
+        if cached_cube(ff.path, o.dtype, shape, read=False) is not None:
+            continue
+        key = cube_key(ff.path, o.dtype, shape)
+        with _CUBES_LOCK:
+            if key is not None and any(kw[0] == key and kw[1] <= int(index) < kw[1] + win.shape[2]
+                                       for kw, win in _PLANE_WIN.items()):
+                continue
+        total += o._nbytes(nm)
+    return total < PREVIEW_MIN_BYTES
+
+
+def preview_output(o, name: str, gradient: str = "stored") -> CoarseOutputSet | None:
+    """The coarse output a map of 'name' is previewed from: the finest level whose copies of the map's files are at most
+    PREVIEW_BYTES (read whole once, then every plane is at once), None when no level has them all."""
+    if o is None or o.dim != 3 or o._from_velocity(name, gradient):
+        return None
+    names = _preview_names(o, name)
+    if not names:
+        return None
+    for level in sorted(COARSE_LEVELS, reverse=True):
+        c = coarse_output(o, level)
+        if c is None or any(nm not in c.files for nm in names):
+            continue
+        if sum(c._nbytes(nm) for nm in names) <= PREVIEW_BYTES:
+            return c
+    return None
 
 def _mf_gradient_plane(o: OutputSet, axis: int, index: int) -> np.ndarray:
     """The mean-field velocity gradient g[..., a, b] = dv_a/dx_b on one plane of a phase-space output (raw u-units per

@@ -69,6 +69,14 @@ PS_CAUSTICS="${PS_CAUSTICS:-1}"      # 1 (default) = flag fold-caustic cells (--
 PS_CAUSTIC_CUSPS="${PS_CAUSTIC_CUSPS:-0}"  # 1 = also estimate the A3 CUSP (bit 7) and A4 SWALLOWTAIL (bit 8)
                            # indicators of '.causticClass'; requires PS_CAUSTICS=1, CPU deposit. Opt-in: both RANK
                            # candidates rather than certify them.
+PS_MASS_FLUX="${PS_MASS_FLUX:-1}"    # 0 = '--ps-no-mass-flux': a face-gradient run leaves out the momentum face sums and
+                           # '.a_massFluxDiv' (every other grid unchanged); saves ~12 B per cell in the merged grids
+PS_STREAM_AVERAGE="${PS_STREAM_AVERAGE:-1}"  # 0 = '--ps-no-stream-average': a face-gradient run deposits no per-tetrahedron
+                           # gradient and writes no '.a_velDivStreams' / '.a_vel*Streams'; the mean-flow grids are
+                           # unchanged in a periodic box. Lowers the peak at the normalization and every partition's load
+COARSE_GRIDS="${COARSE_GRIDS:-1}"    # 1 (default) = after a run of a grid of 512^3 or more, write its grids' coarse copies
+                           # (python/tools/coarse_grids.py: <snapdir>/coarse512/, coarse256/, about 14% more disk) for
+                           # the launcher's Explore to show at once; 0 = not
 TESSELLATION_CACHE="${TESSELLATION_CACHE:-}"  # directory for the reusable on-disk tessellation (--tessellation-cache):
                            # re-running a snapshot with another grid, field set or point set skips the triangulation
                            # and the vertex-density pass. A LOCAL, non-synced dir.
@@ -106,7 +114,7 @@ driver_help_version "${BASH_SOURCE[0]}" "${1:-}"   # -h / --help print the heade
 
 DRY_RUN="${DRY_RUN:-0}"          # 1 = print the commands and paths, run nothing
 # every switch 1 or 0 (config.sh knob_bool: 0, false, no, off are off, any other value on)
-knob_bool DRY_RUN AUTO_TUNE_REPORT PTS_VEL_GRAD DTFE_RESUME PS_VERTEX_MASS PS_CAUSTICS PS_CAUSTIC_CUSPS \
+knob_bool DRY_RUN AUTO_TUNE_REPORT PTS_VEL_GRAD DTFE_RESUME PS_VERTEX_MASS PS_CAUSTICS PS_CAUSTIC_CUSPS PS_MASS_FLUX PS_STREAM_AVERAGE COARSE_GRIDS \
           DTFE_EXACT_AVERAGE FACE_GRADIENT PARALLEL_TRIANGULATION
 own_option() {   # <letter>: this driver's own options; -d, -s, -h and the data checks are config.sh driver_options'
     case "$1" in
@@ -254,6 +262,9 @@ for i in "${SNAPSHOTS[@]}"; do
     grad_args=()
     [ "${FACE_GRADIENT}" = "1" ] && grad_args+=(--face-gradient)
     [ "${FACE_GRADIENT}" = "0" ] && grad_args+=(--per-tet-gradient)  # the stream average of each stream's own gradient
+    # the face gradient's optional grids (PS_MASS_FLUX, PS_STREAM_AVERAGE; no effect on a run without the face gradient)
+    [ "${PS_MASS_FLUX}" = "0" ] && grad_args+=(--ps-no-mass-flux)
+    [ "${PS_STREAM_AVERAGE}" = "0" ] && grad_args+=(--ps-no-stream-average)
 
     # The parallel Delaunay insert forced at any size (PARALLEL_TRIANGULATION=1; 0 leaves it to the binary's own
     # rule -- see the comment at the top).
@@ -379,6 +390,11 @@ for i in "${SNAPSHOTS[@]}"; do
     # (config.sh run_finish); the peak memory below is read from whichever it became
     run_finish "${rc}" "${output_root}"
     [ "${rc}" -eq 0 ] || run_log="${run_log}.failed"
+    # the coarse copies Explore previews from (COARSE_GRIDS; a failure here leaves the run's grids as they are)
+    if [ "${rc}" -eq 0 ] && [ "${COARSE_GRIDS}" = "1" ] && [ "${GRID_SIZE}" -ge 512 ] 2>/dev/null; then
+        "$(h5py_python)" "${REPO_ROOT}/python/tools/coarse_grids.py" "${output_root}" \
+            || echo "  WARNING: the coarse copies were not written (python/tools/coarse_grids.py '${output_root}' retries)"
+    fi
 
     # peak memory (config.sh peak_memory_text; absent without TIME_WRAP) and the auto-tuner's budget
     peak_gb="$(peak_memory_text "${run_log}")"

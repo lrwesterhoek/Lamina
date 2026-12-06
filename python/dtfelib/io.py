@@ -125,6 +125,62 @@ def mean_field_files(velocity, box_mpc: float) -> dict:
     except (OSError, ValueError, KeyError, TypeError):
         return {}
 
+
+# The coarse copies of a 3D output's grids (python/tools/coarse_grids.py), for the launcher's Explore to show at once
+# while a full-resolution plane is read (a z-plane of a 1024^3 grid is a pass over the whole file) and for its 3D view:
+# '<dir>/coarse<L>/<prefix>.<suffix>', each grid at L^3 (L = 512, 256), the block mean of the full grid's cells (exact
+# for the cell averages a run writes: density, velocity, the face gradient), a bitwise OR over the block for the
+# bitmasks and flags, and the block's first cell for the web classes. Trusted file by file only while
+# '<dir>/coarse<L>/<prefix>.coarse.json' -- written last -- names the full grid as it is now (size, mtime).
+COARSE_LEVELS = (512, 256)
+COARSE_NGP = ("tweb", "velVweb")                                      # labels: the block's first cell
+COARSE_OR = ("hidden_streams", "unresolved", "caustic", "causticClass")   # bitmasks and flags: OR over the block
+
+
+def coarse_mode(suffix: str) -> str:
+    """How a grid file's suffix ('a_den', 'causticClass') is coarsened: 'mean', 'or' or 'ngp'."""
+    s = suffix[2:] if suffix.startswith("a_") else suffix
+    return "ngp" if s in COARSE_NGP else "or" if s in COARSE_OR else "mean"
+
+
+def coarse_dir(root, level: int) -> Path:
+    """Where the level-L coarse copies of the output '<dir>/<prefix>' go: '<dir>/coarse<L>'."""
+    root = Path(root)
+    return root.parent / f"coarse{int(level)}"
+
+
+def coarse_stamp_path(root, level: int) -> Path:
+    root = Path(root)
+    return coarse_dir(root, level) / f"{root.name}.coarse.json"
+
+
+def coarse_files(root, level: int) -> dict:
+    """suffix -> path of the level-L coarse copies of the output '<dir>/<prefix>' that the stamp vouches for: the full
+    grid '<prefix>.<suffix>' still of the size and mtime stamped, the copy present and L^3 x the full grid's components;
+    {} when none."""
+    import json
+    root = Path(root)
+    try:
+        s = json.loads(coarse_stamp_path(root, level).read_text())
+        if int(s["level"]) != int(level) or s["prefix"] != root.name:
+            return {}
+        n, item = int(s["n"]), int(s["itemsize"])
+        out = {}
+        for sfx, rec in s["files"].items():
+            full = root.parent / f"{root.name}.{sfx}"
+            copy = coarse_dir(root, level) / f"{root.name}.{sfx}"
+            try:
+                st, cst = full.stat(), copy.stat()
+            except OSError:
+                continue
+            ncomp = st.st_size // (n ** 3 * item)
+            if (st.st_size == rec["size"] and st.st_mtime_ns == rec["mtime_ns"] and ncomp >= 1
+                    and cst.st_size == int(level) ** 3 * ncomp * item):
+                out[sfx] = copy
+        return out
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
 # Fields the binary writes ONCE, with no 'a_' (averaged) counterpart: the deposit produces a
 # single grid for them regardless of the u/a pass (see writeOutputData in src/input_output.cc).
 # Without this, averaged=True (the default) would look for a nonexistent 'ps_output.a_caustic'.

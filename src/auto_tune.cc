@@ -244,6 +244,11 @@ AutoTuneReport autoTunePartitioning(User_options &u,
 #endif
     ps.faceGradient   = u.faceGradient;
     ps.meanFlowField  = &u.aField;
+#ifdef PHASE_SPACE
+    ps.faceCompact      = u.periodic and not u.psWindowOn;   // (ps_interpolation.cc fx.faceCompact)
+    ps.noMassFlux       = u.psNoMassFlux;
+    ps.noStreamAverage  = u.psNoStreamAverage;
+#endif
     // uField and aField each allocate their OWN full grids and coexist (two reserveMemory calls in DTFE.cpp), so
     // summing both is right. The deposit and post phases are disjoint peaks -> max, not sum.
     double const bCellDeposit = autoTuneBytesPerCell(u.uField, ps, 0) + autoTuneBytesPerCell(u.aField, ps, 0);
@@ -371,7 +376,8 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     double const faceR   = std::max( autoTuneFaceBytes(u.uField, ps), autoTuneFaceBytes(u.aField, ps) );
     double const fxFace  = faceR * ( 8./double(sizeof(Real)) - 1. );
     // ... and where the face walk runs beside the GPU deposit (ps_interpolation.cc PSEarlyFaceWalk), its words (psFaceUnits:
-    // faceS 2 x NO_DIM x 3 int64 per sub-grid cell, faceN and faceP 2 x NO_DIM each; 240 B in 3D) exist from BEFORE the
+    // faceS NO_DIM x 3 int64 per sub-grid cell, faceN and faceP NO_DIM each, 120 B in 3D, in a periodic box without a
+    // window; twice that otherwise; no faceP with '--ps-no-mass-flux') exist from BEFORE the
     // pass's device call until their conversion or a failed call. Only under earlyWalk's conditions (single build, GPU
     // deposit, face pass, no NaN test hook); 0 otherwise.
     double const earlyFace = ( NO_DIM == 3 and metalActive and faceR > 0. and sizeof(Real) == 4

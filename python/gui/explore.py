@@ -467,6 +467,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
     changed = Signal()          # a map shown or gone, or the server's phase: the menu bar follows
     # queued into the worker threads
     _to_render = Signal(object)
+    _to_preview = Signal(object)
     _to_render_grid = Signal(object)
     _to_render3d = Signal(object)
     _to_start = Signal(object)
@@ -502,6 +503,13 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self._pending = None
         self._busy = False
         self._inflight = None                   # the map's request with the slice worker ('progress': the busy line)
+        # the coarse preview (grids.preview_output): a z-plane whose full read is a pass over a large file is drawn at
+        # once from the coarse copy, by a worker of its own, and replaced when the full plane is in. _preview_key: the
+        # map the preview on its way or on screen stands in for; _previewing: a preview is on screen
+        self._preview_key = None
+        self._previewing = False
+        self._preview_busy = False
+        self._preview_next = None
         self._grid_inflight = None              # ... and the figure grid's
         self._hold = 0                          # one_render: renders held back while several controls are set ...
         self._held = False                      # ... and whether one was asked for meanwhile
@@ -719,7 +727,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         ax = QHBoxLayout()
         self.axis = QComboBox()
         self.axis.addItems([f"{a} (normal)" for a in AXES])
-        self.axis.setCurrentIndex(2)
+        self.axis.setCurrentIndex(0)            # x: a plane is one block of the file (a z-plane is a pass over it all)
         self.axis.currentIndexChanged.connect(self._axis_changed)
         ax.addWidget(self.axis)
         self.index = QSpinBox()
@@ -992,6 +1000,11 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self._slice_worker.done.connect(self._rendered)
         self._slice_worker.failed.connect(self._render_failed)
         self._to_render.connect(self._slice_worker.render)
+        self._preview_thread = None
+        self._preview_worker = SliceWorker()    # the coarse previews: never behind a full read in the slice thread
+        self._preview_worker.done.connect(self._preview_rendered)
+        self._preview_worker.failed.connect(self._preview_failed)
+        self._to_preview.connect(self._preview_worker.render)
         self._to_render_grid.connect(self._slice_worker.render_grid)
         self._slice_worker.grid_done.connect(self._grid_rendered)
         self._slice_worker.grid_failed.connect(self._grid_failed)
@@ -1064,6 +1077,10 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
             self._slice_thread.start()
             self._server_thread.start()
             self._exact_thread.start()
+        if self._preview_thread is None:
+            self._preview_thread = QThread(self)
+            self._preview_worker.moveToThread(self._preview_thread)
+            self._preview_thread.start()
 
     @staticmethod
     def _note(text):
@@ -1588,6 +1605,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
                 and not G.smoothed3d_kept(o, req["field"], req["component"], req["smooth"]):
             self.status.emit(f"smoothing the whole {G.field_label(o, req['field'])} cube in 3D at "
                              f"{req['smooth']:g} cells (once per field and smoothing: a few seconds)")
+        self._maybe_preview(req)
         if self._busy:
             self._pending = req             # only the latest request is served; the one in flight stops reading
             if self._inflight is not None:  # when it reads other data (going back to it lets it go on again)
@@ -1962,12 +1980,18 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
     def _rendered(self, res: dict):
         self._busy = False
         self._inflight = None
+        newer = self._pending is not None
         if self._pending is not None:
             req, self._pending = self._pending, None
             self.render_request(req)
         self._load_progress()                   # the busy line follows what is in flight now
         if self.is_zoomed():                    # asked for before a zoom landed (a field changed meanwhile): the zoom
             return                              # stays; drawn, the slice would take the zoom's geometry
+        if newer and self._previewing:          # the preview of the newer plane stays until that plane is in
+            return
+        self._previewing = False
+        if self._preview_key == self._view_key(res["request"]):
+            self._preview_key = None            # (its preview, still on its way, is not drawn over it)
         req = res["request"]
         self._plane = res["plane"]
         self._req = req
@@ -2014,6 +2038,87 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
                         + (f" (shown {fct}×{fct}-averaged)" if fct > 1 else "") + ", point evaluation")
         self._title_make = lambda units=None: head + where(units)
         self.view.title.setText(self._title_make())
+        self.changed.emit()
+
+    @staticmethod
+    def _view_key(req: dict) -> tuple:
+        """What a map request draws, for matching a preview to the map it stands in for."""
+        return (id(req.get("preview_of") or req["output"]), req["field"], req["axis"],
+                req.get("preview_index", req["index"]), req["component"], req["cmap"], req["log"], req["clip"],
+                req["smooth"], req["symmetric"], req.get("ps_gradient"), req.get("vrange"))
+
+    def _maybe_preview(self, req: dict) -> None:
+        """A map whose full plane is a long read (grids.plane_ready: a z-plane of a large grid not in memory) is drawn
+        meanwhile from the output's coarse copy (grids.preview_output), when it has one; a plain map only (no hi-res
+        slice, difference map, 3D smoothing or zoom)."""
+        self._preview_key = None
+        if (req.get("pts") or req.get("compare") is not None or (req.get("smooth3d") and req.get("smooth"))
+                or self.is_zoomed() or self._grid_shown or self._3d_shown):
+            return
+        o, grad = req["output"], req.get("ps_gradient", "stored")
+        try:
+            if G.plane_ready(o, req["field"], req["axis"], req["index"], grad):
+                return
+            c = G.preview_output(o, req["field"], grad)
+        except (OSError, ValueError, KeyError):
+            return
+        if c is None:
+            return
+        p = dict(req, output=c, index=int(req["index"]) * c.n // o.n, preview_of=o, preview_index=req["index"],
+                 arrows=False, contours=False, progress={"t0": time.monotonic()})
+        p.pop("contour_layer", None)
+        self._preview_key = self._view_key(req)
+        self._threads()
+        if self._preview_busy:
+            self._preview_next = p              # only the latest preview is drawn
+            return
+        self._preview_busy = True
+        self._to_preview.emit(p)
+
+    def _preview_next_one(self) -> None:
+        self._preview_busy = False
+        if self._preview_next is not None:
+            p, self._preview_next = self._preview_next, None
+            self._preview_busy = True
+            self._to_preview.emit(p)
+
+    def _preview_failed(self, _msg) -> None:
+        self._preview_next_one()                # (the full map's own read says what is wrong, if anything is)
+
+    def _preview_rendered(self, res: dict) -> None:
+        """A coarse preview is in: drawn while the map it stands in for is still being read (and nothing else took the
+        view meanwhile). It shows the picture only: the readout, Save and zoom wait for the full plane."""
+        self._preview_next_one()
+        req = res["request"]
+        if (self._shut or self._preview_key is None or self._preview_key != self._view_key(req)
+                or self.is_zoomed() or self._grid_shown or self._3d_shown):
+            return
+        c, o = req["output"], req["preview_of"]
+        full = dict(req, output=o, index=req["preview_index"])
+        self._previewing = True
+        self._plane = self._planes = self._arrows = None
+        self.view.canvas.setStyleSheet("")
+        self.view.canvas.marker = None
+        self.view.canvas.labels = None
+        self.view.canvas.arrows = None
+        self._set_contours(None)
+        self._set_void_canvas(None)
+        axis = int(req["axis"])
+        rest = [a for a in range(3) if a != axis]
+        lo, hi = c.lo[rest], c.lo[rest] + c.length[rest]
+        self.view.canvas.axes = {"x": (float(lo[0]), float(hi[0]), AXES[rest[0]]),
+                                 "y": (float(lo[1]), float(hi[1]), AXES[rest[1]]),
+                                 "unit": "Mpc" if c.box is not None else "cells"}
+        self.view.canvas.set_rgb(res["rgb"])
+        label = self._gradient_label(full)
+        comp = G.component_suffix(req["component"])
+        self.view.colorbar.set(req["cmap"], res["vrange"], G.colourbar_label(label, full), req["log"],
+                               classes=G.web_classes(3))
+        head = (f"<b>{label}{comp}</b> — {o.title} — ")
+        tail = f" — <i>coarse {c.n}³ preview while the full grid is read</i>"
+        self._title_make = lambda units=None: head + self._position_text(full, units) + tail
+        self.view.title.setText(self._title_make())
+        self.view.readout.setText(f"coarse {c.n}³ preview: values, Save and zoom once the full {o.n}³ plane is read")
         self.changed.emit()
 
     def render_request(self, req):
@@ -2064,6 +2169,8 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
             return
         if self.is_zoomed():                    # a slice asked for before the zoom landed: the zoom stays
             return
+        self._previewing = False
+        self._preview_key = None
         self._plane = self._arrows = None
         self.view.canvas.arrows = None
         self._set_void_canvas(None)
@@ -2159,9 +2266,11 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
             self._server.stop()
             return
         self._to_stop.emit()
-        for th in (self._slice_thread, self._server_thread, self._exact_thread):
+        for th in (self._slice_thread, self._server_thread, self._exact_thread, self._preview_thread):
+            if th is None:
+                continue
             th.quit()
             for _ in range(6):                         # up to 30 s: a thread still inside a request is never dropped
                 if th.wait(5000):
                     break
-        self._slice_thread = self._server_thread = self._exact_thread = None
+        self._slice_thread = self._server_thread = self._exact_thread = self._preview_thread = None

@@ -41,7 +41,12 @@ struct AutoTunePSPlanner : AutoTunePSInputs
             peak = std::max( peak, live + loopBytes );   // the deposit's loop, then its copies and lists are freed
             for (double const g : G) { alloc( g ); release( 2.*g ); }
             if ( faceRf > 0. )   // fx.faceS, faceN, faceP: each one's Real grid beside its words, the words then freed
-                for (double const c : { double(noVelComp), 1., 1. }) { alloc( 2.*NO_DIM*c*R ); release( 2.*NO_DIM*c*8. ); }
+                for (double const c : { double(noVelComp), 1., ps.noMassFlux ? 0. : 1. })
+                {
+                    double const slots = autoTuneFaceSlots( ps );   // (both faces per axis, or the lower ones: faceCompact)
+                    alloc( slots*c*R );
+                    release( slots*c*8. );
+                }
             if ( massFx ) { alloc( R ); release( 8. ); }
             // a face pass's stream-average divergence, made in its normalization and kept to the output (its mass
             // flux grid is in 'pre' already: autoTuneFaceOutputBytes)

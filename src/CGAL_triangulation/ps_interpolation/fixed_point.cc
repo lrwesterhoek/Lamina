@@ -156,7 +156,7 @@ static void psDepositFaces( Real const (&eulerPos)[NO_DIM+1][NO_DIM], Real const
                             size_t const *nGridL, bool const periodic, size_t const *subOrigin, size_t const *subDims,
                             long const slabLo, long const slabHi, Real const (&velGrad)[NO_DIM][noVelComp],
                             double const (&v0)[noVelComp], PSFxSink const &S, PSFxSink const &N, PSFxSink const &P,
-                            double const rhoTet, bool const atomic )
+                            double const rhoTet, bool const atomic, bool const compact )
 {
     double p[4][3], X[4][3];
     for (int v = 0; v < 4; ++v)
@@ -228,18 +228,23 @@ static void psDepositFaces( Real const (&eulerPos)[NO_DIM+1][NO_DIM], Real const
                     }
                     long cl[3];
                     cl[u] = loc[0]; cl[w] = loc[1];
-                    for (int c2 = 0; c2 < 2; ++c2)   // the cell below the plane (its UPPER face), the cell above (its LOWER)
+                    // the cell below the plane (its UPPER face), the cell above (its LOWER); compact: the cell above
+                    // alone, whose lower face the cell below reads as its upper one (Quantities::face_velocity_lo)
+                    size_t const faces = compact ? NO_DIM : 2 * NO_DIM;
+                    for (int c2 = compact ? 1 : 0; c2 < 2; ++c2)
                     {
                         cl[a] = c2 == 0 ? below : above;
                         if ( cl[a] < 0 || cl[0] < slabLo || cl[0] >= slabHi ) continue;
                         size_t const flat = ( size_t( cl[0] ) * subDims[1] + size_t( cl[1] ) ) * subDims[2] + size_t( cl[2] );
-                        size_t const slot = size_t( ( c2 == 0 ? 1 : 0 ) * NO_DIM + a );   // side 1 = upper, 0 = lower
+                        size_t const slot = compact ? size_t( a )
+                                                    : size_t( ( c2 == 0 ? 1 : 0 ) * NO_DIM + a );   // side 1 = upper, 0 = lower
                         for (size_t j = 0; j < noVelComp; ++j)
-                            psFxAdd( S, flat * ( 2 * NO_DIM * noVelComp ) + slot * noVelComp + j, F[j],
+                            psFxAdd( S, flat * ( faces * noVelComp ) + slot * noVelComp + j, F[j],
                                      FX_DROP_FACE_S, atomic );
-                        psFxAdd( N, flat * ( 2 * NO_DIM ) + slot, m[0], FX_DROP_FACE_N, atomic );
+                        psFxAdd( N, flat * faces + slot, m[0], FX_DROP_FACE_N, atomic );
                         // the mass flux: the stream's uniform density times its velocity's NORMAL component
-                        psFxAdd( P, flat * ( 2 * NO_DIM ) + slot, rhoTet * F[a], FX_DROP_FACE_P, atomic );
+                        // ('--ps-no-mass-flux': no words)
+                        if ( P.w ) psFxAdd( P, flat * faces + slot, rhoTet * F[a], FX_DROP_FACE_P, atomic );
                     }
                 } );
         }

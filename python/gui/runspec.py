@@ -133,11 +133,13 @@ _POST_FIELDS = ("divergence_a", "shear_a", "vorticity_a", "tweb_a", "vweb_a")
 _GRADIENT_BYTES = 36
 _FROM_GRADIENT = ("gradient_a", "divergence_a", "shear_a", "vorticity_a", "vweb_a")
 # ... and a PS-DTFE run that takes the face gradient (face_route_on) keeps more full-resolution grids, per cell
-# (src/quantities.h, one Real each): the face sums from the deposit to the normalization, 30 numbers (face_velocity:
-# 2 sides x 3 axes x 3 components, face_coverage 6, face_momentum 6); the two grids every face pass makes
+# (src/quantities.h, one Real each): the face sums from the deposit to the normalization, 15 numbers in a periodic box
+# (each face's sums held once, by the cell above it: face_velocity_lo 3 axes x 3 components, face_coverage_lo 3,
+# face_momentum_lo 3; the launcher's runs are periodic, run_ps_dtfe.sh '--periodic'; 30 in a box that is not, or a
+# window); the two grids every face pass makes
 # (Quantities::psFaceGradientBegin), the stream average's divergence and the mass flux divergence, written as
 # '.a_velDivStreams' and '.a_massFluxDiv' (src/input_output.cc).
-_FACE_SUM_BYTES = 30 * 4
+_FACE_SUM_BYTES = 15 * 4
 _FACE_OUTPUT_BYTES = 2 * 4
 _FACE_TWIN_BYTES = {"gradient_a": 36, "shear_a": 20, "vorticity_a": 12}
 

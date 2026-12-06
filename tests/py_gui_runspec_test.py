@@ -1771,10 +1771,11 @@ def finishing_round(tmp: Path):
         bigger = [m for lvl, m in rs.RunSpec(data_root=root, sim="Toy-64", snapshots=[1], fields=web,
                                              grid=640).problems() if "set a scratch directory" in m]
     check("the full-resolution grids are the most a run holds at once: a 512³ PS-DTFE Exact job with the default "
-          "fields and both web classes books the face sums' phase, not the face sums and the web classes together "
-          "(about 28 GB, no scratch folder asked for); a larger grid still is",
+          "fields and both web classes books the larger of the face sums' phase and the web classes' phase, not the "
+          "two together (about 27 GB, no scratch folder asked for); a larger grid still is",
           not scratch and abs(gb - rs.grids_gb(512, web, face=True)) < 1e-12
-          and abs(gb - rs.grids_gb(512, prod, face=True)) < 1e-12 and 25 < gb < 31 and len(bigger) == 1,
+          and rs.grids_gb(512, prod, face=True) < gb < rs.grids_gb(512, prod, face=True) + 512 ** 3 * 88 / 1e9
+          and 25 < gb < 31 and len(bigger) == 1,
           f"{gb:.2f} {scratch} {bigger}")
 
 
@@ -2215,7 +2216,7 @@ def _custom_snapshot(tmp, np, P):
           and abs(one(["divergence_a", "shear_a", "vorticity_a"]) - one(["divergence_a", "shear_a"]) - 12) < 1e-9
           and abs(one(["density_a", "velocity_a"]) - (8 + 16)) < 1e-9,
           f"{one(['divergence_a'])} {one(['divergence_a', 'shear_a'])} {one(['density_a', 'velocity_a'])}")
-    # a PS-DTFE run that takes the face gradient keeps more full grids per cell: the face sums (30 floats), the stream
+    # a PS-DTFE run that takes the face gradient keeps more full grids per cell: the face sums (15 floats, periodic), the stream
     # average's divergence and the mass flux divergence (2), the twin of each gradient (9), shear (5) and vorticity
     # (3) asked, and the mean velocity (3) where 'velocity_a' is not asked; nothing without a field built on the
     # gradient, nothing in 2D. A job passes it where its route is the face gradient (face_route_on).
@@ -2232,12 +2233,12 @@ def _custom_snapshot(tmp, np, P):
           "deposit's grids, or the derived fields and web classes after them (both: the outputs and twins); the "
           "Grids job books them where its route is the face gradient (Exact), not for standard DTFE, Fast, the halo "
           "release or 2D; without the face gradient every grid counts at once (as before)",
-          abs(face(prod) - (8 + 16 + 36 + max(120 + 8 + 20, 24 + 8 + 20))) < 1e-9
-          and abs(face(["divergence_a"]) - (8 + 36 + max(120 + 8 + 12, 4 + 8))) < 1e-9
-          and abs(face(every) - (8 + 12 + 36 + max(120 + 8 + 68, 52 + 8 + 68))) < 1e-9
-          and abs(face(prod + web) - face(prod)) < 1e-9 and abs(one(prod + web) - one(prod) - 88) < 1e-9
+          abs(face(prod) - (8 + 16 + 36 + max(60 + 8 + 20, 24 + 8 + 20))) < 1e-9
+          and abs(face(["divergence_a"]) - (8 + 36 + max(60 + 8 + 12, 4 + 8))) < 1e-9
+          and abs(face(every) - (8 + 12 + 36 + max(60 + 8 + 68, 52 + 8 + 68))) < 1e-9
+          and abs(face(prod + web) - (8 + 16 + 36 + max(60 + 8 + 20, 24 + 88 + 8 + 20))) < 1e-9 and abs(one(prod + web) - one(prod) - 88) < 1e-9
           and abs(face(["divergence_a", "shear_a", "vorticity_a"] + web)
-                  - (8 + 36 + max(120 + 8 + 12 + 32, 36 + 88 + 8 + 32))) < 1e-9
+                  - (8 + 36 + max(60 + 8 + 12 + 32, 36 + 88 + 8 + 32))) < 1e-9
           and face(["density_a", "velocity_a"]) == one(["density_a", "velocity_a"])
           and face(prod, dim=2) == rs.grids_gb(100, prod, dim=2) * 1e9 / 100 ** 3
           and abs(face(prod, precision="double") - 2 * face(prod)) < 1e-9

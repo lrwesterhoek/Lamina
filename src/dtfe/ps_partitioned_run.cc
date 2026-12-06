@@ -15,6 +15,10 @@ static Real psCloseOutMoments(DTFE_State &state, Quantities *uQuantities, Quanti
     for (int d = 0; d < NO_DIM; ++d)
         aQuantities->psFaceDx[d] = uQuantities->psFaceDx[d] =
             (state.options.region[2*d+1] - state.options.region[2*d]) / Real(state.options.gridSize[d]);
+    // ... the grid the compact face sums' neighbours are counted on (the merged full grid), and '--ps-no-stream-average'
+    for (int d = 0; d < NO_DIM; ++d)
+        aQuantities->psFaceDims[d] = uQuantities->psFaceDims[d] = state.options.gridSize[d];
+    aQuantities->psFaceNoStreams = uQuantities->psFaceNoStreams = state.options.psNoStreamAverage;
     uQuantities->normalizePhaseSpace( state.options.uField, weightScale );
     // (the regular part's twins: the '_a' grids only, as the writer writes them -- DTFE_setup's psStreamsTwins)
     aQuantities->normalizePhaseSpace( state.options.aField, weightScale, state.options.psStreamsTwins );

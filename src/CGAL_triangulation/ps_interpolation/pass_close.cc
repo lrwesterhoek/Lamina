@@ -16,9 +16,18 @@ static inline void psFixedToReal(PSPassCtx const &passCtx, PSGridsCtx const &gri
     for (int g = 0; g < PS_FX_CPU_N; ++g) fx.toReal( g );
     if ( fx.face )   // --face-gradient: the face sums, the same way (normalizePhaseSpace turns them into the gradient)
     {
-        psFxToReal( fx.faceS, quantities->face_velocity, totalGrid );
-        psFxToReal( fx.faceN, quantities->face_coverage, totalGrid );
-        psFxToReal( fx.faceP, quantities->face_momentum, totalGrid );
+        if ( fx.faceCompact )   // (each face once: its upper cell's lower face)
+        {
+            psFxToReal( fx.faceS, quantities->face_velocity_lo, totalGrid );
+            psFxToReal( fx.faceN, quantities->face_coverage_lo, totalGrid );
+            if ( !fx.faceP.w.empty() ) psFxToReal( fx.faceP, quantities->face_momentum_lo, totalGrid );
+        }
+        else
+        {
+            psFxToReal( fx.faceS, quantities->face_velocity, totalGrid );
+            psFxToReal( fx.faceN, quantities->face_coverage, totalGrid );
+            if ( !fx.faceP.w.empty() ) psFxToReal( fx.faceP, quantities->face_momentum, totalGrid );
+        }
     }
     if ( massFxOn )
     {
@@ -85,7 +94,7 @@ static inline void psNormalizeMoments(PSPassCtx const &passCtx, PSGridsCtx const
         {
             // --face-gradient: the mean flow's gradient from the face sums (Quantities::psFaceGradientCell), the
             // regular part's twins kept for the '_a' pass the writer writes (User_options::psStreamsTwins, DTFE_setup)
-            bool const face = !quantities->face_velocity.empty() && field.velocity_gradient;
+            bool const face = quantities->psFaceOn() && field.velocity_gradient;
             unsigned const twins = &field == &passCtx.userOptions.aField ? passCtx.userOptions.psStreamsTwins : 0u;
             if ( face ) quantities->psFaceGradientBegin( totalGrid, twins );   // (psFaceDx: set with fx.face)
             for (size_t i = 0; i < totalGrid; ++i)

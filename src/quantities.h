@@ -110,7 +110,32 @@ struct Quantities
     // ... and the momentum through each face: face_momentum[side*NO_DIM + a] = the integral of sum_s rho_s v_s,a
     // (rho/rho_bar times velocity, times area); its cell difference over the volume is the mass flux divergence
     std::vector< Pvector<Real,2*NO_DIM> >          face_momentum;
+    // ... the same sums held ONCE per face (a periodic box without '--grid-window': ps_interpolation.cc fx.faceCompact):
+    // each cell keeps only its LOWER face per axis, face_velocity_lo[i][a*3 + j], face_coverage_lo[i][a],
+    // face_momentum_lo[i][a]; its upper face is the next cell's lower face along that axis (periodic). Half the bytes of
+    // the six-face layout above, whose two copies of a face hold the same sums; exactly one of the two layouts is
+    // filled. A sub-grid of a partition holds every cell above a plane its tetrahedra cut (psSubgridBox), so no face is
+    // lost at its edge. Never written.
+    std::vector< Pvector<Real,NO_DIM*noVelComp> >  face_velocity_lo;
+    std::vector< Pvector<Real,NO_DIM> >            face_coverage_lo;
+    std::vector< Pvector<Real,NO_DIM> >            face_momentum_lo;
     Real psFaceDx[NO_DIM] = {};   // the grid spacing the gradient divides by (set before the normalization)
+    size_t psFaceDims[NO_DIM] = {};   // the compact layout's grid (the full periodic grid), for a cell's upper neighbours
+    bool psFaceNoStreams = false;     // '--ps-no-stream-average': no regular part, so no '.a_velDivStreams'
+    bool psFaceOn() const { return not face_velocity.empty() or not face_velocity_lo.empty(); }
+    // the compact layout: the cell after i along each axis, wrapped (psFaceDims, C order)
+    inline void psFaceNext(size_t const i, size_t (&nb)[NO_DIM]) const
+    {
+        size_t stride = 1, rem = i;
+        for (int a = NO_DIM - 1; a >= 0; --a)
+        {
+            size_t const n = psFaceDims[a];
+            size_t const c = rem % n;
+            rem /= n;
+            nb[a] = c + 1 < n ? i + stride : i - c * stride;
+            stride *= n;
+        }
+    }
     // --face-gradient: div(sum_s rho_s v_s) per cell, rho/rho_bar times velocity per length: by continuity -a d(1+delta)/dt
     // (the rate a region gains or loses mass), written as '.a_massFluxDiv'
     std::vector<Real>                         mass_flux_divergence;
@@ -132,36 +157,48 @@ struct Quantities
     // face sums.
     inline void psFaceGradientCell(size_t const i)
     {
-        if ( face_velocity.empty() ) return;
-        if ( not face_momentum.empty() )
+        bool const compact = not face_velocity_lo.empty();
+        if ( face_velocity.empty() and not compact ) return;
+        size_t nb[NO_DIM] = {};   // (compact: the cell whose lower face is this cell's upper face, per axis)
+        if ( compact ) psFaceNext( i, nb );
+        if ( compact ? not face_momentum_lo.empty() : not face_momentum.empty() )
         {   // the mass flux: (the momentum out through the upper faces - in through the lower) / the cell volume
             Real vol = Real(1.), flux = Real(0.);
             for (int a = 0; a < NO_DIM; ++a)
             {
                 vol *= psFaceDx[a];
-                flux += face_momentum[i][NO_DIM + a] - face_momentum[i][a];
+                flux += compact ? face_momentum_lo[nb[a]][a] - face_momentum_lo[i][a]
+                                : face_momentum[i][NO_DIM + a] - face_momentum[i][a];
             }
             mass_flux_divergence[i] = vol > Real(0.) ? flux / vol : Real(0.);
         }
         Pvector<Real,noGradComp> &g = velocity_gradient[i];
-        velocity_divergence_streams[i] = g[0] + g[NO_DIM+1] + g[2*NO_DIM+2];   // [j*NO_DIM+i]: the trace
+        if ( not velocity_divergence_streams.empty() )
+            velocity_divergence_streams[i] = g[0] + g[NO_DIM+1] + g[2*NO_DIM+2];   // [j*NO_DIM+i]: the trace
         if ( psStreamsTwinsOn ) psStreamsTwinsCell( i, g );   // (a copy: the mean flow's overwrites g below)
         for (int a = 0; a < NO_DIM; ++a)
         {
-            Real const nLo = face_coverage[i][a], nUp = face_coverage[i][NO_DIM + a];
+            Real const nLo = compact ? face_coverage_lo[i][a] : face_coverage[i][a];
+            Real const nUp = compact ? face_coverage_lo[nb[a]][a] : face_coverage[i][NO_DIM + a];
             if ( !( nLo > Real(0.) && nUp > Real(0.) ) || !( psFaceDx[a] > Real(0.) ) ) continue;
             for (size_t j = 0; j < noVelComp; ++j)
-                g[j*NO_DIM + size_t(a)] = ( face_velocity[i][size_t(NO_DIM + a)*noVelComp + j] / nUp
-                                            - face_velocity[i][size_t(a)*noVelComp + j] / nLo ) / psFaceDx[a];
+            {
+                Real const sUp = compact ? face_velocity_lo[nb[a]][size_t(a)*noVelComp + j]
+                                         : face_velocity[i][size_t(NO_DIM + a)*noVelComp + j];
+                Real const sLo = compact ? face_velocity_lo[i][size_t(a)*noVelComp + j]
+                                         : face_velocity[i][size_t(a)*noVelComp + j];
+                g[j*NO_DIM + size_t(a)] = ( sUp / nUp - sLo / nLo ) / psFaceDx[a];
+            }
         }
     }
     // before / after the cells: the regular part's divergence grid sized -- and its gradient, shear and vorticity as
     // 'twins' asks (bits 0, 1, 2: User_options::psStreamsTwins) --, the face sums released
     inline void psFaceGradientBegin(size_t const n, unsigned const twins = 0u)
     {
-        if ( face_velocity.empty() ) return;
-        velocity_divergence_streams.assign( n, Real(0.) );
-        if ( not face_momentum.empty() )
+        if ( not psFaceOn() ) return;
+        if ( not psFaceNoStreams )
+            velocity_divergence_streams.assign( n, Real(0.) );
+        if ( not face_momentum.empty() or not face_momentum_lo.empty() )
             mass_flux_divergence.assign( n, Real(0.) );
         if ( twins & 1u ) velocity_gradient_streams.assign( n, Pvector<Real,noGradComp>::zero() );
         if ( twins & 2u ) velocity_shear_streams.assign( n, Pvector<Real,noShearComp>::zero() );
@@ -173,6 +210,9 @@ struct Quantities
         std::vector< Pvector<Real,2*NO_DIM*noVelComp> >().swap( face_velocity );
         std::vector< Pvector<Real,2*NO_DIM> >().swap( face_coverage );
         std::vector< Pvector<Real,2*NO_DIM> >().swap( face_momentum );
+        std::vector< Pvector<Real,NO_DIM*noVelComp> >().swap( face_velocity_lo );
+        std::vector< Pvector<Real,NO_DIM> >().swap( face_coverage_lo );
+        std::vector< Pvector<Real,NO_DIM> >().swap( face_momentum_lo );
     }
     // BIT 1 = multi-stream volume that '.streams' does not show (a folded tetrahedron overlaps the cell while '.streams' reads
     // single-stream; exact in a periodic box). BIT 2 = the cell got MASS from a tetrahedron with no sub-sample in it
@@ -238,6 +278,9 @@ struct Quantities
         f( FieldInfo{ "face_velocity", nullptr, SIZE_AT_MERGE }, sum, &Q::face_velocity );
         f( FieldInfo{ "face_coverage", nullptr, SIZE_AT_MERGE }, sum, &Q::face_coverage );
         f( FieldInfo{ "face_momentum", nullptr, SIZE_AT_MERGE }, sum, &Q::face_momentum );
+        f( FieldInfo{ "face_velocity_lo", nullptr, SIZE_AT_MERGE }, sum, &Q::face_velocity_lo );
+        f( FieldInfo{ "face_coverage_lo", nullptr, SIZE_AT_MERGE }, sum, &Q::face_coverage_lo );
+        f( FieldInfo{ "face_momentum_lo", nullptr, SIZE_AT_MERGE }, sum, &Q::face_momentum_lo );
         f( FieldInfo{ "caustic_bits", nullptr, SIZE_PS_CAUSTICS }, orMask, &Q::caustic_bits );
         f( FieldInfo{ "hidden_streams", nullptr, SIZE_PS_ANY }, orMask, &Q::hidden_streams );
 #else

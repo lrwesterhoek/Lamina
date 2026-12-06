@@ -171,6 +171,19 @@ void interpolateGrid_phaseSpace(DT &dt,
     size_t const *nGrid = &(userOptions.gridSize[0]);
     Box boxCoordinates = userOptions.region;
 
+    // '--ps-no-stream-average' with the face gradient: the face sums alone make the gradient, so this pass deposits no
+    // per-tetrahedron gradient (the stream average's regular part): the gradient flag is off through the deposit and back
+    // on for the normalization, which then holds the face gradient in a zeroed grid (also on a throw: the guard)
+    bool const psFaceOnly = NO_DIM == 3 && userOptions.faceGradient && userOptions.psExactDeposit
+                            && userOptions.psNoStreamAverage && field.velocity_gradient;
+    struct PSGradientFlagGuard
+    {
+        Field &f;
+        bool on;
+        ~PSGradientFlagGuard() { if ( on ) f.velocity_gradient = true; }
+    } const psGradientFlagGuard{ field, psFaceOnly };
+    if ( psFaceOnly ) field.velocity_gradient = false;
+
     // the phase split of this pass (psPhaseTotalUs above): lap(k) books the time since the last lap to phase k
     double phaseSec[PS_PH_N] = { 0. };
     auto phaseMark = std::chrono::steady_clock::now();
@@ -418,9 +431,19 @@ void interpolateGrid_phaseSpace(DT &dt,
     // the moment grids' fixed-point state: allocation, units, bounds and the conversion of grid g (PSFxState)
     PSFxState fx{ fxg, fxSel, userOptions, quantities, field, totalGrid, massWeight, exactMult, dispWeight, releasedMult,
                   dispVel, needVelValues || field.velocity_gradient, fxScalSel, fxSGradSel, cellVolume };
-    fx.face = userOptions.faceGradient && psExact && field.velocity_gradient && NO_DIM == 3;
+    fx.face = userOptions.faceGradient && psExact && ( field.velocity_gradient || psFaceOnly ) && NO_DIM == 3;
+    // each face's sums once (Quantities::face_velocity_lo) where every face has a cell above it in this pass's grid: a
+    // periodic box without '--grid-window' (a partition's sub-grid holds the cell above every plane its tetrahedra cut)
+    fx.faceCompact = fx.face && userOptions.periodic && !windowMode;
+    fx.faceMomentum = !userOptions.psNoMassFlux;
     fx.gridDx = dx;
     for (int d = 0; d < NO_DIM; ++d) quantities->psFaceDx[d] = dx[d];   // (the face gradient's spacing: normalization)
+    for (int d = 0; d < NO_DIM; ++d) quantities->psFaceDims[d] = nGrid[d];   // (the compact layout's neighbours)
+    quantities->psFaceNoStreams = psFaceOnly;
+    if ( fx.faceCompact && !deferNorm )   // (normalized here: this grid must be the whole periodic grid)
+        for (int d = 0; d < NO_DIM; ++d)
+            if ( subDims[d] != nGrid[d] || subOrigin[d] != 0 )
+                throwError( "PS-DTFE: the compact face sums need the whole grid in a one-domain pass." );
 
     // Reusable per-tet scratch of the mass-conserving deposit: flat grid index and Eulerian offset of every in-simplex sample.
     std::vector<size_t> insideFlat;
@@ -887,7 +910,7 @@ void interpolateGrid_phaseSpace(DT &dt,
                     double const vTet = double(geo.cellAbsDet) / double(factorial(NO_DIM));
                     double const rhoTet = ( vTet > 0. && avgDensityL > 0. ) ? double(tetMass) / ( vTet * avgDensityL ) : 0.;
                     psDepositFaces( geo.eulerPos, boxL, dxL, nGridL, periodicL, subOriginL, subDimsL, slabLoL, slabHiL,
-                                    faceGrad, v0, faceSL, faceNL, facePL, rhoTet, massFxAtomicL );
+                                    faceGrad, v0, faceSL, faceNL, facePL, rhoTet, massFxAtomicL, fx.faceCompact );
                 }
     #endif
                 continue;
@@ -1063,7 +1086,7 @@ void interpolateGrid_phaseSpace(DT &dt,
                     double const vTet = double(geo.cellAbsDet) / double(factorial(NO_DIM));
                     double const rhoTet = ( vTet > 0. && avgDensityL > 0. ) ? double(tetMass) / ( vTet * avgDensityL ) : 0.;
                     psDepositFaces( geo.eulerPos, boxL, dxL, nGridL, periodicL, subOriginL, subDimsL, slabLoL, slabHiL,
-                                    velGrad, v0, faceSL, faceNL, facePL, rhoTet, massFxAtomicL );
+                                    velGrad, v0, faceSL, faceNL, facePL, rhoTet, massFxAtomicL, fx.faceCompact );
                 }
     #endif
 
@@ -1686,6 +1709,14 @@ void interpolateGrid_phaseSpace(DT &dt,
         dtfeReleaseTessellationMemory();
     }
 
+    // ('--ps-no-stream-average': the gradient flag back on, and a pass normalized here gets the zeroed gradient grid the face
+    // gradient is written into; a partition's sub-grid hands none on, its merge target is pre-sized)
+    if ( psFaceOnly )
+    {
+        field.velocity_gradient = true;
+        if ( !deferNorm && quantities->velocity_gradient.size() != totalGrid )
+            quantities->velocity_gradient.assign( totalGrid, Pvector<Real,noGradComp>::zero() );
+    }
     psFixedToReal( passCtx, gridsCtx, fx );
 
     psPassMessages( passCtx, nDegenerateInverse, nReleased );

@@ -5846,9 +5846,12 @@ def contours_gui():
 
     try:
         x.refresh_outputs()
+        check("Explore opens a 3D output on an x-plane (one block of each grid file; a z-plane is a pass over it all)",
+              x.axis.currentIndex() == 0 and x._req is not None and x._req["axis"] == 0, x.axis.currentIndex())
+        x.axis.setCurrentIndex(2)               # (this section's places are worked out on a z-plane)
         x.snap_combo.setCurrentIndex(x.snap_combo.findData(99))
         x.index.setValue(32)
-        shown(lambda: x._req["index"] == 32 and x.current.snap == 99)
+        shown(lambda: x._req["index"] == 32 and x._req["axis"] == 2 and x.current.snap == 99)
         form = x._out_form_map
         rows_ = [(form.itemAt(r_, QFormLayout.LabelRole), form.itemAt(r_, QFormLayout.FieldRole))
                  for r_ in range(form.rowCount())]
@@ -6332,6 +6335,107 @@ def contours_gui():
         x.shutdown()
 
 
+
+def coarse_preview_gui():
+    """The coarse copies (python/tools/coarse_grids.py): written as block means and vouched for while the full grids
+    are unchanged; a z-plane whose full read is long is drawn at once from one, marked as a preview, then replaced by
+    the full plane -- also when another plane is asked for before the first full read is done; the 3D view averages a
+    copy where that gives the same cells."""
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError as e:
+        print(f"SKIP (coarse preview): PySide6 is not importable ({e})")
+        return
+    import importlib.util
+    import explore as E
+    import runspec as rs
+    import volume3d as V3
+    from dtfelib import io as IO
+    print("coarse preview (window)")
+    spec = importlib.util.spec_from_file_location("coarse_grids", ROOT / "python" / "tools" / "coarse_grids.py")
+    CG = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(CG)
+    qa = QApplication.instance() or QApplication([])
+    data = TMP / "coarse data"
+    snap = make_snapdir(data, 99, 0.0, 31)
+    root = snap / "ps_output"
+    line = CG.write_output(root, (32, 16), False)
+    full = np.fromfile(str(root) + ".a_den", np.float32).reshape(N, N, N)
+    c32 = np.fromfile(snap / "coarse32" / "ps_output.a_den", np.float32).reshape(32, 32, 32)
+    want = full.astype(np.float64).reshape(32, 2, 32, 2, 32, 2).mean(axis=(1, 3, 5))
+    check("coarse_grids: every grid at each level (32^3 and 16^3 of a 64^3 output) as the block means, a stamp per "
+          "level vouching for them; a second call finds them up to date",
+          "3 grids at 32^3, 16^3" in line and float(np.abs(c32 - want).max()) < 1e-6
+          and sorted(IO.coarse_files(root, 32)) == ["a_den", "a_streams", "a_vel"]
+          and "up to date" in CG.write_output(root, (32, 16), False), line)
+    levels, min_bytes, real_read = G.COARSE_LEVELS, G.PREVIEW_MIN_BYTES, G.read_grid
+    G.COARSE_LEVELS, G.PREVIEW_MIN_BYTES = (32, 16), 0
+
+    def slow_read(path, dtype, shape):          # a full grid's read takes a while (a large file on an external disk)
+        if "coarse" not in Path(path).parent.name:
+            time.sleep(1.5)
+        return real_read(path, dtype, shape)
+    view = E.ExploreView()
+    x = E.ExploreControls(view, lambda: str(data), lambda: [])
+    view.resize(800, 700)
+    view.show()
+    real_procs = rs.dtfe_processes
+    rs.dtfe_processes = lambda max_age=2.0: {"runs": [], "servers": []}
+    try:
+        x.refresh_outputs()
+        wait_for(qa, lambda: not x._busy and x._plane is not None, 30)
+        o = x.current
+        check("... the GUI takes the copies as outputs of their own: the same box, the copies vouched for",
+              G.coarse_output(o, 32) is not None and G.coarse_output(o, 32).n == 32
+              and sorted(G.coarse_output(o, 16).files) == ["density", "streams", "velocity"]
+              and np.allclose(G.coarse_output(o, 32).length, o.length))
+        G.drop_cubes()
+        G.read_grid = slow_read
+        x.axis.setCurrentIndex(2)
+        x.index.setValue(20)
+        seen = wait_for(qa, lambda: x._previewing, 5)
+        title = view.title.text()
+        check("a z-plane whose full grid is not in memory: drawn at once from the 32^3 copy, said in the title; no "
+              "values, Save or zoom from it",
+              seen and x._busy and "coarse 32³ preview" in title and x._plane is None and not x.can_save()
+              and "z = 20.50" in title, title)
+        x.index.setValue(40)                    # another plane before the first full read is done
+        seen2 = wait_for(qa, lambda: x._previewing and "z = 40.50" in view.title.text(), 5)
+        done = wait_for(qa, lambda: not x._busy and x._pending is None and not x._previewing
+                        and x._plane is not None, 30)
+        spin(qa, 100)
+        title = view.title.text()
+        check("... another plane asked for meanwhile: its preview at once, kept until its own full plane is in (the "
+              "first plane's full read does not replace it), then the full 64^3 plane",
+              seen2 and done and x._req["index"] == 40 and x._plane.shape == (N, N) and "preview" not in title
+              and "z = 40.50" in title and x.can_save(), title)
+        G.read_grid = real_read
+        x.index.setValue(41)                    # the grid is in memory now: no preview
+        wait_for(qa, lambda: not x._busy and x._pending is None and x._req["index"] == 41, 10)
+        check("... a plane of a grid in memory: no preview", not x._previewing and x._preview_key is None)
+        lo, hi = o.lo, o.lo + o.length
+        c = V3.coarse_for_volume(o, "density", lo, hi, 16)
+        a = V3.average_window(o, "density", "value", lo, hi, 16)
+        G.COARSE_LEVELS = ()
+        V3.drop_volumes()
+        b = V3.average_window(o, "density", "value", lo, hi, 16)
+        G.COARSE_LEVELS = (32, 16)
+        check("the 3D view averages the 16^3 copy for a 16-cell view of the box (the same cells as from the full "
+              "grid), not for a window off the copy's cells or a class grid",
+              c is not None and c.n == 16 and float(np.abs(a["values"] - b["values"]).max()) < 1e-5
+              and a["cells"] == b["cells"] == (N, N, N)
+              and V3.coarse_for_volume(o, "density", lo + 1.0, hi, 16) is None
+              and V3.coarse_for_volume(o, "density", lo, hi, 64) is None)
+        os.utime(str(root) + ".a_den", ns=(time.time_ns(), time.time_ns()))
+        check("a full grid written again: its copies are no longer vouched for (the others are)",
+              "a_den" not in IO.coarse_files(root, 32) and "a_vel" in IO.coarse_files(root, 32)
+              and (G.coarse_output(o, 32) is None or "density" not in G.coarse_output(o, 32).files))
+    finally:
+        G.read_grid = real_read
+        G.COARSE_LEVELS, G.PREVIEW_MIN_BYTES = levels, min_bytes
+        rs.dtfe_processes = real_procs
+        x.shutdown()
+
 def fields_units_pure():
     """Units, class maps, component names and the extra grids (no window but the colour bar)."""
     print("fields: units, classes, components")
@@ -6542,6 +6646,7 @@ def main():
         save_settings()
         contours_gui()
         contours_3d_gui()
+        coarse_preview_gui()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
     print(f"\nRESULT: {len(PASS)} passed, {len(FAIL)} failed")

@@ -201,7 +201,7 @@ void Quantities::normalizePhaseSpace(Field const &field, Real const weightFromDe
     if ( haveVel and this->velocity.empty() )
         return;   // no weighted moments were accumulated (e.g. density-only field selection)
     // --face-gradient: the gradient of the mean flow from the face sums (psFaceGradientCell), with the volume weights
-    bool const face = not this->face_velocity.empty() and field.velocity_gradient;
+    bool const face = psFaceOn() and field.velocity_gradient;
     if ( face ) psFaceGradientBegin( n, streamsTwins );
     // every cell on its own (the same arithmetic per cell): split over the free cores (thread_count.h poolRanges)
     poolRanges( n, size_t(1) << 16, CorePool::total(), [&](size_t const lo, size_t const hi)

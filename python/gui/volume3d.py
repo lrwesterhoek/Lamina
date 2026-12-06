@@ -188,11 +188,43 @@ def need_bytes(shape) -> float:
     return BYTES_PER_CELL * float(np.prod(shape))
 
 
+def coarse_for_volume(o, name: str, lo, hi, detail: int):
+    """The coarse copy (grids.coarse_output) whose cells give the same averaged cube as the full grid for the window
+    lo..hi at 'detail', or None: a scalar field the copies hold as block means (not a curl, a class or a flag), the
+    window on whole blocks of the copy, and as many averaged cells a side from it as from the full grid. The coarsest
+    such level: the fewest bytes read."""
+    ff = getattr(o, "files", {}).get(name)
+    if ff is None or o.dim != 3 or ff.ncomp != 1 or name in G.CURL_FIELDS or name == "caustic" \
+            or isinstance(o, G.CoarseOutputSet):
+        return None
+    from dtfelib.io import coarse_mode
+    if coarse_mode(ff.path.name[len(o.prefix) + 1:]) != "mean":
+        return None
+    n = int(o.n)
+    idx, _wlo, _whi = V.cell_window(lo, hi, o.lo, o.length / n, n)
+    edges = [block_edges(len(i), detail) for i in idx]
+    for level in sorted(G.COARSE_LEVELS):
+        c = G.coarse_output(o, level)
+        if c is None or name not in c.files:
+            continue
+        f = n // level
+        cidx, _clo, _chi = V.cell_window(lo, hi, c.lo, c.length / level, level)
+        if all(len(idx[a]) == f * len(cidx[a]) and int(idx[a][0]) == f * int(cidx[a][0])
+               and np.array_equal(f * block_edges(len(cidx[a]), detail), edges[a]) for a in range(3)):
+            return c
+    return None
+
+
 def average_window(o, name: str, component: str, lo, hi, detail: int = DEFAULT_DETAIL, progress: dict | None = None
                    ) -> dict:
     """The field over the window lo..hi (Mpc, periodic: cell_window's cells), block-averaged to at most 'detail' cells
     a side: {'values': float32 (m0, m1, m2), 'lo', 'hi' (the window snapped to whole cells, Mpc), 'cells' (its fine
     cells a side), 'key'}."""
+    c = coarse_for_volume(o, name, lo, hi, detail)
+    if c is not None:                       # the same averaged cells from the coarse copy: a fraction of the bytes
+        res = average_window(c, name, component, lo, hi, detail, progress)
+        cells = tuple(len(i) for i in V.cell_window(lo, hi, o.lo, o.length / int(o.n), int(o.n))[0])
+        return dict(res, cells=cells)
     n = int(o.n)
     cell = o.length / n
     idx, wlo, whi = V.cell_window(lo, hi, o.lo, cell, n)
