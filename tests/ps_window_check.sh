@@ -171,6 +171,68 @@ for f in den vel velDisp streams hidden_streams caustic; do
     cmp -s "$TMP/vm_nocache.$f" "$TMP/vm_cached.$f" || { echo "  FAIL .$f differs with vertex masses + volume weights when partitions are skipped"; exit 1; }
 done
 echo "  PASS with --ps-vertex-mass: $(skipped "$TMP/vm_cached.log") skipped, identical grids"
+# DTFE_CACHED_PARTITION_GB: a run whose partitions all come from the cache books at most that much per partition in flight
+# in the memory gate (the tuner's lane is a build's). The free memory pinned just above the headroom: the small booking
+# admits every partition (no wait), a larger one leaves the tuner's, a run that reads the snapshot ignores it; same bytes
+GATE=(--grid $G --periodic --mpc-unit 1 --field density velocity --ps-caustics --per-tet-gradient --exact "${PART[@]}" "${WA[@]}"
+      --max-concurrent 2 --verbose 2)
+run "$TMP/gate_tuner" env DTFE_FREE_GB=4.02 "$PS_BIN" "$SNAP" "$TMP/gate_tuner" "${GATE[@]}" --tessellation-cache "$CACHE"
+run "$TMP/gate_small" env DTFE_FREE_GB=4.02 DTFE_CACHED_PARTITION_GB=0.005 "$PS_BIN" "$SNAP" "$TMP/gate_small" "${GATE[@]}" --tessellation-cache "$CACHE"
+run "$TMP/gate_large" env DTFE_FREE_GB=4.02 DTFE_CACHED_PARTITION_GB=1000 "$PS_BIN" "$SNAP" "$TMP/gate_large" "${GATE[@]}" --tessellation-cache "$CACHE"
+run "$TMP/gate_read"  env DTFE_FREE_GB=4.02 DTFE_CACHED_PARTITION_GB=0.005 "$PS_BIN" "$SNAP" "$TMP/gate_read" "${GATE[@]}"
+gw() { grep -c "PS-DTFE memory gate: partition [0-9]* waits" "$1"; }
+grep -q "memory gate: 0.005 GB per cached partition in flight" "$TMP/gate_small.log" && [ "$(gw "$TMP/gate_small.log")" = 0 ] \
+    && echo "  PASS DTFE_CACHED_PARTITION_GB=0.005: the gate books it for the cached partitions and none waits (tuner's booking: $(gw "$TMP/gate_tuner.log") waits)" \
+    || { echo "  FAIL DTFE_CACHED_PARTITION_GB=0.005 (see $TMP/gate_small.log)"; exit 1; }
+if grep -q "per cached partition in flight" "$TMP/gate_large.log" "$TMP/gate_read.log" "$TMP/gate_tuner.log"; then
+    echo "  FAIL DTFE_CACHED_PARTITION_GB raised the booking, applied to a run that read the snapshot, or showed unset"; exit 1
+fi
+echo "  PASS ... a larger value keeps the tuner's booking, and a run that reads the snapshot keeps it too"
+for f in den vel streams caustic; do
+    for r in gate_small gate_large gate_read; do
+        cmp -s "$TMP/gate_tuner.$f" "$TMP/$r.$f" || { echo "  FAIL .$f differs between gate_tuner and $r"; exit 1; }
+    done
+done
+echo "  PASS ... with identical grids"
+# The GPU split (GPU builds): the extraction walk on 4 threads makes the 1 thread's records (DTFE_DEBUG_WALK compares them byte
+# for byte) and grids; '--gpu-share live' gives the free device each partition and logs the 'list:' value that replays it byte
+# for byte; a live run killed after 2 partitions resumes with the checkpoint's live split
+if [ $GPU = 1 ]; then
+    SPLIT=(--grid $G --periodic --mpc-unit 1 --field density velocity --ps-caustics --per-tet-gradient --exact "${PART[@]}" "${WA[@]}"
+           --gpu --run-mode performance)
+    run "$TMP/walk1" env DTFE_WALK_THREADS=1 "$PS_BIN" "$SNAP" "$TMP/walk1" "${SPLIT[@]}" --max-concurrent 2 --gpu-share 1 --ps-vertex-mass
+    run "$TMP/walk4" env DTFE_WALK_THREADS=4 DTFE_DEBUG_WALK=1 "$PS_BIN" "$SNAP" "$TMP/walk4" "${SPLIT[@]}" --max-concurrent 2 --gpu-share 1 --ps-vertex-mass
+    grep -q "using the CPU deposit\|deposit unavailable" "$TMP/walk4.log" && { echo "  FAIL the walk check fell back to the CPU"; exit 1; }
+    nw=$(grep -c "DTFE_DEBUG_WALK:" "$TMP/walk4.log"); nwb=$(grep "DTFE_DEBUG_WALK:" "$TMP/walk4.log" | grep -vc ": 0 of 8")
+    [ "$nw" -ge 1 ] && [ "$nwb" = 0 ] && echo "  PASS the extraction walk on 4 threads makes the 1 thread's records ($nw partition passes checked)" \
+        || { echo "  FAIL the threaded walk's records ($nw checks, $nwb differ; see $TMP/walk4.log)"; exit 1; }
+    for f in den vel streams caustic; do
+        cmp -s "$TMP/walk1.$f" "$TMP/walk4.$f" || { echo "  FAIL .$f differs between the walk on 1 and on 4 threads"; exit 1; }
+    done
+    echo "  PASS ... with identical grids"
+    run "$TMP/live" "$PS_BIN" "$SNAP" "$TMP/live" "${SPLIT[@]}" --max-concurrent 3 --gpu-share live
+    L=$(sed $'s/\x1b\[[0-9;]*m//g' "$TMP/live.log" | sed -n "s/.*'--gpu-share \(list:[0-9,]*\)' replays it.*/\1/p" | head -1)
+    grep -q "partition deposit seconds" "$TMP/live.log" && [ -n "$L" ] \
+        && echo "  PASS the live split ran and logged its split ($L) and each partition's deposit seconds" \
+        || { echo "  FAIL the live run did not log its split (see $TMP/live.log)"; exit 1; }
+    run "$TMP/replay" "$PS_BIN" "$SNAP" "$TMP/replay" "${SPLIT[@]}" --max-concurrent 3 --gpu-share "$L"
+    for f in den vel streams caustic; do
+        cmp -s "$TMP/live.$f" "$TMP/replay.$f" || { echo "  FAIL .$f: '--gpu-share $L' did not replay the live run"; exit 1; }
+    done
+    echo "  PASS '--gpu-share $L' replays the live run byte for byte"
+    rm -rf "$TMP"/liveres.*
+    { env OMP_NUM_THREADS=2 DTFE_TEST_EXIT_AFTER_PARTITIONS=2 "$PS_BIN" "$SNAP" "$TMP/liveres" "${SPLIT[@]}" --max-concurrent 2 \
+        --gpu-share live > "$TMP/liveres_killed.log" 2>&1; } 2>/dev/null
+    run "$TMP/liveres" env OMP_NUM_THREADS=2 "$PS_BIN" "$SNAP" "$TMP/liveres" "${SPLIT[@]}" --max-concurrent 2 --resume
+    grep -q "the GPU split (live) is the checkpoint's" "$TMP/liveres.log" && grep -q -- "--resume: 2 of " "$TMP/liveres.log" \
+        && [ ! -e "$TMP/liveres.runlog.checkpoint" ] \
+        && echo "  PASS a live run killed after 2 partitions resumes with the checkpoint's live split" \
+        || { echo "  FAIL the live resume (see $TMP/liveres.log)"; exit 1; }
+    "$PS_BIN" "$SNAP" "$TMP/badlist" "${SPLIT[@]}" --gpu-share list:1,,2 > "$TMP/badlist.log" 2>&1 \
+        && { echo "  FAIL '--gpu-share list:1,,2' was accepted"; exit 1; }
+    grep -q "Unknown value 'list:1,,2'" "$TMP/badlist.log" && echo "  PASS a malformed 'list:' value is refused with the reason" \
+        || { echo "  FAIL the malformed list's message (see $TMP/badlist.log)"; exit 1; }
+fi
 # the globals record without the tessellations: the run starts without the particles, finds the needed
 # partitions missing, reads them after all and rebuilds those partitions -- the same bytes
 LATE="$CACHE_ROOT/late"; mkdir -p "$LATE"; cp "$CACHE"/globals_*.txt "$CACHE"/*.occ "$LATE"/
@@ -201,6 +263,41 @@ grep -q "could not be read back" "$TMP/bad.log" && echo "  PASS a damaged cached
 run "$TMP/wide" "$PS_BIN" "$SNAP" "$TMP/wide" --grid $G "${BASE[@]}" --subsamples 2 "${PART[@]}" --tessellation-cache "$CACHE" \
     --grid-window 0 100 0 100 33.0 67.0
 [ "$(skipped "$TMP/wide.log")" = 0 ] && echo "  PASS a window across the box skips no partition" || { echo "  FAIL the wide window skipped $(skipped "$TMP/wide.log")"; exit 1; }
+# a partition's grid is cropped to the part of the window its occupancy map reaches (psOccupancyWindowCrop): a stack-shaped
+# window (the whole plane, three cells deep) over 4x4x4 cached partitions, and a seam window: the same bytes as the whole
+# window (DTFE_WINDOW_CROP=0), every tet reaching the window inside the crop (DTFE_DEBUG_WINDOW_CROP's own walk)
+echo ">> each partition's grid cropped to its occupancy footprint in the window: the same bytes as the whole window"
+CACHE4="$CACHE_ROOT/p444"; mkdir -p "$CACHE4"
+P4=(--partition 4 4 4)
+cropped() { sed $'s/\x1b\[[0-9;]*m//g' "$1" | sed -n 's/.*--grid-window: \([0-9]*\) of \([0-9]*\) partitions cropped.*; \([0-9.]*\)% of the window.*/\1 of \2, \3%/p' | head -1; }
+run "$TMP/crop_build" "$PS_BIN" "$SNAP" "$TMP/crop_build" --grid $G "${BASE[@]}" --exact "${P4[@]}" --tessellation-cache "$CACHE4" \
+    --grid-window 0 100 0 100 46.875 51.5625
+CROPDEV=(cpu); [ $GPU = 1 ] && CROPDEV=(cpu gpu)
+for dev in "${CROPDEV[@]}"; do
+    D=(); [ $dev = gpu ] && D=(--gpu)
+    for v in "exact_stack:--exact:0 100 0 100 46.875 51.5625" "sampled_stack:--subsamples 2:0 100 0 100 46.875 51.5625" \
+             "exact_seam:--exact --ps-vertex-mass:87.5 112.5 62.5 81.25 46.875 48.4375" \
+             "sampled_wrap:--subsamples 2 --ps-halo-release 2:87.5 112.5 0 100 90 110"; do
+        IFS=: read -r tag opts box <<< "$v"; read -r -a O <<< "$opts"; read -r -a WC <<< "$box"
+        t="crop_${tag}_$dev"
+        run "$TMP/${t}_on"  env DTFE_DEBUG_WINDOW_CROP=1 "$PS_BIN" "$SNAP" "$TMP/${t}_on" --grid $G "${BASE[@]}" "${O[@]}" "${P4[@]}" \
+            --tessellation-cache "$CACHE4" --grid-window "${WC[@]}" ${D[@]+"${D[@]}"}
+        run "$TMP/${t}_off" env DTFE_WINDOW_CROP=0 "$PS_BIN" "$SNAP" "$TMP/${t}_off" --grid $G "${BASE[@]}" "${O[@]}" "${P4[@]}" \
+            --tessellation-cache "$CACHE4" --grid-window "${WC[@]}" ${D[@]+"${D[@]}"}
+        [ $dev = gpu ] && grep -q "using the CPU deposit\|deposit unavailable" "$TMP/${t}_on.log" && { echo "FAIL: the GPU crop run fell back to the CPU"; exit 1; }
+        c=$(cropped "$TMP/${t}_on.log")
+        nchk=$(grep -ac "DTFE_DEBUG_WINDOW_CROP: crop" "$TMP/${t}_on.log"); nbad=$(grep -a "DTFE_DEBUG_WINDOW_CROP: crop" "$TMP/${t}_on.log" | grep -vc " 0 of them outside")
+        [ -n "$c" ] && [ "${c%% *}" -gt 0 ] && [ "$nchk" -gt 0 ] && [ "$nbad" = 0 ] \
+            || { echo "  FAIL $tag ($dev): crops '$c', $nchk self-checks, $nbad with tets outside the crop (see $TMP/${t}_on.log)"; exit 1; }
+        nf=0
+        for f in den vel velDisp velDispTensor velGrad streams hidden_streams caustic causticClass tetTouch; do
+            [ -e "$TMP/${t}_off.$f" ] || continue
+            nf=$((nf + 1))
+            cmp -s "$TMP/${t}_off.$f" "$TMP/${t}_on.$f" || { echo "  FAIL $tag ($dev): .$f differs between the cropped and the whole-window run"; exit 1; }
+        done
+        echo "  PASS $tag ($dev): $c of the window's cells, $nchk self-checks clean, $nf grids identical bytes to the whole window"
+    done
+done
 echo ">> the auto-tuner sizes a window run by its window: a 65536x65536x64 virtual grid, one 128^2 window"
 run "$TMP/huge" "$PS_BIN" "$SNAP" "$TMP/huge" --grid 65536 65536 64 "${BASE[@]}" --exact "${PART[@]}" \
     --grid-window 50 50.1953125 50 50.1953125 50 51.5625

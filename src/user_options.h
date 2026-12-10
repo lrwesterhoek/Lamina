@@ -27,6 +27,7 @@
 #ifndef USER_OPTIONS_HEADER
 #define USER_OPTIONS_HEADER
 
+#include <algorithm>
 #include <string>
 #include <vector>
 #include <cstdlib>
@@ -40,6 +41,28 @@ namespace po = boost::program_options;
 #include "box.h"
 #include "message.h"
 #include "run_mode.h"
+
+// '--gpu-share list:I,J,...' (and a checkpoint key's 'gpu-share=list:' line): the comma-separated partition indices after
+// 'list:', sorted and without repeats; false for anything else than non-negative integers (an empty list is valid: no
+// partition on the GPU)
+inline bool psParseGpuList(std::string const &body, std::vector<int> &out)
+{
+    out.clear();
+    size_t at = 0;
+    while ( at < body.size() )
+    {
+        size_t const comma = body.find( ',', at );
+        std::string const tok = body.substr( at, comma == std::string::npos ? std::string::npos : comma - at );
+        if ( tok.empty() or tok.size() > 9 or tok.find_first_not_of( "0123456789" ) != std::string::npos ) return false;
+        out.push_back( std::atoi( tok.c_str() ) );
+        if ( comma == std::string::npos ) break;
+        at = comma + 1;
+        if ( at == body.size() ) return false;   // (a trailing comma)
+    }
+    std::sort( out.begin(), out.end() );
+    out.erase( std::unique( out.begin(), out.end() ), out.end() );
+    return true;
+}
 #include "fixed_units.h"
 
 
@@ -134,6 +157,12 @@ struct User_options
     size_t psWindowLo[NO_DIM];         // its cell range in the full grid, set by computePsWindow() once the box is final
     size_t psWindowDims[NO_DIM];
     void   computePsWindow();          // from psWindow, the grid box (region/boxCoordinates) and gridSize
+    // A partition's crop of the window (ps_partitioned_run.cc, from its occupancy map: psOccupancyWindowCrop): its sub-grid
+    // is this box of the full grid, inside the window (it may wrap a periodic axis), in place of the whole window. Off: the
+    // window. Set on a partition's own options only; the run's window (psWindowLo/Dims) is unchanged.
+    bool   psWindowCropOn;
+    size_t psWindowCropLo[NO_DIM];
+    size_t psWindowCropDims[NO_DIM];
     // (both binaries compile the setup that reads them; only PS-DTFE sets them)
     // ps_globals_record.h: a --grid-window run that started WITHOUT reading its particles (their globals come
     // from the record in the tessellation cache); they are read late if a needed partition is not cached
@@ -200,6 +229,9 @@ struct User_options
     std::string psGpuShareText;    // --gpu-share's value as typed ('0.6', 'auto', 'mixed'; 'auto' without the option), for the run log
     long   psGpuShareMille;        // the RESOLVED share, per mille (DTFE.cpp psResolveGpuShare, before the auto-tuner): the partitions of a partitioned '--gpu' exact run that deposit on the GPU, the others on the CPU
     std::string psGpuShareSource;  // why the share is what it is (psResolveGpuShare): '--gpu-share 0.6', '--gpu-share auto: ...', '--gpu-share mixed: ...', '--resume: the checkpoint's'
+    bool   psGpuLive;              // --gpu-share live (resolved): the partition loop gives a partition the GPU while fewer than DTFE_GPU_SLOTS (2) are on it, else the CPU -- timing decides, so a rerun's grids differ at float rounding; psGpuShareMille then holds the mixed model's share, which the plan books
+    bool   psGpuListSet;           // --gpu-share list:I,J,... (resolved): exactly the partitions in psGpuList deposit on the GPU (a live run prints the list that replays it); psGpuShareMille as for live
+    std::vector<int> psGpuList;    // ... those partition indices, sorted, without repeats
     
     
     bool   paddingOn;     // true if a padding value is set

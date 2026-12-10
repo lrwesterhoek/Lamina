@@ -78,6 +78,8 @@ User_options::User_options()
     regionMpcOn = false;
     psWindowOn = false;
     for (int d = 0; d < NO_DIM; ++d) { psWindowLo[d] = 0; psWindowDims[d] = 0; }
+    psWindowCropOn = false;
+    for (int d = 0; d < NO_DIM; ++d) { psWindowCropLo[d] = 0; psWindowCropDims[d] = 0; }
     
     partitionOn = false;
     partitionGiven = false;
@@ -98,6 +100,8 @@ User_options::User_options()
     psGpuShareText = "auto";
     psGpuShareMille = 1000;   // resolved by DTFE.cpp psResolveGpuShare before the auto-tuner
     psGpuShareSource = "";
+    psGpuLive = false;        // --gpu-share live / list:... (resolved by psResolveGpuShare)
+    psGpuListSet = false;
 
     paddingOn = false;
     paddingMpcOn = false;
@@ -483,7 +487,7 @@ void User_options::addOptions(po::options_description &allOptions,
             ("no-padding-test", "do not test for the efficiency of the padding when computing the Delaunay tessellation. The default is to use dummy particles positioned at the boundary of the extended padded box to test if the Delaunay tessellation fully covers the region of interest (i.e. the unpadded box).")
 #endif
 #ifdef PHASE_SPACE
-            ("gpu-share", po::value<std::string>(), "PS-DTFE, a partitioned GPU run's exact deposit: the share of the partitions deposited on the GPU, the others on the free CPU cores at the same time (chosen by partition index alone, so a rerun repeats it). auto, the default: the run mode's share (performance from its thread count; gentle and balanced 1). mixed: that model in every run mode, from the mode's threads. A fraction from 0 to 1: that share (1: every partition on the GPU). A mixed run's grids differ from an all-GPU or all-CPU run at ~1e-6 of their rms, and the mass stays exact. The resolved share is in the checkpoint key; '--resume' with auto or mixed keeps the checkpoint's. It is ignored, with a note for a number, on a run on the CPU, for the sampled deposit, in a CPU-only build and for one domain.")
+            ("gpu-share", po::value<std::string>(), "PS-DTFE, a partitioned GPU run's exact deposit: the share of the partitions deposited on the GPU, the others on the free CPU cores at the same time (chosen by partition index alone, so a rerun repeats it). auto, the default: the run mode's share (performance from its thread count; gentle and balanced 1). mixed: that model in every run mode, from the mode's threads. A fraction from 0 to 1: that share (1: every partition on the GPU). A mixed run's grids differ from an all-GPU or all-CPU run at ~1e-6 of their rms, and the mass stays exact. The resolved share is in the checkpoint key; '--resume' with auto or mixed keeps the checkpoint's. live: no rule set beforehand -- a partition starts its deposit on the GPU while fewer than DTFE_GPU_SLOTS of them (2 by default: one prepares its records while the other is on the device) are on it, else on the CPU, so both stay busy whatever the partitions cost; the split follows the timing, so a rerun's grids differ from it at ~1e-6 of their rms (the mass stays exact), and the run log prints the split as a 'list:' value that replays it byte for byte. list:I,J,...: exactly these partition indices (0-based, comma-separated) deposit on the GPU, the others on the CPU. Every mixed, live and listed run logs each partition's device and deposit seconds ('partition deposit seconds'). It is ignored, with a note for a number, on a run on the CPU, for the sampled deposit, in a CPU-only build and for one domain.")
             ("ps-lagrangian-padding", po::value<Real>(&(this->psLagPadding)), "PS-DTFE only, '--partition' runs: pad each Lagrangian partition by this many mean particle spacings (and at least 4.2 '--ps-alpha-shape' cuts) instead of the Eulerian '--padding' fraction, which is floored at 0.3 of a partition and makes each TNG partition triangulate 7-9x the particles it owns. A partition's owned tetrahedra, their vertex densities and the '--ps-vertex-mass' degrees reach at most ~6 circumradii (<= 0.9 spacings on lattice-like initial conditions, at every redshift: the tessellation is Lagrangian), so 8 is a safe margin. Default 8 (far fewer particles per TNG partition than the Eulerian rule; the degeneracy cut does not depend on CGAL's vertex labelling, so the grids equal the Eulerian rule's to float rounding, ~3e-15 in the double build). 0 = the Eulerian rule (it also reuses tessellation caches written under that rule).")
 #endif
             ;
@@ -992,6 +996,8 @@ void User_options::printOptions()
     if ( this->psUseMetal and ( this->psGpuShareSpec != -1 or autoShareResolved ) )
         message << "\t GPU share              : " << this->psGpuShareText << " ("
                 << ( this->psGpuShareSpec == -2 ? "the GPU and the free cores in every mode, resolved with the plan"
+                     : this->psGpuShareSpec == -3 ? "the free device takes each partition, in the partition loop"
+                     : this->psGpuShareSpec == -4 ? "these partitions on the GPU, the others on the free cores"
                      : this->psGpuShareSpec < 0 ? "the run mode's share, resolved with the plan" : "--gpu-share" )
                 << ")\n";
 #endif
@@ -1372,6 +1378,14 @@ void User_options::resolveRunMode(po::variables_map &vm)
             this->psGpuShareSpec = -1;
         else if ( v == "mixed" )
             this->psGpuShareSpec = -2;
+        else if ( v == "live" )
+            this->psGpuShareSpec = -3;
+        else if ( v.rfind( "list:", 0 ) == 0 )
+        {
+            if ( not psParseGpuList( v.substr( 5 ), this->psGpuList ) )
+                throwError( "Unknown value '", v, "' for '--gpu-share'; a 'list:' value is the partition indices that deposit on the GPU, comma-separated (list:0,2,5; 'list:' alone puts none on it)." );
+            this->psGpuShareSpec = -4;
+        }
         else
         {
             // a fraction, the whole text a number from 0 to 1
@@ -1380,7 +1394,7 @@ void User_options::resolveRunMode(po::variables_map &vm)
             try { f = std::stod( v, &used ); }
             catch (exception const &) { used = 0; }
             if ( used == 0 or used != v.size() or not std::isfinite( f ) or f < 0. or f > 1. )
-                throwError( "Unknown value '", v, "' for '--gpu-share'; use a fraction from 0 to 1 (0.6: 60% of the partitions deposit on the GPU), 'auto' (the run mode's share) or 'mixed' (the GPU and the free cores in every run mode)." );
+                throwError( "Unknown value '", v, "' for '--gpu-share'; use a fraction from 0 to 1 (0.6: 60% of the partitions deposit on the GPU), 'auto' (the run mode's share), 'mixed' (the GPU and the free cores in every run mode), 'live' (whichever is free takes the next partition) or 'list:I,J,...' (these partitions on the GPU)." );
             this->psGpuShareSpec = std::lround( f * 1000. );
         }
     }

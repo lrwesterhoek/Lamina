@@ -6,7 +6,8 @@
    DTFE_MEM_FRACTION share of RAM for the budget (default 0.60; 0.1..0.95); DTFE_MEM_BUDGET_GB the budget itself, still
    capped by the free memory less the headroom unless DTFE_RAM_GB simulates a machine; DTFE_FREE_GB the free memory the
    other programs leave (the gate and the cap read it instead of the OS); DTFE_AUTO_MINN minimum particle count before
-   auto-partitioning (default 2e6). */
+   auto-partitioning (default 2e6); DTFE_CACHED_PARTITION_GB the most the PS memory gate books per partition in flight when
+   every partition a --grid-window run needs is cached (dtfe/ps_partitioned_run.cc). */
 
 /* The tuner's interface: machine queries (RAM, free memory, budget, cores), the report, the partition memory gate and
    the entry points. The model (bytes per cell and vertex, planners, constants) is in auto_tune.cc, so a model edit

@@ -126,26 +126,40 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
     auto windowTouched = [&passCtx](Real const (&ep)[NO_DIM+1][NO_DIM]) { return psWindowTouched( passCtx, ep ); };
     auto centroidCell = [&passCtx](Real const (&ep)[NO_DIM+1][NO_DIM], Real (&centroid)[NO_DIM], size_t &flat) -> bool
     { return psCentroidCell( passCtx, ep, centroid, flat ); };
-    auto markFlipped = [&passCtx](PSCellGeometry const &geo, std::vector<unsigned char> &flags)
-    { psMarkFlipped( passCtx, geo, flags, 0, LONG_MAX, false ); };
-    // --grid-window on the GPU: the vertex degrees computed lazily (see degreesLazy in interpolateGrid_phaseSpace)
-    std::vector<Cell_handle> degIncident;     // scratch of lazyDegrees (single-threaded use only)
-    auto lazyDegrees = [&](Cell_handle const &cell)
+    // --grid-window on the GPU: the vertex degrees computed lazily (see degreesLazy in interpolateGrid_phaseSpace), by the
+    // extraction walk's threads. A vertex's cells are gathered by walking its star across the faces that hold it (read-only on
+    // the triangulation; CGAL's incident_cells marks the cells it visits, so two threads could not share it), the same set as
+    // finite_incident_cells; the count is stored once per vertex (atomically: two threads that meet the same vertex count
+    // the same cells). 'star' is the calling thread's scratch.
+    auto lazyDegrees = [&](Cell_handle const &cell, std::vector<Cell_handle> &star)
     {
         for (int v = 0; v <= NO_DIM; ++v)
         {
             Vertex_handle const vh = cell->vertex(v);
-            if ( vh->info().psDegree() >= 0 ) continue;
-            degIncident.clear();
-            psFiniteIncidentCells( dt, vh, degIncident );
+            int32_t &deg = vh->info().psDegree();
+            if ( __atomic_load_n( &deg, __ATOMIC_RELAXED ) >= 0 ) continue;
+            star.clear();
+            star.push_back( vh->cell() );
+            for (size_t k = 0; k < star.size(); ++k)
+            {
+                Cell_handle const c = star[k];
+                int const iv = c->index( vh );
+                for (int j = 0; j <= NO_DIM; ++j)
+                {
+                    if ( j == iv ) continue;   // (the face opposite vertex j holds vh: its neighbour is in the star)
+                    Cell_handle const nb = c->neighbor( j );
+                    if ( std::find( star.begin(), star.end(), nb ) == star.end() ) star.push_back( nb );
+                }
+            }
             int32_t n = 0;
             size_t dropped = 0;
-            for (Cell_handle c : degIncident)
+            for (Cell_handle c : star)
             {
+                if ( dt.is_infinite( c ) ) continue;
                 PSCellGeometry g;
                 if ( psFilterCell(c, userOptions, boxCoordinates, true, &dropped, g, /*skipOwnership=*/true) ) ++n;
             }
-            vh->info().psDegree() = n;
+            __atomic_store_n( &deg, n, __ATOMIC_RELAXED );
         }
     };
     bool tryMetal = userOptions.psUseMetal;
@@ -166,17 +180,8 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
 #endif
         bool const needsScalArrays = fScal || fSGrad;
 
-        // reserve for the cells that survive the filters (counted by the subgrid pass), not all
-        // finite cells -- the padded-partition majority is filtered out
+        // the per-tet records the walk below fills (sized by it)
         std::vector<float> tetVerts, tetVels, tetMasses, tetDens, tetScal;
-        tetVerts.reserve( psKeptCells*PS_TET_STRIDE );
-        if ( needsVelArrays )
-            tetVels.reserve( psKeptCells*12 );
-        if ( needsScalArrays )
-            tetScal.reserve( psKeptCells*4 );
-        tetMasses.reserve( psKeptCells );
-        if ( psCaustics )
-            tetDens.reserve( psKeptCells*4 );
         // --ps-halo-release: released tets never reach the GPU arrays; their single-cell centroid deposits (the CPU fallback's
         // arithmetic) are collected here and applied on the host AFTER the GPU grids are copied back (the copy ASSIGNS), and
         // discarded if the GPU dispatch fails (the CPU loop then re-handles every cell). momw = moment weight (V_eul).
@@ -185,8 +190,6 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
         // per GPU tet, its finite-cell ordinal (kept in lockstep through the cost sort): maps the
         // kernel's deferred tets back to the cells the CPU loop must deposit
         std::vector<uint32_t> tetOrd;
-        tetOrd.reserve( psKeptCells );
-        uint32_t cellOrdCounter = 0;
         // the bounds of the moment grids' fixed-point units (fxg): every tet that passes the filter (handed to the GPU, deferred
         // ones included, the released ones and those of no mass), summed per block of 256 finite cells and then block by block,
         // EXACTLY as the CPU deposit's bound walk (psFxBoundWalk), so a GPU and a CPU deposit of one pass take the same units.
@@ -205,18 +208,31 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
             recShift[d] = exactFrame.periodic ? exactFrame.canonLd[d] : 0.;
             recWrap[d]  = exactFrame.periodic ? exactFrame.canonLd[d] : 0.;
         }
-        lap( PS_PH_SETUP );
-        PS_FOREACH_FINITE_CELL
+        // THE EXTRACTION WALK: every finite cell through the deposit's filters into the per-tet records. It runs on the partition's
+        // team (psDepositThreads(); DTFE_WALK_THREADS=n pins it, 1 = one thread): the cells go in chunks of 16 of the bound blocks
+        // (4096 cells, in the iterator's order) claimed by the threads; a chunk's records are made by one thread in the cells'
+        // order and the chunks are joined in order, so the arrays, the per-block bound sums (gpuBoundPart: a chunk holds whole
+        // blocks), the flipped flags (set-only, atomically) and the lazy degrees are the same at every thread count. The mass
+        // audit (DTFE_MASS_AUDIT) keeps one thread: its sums run in the cells' order.
+        struct PSWalkOut
         {
-            uint32_t const cellOrd = cellOrdCounter++;   // counts EVERY finite cell, like the CPU loop
-            Cell_handle cell = itC;
+            std::vector<float> verts, vels, masses, dens, scal;
+            std::vector<uint32_t> ord;
+            std::vector<ReleasedTet> released;
+            size_t nDegInv = 0;
+            size_t nWindow = 0;   // the cells past the filter (--grid-window: the tets that reach it)
+        };
+        auto walkCell = [&](Cell_handle cell, uint32_t const cellOrd, PSWalkOut &o, std::vector<Cell_handle> &star,
+                            bool const shared)
+        {
             PSCellGeometry geo;   // the CPU loop's filters, including the zero-inverse check
             // --grid-window: a tet that misses the window is dropped on its Eulerian positions, before the
             // filter's determinant and inverse -- the same set as testing after the filter, at a fraction of
             // the cost (a partition holds far more tets than reach a small window)
-            if ( !psFilterCell(cell, userOptions, boxCoordinates, true, &nDegenerateInverse, geo, false,
-                               [&](Real const (&ep)[NO_DIM+1][NO_DIM]) { return windowMode && !windowTouched(ep); }) ) continue;
-            markFlipped(geo, flippedFlag);     // '.hidden_streams' bit 1: geometric, so the host does it for the GPU path
+            if ( !psFilterCell(cell, userOptions, boxCoordinates, true, &o.nDegInv, geo, false,
+                               [&](Real const (&ep)[NO_DIM+1][NO_DIM]) { return windowMode && !windowTouched(ep); }) ) return;
+            ++o.nWindow;
+            psMarkFlipped( passCtx, geo, flippedFlag, 0, LONG_MAX, shared );   // '.hidden_streams' bit 1: geometric, so the host does it for the GPU path
             Real (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
             double Lag[NO_DIM][NO_DIM];
             for (int v=0;v<NO_DIM;++v) for (int i=0;i<NO_DIM;++i) Lag[v][i]=double(cell->vertex(v+1)->point()[i])-double(cell->vertex(0)->point()[i]);
@@ -228,14 +244,14 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
                                                                    : PSCausticClass::BIT_PARITY_NEG)
                                    | PSCausticClass::classifyTet( geo.Ax, Lag ) )
                 : (PSCausticClass::CausticMask)0;
-            if ( degreesLazy ) lazyDegrees(cell);   // --grid-window: this tet's vertices only
+            if ( degreesLazy ) lazyDegrees( cell, star );   // --grid-window: this tet's vertices only
             float tm = psVertexMass ? float( psVertexShareMass(cell) )
                                     : float( double(userOptions.averageDensity)*absDetLag/factorial(NO_DIM) );
             if ( fixedShareTestNanEvery() && fixedShareTestNan( double(cell->vertex(0)->point()[0]), double(cell->vertex(0)->point()[1]),
                                                                 double(cell->vertex(0)->point()[NO_DIM-1]) ) )
                 tm = std::numeric_limits<float>::quiet_NaN();   // DTFE_TEST_NAN_SHARE (ps_deposit_params.h)
             if ( fxBoundsWanted ) fx.tetBound( cell, geo, double( tm > 0.f ? tm : 0.f ), gpuBoundPart[cellOrd / 256] );
-            if (tm<=0.f) { if ( massAudit ) { audit.after += double(tm); ++audit.nAfter; } continue; }
+            if (tm<=0.f) { if ( massAudit ) { audit.after += double(tm); ++audit.nAfter; } return; }
             if ( psHaloRelease > 0. && absDetLag > psHaloRelease * geo.cellAbsDet )
             {
                 // identical classification to the CPU loop (double |det Lag| > D*|det Ax|);
@@ -243,7 +259,7 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
                 Real centroid[NO_DIM];
                 size_t f = 0;
                 if ( !centroidCell(ep, centroid, f) )   // outside this grid/partition region: drop (as the CPU fallback does)
-                { if ( massAudit ) { audit.after += double(tm); ++audit.nAfter; } continue; }
+                { if ( massAudit ) { audit.after += double(tm); ++audit.nAfter; } return; }
                 if ( massAudit ) audit.released += double(tm);
                 ReleasedTet rt;
                 rt.flat = f;
@@ -287,9 +303,8 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
                     }
                 }
 #endif
-                releasedTets.push_back(rt);
-                ++nReleased;
-                continue;
+                o.released.push_back(rt);
+                return;
             }
             {
                 // the record (ps_deposit_params.h): canonical vertices -> vertex-0 cell + fraction and
@@ -302,28 +317,153 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
                 Real centroid[NO_DIM];
                 size_t cflat = 0;
                 uint32_t const cf = centroidCell(ep, centroid, cflat) ? uint32_t(cflat) : 0xFFFFFFFFu;
-                size_t const at = tetVerts.size();
-                tetVerts.resize( at + PS_TET_STRIDE );
-                psFillTetRecord( &tetVerts[at], cv, recLo, recLen, recN, recShift, recWrap, cf );
+                size_t const at = o.verts.size();
+                o.verts.resize( at + PS_TET_STRIDE );
+                psFillTetRecord( &o.verts[at], cv, recLo, recLen, recN, recShift, recWrap, cf );
             }
             if (needsVelArrays)
-                for (int v=0;v<=NO_DIM;++v) for (size_t j=0;j<noVelComp;++j) tetVels.push_back(float(cell->vertex(v)->info().velocity(j)));
+                for (int v=0;v<=NO_DIM;++v) for (size_t j=0;j<noVelComp;++j) o.vels.push_back(float(cell->vertex(v)->info().velocity(j)));
 #ifdef SCALAR
             if (needsScalArrays)
-                for (int v=0;v<=NO_DIM;++v) tetScal.push_back(float(cell->vertex(v)->info().myScalar()[0]));
+                for (int v=0;v<=NO_DIM;++v) o.scal.push_back(float(cell->vertex(v)->info().myScalar()[0]));
 #endif
-            tetMasses.push_back(tm);
-            tetOrd.push_back(cellOrd);
+            o.masses.push_back(tm);
+            o.ord.push_back(cellOrd);
             // --ps-caustics: the 'dens' slots, which carry no density, hold the caustic mask (slot 0) so the
             // kernel gets the full stratification, not just the parity.
             if ( psCaustics )
             {
-                tetDens.push_back( float(tetBits) );
-                for (int v=1; v<=NO_DIM; ++v) tetDens.push_back( 0.f );
+                o.dens.push_back( float(tetBits) );
+                for (int v=1; v<=NO_DIM; ++v) o.dens.push_back( 0.f );
             }
 
+        };
+        int walkThreads = int( Env::integer( "DTFE_WALK_THREADS", 0 ) );
+        if ( walkThreads <= 0 ) walkThreads = psDepositThreads();
+        if ( massAudit ) walkThreads = 1;
+        lap( PS_PH_SETUP );
+        if ( walkThreads <= 1 )
+        {
+            // reserve for the cells that survive the filters (counted by the subgrid pass), not all
+            // finite cells -- the padded-partition majority is filtered out
+            PSWalkOut o;
+            o.verts.reserve( psKeptCells*PS_TET_STRIDE );
+            if ( needsVelArrays )
+                o.vels.reserve( psKeptCells*12 );
+            if ( needsScalArrays )
+                o.scal.reserve( psKeptCells*4 );
+            o.masses.reserve( psKeptCells );
+            if ( psCaustics )
+                o.dens.reserve( psKeptCells*4 );
+            o.ord.reserve( psKeptCells );
+            std::vector<Cell_handle> star;
+            uint32_t cellOrd = 0;   // counts EVERY finite cell, like the CPU loop
+            for (DT::Finite_cells_iterator itC = dt.finite_cells_begin(); itC != dt.finite_cells_end(); ++itC)
+                walkCell( itC, cellOrd++, o, star, false );
+            tetVerts.swap( o.verts );
+            tetVels.swap( o.vels );
+            tetScal.swap( o.scal );
+            tetMasses.swap( o.masses );
+            tetDens.swap( o.dens );
+            tetOrd.swap( o.ord );
+            releasedTets.swap( o.released );
+            nReleased += releasedTets.size();
+            nDegenerateInverse += o.nDegInv;
+            if ( windowMode ) psWindowTetsCount( o.nWindow );
         }
-
+        else
+        {
+            size_t const CHUNK = 16 * 256;   // whole blocks of gpuBoundPart
+            std::vector<DT::Finite_cells_iterator> chunkStart;
+            chunkStart.reserve( noTotalCells / CHUNK + 1 );
+            size_t nCellsAll = 0;
+            for (DT::Finite_cells_iterator it = dt.finite_cells_begin(); it != dt.finite_cells_end(); ++it, ++nCellsAll)
+                if ( nCellsAll % CHUNK == 0 ) chunkStart.push_back( it );
+            std::vector<PSWalkOut> outs( chunkStart.size() );
+            size_t const nT = std::max<size_t>( 1, std::min<size_t>( size_t( walkThreads ), chunkStart.size() ) );
+            std::atomic<size_t> nextChunk{ 0 };
+            std::vector<std::exception_ptr> errors( nT );
+            auto walkRun = [&](size_t const th)
+            {
+                try
+                {
+                    std::vector<Cell_handle> star;
+                    for (size_t c; ( c = nextChunk.fetch_add( 1, std::memory_order_relaxed ) ) < chunkStart.size(); )
+                    {
+                        DT::Finite_cells_iterator it = chunkStart[c];
+                        size_t const k1 = std::min( nCellsAll, ( c + 1 ) * CHUNK );
+                        for (size_t k = c * CHUNK; k < k1; ++k, ++it)
+                            walkCell( it, uint32_t( k ), outs[c], star, true );
+                    }
+                }
+                catch (...)
+                {
+                    errors[th] = std::current_exception();
+                    nextChunk.store( chunkStart.size(), std::memory_order_relaxed );   // the others stop at their next claim
+                }
+            };
+            {
+                CorePool::Hold const hold( int( nT ) - 1 );   // (the partition's own team, counted in the pool as psFxBoundWalk's)
+                std::vector<std::thread> pool;
+                for (size_t th = 1; th < nT; ++th) pool.emplace_back( walkRun, th );
+                walkRun( 0 );
+                for (std::thread &x : pool) x.join();
+            }
+            for (std::exception_ptr const &e : errors)
+                if ( e ) std::rethrow_exception( e );
+            // join the chunks in order, freeing each as it is copied
+            size_t nTet = 0, nRel = 0, nWin = 0;
+            for (PSWalkOut const &o : outs) { nTet += o.masses.size(); nRel += o.released.size(); nWin += o.nWindow; }
+            if ( windowMode ) psWindowTetsCount( nWin );
+            tetVerts.resize( nTet*PS_TET_STRIDE );
+            if ( needsVelArrays ) tetVels.resize( nTet*12 );
+            if ( needsScalArrays ) tetScal.resize( nTet*4 );
+            tetMasses.resize( nTet );
+            if ( psCaustics ) tetDens.resize( nTet*4 );
+            tetOrd.resize( nTet );
+            releasedTets.reserve( nRel );
+            size_t at = 0;
+            for (PSWalkOut &o : outs)
+            {
+                size_t const n = o.masses.size();
+                std::copy( o.verts.begin(), o.verts.end(), tetVerts.begin() + ptrdiff_t( at*PS_TET_STRIDE ) );
+                if ( needsVelArrays ) std::copy( o.vels.begin(), o.vels.end(), tetVels.begin() + ptrdiff_t( at*12 ) );
+                if ( needsScalArrays ) std::copy( o.scal.begin(), o.scal.end(), tetScal.begin() + ptrdiff_t( at*4 ) );
+                std::copy( o.masses.begin(), o.masses.end(), tetMasses.begin() + ptrdiff_t( at ) );
+                if ( psCaustics ) std::copy( o.dens.begin(), o.dens.end(), tetDens.begin() + ptrdiff_t( at*4 ) );
+                std::copy( o.ord.begin(), o.ord.end(), tetOrd.begin() + ptrdiff_t( at ) );
+                releasedTets.insert( releasedTets.end(), o.released.begin(), o.released.end() );
+                nDegenerateInverse += o.nDegInv;
+                at += n;
+                o = PSWalkOut();
+            }
+            nReleased += nRel;
+        }
+        // DTFE_DEBUG_WALK=1: self-check of a walk on more than one thread: the walk again on one thread (into fresh block
+        // sums; the flags and degrees are already set and stay as they are), compared byte for byte with the threaded one
+        if ( walkThreads > 1 && Env::flag( "DTFE_DEBUG_WALK" ) )
+        {
+            std::vector<PSFixedBounds> const threadedBounds = gpuBoundPart;
+            for (PSFixedBounds &b : gpuBoundPart) b = PSFixedBounds();
+            PSWalkOut o;
+            std::vector<Cell_handle> star;
+            uint32_t cellOrd = 0;
+            for (DT::Finite_cells_iterator itC = dt.finite_cells_begin(); itC != dt.finite_cells_end(); ++itC)
+                walkCell( itC, cellOrd++, o, star, false );
+            auto same = [](auto const &x, auto const &y)
+            { return x.size() == y.size() && ( x.empty() || std::memcmp( x.data(), y.data(), x.size()*sizeof(x[0]) ) == 0 ); };
+            bool releasedSame = o.released.size() == releasedTets.size();
+            for (size_t k = 0; releasedSame && k < releasedTets.size(); ++k)
+                releasedSame = o.released[k].flat == releasedTets[k].flat && o.released[k].mass == releasedTets[k].mass;
+            bool boundsSame = true;
+            for (size_t k = 0; boundsSame && k < gpuBoundPart.size(); ++k)
+                boundsSame = std::memcmp( &gpuBoundPart[k], &threadedBounds[k], sizeof(PSFixedBounds) ) == 0;
+            int const bad = int( !same( o.verts, tetVerts ) ) + int( !same( o.vels, tetVels ) ) + int( !same( o.scal, tetScal ) )
+                          + int( !same( o.masses, tetMasses ) ) + int( !same( o.dens, tetDens ) ) + int( !same( o.ord, tetOrd ) )
+                          + int( !releasedSame ) + int( !boundsSame );
+            std::fprintf( stderr, "DTFE_DEBUG_WALK: %d threads, %zu tets, %zu released: %d of 8 record sets differ from one thread's\n",
+                          walkThreads, tetMasses.size(), releasedTets.size(), bad );
+        }
         lap( PS_PH_EXTRACT );
         // Sort tetrahedra by grid-footprint cost before dispatch. A GPU chunk finishes when its SLOWEST thread finishes: one
         // stretched void tet among cheap halo tets leaves most of the GPU idle. Cost-ordering makes every chunk's threads

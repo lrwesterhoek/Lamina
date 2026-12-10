@@ -258,6 +258,7 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
             if ( k % BLK == 0 ) claim.blockStart.push_back( it );
         claim.nCells = k;
     }
+    std::vector<size_t> windowTets( nT, 0 );   // (--grid-window: the tets that reach it, per thread; psWindowTetsTaken)
     auto boundRun = [&](size_t const th)
     {
         auto it = PS_FINITE_CELLS_BEGIN;
@@ -269,6 +270,7 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
                 PSCellGeometry geo;
                 if ( !psFilterCell( cell, userOptions, boxCoordinates, true, NULL, geo, false, outsideWindow ) )
                     continue;
+                ++windowTets[th];
                 double tetMass;
                 if ( psVertexMass ) tetMass = double( Real( psVertexShareMass(cell) ) );
                 else
@@ -293,6 +295,12 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
     }
     PSFixedBounds fb;
     for (PSFixedBounds const &p : part) fb.add( p );   // in block order: thread-count and claim-order independent
+    if ( windowMode )
+    {
+        size_t n = 0;
+        for (size_t const k : windowTets) n += k;
+        psWindowTetsCount( n );
+    }
     // DTFE_DEBUG_FX_BOUNDS: the walk's 13 sums exactly (hex), with its team and blocks, one line per walk: the same
     // sums at every thread count (tests/ps_fixed_moments_check.sh F6)
     if ( Env::flag( "DTFE_DEBUG_FX_BOUNDS" ) )

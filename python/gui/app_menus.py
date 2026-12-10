@@ -90,6 +90,8 @@ class MenusMixin:
                                        ("find_outputs_action", "Look for Outputs Again", "", "find"),
                                        ("save_image_action", "Save Image…", "Ctrl+S", "save"),
                                        ("save_options_action", "Save Options…", "", "save_options"),
+                                       ("magnify_action", "Magnify", "Ctrl+=", "magnify"),
+                                       ("unmagnify_action", "Magnify Less", "Ctrl+-", "unmagnify"),
                                        ("zoom_out_action", "Zoom Out", "Ctrl+Shift+O", "zoom"),
                                        ("grid_action", "Figure Grid", "Ctrl+G", "grid"),
                                        ("server_action", "Start Query Server", "", "server")):
@@ -173,6 +175,43 @@ class MenusMixin:
         self.whats_this_action = QWhatsThis.createAction(self)
         self.whats_this_action.setText("What's This?")
         help_menu.addAction(self.whats_this_action)
+        help_menu.addSeparator()
+        # the freeze recorder (stall_watch.py): every moment the window stops answering, and what it was doing then
+        self.slowdown_action = QAction("Record Slowdowns", self, checkable=True)
+        self.slowdown_action.setToolTip("Log every moment the window freezes for more than a quarter second, with what "
+                                        "it was doing, to ~/Library/Logs/Lamina-slowdowns.log (remembered)")
+        self.slowdown_action.toggled.connect(self._record_slowdowns)
+        help_menu.addAction(self.slowdown_action)
+        show = QAction("Show Slowdown Log", self)
+        show.triggered.connect(self._show_slowdown_log)
+        help_menu.addAction(show)
+        self._stall_watch = None
+        on = os.environ.get("DTFE_GUI_STALLS") == "1" or (
+            self.remember and str(self.settings.value("record_slowdowns", False)).lower() == "true")
+        if on:
+            self.slowdown_action.setChecked(True)
+
+    def _record_slowdowns(self, on: bool):
+        import stall_watch as SW
+        if on and self._stall_watch is None:
+            self._stall_watch = SW.StallWatch()
+            self._stall_watch.start(QApplication.instance())
+            self.statusBar().showMessage(f"recording slowdowns to {self._stall_watch.path}", 8000)
+        elif not on and self._stall_watch is not None:
+            self._stall_watch.stop()
+            self._stall_watch = None
+        if self.remember:
+            self.settings.setValue("record_slowdowns", bool(on))
+
+    def _show_slowdown_log(self):
+        import stall_watch as SW
+        from PySide6.QtCore import QUrl
+        from PySide6.QtGui import QDesktopServices
+        path = self._stall_watch.path if self._stall_watch is not None else SW.default_log()
+        if not path.exists():
+            self.statusBar().showMessage(f"no slowdowns recorded yet ({path}): tick Help > Record Slowdowns", 8000)
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     def _bring_up(self, widget: QWidget):
         """Show one of the results tabs (Queue, Runs), leaving Explore for the last tab with the
@@ -258,6 +297,8 @@ class MenusMixin:
         {"open": lambda: x._open_other(), "find": lambda: x.refresh_outputs(),
          "save": lambda: x._save_image(), "save_options": lambda: x.open_save_options(),
          "zoom": lambda: x.zoom_out(),
+         "magnify": lambda: self.explore_view.canvas.zoom_by(1.5),
+         "unmagnify": lambda: self.explore_view.canvas.zoom_by(1 / 1.5),
          "grid": lambda: x.grid_toggle.setChecked(not x.grid_toggle.isChecked()),
          "server": lambda: x._server_button()}[what]()
 
@@ -269,7 +310,11 @@ class MenusMixin:
             return
         on = (self.tabs.currentIndex() if tab is None else tab) == _app.EXPLORE
         self.save_image_action.setEnabled(on and x.can_save())
-        self.zoom_out_action.setEnabled(on and x.is_zoomed())
+        canvas = self.explore_view.canvas
+        self.zoom_out_action.setEnabled(on and (x.is_zoomed() or canvas.is_view_zoomed()))
+        has_map = on and x.can_save() and not x._grid_shown and not x._3d_shown
+        self.magnify_action.setEnabled(has_map)
+        self.unmagnify_action.setEnabled(has_map and canvas.is_view_zoomed())
         self.grid_action.setEnabled(x.current is not None)
         self.grid_action.setText("Back to the Map" if x._grid_shown else "Figure Grid")
         phase = x.server_phase()

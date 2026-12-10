@@ -5,8 +5,8 @@
 #   X  EXACT, TIE-CONSISTENT STREAM COUNTING (PS-DTFE --sample-points)
 #   D  THE GRID DEPOSIT uses the same exact test for its sub-samples
 #   S  STANDARD DTFE --sample-points: coverage is exactly 1 at every cell centre AND
-#   V  --serve through dtfelib.Estimator, both binaries
-#   C  COMPOSITE SERVER
+#   V  --serve through dtfelib.Estimator, both binaries (V6: a large image plane goes through the cell index)
+#   C  COMPOSITE SERVER (C6: --ps-vertex-mass on partitions read back from the cache, in parallel or one at a time)
 #   L  PER-STREAM LAGRANGIAN POSITIONS AND SCALARS
 #   A  Estimator.from_arrays: numpy arrays in, bit-identical to the snapshot-file server
 #   T  the tessellation cache keys on --periodic
@@ -28,6 +28,7 @@ trap 'rm -rf "${TESS_BASE}"' EXIT
 SNAP="${TMP}/pxs_input_crossed.hdf5"
 CENTRES="${TMP}/pxs_input_centres.bin"
 PARTS="${TMP}/pxs_input_particles.bin"
+PLANE="${TMP}/pxs_input_plane.bin"
 
 echo "============================================================"
 echo " exact point location + --serve check   N=${N}^3  grid=${GRID}^3"
@@ -44,7 +45,7 @@ for b in "${DTFE_BIN}" "${PS_BIN}"; do [ -x "$b" ] || { echo "FAIL: $b not built
 echo ">> generating crossed waves (streams 1/3/9/27) + cell-centre and particle point sets ..."
 "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${SNAP}" --n "${N}" --box "${BOX}" \
     --amplitude-factor 1.5 --crossed-waves >/dev/null
-"${PY}" - "${SNAP}" "${CENTRES}" "${PARTS}" "${GRID}" "${BOX}" <<'PY'
+"${PY}" - "${SNAP}" "${CENTRES}" "${PARTS}" "${GRID}" "${BOX}" "${PLANE}" <<'PY'
 import sys
 import h5py
 import numpy as np
@@ -52,6 +53,10 @@ snap, centres, parts, grid, box = sys.argv[1], sys.argv[2], sys.argv[3], int(sys
 c = (np.arange(grid) + 0.5) * box / grid
 x, y, z = np.meshgrid(c, c, c, indexing="ij")
 np.stack([x.ravel(), y.ravel(), z.ravel()], 1).astype(np.float64).tofile(centres)
+# an image plane of 192^2 pixel centres at z = 0.37 box (V6): too many points for the cell index by count, thin by shape
+u = (np.arange(192) + 0.5) * box / 192
+U, V = np.meshgrid(u, u)
+np.stack([U.ravel(), V.ravel(), np.full(U.size, 0.37 * box)], 1).astype(np.float64).tofile(sys.argv[6])
 with h5py.File(snap, "r+") as f:    # the particles' own float32 positions, exactly
     np.asarray(f["PartType1/Coordinates"][:], dtype=np.float64).tofile(parts)
     q = f["PartType1/InitialCoordinates"][:].astype(np.float64)
@@ -93,6 +98,11 @@ fi
 # reference outputs for the --serve round trip: every optional point output switched on
 run "${PS_BIN}" "${TMP}/pxs_ps_full" --sample-points "${PARTS}" --ps-per-stream --ps-per-stream-ids --partition 1 1 1 \
     --pts-den-grad --pts-vel-grad
+# --ps-vertex-mass through the composite's cache (C6)
+run "${PS_BIN}" "${TMP}/pxs_ps_vm_P2" --sample-points "${PARTS}" --partition 2 2 2 --ps-vertex-mass
+# the image plane (V6): one tessellation, and the composite's split
+run "${PS_BIN}" "${TMP}/pxs_ps_plane"    --sample-points "${PLANE}" --partition 1 1 1 --pts-vel-grad
+run "${PS_BIN}" "${TMP}/pxs_ps_plane_P2" --sample-points "${PLANE}" --partition 2 2 2 --pts-vel-grad
 # references for the composite server (C) and the per-stream Lagrangian/scalar outputs (L)
 run "${PS_BIN}" "${TMP}/pxs_ps_comp_ref" --sample-points "${PARTS}" --ps-per-stream --ps-per-stream-ids \
     --ps-per-stream-lagrangian --pts-scalar --scalar-dataset Potential --partition 2 2 2
@@ -106,7 +116,7 @@ set -e
 
 echo ">> checks"
 PYTHONPATH="${ROOT}/python${PYTHONPATH:+:${PYTHONPATH}}" \
-"${PY}" - "${TMP}" "${SNAP}" "${CENTRES}" "${PARTS}" "${GPU_BUILT}" "${BOX}" "${N}" "${TESS_BASE}" <<'PY'
+"${PY}" - "${TMP}" "${SNAP}" "${CENTRES}" "${PARTS}" "${GPU_BUILT}" "${BOX}" "${N}" "${TESS_BASE}" "${PLANE}" <<'PY'
 import sys
 import h5py
 import numpy as np
@@ -224,6 +234,26 @@ with Estimator(snap, mpc_unit=1, per_stream=True, per_stream_ids=True, density_g
     q = est.grid(xs, xs, [50.])
     check("V4", q.density.shape == (4, 4, 1) and q.velocity.shape == (4, 4, 1, 3)
           and q.streams.shape == (4, 4, 1), f"grid() shapes {q.density.shape} {q.velocity.shape}")
+
+# V6: a request of image points is answered through the cell index whatever its size (ps_serve.cc requestShare: its points
+# fill a thin layer of the box); the answers equal --sample-points on the same plane, one tessellation and the composite's
+# split (whose partitions earn their index after 8 walks: the 9th and 10th requests go through it, the log says so)
+PL = np.fromfile(sys.argv[9]).reshape(-1, 3)
+def same_plane(f, root):
+    return (np.array_equal(f.density, pts(root, "den")) and np.array_equal(f.streams, pts(root, "streams", np.int32))
+            and np.array_equal(f.velocity.ravel(), pts(root, "vel"))
+            and np.array_equal(f.dispersion.ravel(), pts(root, "velDisp"))
+            and np.array_equal(f.velocity_gradient.ravel(), pts(root, "velGrad")))
+with Estimator(snap, mpc_unit=1, velocity_gradient=True) as est:
+    ok1 = est.n_vertices > 0 and len(PL) * 64 >= 6 * est.n_vertices and same_plane(est(PL), "pxs_ps_plane")
+plane_log = f"{tmp}/pxs_plane_server.log"
+with Estimator(snap, mpc_unit=1, velocity_gradient=True, partition=2, progress=True, log_path=plane_log) as est:
+    answers = [est(PL) for _ in range(10)]
+ok2 = all(same_plane(a, "pxs_ps_plane_P2") for a in answers)
+indexed = "building its cell index" in open(plane_log).read()
+check("V6", ok1 and ok2 and indexed,
+      f"PS --serve, a {len(PL)}-point image plane: == --sample-points, one tessellation ({ok1}) and the composite "
+      f"2x2x2 over 10 requests ({ok2}), its partitions answering through their cell indices ({indexed})")
 
 with Estimator(snap, mpc_unit=1, phase_space=False) as est:
     a = est(C)
@@ -394,6 +424,21 @@ if ok5:
             f"{tb.count('would not fit in memory, walking')}x",
             f"3 largest: {nres_c} of the largest fit, 2nd loaded {lc[1]}", "answers bit-identical"]
 check("C5", ok5, "automatic resident set by bytes: " + "; ".join(msg5))
+
+# C6: --ps-vertex-mass on partitions read back from the cache: the parallel loads (the automatic resident set: every needed
+# partition fits) and the one-at-a-time loads (resident 1) run the vertex-mass pass as an in-memory partition does (a
+# parallel load once skipped it: every point density read 0)
+vm = {}
+for label, extra in (("parallel", {}), ("one at a time", {"resident": 1})):
+    tess6 = f"{sys.argv[8]}/C6_{len(vm)}"
+    shutil.rmtree(tess6, ignore_errors=True); os.makedirs(tess6)
+    with Estimator(snap, mpc_unit=1, partition=2, tessellation_cache=tess6, options=["--ps-vertex-mass"], **extra) as est:
+        vm[label] = est(P)
+ok6 = all(np.array_equal(f.density, pts("pxs_ps_vm_P2", "den")) and np.array_equal(f.dispersion.ravel(), pts("pxs_ps_vm_P2", "velDisp"))
+          for f in vm.values())
+check("C6", ok6 and float(vm["parallel"].density.min()) > 0.0,
+      "--ps-vertex-mass on cached partitions == --sample-points --partition 2 2 2 --ps-vertex-mass: "
+      + ", ".join(f"{k} loads min density {float(f.density.min()):.3g}" for k, f in vm.items()))
 
 # ---------------- L: per-stream Lagrangian positions and scalars
 L = float(sys.argv[6])

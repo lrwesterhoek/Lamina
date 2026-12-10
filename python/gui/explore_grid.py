@@ -892,6 +892,7 @@ class GridMixin:
         map's slice), or the map back. Shown already, a new request replaces the tiles when it arrives."""
         if getattr(self, "_grid_shown_hold", False):
             return
+        self.view.canvas.reset_view()           # the figure grid (or the map again): another picture
         if on and self._3d_shown:
             self.show_3d(False)                 # one picture in the right pane: the 3D view gives way
         if not on:
@@ -954,6 +955,7 @@ class GridMixin:
         self.view.canvas.setStyleSheet("")
         self.view.canvas.marker = None
         self.view.canvas.arrows = self.view.canvas.circles = self.view.canvas.dashed = None
+        self._flow_clear()                                          # the flow lines are the single map's
         self.view.canvas.labels = res["labels"]
         self.view.canvas.contours = res.get("contours") or None     # each panel's own contour lines (and the layer
         self.view.canvas.contour_layer = res.get("contour_layer")   # the worker stroked them on), counted

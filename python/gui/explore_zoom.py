@@ -193,7 +193,7 @@ def exact_partition(o, kw: dict, side: dict, cache: Path, server_partitions: int
 
 
 def exact_zoom_plan(o, axis: int, index: int, rest, a0, a1, res: int, snapshot: str | None = None,
-                    cache_dir: str = "", server_partitions: int = 0) -> dict:
+                    cache_dir: str = "", server_partitions: int = 0, ics: str | None = None, ic_roots=()) -> dict:
     """Everything about the run behind an exact zoom of output 'o': the command ('cmd', None with a 'note' when
     it cannot be built), its output 'root' and 'grid' dims, the region as the run will grid it ('edges' (a0,
     a1) and 'window' (3, 2) in Mpc), and for a phase-space run the tessellation 'cache_dir'."""
@@ -201,9 +201,13 @@ def exact_zoom_plan(o, axis: int, index: int, rest, a0, a1, res: int, snapshot: 
     plan = {"cmd": None, "note": "", "root": None, "grid": None, "edges": None, "window": None,
             "ps": False, "cache_dir": None, "partition": None, "sets": {}, "snapshot": None,
             "lagrangian": None, "mass_weighted_map": False}
-    kw = G.server_settings(o, snapshot)
+    kw = G.server_settings(o, snapshot, ics, ic_roots)
     if kw is None:
         plan["note"] = "no snapshot known for this output (its input file is not beside it)"
+        return plan
+    why = G.ics_problem(kw, o.sim)
+    if why:
+        plan["note"] = why
         return plan
     if o.box is None:
         plan["note"] = "this output's box is unknown, so the region cannot be placed"
@@ -333,8 +337,9 @@ class ZoomMixin:
         plane of points (inside a zoom: a deeper zoom of the same slice)."""
         if self._grid_shown:                 # the grid is a picture: no cells under the mouse
             return
-        if self._req is not None and self._req.get("pts"):
-            self.status.emit("the hi-res slice is already point-evaluated at its own resolution: zoom on the grid slice")
+        if self._req is not None and self._req.get("pts") and self.zoom_kind.value() != "view":
+            self.status.emit("the hi-res slice is already at its own resolution: magnify it ('Magnify (instant)'), "
+                             "or zoom on the grid slice")
             return
         g = self._geometry()
         if g is None or self._shut:
@@ -345,6 +350,9 @@ class ZoomMixin:
         cols = sorted((n1 - 1 - r1, n1 - 1 - r0))     # image rows (downward) = plane columns, reversed
         a0 = (lo[0] + rows[0] / n0 * (hi[0] - lo[0]), lo[0] + (rows[1] + 1) / n0 * (hi[0] - lo[0]))
         a1 = (lo[1] + cols[0] / n1 * (hi[1] - lo[1]), lo[1] + (cols[1] + 1) / n1 * (hi[1] - lo[1]))
+        if self.zoom_kind.value() == "view":         # the picture magnified: nothing evaluated again
+            self.view.canvas.zoom_view(r0, c0, r1, c1)
+            return
         res = int(self.zoom_res.value())
         depth = (self._zoom["depth"] + 1) if self.is_zoomed() else 1
         if self.zoom_kind.value() == "exact":
@@ -352,9 +360,9 @@ class ZoomMixin:
             self._exact_zoom(o, axis, index, rest, a0, a1, res, depth)
             return
         if not self._server_running or not self._same(self._server_output, o):
-            self.view.answer_title.setText("Start the query server (left) to zoom: the region is then evaluated "
-                                           "again, point by point, at any resolution (or choose "
-                                           f"'{_ex.ZOOM_EXACT_TEXT}').")
+            self.view.answer_title.setText("Start the query server (Zoom & streams tab) for point values: the region "
+                                           "is then evaluated again, point by point, at any resolution (or choose "
+                                           f"'{_ex.ZOOM_VIEW_TEXT}' or '{_ex.ZOOM_EXACT_TEXT}').")
             return                              # (no zoom made: a window carried from another output stays kept)
         self._drop_kept_zoom()
         self._point_zoom(o, axis, index, rest, a0, a1, res, depth)
@@ -444,7 +452,8 @@ class ZoomMixin:
         """exact_zoom_plan (the module's) for output 'o' with this pane's choices: the snapshot chosen by hand, the
         cache folder, the query server running now."""
         return exact_zoom_plan(o, axis, index, rest, a0, a1, res, self._snapshots.get(str(o.root)),
-                               self.cache_edit.text(), self._server_partitions(o))
+                               self.cache_edit.text(), self._server_partitions(o), self._ics.get(self._ics_key(o)),
+                               self.ic_roots())
 
     def exact_zoom_estimate(self, plan: dict) -> dict | None:
         """How long the exact zoom of a phase-space run will take (None for standard DTFE, which
@@ -632,6 +641,7 @@ class ZoomMixin:
         if self._zoom is not None and self._zoom_fields is not None and req["depth"] > self._zoom["depth"]:
             self._zoom_history.append((self._zoom, self._zoom_fields))   # Back returns here
         self._zoom, self._zoom_fields = req, f
+        self.view.canvas.reset_view(emit=False)       # the new picture is the region itself
         self.index.blockSignals(True)
         self.index.setValue(req["index"])             # the zoom belongs to this slice
         self.index.blockSignals(False)
@@ -739,7 +749,7 @@ class ZoomMixin:
         fam = "" if req["field"] not in G.GRADIENT_FIELDS else "stream" if ps and not face else "mean"
         label = G.field_label(o, req["field"], fam)
         self.ps_gradient_note.setText("")
-        self._out_form_map.setRowVisible(self.ps_gradient_note, False)
+        self._display_form.setRowVisible(self.ps_gradient_note, False)
         derived = req["field"] in (o.derived_fields() if hasattr(o, "derived_fields") else {})
         if fam == "stream" and (req.get("ps_gradient") == "mean-field" or derived):
             note += (" · its velocity derivatives are the stream average ("
@@ -777,6 +787,7 @@ class ZoomMixin:
                                 f"drag again to go deeper" + note)
         self.zoom_out_btn.setEnabled(True)
         self.zoom_back_btn.setEnabled(True)
+        self._flow_refresh()                        # the flow lines seeded over the zoomed region
         self.changed.emit()
 
     def _zoom_contours(self, plane, req: dict, vrange):
@@ -898,8 +909,34 @@ class ZoomMixin:
         if self._zoom_kind == "point":
             self._read_request_progress()
 
+    def _view_changed(self):
+        """The picture's view zoom changed (a drag with Magnify, the wheel, a pinch, a pan, Back): the buttons and
+        the zoom line follow."""
+        canvas = self.view.canvas
+        on = canvas.is_view_zoomed()
+        self.zoom_back_btn.setEnabled(on or bool(canvas._view_back) or self.is_zoomed())
+        self.zoom_out_btn.setEnabled(on or self.is_zoomed())
+        if on and not self._zoom_pending and not self._exact_running:
+            fx0, fy0, fx1, fy1 = canvas.view
+            g = self._geometry()
+            text = f"magnified ×{1.0 / max(fx1 - fx0, fy1 - fy0):.1f}"
+            if g is not None:
+                axis, _i, rest, lo, hi, _n0, _n1 = g
+                unit = "Mpc" if self._req["output"].box is not None else "cells"
+                u0, u1 = lo[0] + fx0 * (hi[0] - lo[0]), lo[0] + fx1 * (hi[0] - lo[0])
+                v0, v1 = hi[1] - fy1 * (hi[1] - lo[1]), hi[1] - fy0 * (hi[1] - lo[1])
+                text += (f": {_ex.AXES[rest[0]]} {u0:.2f}–{u1:.2f}, {_ex.AXES[rest[1]]} {v0:.2f}–{v1:.2f} {unit} "
+                         "(nothing evaluated again; Back or Zoom out to return)")
+            self.zoom_state.setText(text)
+        elif not on and self.zoom_state.text().startswith("magnified"):
+            self.zoom_state.setText("")
+        self.changed.emit()
+
     def zoom_back(self):
-        """One zoom level up, from memory; at the first level, back to the slice."""
+        """The previous view zoom of the picture; else one zoom level up, from memory; at the first level, back to
+        the slice."""
+        if self.view.canvas.view_back():
+            return
         if not self._zoom_history:
             self.zoom_out()
             return
@@ -908,17 +945,22 @@ class ZoomMixin:
         self._render_zoom()
 
     def _clear_zoom(self):
+        had = self._zoom is not None
         self._zoom = self._zoom_fields = None
         self._zoom_pending = False
         self._zoom_history.clear()
-        self.zoom_out_btn.setEnabled(False)
-        self.zoom_back_btn.setEnabled(False)
+        if had:                                     # the picture was the zoomed region: its view zoom goes with it
+            self.view.canvas.reset_view(emit=False)
+        on = self.view.canvas.is_view_zoomed()
+        self.zoom_out_btn.setEnabled(on)
+        self.zoom_back_btn.setEnabled(on or bool(self.view.canvas._view_back))
         self.zoom_state.setText("")
         self._compare_sync()
 
     def zoom_out(self):
         """Back to the slice from disk (the zoom's evaluation is dropped), and the whole box on the next output too
-        (a zoom window kept across outputs goes)."""
+        (a zoom window kept across outputs goes); the picture's view zoom goes too."""
+        self.view.canvas.reset_view()
         self._drop_kept_zoom()
         if self._zoom is None:
             return

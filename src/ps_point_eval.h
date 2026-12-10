@@ -103,6 +103,9 @@ void psPointEvalSetOwnership(double const *ownLo, double const *ownHi);
 // -1 when no usable map exists (process it). The map writer, which needs the tessellation type,
 // psWriteOccupancyIfMissing(DT&, User_options&), is declared with the workers (triangulation.cpp).
 int psOccupancyTouchesWindow(User_options const &partOpts, User_options const &mainOpts);
+// ... and the part of the window that map can reach: sets partOpts.psWindowCrop* (the partition's sub-grid box, ps_serve.cc
+// says how it is safe); false, with the crop off, without a usable map or when it would be the whole window.
+bool psOccupancyWindowCrop(User_options &partOpts, User_options const &mainOpts);
 
 // Is this run's / partition's tessellation in '--tessellation-cache' (its header matches the full
 // descriptor)? The batch partition loop then skips the particle selection.
@@ -111,6 +114,12 @@ bool psTessellationCached(User_options const &opts);
 // The deposit passes since the last reset that were meant for the GPU and ran on the CPU instead (ps_interpolation.cc);
 // reset = true also zeroes the count. DTFE() reports it after the loop (the partition loop's threads run at verbose 0).
 int psGpuFallbacksTaken(bool reset = false);
+
+// --grid-window: the tetrahedra that reach the window in the deposit passes this thread ran since its last reset (the largest
+// count of a pass: every pass filters the same set), counted alike by the GPU extraction walk and the CPU bound walk, so a
+// partition's count is the same on either device -- a cost measure that does not depend on the timing (the partition
+// loop's 'partition deposit seconds' line, which a stack tool plans a GPU split from). reset = true zeroes it.
+size_t psWindowTetsTaken(bool reset = false);
 
 // The deposit passes since the last reset whose face walk (--face-gradient) ran beside the GPU deposit
 // (ps_interpolation.cc PSEarlyFaceWalk): walks kept, walks thrown away after a failed device call, the kept walks'

@@ -645,7 +645,7 @@ def _dialog_class():
             crow.addWidget(self.colorbar_label)
             crow.addStretch(1)
             ol.addLayout(crow)
-            self.arrows = q["QCheckBox"]("Arrows (when the map shows them)")
+            self.arrows = q["QCheckBox"]("Arrows and flow lines (when the map shows them)")
             self.voids = q["QCheckBox"]("Void outlines (when the map shows them)")
             self.voids.setToolTip("With the outlines drawn, a CSV of those voids is written beside a saved map")
             ol.addWidget(self.arrows)
@@ -845,9 +845,9 @@ def _dialog_class():
                               else "This output's h is not known: its axes are in Mpc.")
                              + " Mpc/h stays your choice for the outputs that know their h.")
             if grid:
-                notes.append("The figure grid draws no arrows.")
+                notes.append("The figure grid draws no arrows or flow lines.")
             elif not self.ctx.get("arrows"):
-                notes.append("The map shows no arrows now.")
+                notes.append("The map shows no arrows or flow lines now.")
             if not self.ctx.get("voids"):
                 notes.append("No void outlines on screen now.")
             self.note.setText(" ".join(notes))

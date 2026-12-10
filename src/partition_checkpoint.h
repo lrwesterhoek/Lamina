@@ -204,8 +204,16 @@ inline std::string settingsKey(User_options const &u)
 #endif
 #ifdef PHASE_SPACE
     // the resolved share of a mixed GPU run (DTFE.cpp psResolveGpuShare): which partitions deposit on the GPU, a
-    // rule of their index; an all-GPU run writes no line
-    if ( u.psGpuShareMille < 1000 ) k << "gpu-share=" << u.psGpuShareMille << '\n';
+    // rule of their index; an all-GPU run writes no line. A live split ('live': the timing decides, so any split resumes
+    // it) and a listed one ('list:I,J,...') say so instead
+    if ( u.psGpuLive ) k << "gpu-share=live\n";
+    else if ( u.psGpuListSet )
+    {
+        k << "gpu-share=list:";
+        for ( size_t i = 0; i < u.psGpuList.size(); ++i ) k << ( i ? "," : "" ) << u.psGpuList[i];
+        k << '\n';
+    }
+    else if ( u.psGpuShareMille < 1000 ) k << "gpu-share=" << u.psGpuShareMille << '\n';
 #endif
     k << "partition=";
     for ( size_t p : u.partition ) k << p << ',';
@@ -215,15 +223,25 @@ inline std::string settingsKey(User_options const &u)
     return k.str();
 }
 
-// the GPU share (per mille) a settings key holds: its 'gpu-share=' line, else 1000 (an all-GPU or a CPU run);
-// '--resume' with '--gpu-share auto' or 'mixed' adopts it (DTFE.cpp psResolveGpuShare)
-inline long keyGpuShareMille(std::string const &key)
+// the value of a settings key's 'gpu-share=' line ('600', 'live', 'list:0,2'), empty without one (an all-GPU or a CPU run)
+inline std::string keyGpuShareText(std::string const &key)
 {
     std::istringstream is( key );
     std::string l;
     while ( std::getline( is, l ) )
-        if ( l.rfind( "gpu-share=", 0 ) == 0 ) return std::stol( l.substr( 10 ) );
-    return 1000;
+        if ( l.rfind( "gpu-share=", 0 ) == 0 ) return l.substr( 10 );
+    return std::string();
+}
+
+// the GPU share (per mille) a settings key holds: its 'gpu-share=' line, else 1000 (an all-GPU or a CPU run); -1 for a
+// live or listed split (keyGpuShareText says which). '--resume' with '--gpu-share auto' or 'mixed' adopts it (DTFE.cpp
+// psResolveGpuShare)
+inline long keyGpuShareMille(std::string const &key)
+{
+    std::string const t = keyGpuShareText( key );
+    if ( t.empty() ) return 1000;
+    if ( t.find_first_not_of( "0123456789" ) != std::string::npos ) return -1;
+    return std::stol( t );
 }
 
 // The manifest: the text header of the checkpoint file

@@ -31,6 +31,16 @@ SIM = "SYNEXP-1-Dark"
 N, BOX = 64, 64.0
 
 
+def on_tab(x, w) -> bool:
+    """Whether 'w' shows in the Explore pane 'x' once its tab is in front (a widget on another tab is not visible
+    until then, whatever its own state)."""
+    pages = getattr(x, "pages", None)
+    for i in range(pages.count() if pages is not None else 0):
+        if pages.widget(i).isAncestorOf(w):
+            return w.isVisibleTo(pages.widget(i))
+    return w.isVisibleTo(x)
+
+
 def check(name, ok, detail=""):
     (PASS if ok else FAIL).append(name)
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + ("" if ok else f"   [{detail}]"))
@@ -888,7 +898,7 @@ def gui():
               and "crossing" in res["r_v_defs"] and list(x._void_cache)[0][-1] == 0.0,
               str(res.get("error", ""))[:300])
         from PySide6.QtWidgets import QFormLayout
-        form = x._out_form_map
+        form = x._overlay_form
         vrow = form.itemAt(form.getWidgetPosition(x.voids)[0], QFormLayout.FieldRole).layout()
         check("1. 'Voids as' sits in the Voids row and draws the ellipsoids by default (one choice for the map and the "
               "3D view); beside them the dashed tick offers R_v's sphere, beside the spheres R_eff",
@@ -1392,7 +1402,7 @@ def voids_ellipsoids_gui():
         sig_cells = float(res["sigma_mpc"]) / (BOX / N)
         note0 = x.void_note.text()
         check("15. the grey line under the Voids row names the voids' field while the map shows another",
-              x.void_note.isVisibleTo(x) and note0.startswith("found in the density smoothed in 3D at ")
+              on_tab(x, x.void_note) and note0.startswith("found in the density smoothed in 3D at ")
               and f"tick 3D and set Smoothing to {sig_cells:.1f}".rstrip("0").rstrip(".") + " to see" in note0, note0)
         x.smooth.setValue(round(sig_cells, 1))
         x.smooth3d.setChecked(True)
@@ -1406,12 +1416,12 @@ def voids_ellipsoids_gui():
         check("15. '3D' beside Smoothing: the map is the slice of the density cube smoothed in 3D (the catalogue's "
               "periodic Gaussian); the grey line goes while the map shows the voids' own field", ok
               and np.abs(x._plane - want_plane).max() < 1e-5 * np.abs(want_plane).max() and not x.void_note.text()
-              and not x.void_note.isVisibleTo(x), f"{np.abs(x._plane - want_plane).max()} {x.void_note.text()}")
+              and not on_tab(x, x.void_note), f"{np.abs(x._plane - want_plane).max()} {x.void_note.text()}")
         shown_saved, ell_saved = res["_shown"].copy(), res["_shown_ell"].copy()
         res["_shown"][:] = False                    # a catalogue without a void to draw, the map on its field
         res["_shown_ell"][:] = False
         x._void_note()
-        none_text, none_vis = x.void_note.text(), x.void_note.isVisibleTo(x)
+        none_text, none_vis = x.void_note.text(), on_tab(x, x.void_note)
         res["_shown"][:], res["_shown_ell"][:] = shown_saved, ell_saved
         x._void_note()
         other_field = next(x.field.itemData(i_) for i_ in range(x.field.count()) if x.field.itemData(i_) != "density")
@@ -1534,7 +1544,7 @@ def voids_ellipsoids_gui():
         box.setValue(second + BOX / N)              # typed or set: committed at once, a search
         started = wait_for(qa, lambda: x._void_proc is not None, 5)
         x.stop_void_search()                        # what the launcher does when a heavy job starts
-        stopped_text, stopped_vis = x.void_note.text(), x.void_note.isVisibleTo(x)
+        stopped_text, stopped_vis = x.void_note.text(), on_tab(x, x.void_note)
         x.voids.setChecked(False)
         x.voids.setChecked(True)
         again = x._void_proc is not None and not x.void_note.text().startswith("stopped")
@@ -1846,7 +1856,7 @@ def view3d_gui():
         axis, index = x.axis.currentIndex(), x.index.value()
         check("10. the 3D view draws a volume by default (the planes one choice away), the planes' controls hidden; "
               "in perspective", x.view3d_style.currentData() == "volume" and view.view3d.style == "volume"
-              and x.volume3d_box.isVisibleTo(x) and not x.planes3d_box.isVisibleTo(x)
+              and on_tab(x, x.volume3d_box) and not on_tab(x, x.planes3d_box)
               and x.view3d_persp.isChecked() and view.view3d.cam.perspective)
         x.view3d_style.setCurrentIndex(x.view3d_style.findData("planes"))     # the planes' checks (view3d_volume_gui:
         x.view3d_persp.setChecked(False)                                       # the volume's), orthographic: the
@@ -3565,8 +3575,8 @@ def view3d_volume_gui():
               "controls shown, the planes' hidden",
               ok and prep["shape"] == (64, 64, 64) and np.array_equal(avg["values"], cube)
               and (cached is None or avg["values"] is cached) and "a volume of 64³ cells" in view.title.text()
-              and "the grid's own cells" in x.view3d_state.text() and x.volume3d_box.isVisibleTo(x)
-              and not x.planes3d_box.isVisibleTo(x) and v3.style == "volume" and v3.volume is prep,
+              and "the grid's own cells" in x.view3d_state.text() and on_tab(x, x.volume3d_box)
+              and not on_tab(x, x.planes3d_box) and v3.style == "volume" and v3.volume is prep,
               f"{prep['shape']} {view.title.text()} {x.view3d_state.text()}")
         tf = x._3d_tf
         check("11. ... a density opens from rho/rho_bar = 1 to its 99.9th percentile, in the map's colours; the colour "
@@ -3723,7 +3733,7 @@ def view3d_volume_gui():
         ok = wait_for(qa, lambda: not x._3d_busy and x._3d_res is not None and x._3d_res.get("volume") is None
                       and any(p is not None for p in x._3d_res["planes"]), 30)
         check("11. the planes again: their controls back, the planes read", ok and v3.style == "planes"
-              and x.planes3d_box.isVisibleTo(x) and not x.volume3d_box.isVisibleTo(x))
+              and on_tab(x, x.planes3d_box) and not on_tab(x, x.volume3d_box))
         qa.processEvents()
         v3.repaint()
         ok_pt = bool(v3._drawn)
@@ -3946,6 +3956,8 @@ def mean_field_data(data: Path) -> Path:
         h = f.create_group("Header").attrs
         h["BoxSize"], h["Redshift"], h["HubbleParam"], h["HFreeUnits"] = MF_BOX * 1000.0, MF_Z, MF_H, 1
         h["NumPart_ThisFile"], h["MassTable"] = np.array([0, n ** 3, 0, 0, 0, 0]), np.array([0, 1.0, 0, 0, 0, 0])
+        # its Lagrangian positions' dataset (empty: only named), or a phase-space exact zoom of it is held for want of ICs
+        f.create_dataset("PartType1/InitialCoordinates", shape=(0, 3), dtype="f4")
     rng = np.random.default_rng(21)
     write_grids(d, "ps_output", n)
     (300.0 * rng.normal(size=(n, n, n, 3))).astype(np.float32).tofile(str(d / "ps_output.a_vel"))
@@ -5004,7 +5016,7 @@ def view3d_remembered():
               all(got[k] == st[k] for k in keys) and st["view3d_style"] == "planes" and st["view3d_persp"] is False
               and st["view3d_opacity"] == 60 and st["view3d_detail"] == 512 and st["vol3d_opacity"] == 70
               and defaults != {k: st[k] for k in keys} and not vb.view3d.cam.perspective and vb.view3d.opacity == 0.6
-              and vb.view3d.style == "planes" and b.planes3d_box.isVisibleTo(b) and not b.volume3d_box.isVisibleTo(b)
+              and vb.view3d.style == "planes" and on_tab(b, b.planes3d_box) and not on_tab(b, b.volume3d_box)
               and b.vol3d_opacity_text.text() == a.vol3d_opacity_text.text() != "" and not b.view3d_toggle.isChecked()
               and not any("toggle" in k or "range" in k for k in st), f"{st} {got}")
         c, vc = fresh()
@@ -5014,7 +5026,7 @@ def view3d_remembered():
                          "view3d_opacity": None, "vol3d_opacity": "x"})
         check("10. ... a state saved before them (or holding values not offered) leaves today's defaults",
               {k: c.state()[k] for k in keys} == defaults and vc.view3d.cam.perspective
-              and c.volume3d_box.isVisibleTo(c) and not c.planes3d_box.isVisibleTo(c), str(c.state()))
+              and on_tab(c, c.volume3d_box) and not on_tab(c, c.planes3d_box), str(c.state()))
     finally:
         for x in made:
             x.shutdown()
@@ -5119,7 +5131,7 @@ def explore_details():
     try:
         x.refresh_outputs()
         wait_for(qa, lambda: not x._busy and x._plane is not None, 30)
-        form = x._out_form_map
+        form = x._overlay_form
         row, role = form.getWidgetPosition(x.voids)
         field = form.itemAt(row, QFormLayout.FieldRole)
         check("one 'Voids' control: its tick is the label of the row of its options (R_eff, sigma, Go to its centre); "
@@ -5135,18 +5147,27 @@ def explore_details():
               and hdr.sectionResizeMode(5) == QHeaderView.ResizeToContents
               and hdr.sectionSize(1) >= fm.horizontalAdvance("ρ/ρ̄") + 2 * fm.averageCharWidth(),
               f"{hdr.sectionSize(1)} {fm.horizontalAdvance('ρ/ρ̄')}")
-        check("the Save buttons (still the view's save_btn and save_opts_btn) sit in the left pane's Map group",
-              x.isAncestorOf(view.save_btn) and x.isAncestorOf(view.save_opts_btn)
-              and not view.isAncestorOf(view.save_btn) and view.save_btn.isVisibleTo(x) and view.save_btn.isEnabled())
-        # the zoom's two kinds, by what they compute (both exact in their way: not Fast/Exact): point values from the
-        # query server at once, the default, or the exact cell averages of a run on the region; the Streams group has
-        # no residency control (the binary fits its partitions in memory)
+        check("the Save buttons (the view's save_btn and save_opts_btn) sit on the bar over the map, with the zoom's "
+              "Back and Zoom out before them",
+              view.isAncestorOf(view.save_btn) and view.isAncestorOf(view.save_opts_btn)
+              and view.isAncestorOf(x.zoom_back_btn) and view.isAncestorOf(x.zoom_out_btn)
+              and view.bar_tools.indexOf(x.zoom_back_btn) < view.bar_tools.indexOf(view.save_btn)
+              and not x.isAncestorOf(view.save_btn) and view.save_btn.isVisibleTo(view) and view.save_btn.isEnabled())
+        check("the left pane: Output and Map always in sight, the rest in the tabs " + ", ".join(E.PAGE_NAMES),
+              [x.pages.tabText(i).replace("&&", "&") for i in range(x.pages.count())] == list(E.PAGE_NAMES)
+              and x.isAncestorOf(x.field) and not x.pages.isAncestorOf(x.field) and not x.pages.isAncestorOf(x.index)
+              and x.pages.isAncestorOf(x.cmap) and x.pages.isAncestorOf(x.voids) and x.pages.isAncestorOf(x.compare)
+              and x.pages.isAncestorOf(x.server_btn) and x.pages.isAncestorOf(x.view3d_toggle))
+        # the zoom's three kinds, by what they compute: the picture magnified (nothing evaluated again, the default),
+        # point values from the query server, or the exact cell averages of a run on the region; the Streams group
+        # has no residency control (the binary fits its partitions in memory)
         zk = x.zoom_kind
-        check("the Zoom group's pair reads 'Point values (instant)' (the default) and 'Exact cell averages "
-              "(recompute)'; no 'exact' tick and no 'Partitions in memory' control are left",
-              [b.text() for b in zk.radios] == ["Point values (instant)", "Exact cell averages (recompute)"]
-              and zk.value() == "point" and zk.radios[0].isChecked() and zk.isVisibleTo(x)
-              and zk.button("point").toolTip() and zk.button("exact").toolTip()
+        check("the Zoom group's kinds read 'Magnify (instant)' (the default), 'Point values (query server)' and "
+              "'Exact cell averages (recompute)'; no 'exact' tick and no 'Partitions in memory' control are left",
+              [b.text() for b in zk.radios] == ["Magnify (instant)", "Point values (query server)",
+                                                 "Exact cell averages (recompute)"]
+              and zk.value() == "view" and zk.radios[0].isChecked() and on_tab(x, zk)
+              and zk.button("view").toolTip() and zk.button("point").toolTip() and zk.button("exact").toolTip()
               and not [w for w in x.findChildren(QCheckBox) if w.text().lower() == "exact"]
               and not [w for w in x.findChildren(QLabel) if "Partitions in memory" in w.text()]
               and not hasattr(x, "zoom_exact") and not hasattr(x, "resident"),
@@ -5177,6 +5198,29 @@ def explore_details():
         check("the exact zoom's plan is a plain function (explore_zoom.exact_zoom_plan); the pane's method gives it the "
               "snapshot chosen, the cache folder and the running server's split: the same plan",
               plain(m) == plain(f) and (m["cmd"] is not None or m["note"]), f"{m['note']!r} {f['note']!r}")
+        # the tessellation cache: on the runs' scratch disk when one is set and there, else beside the data
+        scratch, gone = TMP / "scratch disk", TMP / "unmounted disk"
+        scratch.mkdir(exist_ok=True)
+        check("the tessellation cache goes to the scratch disk when one is set and mounted, else beside the data",
+              E.default_cache_dir(str(data), [str(gone), str(scratch)]) == scratch / ".dtfe-tessellation-cache"
+              and E.default_cache_dir(str(data), [str(gone), ""]) == data / ".dtfe-tessellation-cache"
+              and E.default_cache_dir(str(data)) == data / ".dtfe-tessellation-cache")
+        x._ic_roots_fn = lambda: [str(scratch)]
+        x._cache_user_set = False
+        x._show_output(x.current)
+        default_ok = x.cache_edit.text() == str(scratch / ".dtfe-tessellation-cache")
+        x.cache_edit.setText(str(TMP / "my cache"))
+        x.cache_edit.textEdited.emit(str(TMP / "my cache"))
+        kept = x.state()["cache_dir"]
+        y = E.ExploreControls(E.ExploreView(), lambda: str(data), lambda: [])
+        y.restore_state({"cache_dir": kept})
+        x.cache_edit.setText("")
+        x.cache_edit.textEdited.emit("")
+        check("... the pane shows that default; a folder typed is remembered across restarts, and emptied the default "
+              "comes back", default_ok and kept == str(TMP / "my cache") and y._cache_user_set
+              and y.cache_edit.text() == kept and not x._cache_user_set and x.state()["cache_dir"] == "",
+              f"{x.cache_edit.text()} {kept}")
+        y.shutdown()
     finally:
         rs.dtfe_processes = real_procs
         x.shutdown()
@@ -5852,17 +5896,16 @@ def contours_gui():
         x.snap_combo.setCurrentIndex(x.snap_combo.findData(99))
         x.index.setValue(32)
         shown(lambda: x._req["index"] == 32 and x._req["axis"] == 2 and x.current.snap == 99)
-        form = x._out_form_map
+        form = x._overlay_form
         rows_ = [(form.itemAt(r_, QFormLayout.LabelRole), form.itemAt(r_, QFormLayout.FieldRole))
                  for r_ in range(form.rowCount())]
-        r_comp = next((r_ for r_, (_l, f_) in enumerate(rows_) if f_ is not None and f_.layout() is not None
-                       and f_.layout().indexOf(x.component) >= 0), -9)
-        lab, fld = rows_[r_comp + 1] if 0 <= r_comp + 1 < len(rows_) else (None, None)
+        lab, fld = rows_[0] if rows_ else (None, None)
         lay = fld.layout() if fld is not None else None
-        check("13. one 'Contours' tick in the Map group, heading the row under the component's (as the Voids tick "
-              "heads its row), off by default, a tooltip of at most two lines; the level slider beside it, greyed "
+        check("13. one 'Contours' tick heading the first row of the Overlays tab (as the Voids tick heads its row), "
+              "off by default, a tooltip of at most two lines; the level slider beside it, greyed "
               "out while the tick is off, at the rule's own detail, its count empty",
               lab is not None and lab.widget() is x.contours and lay is not None
+              and x.pages.tabText(E.PAGE_NAMES.index("Overlays")) == "Overlays"
               and lay.indexOf(x.contour_detail) >= 0 and lay.indexOf(x.contour_count) > lay.indexOf(x.contour_detail)
               and x.contours.text() == "Contours" and not x.contours.isChecked() and x.contours.isEnabled()
               and tip_lines(x.contours.toolTip()) <= 2 and tip_lines(E.CONTOURS_TIP) <= 2

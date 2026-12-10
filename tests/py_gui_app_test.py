@@ -2562,6 +2562,23 @@ def _zoom(qa, w, x, QTest, img):
     x.zoom_res.setValue(96)
     check("no zoom yet: Zoom Out is off in the menu and on the tab", not w.zoom_out_action.isEnabled()
           and not x.zoom_out_btn.isEnabled() and not x.is_zoomed())
+    # the default kind, Magnify: the picture magnified, nothing evaluated (no server request, no new plane)
+    canvas = w.explore_view.canvas
+    plane_before = x._plane
+    check("the zoom's default kind is Magnify", x.zoom_kind.value() == "view")
+    x._dragged(img.height() // 4, img.width() // 4, img.height() // 2, img.width() // 2)
+    qa.processEvents()
+    v = canvas.view
+    check("Magnify: a drag shows that part of the same picture at once (no request, the same plane), Zoom Out on "
+          "in the menu and on the tab, the zoom line says so",
+          v is not None and not x._zoom_pending and not x.is_zoomed() and x._plane is plane_before
+          and abs(v[0] - 0.25) < 0.02 and abs(v[1] - 0.25) < 0.02 and w.zoom_out_action.isEnabled()
+          and x.zoom_out_btn.isEnabled() and x.zoom_state.text().startswith("magnified"), f"{v} {x.zoom_state.text()}")
+    x.zoom_out()
+    qa.processEvents()
+    check("... Zoom Out shows the whole picture again", canvas.view is None and not w.zoom_out_action.isEnabled()
+          and not x.zoom_out_btn.isEnabled() and x.zoom_state.text() == "", f"{canvas.view} {x.zoom_state.text()!r}")
+    x.zoom_kind.set_value("point")                    # the rest: point values through the query server
     x._dragged(img.height() // 4, img.width() // 4, img.height() // 2, img.width() // 2)
     ok = wait_for(lambda: x.is_zoomed() and not x._zoom_pending, 60)
     z = x._zoom
@@ -2702,6 +2719,30 @@ def _zoom_progress(w, tmp, x, img):
           "older state's residency is not read",
           x.server_btn.isEnabled() and x.server_state.text() != E.NO_SNAPSHOT_TEXT
           and "resident" not in (x.server_kwargs() or {}), x.server_state.text())
+    # a phase-space output whose Lagrangian positions cannot be found (its IC file on a disk not mounted): the button
+    # is held and the state line says why and where to pick them; ICs chosen by hand are passed, and remembered
+    real = G.server_settings
+    ps_out = bool((x.server_kwargs() or {}).get("phase_space"))
+    try:
+        G.server_settings = lambda *a, **k: dict(real(*a, **k), lagrangian_input=str(tmp / "unmounted" / "ics.hdf5"))
+        x._refresh_server_button()
+        held = (not x.server_btn.isEnabled() and "not there" in x.server_state.text() and "ICs…" in x.server_state.text()
+                and not x.ics_btn.isHidden())
+        why_held = (x.server_btn.isEnabled(), x.server_state.text(), x.ics_btn.isHidden(), ps_out)
+    finally:
+        G.server_settings = real
+    x._refresh_server_button()
+    check("a phase-space server without its ICs is held: the state line names the missing file and ICs…; once they "
+          "are there again the button comes back with 'not running'",
+          ps_out and held and x.server_btn.isEnabled() and x.server_state.text() == "not running",
+          f"{why_held} {x.server_state.text()}")
+    hand = tmp / "hand_ics.hdf5"
+    hand.write_bytes(b"ics")
+    x._ics[x._ics_key(x.current)] = str(hand)
+    check("ICs chosen by hand reach the server's arguments and the remembered state",
+          (x.server_kwargs() or {}).get("lagrangian_input") == str(hand)
+          and x.state()["ics"] == {x._ics_key(x.current): str(hand)}, str(x.server_kwargs()))
+    x._ics.clear()
     x.server_partition = 2
     x.cache_edit.setText(str(tmp / "tess_comp"))
     w.server_action.trigger()

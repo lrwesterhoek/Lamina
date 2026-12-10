@@ -66,6 +66,71 @@ static inline void psSubgridBox(PSPassCtx const &passCtx, size_t &psKeptCells)
     }
     if ( windowMode )
         for (int d = 0; d < NO_DIM; ++d) { subOrigin[d] = userOptions.psWindowLo[d]; subDims[d] = userOptions.psWindowDims[d]; }
+    // a partition's crop of the window (psOccupancyWindowCrop): every tet that reaches the window reaches it inside the crop
+    // only, so the pass's tests against "the window" (this box) take the same tets and cells
+    if ( windowMode && userOptions.psWindowCropOn )
+        for (int d = 0; d < NO_DIM; ++d) { subOrigin[d] = userOptions.psWindowCropLo[d]; subDims[d] = userOptions.psWindowCropDims[d]; }
+    // DTFE_DEBUG_WINDOW_CROP=1: checks that claim on every owned tet, its cell span widened by a cell each side (either
+    // deposit's rounding, the sampled ring): on each axis, every window cell of a span that reaches the window lies in the crop
+    if ( windowMode && userOptions.psWindowCropOn && Env::flag( "DTFE_DEBUG_WINDOW_CROP" ) )
+    {
+        bool const periodic = userOptions.periodic;
+        std::vector<char> inWin[NO_DIM], inCrop[NO_DIM];
+        for (int d = 0; d < NO_DIM; ++d)
+        {
+            size_t const n = nGrid[d];
+            inWin[d].assign( n, char(0) ); inCrop[d].assign( n, char(0) );
+            for (size_t k = 0; k < userOptions.psWindowDims[d]; ++k) inWin[d][( userOptions.psWindowLo[d] + k ) % n] = 1;
+            for (size_t k = 0; k < subDims[d]; ++k) inCrop[d][( subOrigin[d] + k ) % n] = 1;
+        }
+        auto cellOf = [&](long const c, int const d, long &g) -> bool
+        {
+            long const n = long(nGrid[d]);
+            if ( periodic ) { g = ((c % n) + n) % n; return true; }
+            g = c;
+            return c >= 0 && c < n;
+        };
+        size_t nReach = 0, nBad = 0;
+        PS_FOREACH_FINITE_CELL
+        {
+            Cell_handle cell = itC;
+            PSCellGeometry geo;
+            if ( !psFilterCell(cell, userOptions, boxCoordinates, true, NULL, geo) ) continue;
+            Real (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
+            long lo[NO_DIM], hi[NO_DIM];
+            bool reaches = true;
+            for (int d = 0; d < NO_DIM && reaches; ++d)
+            {
+                double eLo = double(ep[0][d]), eHi = eLo;
+                for (int v = 1; v <= NO_DIM; ++v) { eLo = std::min( eLo, double(ep[v][d]) ); eHi = std::max( eHi, double(ep[v][d]) ); }
+                lo[d] = long( std::floor( (eLo - double(boxCoordinates[2*d])) / double(dx[d]) ) ) - 1;
+                hi[d] = long( std::floor( (eHi - double(boxCoordinates[2*d])) / double(dx[d]) ) ) + 2;
+                if ( periodic && hi[d] - lo[d] > long(nGrid[d]) ) hi[d] = lo[d] + long(nGrid[d]);
+                bool meet = false;
+                long g = 0;
+                for (long c = lo[d]; c < hi[d] && !meet; ++c) if ( cellOf( c, d, g ) && inWin[d][size_t(g)] ) meet = true;
+                reaches = meet;
+            }
+            if ( !reaches ) continue;
+            ++nReach;
+            bool bad = false;
+            for (int d = 0; d < NO_DIM && !bad; ++d)
+            {
+                long g = 0;
+                for (long c = lo[d]; c < hi[d] && !bad; ++c)
+                    if ( cellOf( c, d, g ) && inWin[d][size_t(g)] && !inCrop[d][size_t(g)] ) bad = true;
+            }
+            if ( bad ) ++nBad;
+        }
+        std::fprintf( stderr, "DTFE_DEBUG_WINDOW_CROP: crop" );
+        for (int d = 0; d < NO_DIM; ++d) std::fprintf( stderr, " [%zu+%zu)", subOrigin[d], subDims[d] );
+        std::fprintf( stderr, " of window" );
+        for (int d = 0; d < NO_DIM; ++d) std::fprintf( stderr, " [%zu+%zu)", userOptions.psWindowLo[d], userOptions.psWindowDims[d] );
+        std::fprintf( stderr, ": %zu tets reach the window, %zu of them outside the crop\n", nReach, nBad );
+        if ( nBad > 0 )
+            throwError( "DTFE_DEBUG_WINDOW_CROP: " + std::to_string( nBad ) + " tetrahedra reach the window outside the "
+                        "partition's crop (psOccupancyWindowCrop)." );
+    }
 }
 
 // The sample positions per axis, in double (samplePosAxis[d][g * nSub + k]), and the grid's lengths.

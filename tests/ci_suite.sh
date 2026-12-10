@@ -84,6 +84,7 @@ run_program_suites() {
     step "PS points in the grids' conventions"; tests/ps_point_conventions_check.sh --no-build
     step "standard point evaluation";           tests/dtfe_point_eval_check.sh --no-build
     step "exact point location + --serve";      tests/point_exact_serve_check.sh --no-build
+    step "slice stacks (point and exact)";      tests/pointeval_stack_check.sh --no-build
     step "exact hidden-streams flag";           tests/ps_hidden_streams_check.sh --no-build
     step "window == full run";                  tests/ps_window_check.sh --no-build
     step "non-periodic suite";                  "$PY" tests/ps_nonperiodic_test.py --no-build
@@ -214,6 +215,8 @@ stage_gui() {
     local gp="${DTFE_GUI_PYTHON:-$PY}"
     step "Explore: void inspector, outlines, smoothing, memory guard"; QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}" "$gp" tests/py_gui_explore_test.py
     step "launcher: memory strip, Running now, void catalogues, run files"; QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}" "$gp" tests/py_gui_app2_test.py
+    step "Explore: flow lines (streamlines, path lines, streaklines across redshift)"; QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}" "$gp" tests/py_gui_flow_test.py
+    step "Explore: slice stacks (point and exact) in the Hi-res slice menu"; QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}" "$gp" tests/py_gui_stack_test.py
 }
 
 [ "$#" -gt 0 ] || { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${SCRIPT_DIR}/${BASH_SOURCE[0]##*/}"; exit 2; }

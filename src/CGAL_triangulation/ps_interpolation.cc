@@ -44,6 +44,17 @@ int psGpuFallbacksTaken(bool reset)
     return reset ? psGpuFallbacks.exchange( 0 ) : psGpuFallbacks.load();
 }
 
+// The window tetrahedra of this thread's passes since its last reset (ps_point_eval.h psWindowTetsTaken): the GPU extraction
+// walk and the CPU bound walk each report their pass's count, the largest kept.
+static thread_local size_t psWindowTets = 0;
+static inline void psWindowTetsCount(size_t const n) { if ( n > psWindowTets ) psWindowTets = n; }
+size_t psWindowTetsTaken(bool reset)
+{
+    size_t const n = psWindowTets;
+    if ( reset ) psWindowTets = 0;
+    return n;
+}
+
 // The face walks beside the GPU deposit (the default, PSEarlyFaceWalk; ps_point_eval.h psFaceWalksEarlyTaken):
 // the passes whose walk was kept, the walks thrown away after a failed device call, the kept walks' summed wall time
 // and the part of it their passes still waited for after the device call had returned (microseconds).
@@ -617,6 +628,9 @@ void interpolateGrid_phaseSpace(DT &dt,
         bool const fDenL = field.density;
         bool const fVelL = field.velocity;
         bool const fScalL = field.scalar;
+        // the exact deposit's moments: the volume (density, streams, caustics, gradients), the centroid for the velocity
+        // and scalar means (velBar), the second moments for the dispersion
+        int const exMomOrderL = fVDispL ? 2 : ( needVelValuesL || fScalL ) ? 1 : 0;
         bool const auditL = massAudit;
         // the fixed-point mass grid (null: the float density) and how this thread adds to it: atomically when
         // the copy mode's threads share it, plainly when this thread owns its cells (one thread, or a slab); its
@@ -1033,8 +1047,12 @@ void interpolateGrid_phaseSpace(DT &dt,
                     },
                     [&](int const *, long const *loc, r3d_poly &piece)
                     {
-                        r3d_real mom[10];
-                        exactSweep::reduce<2>( piece, mom );
+                        // only the moments the fields read (exMomOrderL), the rest left 0: a lower order's moments
+                        // are the same moments of order 2 to the bit (exact_sweep.h)
+                        r3d_real mom[10] = { 0., 0., 0., 0., 0., 0., 0., 0., 0., 0. };
+                        if ( exMomOrderL == 2 ) exactSweep::reduce<2>( piece, mom );
+                        else if ( exMomOrderL == 1 ) exactSweep::reduce<1>( piece, mom );
+                        else exactSweep::reduce<0>( piece, mom );
                         if ( !(mom[0] > 0.) ) return;
                         addPiece( (size_t(loc[0]) * subDimsL[1] + size_t(loc[1])) * subDimsL[2] + size_t(loc[2]), mom );
                     } );

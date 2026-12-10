@@ -16,7 +16,7 @@ from PySide6.QtCore import QObject, QProcess, Qt, QThread, QTimer, Signal, Slot
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFileDialog, QFormLayout, QFrame, QGroupBox, QHBoxLayout,
     QHeaderView, QLabel, QLineEdit, QMessageBox, QProgressBar, QPushButton, QSlider, QSpinBox, QTableWidget,
-    QToolButton, QVBoxLayout, QWidget,
+    QTabWidget, QToolButton, QVBoxLayout, QWidget,
 )
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -27,15 +27,19 @@ import runspec as rs  # noqa: E402
 from app_widgets import ChoiceRadios, tip_auto  # noqa: E402  (tip_auto: a long tooltip, its What's This)
 # its parts, one module each (ExploreControls' mixins; the classes and functions re-exported, explore.<name> as
 # before): explore_canvas the map widgets, explore_grid the figure grid, explore_save Save image, explore_server the
-# point-query server, explore_voids the void outlines, explore_zoom the zoom, explore_3d the 3D view
+# point-query server, explore_voids the void outlines, explore_zoom the zoom, explore_3d the 3D view, explore_flow the
+# flow lines
 from explore_3d import SHAPE_ITEMS, SHAPE_TIP, View3D, View3DMixin, planes3d  # noqa: E402
 from explore_canvas import ColorBar, ImageCanvas, contour_paths, stroke_layer  # noqa: E402,F401  (re-exported)
+from explore_flow import FlowMixin, FlowWorker  # noqa: E402,F401  (re-exported)
 from explore_grid import (GridMixin, grid_differences, grid_dpi, grid_figure, grid_items,  # noqa: E402,F401
                           grid_suptitle, grid_tile_circles, grid_tile_contours, grid_tile_marks, grid_tiles,
                           grid_unit, panel_label)
 from explore_save import SaveMixin  # noqa: E402
 from explore_server import ServerMixin, ServerWorker  # noqa: E402,F401  (re-exported)
 import explore_voids as XV  # noqa: E402  (the void smoothing box, the search's time)
+import explore_stack as XS  # noqa: E402  (slice stacks in the Hi-res slice menu)
+import explore_ahead as AH  # noqa: E402  (their neighbouring planes made ahead)
 from explore_voids import VoidsMixin  # noqa: E402
 from explore_zoom import ExactZoomWorker, ZoomMixin, load_exact_planes  # noqa: E402,F401
 
@@ -109,6 +113,8 @@ SMOOTH3D_TIP = ("Smooth the whole cube in 3D instead of this slice: the slice of
 
 CMAPS = ["viridis", "magma", "inferno", "cividis", "plasma", "RdBu_r", "coolwarm", "gray", "tab10", G.WEB_CMAP]
 AXES = ["x", "y", "z"]
+# the left pane's tabs under the always-shown Output and Map groups, in order
+PAGE_NAMES = ("Display", "Overlays", "Compare", "Zoom & streams", "3D")
 # the figure grid's layouts (rows, columns): a field at several redshifts side by side, or several fields of one
 # snapshot, composed as one figure
 GRID_LAYOUTS = [(1, 2), (2, 1), (2, 2), (1, 3), (3, 1), (2, 3), (3, 2), (3, 3)]
@@ -126,8 +132,12 @@ GROUP_OPENED = "opened files"
 KEPT_ZOOM_TEXT = "zoom window "     # the zoom line's start when a window carried from another output is not shown
 # what a drag on the map computes (the Zoom group's pair): the query server's point values, at once, or the program
 # run again on the region for its exact cell averages. Both are exact in their own way: the words are not Fast/Exact
-ZOOM_POINT_TEXT = "Point values (instant)"
+ZOOM_VIEW_TEXT = "Magnify (instant)"
+ZOOM_POINT_TEXT = "Point values (query server)"
 ZOOM_EXACT_TEXT = "Exact cell averages (recompute)"
+ZOOM_VIEW_TIP = ("Magnifies the picture on screen: nothing is evaluated again, so it is instant, and it stays while you "
+                 "step through slices, fields and redshifts. The scroll wheel or a pinch zooms too; a two-finger "
+                 "scroll or a middle-button drag moves the magnified picture; Back and Zoom out return.")
 ZOOM_POINT_TIP = ("The query server evaluates the dragged region again, point by point, at the resolution below "
                   "(no grid involved); every field of the list is shown from that one evaluation. Start the server "
                   "first.")
@@ -140,13 +150,25 @@ ZOOM_EXACT_TIP = ("Runs DTFE / PS-DTFE again on the dragged region, one slice ce
                   "region; a zoom that would take more than a minute asks first, with an estimate.")
 
 
-def default_cache_dir(near: str) -> Path:
-    """Where the query server keeps its tessellations: beside the data they come from (a TNG
-    output: the data root; your own file's output: its folder) -- that disk has the room, ~0.15
-    KB per tessellation vertex -- unless it is iCloud Drive or read-only, else the user cache."""
+def _cache_room(d: Path) -> bool:
+    """A folder the tessellation cache may go in: there, writable, not iCloud Drive."""
+    try:
+        return d.is_dir() and "Mobile Documents" not in str(d.resolve()) and os.access(d, os.W_OK)
+    except OSError:
+        return False
+
+
+def default_cache_dir(near: str, scratch=()) -> Path:
+    """Where the query server keeps its tessellations (~0.15 KB per tessellation vertex, tens of GB for a big
+    snapshot): on the runs' scratch disk when one is set and mounted ('scratch': the disk meant for big temporary
+    files, so an external disk keeps them off the internal one), else beside the data they come from (a TNG output:
+    the data root; your own file's output: its folder), unless that is iCloud Drive or read-only, else the user
+    cache."""
+    for s in scratch:
+        if str(s or "").strip() and _cache_room(Path(str(s)).expanduser()):
+            return Path(str(s)).expanduser() / ".dtfe-tessellation-cache"
     root = Path(near)
-    if str(near).strip() and root.is_dir() and "Mobile Documents" not in str(root.resolve()) \
-            and os.access(root, os.W_OK):
+    if str(near).strip() and _cache_room(root):
         return root / ".dtfe-tessellation-cache"
     base = Path.home() / ("Library/Caches" if sys.platform == "darwin" else ".cache")
     return base / "DTFE" / "tessellations"
@@ -307,7 +329,11 @@ class SliceWorker(QObject):
         out: G.OutputSet = req["output"]
         pts_side = pts_factor = None
         if req.get("pts"):                      # the point-evaluated hi-res slice in place of the grid's
-            plane, pts_side, pts_factor = pts_plane(out, req["pts"], req["field"], req["component"])
+            if XS.is_stack(req["pts"]):         # (or a plane of a stack: its own cell along the axis, 'stack_index')
+                plane, pts_side, pts_factor = XS.plane(req["pts"], req["stack_index"], req["field"], req["component"],
+                                                       axis=req["axis"], max_side=req.get("max_side", XS.MAX_SIDE))
+            else:
+                plane, pts_side, pts_factor = pts_plane(out, req["pts"], req["field"], req["component"])
             plane = G.smoothed(plane, req.get("smooth", 0))
         else:                                   # (a phase-space output's velocity derivatives: the family asked
             grad = req.get("ps_gradient", "stored")     # for, grids.OutputSet.slice; smoothed in 2D, or the cube's
@@ -321,26 +347,43 @@ class SliceWorker(QObject):
             plane = compare_planes(plane, b, req["compare_mode"])
         return plane, planes, pts_side, pts_factor
 
+    @staticmethod
+    def result(req: dict) -> dict:
+        """The map of a request: its plane read and coloured (raises on a plane it cannot make)."""
+        with G.watched(req.get("progress")):    # its reads report to the busy line and stop on its 'cancel'
+            plane, planes, pts_side, pts_factor = SliceWorker._planes(req)
+            arrows = None if not req.get("arrows") or req.get("pts") else req["output"].arrow_field(
+                req["field"], req["axis"], req["index"], smooth=req.get("smooth", 0),
+                gradient=req.get("ps_gradient", "stored"))
+        # image: horizontal = the first remaining axis, vertical = the second, increasing upward
+        img = np.ascontiguousarray(plane.T[::-1])
+        vr = req.get("vrange") if req.get("vrange") is not None else req.get("preview_vrange")   # (a stack's preview:
+        rgb, vrange = G.colorize(img, req["cmap"], log=req["log"], clip=(req["clip"], 100 - req["clip"]),   # the last
+                                 symmetric=req["symmetric"], vrange=vr)                     # map's colours)
+        if planes is not None or (pts_side or {}).get("stack"):     # (a stack's unwritten slices: no value)
+            rgb[~np.isfinite(img)] = NAN_GREY   # colorize paints NaN as vmin: on RdBu_r that would read 'A >> B'
+        lines = map_contours(plane, req, vrange, compare=planes is not None) if req.get("contours") else None
+        return {"rgb": np.ascontiguousarray(rgb), "plane": plane, "vrange": vrange, "request": req,
+                "arrows": arrows, "planes": planes, "pts_side": pts_side, "pts_factor": pts_factor,
+                "contours": lines}
+
     @Slot(object)
     def render(self, req: dict):
+        """A stack's plane comes from the planes made ahead when it is there (AHEAD), and its neighbours are made
+        next."""
         try:
-            with G.watched(req.get("progress")):    # its reads report to the busy line and stop on its 'cancel'
-                plane, planes, pts_side, pts_factor = self._planes(req)
-                arrows = None if not req.get("arrows") or req.get("pts") else req["output"].arrow_field(
-                    req["field"], req["axis"], req["index"], smooth=req.get("smooth", 0),
-                    gradient=req.get("ps_gradient", "stored"))
-            # image: horizontal = the first remaining axis, vertical = the second, increasing upward
-            img = np.ascontiguousarray(plane.T[::-1])
-            rgb, vrange = G.colorize(img, req["cmap"], log=req["log"], clip=(req["clip"], 100 - req["clip"]),
-                                     symmetric=req["symmetric"], vrange=req.get("vrange"))
-            if planes is not None:
-                rgb[~np.isfinite(img)] = NAN_GREY   # colorize paints NaN as vmin: on RdBu_r that would read 'A >> B'
-            lines = map_contours(plane, req, vrange, compare=planes is not None) if req.get("contours") else None
-            self.done.emit({"rgb": np.ascontiguousarray(rgb), "plane": plane, "vrange": vrange, "request": req,
-                            "arrows": arrows, "planes": planes, "pts_side": pts_side, "pts_factor": pts_factor,
-                            "contours": lines})
+            if req.get("preview_of") is not None:      # a quick preview: drawn once, never kept
+                self.done.emit(self.result(req))
+                return
+            res = AHEAD.make(req, self.result)
+            self.done.emit(res)
+            AHEAD.want(req)
         except Exception as e:                  # a partial file, a vanished disk
             self.failed.emit(failure_text(e))
+
+
+AHEAD = AH.Ahead(SliceWorker.result)    # a stack's neighbouring planes, made in the background (explore_ahead)
+STACK_PREVIEW_SIDE = 1024                # a stack plane not made yet: a quick preview this many pixels a side first
 
 
 class FullLoadWorker(QObject):
@@ -407,7 +450,15 @@ class ExploreView(QWidget):
         super().__init__()
         v = QVBoxLayout(self)
         self.title = QLabel("<b>Explore</b>")
-        v.addWidget(self.title)
+        self.title.setWordWrap(True)
+        # the bar over the map: its title, then the tools that act on the picture (ExploreControls puts the zoom's
+        # Back and Zoom out in 'bar_tools' too) and the save buttons
+        self.bar = QHBoxLayout()
+        self.bar.addWidget(self.title, 1)
+        self.bar_tools = QHBoxLayout()
+        self.bar_tools.setSpacing(4)
+        self.bar.addLayout(self.bar_tools)
+        v.addLayout(self.bar)
         # one dialog for every save: presets, title, axes, units, colour bar, overlays, margins, full resolution,
         # format; remembered between sessions. The buttons are the view's; ExploreControls places them in the
         # left pane's Map group, beside the controls they save the result of
@@ -417,6 +468,8 @@ class ExploreView(QWidget):
                                      "options: title, frame, ticks, axis names and unit, colour bar, arrows and void "
                                      "outlines, margins, dpi, width, full resolution, PNG, PDF, SVG or TIFF")
         self.save_btn = QPushButton("Save image…")
+        self.bar_tools.addWidget(self.save_btn)
+        self.bar_tools.addWidget(self.save_opts_btn)
         self.canvas = ImageCanvas()
         v.addWidget(self.canvas, 1)
         # the busy line in the map's top-left corner (ExploreControls._load_progress): what the map or the figure grid
@@ -458,6 +511,7 @@ class ExploreView(QWidget):
         fm = hdr.fontMetrics()
         hdr.setMinimumSectionSize(fm.horizontalAdvance("ρ/ρ̄") + 3 * fm.averageCharWidth())
         self.streams.setMaximumHeight(170)
+        self.streams.setVisible(False)          # while a query server runs (ServerMixin._refresh_server_button)
         v.addWidget(self.streams)
 
     def show_loading(self, text: str | None, frac: float | None = None):
@@ -476,7 +530,7 @@ class ExploreView(QWidget):
         self.loading.raise_()
 
 
-class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin, ZoomMixin, QWidget):
+class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin, ZoomMixin, FlowMixin, QWidget):
     """Left pane. Owns the workers; talks to an ExploreView."""
     status = Signal(str)
     changed = Signal()          # a map shown or gone, or the server's phase: the menu bar follows
@@ -491,10 +545,11 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
     _to_zoom = Signal(object)
     _to_exact = Signal(object)
     _to_stop = Signal()
+    _to_flow = Signal(object)
 
     SAVE_KEY = "save_options"                   # the QSettings key of the Save options (JSON)
 
-    def __init__(self, view: ExploreView, data_root_fn, extra_dirs_fn, settings=None):
+    def __init__(self, view: ExploreView, data_root_fn, extra_dirs_fn, settings=None, ic_roots_fn=None):
         super().__init__()
         self.view = view
         # the Save options: remembered in 'settings' (the launcher's QSettings when it remembers; None = this
@@ -509,6 +564,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self._save_note = ""                    # why a saved figure's axes are not in the unit asked for
         self._data_root = data_root_fn          # () -> current data root
         self._extra_dirs = extra_dirs_fn        # () -> the custom-snapshot output directories
+        self._ic_roots_fn = ic_roots_fn or list  # () -> other folders holding simulations (the runs' scratch disks)
         self.outputs: list[tuple[str, G.OutputSet]] = []
         self.current: G.OutputSet | None = None
         self._plane = None
@@ -526,6 +582,11 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self._previewing = False
         self._preview_busy = False
         self._preview_next = None
+        self._stack_range = None                # (what, vrange) of the last stack map drawn: its previews' colours
+        # scrolling through a stack (_stack_draws): the slice asked for last and the stack picture on screen, each
+        # (_scroll_key, stack index[, full]); a picture is drawn only if it is no farther from the one asked for
+        self._stack_want = None
+        self._stack_drawn = None
         self._grid_inflight = None              # ... and the figure grid's
         self._hold = 0                          # one_render: renders held back while several controls are set ...
         self._held = False                      # ... and whether one was asked for meanwhile
@@ -546,17 +607,49 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self._keep: dict | None = None
 
         col = QVBoxLayout(self)
-        # the left pane, one group at a time (each _build_* adds its group to 'col'; the attribute names are
-        # the ones the tests and the mixins use)
+        col.setContentsMargins(0, 0, 0, 0)
+        # the left pane: what is shown, always in sight (the output, the field and the slice), then the rest in tabs
+        # (each _build_* adds its rows or group to the column it is given; the attribute names are the ones the
+        # tests and the mixins use)
         self._build_output(col)
         self._build_map(col)
-        self._build_3d(col)                     # the 3D view's group (explore_3d)
-        self._build_grid(col)
-        self._build_streams(col)
-        self._build_zoom(col)
-        col.addStretch(1)
+        self.pages = QTabWidget()
+        self.pages.setDocumentMode(True)
+        self.pages.setUsesScrollButtons(False)
+        self._page_cols: dict[str, QVBoxLayout] = {}
+        for name in PAGE_NAMES:
+            self._page_cols[name] = self._add_page(name)
+        self._build_display(self._page_cols["Display"])
+        self._build_overlays(self._page_cols["Overlays"])
+        self._build_compare(self._page_cols["Compare"])
+        self._build_grid(self._page_cols["Compare"])
+        self._build_zoom(self._page_cols["Zoom & streams"])
+        self._build_streams(self._page_cols["Zoom & streams"])
+        self._build_3d(self._page_cols["3D"])  # the 3D view's group (explore_3d)
+        for c in self._page_cols.values():
+            c.addStretch(1)
+        col.addWidget(self.pages, 1)
         self._build_workers()
         self._wire_view(view)
+
+    def _add_page(self, name: str) -> QVBoxLayout:
+        """A tab of the left pane: its own scroll area (a long tab scrolls, not the pane), and the column its rows
+        go in."""
+        from PySide6.QtWidgets import QScrollArea
+        area = QScrollArea()
+        area.setWidgetResizable(True)
+        area.setFrameShape(QFrame.NoFrame)
+        inner = QWidget()
+        v = QVBoxLayout(inner)
+        v.setContentsMargins(6, 8, 6, 6)
+        area.setWidget(inner)
+        self.pages.addTab(area, name.replace("&", "&&"))       # ('&' alone would mark a shortcut key)
+        return v
+
+    def show_page(self, name: str):
+        """Bring a tab of the left pane forward (by its name in PAGE_NAMES)."""
+        if name in PAGE_NAMES:
+            self.pages.setCurrentIndex(PAGE_NAMES.index(name))
 
     def _build_output(self, col):
         """The 'Output' group: the simulation, its snapshot by redshift and (several on one) the output."""
@@ -603,8 +696,8 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         col.addWidget(g)
 
     def _build_map(self, col):
-        """The 'Map' group: field, component, the void outlines and their options, the slice, colours, range, smoothing,
-        the comparison and the hi-res slice."""
+        """The 'Map' group, always in sight: what the map shows -- the field and its component, the slice, the hi-res
+        slice in its place (the rest is in the tabs under it: Display, Overlays, Compare, Zoom & streams, 3D)."""
         g = QGroupBox("Map")
         f = QFormLayout(g)
         self._out_form_map = f
@@ -620,6 +713,122 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self.vectors.toggled.connect(self.render)
         crow.addWidget(self.vectors)
         f.addRow("Component", crow)
+        ax = QHBoxLayout()
+        self.axis = QComboBox()
+        self.axis.addItems([f"{a} (normal)" for a in AXES])
+        self.axis.setCurrentIndex(0)            # x: a plane is one block of the file (a z-plane is a pass over it all)
+        self.axis.currentIndexChanged.connect(self._axis_changed)
+        ax.addWidget(self.axis)
+        self.index = QSpinBox()
+        self.index.valueChanged.connect(self._index_spin)
+        ax.addWidget(self.index)
+        f.addRow("Slice", ax)
+        self.slider = QSlider(Qt.Horizontal)
+        self.slider.valueChanged.connect(self._index_slider)
+        f.addRow("", self.slider)
+        self.position = QLabel("")
+        self.position.setStyleSheet("color: gray")
+        # the background load of the map's whole grid (its other planes quick once it is in): said quietly beside
+        # the slice's place while it runs, nothing otherwise
+        self.load_note = QLabel("")
+        self.load_note.setStyleSheet("color: gray; font-size: 10px")
+        pos = QHBoxLayout()
+        pos.addWidget(self.position)
+        pos.addStretch(1)
+        pos.addWidget(self.load_note)
+        f.addRow("", pos)
+        self.pts_combo = QComboBox()
+        self.pts_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
+        self.pts_combo.setMinimumContentsLength(12)
+        tip_auto(self.pts_combo, "Show the point-evaluated hi-res slice of this output ('.pts_*', the Pipeline's "
+                                  "image plane: the field at each pixel centre, no grid) in place of the grid slice. "
+                                  "Planes of one size are listed with their axis: the files do not say which they are. "
+                                  "A slice stack of this snapshot (python/tools/pointeval_stack.py: point values, or "
+                                  "exact cell averages) is listed too: the slice controls then step through its "
+                                  "slices, along its own axis")
+        self.pts_combo.currentIndexChanged.connect(self._pts_changed)
+        f.addRow("Hi-res slice", self.pts_combo)
+        f.setRowVisible(self.pts_combo, False)
+        self._pts_side = None
+        self._stack_shown = None                # the stack the slice controls step through (its menu data), or None
+        self._stack_axis = None                 # ... and the axis they step along (its cells along it)
+        col.addWidget(g)
+
+    @staticmethod
+    def _page_form(col) -> QFormLayout:
+        """A tab's form, added to its column."""
+        f = QFormLayout()
+        col.addLayout(f)
+        return f
+
+    def _build_display(self, col):
+        """The Display tab: the colours, the range, the smoothing; a phase-space output's velocity derivatives."""
+        f = self._display_form = self._page_form(col)
+        cm = QHBoxLayout()
+        self.cmap = QComboBox()
+        self.cmap.addItems(CMAPS)
+        self.cmap.currentIndexChanged.connect(self.render)
+        cm.addWidget(self.cmap)
+        self.log = QCheckBox("log₁₀")
+        self.log.toggled.connect(self.render)
+        cm.addWidget(self.log)
+        f.addRow("Colours", cm)
+        rg = QHBoxLayout()
+        self.clip = QDoubleSpinBox(minimum=0.0, maximum=20.0, decimals=1, singleStep=0.5, value=1.0)
+        self.clip.setSuffix(" % clipped at each end")
+        self.clip.valueChanged.connect(self.render)
+        rg.addWidget(self.clip)
+        f.addRow("Range", rg)
+        fx = QHBoxLayout()
+        self.fixed = QCheckBox("fixed")
+        self.fixed.setToolTip("Colour every map on this range (the field's own values; a log map takes positive "
+                              "ones): the colours then compare between snapshots, outputs and slices")
+        self.fixed.toggled.connect(self._fixed_toggled)
+        fx.addWidget(self.fixed)
+        self.vmin_edit, self.vmax_edit = QLineEdit(placeholderText="min"), QLineEdit(placeholderText="max")
+        self._fixed_for = None              # the field the fixed range was set for (grids.field_key): another drops it
+        self._fixed_warned = False
+        for e in (self.vmin_edit, self.vmax_edit):
+            e.setMaximumWidth(90)
+            e.editingFinished.connect(self._fixed_edited)
+            fx.addWidget(e)
+        take = QToolButton(text="this map's")
+        take.setToolTip("Fill in the range of the map on screen and fix it")
+        take.clicked.connect(self._take_range)
+        fx.addWidget(take)
+        self.take_range_btn = take
+        fx.addStretch(1)
+        f.addRow("", fx)
+        self.smooth = QDoubleSpinBox(minimum=0.0, maximum=20.0, decimals=1, singleStep=0.5)
+        self.smooth.setSuffix(" cells (Gaussian)")
+        self.smooth.valueChanged.connect(self.render)
+        smrow = QHBoxLayout()
+        smrow.addWidget(self.smooth)
+        # the smoothing in 3D: the slice of the whole cube smoothed (the voids' own field), kept per field and value
+        self.smooth3d = QCheckBox("3D")
+        tip_auto(self.smooth3d, SMOOTH3D_TIP)
+        self.smooth3d.toggled.connect(self._smooth3d_toggled)
+        smrow.addWidget(self.smooth3d)
+        smrow.addStretch(1)
+        f.addRow("Smoothing", smrow)
+        # a phase-space output's velocity derivatives: the mean field (computed) or the stored stream average
+        self.ps_gradient = QComboBox()
+        for text, mode in PS_GRADIENT_ITEMS:
+            self.ps_gradient.addItem(text, mode)
+        self.ps_gradient.setCurrentIndex(self.ps_gradient.findData(G.PS_GRADIENT_DEFAULT))
+        tip_auto(self.ps_gradient, PS_GRADIENT_TIP)
+        self.ps_gradient.currentIndexChanged.connect(self._ps_gradient_changed)
+        f.addRow("PS derivatives", self.ps_gradient)
+        self.ps_gradient_note = QLabel("")
+        self.ps_gradient_note.setWordWrap(True)
+        self.ps_gradient_note.setStyleSheet("color: gray")
+        f.addRow("", self.ps_gradient_note)
+        f.setRowVisible(self.ps_gradient_note, False)
+
+    def _build_overlays(self, col):
+        """The Overlays tab: the contour lines and the void outlines with their options (the arrows are the
+        component's 'vectors' tick)."""
+        f = self._overlay_form = self._page_form(col)
         # the contour lines (the tick is the row's label, as the voids' below) and how many: the level slider, its
         # positions each a slightly closer spacing (contours.DETAIL_MIN..DETAIL_MAX; 0 the rule's own), the lines on
         # the map counted; no tick marks (dozens of positions would make a comb of them)
@@ -649,19 +858,6 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         f.addRow(self.contours, lrow)
         for w in (self.contour_detail, *self._contour_ends):
             w.setEnabled(False)
-        # a phase-space output's velocity derivatives: the mean field (computed) or the stored stream average
-        self.ps_gradient = QComboBox()
-        for text, mode in PS_GRADIENT_ITEMS:
-            self.ps_gradient.addItem(text, mode)
-        self.ps_gradient.setCurrentIndex(self.ps_gradient.findData(G.PS_GRADIENT_DEFAULT))
-        tip_auto(self.ps_gradient, PS_GRADIENT_TIP)
-        self.ps_gradient.currentIndexChanged.connect(self._ps_gradient_changed)
-        f.addRow("PS derivatives", self.ps_gradient)
-        self.ps_gradient_note = QLabel("")
-        self.ps_gradient_note.setWordWrap(True)
-        self.ps_gradient_note.setStyleSheet("color: gray")
-        f.addRow("", self.ps_gradient_note)
-        f.setRowVisible(self.ps_gradient_note, False)
         # the voids (the tick is the row's label) and their options: how they are drawn (their ellipsoids or spheres
         # of R_v, on the map and in the 3D view alike), the other outline too (dashed), the smoothing they are found
         # at, a jump to the slice through the centre of the void last clicked; under it a grey line (a search running,
@@ -740,77 +936,10 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self.void_info.setStyleSheet("color: gray")
         f.addRow("", self.void_info)
         self._void_picked = None                # (cache key, catalogue row) of the void last clicked
-        ax = QHBoxLayout()
-        self.axis = QComboBox()
-        self.axis.addItems([f"{a} (normal)" for a in AXES])
-        self.axis.setCurrentIndex(0)            # x: a plane is one block of the file (a z-plane is a pass over it all)
-        self.axis.currentIndexChanged.connect(self._axis_changed)
-        ax.addWidget(self.axis)
-        self.index = QSpinBox()
-        self.index.valueChanged.connect(self._index_spin)
-        ax.addWidget(self.index)
-        f.addRow("Slice", ax)
-        self.slider = QSlider(Qt.Horizontal)
-        self.slider.valueChanged.connect(self._index_slider)
-        f.addRow("", self.slider)
-        self.position = QLabel("")
-        self.position.setStyleSheet("color: gray")
-        # the background load of the map's whole grid (its other planes quick once it is in): said quietly beside
-        # the slice's place while it runs, nothing otherwise
-        self.load_note = QLabel("")
-        self.load_note.setStyleSheet("color: gray; font-size: 10px")
-        pos = QHBoxLayout()
-        pos.addWidget(self.position)
-        pos.addStretch(1)
-        pos.addWidget(self.load_note)
-        f.addRow("", pos)
-        cm = QHBoxLayout()
-        self.cmap = QComboBox()
-        self.cmap.addItems(CMAPS)
-        self.cmap.currentIndexChanged.connect(self.render)
-        cm.addWidget(self.cmap)
-        self.log = QCheckBox("log₁₀")
-        self.log.toggled.connect(self.render)
-        cm.addWidget(self.log)
-        f.addRow("Colours", cm)
-        rg = QHBoxLayout()
-        self.clip = QDoubleSpinBox(minimum=0.0, maximum=20.0, decimals=1, singleStep=0.5, value=1.0)
-        self.clip.setSuffix(" % clipped at each end")
-        self.clip.valueChanged.connect(self.render)
-        rg.addWidget(self.clip)
-        f.addRow("Range", rg)
-        fx = QHBoxLayout()
-        self.fixed = QCheckBox("fixed")
-        self.fixed.setToolTip("Colour every map on this range (the field's own values; a log map takes positive "
-                              "ones): the colours then compare between snapshots, outputs and slices")
-        self.fixed.toggled.connect(self._fixed_toggled)
-        fx.addWidget(self.fixed)
-        self.vmin_edit, self.vmax_edit = QLineEdit(placeholderText="min"), QLineEdit(placeholderText="max")
-        self._fixed_for = None              # the field the fixed range was set for (grids.field_key): another drops it
-        self._fixed_warned = False
-        for e in (self.vmin_edit, self.vmax_edit):
-            e.setMaximumWidth(90)
-            e.editingFinished.connect(self._fixed_edited)
-            fx.addWidget(e)
-        take = QToolButton(text="this map's")
-        take.setToolTip("Fill in the range of the map on screen and fix it")
-        take.clicked.connect(self._take_range)
-        fx.addWidget(take)
-        self.take_range_btn = take
-        fx.addStretch(1)
-        f.addRow("", fx)
-        self.smooth = QDoubleSpinBox(minimum=0.0, maximum=20.0, decimals=1, singleStep=0.5)
-        self.smooth.setSuffix(" cells (Gaussian)")
-        self.smooth.valueChanged.connect(self.render)
-        smrow = QHBoxLayout()
-        smrow.addWidget(self.smooth)
-        # the smoothing in 3D: the slice of the whole cube smoothed (the voids' own field), kept per field and value
-        self.smooth3d = QCheckBox("3D")
-        tip_auto(self.smooth3d, SMOOTH3D_TIP)
-        self.smooth3d.toggled.connect(self._smooth3d_toggled)
-        smrow.addWidget(self.smooth3d)
-        smrow.addStretch(1)
-        f.addRow("Smoothing", smrow)
+
+    def _build_compare(self, col):
+        """The Compare tab's first row: this map minus another output's (then the figure grid's group)."""
+        f = self._compare_form = self._page_form(col)
         cmp_row = QHBoxLayout()
         self.compare = QComboBox()
         self.compare.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
@@ -827,26 +956,13 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self.compare_mode.currentIndexChanged.connect(self.render)
         cmp_row.addWidget(self.compare_mode)
         f.addRow("Compare with", cmp_row)
-        self.pts_combo = QComboBox()
-        self.pts_combo.setSizeAdjustPolicy(QComboBox.AdjustToMinimumContentsLengthWithIcon)
-        self.pts_combo.setMinimumContentsLength(12)
-        tip_auto(self.pts_combo, "Show the point-evaluated hi-res slice of this output ('.pts_*', the Pipeline's "
-                                  "image plane: the field at each pixel centre, no grid) in place of the grid slice. "
-                                  "Planes of one size are listed with their axis: the files do not say which they are")
-        self.pts_combo.currentIndexChanged.connect(self._pts_changed)
-        f.addRow("Hi-res slice", self.pts_combo)
-        f.setRowVisible(self.pts_combo, False)
-        self._pts_side = None
-        save_row = QHBoxLayout()                # the view's save buttons, here beside the controls
-        save_row.addWidget(self.view.save_btn)
-        save_row.addWidget(self.view.save_opts_btn)
-        save_row.addStretch(1)
-        f.addRow("Save", save_row)
-        col.addWidget(g)
+        # the flow lines beside the comparison (explore_flow): streamlines of this snapshot, or path lines and
+        # streaklines of the matter across the redshifts of its simulation
+        self._build_flow_row(f)
 
     def _build_grid(self, col):
         """The 'Compare: a figure grid' group: the layout, the panels' table, the fill buttons, show and save."""
-        g = QGroupBox("Compare: a figure grid")
+        g = QGroupBox("Figure grid")
         v = QVBoxLayout(g)
         v.addWidget(self._note("Several maps as one figure: a field at several redshifts, or several fields of one "
                                "snapshot. Every panel takes this map's slice (the same axis, the same position across "
@@ -940,7 +1056,8 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
                      "snapshot is served as partitions kept on disk in the cache folder.")
         cf = QFormLayout()
         self.cache_edit = QLineEdit()
-        self.cache_edit.textEdited.connect(lambda _t: setattr(self, "_cache_user_set", True))
+        # a folder typed or picked is kept (and remembered); emptied, the default comes back
+        self.cache_edit.textEdited.connect(lambda t: setattr(self, "_cache_user_set", bool(t.strip())))
         self._cache_user_set = False
         crow = QHBoxLayout()
         crow.addWidget(self.cache_edit, 1)
@@ -959,6 +1076,14 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
                             "(the input moved, or an output opened by hand): the server and the exact zoom read it")
         snap_btn.clicked.connect(self._choose_snapshot)
         brow.addWidget(snap_btn)
+        self._ics: dict[str, str] = {}          # simulation folder (a custom run: output root) -> its ICs chosen by hand
+        self.ics_btn = QToolButton(text="ICs…")
+        tip_auto(self.ics_btn, "The simulation's initial conditions (combined_ics.hdf5), when the launcher cannot "
+                               "find them. It looks beside the snapshot folder, on a run's scratch disk and on every "
+                               "mounted disk under a folder of the data root's name. A phase-space server and the "
+                               "exact zoom take the Lagrangian positions from them.")
+        self.ics_btn.clicked.connect(self._choose_ics)
+        brow.addWidget(self.ics_btn)
         self.server_state = QLabel("not running")
         self.server_state.setWordWrap(True)
         brow.addWidget(self.server_state, 1)
@@ -970,9 +1095,12 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         and out, the progress and the state line."""
         g = QGroupBox("Zoom")
         v = QVBoxLayout(g)
-        v.addWidget(self._note("Drag a rectangle on the map: the region again at the resolution below (point values "
-                               "need the query server above). Drag again to go deeper."))
-        self.zoom_kind = ChoiceRadios([("point", ZOOM_POINT_TEXT, ""), ("exact", ZOOM_EXACT_TEXT, "")])
+        v.addWidget(self._note("Drag a rectangle on the map (or scroll, or pinch). Magnify is instant; point values "
+                               "(the query server below) and exact cell averages evaluate the region again at the "
+                               "resolution below."))
+        self.zoom_kind = ChoiceRadios([("view", ZOOM_VIEW_TEXT, ""), ("point", ZOOM_POINT_TEXT, ""),
+                                       ("exact", ZOOM_EXACT_TEXT, "")])
+        tip_auto(self.zoom_kind.button("view"), ZOOM_VIEW_TIP)
         tip_auto(self.zoom_kind.button("point"), ZOOM_POINT_TIP)
         tip_auto(self.zoom_kind.button("exact"), ZOOM_EXACT_TIP)
         v.addWidget(self.zoom_kind)
@@ -991,11 +1119,9 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
                                       "at the first level, back to the slice")
         self.zoom_back_btn.setEnabled(False)
         self.zoom_back_btn.clicked.connect(self.zoom_back)
-        zrow.addWidget(self.zoom_back_btn)
         self.zoom_out_btn = QPushButton("Zoom out")
         self.zoom_out_btn.setEnabled(False)
         self.zoom_out_btn.clicked.connect(self.zoom_out)
-        zrow.addWidget(self.zoom_out_btn)
         zrow.addStretch(1)
         v.addLayout(zrow)
         prow = QHBoxLayout()
@@ -1077,6 +1203,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self._zoom_memo: "OrderedDict[tuple, tuple[dict, object]]" = OrderedDict()
         self._server.started.connect(self._server_started)
         self._server.failed.connect(self._server_failed)
+        self._server.failed_detail.connect(self._server_failed_detail)
         self._server.answered.connect(self._answered)
         self._server.zoomed.connect(self._zoomed)
         self._server.stopped.connect(lambda: self._set_server_state("stopped"))
@@ -1092,10 +1219,15 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self._load_tick.timeout.connect(self._load_progress)
 
     def _wire_view(self, view):
-        """The right pane's signals: the map's hover, click and drag, and the save buttons."""
+        """The right pane's signals: the map's hover, click and drag, and the save buttons; the zoom's Back and Zoom
+        out on the bar over the map, before the save buttons."""
+        view.bar_tools.insertWidget(0, self.zoom_back_btn)
+        view.bar_tools.insertWidget(1, self.zoom_out_btn)
+        view.bar_tools.insertSpacing(2, 10)
         view.canvas.hovered.connect(self._hover)
         view.canvas.clicked.connect(self._click)
         view.canvas.dragged.connect(self._dragged)
+        view.canvas.view_changed.connect(self._view_changed)
         view.save_btn.clicked.connect(self._save_image)
         view.save_opts_btn.clicked.connect(self.open_save_options)
         self._save_tips()
@@ -1385,14 +1517,20 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         if o is None or o.dim == 2 or m is None or not self._same(m.get("ref"), o):
             return
         self._drop_kept_zoom()
-        m.update(axis=self.axis.currentIndex(), frac=(self.index.value() + 0.5) / o.n)
+        frac = XS.fraction(self._stack_shown, self.index.value(), self._stack_axis) if self._stack_shown else \
+            (self.index.value() + 0.5) / o.n
+        m.update(axis=self.axis.currentIndex(), frac=frac)
 
     def _show_output(self, o):
         """Show an output: its field list, info line, slice controls, and the first map. The same output again
         (after a refresh: a new object for the same files) keeps the slice."""
         prev = self.current
         same_grid = self._same(prev, o) and prev.n == o.n and prev.dim == o.dim
+        if prev is not None and (not self._same_box(prev, o) or prev.dim != o.dim):
+            self.view.canvas.reset_view()       # the magnified part is kept across outputs of the same box only
         slice_now = self.index.value()
+        if self._stack_shown is not None and prev is not None:     # a stack's slice: the cell of the grid that holds it
+            slice_now = XS.grid_index(prev, self._stack_shown, slice_now, self._stack_axis)
         m = self._keep if same_grid and self._keep is not None else self._keep_for(prev, o)
         if prev is not None and not self._same(prev, o) and not self._grid_shown:
             G.drop_smoothed3d(keep=o)       # the output left: its cubes smoothed in 3D go (the grid keeps its own)
@@ -1409,7 +1547,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self.field.setCurrentIndex(j if j >= 0 else 0)
         if not self._cache_user_set:
             near = o.dir if G.sidecar(o.root) is not None else self._data_root()
-            self.cache_edit.setText(str(default_cache_dir(str(near))))
+            self.cache_edit.setText(str(default_cache_dir(str(near), self.scratch_dirs())))
         box = "box unknown" if o.box is None else f"box {o.length[0]:.1f} Mpc"
         grid = f"{o.n}² grid (2D)" if o.dim == 2 else f"{o.n}³ grid"
         self.info.setText(f"{grid} · {box}" + (f" · z = {o.redshift:.2f}" if o.redshift is not None else ""))
@@ -1432,6 +1570,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
             w.blockSignals(False)
         if not flat and m["frac"] is None:          # the first 3D output of a simulation: the middle, remembered
             m.update(axis=self.axis.currentIndex(), frac=(index + 0.5) / o.n)
+        self._stack_shown = self._stack_axis = None     # the controls hold the grid's cells now (_pts_sync: a stack again)
         self._pts_fill()                    # BEFORE the field's render: it reads the menu (this output's planes)
         self._voids_sync()                  # BEFORE the render too: the outlines are drawn with the map
         self._3d_sync()                     # a 2D output leaves the 3D view
@@ -1493,10 +1632,14 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self.cmap.blockSignals(False)
         self._component_shown = self.component.currentText()
         self._compare_fill()
+        self._flow_fill()
         self._smooth3d_sync()
         self.render()
 
     def _axis_changed(self, *_):
+        self.view.canvas.reset_view()           # another plane: the magnified part of the last one means nothing here
+        if self._stack_shown is not None:       # a stack: its cells along the new axis, at the same place in the box
+            self._stack_controls(self._stack_shown)
         self._remember_slice()
         self.render()
 
@@ -1540,6 +1683,9 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
                "ps_gradient": self.ps_gradient.currentData() or G.PS_GRADIENT_DEFAULT}
         if self.pts_combo.currentData():
             req.update(pts=self.pts_combo.currentData(), arrows=False)
+            if XS.is_stack(req["pts"]) and o.dim == 3:      # the stack's plane; 'index' the grid cell holding it
+                k = self.index.value()
+                req.update(stack_index=k, index=XS.grid_index(o, req["pts"], k, req["axis"]))
             if name in ("shear", "vorticity"):  # the hi-res slice holds their magnitudes (>= 0): no component, no
                 req.update(component="magnitude", symmetric=False,     # scale centred on 0
                            cmap="viridis" if req["cmap"] == "RdBu_r" else req["cmap"])
@@ -1749,19 +1895,25 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
                 "field": self.field.currentData(), "component": self.component.currentText(),
                 "axis": self.axis.currentIndex(), "index": self.index.value(),
                 "fixed": self.fixed.isChecked(), "vmin": self.vmin_edit.text(), "vmax": self.vmax_edit.text(),
-                "snapshots": dict(self._snapshots),
+                "snapshots": dict(self._snapshots), "ics": dict(self._ics),
+                "cache_dir": self.cache_edit.text().strip() if self._cache_user_set else "",
                 "voids": self.voids.isChecked(), "void_reff": self.void_reff.isChecked(),
                 "void_sigma": self.void_sigma.value(), "ps_gradient": self.ps_gradient.currentData(),
                 "void_rmin": self.void_rmin.value(), "void_rmax": self.void_rmax.value(),
                 "void_as": self.void_shape(), "smooth3d": self.smooth3d.isChecked(),
                 "contours": self.contours.isChecked(),
-                "contour_position": self.contour_detail.value(), **self.state_3d()}
+                "contour_position": self.contour_detail.value(), "page": PAGE_NAMES[self.pages.currentIndex()],
+                "zoom_kind": self.zoom_kind.value(), **self.state_3d()}
 
     def restore_state(self, d: dict) -> bool:
         """Back to a remembered state when its output is still listed (selected first by refresh_outputs)."""
         if isinstance(d, dict):                 # the hand-chosen snapshots: for every output (an older state's
             # 'resident', the server's partitions in memory, is the binary's choice now: not read)
             self._snapshots.update({k: v for k, v in (d.get("snapshots") or {}).items() if Path(v).is_file()})
+            self._ics.update({k: v for k, v in (d.get("ics") or {}).items() if Path(v).is_file()})
+            if str(d.get("cache_dir") or "").strip():       # a cache folder chosen by hand, kept across restarts
+                self.cache_edit.setText(str(d["cache_dir"]).strip())
+                self._cache_user_set = True
             j = self.ps_gradient.findData(d.get("ps_gradient"))       # for every output too
             if j >= 0 and j != self.ps_gradient.currentIndex():
                 self.ps_gradient.setCurrentIndex(j)
@@ -1773,6 +1925,10 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
             if isinstance(d.get("smooth3d"), bool):                     # the map's smoothing in 3D: for every output
                 self.smooth3d.setChecked(d["smooth3d"])
             self.restore_state_3d(d)                                    # its style, perspective, opacity, detail
+            if d.get("page") in PAGE_NAMES:                             # the tab left in front
+                self.show_page(d["page"])
+            if d.get("zoom_kind") in ("view", "point", "exact"):         # what a drag on the map does
+                self.zoom_kind.set_value(d["zoom_kind"])
             if isinstance(d.get("contours"), bool):                     # the contour lines: for every output too
                 self.contours.setChecked(d["contours"])
             try:
@@ -1914,25 +2070,67 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         """The hi-res slice menu for the output shown: off + every matching plane; hidden without one."""
         keep = self.pts_combo.currentData()
         planes = G.find_pts_planes(self.current) if self.current is not None else []
+        try:
+            stacks = XS.entries(self.current, self.ic_roots())     # (also the same snapshot's on the scratch disks)
+        except (OSError, ValueError, KeyError):
+            stacks = []
         self.pts_combo.blockSignals(True)
         self.pts_combo.clear()
         self.pts_combo.addItem("off: the grid slice", None)
         for label, side in planes:
             self.pts_combo.addItem(label, str(side))
+        for label, data in stacks:
+            self.pts_combo.addItem(label, data)
         j = self.pts_combo.findData(keep) if keep else 0
         self.pts_combo.setCurrentIndex(max(j, 0))
         self.pts_combo.blockSignals(False)
-        self._out_form_map.setRowVisible(self.pts_combo, bool(planes))
+        self._out_form_map.setRowVisible(self.pts_combo, bool(planes) or bool(stacks))
         self._pts_sync()
 
     def _pts_sync(self):
-        """With the hi-res slice shown the slice axis and position do not apply (the plane is the sidecar's)."""
-        on = bool(self.pts_combo.currentData())
+        """With a hi-res slice shown the slice axis and position do not apply (the plane is the sidecar's); with a
+        stack they do: the slice controls step through its cells along the axis shown (_stack_controls)."""
+        data = self.pts_combo.currentData()
+        on, stack = bool(data), XS.is_stack(data)
         flat = self.current is not None and self.current.dim == 2
-        for w in (self.axis, self.index, self.slider):
-            w.setEnabled(not on and not flat)
+        self._stack_controls(data if stack and not flat else None)
+        self.axis.setEnabled((not on or stack) and not flat)
+        for w in (self.index, self.slider):
+            w.setEnabled((not on or stack) and not flat)
+
+    def _stack_controls(self, data) -> None:
+        """The slice spin box and slider for a stack (menu data) or the grid (None): the stack's cells along the axis
+        shown (its slices along its own axis), at the place shown before -- the same cell of the box from the grid or
+        another stack, the same fraction of the box after the axis changed; back on the grid, the cell holding it."""
+        o, old, old_axis = self.current, self._stack_shown, self._stack_axis
+        a = self.axis.currentIndex()
+        if o is None or (data == old and (data is None or a == old_axis)):
+            return
+        try:
+            if old is not None:                 # the place shown now, a position along the axis shown before
+                pos = XS.position(old, self.index.value(), old_axis)
+            else:
+                pos = float(o.lo[a]) + (self.index.value() + 0.5) * float(o.length[a]) / o.n
+            if old_axis is not None and old_axis != a:      # the axis changed: the same fraction of the box
+                pos = float(o.lo[a]) + (pos - float(o.lo[old_axis])) / float(o.length[old_axis]) * float(o.length[a])
+            if data is not None:
+                top, value = XS.cells(data, a) - 1, XS.index_at(data, pos, a)
+            else:
+                top = o.n - 1
+                value = int(max(0, min(top, np.floor((pos - float(o.lo[a])) / float(o.length[a]) * o.n))))
+        except (OSError, ValueError, KeyError) as e:     # a stack folder gone or unreadable: the grid's controls
+            print(f"Explore: the stack cannot be read: {e}", file=sys.stderr)
+            data, top, value = None, o.n - 1, min(self.index.value(), o.n - 1)
+        for w in (self.index, self.slider):
+            w.blockSignals(True)
+            w.setRange(0, top)
+            w.setValue(value)
+            w.blockSignals(False)
+        self._stack_shown = data
+        self._stack_axis = a if data is not None else None
 
     def _pts_changed(self, *_):
+        self.view.canvas.reset_view()           # the hi-res plane (or the grid slice again): another picture
         if self.pts_combo.currentData() and self.is_zoomed():
             self._clear_zoom()
         self._pts_sync()
@@ -1994,7 +2192,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         if fam_b == "stream" and grad == "mean-field" and b is not None and not note:
             note = f"B shows the stored stream average: {b.mean_field_reason()}"
         self.ps_gradient_note.setText(note)
-        self._out_form_map.setRowVisible(self.ps_gradient_note, bool(note))
+        self._display_form.setRowVisible(self.ps_gradient_note, bool(note))
         qualify = bool(fam) and (ps or (b is not None and G.estimator_label(b) == "PS-DTFE"))
         if fam and fam_b and fam != fam_b:
             return (f"{G.FIELD_LABELS.get(name, name)} (A {G.GRADIENT_QUALIFIER[fam]}, "
@@ -2012,6 +2210,8 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         if o.dim == 2:
             return "2D: the whole plane"
         pos = o.lo[axis] + (req["index"] + 0.5) * o.length[axis] / o.n
+        if XS.is_stack(req.get("pts")) and req.get("stack_index") is not None:     # a stack's plane: its own place
+            pos = XS.position(req["pts"], int(req["stack_index"]), axis)
         v, unit = units(axis, pos) if units is not None else (pos, "Mpc" if o.box is not None else "cells")
         return f"{AXES[axis]} = {v:.2f} {unit}"
 
@@ -2025,17 +2225,21 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self._load_progress()                   # the busy line follows what is in flight now
         if self.is_zoomed():                    # asked for before a zoom landed (a field changed meanwhile): the zoom
             return                              # stays; drawn, the slice would take the zoom's geometry
-        if newer and self._previewing:          # the preview of the newer plane stays until that plane is in
-            return
-        self._previewing = False
-        if self._preview_key == self._view_key(res["request"]):
-            self._preview_key = None            # (its preview, still on its way, is not drawn over it)
         req = res["request"]
+        stack = XS.is_stack(req.get("pts")) and req.get("stack_index") is not None
+        if newer and (not self._stack_draws(req, True) if stack else self._previewing):
+            return                              # the preview of the newer plane (or one nearer it) stays
+        self._previewing = False
+        if self._preview_key == self._view_key(req):
+            self._preview_key = None            # (its preview, still on its way, is not drawn over it)
+        if stack and res.get("vrange") is not None:
+            self._stack_range = (self._stack_range_key(req), res["vrange"])
         self._plane = res["plane"]
         self._req = req
         self._arrows = res.get("arrows")
         if self._grid_shown or self._3d_shown:  # a slice in flight when the grid or 3D was shown: keep the picture
             return
+        self._stack_drawn = (self._scroll_key(req), int(req["stack_index"]), True) if stack else None
         self._planes = res.get("planes")
         self._pts_side = res.get("pts_side")
         self.view.canvas.setStyleSheet("")
@@ -2069,6 +2273,8 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
             def where(units=None):
                 if not (req.get("pts") and sd is not None):
                     return self._position_text(req, units)
+                if sd.get("stack"):
+                    return XS.where(sd, units, fct)
                 c, unit = float(sd.get("center", 0)), "Mpc"            # the plane's own place, in Mpc
                 if units is not None and sd.get("axis") in AXES:
                     c, unit = units(AXES.index(sd["axis"]), c)
@@ -2076,6 +2282,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
                         + (f" (shown {fct}×{fct}-averaged)" if fct > 1 else "") + ", point evaluation")
         self._title_make = lambda units=None: head + where(units)
         self.view.title.setText(self._title_make())
+        self._flow_refresh()                    # the flow lines follow the map (explore_flow: kept while they fit)
         self.changed.emit()
 
     # ---------------------------------------------------------------- the whole grid in the background
@@ -2154,13 +2361,67 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         """What a map request draws, for matching a preview to the map it stands in for."""
         return (id(req.get("preview_of") or req["output"]), req["field"], req["axis"],
                 req.get("preview_index", req["index"]), req["component"], req["cmap"], req["log"], req["clip"],
-                req["smooth"], req["symmetric"], req.get("ps_gradient"), req.get("vrange"))
+                req["smooth"], req["symmetric"], req.get("ps_gradient"), req.get("vrange"), req.get("pts"),
+                req.get("stack_index"))
+
+    @staticmethod
+    def _stack_range_key(req: dict) -> tuple:
+        """The maps whose colours a stack's quick preview may borrow: the same stack, axis, field and scale."""
+        return (req.get("pts"), req["axis"], req["field"], req["component"], req["cmap"], req["log"], req["clip"],
+                req["symmetric"], req.get("smooth"))
+
+    @classmethod
+    def _scroll_key(cls, req: dict) -> tuple:
+        """What a map request draws apart from its place along the axis: the pictures of one scroll share it."""
+        return cls._view_key(dict(req, index=-1, preview_index=-1, stack_index=-1))
+
+    def _stack_draws(self, req: dict, full: bool) -> bool:
+        """Whether a stack picture of 'req' (a quick preview, or 'full') goes on screen while the slices are scrolled:
+        only if it is no farther from the slice asked for last than the one shown (a full one replaces the same
+        slice's preview), so the map moves steadily towards where the slider is and never back."""
+        want, shown = self._stack_want, self._stack_drawn
+        key, j = self._scroll_key(req), int(req["stack_index"])
+        if want is None or want[0] != key:      # not the stack scrolled now (another field, colour, stack)
+            return full and not self._previewing
+        if shown is None or shown[0] != key:
+            return True
+        t, s = want[1], shown[1]
+        if abs(j - t) != abs(s - t):
+            return abs(j - t) < abs(s - t)
+        return j == s and full and not shown[2]
+
+    def _stack_preview(self, req: dict) -> None:
+        """A stack's plane not made ahead yet (explore_ahead): the window moves to it at once, and a quick
+        block-averaged picture of it (STACK_PREVIEW_SIDE pixels a side, the last map's colours) is drawn while the
+        full one is made -- so scrolling faster than the planes are made still shows each one."""
+        if self.is_zoomed() or self._grid_shown or self._3d_shown or req.get("compare") is not None:
+            return
+        self._stack_want = (self._scroll_key(req), int(req["stack_index"]))
+        AHEAD.want(req)
+        if AHEAD.ready(req):
+            return
+        p = dict(req, max_side=STACK_PREVIEW_SIDE, preview_of=req["output"], preview_index=req["index"], arrows=False,
+                 contours=False, progress={"t0": time.monotonic()})
+        p.pop("contour_layer", None)
+        if self._stack_range is not None and self._stack_range[0] == self._stack_range_key(req):
+            p["preview_vrange"] = self._stack_range[1]
+        self._preview_key = self._view_key(req)
+        self._threads()
+        if self._preview_busy:
+            self._preview_next = p              # only the latest preview is drawn
+            return
+        self._preview_busy = True
+        self._to_preview.emit(p)
 
     def _maybe_preview(self, req: dict) -> None:
         """A map whose full plane is a long read (grids.plane_ready: a z-plane of a large grid not in memory) is drawn
         meanwhile from the output's coarse copy (grids.preview_output), when it has one; a plain map only (no hi-res
         slice, difference map, 3D smoothing or zoom)."""
         self._preview_key = None
+        self._stack_want = None
+        if XS.is_stack(req.get("pts")) and req.get("stack_index") is not None:
+            self._stack_preview(req)
+            return
         if (req.get("pts") or req.get("compare") is not None or (req.get("smooth3d") and req.get("smooth"))
                 or self.is_zoomed() or self._grid_shown or self._3d_shown):
             return
@@ -2199,11 +2460,16 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         view meanwhile). It shows the picture only: the readout, Save and zoom wait for the full plane."""
         self._preview_next_one()
         req = res["request"]
-        if (self._shut or self._preview_key is None or self._preview_key != self._view_key(req)
-                or self.is_zoomed() or self._grid_shown or self._3d_shown):
+        if self._shut or self.is_zoomed() or self._grid_shown or self._3d_shown:
             return
         c, o = req["output"], req["preview_of"]
         full = dict(req, output=o, index=req["preview_index"])
+        if res.get("pts_side") and req.get("max_side"):     # a stack's quick preview: any nearer the slice asked for
+            if self._stack_draws(full, False):              # than the one shown (scrolling fast: the slider has
+                self._stack_preview_drawn(res, full)        # moved on meanwhile)
+            return
+        if self._preview_key is None or self._preview_key != self._view_key(req):
+            return
         self._previewing = True
         self._plane = self._planes = self._arrows = None
         self.view.canvas.setStyleSheet("")
@@ -2228,6 +2494,35 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self._title_make = lambda units=None: head + self._position_text(full, units) + tail
         self.view.title.setText(self._title_make())
         self.view.readout.setText(f"coarse {c.n}³ preview: values, Save and zoom once the full {o.n}³ plane is read")
+        self.changed.emit()
+
+    def _stack_preview_drawn(self, res: dict, full: dict) -> None:
+        """A stack's quick preview on screen (_stack_preview): the picture and where it is; values, Save and zoom wait
+        for the full plane."""
+        req, sd = res["request"], res["pts_side"]
+        self._previewing = True
+        self._stack_drawn = (self._scroll_key(full), int(full["stack_index"]), False)
+        self._plane = self._planes = self._arrows = None
+        self.view.canvas.setStyleSheet("")
+        self.view.canvas.marker = None
+        self.view.canvas.labels = None
+        self.view.canvas.arrows = None
+        self._set_contours(None)
+        self._set_void_canvas(None)
+        self.view.canvas.axes = {"x": (float(sd["u0"]), float(sd["u1"]), sd["u_axis"]),
+                                 "y": (float(sd["v0"]), float(sd["v1"]), sd["v_axis"]), "unit": "Mpc"}
+        self.view.canvas.set_rgb(res["rgb"])
+        o = full["output"]
+        label = self._gradient_label(full)
+        comp = G.component_suffix(req["component"])
+        self.view.colorbar.set(req["cmap"], res["vrange"], G.colourbar_label(label, full), req["log"],
+                               classes=G.web_classes(3))
+        head = f"<b>{label}{comp}</b> — {o.title} — "
+        h, w = res["rgb"].shape[:2]
+        tail = f" — <i>quick {w}×{h} preview while the full slice is made</i>"
+        self._title_make = lambda units=None: head + XS.where(sd, units, 1) + tail
+        self.view.title.setText(self._title_make())
+        self.view.readout.setText("quick preview: values, Save and zoom once the full slice is in")
         self.changed.emit()
 
     def render_request(self, req):
@@ -2280,6 +2575,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
             return
         self._previewing = False
         self._preview_key = None
+        self._stack_drawn = None
         self._plane = self._arrows = None
         self.view.canvas.arrows = None
         self._set_void_canvas(None)
@@ -2357,6 +2653,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
     def shutdown(self):
         """Stop the server and the threads (the window is closing). Idempotent."""
         self._shut = True
+        AHEAD.clear()                                   # the stack planes made ahead: their memory goes
         self._3d_cancel()                               # a 3D volume being read: the slice thread comes back soon
         for job in (self._inflight, self._grid_inflight, self._full_job):   # ... and so does a map's or the grid's
             if job is not None:                                             # grid being read, and a whole-grid load
@@ -2373,6 +2670,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
                 pass
         self._zoom_tick.stop()
         self._voids_stop()
+        self._flow_shutdown()
         self._server.kill()                            # a build OR a running request: the thread must come back
         self._exact_worker.cancel()                    # a running exact zoom would hold the thread
         if self._slice_thread is None:

@@ -226,6 +226,19 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     int nSkipped = 0;
     psWindowSkips( state, plan, partitionOptions, totalPartitions, message, skipPartition, nSkipped );
     psReadDeferredParticles( state, userOptions, plan, partitionOptions, totalPartitions, message, skipPartition );
+    // DTFE_CACHED_PARTITION_GB=X: a --grid-window run whose every partition comes from the tessellation cache (the
+    // snapshot not read) books at most X GB per partition in flight in the memory gate and the staged merge, instead of
+    // the tuner's lane, which is a BUILD's. On TNG100-3-Dark 2048^3 32-slice windows the gate booked 24.3 GB a partition
+    // and so ran one at a time, while three in flight took 30 GB of footprint in all (pointeval_stack.py sets it for its
+    // exact stacks). A run that builds or reads anything keeps the tuner's booking, and so does one it books lower.
+    if ( state.options.psParticlesDeferred and state.options.psPartitionBytes > 0. )
+        if ( double const gb = Env::real( "DTFE_CACHED_PARTITION_GB", 0. ); gb > 0. and gb * 1.e9 < state.options.psPartitionBytes )
+        {
+            message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " memory gate: " << gb
+                    << " GB per cached partition in flight (DTFE_CACHED_PARTITION_GB), not the tuner's "
+                    << std::round( state.options.psPartitionBytes/1.e7 )/100. << " GB, which is a build's.\n" << MESSAGE::Flush;
+            state.options.psPartitionBytes = gb * 1.e9;
+        }
 
     // The checkpoint of the merged grids and '--resume' (partition_checkpoint.h beginLoop / afterMerge / reportWrites,
     // which the standard loop of dtfe/std_partitioned_run.cc runs too). On resume the checkpoint's grids are loaded
@@ -301,13 +314,42 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     // = the per mille of a GPU run's exact deposits on the GPU (1000 all), the others on the CPU at the same time: a rule of the index alone,
     // never of timing or skips, so a rerun or resume deposits every partition on the same device (a CPU partition takes the GPU fallback's path,
     // same fixed-point units). A resolved share below 1000 is in the checkpoint key (settingsKey): a resume with another is refused.
+    // '--gpu-share list:...' (psGpuListSet) names the GPU's partitions instead; '--gpu-share live' (psGpuLive) has no rule: the deposit
+    // takes the GPU while fewer than DTFE_GPU_SLOTS partitions are on it (gpuLiveTake below), so the timing decides.
     long const psGpuShare = state.options.psGpuShareMille;
-    auto depositsOnCpu = [psGpuShare](int const pi) -> bool
-    { return ( long(pi) + 1 ) * psGpuShare / 1000 == long(pi) * psGpuShare / 1000; };
+    bool const gpuLive = state.options.psGpuLive, gpuListed = state.options.psGpuListSet;
+    std::vector<char> gpuListed_( size_t( totalPartitions ), 0 );
+    for (int const i : state.options.psGpuList)
+        if ( i >= 0 and i < totalPartitions ) gpuListed_[size_t(i)] = 1;
+    auto depositsOnCpu = [&](int const pi) -> bool
+    {
+        if ( gpuListed ) return gpuListed_[size_t(pi)] == 0;
+        return ( long(pi) + 1 ) * psGpuShare / 1000 == long(pi) * psGpuShare / 1000;
+    };
+    // the live split: the GPU's slots, the partitions on it now; and every split's record (the run log's 'partition deposit seconds')
+    int const gpuSlots = int( std::max( 1L, Env::integer( "DTFE_GPU_SLOTS", 2 ) ) );
+    std::mutex gpuLiveMutex;
+    int gpuLiveBusy = 0;
+    std::vector<signed char> partDevice( size_t( totalPartitions ), -1 );   // 1 the GPU, 0 the CPU, -1 no deposit
+    std::vector<double> partSec( size_t( totalPartitions ), 0. );
+    std::vector<size_t> partTets( size_t( totalPartitions ), 0 );   // --grid-window: its tets in the window (psWindowTetsTaken)
+    bool const windowRun = state.options.psWindowOn;
+    // --grid-window: each partition's sub-grid is the part of the window its occupancy map reaches (psOccupancyWindowCrop: the
+    // same bytes, less to allocate, deposit into, normalize and merge); DTFE_WINDOW_CROP=0 keeps the whole window
+    bool const windowCrop = windowRun and Env::integer( "DTFE_WINDOW_CROP", 1 ) != 0;
+    std::vector<double> partCropShare( size_t( totalPartitions ), -1. );   // its sub-grid's cells / the window's (-1 no deposit)
+    bool splitReport = false;   // a GPU exact run whose partitions may deposit on both
 #if defined(PS_GPU) && NO_DIM==3   // (a build without the GPU deposit has no partition on the GPU to report)
     if ( state.options.psUseMetal and state.options.psExactDeposit )
     {
-        if ( psGpuShare < 1000 )
+        splitReport = psGpuShare < 1000 or gpuLive or gpuListed;
+        if ( gpuLive )
+            message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " GPU split live ("
+                    << state.options.psGpuShareSource << "): a partition deposits on the GPU while fewer than " << gpuSlots
+                    << " are on it (DTFE_GPU_SLOTS), else on the CPU with r3d clipping; the split follows the timing, so a "
+                    << "rerun's grids differ at float rounding (the split is logged at the end as a 'list:' value that "
+                    << "replays it).\n" << MESSAGE::Flush;
+        else if ( psGpuShare < 1000 or gpuListed )
         {
             int onGpu = 0, toDeposit = 0;   // (outside the grid window or restored from a checkpoint = no deposit)
             for (int pi = 0; pi < totalPartitions; ++pi)
@@ -316,8 +358,9 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
                 ++toDeposit;
                 onGpu += depositsOnCpu( pi ) ? 0 : 1;
             }
-            message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " GPU share "
-                    << psGpuShareFraction( psGpuShare ) << " (" << state.options.psGpuShareSource << "): " << onGpu
+            message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " GPU "
+                    << ( gpuListed ? std::string( "split listed" ) : "share " + psGpuShareFraction( psGpuShare ) )
+                    << " (" << state.options.psGpuShareSource << "): " << onGpu
                     << " of the " << toDeposit << " partitions to deposit do so on the GPU, the other "
                     << toDeposit - onGpu << " on the CPU with r3d clipping (a mixed run's grids differ from an all-GPU "
                     << "run's at float rounding).\n" << MESSAGE::Flush;
@@ -342,7 +385,15 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
         // particles are never needed, so their selection (a scan of every particle, plus a copy of the
         // padded share) is skipped -- the load must then succeed (psCacheOnly)
         P.opt = partitionOptions( lagRegion );
-        if ( P.opt.psUseMetal and depositsOnCpu( pi ) ) P.opt.psUseMetal = false;   // (--gpu-share, above)
+        if ( windowCrop and not P.skipped )
+        {
+            double share = 1.;
+            if ( psOccupancyWindowCrop( P.opt, state.options ) )
+                for (int d = 0; d < NO_DIM; ++d)
+                    share *= double( P.opt.psWindowCropDims[d] ) / double( state.options.psWindowDims[d] );
+            partCropShare[size_t(pi)] = share;
+        }
+        if ( P.opt.psUseMetal and not gpuLive and depositsOnCpu( pi ) ) P.opt.psUseMetal = false;   // (--gpu-share, above; live: the deposit)
         P.cacheOnly = not P.skipped and not state.options.tessellationCacheDir.empty()
                       and psTessellationCached( P.opt );
         if ( not P.skipped and not P.cacheOnly and state.options.psParticlesDeferred )
@@ -369,10 +420,28 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
             P.opt.verboseLevel = verbose;
             PSMassAudit::partition = pi;   // names the audit lines (this thread runs the passes)
             psPointEvalSetPartition( pi ); // tags the '--sample-points' records (the checkpoint saves them per partition)
+            // --gpu-share live: the GPU if a slot is free, else the CPU; the slot is given back when the passes are done
+            // (before the merge), also when they throw
+            struct SlotRelease
+            {
+                std::mutex *m = nullptr; int *busy = nullptr;
+                ~SlotRelease() { if ( m ) { std::lock_guard<std::mutex> lock( *m ); --*busy; } }
+            } slot;
+            if ( gpuLive and P.opt.psUseMetal )
+            {
+                std::lock_guard<std::mutex> lock( gpuLiveMutex );
+                if ( gpuLiveBusy < gpuSlots ) { ++gpuLiveBusy; slot.m = &gpuLiveMutex; slot.busy = &gpuLiveBusy; }
+                else P.opt.psUseMetal = false;
+            }
+            auto const tDeposit0 = std::chrono::steady_clock::now();
+            psWindowTetsTaken( true );   // (this thread's count: the partition's passes run on it)
             if ( P.pre )
                 psInterpolatePrebuilt( P.pre, samples, P.opt, &temp_uQuantities, &temp_aQuantities );
             else   // PS-DTFE: DTFE_parallel calls serial interpolation directly (no nested OpenMP region)
                 DTFE_parallel( &P.part, samples, P.opt, &temp_uQuantities, &temp_aQuantities );
+            partSec[size_t(pi)] = std::chrono::duration<double>( std::chrono::steady_clock::now() - tDeposit0 ).count();
+            partDevice[size_t(pi)] = P.opt.psUseMetal ? 1 : 0;
+            partTets[size_t(pi)] = psWindowTetsTaken( true );
             // the partition's tessellation is gone (cleared after its last deposit, ps_interpolation.cc, or with
             // its owner here): the TBB allocator's kept blocks of it go back, so the next partition starts from the
             // live memory the auto-tuner books (triangulation.cpp)
@@ -389,6 +458,43 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     };
 
     psRunPartitionLoop( loop, memoryGate, prepare, deposit );
+    // the split as it ran: the GPU's partitions as the '--gpu-share list:' value that replays it, and each partition's device
+    // and deposit seconds (its passes, without the merge; a stack tool plans a split from them)
+    if ( splitReport )
+    {
+        std::ostringstream list, secs;
+        int nGpu = 0, nCpu = 0;
+        double gpuSec = 0., cpuSec = 0.;
+        for (int pi = 0; pi < totalPartitions; ++pi)
+        {
+            signed char const d = partDevice[size_t(pi)];
+            if ( d < 0 ) continue;
+            if ( d == 1 ) { list << ( nGpu ? "," : "" ) << pi; ++nGpu; gpuSec += partSec[size_t(pi)]; }
+            else { ++nCpu; cpuSec += partSec[size_t(pi)]; }
+            char b[64];
+            std::snprintf( b, sizeof(b), "%s%d:%c%.2f", ( nGpu + nCpu > 1 ? " " : "" ), pi, d == 1 ? 'G' : 'C', partSec[size_t(pi)] );
+            secs << b;
+            if ( windowRun ) secs << ':' << partTets[size_t(pi)];
+        }
+        message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " GPU split as run ("
+                << ( gpuLive ? "live" : gpuListed ? "listed" : "share" ) << "): " << nGpu << " partition(s) on the GPU ("
+                << std::round( gpuSec*10. )/10. << " s of deposits), " << nCpu << " on the CPU (" << std::round( cpuSec*10. )/10.
+                << " s); '--gpu-share list:" << list.str() << "' replays it.\n"
+                << "PS-DTFE: partition deposit seconds" << ( windowRun ? " (index:device seconds:window tets)" : " (index:device seconds)" )
+                << ": " << secs.str() << "\n" << MESSAGE::Flush;
+    }
+    if ( windowCrop )
+    {
+        int nPart = 0, nCrop = 0;
+        double sum = 0.;
+        for (double const c : partCropShare)
+            if ( c >= 0. ) { ++nPart; sum += c; if ( c < 1. ) ++nCrop; }
+        if ( nPart > 0 )
+            message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " --grid-window: " << nCrop << " of " << nPart
+                    << " partitions cropped their grids to the part of the window their occupancy maps reach; "
+                    << std::round( 1000. * sum / nPart ) / 10. << "% of the window's cells per partition on average "
+                    << "(DTFE_WINDOW_CROP=0: the whole window).\n" << MESSAGE::Flush;
+    }
     if ( dynamicConc )
     {
         dtfePartitionsInFlight.store( 0, std::memory_order_relaxed );

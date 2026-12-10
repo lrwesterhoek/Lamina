@@ -1565,9 +1565,10 @@ def _scaled(plane: np.ndarray, log: bool) -> np.ndarray:
     """The values a map shows: log10 of the positive ones (the rest at the bottom of the scale)."""
     data = np.asarray(plane, dtype=np.float64)
     if log:
-        pos = data[data > 0]
-        floor = pos.min() if pos.size else 1.0
-        data = np.log10(np.where(data > 0, data, floor))
+        pos = data > 0
+        floor = float(data.min(where=pos, initial=np.inf)) if pos.any() else 1.0
+        data = np.where(pos, data, np.where(np.isnan(data), np.nan, floor))         # (NaN: no value)
+        np.log10(data, out=data)
     return data
 
 
@@ -1575,7 +1576,11 @@ def value_range(plane: np.ndarray, log: bool = False, clip: tuple = (1.0, 99.0),
                 symmetric: bool = False) -> tuple[float, float]:
     """The (vmin, vmax) colorize() would show: the percentiles 'clip' of the finite scaled values,
     'symmetric' centred on 0 (the figure grid shares such ranges between panels)."""
-    data = _scaled(plane, log)
+    return _range_of(_scaled(plane, log), clip, symmetric)
+
+
+def _range_of(data: np.ndarray, clip: tuple, symmetric: bool) -> tuple[float, float]:
+    """value_range of values already scaled (_scaled)."""
     finite = data[np.isfinite(data)]
     if finite.size:
         vmin, vmax = np.percentile(finite, clip)
@@ -1606,7 +1611,7 @@ def colorize(plane: np.ndarray, cmap: str = "viridis", log: bool = False,
         if not vmax > vmin:
             vmax = vmin + 1.0
     else:
-        vmin, vmax = value_range(plane, log, clip, symmetric)
+        vmin, vmax = _range_of(data, clip, symmetric)          # (the values scaled once)
     idx = np.clip((data - vmin) / (vmax - vmin) * 255.0, 0, 255)
     idx = np.where(np.isfinite(idx), idx, 0).astype(np.uint8)
     return lut(cmap)[idx], (float(vmin), float(vmax))
@@ -2470,11 +2475,97 @@ def find_pts_planes(o) -> list[tuple[str, Path]]:
     return out
 
 
-def server_settings(out: OutputSet, snapshot: str | None = None) -> dict | None:
+IC_FILE = "combined_ics.hdf5"       # a simulation's converted initial conditions (download_snapshots.sh)
+
+
+def ic_search_roots(data_root="", extra=()) -> list[Path]:
+    """The folders besides a simulation's own where its converted ICs may be: 'extra' (the scratch disks the runs
+    used: the ICs stay there when the snapshots and grids move) and, on a Mac, a folder of the data root's name on
+    each mounted volume (/Volumes/<disk>/<name>)."""
+    out = []
+    for r in extra:
+        if str(r or "").strip():
+            out.append(Path(r).expanduser())
+    name = Path(str(data_root)).expanduser().name if str(data_root or "").strip() else ""
+    if name and sys.platform == "darwin":
+        try:
+            out += [v / name for v in sorted(Path("/Volumes").iterdir())]
+        except OSError:
+            pass
+    return out
+
+
+def find_ics(sim_dir, roots=()) -> Path | None:
+    """The converted ICs of the simulation in folder 'sim_dir': its own combined_ics.hdf5, else the same
+    simulation's under one of 'roots' (ic_search_roots): <root>/<family>/<sim>/ or <root>/<sim>/."""
+    sim_dir = Path(sim_dir)
+    own = sim_dir / IC_FILE
+    if own.is_file():
+        return own
+    sim, fam = sim_dir.name, sim_dir.parent.name
+    seen = set()
+    for r in roots:
+        for d in (Path(r) / fam / sim, Path(r) / sim):
+            f = d / IC_FILE
+            if str(f) in seen:
+                continue
+            seen.add(str(f))
+            try:
+                if f.is_file():
+                    return f
+            except OSError:         # a volume that went away, a folder it may not read
+                continue
+    return None
+
+
+_IC_DATASET: dict = {}
+
+
+def has_initial_coordinates(snapshot) -> bool | None:
+    """Whether a snapshot carries its particles' Lagrangian positions (an 'InitialCoordinates' dataset, which PS-DTFE
+    reads when no IC file is given); None when it cannot tell (no h5py, not HDF5, unreadable)."""
+    try:
+        st = os.stat(snapshot)
+    except OSError:
+        return None
+    key = (str(snapshot), st.st_mtime_ns, st.st_size)
+    if key not in _IC_DATASET:
+        try:
+            import h5py
+            with h5py.File(snapshot, "r") as h:
+                _IC_DATASET[key] = any(isinstance(h[g], h5py.Group) and "InitialCoordinates" in h[g]
+                                       for g in h if g.startswith("PartType"))
+        except Exception:
+            _IC_DATASET[key] = None
+    return _IC_DATASET[key]
+
+
+def ics_problem(kw: dict | None, sim: str = "") -> str:
+    """Why a phase-space server or exact zoom with these server_settings cannot start for want of Lagrangian
+    positions ('' when it can, or when that cannot be told): no IC file, or one that is gone, and a snapshot
+    without its own InitialCoordinates."""
+    if not kw or not kw.get("phase_space"):
+        return ""
+    lag = kw.get("lagrangian_input")
+    if lag:
+        return "" if Path(lag).is_file() else f"the initial conditions {lag} are not there (a disk not mounted?): " \
+                                              f"choose them with ICs…"
+    if Path(kw["snapshot"]).suffix.lower() not in (".hdf5", ".h5", ".hdf") \
+            or has_initial_coordinates(kw["snapshot"]) is not False:
+        return ""               # (a Gadget binary file: its blocks are not looked into)
+    return (f"no initial conditions found{' for ' + sim if sim else ''}: PS-DTFE needs {IC_FILE} (not beside the "
+            f"snapshot folder, nor on the scratch disk or another mounted disk): choose it with ICs…")
+
+
+def server_settings(out: OutputSet, snapshot: str | None = None, ics: str | None = None,
+                    ic_roots=()) -> dict | None:
     """dtfelib.Estimator arguments for the snapshot behind an output set, or None when unknown. TNG
-    layout: the snapdir's combined file (+ the simulation's converted ICs when present); a
-    custom-snapshot run: the job's own settings sidecar."""
+    layout: the snapdir's combined file (+ the simulation's converted ICs: 'ics' chosen by hand, else its own or
+    the same simulation's under one of 'ic_roots', find_ics); a custom-snapshot run: the job's own settings sidecar
+    ('ics' chosen by hand replaces its IC file)."""
     s = sidecar(out.root)
+    if ics and not Path(ics).is_file():
+        ics = None
     if snapshot and not Path(snapshot).is_file():
         return None
     if s:
@@ -2490,6 +2581,8 @@ def server_settings(out: OutputSet, snapshot: str | None = None) -> dict | None:
             kw["dim"] = 2               # the 2D server (Estimator: the -2d binary, 2-column points)
         if s.get("lagrangian_file"):
             kw["lagrangian_input"] = s["lagrangian_file"]
+        if ics and kw["phase_space"]:
+            kw["lagrangian_input"] = str(ics)
         if len(s.get("box") or []) == 2 * dim:
             kw["options"] = ["--box"] + [repr(float(v)) for v in s["box"]]
         # a non-periodic cloud's alpha shape, as the run (and its exact zoom) used it: the server's
@@ -2503,7 +2596,8 @@ def server_settings(out: OutputSet, snapshot: str | None = None) -> dict | None:
     # the output's own estimator (estimator_label: a streams grid, else a 'ps' prefix): a standard set under another
     # prefix than 'output' (output1024, output1024_potential) is served and zoomed by standard DTFE, as its map says
     kw = {"snapshot": str(combined[0]), "phase_space": estimator_label(out) == "PS-DTFE", "periodic": True}
-    ics = combined[0].parent.parent / "combined_ics.hdf5"
-    if kw["phase_space"] and ics.is_file():
-        kw["lagrangian_input"] = str(ics)
+    if kw["phase_space"]:
+        f = Path(ics) if ics else find_ics(combined[0].parent.parent, ic_roots)
+        if f is not None:
+            kw["lagrangian_input"] = str(f)
     return kw

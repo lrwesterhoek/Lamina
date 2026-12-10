@@ -828,7 +828,9 @@ inline AutoTuneReport AutoTunePSPlanner::memorySplit(int const userC, int const 
         MESSAGE::Warning warning( u.verboseLevel );
         warning << "AUTO-TUNE: even a single " << bestN << "^3-split partition's triangulation is predicted to "
                 << "exceed the " << (budget - fixed)/1.e9 << " GB left after the full-grid accumulators ("
-                << (gridTotal*bCell)/1.e9 << " GB) and particles (" << (partBytes*N)/1.e9 << " GB); running with "
+                << (gridTotal*bCell)/1.e9 << " GB)";
+        if ( particleBytes > 0. ) warning << " and particles (" << particleBytes/1.e9 << " GB)";
+        warning << "; running with "
                 << "--max-concurrent 1 at the finest split. Expect swapping; a finer --partition than "
                 << nHi << "^3 may still help";
         // ... and so may the per-tetrahedron gradient, which leaves out the face sums

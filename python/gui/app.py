@@ -207,7 +207,9 @@ class MainWindow(TabsMixin, SpecsMixin, RunMixin, MenusMixin, CheckMixin, Advanc
         self.explore_view = X.ExploreView()
         # the Save options live in the launcher's settings when it remembers them
         self.explore = X.ExploreControls(self.explore_view, lambda: self.root_edit.text().strip(),
-                                         self._custom_output_dirs, settings=self.settings if self.remember else None)
+                                         self._custom_output_dirs, settings=self.settings if self.remember else None,
+                                         ic_roots_fn=lambda: [j.scratch_dir for j in (self.spec, self.pipe, self.custom)
+                                                              if getattr(j, "scratch_dir", "")])
         self.explore.status.connect(self.status_message)
         self.explore.changed.connect(lambda: self._sync_explore_actions())
         self._slice_keys, self._field_keys = [], []

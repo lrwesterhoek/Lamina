@@ -234,10 +234,12 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
         // Its report is the all-GPU one already (the tuner's mixed lanes are for a split), so the plan stands
         if ( not userOptions.partitionOn )
         {
-            if ( userOptions.psGpuShareMille < 1000
-                 and userOptions.psGpuShareSpec >= 0 )   // (a number: 'auto' and 'mixed' say nothing here)
+            if ( ( userOptions.psGpuShareMille < 1000 and userOptions.psGpuShareSpec >= 0 )   // (a number: 'auto' and 'mixed' say nothing here)
+                 or userOptions.psGpuLive or userOptions.psGpuListSet )
                 psGpuShareNote( userOptions, "one domain (no partition loop)", "the GPU" );
             userOptions.psGpuShareMille = 1000;
+            userOptions.psGpuLive = false;
+            userOptions.psGpuListSet = false;
         }
 #endif
         if ( userOptions.autoTuneReport )   // the memory check: the decision and prediction, nothing else

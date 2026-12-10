@@ -16,6 +16,35 @@ import grids as G
 import runspec as rs
 
 
+def failure_reason(text: str) -> str:
+    """The one line that says why a query server did not start or answer, from dtfelib's message (its first line,
+    the command, then the server log's last lines): the program's own '~~~ ERROR ~~~' text, a kill by a signal (the
+    memory), or the log's last line, never only 'exit code 1'."""
+    import re
+    text = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", str(text or "")).strip()
+    if not text:
+        return "the server stopped without a message"
+    first = text.splitlines()[0].strip()
+    m = re.search(r"~~~ ERROR ~~~\s*(.+?)(?:\s*The program ended uns?uc+es+fully!|$)", text, re.S)
+    if m:
+        why = " ".join(m.group(1).split())
+        return why[:400] + ("…" if len(why) > 400 else "")
+    code = re.search(r"\(exit code (-?\d+)\)", first)
+    if code and int(code.group(1)) < 0:
+        import signal
+        try:
+            name = signal.Signals(-int(code.group(1))).name
+        except ValueError:
+            name = f"signal {-int(code.group(1))}"
+        return (f"the server was killed ({name})" + (": most likely the machine ran out of memory"
+                                                     if name == "SIGKILL" else ""))
+    tail = text.split("last log lines:", 1)[1] if "last log lines:" in text else ""
+    lines = [ln.strip() for ln in tail.splitlines() if ln.strip() and not ln.strip().startswith("[")]
+    if lines:
+        return f"{first.rstrip('.')}: {lines[-1][:300]}"
+    return first
+
+
 class ServerWorker(QObject):
     """A dtfelib.Estimator living on its own thread: start (the tessellation build, possibly long), query
     (milliseconds for a few points), stop. Cancel kills a build in progress."""
@@ -23,6 +52,7 @@ class ServerWorker(QObject):
     answered = Signal(object, object)   # (points, PointFields)
     zoomed = Signal(object, object)     # (zoom request, PointFields on its plane of points)
     failed = Signal(str)
+    failed_detail = Signal(str)         # a start's whole message (the command, the log's last lines): the tooltip
     stopped = Signal()
 
     def __init__(self):
@@ -45,7 +75,11 @@ class ServerWorker(QObject):
             self.started.emit(f"{self.est.n_vertices:,} vertices{parts}", self.est.region.copy())
         except Exception as e:
             self.est = None
-            self.failed.emit(str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__)
+            full = str(e).strip() or type(e).__name__
+            import sys
+            print(f"query server failed to start: {full}", file=sys.stderr, flush=True)   # (the app's log)
+            self.failed_detail.emit(full)
+            self.failed.emit(failure_reason(full))
         finally:
             self.proc = None
 
@@ -81,7 +115,7 @@ class ServerWorker(QObject):
             self.failed.emit(f"{what} failed: the query server has exited (code {code}); start it again")
             self.stop()
         else:
-            self.failed.emit(f"{what} failed: {e}")
+            self.failed.emit(f"{what} failed: {failure_reason(str(e))}")
 
     @Slot()
     def stop(self):
@@ -110,6 +144,18 @@ class ServerWorker(QObject):
             p.kill()
 
 
+def _free_gb(path) -> float:
+    """Free space on the disk of 'path' (its nearest existing ancestor), in GB; inf when it cannot be read."""
+    import shutil as _sh
+    p = Path(path)
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    try:
+        return _sh.disk_usage(p).free / 1e9
+    except OSError:
+        return float("inf")
+
+
 class ServerMixin:
     # ---------------------------------------------------------------- query server
     def _browse_cache(self):
@@ -119,14 +165,37 @@ class ServerMixin:
             self.cache_edit.setText(d)
             self._cache_user_set = True
 
+    def _ics_key(self, o) -> str:
+        """Where a hand-chosen IC file is kept: per simulation for a TNG output (every snapshot and grid of it
+        shares the ICs), per output for a custom run."""
+        return str(o.root) if G.sidecar(o.root) is not None else str(o.dir.parent)
+
+    def scratch_dirs(self) -> list:
+        """The runs' scratch disks (the launcher's specs): where the tessellation cache goes by default."""
+        try:
+            return [str(r) for r in (self._ic_roots_fn() or []) if str(r or "").strip()]
+        except Exception:
+            return []
+
+    def ic_roots(self) -> list:
+        """The other folders that may hold a simulation's ICs: the runs' scratch disks, the data root's namesake on
+        every mounted disk (grids.ic_search_roots)."""
+        return G.ic_search_roots(self._data_root(), self.scratch_dirs())
+
+    def server_settings(self, o) -> dict | None:
+        """grids.server_settings for output 'o' with this pane's choices: the snapshot and ICs chosen by hand, the
+        folders the ICs are looked for in."""
+        return G.server_settings(o, self._snapshots.get(str(o.root)), self._ics.get(self._ics_key(o)),
+                                 self.ic_roots())
+
     def server_kwargs(self) -> dict | None:
         o = self.current
         if o is None:
             return None
-        kw = G.server_settings(o, self._snapshots.get(str(o.root)))
+        kw = self.server_settings(o)
         if kw is None:
             return None
-        cache = Path(self.cache_edit.text().strip() or _ex.default_cache_dir(str(o.dir))).expanduser()
+        cache = Path(self.cache_edit.text().strip() or _ex.default_cache_dir(str(o.dir), self.scratch_dirs())).expanduser()
         ps = bool(kw.get("phase_space", True))   # the standard binary has no streams: it refuses --ps-per-stream
         # run_mode balanced: the server runs beside the launcher, as the exact zoom does (explore_zoom.py). DTFE_GPU
         # pinned to auto, the program's pick (runspec.gpu_pin_env(None): the server evaluates points and deposits
@@ -134,6 +203,13 @@ class ServerMixin:
         kw.update(per_stream=ps, lagrangian_positions=ps, caustics=ps, velocity_gradient=True,
                   tessellation_cache=str(cache), verbose=1, progress=True, run_mode="balanced",
                   env=rs.gpu_pin_env(None))
+        # chart-independent tet masses as the output's own run took them (and the exact zoom passes them): a custom
+        # run's recorded choice, else for a TNG output the batch script's default, on with the converted ICs as the
+        # Lagrangian input -- without it the server's densities would use the other mass convention than the map
+        side = G.sidecar(o.root)
+        if ps and (bool(side.get("vertex_mass")) if side else bool(kw.get("lagrangian_input"))):
+            if "--ps-vertex-mass" not in kw.get("options", []):
+                kw["options"] = list(kw.get("options", [])) + ["--ps-vertex-mass"]
         if self.server_partition:
             kw["partition"] = int(self.server_partition)
         # (how many partitions a composite server keeps in memory is the binary's: it fits them to the free memory)
@@ -150,11 +226,26 @@ class ServerMixin:
             self.status.emit(f"{Path(f).name}: the snapshot of {o.title} (the server and the exact zoom read it)")
             self._refresh_server_button()
 
+    def _choose_ics(self):
+        o = self.current
+        if o is None:
+            return
+        kw = self.server_settings(o)
+        start = str(Path(kw["lagrangian_input"]).parent) if kw and kw.get("lagrangian_input") else str(o.dir.parent)
+        f, _ = QFileDialog.getOpenFileName(self, "The initial conditions of this simulation (combined_ics.hdf5)",
+                                           start, "Initial conditions (*.hdf5 *.h5 *.hdf);;All files (*)")
+        if f:
+            self._ics[self._ics_key(o)] = f
+            self.status.emit(f"{f}: the initial conditions of {o.title} (the server and the exact zoom read them)")
+            self._refresh_server_button()
+
     def server_phase(self) -> str:
         return "starting" if self._server_starting else "running" if self._server_running else "stopped"
 
     def _refresh_server_button(self):
         phase = self.server_phase()
+        # the streams table under the map: while a server runs (or still holds an answer)
+        self.view.streams.setVisible(phase == "running" or self.view.streams.rowCount() > 0)
         if phase == "starting":
             self.server_btn.setText("Cancel")
             self.server_btn.setEnabled(True)
@@ -163,17 +254,25 @@ class ServerMixin:
             self.server_btn.setEnabled(True)
         else:
             self.server_btn.setText("Start query server")
-            ok = self.current is not None and G.server_settings(self.current,
-                                                                 self._snapshots.get(str(self.current.root))) is not None
-            self.server_btn.setEnabled(ok)
-            if self.current is not None and not ok:
-                self.server_state.setText(_ex.NO_SNAPSHOT_TEXT)
-            elif self.server_state.text() == _ex.NO_SNAPSHOT_TEXT:      # a snapshot chosen or restored since
-                self.server_state.setText("not running")
+            kw = self.server_settings(self.current) if self.current is not None else None
+            # a phase-space server without Lagrangian positions would stop at once: say why, and where to pick them
+            why = _ex.NO_SNAPSHOT_TEXT if self.current is not None and kw is None else \
+                G.ics_problem(kw, self.current.sim if self.current is not None else "")
+            self.server_btn.setEnabled(kw is not None and not why)
+            self.ics_btn.setVisible(bool(kw and kw.get("phase_space")))
+            was = self.server_state.text()
+            if why:
+                self.server_state.setText(why)
+                self.server_state.setToolTip(why)
+            elif was == _ex.NO_SNAPSHOT_TEXT or was.startswith(("no initial conditions", "the initial conditions")):
+                self.server_state.setText("not running")        # a snapshot or ICs chosen or restored since
+                self.server_state.setToolTip("")
         self.changed.emit()
 
     def _set_server_state(self, text):
         self.server_state.setText(text)
+        if not text.startswith("failed"):
+            self.server_state.setToolTip("")
         self._server_running = text.startswith("running")
         self._refresh_server_button()
 
@@ -199,18 +298,28 @@ class ServerMixin:
                              f"({cost['particles']:,} particles)" if cost else "A query server", need):
             self.server_state.setText("not started: a DTFE run is going")
             return
+        free = _free_gb(cache)
+        moved = ""
+        if cost and not self._cache_user_set and free < 1.1 * cost["cache_gb"] \
+                and not G.cached_partition_sets(cache, kw["snapshot"], kw.get("lagrangian_input")):
+            # the default folder's disk has no room for the tessellations (and holds none of them yet): the roomiest
+            # of the other disks that hold simulations (the scratch disk), when it has
+            alt = max(((r, _free_gb(r)) for r in self.ic_roots() if r.is_dir() and os.access(r, os.W_OK)
+                       and "Mobile Documents" not in str(r)), key=lambda t: t[1], default=None)
+            if alt is not None and alt[1] >= 1.1 * cost["cache_gb"]:
+                moved = f" (moved from {cache}: {free:.0f} GB free there)"
+                cache, free = alt[0] / ".dtfe-tessellation-cache", alt[1]
+                kw["tessellation_cache"] = str(cache)
+                self.cache_edit.setText(str(cache))
         if confirm and cost and cost["split"]:
-            import shutil as _sh
-            try:
-                free = _sh.disk_usage(cache if cache.exists() else cache.parent).free / 1e9
-            except OSError:
-                free = float("nan")
+            room = "" if free >= 1.1 * cost["cache_gb"] else \
+                "\n\n⚠ Not enough room there: choose a cache folder on a disk with more free space (Cache folder …)."
             text = (f"{cost['particles']:,} particles: one tessellation would need ~{cost['single_gb']:.0f} GB, "
                     f"more than the {cost['budget_gb']:.0f} GB this machine allows a run. The server will be "
                     f"built as a composite of partitions kept on disk:\n\n"
-                    f"  cache  ~{cost['cache_gb']:.0f} GB in {cache}  ({free:.0f} GB free)\n"
+                    f"  cache  ~{cost['cache_gb']:.0f} GB in {cache}  ({free:.0f} GB free){moved}\n"
                     f"  first start  builds every partition, about as long as a grid run of this snapshot; "
-                    f"later starts reuse the cache and take seconds.\n\nStart it?")
+                    f"later starts reuse the cache and take seconds.{room}\n\nStart it?")
             if QMessageBox.question(self, "Start the query server", text) != QMessageBox.Yes:
                 return
         try:
@@ -272,6 +381,11 @@ class ServerMixin:
         if self._same(o, self.current):
             self._carry_zoom(server_started=True)   # a zoom window kept from another output: evaluated here now
 
+    def _server_failed_detail(self, full: str):
+        """A start that failed: its whole message (the command and the log's last lines) on the state line's
+        tooltip; the line itself says why in one line (failure_reason)."""
+        self.server_state.setToolTip(full[-3000:])
+
     def _server_failed(self, msg):
         if self._server_starting:
             self._server_starting = False
@@ -292,7 +406,7 @@ class ServerMixin:
         if pt is None:
             return
         self.view.canvas.marker = (r, c)
-        self.view.canvas._redraw()
+        self.view.canvas.update()            # (the marker: paintEvent)
         k = self._void_pick(r, c)
         if k is not None:                    # the inspector: the whole entry of the void clicked
             self._void_picked = (self._void_cache_key(self.current), k)
@@ -303,8 +417,8 @@ class ServerMixin:
         if not self._server_running or not self._same(self._server_output, o):
             what = f"hi-res point ({row}, {col})" if self._req.get("pts") else "zoom point" if self.is_zoomed() else \
                 f"cell {tuple(int(v) for v in o.plane_point(self._req['axis'], self._req['index'], row, col))}"
-            self.view.answer_title.setText(f"<b>{what}</b>: {value:.5g}. "
-                                           "Start the query server (left) to see the streams at this point.")
+            self.view.answer_title.setText(f"<b>{what}</b>: {value:.5g}. Start the query server (Zoom & streams "
+                                           "tab) to see the streams at this point.")
             self.view.streams.setRowCount(0)
             return
         self.view.answer_title.setText("asking…")

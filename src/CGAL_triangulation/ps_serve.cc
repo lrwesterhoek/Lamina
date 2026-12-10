@@ -256,7 +256,9 @@ static void buildServeIndex(DT &dt, ServeIndex &I)
     I.stamp.assign( T, 0u );
 }
 
-// the deduplicated cells registered in the buckets of the current request's points
+// the deduplicated cells registered in the buckets of the current request's points. The buckets are collected first (one bit
+// each), so a bucket holding many points (an image plane of millions) lists its cells once, not once per point; the list's
+// order (bucket order) does not matter, as finalize sorts every point's records.
 static void serveCandidates(ServeIndex &I, std::vector<Cell_handle> &list)
 {
     if ( ++I.request == 0 )     // stamp wrap-around: reset and start over
@@ -265,19 +267,27 @@ static void serveCandidates(ServeIndex &I, std::vector<Cell_handle> &list)
         I.request = 1;
     }
     list.clear();
+    size_t const nTot = I.start.size() - 1;
+    std::vector<uint64_t> used( (nTot + 63) / 64, 0 );
     for (size_t i = 0; i < g_pe.ctx.nPoints; ++i)
     {
         size_t b = 0;
         for (int d = 0; d < NO_DIM; ++d)
             b = b * size_t(I.n[d]) + size_t( serveBucketOf( I, g_pe.ctx.pos[i*NO_DIM+d], d ) );
-        for (size_t m = I.start[b]; m < I.start[b+1]; ++m)
-        {
-            uint32_t const ci = I.members[m];
-            if ( I.stamp[ci] == I.request ) continue;
-            I.stamp[ci] = I.request;
-            list.push_back( I.cells[ci] );
-        }
+        used[b >> 6] |= uint64_t(1) << (b & 63);
     }
+    for (size_t w = 0; w < used.size(); ++w)
+        for (uint64_t bits = used[w]; bits != 0; bits &= bits - 1)
+        {
+            size_t const b = w * 64 + size_t( __builtin_ctzll( bits ) );
+            for (size_t m = I.start[b]; m < I.start[b+1]; ++m)
+            {
+                uint32_t const ci = I.members[m];
+                if ( I.stamp[ci] == I.request ) continue;
+                I.stamp[ci] = I.request;
+                list.push_back( I.cells[ci] );
+            }
+        }
 }
 
 } // namespace psPointEvalDetail
@@ -331,9 +341,47 @@ static void serveProgress(char const *fmt, ...)
     std::fflush( stderr );
 }
 
+// A request whose points lie in at most this share of a THIN_N^NO_DIM bucket grid over the box goes through the cell indices
+// whatever its size: a walk runs the per-cell filter chain on every cell to find the few near a plane of points, the index
+// lists only the cells in the plane's buckets (a superset of the containing cells: the same answers, bit for bit).
+static const int    THIN_N     = 32;
+static const double THIN_SHARE = 1. / 16.;
+
+// The share of the THIN_N^NO_DIM buckets over the box that hold a point of 'pts' (as received: periodic points wrapped here,
+// others clamped to the edge buckets).
+static double requestShare(std::vector<double> const &pts)
+{
+    size_t nTot = 1;
+    for (int d = 0; d < NO_DIM; ++d) nTot *= size_t(THIN_N);
+    std::vector<uint64_t> used( (nTot + 63) / 64, 0 );
+    size_t held = 0;
+    size_t const n = pts.size() / NO_DIM;
+    for (size_t i = 0; i < n; ++i)
+    {
+        size_t b = 0;
+        for (int d = 0; d < NO_DIM; ++d)
+        {
+            double const len = g_pe.ctx.boxLen[d];
+            double v = pts[i*NO_DIM+d] - g_pe.ctx.boxLo[d];
+            if ( g_pe.ctx.periodic )
+            {
+                v = std::fmod( v, len );
+                if ( v < 0. ) v += len;
+            }
+            int c = int( std::min( std::max( v / len, 0. ), 1. ) * THIN_N );
+            if ( c >= THIN_N ) c = THIN_N - 1;
+            b = b * size_t(THIN_N) + size_t(c);
+        }
+        uint64_t const bit = uint64_t(1) << (b & 63);
+        if ( not ( used[b >> 6] & bit ) ) { used[b >> 6] |= bit; ++held; }
+    }
+    return double(held) / double(nTot);
+}
+
 /* The request loop shared by the single and the composite server. 'evaluate' collects the streams of the installed query points
    and returns an empty string, or an error message (the request is then refused and the session continues). 'indexCells': fewer
-   points than 1/64 of it go through the servers' cell indices ('useIndex'), more walk the tessellation(s) with buckets about
+   points than 1/64 of it go through the servers' cell indices ('useIndex'), and so does a request of any size whose points fill
+   at most THIN_SHARE of the box (an image plane: requestShare); the others walk the tessellation(s) with buckets about
    'bucketFloor' per axis. */
 template <typename Evaluate>
 [[noreturn]] void serveLoop(User_options &userOptions, size_t const indexCells, int const bucketFloor,
@@ -374,7 +422,7 @@ template <typename Evaluate>
             continue;
         }
 
-        bool const useIndex = n * 64 < uint64_t(indexCells);
+        bool const useIndex = n * 64 < uint64_t(indexCells) or requestShare( pts ) <= THIN_SHARE;
         setQueryPoints( std::move(pts), useIndex ? 1 : bucketFloor );
         std::string const failure = evaluate( useIndex );
         g_pe.cellList = nullptr;
@@ -951,7 +999,14 @@ static void compositeStartLoads(std::vector<size_t> const &need, size_t const nP
                     if ( i >= nPre ) return;
                     auto const t0 = std::chrono::steady_clock::now();
                     std::unique_ptr<DT> dt( new DT );
-                    bool const ok = TessellationCache::tryLoad( *dt, g_serve.comp.parts[L.toLoad[i]].opts );
+                    ServePart &Q = g_serve.comp.parts[L.toLoad[i]];
+                    bool const ok = TessellationCache::tryLoad( *dt, Q.opts );
+#ifdef PHASE_SPACE
+                    // the grid conventions' vertex-mass pass, once per load as ensureResident runs it (without it every
+                    // point density read 0 from a partition loaded here); this partition's own tessellation and options
+                    if ( ok and g_pe.ctx.vertexMass )
+                        prepareVertexMass( *dt, Q.opts );
+#endif
                     double const sec = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count();
                     std::lock_guard<std::mutex> lk( L.preMutex );
                     L.pre[i].dt = std::move( dt );
@@ -1121,10 +1176,13 @@ static void compositeRequestReport(User_options const &userOptions, size_t const
 // --grid-window: can partition 'partOpts' deposit into the window of 'mainOpts'? 1 = its occupancy map has a bucket inside the
 // window, 0 = none (skipped: no selection, load or build), -1 = no usable map (process it). The map is validated by the same full
 // descriptor as the cached tessellation; the window's bucket range is widened by one bucket each side so rounding never drops one.
-int psOccupancyTouchesWindow(User_options const &partOpts, User_options const &mainOpts)
+// The occupancy map beside partition 'partOpts''s cached tessellation, validated as psOccupancyTouchesWindow says: 1 = read
+// into 'occ', 0 = the partition owns no tetrahedron (occ empty), -1 = no usable map.
+static int psReadOccupancyMap(User_options const &partOpts, std::vector<uint64_t> &occ)
 {
     using namespace psPointEvalDetail;
-    if ( not mainOpts.psWindowOn or partOpts.tessellationCacheDir.empty() ) return -1;
+    occ.clear();
+    if ( partOpts.tessellationCacheDir.empty() ) return -1;
     std::ifstream f( occPath( partOpts ).c_str(), std::ios::binary );
     if ( not f ) return -1;
     char magic[8] = {0};
@@ -1140,9 +1198,9 @@ int psOccupancyTouchesWindow(User_options const &partOpts, User_options const &m
     f.read( reinterpret_cast<char*>(&words), sizeof words );
     if ( not f or stored != TessellationCache::makeDescriptor( partOpts ) or n != uint32_t(OCC_N)
          or (words != OCC_WORDS and words != 0) ) return -1;
-    std::vector<uint64_t> occ( static_cast<size_t>(words) );
+    occ.assign( static_cast<size_t>(words), 0 );
     f.read( reinterpret_cast<char*>(occ.data()), std::streamsize( words * sizeof(uint64_t) ) );
-    if ( not f ) return -1;
+    if ( not f ) { occ.clear(); return -1; }
     char tag[4] = {0};
     double alphaMap = -1.;
     bool alphaKnown = false;
@@ -1163,8 +1221,17 @@ int psOccupancyTouchesWindow(User_options const &partOpts, User_options const &m
     else if ( not alphaKnown )            filterOk = false;
     else if ( az <= 0. )                  filterOk = ( alphaMap <= 0. );
     else                                  filterOk = ( alphaMap <= 0. or alphaMap >= az * (1. - 1.e-12) );
-    if ( not filterOk ) return -1;
-    if ( words == 0 ) return 0;            // the partition owns no tetrahedron at all
+    if ( not filterOk ) { occ.clear(); return -1; }
+    return words == 0 ? 0 : 1;             // 0: the partition owns no tetrahedron at all
+}
+
+int psOccupancyTouchesWindow(User_options const &partOpts, User_options const &mainOpts)
+{
+    using namespace psPointEvalDetail;
+    if ( not mainOpts.psWindowOn ) return -1;
+    std::vector<uint64_t> occ;
+    int const r = psReadOccupancyMap( partOpts, occ );
+    if ( r <= 0 ) return r;
 
     OccFrame const F = occFrameFrom( partOpts );
     Box const &b = mainOpts.regionOn ? mainOpts.region : mainOpts.boxCoordinates;
@@ -1203,6 +1270,117 @@ int psOccupancyTouchesWindow(User_options const &partOpts, User_options const &m
         if ( d < 0 ) break;
     }
     return 0;
+}
+
+// --grid-window: crops partition 'partOpts''s sub-grid to the part of the window its occupancy map can reach (psSubgridBox
+// then allocates, deposits, normalizes and merges only that box, not the whole window: on a 2048^2 x 32 stack window with 64
+// partitions a few tenths of it). The buckets of the map inside the window, widened by two cells and a bucket each side
+// (so the deposit's own span tests, in float or double, with the sampled deposit's one-cell ring, can never reach a window
+// cell outside the crop), are projected on each axis; the crop is the hull of the cells they cover there, or on a periodic
+// axis the window spans whole, the complement of the largest gap (a box that may wrap, as psSubgridBox's). Every tet that
+// reaches the window then reaches it inside the crop only, so the pass takes the same tets, units and cells: the grids
+// are the same bytes. Sets partOpts.psWindowCrop*; false (no crop) without a usable map or when the crop is the window.
+bool psOccupancyWindowCrop(User_options &partOpts, User_options const &mainOpts)
+{
+    using namespace psPointEvalDetail;
+    partOpts.psWindowCropOn = false;
+    if ( not mainOpts.psWindowOn ) return false;
+    std::vector<uint64_t> occ;
+    if ( psReadOccupancyMap( partOpts, occ ) <= 0 ) return false;
+    OccFrame const F = occFrameFrom( partOpts );
+    Box const &b = mainOpts.regionOn ? mainOpts.region : mainOpts.boxCoordinates;
+    double lo[NO_DIM], dx[NO_DIM];
+    long n[NO_DIM], wLo[NO_DIM], wD[NO_DIM];
+    std::vector<long> bk[NO_DIM];   // the window's buckets (widened), as unwrapped indices
+    for (int d = 0; d < NO_DIM; ++d)
+    {
+        n[d] = long( mainOpts.gridSize[d] );
+        wLo[d] = long( mainOpts.psWindowLo[d] );
+        wD[d] = long( mainOpts.psWindowDims[d] );
+        if ( n[d] <= 0 or wD[d] <= 0 ) return false;
+        lo[d] = double( b.coords[2*d] );
+        dx[d] = ( double( b.coords[2*d+1] ) - lo[d] ) / double( n[d] );
+        double const x0 = lo[d] + double( wLo[d] - 2 ) * dx[d];
+        double const x1 = lo[d] + double( wLo[d] + wD[d] + 2 ) * dx[d];
+        double const w = double(OCC_N) / F.boxLen[d];
+        long b0 = long( std::floor( (x0 - F.boxLo[d]) * w ) ) - 1;
+        long b1 = long( std::floor( (x1 - F.boxLo[d]) * w ) ) + 1;
+        if ( F.periodic ) { if ( b1 - b0 + 1 >= OCC_N ) { b0 = 0; b1 = OCC_N - 1; } }
+        else
+        {
+            b0 = std::max( 0L, std::min( b0, long(OCC_N) - 1 ) );
+            b1 = std::max( 0L, std::min( b1, long(OCC_N) - 1 ) );
+        }
+        for (long q = b0; q <= b1; ++q) bk[d].push_back( q );
+    }
+    // the occupied buckets among the window's: their indices on each axis
+    std::vector<char> hit[NO_DIM];
+    for (int d = 0; d < NO_DIM; ++d) hit[d].assign( bk[d].size(), char(0) );
+    size_t idx[NO_DIM] = {};
+    bool any = false;
+    for (;;)
+    {
+        size_t q = 0;
+        for (int d = 0; d < NO_DIM; ++d) q = q * OCC_N + size_t( ((bk[d][idx[d]] % OCC_N) + OCC_N) % OCC_N );
+        if ( (occ[q >> 6] >> (q & 63)) & 1u )
+        {
+            any = true;
+            for (int d = 0; d < NO_DIM; ++d) hit[d][idx[d]] = 1;
+        }
+        int d = NO_DIM - 1;
+        while ( d >= 0 and ++idx[d] == bk[d].size() ) { idx[d] = 0; --d; }
+        if ( d < 0 ) break;
+    }
+    if ( not any ) return false;   // (a partition the skip test would have dropped: leave it alone)
+    size_t cropLo[NO_DIM], cropDims[NO_DIM];
+    bool smaller = false;
+    for (int d = 0; d < NO_DIM; ++d)
+    {
+        // the window's cells (window-local j = 0..wD-1) within a bucket and two cells of a hit bucket
+        std::vector<char> need( size_t(wD[d]), char(0) );
+        double const bl = F.boxLen[d] / double(OCC_N);
+        for (size_t i = 0; i < bk[d].size(); ++i)
+        {
+            if ( not hit[d][i] ) continue;
+            long const q = bk[d][i];
+            long const cA = long( std::floor( (F.boxLo[d] + double(q - 1) * bl - lo[d]) / dx[d] ) ) - 2;
+            long const cB = long( std::floor( (F.boxLo[d] + double(q + 2) * bl - lo[d]) / dx[d] ) ) + 2;
+            if ( mainOpts.periodic and cB - cA + 1 >= n[d] ) { std::fill( need.begin(), need.end(), char(1) ); break; }
+            for (long c = cA; c <= cB; ++c)
+            {
+                long g = c;
+                if ( mainOpts.periodic ) g = ((c % n[d]) + n[d]) % n[d];
+                else if ( g < 0 or g >= n[d] ) continue;
+                long j = g - wLo[d];
+                if ( mainOpts.periodic ) j = ((j % n[d]) + n[d]) % n[d];
+                if ( j >= 0 and j < wD[d] ) need[size_t(j)] = 1;
+            }
+        }
+        long first = -1, last = -1;
+        for (long j = 0; j < wD[d]; ++j) if ( need[size_t(j)] ) { if ( first < 0 ) first = j; last = j; }
+        if ( first < 0 ) return false;
+        long a = first, len = last - first + 1;   // the crop, window-local: [a, a + len), wrapping only a whole periodic axis
+        if ( mainOpts.periodic and wD[d] == n[d] and need[0] and need[size_t(wD[d] - 1)] )
+        {
+            long bestLen = 0, bestStart = -1, cur = -1;   // the largest strictly interior run of unneeded cells
+            for (long j = 0; j < wD[d]; ++j)
+            {
+                if ( not need[size_t(j)] ) { if ( cur < 0 ) cur = j; }
+                else if ( cur >= 0 ) { if ( j - cur > bestLen ) { bestLen = j - cur; bestStart = cur; } cur = -1; }
+            }
+            if ( bestLen <= 0 ) { a = 0; len = wD[d]; }
+            else { a = bestStart + bestLen; len = wD[d] - bestLen; }
+        }
+        long g0 = wLo[d] + a;
+        if ( mainOpts.periodic ) g0 %= n[d];
+        cropLo[d] = size_t( g0 );
+        cropDims[d] = size_t( len );
+        if ( len < wD[d] ) smaller = true;
+    }
+    if ( not smaller ) return false;
+    partOpts.psWindowCropOn = true;
+    for (int d = 0; d < NO_DIM; ++d) { partOpts.psWindowCropLo[d] = cropLo[d]; partOpts.psWindowCropDims[d] = cropDims[d]; }
+    return true;
 }
 
 bool psTessellationCached(User_options const &opts)

@@ -111,7 +111,8 @@ def map_stem(req: dict, geometry=None, zoom: dict | None = None, pts_side: dict 
     if req.get("pts") and pts_side is not None:     # a hi-res slice: its own plane and points
         sd = pts_side
         place = [f"{sd['u_axis']}{sd['v_axis']}-plane", f"{sd['axis']}{_num(sd.get('center', 0.0))}Mpc",
-                 f"hires{int(sd['nu'])}x{int(sd['nv'])}"]
+                 (f"{sd['stack']}-stack{int(sd['nu'])}x{int(sd['nv'])}x{int(sd['slices'])}-slice{int(sd['slice'])}"
+                  if sd.get("stack") else f"hires{int(sd['nu'])}x{int(sd['nv'])}")]
     elif o.dim == 3:
         axis = int(req["axis"])
         rest = [a for a in range(3) if a != axis]
@@ -217,7 +218,7 @@ class SaveMixin:
                 ctx["pixels"] = (req["cols"] * T + gap * (req["cols"] - 1), req["rows"] * T + gap * (req["rows"] - 1))
         elif self._req is not None and self._plane is not None:
             o = self._req["output"]
-            ctx["arrows"] = self._arrows is not None and self._arrows.get("vmax", 0) > 0
+            ctx["arrows"] = (self._arrows is not None and self._arrows.get("vmax", 0) > 0) or self._flow_shown()
             ctx["voids"] = self._void_result() is not None and self.view.canvas.circles is not None
             ctx["hubble"] = G.hubble(o)
             ctx["box"] = o.box is not None
@@ -277,8 +278,11 @@ class SaveMixin:
             if self._req is None or self._plane is None:
                 return "explore"
             ctx, opts = self.save_context(), self.save_options
+            arrows = self._arrows is not None and self._arrows.get("vmax", 0) > 0
+            flow = (self._flow_res or {}).get("mode") if self._flow_shown() else None
             overlays = [name for name, on in (("contours", bool(getattr(self, "_contours", None))),
-                                              ("arrows", ctx["arrows"] and opts["arrows"]),
+                                              ("arrows", arrows and opts["arrows"]),
+                                              (f"{flow}lines", bool(flow) and opts["arrows"]),
                                               ("voids", ctx["voids"] and opts["voids"])) if on]
             return map_stem(self._req, self._geometry(), self._zoom if self.is_zoomed() else None, self._pts_side,
                             overlays)
@@ -338,6 +342,16 @@ class SaveMixin:
         finally:
             QApplication.restoreOverrideCursor()
 
+    def _view_ext(self, ext):
+        """The part of the extent 'ext' (x0, x1, y0, y1; y upward) the map's view zoom shows (the picture magnified on
+        screen, explore_canvas.ImageCanvas.view), or 'ext' itself: a saved picture is what the screen shows."""
+        v = None if self._grid_shown else self.view.canvas.view
+        if v is None:
+            return list(ext)
+        fx0, fy0, fx1, fy1 = v
+        x0, x1, y0, y1 = (float(a) for a in ext)
+        return [x0 + fx0 * (x1 - x0), x0 + fx1 * (x1 - x0), y1 - fy1 * (y1 - y0), y1 - fy0 * (y1 - y0)]
+
     def save_png(self, f, options: dict | None = None) -> list[str]:
         """The map as a file, as the Save options say ('options', else the ones chosen; until the dialog is used,
         the default figure: a matplotlib PNG at 200 dpi with title, axes, colour bar, arrows and the void
@@ -379,10 +393,12 @@ class SaveMixin:
         h = G.hubble(o) if opts["unit"] == "mpc_h" else None
         um, self._save_note = FS.unit_map(o, rest, opts["unit"], h)
         ext = um.ext([glo[0], ghi[0], glo[1], ghi[1]])
+        vext = self._view_ext(ext)              # the view zoom's part (the whole map without one)
         s = float(opts["font_scale"])
         bare = opts["margins"] == "none"
         if bare:                                # the map alone: its axes are the whole figure
-            aspect = (ext[3] - ext[2]) / (ext[1] - ext[0]) if ext[1] > ext[0] and ext[3] > ext[2] else 1.0
+            aspect = ((vext[3] - vext[2]) / (vext[1] - vext[0]) if vext[1] > vext[0] and vext[3] > vext[2]
+                      else 1.0)
             fig = plt.figure(figsize=(7, 7 * aspect))
             ax = fig.add_axes([0, 0, 1, 1])
             ax.set_axis_off()
@@ -416,18 +432,22 @@ class SaveMixin:
                 if req["cmap"] == G.WEB_CMAP:
                     G.class_colorbar_mpl(cb, o.dim)
         self._map_overlays(ax, opts, um, rest, glo, ghi, ext)
+        if vext != list(ext):                   # the view zoom: the part on screen
+            ax.set_xlim(vext[0], vext[1])
+            ax.set_ylim(vext[2], vext[3])
         try:
             FS.fit_width(fig, opts, opts["dpi"])
         except FS.TooLarge:                     # a width far too large: no figure left open
             plt.close(fig)
             raise
-        dpi = FS.match_dpi(fig, [(ax, data.shape[1])]) if opts["match_data"] else opts["dpi"]
+        across = data.shape[1] * (vext[1] - vext[0]) / (ext[1] - ext[0]) if ext[1] > ext[0] else data.shape[1]
+        dpi = FS.match_dpi(fig, [(ax, max(1, int(round(across))))]) if opts["match_data"] else opts["dpi"]
         return fig, dpi
 
     def _map_overlays(self, ax, opts: dict, um, rest, glo, ghi, ext) -> None:
-        """The contour lines, the arrows and the void outlines over a saved map as on screen, in the coordinates of
-        the unit map 'um' (the axes' unit): the lines whenever the map shows them (every preset, the Bare image too),
-        the arrows and the outlines when the options keep them."""
+        """The contour lines, the arrows, the flow lines and the void outlines over a saved map as on screen, in the
+        coordinates of the unit map 'um' (the axes' unit): the lines whenever the map shows them (every preset, the
+        Bare image too), the arrows and flow lines (one option) and the outlines when the options keep them."""
         o = self._req["output"]
         lines = getattr(self, "_contours", None)
         if lines:
@@ -448,6 +468,10 @@ class SaveMixin:
             ax.quiver(X, Y, arrows["u"], arrows["v"], color="white", edgecolor="black", linewidth=0.3,
                       angles="xy", scale_units="xy", pivot="middle",
                       scale=arrows["vmax"] / (0.9 * arrows["spacing"] * h[rest[0]] * um.k[0]), width=0.003)
+        if opts["arrows"] and self._flow_shown():
+            self._flow_mpl(ax, um)
+            ax.set_xlim(ext[0], ext[1])
+            ax.set_ylim(ext[2], ext[3])
         res = self._void_result()
         if opts["voids"] and res is not None and self.view.canvas.circles is not None:
             axis = self._geometry()[0]
@@ -476,8 +500,18 @@ class SaveMixin:
             rgb, _ = G.colorize(img, req["cmap"], log=req["log"], clip=(req["clip"], 100 - req["clip"]),
                                 symmetric=req.get("symmetric", False), vrange=self.view.colorbar.vrange)
         _, _, rest, glo, ghi, _, _ = self._geometry()
-        ext = [glo[0], ghi[0], glo[1], ghi[1]]
-        arrows = self._arrows is not None and self._arrows["vmax"] > 0 and opts["arrows"]
+        full = [glo[0], ghi[0], glo[1], ghi[1]]
+        ext = self._view_ext(full)
+        v = None if self._grid_shown else self.view.canvas.view
+        if v is not None:                       # the view zoom: its pixels (whole ones, the part shown rounded out)
+            import math
+            ih, iw = rgb.shape[:2]
+            c0, r0 = int(math.floor(v[0] * iw + 1e-9)), int(math.floor(v[1] * ih + 1e-9))
+            c1, r1 = int(math.ceil(v[2] * iw - 1e-9)), int(math.ceil(v[3] * ih - 1e-9))
+            rgb = np.ascontiguousarray(rgb[r0:r1, c0:c1])
+            x0, x1, y0, y1 = (float(a) for a in full)
+            ext = [x0 + c0 / iw * (x1 - x0), x0 + c1 / iw * (x1 - x0), y1 - r1 / ih * (y1 - y0), y1 - r0 / ih * (y1 - y0)]
+        arrows = ((self._arrows is not None and self._arrows["vmax"] > 0) or self._flow_shown()) and opts["arrows"]
         voids = opts["voids"] and self._void_result() is not None and self.view.canvas.circles is not None
         lines = bool(getattr(self, "_contours", None))
 

@@ -245,9 +245,12 @@ anything else; a three-way switch is automatic while unset or `auto`. An option 
 | `DTFE_FREE_GB` | the free memory the auto-tuner, the memory gate and the void tools see, in GB | the system's |
 | `DTFE_MEM_FRACTION` | the auto-tuner's budget as a fraction of the RAM, 0.1 to 0.95 | 0.60 |
 | `DTFE_MEM_BUDGET_GB` | the budget outright, in GB, still capped by the free memory less 4 GB | unset |
+| `DTFE_CACHED_PARTITION_GB` | PS-DTFE `--grid-window` runs whose partitions all come from the tessellation cache: the most the memory gate books per partition in flight, in GB (the tuner's figure is a build's, far larger) | the tuner's |
 | `DTFE_AUTO_MINN` | PS-DTFE: below this many particles one domain unless a split is clearly faster | 2e6 |
 | `DTFE_AUTO_PTS_N`, `DTFE_AUTO_PTS_VEL_GRAD`, `DTFE_AUTO_PTS_BOXMEAN` | the points the auto-tuner budgets for, their velocity gradients, their streams over the whole box | the file's |
 | `DTFE_DEPOSIT_THREADS`, `DTFE_PTS_THREADS` | threads of a partition's CPU deposit, of the point evaluation | the cores left |
+| `DTFE_WALK_THREADS` | PS-DTFE GPU deposit: threads of the walk that extracts a partition's tetrahedra for the GPU (`1`: one thread; the records are the same bytes at any count) | the partition's cores |
+| `DTFE_GPU_SLOTS` | PS-DTFE `--gpu-share live`: the most partitions on the GPU path at once; a partition that finds them taken deposits on the CPU | 2 |
 | `DTFE_DEPOSIT_SLABS`, `DTFE_DEPOSIT_NSLABS` | PS-DTFE's CPU deposit in slabs along x (`1` forces, `0` forbids); their number | automatic |
 | `DTFE_TRIANGULATION_THREADS` | forces the parallel insert with this many threads (`1`: sequential) | the rule |
 | `DTFE_OVERLAP` | the look-ahead: `1` forces it, `0` forbids it | with a GPU deposit |
@@ -368,6 +371,31 @@ The pipeline adds its own knobs and hands the others on to `run_ps_dtfe.sh`:
 | `PTS_VEL_GRAD` | `1`: the velocity gradient at every point too | 1 |
 | `FORCE` | `1`: ignore the freshness checks | 0 |
 
+**Point-evaluated stacks.** `python/tools/pointeval_stack.py` evaluates the pipeline's image plane at many positions
+along an axis: `--slices` planes of `--nu` pixels across the box (or a `--range` and `--window` of it), one request per
+slice to the query server (the composite server with its tessellation cache, the TNG runs' `--ps-vertex-mass`, initial
+positions and `--padding 50`). It writes float32 stacks (`density`, `streams`, `caustic` by default; `velocity`,
+`dispTrace`, `velDiv` on request) to `<snapdir>/pointeval_stack_<axis><nu>x<slices>/` and marks each slice in `done.u8`
+once it is on the disk, so a stopped run continues where it was. `--estimate` prints the points, disk and memory first;
+`--max-slices 3` times a few slices and prints the ETA. `dtfelib.pointstack.PointStack` reads a stack (slices, the plane
+across them, thick-slab means) and `python/plot/plot_pointeval_stack.py` draws them or a fly-through movie.
+`--method exact` stores each pixel's exact cell average instead (the Exact deposit of the `_a` grids over a virtual
+`nu x nv x slices` grid, so the slabs tile the volume): PS-DTFE runs `--slices-per-run` slices at a time with
+`--grid-window` over the same tessellation cache, skipping the partitions that never reach them, into
+`<snapdir>/exact_stack_<axis><nu>x<slices>/`; every window equals the full exact grid's cells.
+Explore lists a snapshot's stacks under *Hi-res slice* and shows them like the grid, along any axis: the slice controls
+step through the stack's slices along its own axis and through its cells across it (a stack is a `nu x nv x slices`
+grid, so an x- or y-plane of a z-stack is a cut of it, its cells a slice spacing thick along z). A plane at fixed `u`
+reads one value of every row of every slice, the whole field file; `python/tools/stack_columns.py <stack folder>` writes
+each field's column copy once (`<file>.cols`, as big as the field) so those planes are one contiguous read.
+
+```bash
+DTFE_SIM=TNG100-3-Dark python3 python/tools/pointeval_stack.py --snap 99 --nu 4096 --slices 512
+DTFE_SIM=TNG100-3-Dark python3 python/tools/pointeval_stack.py --snap 99 --method exact --nu 4096 --slices 1024
+python3 python/plot/plot_pointeval_stack.py '<data root>/TNG100/TNG100-3-Dark/snapdir_099/pointeval_stack_z4096x512' --slice 255
+python3 python/tools/stack_columns.py '<data root>/TNG100/TNG100-3-Dark/snapdir_099/exact_stack_z4096x1024'
+```
+
 ## The launcher and the analysis
 
 The launcher is a window for what the drivers and the programs do from a terminal:
@@ -427,6 +455,17 @@ unchanged. `run_ps_dtfe.sh` runs it after each run of 512^3 or more (`COARSE_GRI
 ```bash
 python3 python/tools/coarse_grids.py /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
 ```
+
+Explore's *Flow lines* row (under *Compare with*) draws where the matter on the map streams, from the velocity
+grids: *streamlines* of the in-plane velocity at the snapshot shown; *path lines*, the trajectories of the matter on
+the slice to or from another redshift of the simulation, carried in 3D through the velocity of every snapshot in
+between and drawn projected on the slice (faint at the earlier end, an arrow at the later); and *streaklines*, the
+matter released from fixed points of the slice (dots) between the two redshifts, as it lies at the later one. Comoving
+positions move with dx/da = v / (a² H(a)), that rate interpolated linearly in a between the snapshots and trilinearly
+in space (`python/gui/flow.py`; on a Zel'dovich flow the path lines follow the exact trajectories from z = 3 to 0 to
+about 6% of the distance moved). The velocity is read block-averaged to at most 256³ cells, from the 256³ coarse copy
+where there is one; a larger grid without one is a pass over its velocity file once, then kept in
+`~/Library/Caches/DTFE/flow` (`~/.cache/DTFE/flow` on Linux). *Save image* draws the lines with the arrows.
 
 | variable | meaning | default |
 |---|---|---|

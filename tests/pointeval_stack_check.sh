@@ -1,0 +1,188 @@
+#!/usr/bin/env bash
+# python/tools/pointeval_stack.py, both methods, on the crossed-waves test snapshot.
+#   E1  --method exact over the whole box, in runs of 5 slices, stopped after 7 and resumed: every slice of every field
+#       equals the full exact grid's cells (density, streams, caustic bit for bit; velocity, sigma_3D, velDiv to float
+#       rounding), and the run takes the partition split already in the tessellation cache
+#   E2  the exact stack's mean over all slices is the full grid's mean along the axis (the slabs tile the box)
+#   E3  an exact sub-stack (--window, --range) along x equals the matching block of a full grid of the same cells
+#   E4  a --window whose cells do not tile the box is refused
+#   E5  a stack folder of the other method is refused (exit 3), and a sidecar written before '--method' reads as point
+#   E6  stream counts above the cap (65535; lowered to 1 here) are stored capped and kept exactly in streams.u16.over:
+#       an exact stack's slices, rows and columns (also from the column copy) read the full grid's counts, and a point
+#       stack's read the counts of an uncapped run
+# Usage: tests/pointeval_stack_check.sh [--no-build]
+
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+cd "${ROOT}"
+source "${SCRIPT_DIR}/precision.sh"
+
+TMP="${DTFE_TEST_TMP}/pointeval_stack"
+rm -rf "${TMP}"
+mkdir -p "${TMP}"
+CACHE="$(mktemp -d "${TMPDIR:-/tmp}/dtfe-stack-tess.XXXXXX")"   # a local, non-synced volume, as the cache needs
+trap 'rm -rf "${CACHE}"' EXIT
+SNAP="${TMP}/snap.hdf5"
+TOOL=(python/tools/pointeval_stack.py --combined "${SNAP}" --mpc-unit 1 --padding 15 --cache "${CACHE}"
+      --binary "${PS_BIN}" --no-caffeinate)
+
+echo "============================================================"
+echo " stack tool: point and exact methods"
+echo "============================================================"
+build_target "${1:-}" PS-DTFE "${PS_OBJ}"
+precision_require "${PS_BIN}"
+[ -x "${PS_BIN}" ] || { echo "FAIL: ${PS_BIN} not built"; exit 1; }
+
+"${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${SNAP}" --n 32 --box 100 --amplitude-factor 1.5 \
+    --crossed-waves >/dev/null
+
+ref() {  # $1 = output root, $2 = grid "nx ny nz", rest = fields and switches
+    local out="$1" grid="$2"; shift 2
+    set +e
+    # shellcheck disable=SC2086
+    "${PS_BIN}" "${SNAP}" "${out}" --grid ${grid} --periodic --exact --ps-vertex-mass --input-format 105 --mpc-unit 1 \
+        --padding 15 --partition 2 2 2 --tessellation-cache "${CACHE}" --verbose 1 "$@" > "${out}.log" 2>&1
+    local rc=$?
+    set -e
+    die_on_failed_run "$rc" "${out}.log"
+}
+echo ">> full exact grids (64x64x32 every field, 32x64x64 density): the references, and the cached partitions"
+ref "${TMP}/ref" "64 64 32" --field density_a velocity_a dispersion_a gradient_a --ps-caustics --face-gradient \
+    --ps-no-mass-flux --ps-no-stream-average
+ref "${TMP}/ref2" "32 64 64" --field density_a --ps-caustics
+
+ALL=(density streams caustic velocity dispTrace velDiv)
+echo ">> E1: exact stack of 32 slices of 64^2 in runs of 5: 7 slices, then the rest"
+set +e
+"${PY}" "${TOOL[@]}" --method exact --nu 64 --slices 32 --fields "${ALL[@]}" --slices-per-run 5 --max-slices 7 \
+    -o "${TMP}/E" > "${TMP}/E1a.log" 2>&1
+rc1=$?
+"${PY}" "${TOOL[@]}" --method exact --nu 64 --slices 32 --fields "${ALL[@]}" --slices-per-run 5 \
+    -o "${TMP}/E" > "${TMP}/E1b.log" 2>&1
+rc2=$?
+set -e
+die_on_failed_run "$rc1" "${TMP}/E1a.log" pointeval_stack.py
+die_on_failed_run "$rc2" "${TMP}/E1b.log" pointeval_stack.py
+agrep "E1 the run takes the cached 2 x 2 x 2 split" "partitions 2 x 2 x 2 from" "${TMP}/E1a.log"
+agrep "E1 the second invocation goes on with the 25 slices left" "25 of 32 slices to compute" "${TMP}/E1b.log"
+
+echo ">> E3: exact sub-stack along x (y, z window 25..75 at 32 pixels, x range 0..50 at 16 slices)"
+set +e
+"${PY}" "${TOOL[@]}" --method exact --axis x --nu 32 --slices 16 --window 25 75 25 75 --range 0 50 \
+    --slices-per-run 6 -o "${TMP}/S" > "${TMP}/E3.log" 2>&1
+rc=$?
+set -e
+die_on_failed_run "$rc" "${TMP}/E3.log" pointeval_stack.py
+
+echo ">> E4, E5: refusals"
+set +e
+"${PY}" "${TOOL[@]}" --method exact --nu 31 --slices 16 --window 25 75 25 75 --estimate > "${TMP}/E4.log" 2>&1
+rc4=$?
+"${PY}" "${TOOL[@]}" --nu 64 --slices 32 --fields "${ALL[@]}" -o "${TMP}/E" > "${TMP}/E5.log" 2>&1
+rc5=$?
+"${PY}" "${TOOL[@]}" --nu 64 --slices 32 --partition 2 --max-slices 1 -o "${TMP}/P" > "${TMP}/P1.log" 2>&1
+rcp1=$?
+set -e
+die_on_failed_run "$rcp1" "${TMP}/P1.log" pointeval_stack.py
+"${PY}" - "${TMP}/P/stack.json" <<'PY'
+import json, sys
+s = json.load(open(sys.argv[1]))
+s.pop("method")                      # as a stack written before '--method'
+json.dump(s, open(sys.argv[1], "w"))
+PY
+set +e
+"${PY}" "${TOOL[@]}" --nu 64 --slices 32 --partition 2 --max-slices 1 -o "${TMP}/P" > "${TMP}/P2.log" 2>&1
+rcp2=$?
+set -e
+echo ">> E6: stream counts above the cap (lowered to 1: the waves' 3-stream cells) kept exactly"
+set +e
+DTFE_STACK_STREAMS_CAP=1 "${PY}" "${TOOL[@]}" --method exact --nu 64 --slices 32 --fields density streams \
+    --slices-per-run 8 -o "${TMP}/C" > "${TMP}/E6.log" 2>&1
+rc6=$?
+DTFE_STACK_STREAMS_CAP=1 "${PY}" "${TOOL[@]}" --nu 64 --slices 32 --partition 2 --max-slices 2 -o "${TMP}/Q" \
+    > "${TMP}/E6q.log" 2>&1
+rc6q=$?
+set -e
+die_on_failed_run "$rc6" "${TMP}/E6.log" pointeval_stack.py
+die_on_failed_run "$rc6q" "${TMP}/E6q.log" pointeval_stack.py
+agrep "E6 the log says how many counts went to the overflow file" "above 1 .exact in the .over file" "${TMP}/E6.log"
+check_ok "E4 a window that does not tile the box is refused" "$([ "$rc4" -ne 0 ] && has "${TMP}/E4.log" "do not tile the box" && echo 1 || echo 0)"
+check_ok "E5 the point method refuses the exact stack's folder (exit 3)" "$([ "$rc5" -eq 3 ] && has "${TMP}/E5.log" "method: the folder has 'exact'" && echo 1 || echo 0)"
+check_ok "E5 a sidecar without 'method' goes on as a point stack" "$([ "$rcp2" -eq 0 ] && has "${TMP}/P2.log" "2/32 slices written" && echo 1 || echo 0)"
+
+set +e
+"${PY}" - "${TMP}" <<'PY'
+import sys
+from pathlib import Path
+import numpy as np
+sys.path.insert(0, "python")
+from dtfelib.pointstack import PointStack
+tmp = Path(sys.argv[1])
+real = np.float64 if __import__("os").environ.get("DTFE_TEST_REAL") == "float64" else np.float32
+fails = 0
+def ok(label, cond):
+    global fails
+    print(f"   {'OK  ' if cond else 'FAIL'} {label}")
+    fails += 0 if cond else 1
+def grid(root, sfx, shape, comps=1):
+    return np.fromfile(tmp / f"{root}.{sfx}", dtype=real).reshape(shape + ((comps,) if comps > 1 else ())).astype(np.float64)
+def zyx(g):           # a grid (x, y, z[, c]) as a z stack (w = z, v = y, u = x)
+    return np.transpose(g, (2, 1, 0) + ((3,) if g.ndim == 4 else ()))
+E = PointStack(tmp / "E")
+sh = (64, 64, 32)
+want = {
+    "density":   zyx(grid("ref", "a_den", sh)),
+    "streams":   np.minimum(np.rint(zyx(grid("ref", "a_streams", sh))), 65535),
+    "caustic":   (np.rint(zyx(grid("ref", "causticClass", sh))).astype(np.int64) & 0xFF),
+    "velocity":  zyx(grid("ref", "a_vel", sh, 3)),
+    "dispTrace": np.sqrt(np.maximum(zyx(grid("ref", "a_velDisp", sh)), 0.0)),
+    "velDiv":    (lambda g: g[..., 0] + g[..., 4] + g[..., 8])(zyx(grid("ref", "a_velGrad", sh, 9))),
+}
+ok("E1 the stack is complete", E.complete and E.method == "exact")
+for n, w in want.items():
+    have = np.asarray(E.array(n), dtype=np.float64)
+    if n in ("density", "streams", "caustic"):
+        ok(f"E1 {n}: every slice equals the full exact grid (bit for bit as float32)",
+           np.array_equal(have.astype(np.float32), w.astype(np.float32)))
+    else:
+        err = float(np.abs(have - w).max()) / max(1e-30, float(np.abs(w).max()))
+        ok(f"E1 {n}: every slice equals the full exact grid to float rounding (max rel {err:.1e})", err < 1e-5)
+ok("E2 the mean over the slices is the full grid's mean along z",
+   np.allclose(E.project("density"), want["density"].mean(axis=0), rtol=1e-6, atol=0))
+S = PointStack(tmp / "S")
+blk = grid("ref2", "a_den", (32, 64, 64))[0:16, 16:48, 16:48]       # x 0..50, y 25..75, z 25..75
+ok("E3 the sub-stack along x equals the full grid's block (bit for bit as float32)",
+   S.complete and np.array_equal(np.asarray(S.array("density")), np.transpose(blk, (0, 2, 1)).astype(np.float32)))
+from dtfelib import pointstack as PSM
+C = PointStack(tmp / "C")
+true = np.rint(zyx(grid("ref", "a_streams", sh)))
+stored = np.asarray(C.array("streams"))
+over = tmp / "C" / "streams.u16.over"
+ok(f"E6 exact: stored counts capped at 1, {C.overflow()[0].size} larger ones in streams.u16.over",
+   C.complete and stored.max() == 1 and true.max() > 1 and np.array_equal(stored, np.minimum(true, 1))
+   and over.stat().st_size == C.overflow()[0].size * 12 and C.overflow()[0].size == int((true > 1).sum()))
+ok("E6 exact: every slice, row and column reads the full grid's counts (uint32)",
+   all(np.array_equal(C.slice("streams", k), true[k]) for k in range(32)) and C.slice("streams", 0).dtype == np.uint32
+   and all(np.array_equal(C.row("streams", j), true[:, j, :]) for j in range(0, 64, 7))
+   and all(np.array_equal(C.column("streams", i), true[:, :, i]) for i in range(0, 64, 7)))
+PSM.write_columns(tmp / "C")
+C2 = PointStack(tmp / "C")
+ok("E6 exact: columns from the column copy read the exact counts too", C2.columns_ready("streams")
+   and all(np.array_equal(C2.column("streams", i), true[:, :, i]) for i in range(0, 64, 5)))
+ok("E6 exact: the mean over slices uses the exact counts", np.allclose(C.project("streams"), true.mean(axis=0)))
+Q, P = PointStack(tmp / "Q"), PointStack(tmp / "P")
+qo = Q.overflow()
+ok(f"E6 point: stored counts capped at 1, the {0 if qo is None else qo[0].size} larger ones exact: the slices equal an "
+   "uncapped run's", Q.done()[:2].all() and P.done()[:2].all() and qo is not None and qo[0].size > 0
+   and np.asarray(Q.array("streams"))[:2].max() == 1
+   and all(np.array_equal(Q.slice("streams", k), P.slice("streams", k)) for k in range(2)))
+ok("E6 a stack without an overflow file reads its streams as stored (uint16)", E.overflow() is None
+   and E.slice("streams", 0).dtype == np.uint16)
+sys.exit(1 if fails else 0)
+PY
+rc=$?
+set -e
+[ "$FAILS" = 0 ] && [ "$rc" = 0 ] && { echo "RESULT: OK"; exit 0; }
+echo "RESULT: FAIL"; exit 1

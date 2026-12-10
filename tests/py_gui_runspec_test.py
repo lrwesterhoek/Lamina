@@ -2707,6 +2707,35 @@ def _explore_data(tmp, json, np, G, work, snap, h5py, c, snapdir):
     kw = G.server_settings(o)
     check("server_settings (TNG layout): the snapdir's combined file, periodic, PS",
           kw and kw["snapshot"].endswith("combined_099.hdf5") and kw["phase_space"] and kw["periodic"], str(kw))
+    simdir = snapdir.parent
+    check("server_settings (TNG layout): no ICs beside the simulation nor anywhere else: none passed, and the "
+          "snapshot has no InitialCoordinates, so a phase-space server says why it cannot start",
+          kw and "lagrangian_input" not in kw and G.has_initial_coordinates(kw["snapshot"]) is False
+          and "ICs…" in G.ics_problem(kw, o.sim) and "TNG100-3-Dark" in G.ics_problem(kw, o.sim), str(kw))
+    scratch = work / "scratch disk" / "Illustris TNG"
+    far = scratch / simdir.parent.name / simdir.name / G.IC_FILE
+    far.parent.mkdir(parents=True, exist_ok=True)
+    far.write_bytes(b"ics")
+    kw_far = G.server_settings(o, ic_roots=[work / "nothing here", scratch])
+    check("server_settings: the simulation's ICs found under another root (a run's scratch disk) at <family>/<sim>",
+          kw_far and kw_far.get("lagrangian_input") == str(far) and G.ics_problem(kw_far) == "", str(kw_far))
+    flat = work / "flat root"
+    (flat / simdir.name).mkdir(parents=True, exist_ok=True)
+    (flat / simdir.name / G.IC_FILE).write_bytes(b"ics")
+    check("find_ics: a flat root (<root>/<sim>) too; the simulation's own file first",
+          G.find_ics(simdir, [flat]) == flat / simdir.name / G.IC_FILE
+          and G.find_ics(far.parent, [flat]) == far, str(G.find_ics(simdir, [flat])))
+    hand = work / "my_ics.hdf5"
+    hand.write_bytes(b"ics")
+    kw_hand = G.server_settings(o, ics=str(hand), ic_roots=[scratch])
+    gone = G.server_settings(o, ics=str(work / "gone.hdf5"), ic_roots=[scratch])
+    check("server_settings: ICs chosen by hand win; a chosen file that is gone falls back to the search",
+          kw_hand["lagrangian_input"] == str(hand) and gone["lagrangian_input"] == str(far), f"{kw_hand} {gone}")
+    check("ics_problem: an IC file that is not there (a disk unmounted) is named; a standard server needs none",
+          "not there" in G.ics_problem(dict(kw, lagrangian_input=str(work / "unmounted.hdf5")))
+          and G.ics_problem(dict(kw, phase_space=False)) == "" and G.ics_problem(None) == "")
+    check("ic_search_roots: the scratch disks given, blanks dropped",
+          G.ic_search_roots("", ["", str(scratch), None]) == [scratch])
     od = work / "out"
     od.mkdir(exist_ok=True)
     (od / "run1.a_den").write_bytes(den.tobytes())

@@ -345,15 +345,20 @@ static void psGpuShareNote(User_options const &u, char const *cause, char const 
    exact deposits that run on the GPU, the others on the CPU at the same time. Resolved before the plan (the tuner books a mixed run
    by it). First match wins: 1. where it does not apply (no 3D GPU deposit, a CPU run, the sampled deposit): 1000, a given number is
    told why; 2. a number given; 3. 'auto' or 'mixed' with '--resume': the checkpoint's (its key's 'gpu-share=' line; none: 1000);
-   4. 'auto': the run mode's (autoTuneGpuShare); 'mixed': the same model in every run mode. One domain has no partition loop. */
+   4. 'auto': the run mode's (autoTuneGpuShare); 'mixed': the same model in every run mode. One domain has no partition loop.
+   'live' and 'list:...' (psGpuLive / psGpuListSet) set the loop's own split; the share then is the mixed model's (below 1000), which
+   the plan books for the partitions on the CPU. */
 static void psResolveGpuShare(User_options &u, size_t const nParticles)
 {
     bool const number = u.psGpuShareSpec >= 0;   // (only a given number: 'auto' is the default)
+    bool const liveOrList = u.psGpuShareSpec == -3 or u.psGpuShareSpec == -4;
     u.psGpuShareMille = 1000;
+    u.psGpuLive = false;
+    u.psGpuListSet = false;
 #if defined(PS_GPU) && NO_DIM==3
     if ( not u.psUseMetal or not u.psExactDeposit )
     {
-        if ( number )
+        if ( number or liveOrList )
             psGpuShareNote( u, not u.psUseMetal ? "a run on the CPU" : "the sampled deposit",
                             not u.psUseMetal ? "the CPU" : "the GPU" );
         return;
@@ -364,15 +369,38 @@ static void psResolveGpuShare(User_options &u, size_t const nParticles)
         u.psGpuShareSource = "--gpu-share " + u.psGpuShareText;
         return;
     }
+    // the share a live or listed split books: the mixed model's, kept below 1000 (the plan's mixed run)
+    auto loopSplit = [&](bool const live, std::string const &source)
+    {
+        std::string why;
+        u.psGpuLive = live;
+        u.psGpuListSet = not live;
+        u.psGpuShareMille = std::min( 950L, autoTuneGpuShare( u, double(nParticles), why, true ) );
+        u.psGpuShareSource = source + " (the plan books the mixed model's share " + psGpuShareFraction( u.psGpuShareMille ) + ")";
+    };
+    if ( liveOrList )
+    {
+        loopSplit( u.psGpuShareSpec == -3, "--gpu-share " + std::string( u.psGpuShareSpec == -3 ? "live" : "list" ) );
+        return;
+    }
     if ( u.psResume )
     {
         PartitionCheckpoint::Manifest m;
         std::string none;
         if ( PartitionCheckpoint::readManifest( PartitionCheckpoint::directoryFor( u ), m, none ) )
         {
-            u.psGpuShareMille = PartitionCheckpoint::keyGpuShareMille( m.key );
-            u.psGpuShareSource = "--resume: the checkpoint's";
+            std::string const t = PartitionCheckpoint::keyGpuShareText( m.key );
             MESSAGE::Message message( u.verboseLevel );
+            if ( t == "live" or ( t.rfind( "list:", 0 ) == 0 and psParseGpuList( t.substr( 5 ), u.psGpuList ) ) )
+            {
+                loopSplit( t == "live", "--resume: the checkpoint's" );
+                message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " --resume: the GPU split ("
+                        << ( t == "live" ? "live" : "listed" ) << ") is the checkpoint's.\n" << MESSAGE::Flush;
+                return;
+            }
+            u.psGpuShareMille = PartitionCheckpoint::keyGpuShareMille( m.key );
+            if ( u.psGpuShareMille < 0 ) u.psGpuShareMille = 1000;   // (an unreadable split: the key check then refuses the resume)
+            u.psGpuShareSource = "--resume: the checkpoint's";
             message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " --resume: the GPU share "
                     << psGpuShareFraction( u.psGpuShareMille ) << " is the checkpoint's.\n" << MESSAGE::Flush;
             return;
@@ -384,7 +412,7 @@ static void psResolveGpuShare(User_options &u, size_t const nParticles)
     u.psGpuShareSource = std::string( mixed ? "--gpu-share mixed: " : "--gpu-share auto: " ) + why;
 #else
     (void)nParticles;
-    if ( number ) psGpuShareNote( u, "this CPU-only build", "the CPU" );
+    if ( number or liveOrList ) psGpuShareNote( u, "this CPU-only build", "the CPU" );
 #endif
 }
 #endif

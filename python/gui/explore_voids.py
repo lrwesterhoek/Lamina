@@ -427,7 +427,7 @@ class VoidsMixin:
     # ---------------------------------------------------------------- the line under the Voids row
     def _void_note_set(self, text: str):
         self.void_note.setText(text)
-        self._out_form_map.setRowVisible(self.void_note, bool(text))
+        self._overlay_form.setRowVisible(self.void_note, bool(text))
 
     def _void_note(self):
         """The grey line under the Voids row, while the tick is on: a search running (how long it should take, how

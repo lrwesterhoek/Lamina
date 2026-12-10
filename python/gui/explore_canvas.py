@@ -1,6 +1,6 @@
 """The Explore tab's drawing widgets (explore.py re-exports them): ImageCanvas, the map -- an RGB array scaled to fit,
-with its axes, scale bar, contour lines, vector arrows, void outlines and the figure grid's panel labels, reporting
-the image pixel under the mouse, clicks and dragged rectangles."""
+with its axes, scale bar, contour lines, vector arrows, flow lines, void outlines and the figure grid's panel labels,
+reporting the image pixel under the mouse, clicks and dragged rectangles."""
 
 from __future__ import annotations
 
@@ -52,14 +52,16 @@ def contour_paths(per_level, colours) -> list:
 
 def stroke_layer(paths, size: tuple) -> QImage:
     """The contour lines' layer: contour_paths' 'paths' (image pixels) stroked opaque and antialiased on a transparent
-    picture of 'size' = (width, height, device pixel ratio, image width, image height) -- the layer ImageCanvas
-    lays over its map (ImageCanvas.layer_size)."""
-    w, h, dpr, iw, ih = size
+    picture of 'size' = (width, height, device pixel ratio, image width, image height[, (x0, y0, w, h)]) -- the layer
+    ImageCanvas lays over its map (ImageCanvas.layer_size); the sixth entry, when the canvas shows only a part of the
+    image (its view zoom), is that part in image pixels: the layer then covers it alone."""
+    w, h, dpr, iw, ih = size[:5]
+    x0, y0, sw, sh = size[5] if len(size) > 5 and size[5] is not None else (0.0, 0.0, float(iw), float(ih))
     layer = QImage(int(w), int(h), QImage.Format_ARGB32_Premultiplied)
     layer.fill(Qt.transparent)
     q = QPainter(layer)
     q.setRenderHint(QPainter.Antialiasing, True)
-    sx, sy = w / float(iw), h / float(ih)               # image pixels -> the layer's pixels
+    sx, sy = w / float(sw), h / float(sh)               # image pixels -> the layer's pixels
     shifts = ((0, 0),) if dpr < 1.5 else ((0, 0), (1, 0), (0, 1))
     for colour, path in paths:
         pen = QPen(colour, 1.0, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
@@ -68,6 +70,7 @@ def stroke_layer(paths, size: tuple) -> QImage:
             q.resetTransform()
             q.translate(dx, dy)
             q.scale(sx, sy)
+            q.translate(-x0, -y0)
             q.strokePath(path, pen)
     q.end()
     layer.setDevicePixelRatio(dpr)
@@ -79,6 +82,9 @@ class ImageCanvas(QLabel):
     hovered = Signal(int, int)       # image row, column (-1, -1 when outside)
     clicked = Signal(int, int)       # a press and release without a drag
     dragged = Signal(int, int, int, int)   # a rectangle dragged out: image rows/cols of two corners
+    view_changed = Signal()          # the view zoom changed (zoom_view, a wheel or pinch, a pan, back, reset)
+
+    MIN_VIEW_PX = 4.0                # the view zoom shows at least this many image pixels across
 
     def __init__(self):
         super().__init__()
@@ -92,6 +98,10 @@ class ImageCanvas(QLabel):
         self._drag: QRectF | None = None     # the rectangle being dragged out (view coordinates)
         self.marker: tuple[int, int] | None = None
         self.arrows: dict | None = None     # grids.OutputSet.arrow_field(), drawn over the map
+        # the flow lines (explore_flow): {'paths': [(alpha, QPainterPath)], 'heads': [(fx, fy, dfx, dfy, flen)],
+        # 'dots': (k, 2) or None}, all in FRACTIONS of the image (x from its left, y from its top; a line's length
+        # in image widths), whatever its pixels
+        self.flow: dict | None = None
         # the void outlines in image pixels (grids.void_overlay): circles [(x, y, rx, ry, k)] -- spheres of R_v -- or
         # the ellipsoids' sections [(x, y, rx, ry, angle, k)], turned by 'angle' degrees (QPainter's sense)
         self.circles: list | None = None
@@ -112,6 +122,14 @@ class ImageCanvas(QLabel):
         # {"x": (lo, hi, name), "y": (lo, hi, name), "unit": "Mpc"|"cells"}: the axes drawn around the image
         # (x increasing to the right, y UPWARD) and the scale bar; None for the figure grid's tiles
         self.axes: dict | None = None
+        # the view zoom: the part of the image shown, as fractions of it (x0, y0, x1, y1; y downward), None = all of
+        # it. Only the picture is magnified: no new evaluation, the image's pixels (hover, clicks, drags, overlays)
+        # stay what they are. Kept as fractions across a new image of the same region (another slice, field or
+        # redshift); the earlier views for Back
+        self.view: tuple[float, float, float, float] | None = None
+        self._view_back: list = []
+        self._pan = None                     # a middle-button pan: (where it started, the view then)
+        self._vis: QRectF | None = None      # where the visible part is drawn (the overlays are clipped to it)
         self.setText("Choose an output on the left.")
         self.setStyleSheet("color: gray")
 
@@ -130,10 +148,20 @@ class ImageCanvas(QLabel):
         f.setPointSizeF(9.0)
         return f
 
+    def _shown_axes(self) -> dict | None:
+        """The axes of the part shown: 'axes' narrowed to the view zoom (y upward, the view's fractions downward)."""
+        a = self.axes
+        if not a or self.view is None:
+            return a
+        fx0, fy0, fx1, fy1 = self.view
+        (x0, x1, xn), (y0, y1, yn) = a["x"], a["y"]
+        return dict(a, x=(x0 + fx0 * (x1 - x0), x0 + fx1 * (x1 - x0), xn),
+                    y=(y1 - fy1 * (y1 - y0), y1 - fy0 * (y1 - y0), yn))
+
     def _margins(self) -> tuple[float, float, float, float]:
         """(left, top, right, bottom) kept free around the image for the axes: the tick labels (as wide as
         the widest one) and the axis names."""
-        a = self.axes
+        a = self._shown_axes()
         if not a:
             return 0.0, 0.0, 0.0, 0.0
         fm = QFontMetrics(self._axes_font())
@@ -144,11 +172,35 @@ class ImageCanvas(QLabel):
         h = fm.height()
         return yw + h + 12.0, h / 2 + 2.0, xw / 2 + 4.0, 2 * h + 10.0
 
-    def _target(self) -> QRectF | None:
-        """Where the image is drawn: scaled to fit (aspect kept) inside the margins the axes need."""
+    def _src(self) -> QRectF | None:
+        """The part of the image shown, in image pixels: all of it, or the view zoom's part."""
         if self._img is None:
             return None
         w, h = self._img.width(), self._img.height()
+        if self.view is None:
+            return QRectF(0.0, 0.0, w, h)
+        fx0, fy0, fx1, fy1 = self.view
+        return QRectF(fx0 * w, fy0 * h, (fx1 - fx0) * w, (fy1 - fy0) * h)
+
+    def _full(self, t: QRectF) -> QRectF:
+        """Where the WHOLE image would lie for the part shown to fill 't' (the overlays and the pixel under the mouse
+        go through it; with no view zoom it is 't')."""
+        src = self._src()
+        s = t.width() / src.width()
+        return QRectF(t.left() - src.left() * s, t.top() - src.top() * s, self._img.width() * s,
+                      self._img.height() * s)
+
+    def _clip(self, r: QRectF) -> QRectF:
+        """A clip rectangle of an overlay, inside the part of the image shown."""
+        return r.intersected(self._vis) if self._vis is not None else r
+
+    def _target(self) -> QRectF | None:
+        """Where the image (or the view zoom's part of it) is drawn: scaled to fit (aspect kept) inside the margins
+        the axes need."""
+        src = self._src()
+        if src is None:
+            return None
+        w, h = src.width(), src.height()
         left, top, right, bottom = self._margins()
         W, H = self.width() - left - right, self.height() - top - bottom
         if W < 40 or H < 40:                        # too small for axes: the whole widget
@@ -166,36 +218,62 @@ class ImageCanvas(QLabel):
         pm.setDevicePixelRatio(dpr)
         pm.fill(QColor(0, 0, 0, 0))
         p = QPainter(pm)
-        # smooth when shrinking a big slice; crisp cells when a small grid is blown up
-        p.setRenderHint(QPainter.SmoothPixmapTransform, self._img.width() > t.width())
-        p.drawImage(t, self._img)
+        src = self._src()
+        # smooth when shrinking a big slice; crisp cells when a small grid (or a view zoom) is blown up
+        p.setRenderHint(QPainter.SmoothPixmapTransform, src.width() > t.width())
+        p.drawImage(t, self._img, src)
+        # the overlays in image pixels: drawn through where the whole image would lie (the view zoom's part fills
+        # 't'), clipped to 't'
+        full = self._full(t)
+        self._vis = t if self.view is not None else None
+        p.save()
+        if self._vis is not None:
+            p.setClipRect(t)
         if self.contours:
             self._draw_contours(p, t, dpr)
         if self.arrows is not None:
-            self._draw_arrows(p, t)
+            self._draw_arrows(p, full)
+        if self.flow is not None:
+            self._draw_flow(p, full)
         if self.circles or self.dashed:
-            self._draw_circles(p, t)
+            self._draw_circles(p, full)
         if self.marks:
-            self._draw_marks(p, t)
+            self._draw_marks(p, full)
         if self.labels:
-            self._draw_labels(p, t)
+            self._draw_labels(p, full)
+        p.restore()
         if self.axes:
             self._draw_axes(p, t)
+        p.end()
+        self.setPixmap(pm)          # (the marker and a rectangle being dragged: paintEvent, over this picture)
+
+    def paintEvent(self, e):
+        """The picture (_redraw's), then what moves with the mouse over it: the clicked point's marker and the
+        rectangle being dragged out -- drawn here so a drag repaints only them, not the whole map."""
+        super().paintEvent(e)
+        if self._img is None or (self.marker is None and self._drag is None):
+            return
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing, True)
         if self.marker is not None:
-            r, c = self.marker
-            s = t.width() / self._img.width()
-            x, y = t.left() + (c + 0.5) * s, t.top() + (r + 0.5) * s
-            p.setPen(QPen(QColor("white"), 2))
-            p.drawEllipse(QPointF(x, y), 7, 7)
-            p.setPen(QPen(QColor("black"), 1))
-            p.drawEllipse(QPointF(x, y), 9, 9)
+            t = self._target()
+            if t is not None:
+                full = self._full(t)
+                r, c = self.marker
+                s = full.width() / self._img.width()
+                x, y = full.left() + (c + 0.5) * s, full.top() + (r + 0.5) * s
+                if t.adjusted(-1, -1, 1, 1).contains(QPointF(x, y)):
+                    p.setPen(QPen(QColor("white"), 2))
+                    p.drawEllipse(QPointF(x, y), 7, 7)
+                    p.setPen(QPen(QColor("black"), 1))
+                    p.drawEllipse(QPointF(x, y), 9, 9)
         if self._drag is not None:
+            p.setRenderHint(QPainter.Antialiasing, False)
             p.setPen(QPen(QColor(0, 0, 0, 180), 3))
             p.drawRect(self._drag)
             p.setPen(QPen(QColor("white"), 1.2))
             p.drawRect(self._drag)
         p.end()
-        self.setPixmap(pm)
 
     def layer_size(self, t: QRectF | None = None, dpr: float | None = None) -> tuple | None:
         """The contour layer's size for the map shown now (stroke_layer's 'size': its pixels, the device pixel ratio
@@ -204,14 +282,18 @@ class ImageCanvas(QLabel):
         if t is None:
             return None
         dpr = self.devicePixelRatioF() if dpr is None else dpr
-        return (max(1, math.ceil(t.width() * dpr)), max(1, math.ceil(t.height() * dpr)), float(dpr),
+        size = (max(1, math.ceil(t.width() * dpr)), max(1, math.ceil(t.height() * dpr)), float(dpr),
                 self._img.width(), self._img.height())
+        if self.view is None:
+            return size
+        src = self._src()                       # the view zoom: a layer of the part shown, at the screen's pixels
+        return size + ((round(src.left(), 4), round(src.top(), 4), round(src.width(), 4), round(src.height(), 4)),)
 
     def _draw_contours(self, p: QPainter, t: QRectF, dpr: float):
         """The contour lines: their layer (stroke_layer) laid over the map at contours.ALPHA -- stroked opaque, as a
         translucent pen would darken every point where two pieces of a line meet."""
         key = (round(t.left(), 3), round(t.top(), 3), round(t.width(), 3), round(t.height(), 3), dpr,
-               self._img.width(), self._img.height())
+               self._img.width(), self._img.height(), self.view)
         held = self._contour_layer
         if held is None or held[0] != key or held[1] is not self.contours:
             size = self.layer_size(t, dpr)
@@ -246,7 +328,8 @@ class ImageCanvas(QLabel):
     def _draw_axes(self, p: QPainter, t: QRectF):
         """The axes around the image (ticks at round values, labels that would collide dropped, the axis
         names) and a scale bar of a round length in its lower-left corner."""
-        (x0, x1, xn), (y0, y1, yn), unit = self.axes["x"], self.axes["y"], self.axes["unit"]
+        a = self._shown_axes()
+        (x0, x1, xn), (y0, y1, yn), unit = a["x"], a["y"], a["unit"]
         if not (x1 > x0 and y1 > y0):
             return
         f = self._axes_font()
@@ -323,6 +406,51 @@ class ImageCanvas(QLabel):
         p.setPen(QPen(QColor("white"), 1.2, Qt.SolidLine, Qt.RoundCap))
         p.drawLines(lines)
 
+    def _draw_flow(self, p: QPainter, t: QRectF):
+        """The flow lines: each piece white over a dark edge at its own opacity (a path line fades in towards its
+        later end, a streakline out towards its oldest matter), clipped to the map; arrowheads a fixed size on
+        screen; a streakline's seed a dot."""
+        fl = self.flow
+        p.save()
+        p.setClipRect(t, Qt.IntersectClip)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.translate(t.left(), t.top())
+        p.scale(t.width(), t.height())               # the paths are in fractions of the image
+        for alpha, path in fl.get("paths") or ():
+            dark = QPen(QColor(0, 0, 0, int(round(150 * alpha))), 2.4, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            dark.setCosmetic(True)
+            p.strokePath(path, dark)
+            white = QPen(QColor(255, 255, 255, int(round(255 * alpha))), 1.1, Qt.SolidLine, Qt.RoundCap, Qt.RoundJoin)
+            white.setCosmetic(True)
+            p.strokePath(path, white)
+        p.restore()
+        p.save()
+        p.setClipRect(t, Qt.IntersectClip)
+        p.setRenderHint(QPainter.Antialiasing, True)
+        heads = []
+        for fx, fy, dx, dy, flen in fl.get("heads") or ():
+            ex, ey = dx * t.width(), dy * t.height()
+            n = math.hypot(ex, ey)
+            if n <= 0:
+                continue
+            ux, uy = ex / n, ey / n
+            x1, y1 = t.left() + fx * t.width(), t.top() + fy * t.height()
+            head = min(6.0, 0.4 * flen * t.width())       # a short line's head no bigger than the line
+            heads += [QLineF(x1, y1, x1 - head * (0.87 * ux - 0.5 * uy), y1 - head * (0.87 * uy + 0.5 * ux)),
+                      QLineF(x1, y1, x1 - head * (0.87 * ux + 0.5 * uy), y1 - head * (0.87 * uy - 0.5 * ux))]
+        if heads:
+            p.setPen(QPen(QColor(0, 0, 0, 170), 2.6, Qt.SolidLine, Qt.RoundCap))
+            p.drawLines(heads)
+            p.setPen(QPen(QColor("white"), 1.2, Qt.SolidLine, Qt.RoundCap))
+            p.drawLines(heads)
+        dots = fl.get("dots")
+        if dots is not None and len(dots):
+            p.setPen(QPen(QColor(0, 0, 0, 170), 0.8))
+            p.setBrush(QColor("white"))
+            for fx, fy in np.asarray(dots, dtype=np.float64).tolist():
+                p.drawEllipse(QPointF(t.left() + fx * t.width(), t.top() + fy * t.height()), 2.2, 2.2)
+        p.restore()
+
     def _draw_circles(self, p: QPainter, t: QRectF):
         """The void outlines: white over a dark outline (as the arrows), clipped to the map -- or, for the figure
         grid, each to its own tile (circle_clips); the R_eff ones (dashed) dashed."""
@@ -336,9 +464,9 @@ class ImageCanvas(QLabel):
             x, y, rx, ry = o[:4]
             if clips is not None:
                 cx, cy, cw, ch = clips[j]
-                p.setClipRect(QRectF(t.left() + cx * s, t.top() + cy * s, cw * s, ch * s))
+                p.setClipRect(self._clip(QRectF(t.left() + cx * s, t.top() + cy * s, cw * s, ch * s)))
             else:
-                p.setClipRect(t)
+                p.setClipRect(self._clip(t))
             style = Qt.DashLine if j >= len(solid) else Qt.SolidLine
             turned = len(o) > 5                     # an ellipsoid's section: turned by its angle
             if turned:
@@ -363,7 +491,8 @@ class ImageCanvas(QLabel):
         mclips = self.mark_clips if self.mark_clips and len(self.mark_clips) == len(marks) else None
         for j, (x, y, _k, own) in enumerate(marks):
             c = mclips[j] if mclips else None
-            p.setClipRect(t if c is None else QRectF(t.left() + c[0] * s, t.top() + c[1] * s, c[2] * s, c[3] * s))
+            p.setClipRect(self._clip(t if c is None else QRectF(t.left() + c[0] * s, t.top() + c[1] * s, c[2] * s,
+                                                                c[3] * s)))
             c = QPointF(t.left() + x * s, t.top() + y * s)
             p.setPen(QPen(QColor(0, 0, 0, 170), 1.0))
             p.setBrush(QColor("white") if own else Qt.NoBrush)
@@ -377,27 +506,152 @@ class ImageCanvas(QLabel):
         super().resizeEvent(e)
         self._redraw()
 
+    # ---------------------------------------------------------------- the view zoom (the picture only)
+    def is_view_zoomed(self) -> bool:
+        return self.view is not None
+
+    def _set_view(self, v, remember: bool = True):
+        """The part shown (fractions x0, y0, x1, y1), clamped into the image and at least MIN_VIEW_PX image pixels
+        across; one that covers the whole image is None. 'remember': the current one goes on the Back list."""
+        if v is not None and self._img is not None:
+            w, h = self._img.width(), self._img.height()
+            x0, y0, x1, y1 = (float(a) for a in v)
+            mw, mh = min(1.0, self.MIN_VIEW_PX / w), min(1.0, self.MIN_VIEW_PX / h)
+            cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+            vw, vh = min(1.0, max(mw, x1 - x0)), min(1.0, max(mh, y1 - y0))
+            x0 = min(max(0.0, cx - vw / 2), 1.0 - vw)
+            y0 = min(max(0.0, cy - vh / 2), 1.0 - vh)
+            v = (x0, y0, x0 + vw, y0 + vh)
+            if vw >= 1.0 - 1e-9 and vh >= 1.0 - 1e-9:
+                v = None
+        if v == self.view:
+            return
+        if remember:
+            self._view_back.append(self.view)
+            del self._view_back[:-32]
+        self.view = v
+        self._contour_layer = None
+        self._redraw()
+        self.view_changed.emit()
+
+    def zoom_view(self, r0: int, c0: int, r1: int, c1: int):
+        """Show only the image pixels of rows r0..r1 and columns c0..c1 (inclusive, either order), magnified."""
+        if self._img is None:
+            return
+        w, h = self._img.width(), self._img.height()
+        r0, r1 = sorted((int(r0), int(r1)))
+        c0, c1 = sorted((int(c0), int(c1)))
+        self._set_view((c0 / w, r0 / h, (c1 + 1) / w, (r1 + 1) / h))
+
+    def zoom_by(self, factor: float, pos=None):
+        """Magnify by 'factor' (> 1 in, < 1 out) about the widget position 'pos' (the centre by default): the
+        image point under it stays put."""
+        t = self._target()
+        if t is None or factor <= 0:
+            return
+        x0, y0, x1, y1 = self.view or (0.0, 0.0, 1.0, 1.0)
+        pos = t.center() if pos is None else QPointF(pos)
+        ax = x0 + (min(max(pos.x(), t.left()), t.right()) - t.left()) / t.width() * (x1 - x0)
+        ay = y0 + (min(max(pos.y(), t.top()), t.bottom()) - t.top()) / t.height() * (y1 - y0)
+        k = 1.0 / factor
+        self._set_view((ax - (ax - x0) * k, ay - (ay - y0) * k, ax + (x1 - ax) * k, ay + (y1 - ay) * k),
+                       remember=False)
+
+    def pan_by(self, dx: float, dy: float):
+        """Move the part shown by (dx, dy) widget pixels (the picture follows the hand)."""
+        t = self._target()
+        if t is None or self.view is None:
+            return
+        x0, y0, x1, y1 = self.view
+        fx, fy = dx / t.width() * (x1 - x0), dy / t.height() * (y1 - y0)
+        fx = min(max(fx, x1 - 1.0), x0)
+        fy = min(max(fy, y1 - 1.0), y0)
+        self._set_view((x0 - fx, y0 - fy, x1 - fx, y1 - fy), remember=False)
+
+    def view_back(self) -> bool:
+        """Back to the previous view zoom; False when there is none."""
+        if not self._view_back:
+            return False
+        v = self._view_back.pop()
+        self._set_view(v, remember=False)
+        return True
+
+    def reset_view(self, emit: bool = True):
+        """The whole image again, the Back list emptied (a new region: another axis, a point or exact zoom)."""
+        changed = self.view is not None or bool(self._view_back)
+        self._view_back = []
+        if self.view is not None:
+            self.view = None
+            self._contour_layer = None
+            self._redraw()
+        if changed and emit:
+            self.view_changed.emit()
+
+    def wheelEvent(self, e):
+        """A mouse wheel (or a trackpad with the Command key) zooms about the pointer; a trackpad's two-finger
+        scroll pans the zoomed picture."""
+        if self._img is None:
+            return super().wheelEvent(e)
+        pixel = e.pixelDelta()
+        trackpad = not pixel.isNull() and not (e.modifiers() & (Qt.ControlModifier | Qt.MetaModifier))
+        if trackpad:
+            if self.view is not None:
+                self.pan_by(pixel.x(), pixel.y())
+                e.accept()
+            else:
+                e.ignore()
+            return
+        steps = e.angleDelta().y() or e.angleDelta().x()
+        if not steps:
+            return e.ignore()
+        self.zoom_by(1.0015 ** steps, e.position())
+        e.accept()
+
+    def event(self, e):
+        """A trackpad pinch zooms about the fingers (macOS)."""
+        from PySide6.QtCore import QEvent
+        if e.type() == QEvent.NativeGesture and self._img is not None:
+            if e.gestureType() == Qt.ZoomNativeGesture:
+                self.zoom_by(1.0 + float(e.value()), e.position())
+                return True
+            if e.gestureType() == Qt.SmartZoomNativeGesture:      # a two-finger double tap: the whole image
+                self.reset_view()
+                return True
+        return super().event(e)
+
     def _pixel(self, pos) -> tuple[int, int]:
         t = self._target()
         if t is None or not t.contains(pos):
             return -1, -1
-        s = t.width() / self._img.width()
-        return int((pos.y() - t.top()) / s), int((pos.x() - t.left()) / s)
+        full = self._full(t)
+        s = full.width() / self._img.width()
+        r, c = int((pos.y() - full.top()) / s), int((pos.x() - full.left()) / s)
+        return min(max(r, 0), self._img.height() - 1), min(max(c, 0), self._img.width() - 1)
 
     def _pixel_clamped(self, pos) -> tuple[int, int]:
-        """Like _pixel, but a position outside the image maps to its nearest pixel."""
+        """Like _pixel, but a position outside the part shown maps to its nearest pixel."""
         t = self._target()
-        s = t.width() / self._img.width()
-        r = int((pos.y() - t.top()) / s)
-        c = int((pos.x() - t.left()) / s)
-        return max(0, min(self._img.height() - 1, r)), max(0, min(self._img.width() - 1, c))
+        full, src = self._full(t), self._src()
+        s = full.width() / self._img.width()
+        r = int((pos.y() - full.top()) / s)
+        c = int((pos.x() - full.left()) / s)
+        r0, c0 = int(src.top()), int(src.left())
+        r1, c1 = int(math.ceil(src.bottom())) - 1, int(math.ceil(src.right())) - 1
+        return max(r0, min(r1, r)), max(c0, min(c1, c))
 
     def mouseMoveEvent(self, e):
+        if self._pan is not None:
+            start, v = self._pan
+            if v is not None and self._img is not None:
+                self.view = v                           # the drag from where it started (no drift)
+                d = e.position() - start
+                self.pan_by(d.x(), d.y())
+            return
         if self._press is not None:
             t = self._target()
             if t is not None and (e.position() - self._press).manhattanLength() > 4:
                 self._drag = QRectF(self._press, e.position()).normalized().intersected(t)
-                self._redraw()
+                self.update()                       # paintEvent draws it over the picture
         self.hovered.emit(*self._pixel(e.position()))
 
     def leaveEvent(self, e):
@@ -406,15 +660,20 @@ class ImageCanvas(QLabel):
     def mousePressEvent(self, e):
         if e.button() == Qt.LeftButton and self._img is not None:
             self._press = e.position()
+        elif e.button() == Qt.MiddleButton and self._img is not None and self.view is not None:
+            self._pan = (e.position(), self.view)       # a middle-button drag moves the zoomed picture
 
     def mouseReleaseEvent(self, e):
+        if e.button() == Qt.MiddleButton:
+            self._pan = None
+            return
         if e.button() != Qt.LeftButton:
             return
         press, drag, self._press, self._drag = self._press, self._drag, None, None
         if press is None or self._img is None:
             return
         if drag is not None and drag.width() > 2 and drag.height() > 2:
-            self._redraw()
+            self.update()
             r0, c0 = self._pixel_clamped(drag.topLeft())
             r1, c1 = self._pixel_clamped(drag.bottomRight())
             self.dragged.emit(r0, c0, r1, c1)
