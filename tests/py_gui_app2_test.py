@@ -908,13 +908,13 @@ def t_qt_advanced(tmp: Path, spin):
         check("... CPU + GPU: 'the CPU and the GPU together (set in Advanced)' with the precise statement as the "
               "line's tooltip, GPU_SHARE=mixed in the run and its memory check, 'Device: CPU + GPU' under 'Runs on'; "
               "GPU under Performance: every partition on the GPU (GPU_SHARE=1), the line says the GPU; on Automatic "
-              "in Performance the row's note and the line both say the program picks (no tooltip before a memory "
-              "check; GPU_SHARE=auto); under Fast CPU + GPU is not passed, the note and the Checks say why",
+              "in Performance the row's note says the program picks and the line Accuracy's device (the CPU alone, "
+              "the default, no GPU share); under Fast CPU + GPU is not passed, the note and the Checks say why",
               both == ("mixed", "Runs on: the CPU and the GPU together (set in Advanced)", rs.RUNS_ON_MIXED_TIP, "",
                        "mixed", "mixed", "Advanced: Device: CPU + GPU; Partitions: 4")
               and whole == (True, "Runs on: the GPU (set in Advanced)", "", "", "1")
-              and auto_perf == ("Runs on: the device the program picks ('Check memory' names it)",
-                                "Automatic: the program picks", False, "auto")
+              and auto_perf == ("Runs on: the CPU (Accuracy)", "Automatic: the program picks", False,
+                                "auto")    # (PS-DTFE's Exact on Automatic: the favor's device, Accuracy)
               and fast[0] == "Not passed: only the Exact deposit can be shared" and fast[1] == "auto"
               and len(fast[2]) == 1 and fast[2][0].startswith("⚠  Advanced: Device set to CPU + GPU is not passed"),
               (both, whole, auto_perf, fast))

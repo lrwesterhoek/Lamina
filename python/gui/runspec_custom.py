@@ -30,6 +30,7 @@ class CustomSpec:
     lagrangian_file: str = ""
     grid: int = 128
     quality: str = QUALITY_DEFAULT  # "exact" | "fast", see RunSpec: what it implies is quality_mode's (mode())
+    favor: str = _rs.FAVOR_DEFAULT  # "speed" | "accuracy", see RunSpec (PS-DTFE Exact's devices: runspec.favor_applies)
     fields: list[str] = field(default_factory=lambda: ["density_a", "velocity_a", "dispersion_a"])
     run_mode: str = "balanced"      # --run-mode, the machine use, see RunSpec (the binary's own default too, but
                                     # performance inside a batch job)
@@ -62,6 +63,7 @@ class CustomSpec:
     def __post_init__(self):
         if not self.quality:
             self.quality = QUALITY_DEFAULT
+        self.favor = _rs.job_favor(self)
         self.advanced = _rs.clean_advanced(self.advanced, type(self))
 
     def mode(self) -> _rs.QualityMode:

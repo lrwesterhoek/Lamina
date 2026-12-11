@@ -113,6 +113,11 @@ class ImageCanvas(QLabel):
         self.marks: list | None = None
         self.mark_clips: list | None = None
         self.labels: list | None = None     # [(x, y, text)] in image pixels: the figure grid's panel labels
+        # the figure grid's nested zoom (explore_grid.grid_zoom_links): {'rects': [(x0, y0, x1, y1)], 'lines':
+        # [(xa, ya, xb, yb)], 'tiles': [(x0, y0, w, h)]} in image pixels -- the squares, the lines from each to the panel
+        # that shows it, and the panels a square can be dragged on: a drag there stays inside the panel it started on
+        # and is a square
+        self.links: dict | None = None
         # contour_paths(): [(QColor, QPainterPath in image pixels)], the contour lines under the arrows and outlines
         self.contours: list | None = None
         self._contour_layer = None          # (key, contours, QImage): the lines stroked at this size, kept while held
@@ -239,6 +244,8 @@ class ImageCanvas(QLabel):
             self._draw_circles(p, full)
         if self.marks:
             self._draw_marks(p, full)
+        if self.links:
+            self._draw_links(p, full)
         if self.labels:
             self._draw_labels(p, full)
         p.restore()
@@ -305,6 +312,45 @@ class ImageCanvas(QLabel):
         p.setOpacity(C.ALPHA)
         p.drawImage(t, self._contour_layer[2])
         p.restore()
+
+    def _draw_links(self, p: QPainter, t: QRectF):
+        """The nested zoom's squares and lines: black, on a white edge that keeps them seen over a dark map."""
+        s = t.width() / self._img.width()
+        p.setRenderHint(QPainter.Antialiasing, True)
+        rects = [QRectF(t.left() + x0 * s, t.top() + y0 * s, (x1 - x0) * s, (y1 - y0) * s)
+                 for x0, y0, x1, y1 in self.links.get("rects", [])]
+        lines = [(QPointF(t.left() + xa * s, t.top() + ya * s), QPointF(t.left() + xb * s, t.top() + yb * s))
+                 for xa, ya, xb, yb in self.links.get("lines", [])]
+        p.setBrush(Qt.NoBrush)
+        for pen in (QPen(QColor(255, 255, 255, 215), 3.4), QPen(QColor("black"), 1.5)):
+            p.setPen(pen)
+            for r in rects:
+                p.drawRect(r)
+            for a, b in lines:
+                p.drawLine(a, b)
+
+    def _drag_rect(self, pos) -> QRectF | None:
+        """The rectangle dragged out from the press to 'pos' (view coordinates), inside the picture; on the nested
+        zoom's panels a square inside the panel the drag started on (None when it started on none of them)."""
+        t = self._target()
+        if t is None:
+            return None
+        tiles = (self.links or {}).get("tiles")
+        if not tiles:
+            return QRectF(self._press, pos).normalized().intersected(t)
+        full = self._full(t)
+        s = full.width() / self._img.width()
+        box = next((b for b in (QRectF(full.left() + x * s, full.top() + y * s, w * s, h * s) for x, y, w, h in tiles)
+                    if b.contains(self._press)), None)
+        if box is None:
+            return None
+        box = box.intersected(t)
+        dx, dy = pos.x() - self._press.x(), pos.y() - self._press.y()
+        room_x = box.right() - self._press.x() if dx >= 0 else self._press.x() - box.left()
+        room_y = box.bottom() - self._press.y() if dy >= 0 else self._press.y() - box.top()
+        side = max(0.0, min(max(abs(dx), abs(dy)), room_x, room_y))
+        end = QPointF(self._press.x() + (side if dx >= 0 else -side), self._press.y() + (side if dy >= 0 else -side))
+        return QRectF(self._press, end).normalized()
 
     def _draw_labels(self, p: QPainter, t: QRectF):
         """White text on a translucent box at image positions (the grid's 'z = 1.50' per panel)."""
@@ -650,7 +696,7 @@ class ImageCanvas(QLabel):
         if self._press is not None:
             t = self._target()
             if t is not None and (e.position() - self._press).manhattanLength() > 4:
-                self._drag = QRectF(self._press, e.position()).normalized().intersected(t)
+                self._drag = self._drag_rect(e.position())
                 self.update()                       # paintEvent draws it over the picture
         self.hovered.emit(*self._pixel(e.position()))
 

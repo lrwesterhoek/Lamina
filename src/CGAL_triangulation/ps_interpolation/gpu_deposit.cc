@@ -127,41 +127,9 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
     auto centroidCell = [&passCtx](Real const (&ep)[NO_DIM+1][NO_DIM], Real (&centroid)[NO_DIM], size_t &flat) -> bool
     { return psCentroidCell( passCtx, ep, centroid, flat ); };
     // --grid-window on the GPU: the vertex degrees computed lazily (see degreesLazy in interpolateGrid_phaseSpace), by the
-    // extraction walk's threads. A vertex's cells are gathered by walking its star across the faces that hold it (read-only on
-    // the triangulation; CGAL's incident_cells marks the cells it visits, so two threads could not share it), the same set as
-    // finite_incident_cells; the count is stored once per vertex (atomically: two threads that meet the same vertex count
-    // the same cells). 'star' is the calling thread's scratch.
+    // extraction walk's threads (psLazyDegrees; 'star' is the calling thread's scratch)
     auto lazyDegrees = [&](Cell_handle const &cell, std::vector<Cell_handle> &star)
-    {
-        for (int v = 0; v <= NO_DIM; ++v)
-        {
-            Vertex_handle const vh = cell->vertex(v);
-            int32_t &deg = vh->info().psDegree();
-            if ( __atomic_load_n( &deg, __ATOMIC_RELAXED ) >= 0 ) continue;
-            star.clear();
-            star.push_back( vh->cell() );
-            for (size_t k = 0; k < star.size(); ++k)
-            {
-                Cell_handle const c = star[k];
-                int const iv = c->index( vh );
-                for (int j = 0; j <= NO_DIM; ++j)
-                {
-                    if ( j == iv ) continue;   // (the face opposite vertex j holds vh: its neighbour is in the star)
-                    Cell_handle const nb = c->neighbor( j );
-                    if ( std::find( star.begin(), star.end(), nb ) == star.end() ) star.push_back( nb );
-                }
-            }
-            int32_t n = 0;
-            size_t dropped = 0;
-            for (Cell_handle c : star)
-            {
-                if ( dt.is_infinite( c ) ) continue;
-                PSCellGeometry g;
-                if ( psFilterCell(c, userOptions, boxCoordinates, true, &dropped, g, /*skipOwnership=*/true) ) ++n;
-            }
-            __atomic_store_n( &deg, n, __ATOMIC_RELAXED );
-        }
-    };
+    { psLazyDegrees( dt, userOptions, boxCoordinates, cell, star ); };
     bool tryMetal = userOptions.psUseMetal;
     psGpuEligible( passCtx, subTotal, tryMetal );
     if ( tryMetal )
@@ -193,8 +161,8 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
         // the bounds of the moment grids' fixed-point units (fxg): every tet that passes the filter (handed to the GPU, deferred
         // ones included, the released ones and those of no mass), summed per block of 256 finite cells and then block by block,
         // EXACTLY as the CPU deposit's bound walk (psFxBoundWalk), so a GPU and a CPU deposit of one pass take the same units.
-        // Under --grid-window both count only the tets that reach the window, and the window's MASS unit is taken from these
-        // bounds too (B[DW], PSFixedUnits.massTotal). Every pass sums them (fxBoundsWanted is always true).
+        // Under --grid-window both count only the tets that reach the window (the window's MASS unit is the partition's vertex
+        // bound, psVertexMassBound, as the full run's). Every pass sums them (fxBoundsWanted is always true).
         bool const fxBoundsWanted = true;
         std::vector<PSFixedBounds> gpuBoundPart( noTotalCells / 256 + 1 );
         // grid and canonical frame of the per-tet records (the CPU exact test's own definitions)
@@ -246,7 +214,7 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
                 : (PSCausticClass::CausticMask)0;
             if ( degreesLazy ) lazyDegrees( cell, star );   // --grid-window: this tet's vertices only
             float tm = psVertexMass ? float( psVertexShareMass(cell) )
-                                    : float( double(userOptions.averageDensity)*absDetLag/factorial(NO_DIM) );
+                                    : float( userOptions.rhoBar()*absDetLag/factorial(NO_DIM) );
             if ( fixedShareTestNanEvery() && fixedShareTestNan( double(cell->vertex(0)->point()[0]), double(cell->vertex(0)->point()[1]),
                                                                 double(cell->vertex(0)->point()[NO_DIM-1]) ) )
                 tm = std::numeric_limits<float>::quiet_NaN();   // DTFE_TEST_NAN_SHARE (ps_deposit_params.h)
@@ -578,9 +546,9 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
             if ( gpuSel[g] )
                 fxUnits.scale[g] = g == PS_FX_DW ? 1.f : fx.unit( g, gpuBounds.B[g] );
         fxUnits.sumW = true;
-        // --grid-window: the mass grid's unit from the window's own total, as the CPU window deposit
-        // takes it (fxBoundWalk), not from the host's sum of the masses it is handed
-        if ( windowMode ) fxUnits.massTotal = gpuBounds.B[PS_FX_DW];
+        // --grid-window: the mass grid's unit from the partition's vertex bound, as the CPU deposit takes it
+        // (psVertexMassBound), not from the host's sum of the masses it is handed
+        if ( windowMode ) fxUnits.massTotal = psVertexMassBound( dt, userOptions );
         lap( PS_PH_SORT );
         // The face walk (--face-gradient) starts here, beside the device call, when the walk after the deposit would take its
         // units from these same bounds (psFxBoundsFromGpu: a single build without the NaN test hook); its words are that walk's.

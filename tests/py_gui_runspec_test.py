@@ -152,6 +152,7 @@ def main():
         runs_on_line()
         advanced_settings(tmp)
         device_cpu_gpu(tmp)
+        favor_choice(tmp)
         finishing_round(tmp)
     finally:
         shutil.rmtree(tmp.parent)
@@ -180,10 +181,10 @@ def _run_command(tmp, sim):
                           slice_plane=str(sim / "hires_plane_z64.bin"), output_prefix="ps_test")
         argv, env = spec.command()
         line = spec.shell_line()
-    check("PS argv: script, sim, grid, exact, sorted snapshots (no -m on a GPU build: the program picks the device, "
-          "DTFE_GPU=auto; no nSub: the exact deposit has none, and the count is pinned empty)",
+    check("PS argv: script, sim, grid, exact, sorted snapshots (no -m on a GPU build: the Accuracy favor, the default, "
+          "keeps the CPU, DTFE_GPU=0; no nSub: the exact deposit has none, and the count is pinned empty)",
           argv == [str(rs.PS_SCRIPT), "-s", "TNG100-3-Dark", "-g", "256", "-e", "4", "99"]
-          and env["SUBSAMPLES"] == "" and env["DTFE_GPU"] == "auto", f"{argv} {env}")
+          and env["SUBSAMPLES"] == "" and env["DTFE_GPU"] == "0", f"{argv} {env}")
     with fake_build("cpu"):
         samp = rs.RunSpec(data_root=str(tmp), sim="TNG100-3-Dark", snapshots=[4], grid=256, quality="fast")
         samp_cmd = samp.command()
@@ -660,9 +661,10 @@ def _queue(tmp):
             rs.QueuedJob.of("plots", rs.PlotSpec(data_root=str(tmp), sim="TNG100-3-Dark", snapshots=[99],
                                                  sets=["fields", "voidpop"])),
             rs.QueuedJob.of("data", rs.DataSpec(data_root=str(tmp), sim="TNG50-4-Dark", snapshots=[99]))]
-    check("each job kind gets a one-line summary (the exact deposit, the default, named)",
-          [j.title for j in jobs] == ["Grids · TNG100-3-Dark · 004 099 · PS-DTFE 512³, Exact",
-                                      "Pipeline · TNG100-3-Dark · plane 64² · grid 512³, Exact · + figures",
+    sfx = " (Accuracy)" if rs.gpu_built("ps") else ""      # (a GPU build names PS-DTFE Exact's favor)
+    check("each job kind gets a one-line summary (the exact deposit, the default, named; on a GPU build its favor)",
+          [j.title for j in jobs] == [f"Grids · TNG100-3-Dark · 004 099 · PS-DTFE 512³, Exact{sfx}",
+                                      f"Pipeline · TNG100-3-Dark · plane 64² · grid 512³, Exact{sfx} · + figures",
                                       "Plots · TNG100-3-Dark · 099 · Field slice maps, Void population",
                                       "Data · TNG50-4-Dark · 099 · download + merge"],
           str([j.title for j in jobs]))
@@ -860,8 +862,9 @@ def run_modes(tmp: Path):
     probes = (gentle.check_step().env, rs.RunSpec(estimator="dtfe", run_mode="gentle", **base).check_step().env,
               pj.check_step("TNG100-3-Dark", [99], 64).env)
     check("DTFE_RUN_MODE in every job's environment (Grids with either estimator, Pipeline) and in their memory checks; "
-          "GPU_SHARE pinned to auto for run_ps_dtfe.sh (Grids and Pipeline: the machine use's share), not for "
-          "run_dtfe.sh; the command shown names it",
+          "GPU_SHARE pinned to auto for run_ps_dtfe.sh (Grids and Pipeline: the machine use's share; on a GPU build "
+          "the Accuracy favor, the default, passes none of its own either), not for run_dtfe.sh; the command shown "
+          "names it",
           ps_env["DTFE_RUN_MODE"] == "gentle" and dt_env["DTFE_RUN_MODE"] == "performance"
           and pe["DTFE_RUN_MODE"] == "gentle" and all(e.get("DTFE_RUN_MODE") == "gentle" for e in probes)
           and ps_env["GPU_SHARE"] == pe["GPU_SHARE"] == probes[2]["GPU_SHARE"] == "auto" and "GPU_SHARE" not in dt_env
@@ -869,9 +872,10 @@ def run_modes(tmp: Path):
 
     def after(a, flag):
         return a[a.index(flag) + 1] if flag in a else None
-    cps = rs.CustomSpec(input_file=str(snap), run_mode="gentle")
+    cps = rs.CustomSpec(input_file=str(snap), run_mode="gentle", favor="speed")
     with fake_build("gpu"):
         cps_cmd, cps_check = cps.command(), cps.check_step().argv
+        acc_cmd = rs.CustomSpec(input_file=str(snap), run_mode="gentle").command()    # (Accuracy, the default)
         no_share = [rs.CustomSpec(input_file=str(snap), quality="fast").command(),
                     rs.CustomSpec(input_file=str(snap), estimator="dtfe").command(),
                     rs.CustomSpec(input_file=str(snap), dim=2).command()]
@@ -880,11 +884,12 @@ def run_modes(tmp: Path):
         share_cmd = share_only.command()
     with fake_build("cpu"):
         no_share.append(rs.CustomSpec(input_file=str(snap)).command())
-    check("the Custom command always names the machine use ('--run-mode', once), and '--gpu-share auto' only for "
-          "PS-DTFE's Exact on a GPU build (not Fast, not standard DTFE, not 2D, not on a CPU-only build); its memory "
-          "check too",
+    check("the Custom command always names the machine use ('--run-mode', once), and the Speed favor's '--gpu-share "
+          "0.4' only for PS-DTFE's Exact on a GPU build (not at Accuracy, the default, not Fast, not standard DTFE, "
+          "not 2D, not on a CPU-only build); its memory check too",
           after(cps_cmd, "--run-mode") == "gentle" and cps_cmd.count("--run-mode") == 1
-          and after(cps_cmd, "--gpu-share") == "auto" and after(cps_check, "--run-mode") == "gentle"
+          and after(cps_cmd, "--gpu-share") == rs.FAVOR_GPU_SHARE and "--gpu-share" not in acc_cmd
+          and after(acc_cmd, "--run-mode") == "gentle" and after(cps_check, "--run-mode") == "gentle"
           and after(rs.CustomSpec(input_file=str(snap)).command(), "--run-mode") == "balanced"
           and after(rs.CustomSpec(input_file=str(snap), estimator="dtfe", run_mode="performance").command(),
                     "--run-mode") == "performance"
@@ -927,8 +932,8 @@ def run_modes(tmp: Path):
           and "DTFE_RUN_MODE=gentle" in here and "--run-mode gentle" in here and "machine use" not in here
           and steps[0].env["DTFE_RUN_MODE"] == "gentle" and after(steps[-1].argv, "--run-mode") == "gentle", cluster)
     check("the queue line names the machine use when it is not balanced (the default)",
-          rs.job_summary("grids", rs.RunSpec(**base)).endswith("³, Exact")
-          and rs.job_summary("grids", gentle).endswith("³, Exact, gentle")
+          rs.job_summary("grids", rs.RunSpec(**base)).endswith("³, Exact" + (" (Accuracy)" if rs.gpu_built("ps") else ""))
+          and rs.job_summary("grids", gentle).endswith("³, Exact" + (" (Accuracy)" if rs.gpu_built("ps") else "") + ", gentle")
           and ", performance · " in rs.job_summary("pipeline", rs.PipelineSpec(run_mode="performance", **pipe))
           and ", balanced" not in rs.job_summary("pipeline", rs.PipelineSpec(**pipe))
           and ", performance -> " in rs.job_summary("custom", rs.CustomSpec(input_file=str(snap), run_mode="performance")),
@@ -1055,11 +1060,17 @@ def runs_on_line():
             notes = {(rs.automatic_text(j, "gpu"), rs.automatic_text(j, "gpu", checked(j, "gpu"))) for j in jobs}
             flat_line = rs.runs_on_text(flat, checked(flat, "gpu"))
             if build == "gpu":
-                ok = all(line == picks and tip == "" and gpu == "Runs on: the GPU (as the memory check reported)"
-                         and gpu_tip == (rs.RUNS_ON_MIXED_TIP if both(j) else "")
-                         and cpu == "Runs on: the CPU (as the memory check reported)"
-                         and two == picks and elsewhere == picks
+                # PS-DTFE's Exact (3D, single precision) on Automatic takes the Accuracy favor, the default: the CPU,
+                # whatever a check reported
+                accuracy = "Runs on: the CPU (Accuracy)"
+                ok = all((line == gpu == cpu == two == elsewhere == accuracy and tip == gpu_tip == "")
+                         if rs.favor_applies(j) else
+                         (line == picks and tip == "" and gpu == "Runs on: the GPU (as the memory check reported)"
+                          and gpu_tip == (rs.RUNS_ON_MIXED_TIP if both(j) else "")
+                          and cpu == "Runs on: the CPU (as the memory check reported)"
+                          and two == picks and elsewhere == picks)
                          for j, line, tip, gpu, gpu_tip, cpu, two, elsewhere in seen)
+                ok = ok and sum(rs.favor_applies(j) for j in jobs) == 3 * 1 + 3 + 1    # (Grids, Pipeline, Custom)
                 ok = ok and notes == {("Automatic: the program picks", "Automatic: the GPU")}
             else:
                 no_gpu = "Runs on: the CPU (this build has no GPU)"
@@ -1204,8 +1215,7 @@ def advanced_settings(tmp: Path):
              and cust({"partition": 2}, estimator="dtfe", dim=2).command()[-3:] == ["--partition", "2", "2"])
         c = cust({"face_gradient": False})
         want("Custom PS Exact, the stream average", c.command(),
-             c.command() == head("PS-DTFE") + ["--exact", "--per-tet-gradient",
-                                               "--gpu-share", "auto", "--ps-merge", "index-order"])
+             c.command() == head("PS-DTFE") + ["--exact", "--per-tet-gradient", "--ps-merge", "index-order"])
         p = pipe({"face_gradient": False, "mem_budget_gb": 24, "parallel_triangulation": True, "ordered_merge": False})
         e, chk = p.command()[1], p.check_step("Toy-64", [1], 1024)
         want("Pipeline, the stream average, budget 24, parallel, completion order", (e, chk.env),
@@ -1343,16 +1353,16 @@ def advanced_settings(tmp: Path):
                         "Samples: 2; Velocity derivatives: stream average; Concurrent triangulations: 3; Parallel "
                         "triangulation: on; Precision: double", "Device: CPU + GPU", "Device: GPU"),
           str((info, texts, over)))
-    picks = "Runs on: the device the program picks ('Check memory' names it)"
+    accuracy = "Runs on: the CPU (Accuracy)"
     check("the 'Runs on' line follows a Device override and ends '(set in Advanced)'; GPU keeps every partition on the "
           "GPU in performance too, CPU + GPU reads 'the CPU and the GPU together' in any machine use; the 2D programs "
-          "and an override of something else leave it as it was (the program picks); no digit (but the 2D programs' "
-          "name)",
+          "and an override of something else leave it as it was (PS-DTFE's Exact: the Accuracy favor's, the CPU); "
+          "no digit (but the 2D programs' name)",
           on == ["Runs on: the CPU (set in Advanced)", "Runs on: the GPU (set in Advanced)",
                  "Runs on: the GPU (set in Advanced)", "Runs on: the CPU (set in Advanced)",
-                 "Runs on: the CPU (the 2D programs have no GPU)", picks,
+                 "Runs on: the CPU (the 2D programs have no GPU)", accuracy,
                  "Runs on: the CPU (set in Advanced)", "Runs on: the CPU and the GPU together (set in Advanced)",
-                 "Runs on: the CPU and the GPU together (set in Advanced)", picks]
+                 "Runs on: the CPU and the GPU together (set in Advanced)", accuracy]
           and not any(re.search(r"\d", t.replace("2D", "")) for t in on), str(on))
 
     # ---- serialising and reading
@@ -1497,6 +1507,80 @@ def advanced_settings(tmp: Path):
           str((auto, auto_fast)))
 
 
+def favor_choice(tmp: Path):
+    """PS-DTFE Exact's favor (runspec.FAVORS): Speed shares a split run between the CPU and the GPU at
+    FAVOR_GPU_SHARE; Accuracy, the default, keeps the deposit on the CPU (DTFE_GPU=0). Only where it applies (favor_applies: PS-DTFE,
+    Exact, 3D, single precision, a GPU build, no extra options naming the device); an Advanced Device decides instead."""
+    print("launcher: the Exact deposit's favor (Speed or Accuracy):")
+    root = str(tmp / "favor")
+    inp = str(tmp / "favor_in" / "toy.hdf5")
+    out = tmp / "favor_out"
+    run = lambda adv=None, **k: rs.RunSpec(data_root=root, sim="Toy-64", snapshots=[3, 1], advanced=adv or {}, **k)  # noqa
+    pipe = lambda adv=None, **k: rs.PipelineSpec(data_root=root, sims=["Toy-64"], advanced=adv or {}, **k)           # noqa
+    cust = lambda adv=None, **k: rs.CustomSpec(input_file=inp, output_dir=str(out), advanced=adv or {}, **k)         # noqa
+
+    def after(a, flag):
+        return a[a.index(flag) + 1] if flag in a else None
+    check("Accuracy is the default on every run tab (since the CPU's projected-face volumes it is the quicker one "
+          "too); an unknown favor reads as Accuracy; a saved job keeps its favor",
+          rs.FAVOR_DEFAULT == "accuracy" and rs.FAVORS == ("speed", "accuracy")
+          and run().favor == pipe().favor == cust().favor == "accuracy"
+          and run(favor="bogus").favor == "accuracy"
+          and all(type(j).from_dict(j.to_dict()).favor == "speed"
+                  for j in (run(favor="speed"), pipe(favor="speed"), cust(favor="speed")))
+          and all(type(j).from_dict({k: v for k, v in j.to_dict().items() if k != "favor"}).favor == "accuracy"
+                  for j in (run(), pipe(), cust())))
+    with fake_build("gpu"), double_pair(True):
+        g_speed, g_acc = run(favor="speed").command()[1], run().command()[1]
+        p_speed, p_acc = pipe(favor="speed").command()[1], pipe().command()[1]
+        c_speed, c_acc = cust(favor="speed"), cust()
+        cs_cmd, ca_cmd, cs_env, ca_env = c_speed.command(), c_acc.command(), c_speed.run_env(), c_acc.run_env()
+        chk_acc = (run(favor="accuracy").check_step().env, pipe(favor="accuracy").check_step("Toy-64", [3], 512).env,
+                   c_acc.check_step().env)
+        same = {name: (f(favor="speed").command() == f(favor="accuracy").command(), f().mode().favor)
+                for name, f in (("Fast", lambda **k: run(quality="fast", **k)),
+                                ("standard DTFE", lambda **k: run(estimator="dtfe", **k)),
+                                ("2D", lambda **k: cust(dim=2, **k)),
+                                ("double", lambda **k: run({"precision": "double"}, **k)),
+                                ("Custom double", lambda **k: cust(precision="double", **k)),
+                                ("extra options name the device", lambda **k: cust(extra_args="--gpu", **k)))}
+        device = {v: (run({"gpu": v}).command()[1], run({"gpu": v}, favor="speed").mode().favor)
+                  for v in (True, False, "mixed")}
+        lines = [rs.runs_on_text(j) for j in (run(favor="speed"), run(), cust(),
+                                                run({"gpu": False}), run(quality="fast"))]
+        summary = [rs.job_summary("grids", run()), rs.job_summary("grids", run(favor="speed")),
+                   rs.job_summary("grids", run(quality="fast"))]
+        shown = [rs.favor_applies(j) for j in (run(), pipe(), cust(), run(quality="fast"), run(estimator="dtfe"),
+                                                cust(dim=2), cust(precision="double"))]
+    with fake_build("cpu"):
+        cpu_same = all(f(favor="speed").command() == f(favor="accuracy").command() for f in (run, pipe))
+        cpu_shown = rs.favor_applies(run())
+    check("Speed: GPU_SHARE=0.4 (Grids, Pipeline) and '--gpu-share 0.4' (Custom), the device the program's pick "
+          "(DTFE_GPU=auto, no -m / --gpu); Accuracy: DTFE_GPU=0 and no share of its own, in the run and its memory "
+          "check",
+          g_speed["GPU_SHARE"] == p_speed["GPU_SHARE"] == rs.FAVOR_GPU_SHARE == "0.4"
+          and g_speed["DTFE_GPU"] == p_speed["DTFE_GPU"] == "auto"
+          and after(cs_cmd, "--gpu-share") == "0.4" and "--gpu" not in cs_cmd and cs_env["DTFE_GPU"] == "auto"
+          and g_acc["DTFE_GPU"] == p_acc["DTFE_GPU"] == "0" and g_acc["GPU_SHARE"] == p_acc["GPU_SHARE"] == "auto"
+          and "--gpu-share" not in ca_cmd and "--gpu" not in ca_cmd
+          and ca_env["DTFE_GPU"] == "0" and all(e["DTFE_GPU"] == "0" for e in chk_acc),
+          f"{g_speed} {g_acc} {cs_cmd} {ca_cmd} {chk_acc}")
+    check("... the favor changes nothing where it does not apply: Fast, standard DTFE, 2D, double precision, extra "
+          "options naming the device, a CPU-only build (the row is hidden there)",
+          all(eq and fav == "" for eq, fav in same.values()) and cpu_same and not cpu_shown
+          and shown == [True, True, True, False, False, False, False], f"{same} {shown}")
+    check("... an Advanced Device the job passes decides instead (the favor stays out of the command)",
+          device[True][0]["GPU_SHARE"] == "1" and device[True][0]["DTFE_GPU"] == "1"
+          and device[False][0]["DTFE_GPU"] == "0" and device["mixed"][0]["GPU_SHARE"] == "mixed"
+          and all(fav == "" for _, fav in device.values()), str(device))
+    check("... the 'Runs on' line and the queue's job line name it",
+          lines == ["Runs on: the CPU and the GPU together (Speed)", "Runs on: the CPU (Accuracy)",
+                    "Runs on: the CPU (Accuracy)", "Runs on: the CPU (set in Advanced)",
+                    "Runs on: the device the program picks ('Check memory' names it)"]
+          and summary[0].endswith("Exact (Accuracy)") and summary[1].endswith("Exact (Speed)")
+          and summary[2].endswith("Fast"), f"{lines} {summary}")
+
+
 def device_cpu_gpu(tmp: Path):
     """The Advanced Device row's three choices (the owner: 'shouldnt there be a CPU+GPU option as well?'): CPU, GPU
     and CPU + GPU, saved as False, True and 'mixed'."""
@@ -1505,9 +1589,14 @@ def device_cpu_gpu(tmp: Path):
     root = str(tmp / "dev")
     inp = str(tmp / "dev_in" / "toy.hdf5")
     out = tmp / "dev_out"
-    run = lambda adv, **k: rs.RunSpec(data_root=root, sim="Toy-64", snapshots=[3, 1], advanced=adv, **k)  # noqa
-    pipe = lambda adv, **k: rs.PipelineSpec(data_root=root, sims=["Toy-64"], advanced=adv, **k)           # noqa
-    cust = lambda adv, **k: rs.CustomSpec(input_file=inp, output_dir=str(out), advanced=adv, **k)         # noqa
+    # (the jobs at the Speed favor: the Device row's choices against an Automatic that leaves the device to the
+    # program; the Accuracy default, which pins the CPU, is favor_choice's)
+    run = lambda adv, **k: rs.RunSpec(data_root=root, sim="Toy-64", snapshots=[3, 1], advanced=adv,       # noqa
+                                      **{"favor": "speed", **k})
+    pipe = lambda adv, **k: rs.PipelineSpec(data_root=root, sims=["Toy-64"], advanced=adv,               # noqa
+                                            **{"favor": "speed", **k})
+    cust = lambda adv, **k: rs.CustomSpec(input_file=inp, output_dir=str(out), advanced=adv,             # noqa
+                                          **{"favor": "speed", **k})
 
     def after(a, flag):
         return a[a.index(flag) + 1] if flag in a else None
@@ -1536,8 +1625,8 @@ def device_cpu_gpu(tmp: Path):
                       run({"gpu": "mixed"}).command()[0] == run({"gpu": True}).command()[0]
                       and "-m" in run({"gpu": True}).command()[0]
                       and [a for a in run({"gpu": True}).command()[0] if a != "-m"] == run({}).command()[0],
-                      [a if a != "mixed" else "auto" for a in cust({"gpu": "mixed"}).command() if a != "--gpu"]
-                      == cust({}).command())
+                      [a if a != "mixed" else rs.FAVOR_GPU_SHARE for a in cust({"gpu": "mixed"}).command()
+                       if a != "--gpu"] == cust({}).command())
         # the memory check and the cluster script: the same device and share as the run
         probes = [run({"gpu": "mixed"}).check_step(), pipe({"gpu": "mixed"}).check_step("Toy-64", [3, 1], 1024),
                   cust({"gpu": "mixed"}).check_step(), run({"gpu": True}).check_step(),
@@ -1589,13 +1678,14 @@ def device_cpu_gpu(tmp: Path):
                      rs.advanced_choices(run({}), "gpu"))
     check("Device GPU: every partition on the GPU in every machine use (GPU_SHARE=1, '--gpu-share 1': the one "
           "intended change of an existing setting's command); CPU + GPU: GPU_SHARE=mixed, '--gpu-share mixed' in "
-          "every machine use; Automatic keeps 'auto'; CPU, Fast, standard DTFE and 2D pass no share of their own (the "
-          "drivers' pinned 'auto', which they do not pass); besides the share and the device flags and knob, the "
-          "command is the Automatic job's",
-          auto == ["auto"] * 9 and gpu == ["1"] * 9 and mixed == ["mixed"] * 9 and cpu == ["auto", "auto", None]
+          "every machine use; Automatic takes the Speed favor's share (0.4); CPU, Fast, standard DTFE and 2D pass no "
+          "share of their own (the drivers' pinned 'auto', which they do not pass); besides the share and the device "
+          "flags and knob, the command is the Automatic job's",
+          auto == [rs.FAVOR_GPU_SHARE] * 9 and gpu == ["1"] * 9 and mixed == ["mixed"] * 9
+          and cpu == ["auto", "auto", None]
           and fast == ["auto"] * 4 + [None] * 2 and std == [None] * 4
-          and only_share == ({"GPU_SHARE": ("1", "auto"), "DTFE_GPU": ("1", "auto")},
-                             {"GPU_SHARE": ("mixed", "auto"), "DTFE_GPU": ("1", "auto")}, True, True),
+          and only_share == ({"GPU_SHARE": ("1", rs.FAVOR_GPU_SHARE), "DTFE_GPU": ("1", "auto")},
+                             {"GPU_SHARE": ("mixed", rs.FAVOR_GPU_SHARE), "DTFE_GPU": ("1", "auto")}, True, True),
           f"{auto} {gpu} {mixed} {cpu} {fast} {std} {only_share}")
     check("... the memory check of each tab and the exported scripts (a SLURM job too) carry the run's device and "
           "share",
@@ -1625,9 +1715,10 @@ def device_cpu_gpu(tmp: Path):
           texts["automatic"] == ["Automatic: the program picks"] * 6
           and texts["runs_on"] == ["Runs on: the CPU and the GPU together (set in Advanced)",
                                    "Runs on: the GPU (set in Advanced)", picks]
-          and texts["tips"] == [rs.RUNS_ON_MIXED_TIP, "", "", ""]
-          and texts["reported"] == ["Runs on: the GPU (as the memory check reported)"] * 2
-          and texts["reported_tips"] == [rs.RUNS_ON_MIXED_TIP, ""]
+          and texts["tips"] == [rs.RUNS_ON_MIXED_TIP, rs.RUNS_ON_MIXED_TIP, "", rs.RUNS_ON_MIXED_TIP]
+          and texts["reported"] == ["Runs on: the CPU and the GPU together (Speed)",
+                                    "Runs on: the GPU (as the memory check reported)"]
+          and texts["reported_tips"] == [rs.RUNS_ON_MIXED_TIP, rs.RUNS_ON_MIXED_TIP]
           and texts["reported_auto"] == ["Automatic: the GPU"] * 2
           and "split into partitions" in rs.RUNS_ON_MIXED_TIP and "log" in rs.RUNS_ON_MIXED_TIP
           and rs.RUNS_ON_MIXED_TIP.count("\n") == 1 and max(len(x) for x in rs.RUNS_ON_MIXED_TIP.split("\n")) <= 90,
@@ -1675,7 +1766,7 @@ def device_cpu_gpu(tmp: Path):
           and all(any("Device set to CPU + GPU is not passed: the extra options name the device" in m for m in w)
                   for w in warned.values())
           and not any(errors.values()) and auto_note == "Automatic: the extra options name the device"
-          and "--gpu" not in plain and after(plain, "--gpu-share") == "auto",
+          and "--gpu" not in plain and after(plain, "--gpu-share") == rs.FAVOR_GPU_SHARE,
           f"{cmds} {lines} {warned} {errors}")
     shared = "Runs on: the GPU (as the memory check reported, with their GPU share)"
     check("... after a memory check that reported the GPU the line says so (the program's report before the extra "
@@ -1817,8 +1908,9 @@ def two_quality_modes(tmp: Path):
     # ---- the golden rule, self-contained: the commands and environments of today's default job (Exact) and of
     # today's job with the sampled cell average at the removed controls' defaults (Fast; its count one point per cell
     # axis, the program's default), copied from the launcher before the two modes, for a made-up simulation on a GPU
-    # build (Metal) and a CPU-only one: the device is the program's pick on both (DTFE_GPU=auto, no -m / --gpu); the
-    # Custom tab names the share 'auto' for a GPU build's exact deposit
+    # build (Metal) and a CPU-only one: the device is the program's pick on both (DTFE_GPU=auto, no -m / --gpu); on a
+    # GPU build PS-DTFE's exact deposit takes the Accuracy favor, the default: the CPU (DTFE_GPU=0, no share of its own;
+    # the one change since: before the favor it was the program's pick)
     root = str(tmp / "golden")
     ps_common = {"DTFE_DATA_ROOT": root, "DTFE_FACE_GRADIENT": "", "DTFE_RESUME": "1", "DTFE_RUN_MODE": "balanced",
                  "FIELDS": "density_a velocity_a divergence_a shear_a", "GPU_SHARE": "auto",
@@ -1848,13 +1940,15 @@ def two_quality_modes(tmp: Path):
     std_f = "density_a velocity_a"
     bad_cases = []
     for kind in ("gpu", "cpu"):
-        share = ["--gpu-share", "auto"] if kind == "gpu" else []
+        share = []
+        fav = {"DTFE_GPU": "0"} if kind == "gpu" else {}
         with fake_build(kind):
             run = lambda **k: rs.RunSpec(data_root=root, sim="Toy-64", snapshots=[3, 1], **k).command()  # noqa: E731
             pipe = lambda **k: rs.PipelineSpec(data_root=root, sims=["Toy-64"], **k).command()           # noqa: E731
             cust = lambda **k: rs.CustomSpec(input_file=inp, output_dir=str(out), **k)                   # noqa: E731
             cases = {
-                "Grids PS Exact": (run(), ([ps, "-s", "Toy-64", "-g", "512", "-e", "1", "3"], dict(ps_exact, **auto))),
+                "Grids PS Exact": (run(), ([ps, "-s", "Toy-64", "-g", "512", "-e", "1", "3"],
+                                           dict(ps_exact, **{**auto, **fav}))),
                 "Grids PS Fast": (run(quality="fast"), ([ps, "-s", "Toy-64", "-g", "512", "-n", "1", "1", "3"],
                                                         dict(ps_fast, **auto))),
                 "Grids DTFE Exact": (run(estimator="dtfe"), ([dt, "-s", "Toy-64", "-g", "512", "-e", "1", "3"],
@@ -1864,12 +1958,12 @@ def two_quality_modes(tmp: Path):
                 "Grids DTFE Fast, performance": (run(estimator="dtfe", quality="fast", run_mode="performance"),
                                                  ([dt, "-s", "Toy-64", "-g", "512", "1", "3"],
                                                   dt_env("0", "performance"))),
-                "Pipeline Exact": (pipe(), ([str(rs.PIPELINE_SCRIPT)], dict(pipe_exact, **auto))),
+                "Pipeline Exact": (pipe(), ([str(rs.PIPELINE_SCRIPT)], dict(pipe_exact, **{**auto, **fav}))),
                 "Pipeline Fast": (pipe(quality="fast"), ([str(rs.PIPELINE_SCRIPT)], dict(pipe_fast, **auto))),
                 "Custom PS Exact": ((cust().command(), cust().run_env()),
                                     (custom_head("PS-DTFE") + ["--exact", "--face-gradient", *share,
                                                                "--ps-merge", "index-order"],
-                                     {"DTFE_FACE_GRADIENT": "", "DTFE_GPU": "auto"})),
+                                     {"DTFE_FACE_GRADIENT": "", "DTFE_GPU": "0" if kind == "gpu" else "auto"})),
                 "Custom PS Fast": ((cust(quality="fast").command(), cust(quality="fast").run_env()),
                                    (custom_head("PS-DTFE") + ["--sampled", "--subsamples", "1",
                                                               "--ps-merge", "index-order"],
@@ -1893,8 +1987,8 @@ def two_quality_modes(tmp: Path):
     check("the golden rule: Exact builds today's default command and environment, Fast today's sampled job at the "
           "removed controls' defaults but its count (one point per cell axis: -n 1 / --subsamples 1; the index-order "
           "merge, the sequential insertion, the face route where Exact qualifies, no device of the launcher's: "
-          "DTFE_GPU=auto), for both estimators on the Grids, Pipeline and Custom tabs, on a GPU build and a CPU-only "
-          "one",
+          "DTFE_GPU=auto, but PS-DTFE's Exact on a GPU build: the Accuracy favor's CPU), for both estimators on the "
+          "Grids, Pipeline and Custom tabs, on a GPU build and a CPU-only one",
           not bad_cases, " || ".join(bad_cases[:2]))
 
     # ---- one place: quality_mode is what every builder reads (through mode()); none reads the mode's words (the
@@ -1949,9 +2043,11 @@ def two_quality_modes(tmp: Path):
 
     # ---- the demo is an Exact run
     demo = rs.demo_spec(tmp / "demo_modes")
-    check("the first-run demo is an Exact PS-DTFE run (the program picks its device); demo_spec takes no GPU argument",
+    check("the first-run demo is an Exact PS-DTFE run (the program picks its device; on a GPU build the Accuracy "
+          "favor's CPU); demo_spec takes no GPU argument",
           demo.quality == "exact" and "--exact" in demo.command() and list(inspect.signature(rs.demo_spec).parameters)
-          == ["output_dir"] and "--gpu" not in demo.command() and demo.mode().gpu is None, str(demo.command()))
+          == ["output_dir"] and "--gpu" not in demo.command()
+          and demo.mode().gpu is (False if rs.favor_applies(demo) else None), str(demo.command()))
 
 
 def tick_helpers():
@@ -3765,11 +3861,12 @@ def pipeline_options(tmp: Path, sim: Path):
                 "PARALLEL_TRIANGULATION", "PLANES", "SUPERSAMPLE")
     env = rs.PipelineSpec(**base).command()[1]
     # the caustic classes are on by default (run_ps_dtfe.sh's default and the production runs'); the exact deposit
-    # too (the default: no sub-sample count, pinned empty); the device the program's pick (DTFE_GPU=auto)
+    # too (the default: no sub-sample count, pinned empty); the device the program's pick (DTFE_GPU=auto; on a GPU
+    # build the Accuracy favor's CPU, 0)
     env_s = rs.PipelineSpec(**base, quality="fast").command()[1]
     check("defaults: every run option is spelled out for run_ps_dtfe.sh (a stray PS_* in the login shell cannot leak "
           "in); Exact with the count pinned empty, Fast with the quality's nSub",
-          [env[k] for k in run_keys] == ["1", "", "auto", "1", "1", "0", "0", "1", "1"]
+          [env[k] for k in run_keys] == ["1", "", "0" if rs.gpu_built("ps") else "auto", "1", "1", "0", "0", "1", "1"]
           and env["SUBSAMPLES"] == "" and [env_s[k] for k in run_keys[:3]] == ["0", "1", "auto"]
           and env_s["SUBSAMPLES"] == "1" and "THICKNESS" not in env and "PLANE_WINDOW" not in env, f"{env} {env_s}")
     q = rs.PipelineSpec(**base, quality="fast", caustics=True, caustic_cusps=True, planes=16, thickness=3.5,
@@ -3784,7 +3881,8 @@ def pipeline_options(tmp: Path, sim: Path):
           == ["0", "1", "auto", "1", "1", "1", "0", "16", "2", "3.5", "10 60 0 25"]
           and "DTFE_PRECISION" not in env, str(env))
     tq = rs.PipelineSpec(**base, tess_cache="/private/tmp/t", window="10 60 0 25").command()[1]
-    with fake_build("gpu"):         # (Automatic on a GPU build: DTFE_GPU=auto for both estimators)
+    with fake_build("gpu"):         # (Automatic on a GPU build: PS-DTFE's Exact takes the Accuracy favor, the default:
+                                    # DTFE_GPU=0; standard DTFE DTFE_GPU=auto)
         g_ps = rs.RunSpec(data_root=str(tmp), sim="TNG100-3-Dark", snapshots=[99],
                           slice_plane="/x.bin", tess_cache="/private/tmp/t", start_over=True).command()[1]
         g_dt = rs.RunSpec(data_root=str(tmp), sim="TNG100-3-Dark", snapshots=[99], estimator="dtfe", quality="fast",
@@ -3794,7 +3892,7 @@ def pipeline_options(tmp: Path, sim: Path):
           tq["SUBSAMPLES"] == "" and g_ps["SUBSAMPLES"] == ""
           and env["SUBSAMPLES"] == "1" and env["DTFE_EXACT_AVERAGE"] == "0" and env["PLANE_WINDOW"] == "10 60 0 25"
           and env["PYTHON"] == rs.PYTHON and tq["TESSELLATION_CACHE"] == "/private/tmp/t"
-          and g_ps["DTFE_EXACT_AVERAGE"] == "1" and g_ps["DTFE_GPU"] == "auto" and g_ps["DTFE_RESUME"] == "0"
+          and g_ps["DTFE_EXACT_AVERAGE"] == "1" and g_ps["DTFE_GPU"] == "0" and g_ps["DTFE_RESUME"] == "0"
           and g_ps["PS_MERGE"] == "index-order" and g_ps["TESSELLATION_CACHE"] == "/private/tmp/t"
           and (g_dt["DTFE_EXACT_AVERAGE"], g_dt["DTFE_GPU"]) == ("0", "auto")
           and g_dt["TESSELLATION_CACHE"] == "/private/tmp/t" and "PS_MERGE" not in g_dt,
@@ -3925,7 +4023,8 @@ def pipeline_options(tmp: Path, sim: Path):
           env["PLANE_WINDOW"] == "12.3456789 50 0 50" and env["THICKNESS"] == "0.123456789"
           and fine.plane_matches("TNG100-3-Dark") is True, f"{env['PLANE_WINDOW']} {env['THICKNESS']}")
     side.write_text(good)
-    by_build = {}                       # (Automatic: DTFE_GPU=auto on a GPU build and a CPU-only one)
+    by_build = {}                       # (Automatic: DTFE_GPU=auto, but PS-DTFE's Exact on a GPU build: its favor's,
+                                        # the Accuracy default's 0)
     for kind in ("gpu", "cpu"):
         with fake_build(kind):
             by_build[kind] = (rs.PipelineSpec(**base).command()[1],
@@ -3934,8 +4033,9 @@ def pipeline_options(tmp: Path, sim: Path):
                                          estimator="dtfe").command()[1])
     envs = [by_build["gpu"][0], by_build["cpu"][0], by_build["gpu"][1], by_build["cpu"][1], by_build["cpu"][2]]
     check("the device knob is pinned in the environment (DTFE_GPU=auto, the name both drivers read: the program "
-          "picks, whatever the login shell exports), on either build and for both estimators",
-          [e.get("DTFE_GPU") for e in envs] == ["auto"] * 5, str(envs))
+          "picks, whatever the login shell exports; PS-DTFE's Exact on a GPU build 0, the Accuracy favor's), on either "
+          "build and for both estimators",
+          [e.get("DTFE_GPU") for e in envs] == ["0", "auto", "0", "auto", "auto"], str(envs))
 
     r = rs.PipelineSpec(**base, render_fields="density, velDiv", render_smooth=2.0, render_smooth_derivatives=0.0,
                         render_fixed_range=True, render_force=True, planes=16, render_project="slab")
@@ -3976,8 +4076,9 @@ def pipeline_options(tmp: Path, sim: Path):
     check("runspec's point-eval constants match dtfelib.pointeval (not imported there: matplotlib)",
           rs.POINTEVAL_FIELDS == tuple(pointeval.STYLES) and rs.POINTEVAL_DERIVATIVE_SMOOTH == pointeval.DERIVATIVE_SMOOTH)
     old = rs.PipelineSpec.from_dict({"sims": ["TNG50-4"], "nu": 4096, "render": False})
-    check("settings saved before these options load with the scripts' defaults (Exact; the program's device)",
-          old.quality == "exact" and old.mode().gpu is None and old.planes == 1
+    check("settings saved before these options load with the scripts' defaults (Exact; the program's device, on a GPU "
+          "build the Accuracy favor's CPU)",
+          old.quality == "exact" and old.mode().gpu is (False if rs.favor_applies(old) else None) and old.planes == 1
           and old.render_project == "plane" and not old.render)
 
 

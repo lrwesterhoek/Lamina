@@ -46,6 +46,7 @@ class PipelineSpec:
     grid: int = 512
     fields: list[str] = field(default_factory=lambda: list(PS_DEFAULT_FIELDS))
     quality: str = QUALITY_DEFAULT  # "exact" | "fast", see RunSpec (run_ps_pipeline.sh hands its knobs on)
+    favor: str = _rs.FAVOR_DEFAULT  # "speed" | "accuracy", see RunSpec (PS-DTFE Exact's devices: runspec.favor_applies)
     run_mode: str = "balanced"      # DTFE_RUN_MODE (run_ps_pipeline.sh hands it on to run_ps_dtfe.sh), see RunSpec
     caustics: bool = True           # PS_CAUSTICS (on: run_ps_dtfe.sh's default, the production runs')
     caustic_cusps: bool = False     # PS_CAUSTIC_CUSPS
@@ -74,6 +75,7 @@ class PipelineSpec:
     def __post_init__(self):
         if not self.quality:
             self.quality = QUALITY_DEFAULT
+        self.favor = _rs.job_favor(self)
         self.advanced = _rs.clean_advanced(self.advanced, type(self))
 
     def mode(self) -> _rs.QualityMode:

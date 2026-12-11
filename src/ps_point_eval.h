@@ -110,6 +110,8 @@ bool psOccupancyWindowCrop(User_options &partOpts, User_options const &mainOpts)
 // Is this run's / partition's tessellation in '--tessellation-cache' (its header matches the full
 // descriptor)? The batch partition loop then skips the particle selection.
 bool psTessellationCached(User_options const &opts);
+// ... and is its occupancy map there, valid for these inputs (the window load needs it written already)?
+bool psOccupancyMapPresent(User_options const &opts);
 
 // The deposit passes since the last reset that were meant for the GPU and ran on the CPU instead (ps_interpolation.cc);
 // reset = true also zeroes the count. DTFE() reports it after the loop (the partition loop's threads run at verbose 0).

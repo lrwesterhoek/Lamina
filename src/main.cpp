@@ -170,6 +170,7 @@ int main( int argc, char *argv[] )
             if ( userOptions.hubbleParam < Real(0.) ) userOptions.hubbleParam = Real( rec.hubble );
             if ( userOptions.scaleFactor < Real(0.) ) userOptions.scaleFactor = Real( rec.scaleFactor );
             userOptions.averageDensity = Real( rec.averageDensity );
+            if ( rec.averageDensityExact > 0. ) userOptions.averageDensityExact = rec.averageDensityExact;
             userOptions.psPresetN = rec.n;
             userOptions.psParticlesDeferred = true;
             particlesDeferred = true;

@@ -306,6 +306,11 @@ struct User_options
     bool   psVertexMass;               // PS-DTFE --ps-vertex-mass: per-tetrahedron mass = sum over its vertices of weight/degree (chart-independent) instead of rho_bar * V_lag; needed when --ps-lagrangian-input holds PERTURBED IC positions (e.g. TNG z=127)
 #endif
     Real   averageDensity;// density normalization (computed as the box average if not given)
+    // The same mean density in double (total mass / box volume, from the particles or the globals record), -1 when only
+    // averageDensity is known (given on the command line, or an older globals record): the PS-DTFE tetrahedron masses and
+    // the rho/rho_bar conversion use rhoBar(), so a float-rounded rho_bar does not scale the whole grid by up to ~1e-7.
+    double averageDensityExact = -1.;
+    double rhoBar() const { return averageDensityExact > 0. ? averageDensityExact : double(averageDensity); }
     size_t randomSeed;    // random seed for the Monte Carlo interpolation
     
     

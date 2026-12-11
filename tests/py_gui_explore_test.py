@@ -4261,6 +4261,7 @@ def face_gradient_zoom():
         print(f"SKIP (the exact zoom's gradient route): PySide6 is not importable ({e})")
         return
     import explore_zoom as XZ
+    import runspec as rs
     QApplication.instance() or QApplication([])
     print("the exact zoom's gradient route")
     face = TMP / "mf face"
@@ -4332,8 +4333,9 @@ def face_gradient_zoom():
           and len(at) == 4 and at["--field"] < at["scalar_a"] < at["--exact"] < at["--scalar-dataset"]
           and c[at["--scalar-dataset"] + 1] == "Potential" and "scalarGradient_a" not in c
           and not plan_pot.get("ps"), f"{kw_pot} {c}")
-    # the run itself (L2): the worker starts the program with DTFE_GPU pinned to auto (runspec.gpu_pin_env(None): the
-    # program picks its device), over the launcher's own environment, where a login shell's export lands; a stand-in
+    # the run itself (L2): the worker starts the program with DTFE_GPU pinned (runspec.zoom_gpu: PS-DTFE on the CPU,
+    # 0, the favor's default Accuracy; standard DTFE auto, the program picks its device), over the launcher's own
+    # environment, where a login shell's export lands; a stand-in
     # for subprocess.Popen records the environment and starts nothing (the worker then reports a failure). Its 'root'
     # has a parent of its own, which the worker removes at the end
     import subprocess as _sp
@@ -4348,7 +4350,8 @@ def face_gradient_zoom():
     failed = []
     try:
         _sp.Popen = popen
-        for cmd, shell_value in ((["PS-DTFE", "in.hdf5", "out"], "0"), (["PS-DTFE", "in.hdf5", "out"], "1")):
+        for cmd, shell_value in ((["PS-DTFE", "in.hdf5", "out"], "auto"), (["PS-DTFE", "in.hdf5", "out"], "1"),
+                                 (["DTFE", "in.hdf5", "out"], "0")):
             os.environ["DTFE_GPU"] = shell_value
             worker = XZ.ExactZoomWorker()
             worker.failed.connect(lambda msg: failed.append(msg))
@@ -4359,9 +4362,11 @@ def face_gradient_zoom():
             os.environ.pop("DTFE_GPU", None)
         else:
             os.environ["DTFE_GPU"] = was
-    check("9. the exact zoom's run: DTFE_GPU pinned to auto (the program picks), whatever DTFE_GPU the launcher's own "
-          "environment holds (L2)",
-          seen_env == ["auto", "auto"] and failed == ["not started", "not started"], f"{seen_env} {failed}")
+    pin = "0" if rs.FAVOR_DEFAULT == "accuracy" else "auto"
+    check("9. the exact zoom's run: DTFE_GPU pinned, whatever DTFE_GPU the launcher's own environment holds: PS-DTFE "
+          "on the CPU (0: Accuracy, the default since the Dec 2026 CPU deposit), standard DTFE auto (the program "
+          "picks) (L2)",
+          seen_env == [pin, pin, "auto"] and failed == ["not started"] * 3, f"{seen_env} {failed}")
 
 
 def mean_field_gui():
@@ -6740,6 +6745,546 @@ def load_watch():
         G.READ_CHUNK = real_chunk
 
 
+def nested_zoom_pure():
+    """The figure grid's nested zoom without widgets: the steps' cells, the squares snapped to whole cells inside the
+    panel before, the panels cropped to them, the links, and the saved figure's squares and lines."""
+    import explore  # noqa: F401  (first: explore_grid is one of its parts)
+    import explore_grid as XG
+    import figsave as FS
+    from matplotlib.patches import ConnectionPatch, Rectangle
+    print("nested zoom (pure)")
+    check("zoom_order: the panels run around the grid (2 x 2 clockwise from the top left; rows alternate)",
+          XG.zoom_order(2, 2) == [0, 1, 3, 2] and XG.zoom_order(2, 3) == [0, 1, 2, 5, 4, 3]
+          and XG.zoom_order(1, 3) == [0, 1, 2] and XG.zoom_order(3, 1) == [0, 1, 2]
+          and XG.zoom_order(3, 3) == [0, 1, 2, 5, 4, 3, 6, 7, 8], str(XG.zoom_order(2, 3)))
+    sq = XG.zoom_square(0.1, 0.3, 0.2, 0.3)
+    sq2 = XG.zoom_square(0.9, 1.0, 0.0, 0.5)
+    check("zoom_square: a dragged rectangle as the square of its longer side on its centre, kept inside the panel",
+          np.allclose(sq, (0.1, 0.3, 0.15, 0.35)) and np.allclose(sq2, (0.5, 1.0, 0.0, 0.5)), f"{sq} {sq2}")
+    reg, cells = XG.zoom_region(XG.ZOOM_FULL, XG.ZOOM_DEFAULT, (64, 64))
+    check("zoom_region: the middle third of a 64-cell panel is 21 x 21 whole cells", cells[1] - cells[0] == 21
+          and cells[3] - cells[2] == 21 and abs(cells[0] - 21.5) <= 1 and reg == tuple(c / 64 for c in cells),
+          f"{reg} {cells}")
+    tiny, tc = XG.zoom_region(reg, (0.5, 0.501, 0.5, 0.501), (64, 64))
+    edge, ec = XG.zoom_region(reg, (0.9, 1.0, 0.0, 0.1), (64, 64))
+    check("zoom_region: at least ZOOM_MIN_CELLS across, and always inside the panel before (a square at its edge)",
+          tc[1] - tc[0] == XG.ZOOM_MIN_CELLS == tc[3] - tc[2] and ec[1] <= cells[1] and ec[2] >= cells[2]
+          and ec[1] - ec[0] == XG.ZOOM_MIN_CELLS, f"{tc} {ec} {cells}")
+    fine, fc = XG.zoom_region(reg, (0.25, 0.75, 0.25, 0.75), (256, 256))
+    check("zoom_region: a finer grid in the next panel snaps to its own cells, inside the parent's region",
+          reg[0] <= fine[0] < fine[1] <= reg[1] and fc[1] - fc[0] == fc[3] - fc[2] and abs((fc[1] - fc[0]) - 42) <= 1,
+          f"{fine} {fc}")
+    # a 2 x 2 nested zoom over a 64^3 output: the steps' panels cropped from the map's plane
+    d = TMP / "nested_pure"
+    d.mkdir(parents=True, exist_ok=True)
+    write_grids(d, "out", 64)
+    o = G.OutputSet(d / "out", box=((0.0,) * 3, (64.0,) * 3))
+    panel = {"output": o, "field": "density", "component": "value", "cmap": "magma", "log": False, "voids": None}
+    req = {"panels": [dict(panel) for _ in range(4)], "rows": 2, "cols": 2, "axis": 2, "rel": 0.5, "index": 32,
+           "clip": 1.0, "smooth": 0.0, "smooth3d": False, "shared": True, "merged": False, "contours": False,
+           "position": "", "position_at": None,
+           "zoom": {"order": XG.zoom_order(2, 2), "rel": [None, (0.0, 0.5, 0.5, 1.0), None, None]}}
+    items = XG.grid_items(req)
+    full = G.map_plane(o, "density", 2, 32, "value", "stored", 0.0, False)
+    steps = {it["zoom_step"]: (k, it) for k, it in enumerate(items)}
+    crops_ok = all(np.array_equal(it["plane"], full[it["cells"][0]:it["cells"][1], it["cells"][2]:it["cells"][3]])
+                   for it in items)
+    c1 = steps[1][1]["cells"]
+    check("grid_items: the steps in their cells (2 x 2: 0, 1 below-right..., clockwise), each panel the plane cropped "
+          "to its square: the first the whole plane, the second the top-left quarter dragged",
+          [steps[k][0] for k in range(4)] == [0, 1, 3, 2] and crops_ok and steps[0][1]["plane"].shape == (64, 64)
+          and c1 == (0, 32, 32, 64) and steps[1][1]["ext"] == [0.0, 32.0, 32.0, 64.0], f"{c1} {steps[1][1]['ext']}")
+    nested = all(steps[k - 1][1]["region"][0] <= steps[k][1]["region"][0] < steps[k][1]["region"][1]
+                 <= steps[k - 1][1]["region"][1] and steps[k - 1][1]["region"][2] <= steps[k][1]["region"][2]
+                 < steps[k][1]["region"][3] <= steps[k - 1][1]["region"][3] for k in range(1, 4))
+    check("... every square inside the panel before it (the steps not chosen: the middle third)", nested
+          and steps[2][1]["cells"][1] - steps[2][1]["cells"][0] == round(32 / 3), str([steps[k][1]["cells"] for k in range(4)]))
+    pairs = XG.zoom_pairs(req, items)
+    check("zoom_pairs: right, then below, then left (each panel beside the one it magnifies)",
+          [(a, b, side) for a, b, _sq, side in pairs] == [(0, 1, "right"), (1, 3, "below"), (3, 2, "left")]
+          and np.allclose(pairs[0][2], (0.0, 0.5, 0.5, 1.0)), str(pairs))
+    rgb, labels, _bar = XG.grid_tiles(req, items, max_tile=64)
+    links = XG.grid_zoom_links(req, items, max_tile=64)
+    gap = XG.grid_gap(req, 64)
+    check("grid_tiles: a wide white gap for the lines; every zoomed panel's label says its magnification",
+          rgb.shape[:2] == (128 + gap, 128 + gap) and gap >= 12 and (rgb[:, 64:64 + gap] == 255).all()
+          and any(t.endswith("×2") for *_xy, t in labels) and any(t.endswith(f"×{64 / 11:.3g}") for *_xy, t in labels)
+          and any(t.endswith("×16") for *_xy, t in labels) and not labels[0][2].count("×")
+          and labels[0][2].startswith("1 · ") and labels[1][2].startswith("2 · ") and labels[3][2].startswith("3 · "),
+          f"{rgb.shape} {gap} {labels}")
+    r0 = links["rects"][0]
+    check("grid_zoom_links: the first square on the first tile's top-left quarter, its lines from its right corners "
+          "to the second tile's left corners; three squares, six lines, four tiles to drag on",
+          np.allclose(r0, (0.0, 0.0, 32.0, 32.0)) and links["lines"][:2] == [(32.0, 0.0, 64.0 + gap, 0.0),
+                                                                            (32.0, 32.0, 64.0 + gap, 64.0)]
+          and len(links["rects"]) == 3 and len(links["lines"]) == 6 and len(links["tiles"]) == 4,
+          f"{links['rects']} {links['lines'][:2]}")
+    fig, n = XG.grid_figure(req, items, opts=FS.options())
+    conns = [a for a in fig.artists if isinstance(a, ConnectionPatch)]
+    rects = [p_ for ax in fig.axes[:4] for p_ in ax.patches if isinstance(p_, Rectangle)]
+    xl = fig.axes[1].get_xlim()
+    check("grid_figure: four panels apart, each on its own square of the box (axes in Mpc), one colour bar, a square "
+          "on three of them and two lines to each next panel", n and len(fig.axes) == 5 and len(conns) == 6
+          and len(rects) == 3 and np.allclose(xl, (0.0, 32.0)) and np.allclose(fig.axes[0].get_xlim(), (0.0, 64.0)),
+          f"{len(fig.axes)} {len(conns)} {len(rects)} {xl}")
+    fig, _n = XG.grid_figure(req, items, opts=FS.options({"margins": "none"}))
+    framed = all(ax.axison and not ax.get_xticks().size for ax in fig.axes[:4])
+    check("grid_figure without margins: the panels framed, no ticks, the lines still drawn", framed
+          and len([a for a in fig.artists if isinstance(a, ConnectionPatch)]) == 6)
+    rgb_f, overlay = XG.grid_full_pixels(req, items, FS.options({"voids": False}))
+    check("grid_full_pixels: the full-resolution picture keeps the gaps and draws the squares and lines over it",
+          overlay is not None and rgb_f.shape[0] == 128 + XG.grid_gap(req, 64))
+    flat = dict(req, zoom=None)
+    plain = XG.grid_items(flat)
+    check("without the nested zoom nothing changes: whole planes in reading order, thin gaps, no links",
+          all(it["plane"].shape == (64, 64) and "zoom_step" not in it for it in plain)
+          and XG.grid_gap(flat, 64) == 6 and XG.grid_zoom_links(flat, plain) is None and not XG.zoom_pairs(flat, plain))
+
+
+def nested_zoom_gui():
+    """The nested zoom in Explore: ticking it shows the map in every panel as the zoom's steps; a square dragged on a
+    panel is what the next one shows, the squares after it moving along; another field on the map changes the panels
+    that showed it, the squares kept; another axis starts them over; the saved figure draws them."""
+    try:
+        from PySide6.QtCore import QPointF
+        from PySide6.QtWidgets import QApplication
+    except ImportError as e:
+        print(f"SKIP (nested zoom GUI): PySide6 is not importable ({e})")
+        return
+    import explore as E
+    import explore_grid as XG
+    import explore_save as XSV
+    import figsave as FS
+    import runspec as rs
+    from matplotlib.patches import ConnectionPatch
+    print("nested zoom (GUI)")
+    qa = QApplication.instance() or QApplication([])
+    data = TMP / "data"
+    if not (data / SIM).is_dir():
+        make_snapdir(data, 50, 0.0, 7)
+    view = E.ExploreView()
+    x = E.ExploreControls(view, lambda: str(data), lambda: [])
+    view.resize(900, 800)
+    view.show()
+    real_procs = rs.dtfe_processes
+    rs.dtfe_processes = lambda max_age=2.0: {"runs": [], "servers": []}
+    c = view.canvas
+    try:
+        x.refresh_outputs()
+        wait_for(qa, lambda: not x._busy and x.current is not None and x._plane is not None, 30)
+        x.field.setCurrentIndex(x.field.findData("density"))
+        wait_for(qa, lambda: not x._busy and x._req["field"] == "density", 30)
+        x.grid_set_layout(2, 2)
+        x.grid_set_row(0, None)                         # a panel left over from another grid: refilled by the tick
+        x.grid_zoom.setChecked(True)
+        idle = lambda: x._grid_shown and not x._grid_busy and x._grid_pending is None   # noqa: E731
+        ok = wait_for(qa, lambda: idle() and c.links is not None, 30)
+        rows = [x.grid_row(i) for i in range(4)]
+        check("ticking the nested zoom shows the grid with the map in every panel, three squares and six lines, the "
+              "merge greyed out", ok and all(r is not None and r[1] == "density" and x._same(r[0], x.current)
+                                             for r in rows) and len(c.links["rects"]) == 3
+              and len(c.links["lines"]) == 6 and not x.grid_merge.isEnabled() and "Nested zoom" in view.title.text()
+              and x.grid_zoom_reset.isEnabled() and not x.grid_table.verticalHeader().isHidden()
+              and x.grid_table.verticalHeaderItem(3).text() == "4", f"{rows} {c.links and len(c.links['rects'])}")
+        T, gap = c.links["T"], c.links["gap"]
+        req = x.grid_request()
+        check("the request: the steps' cells and no square chosen yet (middle thirds), not merged",
+              req["zoom"]["order"] == [0, 1, 3, 2] and req["zoom"]["rel"] == [None] * 4 and not req["merged"])
+        # a square dragged on the first panel (image pixels: its top-left quarter, a little off square)
+        x._dragged(0, 0, T // 2 - 1, T // 2 - 4)
+        ok = wait_for(qa, lambda: idle() and x._grid_zoom_rel.get(1) is not None and c.links is not None
+                      and abs(c.links["rects"][0][2] - T / 2) < 1.5, 30)
+        rel = x._grid_zoom_rel.get(1)
+        items = XG.grid_items(x.grid_request())
+        st = {it["zoom_step"]: it for it in items if it is not None}
+        check("a square dragged on the first panel: the second shows it (made square), the steps after it stay "
+              "inside, moved along", ok and rel is not None and abs((rel[1] - rel[0]) - (rel[3] - rel[2])) < 1e-9
+              and abs(rel[1] - rel[0] - 0.5) < 0.02 and st[1]["region"][1] <= 0.51 and st[1]["region"][2] >= 0.49
+              and st[2]["region"][1] <= st[1]["region"][1] and st[3]["region"][1] <= st[2]["region"][1],
+              f"{rel} {[st[k]['region'] for k in range(4)]}")
+        before = dict(x._grid_zoom_rel)
+        x._dragged(T + gap // 2, 2, T + gap // 2 + 5, 7)            # in the gap between the rows: nothing
+        last = XG.zoom_order(2, 2)[-1]
+        r_last, c_last = divmod(last, 2)
+        x._dragged(r_last * (T + gap) + 2, c_last * (T + gap) + 2, r_last * (T + gap) + 20, c_last * (T + gap) + 20)
+        check("a drag in a gap does nothing; on the last panel it says no panel shows a square of it",
+              x._grid_zoom_rel == before and "last panel" in x.grid_state.text(), x.grid_state.text())
+        # the canvas: a drag starting on a panel is a square inside it
+        t = c._target()
+        full = c._full(t)
+        s = full.width() / c._img.width()
+        c._press = QPointF(full.left() + 5 * s, full.top() + 5 * s)
+        r = c._drag_rect(QPointF(full.left() + (T + gap + 40) * s, full.top() + 30 * s))
+        c._press = QPointF(full.left() + (T + gap / 2) * s, full.top() + 5 * s)
+        none = c._drag_rect(QPointF(full.left() + (T + gap / 2 + 30) * s, full.top() + 40 * s))
+        c._press = None
+        check("the canvas: a drag on a panel is a square, cut at the panel's edge; one from a gap draws nothing",
+              r is not None and abs(r.width() - r.height()) < 1e-6 and r.right() <= full.left() + T * s + 1e-6
+              and none is None, f"{r} {none}")
+        # another field on the map: the panels follow, the squares stay
+        x.field.setCurrentIndex(x.field.findData("streams"))
+        ok = wait_for(qa, lambda: idle() and all(x.grid_row(i) and x.grid_row(i)[1] == "streams" for i in range(4)), 30)
+        check("another field on the map: every panel of the nested zoom shows it, the grid stays, the squares kept",
+              ok and x._grid_shown and x._grid_zoom_rel == before and c.links is not None,
+              f"{[x.grid_row(i) and x.grid_row(i)[1] for i in range(4)]} {x._grid_shown}")
+        x.field.setCurrentIndex(x.field.findData("density"))
+        wait_for(qa, lambda: idle() and all(x.grid_row(i)[1] == "density" for i in range(4)), 30)
+        # saving: the stem, the figure's lines, a PNG
+        stem = XSV.grid_stem(x.grid_request())
+        fig, _n = x.grid_figure()
+        n_conn = sum(isinstance(a, ConnectionPatch) for a in fig.artists)
+        png = TMP / "nested zoom.png"
+        x.save_grid(png, FS.options({"dpi": 60}))
+        full_png = TMP / "nested zoom full.png"
+        x.save_grid(full_png, FS.preset("bare"))
+        ctx = x.save_context()
+        check("Save figure…: named nested-zoom-2x2, the figure's six lines, a PNG and the full-resolution picture "
+              "with its gaps", "nested-zoom-2x2" in stem and n_conn == 6 and png.is_file() and full_png.is_file()
+              and ctx["pixels"] == (2 * N + XG.grid_gap(x.grid_request(), N),) * 2, f"{stem} {n_conn} {ctx['pixels']}")
+        # a larger layout: the new steps show the map too, the squares kept
+        x.grid_set_layout(2, 3)
+        ok = wait_for(qa, lambda: idle() and c.links is not None and len(c.links["rects"]) == 5, 30)
+        check("a larger layout: its new steps show the map too (five squares in a 2 x 3), the squares kept",
+              ok and all(x.grid_row(i) is not None for i in range(6)) and x._grid_zoom_rel == before,
+              f"{c.links and len(c.links['rects'])}")
+        x.grid_set_layout(2, 2)
+        wait_for(qa, lambda: idle() and c.links is not None and len(c.links["rects"]) == 3, 30)
+        # another axis: another plane, the squares start over; Reset the squares
+        x.axis.setCurrentIndex((x.axis.currentIndex() + 1) % 3)
+        ok = wait_for(qa, lambda: idle() and x.grid_request()["axis"] == x.axis.currentIndex(), 30)
+        check("another slice axis: the squares start over (middle thirds)", ok
+              and x.grid_request()["zoom"]["rel"] == [None] * 4, str(x._grid_zoom_rel))
+        x.grid_zoom_set(1, (0.5, 1.0, 0.0, 0.5))
+        wait_for(qa, lambda: idle() and bool(x._grid_zoom_rel), 30)
+        x.grid_zoom_reset.click()
+        ok = wait_for(qa, lambda: idle() and not x._grid_zoom_rel, 30)
+        check("Reset the squares: every one back to the middle third", ok and x._grid_zoom_rel == {})
+        x.grid_zoom.setChecked(False)
+        ok = wait_for(qa, lambda: idle() and c.links is None, 30)
+        check("unticked: the same panels as a plain figure grid (no squares, the merge offered again)",
+              ok and x._grid_shown and x.grid_request()["zoom"] is None and x.grid_merge.isEnabled()
+              and "Figure grid" in view.title.text() and x.grid_table.verticalHeader().isHidden())
+        x.show_grid(False)
+        wait_for(qa, lambda: not x._busy and not x._grid_shown, 30)
+    finally:
+        rs.dtfe_processes = real_procs
+        x.shutdown()
+
+
+def nested_zoom_eval_gui():
+    """The nested zoom's squares evaluated again, as the map's zoom: point values through the query server (a stand-in
+    answering by hand) or exact cell averages (a stand-in program writing the square's grid), one square after the
+    other; a long exact run asked about once for them all; stepping the slice starts none; Cancel stops them."""
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError as e:
+        print(f"SKIP (nested zoom evaluated): PySide6 is not importable ({e})")
+        return
+    import tempfile
+    import types
+    import explore as E
+    import explore_grid as XG
+    import runspec as rs
+    print("nested zoom: squares evaluated (GUI)")
+    qa = QApplication.instance() or QApplication([])
+    data = TMP / "data"
+    if not (data / SIM).is_dir():
+        make_snapdir(data, 50, 0.0, 7)
+    view = E.ExploreView()
+    x = E.ExploreControls(view, lambda: str(data), lambda: [])
+    view.resize(900, 800)
+    view.show()
+    real_procs = rs.dtfe_processes
+    rs.dtfe_processes = lambda max_age=2.0: {"runs": [], "servers": []}
+    c = view.canvas
+    idle = lambda: x._grid_shown and not x._grid_busy and x._grid_pending is None   # noqa: E731
+    sent = []
+    spied = False
+    try:
+        x.refresh_outputs()
+        wait_for(qa, lambda: not x._busy and x.current is not None and x._plane is not None, 30)
+        x.field.setCurrentIndex(x.field.findData("density"))
+        wait_for(qa, lambda: not x._busy and x._req["field"] == "density", 30)
+        x.grid_set_layout(2, 2)
+        x.grid_zoom.setChecked(True)
+        wait_for(qa, lambda: idle() and c.links is not None, 30)
+        x.grid_zoom_res.setValue(64)
+        o = x.current
+
+        def shown():                                    # step -> (how it is shown, its plane)
+            items = XG.grid_items(x.grid_request())
+            return {it["zoom_step"]: (it["zoom_shown"], it["plane"], it) for it in items if it is not None}
+
+        # ---- point values: no server yet, the squares magnified and the line says so
+        x._to_zoom.disconnect(x._server.zoom)
+        x._to_zoom.connect(sent.append)
+        spied = True
+        x.grid_zoom_kind.setCurrentIndex(x.grid_zoom_kind.findData("point"))
+        wait_for(qa, idle, 30)
+        st = shown()
+        check("point values without a query server: the squares shown magnified, the line says to start one, "
+              "nothing sent", not sent and all(st[k][0] == "magnified" for k in (1, 2, 3))
+              and "query server" in x._gz_text and x.grid_zoom_res.isEnabled(),
+              f"{[st[k][0] for k in (1, 2, 3)]} {x._gz_text!r}")
+        x._server_running, x._server_output = True, o
+        x._server_started("stand-in", None)             # the server ready: the squares asked for, step 1 first
+        ok = wait_for(qa, lambda: idle() and len(sent) == 1, 30)
+        r = sent[0] if sent else {}
+        reg = XG.zoom_regions([None] * 4)[1]
+        rest = [a for a in range(3) if a != x.axis.currentIndex()]
+        want0 = (o.lo[rest[0]] + reg[0] * o.length[rest[0]], o.lo[rest[0]] + reg[1] * o.length[rest[0]])
+        st = shown()
+        check("the server started: square 2 (step 1) asked for first, its region in Mpc at the chosen resolution, "
+              "the others waiting, labelled evaluating", ok and r.get("grid_zoom") is not None and r["res"] == 64
+              and np.allclose(r["a0"], want0) and len(r["coords"][rest[0]]) == 64 and len(x._gz_queue) == 2
+              and st[1][0] == "pending" and "evaluating" in XG.grid_label(st[1][2], XG.grid_differences([v[2] for v in st.values()]), True)
+              and not x.grid_zoom_bar.isHidden()
+              and x.grid_zoom_time.text().startswith("Panel 2 (1 of 3), point values: 0:0")
+              and "then 2 more" in x.grid_zoom_time.text(),
+              f"{r.get('a0')} {want0} {len(x._gz_queue)} {st[1][0]} {x.grid_zoom_time.text()!r}")
+
+        def answer(req, val):
+            shp = [len(cc) for cc in req["coords"]]
+            return types.SimpleNamespace(density=np.full(shp, float(val)), streams=None, caustic=None, velocity=None,
+                                         dispersion=None, sigma=None, velocity_gradient=None, offsets=None)
+        for n, val in ((1, 11.0), (2, 12.0), (3, 13.0)):
+            if len(sent) >= n:
+                x._zoomed(sent[n - 1], answer(sent[n - 1], val))
+                wait_for(qa, lambda: idle() and (len(sent) > n or n == 3), 30)
+        st = shown()
+        check("each answer shown in its panel (point values, 64 x 64) and the next square asked for: three in turn",
+              len(sent) == 3 and [st[k][0] for k in (1, 2, 3)] == ["point"] * 3
+              and [float(st[k][1].mean()) for k in (1, 2, 3)] == [11.0, 12.0, 13.0] and st[1][1].shape == (64, 64)
+              and not x._gz_queue and x._gz_running is None
+              and "· points" in XG.grid_label(st[2][2], XG.grid_differences([v[2] for v in st.values()])),
+              f"{len(sent)} {[st[k][0] for k in (1, 2, 3)]}")
+        links = c.links
+        check("the evaluated squares keep their lines (three squares, six lines)",
+              links is not None and len(links["rects"]) == 3 and len(links["lines"]) == 6)
+        # a field the evaluation has no values of: magnified, said
+        x.field.setCurrentIndex(x.field.findData("streams"))
+        ok = wait_for(qa, lambda: idle() and all(x.grid_row(i)[1] == "streams" for i in range(4)), 30)
+        st = shown()
+        check("another field without point values: its squares magnified, the line says why, nothing sent",
+              ok and len(sent) == 3 and all(st[k][0] == "magnified" for k in (1, 2, 3))
+              and "no values of this field" in x._gz_text, x._gz_text)
+        x.field.setCurrentIndex(x.field.findData("density"))
+        wait_for(qa, lambda: idle() and all(x.grid_row(i)[1] == "density" for i in range(4)), 30)
+        check("back on density: from memory at once", [shown()[k][0] for k in (1, 2, 3)] == ["point"] * 3
+              and len(sent) == 3)
+        # a new square on step 2's panel: steps 2 and 3 again; a failure skips one, the next still asked for
+        T, gap = c.links["T"], c.links["gap"]
+        col = XG.zoom_order(2, 2)[1] % 2
+        x._dragged(2, col * (T + gap) + 2, T // 2, col * (T + gap) + T // 2)
+        ok = wait_for(qa, lambda: idle() and len(sent) == 4, 30)
+        x._server_failed("zoom failed: boom")
+        ok = ok and wait_for(qa, lambda: idle() and len(sent) == 5, 30)
+        st = shown()
+        check("a new square: the steps after it evaluated again; a failure says so and the next square still goes",
+              ok and st[1][0] == "point" and st[2][0] == "magnified" and st[3][0] == "pending"
+              and "square 3: zoom failed: boom" in x._gz_text,
+              f"{len(sent)} {[st[k][0] for k in (1, 2, 3)]} {x._gz_text!r}")
+        x._zoomed(sent[4], answer(sent[4], 15.0))
+        wait_for(qa, lambda: idle() and x._gz_running is None, 30)
+        x._server_running, x._server_output = False, None
+
+        # ---- exact cell averages: a stand-in program writing the square's density
+        tmpd = Path(tempfile.mkdtemp(dir=str(TMP)))
+        script = tmpd / "fake_exact.py"
+        ran = tmpd / "ran.txt"                         # one line per run that wrote its grid
+        script.write_text("import os, sys, time, numpy as np\n"
+                          "root, n, log, slow = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]\n"
+                          "if slow == '1': time.sleep(60)\n"
+                          "k = len(open(log).read().splitlines()) if os.path.exists(log) else 0\n"
+                          "np.full(n * n, 21.0 + k, np.float32).tofile(root + '.a_den')\n"
+                          "open(log, 'a').write('run\\n')\n")
+        runs, slow = [], {"on": False}                 # runs: the plans made (one per run started or asked about)
+        done = lambda: len(ran.read_text().splitlines()) if ran.is_file() else 0     # noqa: E731
+
+        def plan(o_, axis, index, rest_, a0, a1, res):
+            d = Path(tempfile.mkdtemp(dir=str(tmpd)))
+            grid = [res, res, res]
+            grid[axis] = 1
+            runs.append((index, a0, a1))
+            return {"cmd": [sys.executable, str(script), str(d / "zoom"), str(res), str(ran),
+                            "1" if slow["on"] else "0"], "root": str(d / "zoom"), "grid": grid, "edges": (a0, a1),
+                    "note": "", "ps": True, "snapshot": "stand-in", "cache_dir": None}
+        x.exact_zoom_plan = plan
+        x.exact_zoom_estimate = lambda p_: {"seconds": 600.0, "particles": 1000, "split": False, "n_build": 0,
+                                            "new_gb": 1.0, "cache_dir": "/nowhere", "n_total": 1, "n_skip": 0,
+                                            "n_load": 0}
+        asked, say = [], {"yes": False}
+        x.confirm_exact = lambda text: (asked.append(text), say["yes"])[1]
+        x.grid_zoom_kind.setCurrentIndex(x.grid_zoom_kind.findData("exact"))
+        ok = wait_for(qa, idle, 30)
+        st = shown()
+        check("exact cell averages chosen: asked once for the three squares (declined: none runs, magnified)",
+              ok and len(asked) == 1 and "evaluates 3 squares" in asked[0] and "each" in asked[0] and done() == 0
+              and all(st[k][0] == "magnified" for k in (1, 2, 3)) and "not started" in x._gz_text,
+              f"{len(asked)} {runs} {x._gz_text!r}")
+        say["yes"] = True
+        x.grid_zoom_run.click()                         # Evaluate: asked again, agreed, three runs in turn
+        ok = wait_for(qa, lambda: idle() and done() == 3 and x._gz_running is None and not x._exact_running
+                      and shown()[3][0] == "exact", 60)
+        st = shown()
+        check("Evaluate: asked once more, agreed, the three squares run one after the other and show their exact "
+              "cell averages", ok and len(asked) == 2 and [float(st[k][1].mean()) for k in (1, 2, 3)]
+              == [21.0, 22.0, 23.0] and st[1][1].shape == (64, 64)
+              and "· exact" in XG.grid_label(st[1][2], XG.grid_differences([v[2] for v in st.values()])) and not x.zoom_cancel_btn.isEnabled(),
+              f"{len(asked)} {runs} {[st[k][0] for k in (1, 2, 3)]} {x._gz_text!r}")
+        x.index.setValue(x.index.value() + 1)           # another slice: magnified, no run, no question
+        ok = wait_for(qa, lambda: idle() and x._grid_index == x.index.value(), 30)
+        st = shown()
+        check("stepping the slice starts no exact run and asks nothing: the squares magnified, the line says Evaluate",
+              ok and done() == 3 and len(runs) == 4 and len(asked) == 2 and all(st[k][0] == "magnified" for k in (1, 2, 3))
+              and "Evaluate" in x._gz_text, f"{runs} {x._gz_text!r}")
+        slow["on"] = True                               # Cancel: the run going stops, the ones waiting are dropped
+        x.grid_zoom_run.click()
+        ok = wait_for(qa, lambda: x._gz_running is not None and x._exact_running and x.grid_zoom_cancel.isEnabled(), 30)
+        line = x.grid_zoom_time.text()
+        check("an exact square running: the bar beside Evaluate and a line with its panel, the time so far, about how "
+              "long it still takes (its estimate) and the squares after it; no text line in its place",
+              ok and not x.grid_zoom_bar.isHidden() and x.grid_zoom_bar.maximum() == 1000
+              and line.startswith("Panel 2 (1 of 3), exact cell averages: 0:0") and "about 10 min left" in line
+              and "then 2 more, about 20 min" in line and not hasattr(x, "grid_zoom_state"), line)
+        x._grid_zoom_progress("partition 16 of 64 (20 s)")        # the run's partitions: the bar follows them
+        check("... the run's progress lines move the bar (16 of 64 partitions: a quarter)",
+              x.grid_zoom_bar.value() == 250, str(x.grid_zoom_bar.value()))
+        x.grid_zoom_cancel.click()
+        ok = ok and wait_for(qa, lambda: idle() and x._gz_running is None and not x._exact_running, 30)
+        st = shown()
+        check("Cancel stops the exact run going and the squares waiting: magnified, said, nothing more runs",
+              ok and done() == 3 and len(runs) == 5 and not x._gz_queue and all(st[k][0] == "magnified" for k in (1, 2, 3))
+              and "cancelled at square 2" in x._gz_text and x.grid_zoom_bar.isHidden()
+              and x.grid_zoom_time.isHidden(), f"{runs} {x._gz_text!r}")
+        slow["on"] = False
+        x.grid_zoom_kind.setCurrentIndex(x.grid_zoom_kind.findData("view"))
+        ok = wait_for(qa, idle, 30)
+        check("Magnify again: the panels' own cells, the evaluation controls and line put away",
+              ok and all(it is None or it.get("zoom_shown") is None for it in XG.grid_items(x.grid_request()))
+              and not x.grid_zoom_res.isEnabled() and x.grid_zoom_bar.isHidden())
+        x.show_grid(False)
+        wait_for(qa, lambda: not x._busy and not x._grid_shown, 30)
+    finally:
+        rs.dtfe_processes = real_procs
+        if spied:
+            x._to_zoom.disconnect(sent.append)
+            x._to_zoom.connect(x._server.zoom)
+        x._server_running, x._server_output = False, None
+        x.shutdown()
+
+
+def nested_zoom_exact_order_gui():
+    """Exact squares larger than the zoom's memory (a 4096² square holds ~1.5 GB of fields): each square runs once, in
+    step order (2, 3, 4), and stays shown; none is run again because another one was kept after it."""
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError as e:
+        print(f"SKIP (nested zoom exact order): PySide6 is not importable ({e})")
+        return
+    import tempfile
+    import explore as E
+    import explore_grid as XG
+    import runspec as rs
+    print("nested zoom: exact squares in order, once each (GUI)")
+    qa = QApplication.instance() or QApplication([])
+    data = TMP / "data"
+    if not (data / SIM).is_dir():
+        make_snapdir(data, 50, 0.0, 7)
+    view = E.ExploreView()
+    x = E.ExploreControls(view, lambda: str(data), lambda: [])
+    view.resize(900, 800)
+    view.show()
+    real_procs, real_memo = rs.dtfe_processes, E.ZOOM_MEMO_BYTES
+    rs.dtfe_processes = lambda max_age=2.0: {"runs": [], "servers": []}
+    idle = lambda: x._grid_shown and not x._grid_busy and x._grid_pending is None   # noqa: E731
+    try:
+        x.refresh_outputs()
+        wait_for(qa, lambda: not x._busy and x.current is not None and x._plane is not None, 30)
+        x.field.setCurrentIndex(x.field.findData("density"))
+        wait_for(qa, lambda: not x._busy and x._req["field"] == "density", 30)
+        x.grid_set_layout(2, 2)
+        x.grid_zoom.setChecked(True)
+        wait_for(qa, lambda: idle() and view.canvas.links is not None, 30)
+        x.grid_zoom_res.setValue(64)
+        tmpd = Path(tempfile.mkdtemp(dir=str(TMP)))
+        script = tmpd / "fake_exact.py"
+        script.write_text("import sys, numpy as np\n"
+                          "root, n, val = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])\n"
+                          "np.full(n * n, val, np.float32).tofile(root + '.a_den')\n")
+        o = x.current
+        rest = [a for a in range(3) if a != x.axis.currentIndex()]
+        regs = XG.zoom_regions([None] * 4)
+        step_of = lambda a0: min(range(1, 4), key=lambda k: abs(a0[0] - (o.lo[rest[0]] + regs[k][0] *   # noqa: E731
+                                                                         o.length[rest[0]])))
+        runs = []
+
+        def plan(o_, axis, index, rest_, a0, a1, res):
+            d = Path(tempfile.mkdtemp(dir=str(tmpd)))
+            grid = [res, res, res]
+            grid[axis] = 1
+            k = step_of(a0)
+            runs.append(k)
+            return {"cmd": [sys.executable, str(script), str(d / "zoom"), str(res), str(30.0 + k)],
+                    "root": str(d / "zoom"), "grid": grid, "edges": (a0, a1), "note": "", "ps": True,
+                    "snapshot": "stand-in", "cache_dir": None}
+        x.exact_zoom_plan = plan
+        x.exact_zoom_estimate = lambda p_: None
+        E.ZOOM_MEMO_BYTES = 1.0                 # the zoom's memory holds one square: as 4096² squares in 1.5 GB
+        x.grid_zoom_kind.setCurrentIndex(x.grid_zoom_kind.findData("exact"))
+        wait_for(qa, lambda: len(runs) >= 6 or (idle() and x._gz_running is None and not x._gz_queue
+                                                and not x._exact_running and len(runs) >= 3), 60)
+        for _ in range(30):                     # (anything started again would show here)
+            qa.processEvents()
+            time.sleep(0.02)
+        wait_for(qa, lambda: len(runs) >= 6 or (idle() and x._gz_running is None and not x._exact_running), 30)
+        items = XG.grid_items(x.grid_request())
+        st = {it["zoom_step"]: it for it in items if it is not None}
+        check("exact squares larger than the zoom's memory: each runs once, in step order, and all three stay shown",
+              runs == [1, 2, 3] and [st[k]["zoom_shown"] for k in (1, 2, 3)] == ["exact"] * 3
+              and [float(st[k]["plane"].mean()) for k in (1, 2, 3)] == [31.0, 32.0, 33.0],
+              f"{runs} {[st[k]['zoom_shown'] for k in (1, 2, 3)]} {x._gz_text!r}")
+        x.field.setCurrentIndex(x.field.findData("streams"))    # another field and back: no run
+        wait_for(qa, lambda: idle() and all(x.grid_row(i)[1] == "streams" for i in range(4)), 30)
+        x.field.setCurrentIndex(x.field.findData("density"))
+        wait_for(qa, lambda: idle() and all(x.grid_row(i)[1] == "density" for i in range(4)), 30)
+        check("... another field and back: the squares still shown, nothing run again",
+              runs == [1, 2, 3] and [it["zoom_shown"] for it in XG.grid_items(x.grid_request())
+                                     if it is not None and it["zoom_step"]] == ["exact"] * 3, f"{runs}")
+        # squares dropped from memory (none kept but the ones shown): back on their slice they are not run again by
+        # themselves; Evaluate runs them, once each, in order
+        real_keep = XG.GZ_KEEP_BYTES
+        XG.GZ_KEEP_BYTES = 0
+        try:
+            i0 = x.index.value()
+            x.index.setValue(i0 + 1)
+            wait_for(qa, lambda: idle() and x._grid_index == i0 + 1, 30)
+            x.index.setValue(i0)
+            ok = wait_for(qa, lambda: idle() and x._grid_index == i0, 30)
+            for _ in range(20):
+                qa.processEvents()
+                time.sleep(0.02)
+            shown_ = [it["zoom_shown"] for it in XG.grid_items(x.grid_request()) if it is not None and it["zoom_step"]]
+            check("squares dropped from memory: back on their slice they show magnified and do not run again by "
+                  "themselves; the line says Evaluate runs them", ok and runs == [1, 2, 3]
+                  and shown_ == ["magnified"] * 3 and "no longer kept" in x._gz_text,
+                  f"{runs} {shown_} {x._gz_text!r}")
+            x.grid_zoom_run.click()
+            ok = wait_for(qa, lambda: idle() and x._gz_running is None and not x._gz_queue and not x._exact_running
+                          and len(runs) >= 6, 30)
+            check("... Evaluate: run again, once each, in step order", ok and runs == [1, 2, 3, 1, 2, 3], f"{runs}")
+        finally:
+            XG.GZ_KEEP_BYTES = real_keep
+        x.grid_zoom_kind.setCurrentIndex(x.grid_zoom_kind.findData("view"))
+        wait_for(qa, idle, 30)
+        x.show_grid(False)
+        wait_for(qa, lambda: not x._busy and not x._grid_shown, 30)
+    finally:
+        rs.dtfe_processes = real_procs
+        E.ZOOM_MEMO_BYTES = real_memo
+        x.shutdown()
+
+
 def main():
     try:
         pure()
@@ -6775,6 +7320,10 @@ def main():
         contours_3d_gui()
         coarse_preview_gui()
         full_load_gui()
+        nested_zoom_pure()
+        nested_zoom_gui()
+        nested_zoom_eval_gui()
+        nested_zoom_exact_order_gui()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
     print(f"\nRESULT: {len(PASS)} passed, {len(FAIL)} failed")

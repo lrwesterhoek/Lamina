@@ -219,7 +219,9 @@ local, non-synced volume.
 
 **Tessellation cache.** `--tessellation-cache DIR` writes the tessellation and its vertex densities once; later runs
 on the same inputs load them, whatever their grid, fields or sample points. Any change that would alter them is a
-miss and a rebuild, never a wrong result.
+miss and a rebuild, never a wrong result. A PS-DTFE `--grid-window` run (a zoom, a stack's runs) loads only the
+cells within reach of its window from a cached partition that has an occupancy map, with byte-identical grids;
+`DTFE_WINDOW_LOAD=0` loads every cell.
 
 **Checkpoints and resume.** A partitioned run saves its merged grids and the finished partitions in
 `<output root>.runlog.checkpoint`. After a crash, `--resume` computes only the missing partitions, and refuses,
@@ -382,7 +384,13 @@ across them, thick-slab means) and `python/plot/plot_pointeval_stack.py` draws t
 `--method exact` stores each pixel's exact cell average instead (the Exact deposit of the `_a` grids over a virtual
 `nu x nv x slices` grid, so the slabs tile the volume): PS-DTFE runs `--slices-per-run` slices at a time with
 `--grid-window` over the same tessellation cache, skipping the partitions that never reach them, into
-`<snapdir>/exact_stack_<axis><nu>x<slices>/`; every window equals the full exact grid's cells.
+`<snapdir>/exact_stack_<axis><nu>x<slices>/`; every window equals the full exact grid's cells. `--grid N` (512, 1024,
+2048, 4096 or any size) sets the pixels and the slices of an `N^3` grid of the box at once. `--favor accuracy` (the
+default) keeps every partition on the CPU, the field exact to the output's rounding, and is also the quicker one on the
+TNG windows (65 / 94 / 133 s for 32 slices of TNG100 / 300 / 50 at 2048^2); `--favor speed` deposits part of the
+partitions on the GPU of a GPU build (`--gpu-share 0.4`: the field moves by ~3e-5 rms, far below what a PDF, a void
+fraction or a P(k) shows; 82 / 105 / 185 s on the same windows). The launcher's run tabs ask the same as *Exact
+deposit: Speed / Accuracy* under PS-DTFE's Exact (Accuracy by default), and their *Grid* row has a button per usual size.
 Explore lists a snapshot's stacks under *Hi-res slice* and shows them like the grid, along any axis: the slice controls
 step through the stack's slices along its own axis and through its cells across it (a stack is a `nu x nv x slices`
 grid, so an x- or y-plane of a z-stack is a cut of it, its cells a slice spacing thick along z). A plane at fixed `u`
@@ -392,6 +400,7 @@ each field's column copy once (`<file>.cols`, as big as the field) so those plan
 ```bash
 DTFE_SIM=TNG100-3-Dark python3 python/tools/pointeval_stack.py --snap 99 --nu 4096 --slices 512
 DTFE_SIM=TNG100-3-Dark python3 python/tools/pointeval_stack.py --snap 99 --method exact --nu 4096 --slices 1024
+DTFE_SIM=TNG100-3-Dark python3 python/tools/pointeval_stack.py --snap 99 --method exact --grid 2048 --favor speed
 python3 python/plot/plot_pointeval_stack.py '<data root>/TNG100/TNG100-3-Dark/snapdir_099/pointeval_stack_z4096x512' --slice 255
 python3 python/tools/stack_columns.py '<data root>/TNG100/TNG100-3-Dark/snapdir_099/exact_stack_z4096x1024'
 ```
@@ -407,8 +416,10 @@ scripts/gui.sh
 It downloads and merges TNG data, runs either program on a TNG snapshot or on any snapshot file, runs the pipeline
 and the plot scripts, and shows the grids as maps and in 3D with the voids of the analysis catalogue. Its first
 start asks for the data folder, builds the programs if needed and offers a demo run. Each run tab asks for the
-Quality (Exact or Fast) and the Machine use (Gentle, Balanced or Performance) and shows the commands its choices
-stand for, which it can export as a bash script or a SLURM job.
+Quality (Exact or Fast), under PS-DTFE's Exact on a GPU build the Exact deposit (Speed: the CPU and the GPU together;
+Accuracy: the CPU alone), the Grid (a button per usual size, 512 to 4096, or any size) and the Machine use (Gentle,
+Balanced or Performance) and shows the commands its choices stand for, which it can export as a bash script or a
+SLURM job.
 
 `python/analyze.py` runs the core analysis of one simulation on its grids: `check` (which snapshots have grids),
 `compute` (caches the smoothed density, Hessian and void catalogue), `plot` (the core figures), `all` (the default),

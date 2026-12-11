@@ -16,6 +16,13 @@ the simulation's initial positions, --padding 50, --periodic). Two methods:
     DTFE_SIM=TNG100-3-Dark python3 python/tools/pointeval_stack.py --snap 99 --nu 4096 --slices 512 --max-slices 3
     DTFE_SIM=TNG100-3-Dark python3 python/tools/pointeval_stack.py --snap 99 --nu 4096 --slices 512
     DTFE_SIM=TNG100-3-Dark python3 python/tools/pointeval_stack.py --snap 99 --method exact --nu 4096 --slices 1024 --max-slices 16
+    DTFE_SIM=TNG100-3-Dark python3 python/tools/pointeval_stack.py --snap 99 --method exact --grid 2048 --favor speed
+
+--grid N is the whole box as an N^3 grid (512, 1024, 2048 or 4096): N pixels across and one slice per cell along the
+axis. --favor (--method exact) picks accuracy, the default (the CPU alone, in double: the reference to the byte, and
+since the Dec 2026 CPU deposit also the quicker one on the 2048^3 TNG windows), or speed (the GPU takes about a third of
+each run's partitions: its float32 deposit moves a cell by ~3e-5 rms, which no density PDF, power spectrum, void
+fraction or stream count shows; now 10-40% slower than accuracy on those windows).
 
 RESUMABLE: every finished slice is flushed to disk and marked in 'done.u8' before the next one starts, so a run that is
 stopped (Ctrl-C, a crash, a reboot) continues at the first unfinished slice when the same command is given again, and the
@@ -86,6 +93,17 @@ EXACT_MERGE_PARK_GB = 8.0
 # CPU only was 25-30% slower, 0.2 10-17% slower, the GPU alone slower than the CPU alone. A plan aims at that tet share.
 EXACT_GPU_SPLIT = "share"
 EXACT_GPU_SHARE = "0.4"
+# --favor: accuracy (every partition on the CPU, in double: the same bytes as a CPU-only run, the exact field up to the
+# float32 output's rounding) or speed (the split above). Measured on the 2048^2 x 32-slice TNG windows (Dec 2026, the CPU
+# cell volumes from the faces in projection): accuracy 65 / 94 / 133 s vs speed 82 / 105 / 185 s (TNG100 / TNG300 /
+# TNG50; with the earlier r3d clip accuracy took 122 / 141 / 285 s and speed 105 / 126 / 260 s); speed vs accuracy:
+# density rms 2.7-3.8e-5, max 0.8-3.5% in a few cells, density PDF bins within 0.1 sigma, P(k) within 2.3e-6, void
+# fractions within 6e-7, single-stream and caustic cell counts within 6e-6.
+FAVORS = ("speed", "accuracy")
+FAVOR_DEFAULT = "accuracy"
+# --grid: the usual whole-box resolutions (any N >= 2 is taken)
+GRID_SIZES = (512, 1024, 2048, 4096)
+NU_DEFAULT, SLICES_DEFAULT = 4096, 512
 EXACT_GPU_TET_SHARE = 0.35
 # --method exact: the field -> (the program's '--field' and switches, the file it writes, the redshift exponent
 # of the velocity unit (dtfelib.io._VELOCITY_SCALE_EXP; the Estimator applies the same to the point method))
@@ -179,9 +197,13 @@ def parse_args(argv=None):
                    help="input length units per box unit, the binary's --mpc-unit (default 1000, kpc)")
     p.add_argument("--axis", choices=PS.AXES, default="z", help="the stack's axis, perpendicular to the slices (default z: "
                    "x-y slices, as the pipeline's image plane)")
-    p.add_argument("--nu", type=int, default=4096, help="pixels across a slice (default 4096); square pixels")
-    p.add_argument("--slices", type=int, default=512, help="slices across --range (default 512: one per cell of a 512^3 "
-                   "grid when the range is the box)")
+    p.add_argument("--grid", type=int, default=None, metavar="N",
+                   help="the whole box as an N^3 grid, N = 512, 1024, 2048 or 4096 (any N >= 2): N pixels across the "
+                        "box and one slice per cell along --axis (with --window / --range: the pixels and slices of "
+                        "that grid inside them). Instead of --nu and --slices")
+    p.add_argument("--nu", type=int, default=None, help="pixels across a slice (default %d); square pixels" % NU_DEFAULT)
+    p.add_argument("--slices", type=int, default=None, help="slices across --range (default %d: one per cell of a "
+                   "%d^3 grid when the range is the box)" % (SLICES_DEFAULT, SLICES_DEFAULT))
     p.add_argument("--range", type=float, nargs=2, default=None, metavar=("W0", "W1"),
                    help="the stack's extent along --axis in box units (default the whole box)")
     p.add_argument("--window", type=float, nargs=4, default=None, metavar=("U0", "U1", "V0", "V1"),
@@ -213,15 +235,21 @@ def parse_args(argv=None):
                    help="--method exact: the memory the program's gate books per partition in flight once every "
                         "partition comes from the cache (DTFE_CACHED_PARTITION_GB; default %(default)g; 0 = the "
                         "program's own booking, a build's, which runs them one at a time on a 64 GB computer)")
-    p.add_argument("--gpu-split", choices=("share", "live", "plan"), default=EXACT_GPU_SPLIT,
+    p.add_argument("--favor", choices=FAVORS, default=None,
+                   help="--method exact: accuracy (the default: the CPU alone, in double: the exact field to the "
+                        "float32 output's rounding, the same bytes on every computer, and the quicker one on the TNG "
+                        "windows) or speed (the GPU deposits part of each run, --gpu-split and --gpu-share below; a cell "
+                        "moves by ~3e-5 rms, invisible in the statistics; now slower than accuracy). Without --favor, "
+                        "a --gpu-split or a nonzero --gpu-share asks for speed")
+    p.add_argument("--gpu-split", choices=("share", "live", "plan"), default=None,
                    help="--method exact: how each run splits its partitions between the GPU and the CPU: share (the "
                         "default: the program's fixed rule of the partition index at --gpu-share), live (the free "
                         "device takes each partition; a rerun differs at ~1e-6 of the rms) or plan (from the previous "
                         "run's window tetrahedra per partition, so the GPU gets --gpu-tet-share of them; the same bytes "
                         "on a rerun). Each run's split is logged and kept in gpu_split.json")
-    p.add_argument("--gpu-share", default=EXACT_GPU_SHARE, metavar="S",
-                   help="--gpu-split share: the program's --gpu-share for every run (default %(default)s; 'auto' = the "
-                        "program's own rule). TNG50 ran fastest at 0.3")
+    p.add_argument("--gpu-share", default=None, metavar="S",
+                   help="--gpu-split share: the program's --gpu-share for every run (default %s; 'auto' = the "
+                        "program's own rule). TNG50 ran fastest at 0.3" % EXACT_GPU_SHARE)
     p.add_argument("--gpu-tet-share", type=float, default=EXACT_GPU_TET_SHARE, metavar="F",
                    help="--gpu-split plan: the share of a window's tetrahedra the GPU's partitions should hold (default "
                         "%(default)g; a live run's log gives the machine's own: its GPU partitions' tetrahedra over all)")
@@ -239,7 +267,22 @@ def parse_args(argv=None):
                    help="leave out --ps-vertex-mass (the TNG runs pass it: the tetrahedra's masses from the particles)")
     p.add_argument("--no-caffeinate", action="store_true", help="macOS: let the computer sleep while the run works")
     p.add_argument("--binary", type=Path, default=None, help="the PS-DTFE binary (default the repository's)")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.grid is not None and (args.nu is not None or args.slices is not None):
+        p.error("--grid sets the pixels and the slices: give it instead of --nu and --slices")
+    if args.grid is not None and args.grid < 2:
+        p.error("--grid must be at least 2")
+    if args.favor is None:              # the default, unless a GPU split is asked for by its own options
+        asked = args.gpu_split not in (None, "share") or args.gpu_share not in (None, "0")
+        args.favor = "speed" if asked else FAVOR_DEFAULT
+    if args.favor == "accuracy":
+        if args.gpu_split not in (None, "share") or args.gpu_share not in (None, "0"):
+            p.error("--favor accuracy runs every partition on the CPU: leave out --gpu-split and --gpu-share")
+        args.gpu_split, args.gpu_share = "share", "0"
+    else:
+        args.gpu_split = args.gpu_split or EXACT_GPU_SPLIT
+        args.gpu_share = args.gpu_share or EXACT_GPU_SHARE
+    return args
 
 
 def resolve_inputs(args):
@@ -282,13 +325,24 @@ def geometry(args, box: float) -> dict:
     w0, w1 = args.range if args.range else (0.0, box)
     if not (u1 > u0 and v1 > v0 and w1 > w0):
         sys.exit("an empty --window or --range")
-    if args.nu < 2 or args.slices < 1:
-        sys.exit("--nu must be at least 2 and --slices at least 1")
-    nv = max(2, round(args.nu * (v1 - v0) / (u1 - u0)))
+    nu, slices = grid_size(args, box, u1 - u0, w1 - w0)
+    if nu < 2 or slices < 1:
+        sys.exit("--nu must be at least 2 and --slices at least 1" if getattr(args, "grid", None) is None else
+                 f"--grid {args.grid}: the --window or --range holds less than 2 pixels or 1 slice of that grid")
+    nv = max(2, round(nu * (v1 - v0) / (u1 - u0)))
     return {"axis": args.axis, "u_axis": "xyz"[u], "v_axis": "xyz"[v],
             "u0": u0, "u1": u1, "v0": v0, "v1": v1, "w0": w0, "w1": w1,
-            "nu": int(args.nu), "nv": int(nv), "slices": int(args.slices),
-            "slice_coords": PS.slice_coords(w0, w1, args.slices).tolist()}
+            "nu": int(nu), "nv": int(nv), "slices": int(slices),
+            "slice_coords": PS.slice_coords(w0, w1, slices).tolist()}
+
+
+def grid_size(args, box: float, width: float, depth: float) -> tuple[int, int]:
+    """(pixels across a slice, slices): --grid N's cells of an N^3 grid of the box inside the window and the range
+    (all of them over the whole box), else --nu and --slices (their defaults where not given)."""
+    n = getattr(args, "grid", None)
+    if n is not None:
+        return round(n * width / box), round(n * depth / box)
+    return (args.nu if args.nu is not None else NU_DEFAULT), (args.slices if args.slices is not None else SLICES_DEFAULT)
 
 
 # the sidecar keys that make two stacks the same stack (the rest -- partition, run mode, cache, times -- may differ)
@@ -425,6 +479,8 @@ def main(argv=None) -> int:
           f"{args.axis} {geo['w0']:g}..{geo['w1']:g}, slice spacing {(geo['w1'] - geo['w0']) / ns:.4g}, pixel "
           f"{(geo['u1'] - geo['u0']) / nu:.4g} box units")
     print(f"Method: {'exact cell averages (the pixel x pixel x slice-spacing cell)' if exact else 'point evaluation at pixel centres'}")
+    if exact:
+        print(f"Favor:  {favor_text(args)}")
     print(f"Snapshot: {combined} (z = {head['redshift']:.3f}, {head['particles']:,} particles, box {head['box']:g})")
     print(f"Pixels: {pts_slice:,} per slice, {pts_slice * ns:,} in all")
     print("Disk:   " + ", ".join(f"{n} {_gb(b)}" for n, b in disk.items()) + f"  = {_gb(total)} in {out}"
@@ -743,6 +799,14 @@ def read_window(root: Path, name: str, count: list, geo: dict, full: bool = Fals
     return np.ascontiguousarray(out, dtype=dt)
 
 
+def favor_text(args) -> str:
+    """The exact method's favor, as the plan and the log name it."""
+    if args.favor == "accuracy":
+        return "accuracy (every partition on the CPU, in double: the exact field to the output's rounding)"
+    return (f"speed (GPU split {args.gpu_split}" + (f", share {args.gpu_share}" if args.gpu_split == "share" else "")
+            + "; --favor accuracy keeps the CPU alone)")
+
+
 def run_exact(args, combined, ics, head, geo, fields, out, cache, todo, log, vgrid, voff, k_run) -> int:
     """--method exact: windowed exact grid runs of PS-DTFE, k_run consecutive slices each."""
     binary = (args.binary or Path(__file__).resolve().parents[2] / "PS-DTFE").expanduser().resolve()
@@ -763,6 +827,7 @@ def run_exact(args, combined, ics, head, geo, fields, out, cache, todo, log, vgr
     env.pop("CLICOLOR_FORCE", None)
     if args.cached_partition_gb > 0:        # (an explicit DTFE_CACHED_PARTITION_GB in the environment wins)
         env.setdefault("DTFE_CACHED_PARTITION_GB", f"{args.cached_partition_gb:g}")
+    log(f"Favor: {favor_text(args)}")
     if args.max_concurrent != 1:            # several in flight: park early finishers in RAM, never on the disk
         env.setdefault("DTFE_MERGE_STAGE_GB", f"{EXACT_MERGE_PARK_GB:g}")
         env.setdefault("DTFE_MERGE_SPILL", "0")

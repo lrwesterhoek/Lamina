@@ -380,6 +380,8 @@ class ServerMixin:
         self.status.emit(f"query server ready ({info})")
         if self._same(o, self.current):
             self._carry_zoom(server_started=True)   # a zoom window kept from another output: evaluated here now
+        if self._grid_shown and self._grid_zoom_on():
+            self.show_grid(True)                    # a nested zoom's squares: point values now
 
     def _server_failed_detail(self, full: str):
         """A start that failed: its whole message (the command and the log's last lines) on the state line's
@@ -387,6 +389,8 @@ class ServerMixin:
         self.server_state.setToolTip(full[-3000:])
 
     def _server_failed(self, msg):
+        if not self._server_starting and self._grid_zoom_job_failed("point", msg):    # a nested zoom's square
+            return
         if self._server_starting:
             self._server_starting = False
             self._build_timer.stop()

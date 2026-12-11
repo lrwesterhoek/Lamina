@@ -85,6 +85,7 @@ struct Record
 {
     size_t n = 0;                       // the particle count (the padding is derived from it)
     double averageDensity = 0.;         // exactly the run's mean density (Real bits)
+    double averageDensityExact = -1.;   // the same in double (optional: an older record has none, -1)
     double box[2*NO_DIM] = {};          // the box after the header and the length unit
     double lagBox[2*NO_DIM] = {};       // the bounding box of the initial positions
     double hubble = -1., scaleFactor = -1.;   // the header's, as the reader sets them
@@ -100,6 +101,7 @@ inline void write(User_options const &u, Record const &r)
     text << keyOf( u ) << "values\n";
     text << "N=" << r.n << '\n';
     text << "averageDensity=" << hexReal( r.averageDensity ) << '\n';
+    if ( r.averageDensityExact > 0. ) text << "averageDensityExact=" << hexReal( r.averageDensityExact ) << '\n';
     text << "box=";
     for (int i = 0; i < 2*NO_DIM; ++i) text << hexReal( r.box[i] ) << ( i + 1 < 2*NO_DIM ? "," : "\n" );
     text << "lagBox=";
@@ -158,6 +160,7 @@ inline bool read(User_options const &u, Record &r)
         std::string const name = line.substr( 0, eq ), val = line.substr( eq + 1 );
         if      ( name == "N" )              { r.n = size_t( std::strtoull( val.c_str(), nullptr, 10 ) ); got |= 1; }
         else if ( name == "averageDensity" ) { r.averageDensity = std::strtod( val.c_str(), nullptr ); got |= 2; }
+        else if ( name == "averageDensityExact" ) r.averageDensityExact = std::strtod( val.c_str(), nullptr );
         else if ( name == "box" )            { if ( not parseList( val, r.box, 2*NO_DIM ) ) return false; got |= 4; }
         else if ( name == "lagBox" )         { if ( not parseList( val, r.lagBox, 2*NO_DIM ) ) return false; got |= 8; }
         else if ( name == "hubble" )         { r.hubble = std::strtod( val.c_str(), nullptr ); got |= 16; }

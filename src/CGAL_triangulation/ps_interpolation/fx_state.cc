@@ -29,6 +29,8 @@ struct PSFxState
     // second bound walk runs after a GPU deposit (psFxBoundsFromGpu says when they stand in for the walk's)
     PSFixedBounds gpuBounds;
     bool gpuBoundsValid = false;
+    // the CPU --grid-window deposit's kept list (PSKeptList; null or !want: none), built by the bound walk
+    PSKeptList *kept = nullptr;
     // the face walk ran beside the GPU deposit (the default, PSEarlyFaceWalk) and the device call succeeded:
     // the face words are filled and their units set, so psCpuFixedUnits and the walk after the deposit leave them
     // alone; and that walk's wall time
@@ -193,8 +195,8 @@ struct PSFxState
                 faceSweep::planeAxes( a, u, w );
                 S += ( std::floor( ext[a] / double( gridDx[a] ) ) + 2. ) * ext[u] * ext[w];
             }
-            double const rhoTet = ( V > 0. && double(userOptions.averageDensity) > 0. )
-                                  ? tetMass / ( V * double(userOptions.averageDensity) ) : 0.;
+            double const rhoTet = ( V > 0. && userOptions.rhoBar() > 0. )
+                                  ? tetMass / ( V * userOptions.rhoBar() ) : 0.;
             fb.addFace( vM, S, rhoTet );
         }
 #endif
@@ -243,22 +245,45 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
     auto windowTouched = [&passCtx](Real const (&ep)[NO_DIM+1][NO_DIM]) { return psWindowTouched( passCtx, ep ); };
     auto const outsideWindow = [&](Real const (&ep)[NO_DIM+1][NO_DIM]) { return windowMode && !windowTouched(ep); };
     size_t const BLK = 256;
-    size_t const nBlocks = noTotalCells / BLK + 1;
-    std::vector<PSFixedBounds> part( nBlocks );
+    size_t const nBlocks = passCtx.noTotalCellsFile / BLK + 1;   // (a window-loaded partition: the file's blocks)
+    double const profT0 = PSCpuProfile::on() ? PSCpuProfile::now() : 0.;   // DTFE_CPU_PROFILE: the walk's time
     size_t const nT = size_t( std::max( 1, std::min( psDepositThreads(), int( std::min<size_t>( nBlocks, 1024 ) ) ) ) );
     // the block index: each block's first cell, from one walk over the iterator (the blocks of the static rule: cell
-    // ordinals [256 b, 256 b + 256)); no recruit hook, the team is the nT threads below
+    // ordinals [256 b, 256 b + 256)); no recruit hook, the team is the nT threads below. A window-loaded partition's
+    // cells are a subsequence of the file's: a block holds its cells whose FILE ordinal is in [256 b, 256 b + 256), and the
+    // blocks with none are left out (they add nothing), so every sum is the full load's
     using BoundCellIt = decltype( PS_FINITE_CELLS_BEGIN );
     PSBlockClaim<BoundCellIt> claim;
     claim.blockLen = BLK;
-    claim.blockStart.reserve( nBlocks );
+    claim.blockStart.reserve( passCtx.cellOrd ? noTotalCells / BLK + 1 : nBlocks );
     {
         size_t k = 0;
-        for (auto it = PS_FINITE_CELLS_BEGIN; it != PS_FINITE_CELLS_END; ++it, ++k)
-            if ( k % BLK == 0 ) claim.blockStart.push_back( it );
+        if ( uint64_t const *const ord = passCtx.cellOrd )
+        {
+            uint64_t prev = ~uint64_t(0);
+            for (auto it = PS_FINITE_CELLS_BEGIN; it != PS_FINITE_CELLS_END; ++it, ++k)
+            {
+                uint64_t const b = ord[k] / BLK;
+                if ( b == prev ) continue;
+                if ( k > 0 ) claim.blockEnd.push_back( k );
+                claim.blockStart.push_back( it );
+                prev = b;
+            }
+            if ( k > 0 ) claim.blockEnd.push_back( k );
+        }
+        else
+            for (auto it = PS_FINITE_CELLS_BEGIN; it != PS_FINITE_CELLS_END; ++it, ++k)
+                if ( k % BLK == 0 ) claim.blockStart.push_back( it );
         claim.nCells = k;
     }
+    std::vector<PSFixedBounds> part( std::max( claim.blockStart.size(), size_t(1) ) );
     std::vector<size_t> windowTets( nT, 0 );   // (--grid-window: the tets that reach it, per thread; psWindowTetsTaken)
+    // the kept list (PSKeptList): per thread, its cells with their block (each thread claims rising blocks), merged below in
+    // block order; the cull is the deposit loop's (psEarlyWindowOut, a cell wider than psWindowTouched), and only the cells
+    // that also touch the window add to the bounds, as without the list
+    PSKeptList *const kept = ( fx.kept && fx.kept->want && windowMode ) ? fx.kept : nullptr;
+    struct KeptPart { std::vector< std::pair<size_t, Cell_handle> > cells; size_t nDeg = 0; std::vector<Cell_handle> star; };
+    std::vector<KeptPart> keptPart( kept ? nT : 0 );
     auto boundRun = [&](size_t const th)
     {
         auto it = PS_FINITE_CELLS_BEGIN;
@@ -268,19 +293,33 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
             {
                 Cell_handle cell = it;
                 PSCellGeometry geo;
-                if ( !psFilterCell( cell, userOptions, boxCoordinates, true, NULL, geo, false, outsideWindow ) )
+                if ( kept )
+                {
+                    KeptPart &K = keptPart[th];
+                    PSKeptList const &P = *kept;
+                    if ( !psFilterCell( cell, userOptions, boxCoordinates, true, &K.nDeg, geo, false,
+                                        [&P](Real const (&ep)[NO_DIM+1][NO_DIM])
+                                        { return psEarlyWindowOut( ep, P.boxL, P.dxL, P.nGridL, P.periodic, P.subOriginL,
+                                                                   P.subDimsL ); } ) )
+                        continue;
+                    K.cells.emplace_back( blk, cell );
+#if NO_DIM==3
+                    if ( P.lazyDegrees ) psLazyDegrees( passCtx.dt, userOptions, boxCoordinates, cell, K.star );
+#endif
+                    if ( !psWindowTouched( passCtx, geo.eulerPos ) ) continue;   // kept, but no share of the bounds
+                }
+                else if ( !psFilterCell( cell, userOptions, boxCoordinates, true, NULL, geo, false, outsideWindow ) )
                     continue;
                 ++windowTets[th];
                 double tetMass;
-                if ( psVertexMass ) tetMass = double( Real( psVertexShareMass(cell) ) );
+                if ( psVertexMass ) tetMass = psVertexShareMass(cell);   // (as the CPU deposit: in double)
                 else
                 {
                     double Lag[NO_DIM][NO_DIM];
                     for (int v = 0; v < NO_DIM; ++v)
                         for (int i = 0; i < NO_DIM; ++i)
                             Lag[v][i] = double(cell->vertex(v+1)->point()[i]) - double(cell->vertex(0)->point()[i]);
-                    tetMass = double( Real( double(userOptions.averageDensity) * std::fabs(determinant(Lag))
-                                            / factorial(NO_DIM) ) );
+                    tetMass = userOptions.rhoBar() * std::fabs(determinant(Lag)) / factorial(NO_DIM);
                 }
                 if ( !(tetMass > 0.) ) tetMass = 0.;   // (the deposit clamps a negative mass to 0)
                 fx.tetBound( cell, geo, tetMass, part[blk] );
@@ -295,11 +334,39 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
     }
     PSFixedBounds fb;
     for (PSFixedBounds const &p : part) fb.add( p );   // in block order: thread-count and claim-order independent
+    if ( kept )
+    {   // the list in block order (a block's cells are one thread's, in the cells' order): the same at every thread count
+        size_t n = 0;
+        for (KeptPart const &K : keptPart) n += K.cells.size();
+        std::vector< std::pair<size_t, Cell_handle> > all;
+        all.reserve( n );
+        kept->nDegenerate = 0;
+        for (KeptPart &K : keptPart)
+        {
+            all.insert( all.end(), K.cells.begin(), K.cells.end() );
+            std::vector< std::pair<size_t, Cell_handle> >().swap( K.cells );
+            kept->nDegenerate += K.nDeg;
+        }
+        std::stable_sort( all.begin(), all.end(), [](auto const &a, auto const &b) { return a.first < b.first; } );
+        kept->cells.clear();
+        kept->cells.reserve( n );
+        for (auto const &e : all) kept->cells.push_back( e.second );
+        kept->valid = true;
+        kept->walkSec = PSCpuProfile::now() - profT0;
+    }
     if ( windowMode )
     {
         size_t n = 0;
         for (size_t const k : windowTets) n += k;
         psWindowTetsCount( n );
+    }
+    if ( PSCpuProfile::on() )
+    {
+        size_t n = 0;
+        for (size_t const k : windowTets) n += k;
+        std::fprintf( stderr, "PS-DTFE CPU profile: bound walk %.2f s on %zu thread(s) over %zu tets, %zu kept%s%s\n",
+                      PSCpuProfile::now() - profT0, nT, noTotalCells, n, windowMode ? " (in the window)" : "",
+                      passCtx.cellOrd ? " (window load: the cells within reach)" : "" );
     }
     // DTFE_DEBUG_FX_BOUNDS: the walk's 13 sums exactly (hex), with its team and blocks, one line per walk: the same
     // sums at every thread count (tests/ps_fixed_moments_check.sh F6)

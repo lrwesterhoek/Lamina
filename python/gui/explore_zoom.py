@@ -11,7 +11,7 @@ import time
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import QObject, Signal, Slot
+from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from PySide6.QtWidgets import QMessageBox
 
 import explore as _ex
@@ -90,9 +90,9 @@ class ExactZoomWorker(QObject):
                 Path(req["cache_dir"]).mkdir(parents=True, exist_ok=True)
             env = dict(os.environ)
             env.pop("CLICOLOR_FORCE", None)
-            # the device: the program's pick, pinned (rs.gpu_pin_env(None): DTFE_GPU=auto), so a DTFE_GPU from the
-            # login shell does not decide
-            env.update(rs.gpu_pin_env(None))
+            # the device, pinned so a DTFE_GPU from the login shell does not decide: PS-DTFE's exact zoom on the CPU
+            # (rs.zoom_gpu: the favor's default, Accuracy, DTFE_GPU=0), standard DTFE's the program's pick (auto)
+            env.update(rs.gpu_pin_env(rs.zoom_gpu(req["cmd"])))
             self.proc = subprocess.Popen(req["cmd"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                                          text=True, errors="replace", bufsize=1, env=env)
             if self.cancel_requested:
@@ -335,7 +335,8 @@ class ZoomMixin:
     def _dragged(self, r0: int, c0: int, r1: int, c1: int):
         """A rectangle dragged on the map: evaluate that region through the server on a res x res
         plane of points (inside a zoom: a deeper zoom of the same slice)."""
-        if self._grid_shown:                 # the grid is a picture: no cells under the mouse
+        if self._grid_shown:                 # the grid is a picture: no cells under the mouse; a nested zoom's
+            self._grid_zoom_drag(r0, c0, r1, c1)     # next panel shows the square
             return
         if self._req is not None and self._req.get("pts") and self.zoom_kind.value() != "view":
             self.status.emit("the hi-res slice is already at its own resolution: magnify it ('Magnify (instant)'), "
@@ -509,11 +510,16 @@ class ZoomMixin:
                 "particles": int(n_part), "cache_dir": plan.get("cache_dir"), "split": part is not None,
                 "read_skipped": read_skipped}
 
-    def _confirm_exact(self, est: dict) -> bool:
-        """Ask before a long exact zoom; the estimate and what it is made of."""
-        lines = [f"This exact zoom runs PS-DTFE over the whole snapshot again ({est['particles']:,} particles) "
-                 f"and deposits only into the region.", "",
-                 f"Estimated time: about {_fmt_duration(est['seconds'])}, if the program can work on "
+    def _confirm_exact(self, est: dict, count: int = 1) -> bool:
+        """Ask before a long exact zoom; the estimate and what it is made of. 'count': a nested zoom's squares, one run
+        each (asked once for them all)."""
+        each = " each" if count > 1 else ""
+        head = (f"This nested zoom evaluates {count} squares exactly: PS-DTFE runs over the whole snapshot again "
+                f"({est['particles']:,} particles) once per square, one after the other, and deposits only into it."
+                if count > 1 else f"This exact zoom runs PS-DTFE over the whole snapshot again ({est['particles']:,} "
+                f"particles) and deposits only into the region.")
+        lines = [head, "",
+                 f"Estimated time: about {_fmt_duration(est['seconds'])}{each}, if the program can work on "
                  f"{_ex.EST_CONCURRENCY} partitions at a time (it decides from the free memory: fewer while the "
                  f"query server holds a large snapshot, so then it takes longer).", ""]
         if est["split"]:
@@ -590,6 +596,8 @@ class ZoomMixin:
         self.changed.emit()
 
     def _exact_progress(self, text: str):
+        if self._grid_zoom_progress(text):         # a nested zoom's square: its own line (explore_grid)
+            return
         if self._exact_running and not self._shut:
             self.zoom_state.setText("exact zoom: " + text)
             m = re.search(r"partition (\d+) of (\d+)", text)
@@ -601,8 +609,12 @@ class ZoomMixin:
     def _exact_done(self):
         self._exact_running = False
         self.zoom_cancel_btn.setEnabled(False)
+        if self._gz_queue and self._gz_running is None:     # a nested zoom's squares waited for this run
+            QTimer.singleShot(0, self._gz_next)
 
     def _exact_failed(self, msg: str):
+        if self._grid_zoom_job_failed("exact", msg):     # a nested zoom's square, not the map's zoom
+            return
         self._zoom_pending = False
         self._end_zoom_progress()
         self._exact_done()
@@ -617,6 +629,9 @@ class ZoomMixin:
             self.changed.emit()
 
     def _zoomed(self, req: dict, f):
+        if req.get("grid_zoom") is not None:            # a nested zoom's square (explore_grid), not the map's zoom
+            self._grid_zoom_evaluated(req, f)
+            return
         if req.get("exact") and not req.get("memo"):    # from memory: no run ended (one may be going for another output)
             self._exact_done()
         if not req.get("memo"):
@@ -647,12 +662,15 @@ class ZoomMixin:
         self.index.blockSignals(False)
         self._render_zoom()
 
-    def _zoom_plane(self, name: str, component: str):
+    def _zoom_plane(self, name: str, component: str, f=None, z: dict | None = None):
         """The zoomed field as a (res, res) plane in the slice's own layout (rows = first remaining
         axis), or None when the point evaluation has no such field. A 2D output's fields are already
-        the plane (no slice axis to drop), its vectors have two components."""
-        f, axis = self._zoom_fields, self._zoom["axis"]
-        if self._zoom["output"].dim == 2:
+        the plane (no slice axis to drop), its vectors have two components. 'f' and 'z': another evaluation and its
+        request than the map's zoom (a nested zoom's square)."""
+        f = self._zoom_fields if f is None else f
+        z = self._zoom if z is None else z
+        axis = z["axis"]
+        if z["output"].dim == 2:
             sq = lambda a: np.asarray(a, dtype=np.float64)
         else:
             sq = lambda a: np.squeeze(np.asarray(a, dtype=np.float64), axis=axis)
@@ -662,7 +680,7 @@ class ZoomMixin:
             return None if f.streams is None else sq(f.streams)
         if name == "scalar":                    # an exact zoom of a run with a scalar dataset; the server has none
             sc = getattr(f, "scalar", None)     # (in the map's units: OutputSet.velocity_factor, a^a_scaling)
-            return None if sc is None else sq(sc) * self._zoom["output"].velocity_factor("scalar")
+            return None if sc is None else sq(sc) * z["output"].velocity_factor("scalar")
         if name == "caustic" and f.caustic is not None:
             return sq(((np.asarray(f.caustic) & 3) == 3).astype(np.float64))
         if name == "caustic_class" and f.caustic is not None:

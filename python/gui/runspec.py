@@ -166,6 +166,40 @@ QUALITY_TEXT_PS_FAST_SAMPLES = "Sampled at the Advanced count per cell axis: a s
 # each choice's tooltip on the run tabs (no timing number)
 QUALITY_TIP = {"exact": "Slower, exact: the default",
                "fast": "Quicker, less correct: for a first look"}
+# PS-DTFE's Exact deposit in 3D (single precision, the Device on Automatic) favors speed or accuracy (the run tabs' row
+# under Quality): Speed shares a run split into partitions between the CPU and the GPU at FAVOR_GPU_SHARE (the GPU's
+# float32 clip; an unsplit run goes to the GPU the program picks); Accuracy keeps the deposit on the CPU (in double: the
+# exact field to the float32 output's rounding, the same bytes on every computer). Accuracy is the default: since the
+# CPU's cell volumes come from the faces in projection (exact_proj.h, Dec 2026) the CPU alone is also the quicker one,
+# measured on the 2048^2 x 32-slice TNG windows: 65 / 94 / 133 s against Speed's 82 / 105 / 185 s (TNG100 / 300 / 50).
+# Speed's cells move by ~3e-5 rms (a few by 1-3%), below anything an analysis sees (density PDF bins within 0.1 sigma,
+# P(k) within 3e-6, void fractions within 1e-6, stream and caustic counts within 1e-5).
+FAVORS = ("speed", "accuracy")
+FAVOR_DEFAULT = "accuracy"
+FAVOR_NAME = {"speed": "Speed", "accuracy": "Accuracy"}
+FAVOR_TIP = {"speed": "The CPU and the GPU together: the GPU deposits some partitions in float32 (cells ~3e-5 rms\n"
+                      "off Accuracy); since the Dec 2026 CPU deposit, slower than Accuracy on the TNG windows",
+             "accuracy": "The CPU alone, in double precision: the exact field up to the output's rounding,\n"
+                         "the same bytes on every computer, and the quicker one on the TNG windows (the default)"}
+FAVOR_TEXT = {"speed": "The CPU and the GPU share the deposit: cells within ~3e-5 of Accuracy.",
+              "accuracy": "The CPU alone, in double: exact up to the output's rounding, and the quicker one."}
+FAVOR_GPU_SHARE = "0.4"              # Speed's --gpu-share: the fastest split on the 2048^3 TNG windows and the 1024^3 box
+
+
+def favor_applies(spec, deposit: str | None = None) -> bool:
+    """Does the job's favor decide its device? PS-DTFE's Exact deposit in 3D at single precision (the double build
+    keeps one device), on a GPU build of the program, with no extra options naming the device; the Advanced Device
+    row, when it is passed, decides instead (apply_advanced)."""
+    if deposit is None:
+        deposit = quality_mode(getattr(spec, "quality", QUALITY_DEFAULT)).deposit
+    return (getattr(spec, "estimator", "ps") == "ps" and getattr(spec, "dim", 3) != 2 and deposit == "exact"
+            and job_precision(spec) == "single" and gpu_built("ps", "single", 3) and not extra_device_flags(spec))
+
+
+def job_favor(spec) -> str:
+    """A job's favor (FAVORS); an unknown value reads as the default."""
+    f = getattr(spec, "favor", FAVOR_DEFAULT)
+    return f if f in FAVORS else FAVOR_DEFAULT
 
 
 @dataclass(frozen=True)
@@ -188,6 +222,8 @@ class QualityMode:
                                     # (the machine use's share: only performance mixes), "1" (every partition on
                                     # the GPU: a Device GPU override) or "mixed" (both devices in every machine use:
                                     # Device CPU + GPU); set by apply_advanced only where it applies, else "auto"
+                                    # (or the Speed favor's share, FAVOR_GPU_SHARE)
+    favor: str = ""                 # the job's favor (FAVORS) where it decided the device (apply_advanced), else ""
 
 
 def quality_mode(quality: str) -> QualityMode:
@@ -359,6 +395,13 @@ def apply_advanced(mode: QualityMode, spec) -> QualityMode:
         if (device is not False and mode.deposit == "exact" and getattr(spec, "estimator", "ps") == "ps"
                 and getattr(spec, "dim", 3) != 2):
             passed["gpu_share"] = DEVICE_MIXED if device == DEVICE_MIXED else "1"
+    elif favor_applies(spec, mode.deposit):     # the Device on Automatic: the favor decides (Accuracy the CPU)
+        favor = job_favor(spec)
+        passed["favor"] = favor
+        if favor == "accuracy":
+            passed["gpu"] = False
+        else:
+            passed["gpu_share"] = FAVOR_GPU_SHARE
     return replace(mode, **passed) if passed else mode
 
 
@@ -371,7 +414,16 @@ def job_mixes(spec, m: QualityMode | None = None, reported: str = "") -> bool:
     if not (getattr(spec, "estimator", "ps") == "ps" and getattr(spec, "dim", 3) != 2 and on_gpu
             and m.deposit == "exact" and job_precision(spec) == "single" and not extra_device_flags(spec)):
         return False
-    return m.gpu_share == DEVICE_MIXED or (m.gpu_share == "auto" and spec.run_mode == "performance")
+    return (m.gpu_share == DEVICE_MIXED or (m.gpu_share == "auto" and spec.run_mode == "performance")
+            or _share_mixes(m.gpu_share))
+
+
+def _share_mixes(share: str) -> bool:
+    """A numeric --gpu-share strictly between 0 and 1 (the Speed favor's): both devices take partitions."""
+    try:
+        return 0.0 < float(share) < 1.0
+    except ValueError:
+        return False
 
 
 def _passed(spec, key: str, automatic):
@@ -566,10 +618,14 @@ def runs_on_text(spec, checks: dict | None = None) -> str:
     if not job_gpu_built(spec):
         return "Runs on: the CPU (this build has no GPU)"
     m = spec.mode()
+    if m.favor == "accuracy":           # the favor, not an override (apply_advanced)
+        return "Runs on: the CPU (Accuracy)"
     if m.gpu is not None:               # a Device override the job passes (apply_advanced)
         device = "CPU" if not m.gpu else "CPU and the GPU together" if job_mixes(spec, m) else "GPU"
         return f"Runs on: the {device} (set in Advanced)"
     named, reported = extra_device_flags(spec), reported_device(spec, checks)
+    if m.favor == "speed" and reported != "cpu":
+        return "Runs on: the CPU and the GPU together (Speed)"
     share = ", with their GPU share" if "--gpu-share" in named else ""
     if reported == "gpu":
         return f"Runs on: the GPU (as the memory check reported{share})"
@@ -590,8 +646,12 @@ def runs_on_tip(spec, checks: dict | None = None) -> str:
     """The 'Runs on' line's tooltip where the job mixes the two devices (job_mixes: a Device CPU + GPU, or PS-DTFE's
     Exact in performance on the GPU, on Automatic the GPU the program reported in 'checks'), when the program does;
     '' elsewhere (the line says it all), and for the 2D programs and a build without the GPU."""
-    return RUNS_ON_MIXED_TIP if job_gpu_built(spec) and job_mixes(
-        spec, reported=reported_device(spec, checks)) else ""
+    if not job_gpu_built(spec):
+        return ""
+    reported = reported_device(spec, checks)
+    if spec.mode().favor == "speed" and reported != "cpu":     # (the line: 'the CPU and the GPU together (Speed)')
+        return RUNS_ON_MIXED_TIP
+    return RUNS_ON_MIXED_TIP if job_mixes(spec, reported=reported) else ""
 
 
 @dataclass
@@ -601,6 +661,7 @@ class RunSpec:
     snapshots: list[int] = field(default_factory=list)
     estimator: str = "ps"            # "ps" (run_ps_dtfe.sh) | "dtfe" (run_dtfe.sh)
     quality: str = QUALITY_DEFAULT   # "exact" | "fast" (QUALITIES): what it implies is quality_mode's (mode())
+    favor: str = FAVOR_DEFAULT       # "speed" | "accuracy" (FAVORS): PS-DTFE Exact's devices (favor_applies)
     grid: int = 512
     fields: list[str] = field(default_factory=lambda: list(PS_DEFAULT_FIELDS))
     run_mode: str = "balanced"       # DTFE_RUN_MODE, the machine use (RUN_MODES): how hard the run may lean on the
@@ -622,6 +683,7 @@ class RunSpec:
     def __post_init__(self):
         if not self.quality:
             self.quality = QUALITY_DEFAULT
+        self.favor = job_favor(self)
         self.advanced = clean_advanced(self.advanced, type(self))
 
     def mode(self) -> QualityMode:
@@ -955,6 +1017,14 @@ def gpu_pin_env(gpu: bool | None) -> dict[str, str]:
     None (Automatic: the program picks its device), '1' for the GPU, '0' for the CPU. Pinned, never left unset:
     install_gui_app.sh imports every DTFE_* from the login shell, and a DTFE_GPU there must not decide."""
     return {"DTFE_GPU": "auto" if gpu is None else "1" if gpu else "0"}
+
+
+def zoom_gpu(cmd) -> bool | None:
+    """The device an exact zoom's run is pinned to (gpu_pin_env, from the command it runs): PS-DTFE's exact cell
+    averages on the favor's default device (FAVOR_DEFAULT: Accuracy's CPU, since the Dec 2026 CPU deposit the quicker
+    one, a TNG100 512^2 zoom 7.5 s against 11.1 s with the GPU), standard DTFE's the program's pick (None)."""
+    exe = Path(str(cmd[0])).name if cmd else ""
+    return False if exe.startswith("PS-DTFE") and FAVOR_DEFAULT == "accuracy" else None
 
 
 def ps_run_env(spec) -> dict[str, str]:
@@ -1589,6 +1659,9 @@ def job_summary(kind: str, spec) -> str:
     mode = "" if mode == "balanced" else f", {mode}"
     quality = (f", {QUALITY_NAME.get(getattr(spec, 'quality', ''), QUALITY_NAME[QUALITY_DEFAULT])}"
                if kind in ("custom", "grids", "pipeline") else "")
+    favor = spec.mode().favor if quality else ""
+    if favor:
+        quality += f" ({FAVOR_NAME[favor]})"
     if kind == "custom":
         est = "PS-DTFE" if spec.estimator == "ps" else "DTFE"
         cells = "²" if getattr(spec, "dim", 3) == 2 else "³"

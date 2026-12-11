@@ -34,7 +34,7 @@ from explore_canvas import ColorBar, ImageCanvas, contour_paths, stroke_layer  #
 from explore_flow import FlowMixin, FlowWorker  # noqa: E402,F401  (re-exported)
 from explore_grid import (GridMixin, grid_differences, grid_dpi, grid_figure, grid_items,  # noqa: E402,F401
                           grid_suptitle, grid_tile_circles, grid_tile_contours, grid_tile_marks, grid_tiles,
-                          grid_unit, panel_label)
+                          grid_unit, grid_zoom_links, panel_label)
 from explore_save import SaveMixin  # noqa: E402
 from explore_server import ServerMixin, ServerWorker  # noqa: E402,F401  (re-exported)
 import explore_voids as XV  # noqa: E402  (the void smoothing box, the search's time)
@@ -125,6 +125,24 @@ GRID_MERGE_TIP = ("The panels touch, with shared axes and their colour bars in o
                   "labels on the outer edges only, each panel carries a small label with what differs between them; "
                   "one bar when every panel shows the same field, one per field otherwise. Possible only when every "
                   "panel comes from a box of the same size; 'one colour range per field' is implied.")
+GRID_ZOOM_TIP = ("Nested zoom: the first panel shows the whole slice and every next panel a square of the panel before "
+                 "it, magnified, with the square drawn on that panel and lines from it to the panel that shows it. "
+                 "Drag a square on a panel to choose what the next one shows (a square not chosen yet is the middle "
+                 "third); the squares after it move along. The panels run around the grid: the first row left to "
+                 "right, the next one right to left (2 × 2: clockwise from the top left), so each sits beside the one "
+                 "it magnifies. Ticking it puts the map in every panel; a row of the table then sets another field, "
+                 "component or output at that step, and another field or redshift on the map changes every panel "
+                 "that showed the map. A panel shows its own grid's cells (at least 4 across): the deeper the zoom, "
+                 "the coarser it looks (or evaluate the squares again: below). Save figure… draws the squares and "
+                 "lines too, each panel with its own axes.")
+GRID_ZOOM_KIND_TIP = ("What a zoomed panel shows of its square. Magnify: the panel's own grid (or hi-res slice) cells, "
+                      "instant. Point values: the query server evaluates the square again, point by point, at the "
+                      "resolution beside (start the server for that output on the Zoom & streams tab). Exact cell "
+                      "averages: the program runs again on the square, one slice cell thick, every cell its exact "
+                      "average. Each square is evaluated once per output, every field at once, one square after "
+                      "the other; a panel shows its square magnified until its evaluation arrives. Evaluations are "
+                      "kept in memory (the same square again: at once); a long exact run is asked about first, once "
+                      "for all the squares. Cancel stops the exact run going and the squares after it.")
 # the Output menus' first step is a simulation, or one of these two groups (no simulation has a space
 # in its name): the custom-snapshot runs, and the grid files opened by hand with the … button
 GROUP_CUSTOM = "custom snapshots"
@@ -306,6 +324,7 @@ class SliceWorker(QObject):
             circles, dashed, clips = grid_tile_circles(req, items)
             marks, mark_clips = grid_tile_marks(req, items)     # the centres of the voids drawn as ellipsoids
             segs, colours, shared = grid_tile_contours(req, items) if req.get("contours") else ([], [], None)
+            links = grid_zoom_links(req, items)         # the nested zoom's squares and lines (None without it)
             paths = contour_paths(segs, colours) if segs else None
             size = req.get("contour_layer")             # stroked here at the size the canvas shows the grid
             layer = (tuple(size), paths, stroke_layer(paths, size)) \
@@ -317,7 +336,7 @@ class SliceWorker(QObject):
                                  "contours": paths, "contour_layer": layer,
                                  "counts": [int(np.size(it["lines"]["levels"])) for it in items
                                             if it is not None and it.get("lines")] if req.get("contours") else None,
-                                 "lines": shared if bar is not None else None,
+                                 "lines": shared if bar is not None else None, "links": links,
                                  "title": grid_suptitle(req, items)})
         except Exception as e:
             self.grid_failed.emit(failure_text(e))
@@ -600,6 +619,27 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self._grid_busy = False                 # a tile request is with the worker; only the latest is served
         self._grid_pending = None
         self._grid_type_pref: dict = {}         # row -> (prefix, estimator) the user chose; a rebuild's fallback never replaces it
+        # the nested zoom: step -> the square dragged on the panel before it (fractions of that panel, explore_grid's
+        # 'rel'), for the slice axis kept with them; what the shown grid's tiles are (grid_zoom_links) for a drag
+        self._grid_zoom_rel: dict = {}
+        self._grid_zoom_axis = None
+        self._grid_zoom_shown: dict | None = None
+        # the squares evaluated again (point values or exact cell averages): the one running ({'key', 'kind', ...}),
+        # the ones waiting, the keys that failed or were declined (not asked again until the squares change), the
+        # outputs whose long exact runs were agreed to
+        self._gz_running: dict | None = None
+        self._gz_queue: list = []
+        self._gz_skip: set = set()
+        self._gz_agreed: set = set()
+        self._gz_note = ""
+        self._gz_armed = False                  # exact runs: the next request's may start (a drag, Evaluate, ...)
+        self._gz_allowed: set = set()           # ... the keys that request asked for
+        from collections import OrderedDict
+        self._gz_store: OrderedDict = OrderedDict()     # key -> (request, fields, bytes): the squares' evaluations
+        self._gz_current: set = set()           # ... the keys of the squares shown (never dropped)
+        self._gz_ran: set = set()               # ... every key evaluated once (again only on a request)
+        self._gz_batch: dict | None = None      # the squares asked for together: how many done, their times
+        self._gz_whys: dict = {}                # why squares are shown magnified (explore_grid._gz_why), counted
         # the slice kept across the outputs and redshifts of one simulation: the first
         # menu's entry it belongs to, the output last shown (its box, for the custom runs and opened files), the axis,
         # the place along it as a fraction of the box (the user's own, not re-read off a coarser grid on the way) and
@@ -989,7 +1029,9 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         tip_auto(self.grid_table, "One row per panel, in reading order: the simulation, its snapshot by redshift, "
                                    "which of that snapshot's outputs (DTFE, PS-DTFE, another prefix), the field and "
                                    "the component. A row without a simulation leaves that panel blank. A row keeps "
-                                   "its output type across redshifts when the snapshot has it.")
+                                   "its output type across redshifts when the snapshot has it. With the nested zoom, "
+                                   "the rows are its steps: the first the whole slice, each next one a square of the "
+                                   "one before (the panels then run around the grid).")
         v.addWidget(self.grid_table)
         frow = QHBoxLayout()
         self.grid_fill_z = QPushButton("This field across redshifts")
@@ -1038,6 +1080,62 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         orow.addWidget(self.grid_merge)
         orow.addStretch(1)
         v.addLayout(orow)
+        zrow = QHBoxLayout()
+        self.grid_zoom = QCheckBox("nested zoom: drag a square on a panel, the next one shows it")
+        tip_auto(self.grid_zoom, GRID_ZOOM_TIP)
+        self.grid_zoom.toggled.connect(self._grid_zoom_toggled)
+        zrow.addWidget(self.grid_zoom)
+        self.grid_zoom_reset = QPushButton("Reset the squares")
+        self.grid_zoom_reset.setToolTip("Every square back to the middle third of the panel before it")
+        self.grid_zoom_reset.setEnabled(False)
+        self.grid_zoom_reset.clicked.connect(self.grid_zoom_clear)
+        zrow.addWidget(self.grid_zoom_reset)
+        zrow.addStretch(1)
+        v.addLayout(zrow)
+        erow = QHBoxLayout()
+        erow.addWidget(QLabel("squares"))
+        self.grid_zoom_kind = QComboBox()
+        for key, text in (("view", "Magnify (the grid's cells)"), ("point", ZOOM_POINT_TEXT),
+                          ("exact", ZOOM_EXACT_TEXT)):
+            self.grid_zoom_kind.addItem(text, key)
+        tip_auto(self.grid_zoom_kind, GRID_ZOOM_KIND_TIP)
+        self.grid_zoom_kind.currentIndexChanged.connect(self._grid_zoom_kind_changed)
+        erow.addWidget(self.grid_zoom_kind)
+        self.grid_zoom_res = QSpinBox(minimum=64, maximum=4096, value=512, singleStep=64)
+        self.grid_zoom_res.setSuffix(" per side")
+        self.grid_zoom_res.setToolTip("Points along each side of an evaluated square (exact cell averages: cells)")
+        self.grid_zoom_res.editingFinished.connect(self._grid_zoom_kind_changed)
+        erow.addWidget(self.grid_zoom_res)
+        erow.addStretch(1)
+        v.addLayout(erow)
+        erow = QHBoxLayout()                    # (a row of their own: the pane's width)
+        self.grid_zoom_run = QPushButton("Evaluate")
+        tip_auto(self.grid_zoom_run, "Evaluate the squares not evaluated yet. Exact runs start only on a request: "
+                                     "choosing them, a drag, Reset, this button; stepping the slice or the "
+                                     "redshift shows the squares magnified and starts none.")
+        self.grid_zoom_run.clicked.connect(self.grid_zoom_evaluate)
+        erow.addWidget(self.grid_zoom_run)
+        self.grid_zoom_cancel = QPushButton("Cancel")
+        self.grid_zoom_cancel.setToolTip("Stop the exact run going and the squares waiting after it")
+        self.grid_zoom_cancel.clicked.connect(self.grid_zoom_cancel_runs)
+        erow.addWidget(self.grid_zoom_cancel)
+        # the square being evaluated: its progress (the run's partitions; the time its estimate gives until they
+        # show), and under it which panel, how long it has run, about how long it still takes and the ones after it
+        self.grid_zoom_bar = QProgressBar()
+        self.grid_zoom_bar.setRange(0, 1000)
+        self.grid_zoom_bar.setTextVisible(False)
+        self.grid_zoom_bar.setVisible(False)
+        erow.addWidget(self.grid_zoom_bar, 1)
+        v.addLayout(erow)
+        for w in (self.grid_zoom_kind, self.grid_zoom_res, self.grid_zoom_run, self.grid_zoom_cancel):
+            w.setEnabled(False)
+        self.grid_zoom_time = QLabel("")
+        self.grid_zoom_time.setStyleSheet("color: gray")
+        self.grid_zoom_time.setVisible(False)
+        v.addWidget(self.grid_zoom_time)
+        self._gz_text = ""                      # why squares are magnified, the last outcome: the tooltips, the status
+        self._gz_tick = QTimer(self, interval=500)      # the bar and the times while a square is evaluated
+        self._gz_tick.timeout.connect(self._gz_tick_update)
         self.grid_state = QLabel("")
         self.grid_state.setWordWrap(True)
         self.grid_state.setStyleSheet("color: gray")
@@ -1766,6 +1864,10 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
                 self._set_position(req)
                 self._grid_update_merge()
                 self._grid_refresh_soon()
+                return
+            if self._grid_zoom_follow(prev, req):   # the nested zoom: its panels of the map follow it
+                self._req = req
+                self._set_position(req)
                 return
             self._leave_grid()                  # another field or output: the map
             req = self.request()                # ... with the comparison, which the grid left out

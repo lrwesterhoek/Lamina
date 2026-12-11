@@ -80,13 +80,35 @@ def field_grid(names_labels, columns: int = 3, changed=None) -> tuple[QGridLayou
     return grid, checks
 
 
+# the usual grid sizes, one click each on the run tabs' Grid row (the combo beside them takes any other)
+GRID_PRESETS = (512, 1024, 2048, 4096)
+
+
 def grid_row(parent, changed, cells: str = "³ cells") -> tuple:
-    """The 'Grid' row of a run tab: the grid's cells per axis and their unit. Returns (row layout, grid combo, the
-    unit's label)."""
+    """The 'Grid' row of a run tab: one button per usual size (GRID_PRESETS, the one in the combo shown pressed), then
+    the grid's cells per axis (any size, typed or picked) and their unit. Returns (row layout, grid combo, the unit's
+    label); the buttons are the combo's 'presets'."""
     row = QHBoxLayout()
     combo = _grid_combo(parent)
+    buttons = []
+    for n in GRID_PRESETS:
+        b = QToolButton()
+        b.setText(str(n))
+        b.setCheckable(True)
+        b.setToolTip(f"A {n}-cell grid per axis")
+        b.clicked.connect(lambda _on=False, n=n: (combo.setCurrentText(str(n)), b_sync(combo.currentText())))
+        row.addWidget(b)
+        buttons.append(b)
+
+    def b_sync(text: str):
+        for n, b in zip(GRID_PRESETS, buttons):
+            b.setChecked(text.strip() == str(n))
+    combo.currentTextChanged.connect(b_sync)
     combo.currentTextChanged.connect(changed)
+    combo.presets = buttons
+    b_sync(combo.currentText())
     label = QLabel(cells)
+    row.addSpacing(8)
     row.addWidget(combo)
     row.addWidget(label)
     row.addStretch(1)
@@ -465,7 +487,7 @@ def _checked(lst: QListWidget) -> list:
 def _grid_combo(parent) -> QComboBox:
     c = QComboBox()
     c.setEditable(True)
-    c.addItems(["128", "256", "512", "1024"])
+    c.addItems(["128", "256", "512", "1024", "2048", "4096"])
     c.setValidator(QIntValidator(8, 4096, parent))
     return c
 

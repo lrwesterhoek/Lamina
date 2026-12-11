@@ -29,6 +29,7 @@ static void psCloudNormalization(DTFE_State &state, User_options &userOptions)
             if ( vLag > 0. )
             {
                 state.options.averageDensity = Real( totalMass / vLag );
+                state.options.averageDensityExact = totalMass / vLag;
                 MESSAGE::Message msg( userOptions.verboseLevel );
                 msg << MESSAGE::cBold() << "PS-DTFE (non-periodic):" << MESSAGE::cReset()
                     << " density normalized to the Lagrangian cloud density N*m/V_lagBox = "
@@ -97,6 +98,7 @@ static void psLagrangianPeriodicSetup(DTFE_State &state, User_options &userOptio
             PSGlobals::Record rec;
             rec.n = state.particles.size();
             rec.averageDensity = double( state.options.averageDensity );
+            rec.averageDensityExact = state.options.averageDensityExact;
             for (int i = 0; i < 2*NO_DIM; ++i)
             {
                 rec.box[i] = double( state.options.boxCoordinates.coords[i] );

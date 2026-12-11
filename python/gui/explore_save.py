@@ -13,8 +13,10 @@ from PySide6.QtWidgets import QApplication, QDialog, QFileDialog
 
 import contours as CT
 import explore as _ex
+import explore_stack as XS
 import figsave as FS
 import grids as G
+from explore_grid import grid_gap
 
 # ---------------------------------------------------------------- the file name a save offers
 # One piece per thing that tells a picture from another, joined by '_': simulation, field, redshift, the output's
@@ -170,7 +172,8 @@ def grid_stem(req: dict) -> str:
             f"{axes[at[0]]}{_num(at[1])}Mpc" if boxed else f"{axes[axis]}-cell{int(req['index'])}"
         place = [f"{axes[rest[0]]}{axes[rest[1]]}-plane", where]
     lines = req.get("contours") and any(not CT.why_not(p["field"], p.get("cmap", "")) for p in panels)
-    return _join([sim, field, when, prefix, grid, f"figure-grid-{int(req['rows'])}x{int(req['cols'])}", *place,
+    kind = "nested-zoom" if req.get("zoom") else "figure-grid"
+    return _join([sim, field, when, prefix, grid, f"{kind}-{int(req['rows'])}x{int(req['cols'])}", *place,
                   smooth_piece(req), shared("log" if p["log"] else "lin" for p in panels),
                   "contours" if lines else ""])
 
@@ -213,8 +216,9 @@ class SaveMixin:
             ctx["voids"] = bool(c.circles or c.dashed or c.marks)
             ctx["auto_title"] = self._grid_title
             if req is not None and panels:
-                T = max(p["output"].n for p in panels)
-                gap = 0 if req["merged"] else 6
+                T = max(max(XS.open_stack(p["hires"]["data"]).nu, XS.open_stack(p["hires"]["data"]).nv)
+                        if p.get("hires") else p["output"].n for p in panels)
+                gap = grid_gap(req, T)
                 ctx["pixels"] = (req["cols"] * T + gap * (req["cols"] - 1), req["rows"] * T + gap * (req["rows"] - 1))
         elif self._req is not None and self._plane is not None:
             o = self._req["output"]

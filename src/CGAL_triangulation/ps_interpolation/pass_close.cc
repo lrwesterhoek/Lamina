@@ -151,7 +151,7 @@ static inline void psMassAuditLine(PSPassCtx const &passCtx, bool const massAudi
     if ( massAudit )
     {   // (g) the pass's grid in mass units, before and after the rho/rho_bar conversion; the line (ps_mass_audit.h)
         double const gridPost = !field.density ? -1.
-                              : gridSum() * double(cellVolume) * double(userOptions.averageDensity);
+                              : gridSum() * double(cellVolume) * userOptions.rhoBar();
         auto rel = [](double x, double ref) { return ref != 0. ? x / ref - 1. : 0.; };
         std::ostringstream s;
         s << std::setprecision(12) << "PS mass audit: partition ";

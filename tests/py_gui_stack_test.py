@@ -583,6 +583,115 @@ def scrolling(qa, x, view, e):
         E.AHEAD.clear()
 
 
+def grid_on_stack(data: Path, exact: Path):
+    """The figure grid and its nested zoom on the map's hi-res slice stack: the panels of the map's output read the
+    stack's plane at the map's stack cell (the zoom's steps cropped from it at the stack's resolution), the other
+    panels and an unwritten slice the grid's; the slice controls' stack cell is turned into the grid's for them."""
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError as e:
+        print(f"SKIP (grid on a stack): PySide6 is not importable ({e})")
+        return
+    import explore as E
+    import explore_grid as XG
+    import explore_stack as XS
+    import runspec as rs
+    print("figure grid on a stack")
+    qa = QApplication.instance() or QApplication([])
+    view = E.ExploreView()
+    x = E.ExploreControls(view, lambda: str(data), lambda: [], ic_roots_fn=lambda: [str(TMP / "scratch")])
+    view.resize(900, 800)
+    real_procs = rs.dtfe_processes
+    rs.dtfe_processes = lambda max_age=2.0: {"runs": [], "servers": []}
+    e = XS.PREFIX + str(exact)
+    idle = lambda: x._grid_shown and not x._grid_busy and x._grid_pending is None    # noqa: E731
+    try:
+        x.refresh_outputs()
+        wait_for(qa, lambda: not x._busy and x.current is not None and x._plane is not None, 30)
+        x.field.setCurrentIndex(x.field.findData("density"))
+        x.axis.setCurrentIndex(1)                       # y-planes: cuts across the z-slices, 128 cells along y
+        wait_for(qa, lambda: not x._busy and x._req is not None and x._req["axis"] == 1 and x._req["field"] == "density", 30)
+        x.pts_combo.setCurrentIndex(x.pts_combo.findData(e))
+        x.index.setValue(100)                           # y cell 100 of the stack's 128 (beyond the grid's 64)
+        ok = wait_for(qa, lambda: not x._busy and x._req is not None and x._req.get("stack_index") == 100
+                      and x._plane is not None, 30)
+        x.grid_set_layout(2, 2)
+        x.grid_zoom.setChecked(True)
+        ok = ok and wait_for(qa, lambda: idle() and view.canvas.links is not None, 30)
+        req = x.grid_request()
+        items = XG.grid_items(req)
+        want, sd, _f = XS.plane(e, 100, "density", "value", axis=1)
+        st = {it["zoom_step"]: it for it in items if it is not None}
+        c1 = st[1]["cells"]
+        check("a y-cut of the stack beyond the grid's cells: the nested zoom shows (no failure), every panel on the "
+              "stack's plane, the zoom's squares cropped from it at the stack's resolution",
+              ok and x._grid_shown and req["index"] == 50 and all(p["hires"] == {"data": e, "k": 100}
+                                                                   for p in req["panels"])
+              and st[0]["plane"].shape == want.shape and np.allclose(st[0]["plane"], want, equal_nan=True)
+              and np.allclose(st[1]["plane"], want[c1[0]:c1[1], c1[2]:c1[3]], equal_nan=True)
+              and "on the hi-res slice (128×128 exact stack)" in x.grid_state.text(),
+              f"{ok} {x._grid_shown} {req['index']} {want.shape} {st[0]['plane'].shape} {x.grid_state.text()!r}")
+        check("... its extent is the stack's (the box, Mpc), the title's position the stack cell's",
+              st[0]["ext"] == [0.0, 64.0, 0.0, 64.0] and abs(req["position_at"][1] - XS.position(e, 100, 1)) < 1e-9,
+              f"{st[0]['ext']} {req['position_at']}")
+        # a z-plane past the written slices: the grid's slice instead, the grid stays
+        x.axis.setCurrentIndex(2)
+        wait_for(qa, lambda: not x._busy and x.index.maximum() == 31, 30)
+        x.index.setValue(25)                            # slice 26 of 32: not written (20 are)
+        ok = wait_for(qa, lambda: idle() and x.grid_request()["panels"][0]["hires"]["k"] == 25, 30)
+        items = XG.grid_items(x.grid_request())
+        check("an unwritten stack slice: the panels fall back to the grid's slice, the grid stays shown",
+              ok and x._grid_shown and all("hires" not in it for it in items if it is not None)
+              and items[0]["plane"].shape == (64, 64), f"{ok} {x._grid_shown}")
+        x.index.setValue(10)
+        ok = wait_for(qa, lambda: idle() and x.grid_request()["panels"][0]["hires"]["k"] == 10, 30)
+        items = XG.grid_items(x.grid_request())
+        st = {it["zoom_step"]: it for it in items if it is not None}
+        check("a written z-slice: the stack's 128 x 128 plane (density 11 + the ramp), its steps cropped from it",
+              ok and st[0]["plane"].shape == (128, 128) and abs(float(st[0]["plane"][0, 0]) - 11.0) < 1e-6,
+              f"{st[0]['plane'].shape} {st[0]['plane'][0, 0]}")
+        # the squares as point values: asked for on the stack slice's own plane (its position, not the grid cell's)
+        sent = []
+        x._to_zoom.disconnect(x._server.zoom)
+        x._to_zoom.connect(sent.append)
+        x._server_running, x._server_output = True, x.current
+        try:
+            x.grid_zoom_kind.setCurrentIndex(x.grid_zoom_kind.findData("point"))
+            ok = wait_for(qa, lambda: idle() and len(sent) == 1, 30)
+            r = sent[0] if sent else {}
+            at = float(XS.position(e, 10, 2))
+            check("point values on the stack's slice: the square asked for at the stack plane's position (z = "
+                  f"{at:.2f}), not the grid cell's centre", ok and abs(float(r["coords"][2][0]) - at) < 1e-9
+                  and r["index"] == x.grid_request()["index"] and r["grid_zoom"][0] == ("at", round(at, 9)),
+                  f"{r.get('coords') and r['coords'][2]} {at}")
+        finally:
+            x._to_zoom.disconnect(sent.append)
+            x._to_zoom.connect(x._server.zoom)
+            x._server_running, x._server_output = False, None
+            x.grid_zoom_kind.setCurrentIndex(x.grid_zoom_kind.findData("view"))
+            wait_for(qa, idle, 30)
+        # the plain figure grid too: the map's own output on the stack, another field the stack lacks on the grid
+        x.grid_zoom.setChecked(False)
+        x.grid_set_row(3, x.current, "velocity", "x")
+        ok = wait_for(qa, lambda: idle() and view.canvas.links is None and x.grid_row(3)[1] == "velocity", 30)
+        req = x.grid_request()
+        flags = [bool(p and p.get("hires")) for p in req["panels"]]
+        shrunk = XG._shrink(np.arange(256 * 256, dtype=np.float32).reshape(256, 256), 64, "density")
+        check("the plain figure grid: every panel of the map's output on the stack (another field it holds, the "
+              "velocity's x component, too); a plane four times the tile shown as its 4 x 4 block means",
+              ok and flags == [True, True, True, True] and shrunk.shape == (64, 64)
+              and abs(float(shrunk[0, 0]) - float(np.arange(256 * 256).reshape(256, 256)[:4, :4].mean())) < 1e-3,
+              f"{flags} {shrunk.shape}")
+        x.pts_combo.setCurrentIndex(0)
+        ok = wait_for(qa, lambda: idle() and not any(p and p.get("hires") for p in x.grid_request()["panels"]), 30)
+        check("hi-res slice off: every panel on the grid again", ok and x._grid_shown)
+        x.show_grid(False)
+        wait_for(qa, lambda: not x._busy and not x._grid_shown, 30)
+    finally:
+        rs.dtfe_processes = real_procs
+        x.shutdown()
+
+
 def main():
     try:
         data = TMP / "data"
@@ -592,6 +701,7 @@ def main():
         point = make_stack(snapdir, "pointeval_stack_z64x16", None, 64, 16, 16, ("density", "streams", "caustic"))
         pure(snapdir, exact, point)
         gui(data, exact, point)
+        grid_on_stack(data, exact)
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
     print(f"\nRESULT: {len(PASS)} passed, {len(FAIL)} failed")

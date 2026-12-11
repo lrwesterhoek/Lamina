@@ -76,6 +76,7 @@ class SpecsMixin:
         # Grids
         (self.ps_radio if s.estimator == "ps" else self.dtfe_radio).setChecked(True)
         self.quality_pair.set_value(self._known_quality(s.quality))
+        self.favor_pair.set_value(rs.job_favor(s))
         self.grid_combo.setCurrentText(str(s.grid))
         for name, cb in self.field_checks.items():
             cb.setChecked(name in s.fields)
@@ -102,6 +103,7 @@ class SpecsMixin:
         for name, cb in self.p_fields.items():
             cb.setChecked(name in p.fields)
         self.p_quality.set_value(self._known_quality(p.quality))
+        self.p_favor.set_value(rs.job_favor(p))
         self.p_ca.setChecked(p.caustics)
         self.p_cu.setChecked(p.caustic_cusps)
         self.p_so.setChecked(p.start_over)
@@ -137,6 +139,7 @@ class SpecsMixin:
         self.o_scalar.setText(c.scalar_dataset)
         self.o_grid.setCurrentText(str(c.grid))
         self.o_quality.set_value(self._known_quality(c.quality))
+        self.o_favor.set_value(rs.job_favor(c))
         self.o_ca.setChecked(c.caustics)
         self.o_cu.setChecked(c.caustic_cusps)
         self.o_points.setText(c.sample_points)
@@ -190,6 +193,7 @@ class SpecsMixin:
         # Grids
         s.estimator = "ps" if self.ps_radio.isChecked() else "dtfe"
         s.quality = self.quality_pair.value()
+        s.favor = self.favor_pair.value()
         s.grid = _int(self.grid_combo.currentText())
         s.fields = [n for n, _ in rs.PS_FIELDS if self.field_checks[n].isChecked()]
         s.caustics = self.ca_check.isChecked()
@@ -216,6 +220,7 @@ class SpecsMixin:
         p.grid = _int(self.p_grid.currentText())
         p.fields = [n for n, _ in rs.PS_FIELDS if self.p_fields[n].isChecked()]
         p.quality = self.p_quality.value()
+        p.favor = self.p_favor.value()
         p.caustics = self.p_ca.isChecked()
         p.caustic_cusps = self.p_cu.isChecked() and self.p_ca.isChecked()
         p.start_over = self.p_so.isChecked()
@@ -253,6 +258,7 @@ class SpecsMixin:
         c.scalar_dataset = self.o_scalar.text().strip()
         c.grid = _int(self.o_grid.currentText())
         c.quality = self.o_quality.value()
+        c.favor = self.o_favor.value()
         c.vertex_mass = self.o_init_pos.value() == "perturbed"
         c.caustics = self.o_ca.isChecked()
         c.caustic_cusps = self.o_cu.isChecked() and self.o_ca.isChecked()

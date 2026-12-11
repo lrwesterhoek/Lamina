@@ -72,6 +72,13 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
     {
         userOptions.averageDensity = averageDensity( *particlePointer, userOptions );
         userOptions.psAverageDensityFromParticles = true;
+        {   // the same mean in double (User_options::rhoBar)
+            double totalMass = 0., volume = 1.;
+            for (auto &q : *particlePointer) totalMass += double( q.weight() );
+            for (int d = 0; d < NO_DIM; ++d)
+                volume *= double( userOptions.boxCoordinates.coords[2*d+1] ) - double( userOptions.boxCoordinates.coords[2*d] );
+            userOptions.averageDensityExact = volume > 0. && totalMass > 0. ? totalMass / volume : -1.;
+        }
     }
 #ifndef PHASE_SPACE
     runUnitsSetup( userOptions, *particlePointer );

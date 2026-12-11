@@ -112,7 +112,15 @@ bool buildTessellation(vector<Particle_data> *p,
     if ( not userOptions.tessellationCacheDir.empty() )
     {
         t.start();
-        tessellationLoaded = TessellationCache::tryLoad( dt, userOptions );
+        // a --grid-window deposit may load only the cells within reach of its window (TessellationCache::windowLoadWanted
+        // says when; not for point evaluation, and only where the partition's occupancy map is written already: a map
+        // made from part of the cells would be wrong, so a partition without one loads in full and writes it)
+#ifdef PHASE_SPACE
+        bool const windowAllowed = not psPointEvalActive() and psOccupancyMapPresent( userOptions );
+#else
+        bool const windowAllowed = false;
+#endif
+        tessellationLoaded = TessellationCache::tryLoad( dt, userOptions, windowAllowed );
         if ( tessellationLoaded )
         {
             printComputationTime( &t, &userOptions, "tessellation load (--tessellation-cache hit)" );
@@ -120,6 +128,17 @@ bool buildTessellation(vector<Particle_data> *p,
             message << "Reused the cached tessellation (" << dt.number_of_vertices()
                     << " vertices, read with " << TessellationCache::chunkCodecName()
                     << "): triangulation and vertex-density passes skipped.\n" << MESSAGE::Flush;
+#if NO_DIM == 3
+            if ( auto const w = TessellationCache::windowLoaded( dt ) )
+            {
+                char pct[32];
+                std::snprintf( pct, sizeof pct, "%.1f%%",
+                               100. * double( w->nCellsLoaded - 1 ) / double( std::max<uint64_t>( 1, w->cellsInFile ) ) );
+                message << "\t window load: " << w->nCellsLoaded - 1 << " of the " << w->cellsInFile
+                        << " cells are within reach of the window (" << pct << "); the others were not built.\n"
+                        << MESSAGE::Flush;
+            }
+#endif
             // only NOW are the particles redundant -- on a miss they are the triangulation's input
             vector<Particle_data>().swap(*p);
             // (PS-DTFE: the file holds the canonical vertex order -- the save below follows psVertexOrderPass)
@@ -388,6 +407,9 @@ void DTFE_interpolation(vector<Particle_data> *p,
     userOptions.psMayClearDT = true;
 #endif
     DTFE_interpolation( p, samples, userOptions, uQuantities, aQuantities, dt );
+#if NO_DIM == 3
+    TessellationCache::forgetWindowLoad( dt );   // (dt goes with this scope)
+#endif
 }
 
 
@@ -414,6 +436,9 @@ void psInterpolatePrebuilt(std::shared_ptr<void> &tessellation, vector<Sample_po
     userOptions.psTessellationPrebuilt = true;
     DTFE_interpolation( &none, samples, userOptions, uQuantities, aQuantities, dt );
     userOptions.psTessellationPrebuilt = false;
+#if NO_DIM == 3
+    TessellationCache::forgetWindowLoad( dt );   // (dt goes with the handle)
+#endif
     tessellation.reset();
 }
 #endif

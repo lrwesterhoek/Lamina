@@ -86,9 +86,19 @@ void pipesInit(Ctx& c, Pipes& p)
     auto const t0 = std::chrono::steady_clock::now();
     std::string const src = std::string("#define PS_FX_WORDS 0\n") + PS_DEPOSIT_MSL;
     NS::Error* nsErr = nullptr;
+    // DTFE_METAL_FAST_MATH=0: compile the kernels without Metal's fast math (IEEE division, square root and sums in the
+    // written order, denormals kept), a test of the float32 deposit's accuracy; 1 or unset: the compiler's default (fast)
+    bool const fastMath = Env::integer("DTFE_METAL_FAST_MATH", 1) != 0;
+    MTL::CompileOptions* opts = nullptr;
+    if (!fastMath)
+    {
+        opts = MTL::CompileOptions::alloc()->init();
+        opts->setFastMathEnabled(false);
+        fprintf(stderr, "PS-DTFE Metal: kernels compiled without fast math (DTFE_METAL_FAST_MATH=0)\n");
+    }
     MTL::Library* lib = c.dev->newLibrary(
-        NS::String::string(src.c_str(), NS::UTF8StringEncoding),
-        (MTL::CompileOptions*)nullptr, &nsErr);
+        NS::String::string(src.c_str(), NS::UTF8StringEncoding), opts, &nsErr);
+    if (opts) opts->release();
     if (!lib)
     {
         p.err = std::string("kernel compile failed: ")

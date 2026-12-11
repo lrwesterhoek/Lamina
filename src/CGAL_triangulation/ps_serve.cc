@@ -1388,6 +1388,12 @@ bool psTessellationCached(User_options const &opts)
     return not opts.tessellationCacheDir.empty() and TessellationCache::headerMatches( opts );
 }
 
+bool psOccupancyMapPresent(User_options const &opts)
+{
+    std::vector<uint64_t> occ;
+    return psReadOccupancyMap( opts, occ ) >= 0;
+}
+
 // A batch partition run with '--tessellation-cache' leaves the partition's occupancy map beside its cached tessellation when
 // none is there yet, so a later --grid-window run skips the partitions that never reach its window and a composite server
 // registers the partition without loading it. One pass of the cell filter, paid once.
@@ -1396,6 +1402,7 @@ void psWriteOccupancyIfMissing(DT &dt, User_options &partOpts)
 #ifdef PHASE_SPACE
     using namespace psPointEvalDetail;
     if ( partOpts.tessellationCacheDir.empty() or not partOpts.psUseSubgrid ) return;
+    if ( TessellationCache::windowLoaded( dt ) ) return;                // only the window's cells: no map from them
     if ( not TessellationCache::headerMatches( partOpts ) ) return;    // not cached: no map either
     ServePart P;
     P.opts = partOpts;

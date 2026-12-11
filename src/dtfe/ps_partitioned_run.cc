@@ -40,7 +40,7 @@ static void psNormalizeMoments(DTFE_State &state, Quantities *uQuantities, Quant
             if ( T.passes == 0 or den.empty() ) continue;
             double sum = 0.;
             for (Real const v : den) sum += double(v);
-            double const merged = sum * double(cellVolume) * double(state.options.averageDensity);
+            double const merged = sum * double(cellVolume) * state.options.rhoBar();
             auto rel = [](double x, double ref) { return ref != 0. ? x / ref - 1. : 0.; };
             std::fprintf( stderr, "PS mass audit: run (%s pass, %zu partition passes): input %.12g, sum (a) owned %.12g, "
                           "sum (b) tets %.12g, sum (c) deg0 %.12g, sum (d) dropped %.12g, sum (g) grids %.12g (post %.12g), "

@@ -128,6 +128,33 @@ static inline bool psSpanTouches(long lo, long hi, long n, bool periodic, long s
             if (A[i][0] < B[j][1] && B[j][0] < A[i][1]) return true;
     return false;
 }
+// The deposit loop's early --grid-window cull (DTFE_EARLY_WINDOW_REJECT, psFilterCell's earlyReject): true when the wrapped span,
+// formed in Real as the loop's iMin/iMax block and widened by one cell on each side, misses the sub-box on some axis. The widening
+// keeps it inside the loop's own window test and markFlipped's double bbox: a tet it drops deposits and marks nothing there.
+static inline bool psEarlyWindowOut(Real const (&ep)[NO_DIM+1][NO_DIM], Real const *boxL, Real const *dxL, size_t const *nGridL,
+                                    bool const periodic, size_t const *subOriginL, size_t const *subDimsL)
+{
+    for (int d = 0; d < NO_DIM; ++d)
+    {
+        Real eMin = ep[0][d], eMax = ep[0][d];
+        for (int v = 1; v <= NO_DIM; ++v)
+        {
+            if (ep[v][d] < eMin) eMin = ep[v][d];
+            if (ep[v][d] > eMax) eMax = ep[v][d];
+        }
+        long const lo = long(floor((eMin - boxL[2*d]) / dxL[d])) - 1;
+        long const hi = long(floor((eMax - boxL[2*d]) / dxL[d])) + 2;
+        if ( !psSpanTouches(lo, hi, long(nGridL[d]), periodic, long(subOriginL[d]), long(subDimsL[d])) ) return true;
+    }
+    return false;
+}
+// runs f at the end of its scope while 'on' (the deposit loop's deferred flipped-cell walk: every 'continue' of a tet)
+template <class F> struct PSScopeExit
+{
+    F f;
+    bool on;
+    ~PSScopeExit() { if ( on ) f(); }
+};
 // a cell index that marks "counted for the tet's normalization, outside the window: not deposited"
 static size_t const PS_NOT_IN_WINDOW = size_t(-1);
 // the GPU per-tet record (psFillTetRecord), and the fixed-point mass unit and the shares' guard (psMassFixedScale,
@@ -158,7 +185,11 @@ static size_t const PS_NOT_IN_WINDOW = size_t(-1);
 // Vendored C library; r3d.h carries its own extern "C" guard. 3D only.
 #include "../../third_party/r3d/r3d.h"
 #include "exact_sweep.h"    // the per-slab/column clipping of the exact deposit
+#include "exact_proj.h"     // the volume-only exact deposit's cell volumes from the faces in projection
+#include "ps_cpu_profile.h"  // DTFE_CPU_PROFILE, DTFE_EARLY_WINDOW_REJECT
 #endif
+
+#include "tessellation_cache.h"   // windowLoaded: a --grid-window partition loaded with only the cells within reach
 
 #include "ps_interpolation/tet_tests.cc"      // TetBoxSAT, psDepositThreads, the beyond-grid count
 #include "ps_interpolation/pass_context.cc"   // the cell-loop macros, the pass contexts, the per-tetrahedron tests
@@ -238,8 +269,17 @@ void interpolateGrid_phaseSpace(DT &dt,
     // arrays (an upper bound when the pass does not run).
     size_t psKeptCells = noTotalCells;
     bool const windowMode = userOptions.psWindowOn;   // --grid-window: the sub-box is a window of the full grid
+    // a window-loaded partition (TessellationCache::readTriangulationWindow): only the cells within reach of the window are
+    // here; the file's cell ordinals keep the blocks of the full load (PSPassCtx::cellOrd). Its record lives to the pass's end.
+    std::shared_ptr<TessellationCache::WindowLoad const> windowLoad;
+#if NO_DIM==3
+    windowLoad = TessellationCache::windowLoaded( dt );
+    if ( windowLoad && windowLoad->ord.size() != noTotalCells ) windowLoad.reset();   // (not this structure's: as a full load)
+#endif
+    size_t const noTotalCellsFile = windowLoad ? size_t( windowLoad->finiteInFile ) : noTotalCells;
+    uint64_t const *const cellOrd = windowLoad ? windowLoad->ord.data() : nullptr;
     PSPassCtx const passCtx{ dt, userOptions, quantities, field, message, boxCoordinates, nGrid, dx, nSub, noTotalCells,
-                             windowMode, subOrigin, subDims };
+                             windowMode, subOrigin, subDims, noTotalCellsFile, cellOrd };
     psSubgridBox( passCtx, psKeptCells );
     size_t subTotal = 1; for (int d = 0; d < NO_DIM; ++d) subTotal *= subDims[d];
     if ( Env::flag( "DTFE_AUTO_TUNE_DEBUG" ) )   // the sub-grid the planner's span estimate books
@@ -286,6 +326,26 @@ void interpolateGrid_phaseSpace(DT &dt,
 #if defined(PS_GPU) && NO_DIM==3
     degreesLazy = psVertexMass && windowMode && userOptions.psUseMetal;
 #endif
+    // The CPU --grid-window deposit's kept list (PSKeptList, DTFE_KEPT_LIST=0: off): the bound walk keeps the cells the loop
+    // deposits from and computes their vertex degrees, so the loop visits only them and no full degree pass runs. Only where
+    // the loop culls with psEarlyWindowOut (earlyRejectL below) and its team sums order-free: not under the mass audit, the
+    // halo release (their tallies count every tet) or the cusp stencil (one thread).
+    PSKeptList keptList;
+    keptList.want = NO_DIM == 3 && windowMode && !PSMassAudit::on() && !( userOptions.psHaloRelease > Real(0.) )
+                    && !userOptions.psCausticCusps && PSCpuProfile::earlyWindowReject()
+                    && Env::integer( "DTFE_KEPT_LIST", 1 ) != 0;
+    if ( keptList.want )
+    {
+        keptList.periodic = userOptions.periodic;
+        for (int d = 0; d < NO_DIM; ++d)
+        {
+            keptList.boxL[2*d] = boxCoordinates[2*d]; keptList.boxL[2*d+1] = boxCoordinates[2*d+1];
+            keptList.dxL[d] = dx[d]; keptList.nGridL[d] = nGrid[d];
+            keptList.subOriginL[d] = subOrigin[d]; keptList.subDimsL[d] = subDims[d];
+        }
+        if ( psVertexMass ) degreesLazy = true;   // (the walk computes them: keptList.lazyDegrees below)
+    }
+    keptList.lazyDegrees = keptList.want && degreesLazy;
     if ( degreesLazy )
     {
         for (DT::Finite_vertices_iterator vit = dt.finite_vertices_begin(); vit != dt.finite_vertices_end(); ++vit)
@@ -482,7 +542,7 @@ void interpolateGrid_phaseSpace(DT &dt,
     psGpuExtractAndDeposit( gpuCtx, audit, lap, gridSum );
 #endif // PS_GPU
     psDebugDegreesCheck( passCtx, degreesLazy, metalDeposited );
-    if ( degreesLazy && not metalDeposited )
+    if ( degreesLazy && not metalDeposited && !keptList.lazyDegrees )
     {   // the CPU loop deposits every cell: it needs every degree
         fullDegreePass();
         degreesLazy = false;
@@ -502,8 +562,19 @@ void interpolateGrid_phaseSpace(DT &dt,
     }
 #endif // PS_GPU
 
+    if ( !metalDeposited ) fx.kept = &keptList;   // (the bound walk below builds it)
     psCpuFixedUnits( passCtx, gridsCtx, metalDeposited, fx, psVertexMass );
+    fx.kept = nullptr;
     psDebugFxBoundsCheck( passCtx, fx, metalDeposited, psVertexMass );
+    if ( degreesLazy && !metalDeposited )
+    {
+        if ( !keptList.valid )
+        {   // no bound walk ran (no fixed-point grid asked for its bounds): the full pass, as without the list
+            fullDegreePass();
+            degreesLazy = false;
+        }
+        else psDebugDegreesCheck( passCtx, degreesLazy, true );   // (DTFE_DEBUG_DEGREES: the walk's lazy degrees)
+    }
 
     // The per-cell scatter. The CPU deposit runs on nDepThreads threads (capped by the memory of their private accumulators):
     // thread t takes every T-th block of 256 cells into its own copies, summed in thread order (deterministic for a given thread
@@ -529,10 +600,12 @@ void interpolateGrid_phaseSpace(DT &dt,
         std::vector<size_t> insideFlat;
         std::vector<Real>   insideRel;
         std::vector<double> exMom, exW;
+        std::vector<int> flipPieces, flipZ;   // DTFE_FLIP_NEAR: a folded tet's pieces (raw cells), the columns' z ranges
         size_t nDegenerateInverse = 0, nReleased = 0;
         // DTFE_MASS_AUDIT=1: the mass of the tets this thread deposits (once per tet) and of the shares it writes
         double auditTets = 0., auditShares = 0.;
         size_t auditNTets = 0;
+        PSCpuProfile::Acc prof;   // DTFE_CPU_PROFILE (ps_cpu_profile.h)
     };
     // bytes of one private copy of every Real accumulator (grids standing in as shared fixed-point words are EMPTY): the
     // default single build copies NOTHING; only float sums (the double build, a grid without a unit) cost a copy per thread.
@@ -572,6 +645,7 @@ void interpolateGrid_phaseSpace(DT &dt,
     size_t const DEP_BLOCK = 256;
     using PSCellIt = decltype( PS_FINITE_CELLS_BEGIN );
     PSBlockClaim<PSCellIt> *blockClaim = nullptr;   // the dynamic team's block counter, while it deposits
+    PSBlockClaim<Cell_handle const*> *keptClaim = nullptr;   // ... or its chunks of the kept list (PSKeptList)
     auto depositLoop = [&](DepositThread &TH, size_t th, size_t nT, bool deferred, int const slab)
     {
         Quantities *quantities = TH.q;
@@ -632,6 +706,23 @@ void interpolateGrid_phaseSpace(DT &dt,
         // and scalar means (velBar), the second moments for the dispersion
         int const exMomOrderL = fVDispL ? 2 : ( needVelValuesL || fScalL ) ? 1 : 0;
         bool const auditL = massAudit;
+        // DTFE_CPU_PROFILE=1 (ps_cpu_profile.h): this thread's counts and 1-in-8 timed stages
+        PSCpuProfile::Acc *const profL = PSCpuProfile::on() ? &TH.prof : nullptr;
+        unsigned long profK = 0;
+        double const profT0 = profL ? PSCpuProfile::now() : 0.;
+        double const cellVolDL = [&]{ double v = 1.; for (int d = 0; d < NO_DIM; ++d) v *= double(dx[d]); return v; }();
+        // DTFE_FLIP_TABLE: a folded tet's pieces carry a 4th int for psMarkFlippedNear, 1 where the piece holds more than
+        // 1e-9 of its cell (an overlap far above any rounding: the cell is flagged without the separating-axis test)
+        bool const flipTableL = PSCpuProfile::flipTable();
+        double const flipSolidVolL = 1e-9 * cellVolDL;
+        // --grid-window: a tetrahedron whose wrapped span misses the sub-box by more than a cell is dropped before its edge
+        // matrix, inverse, mass and caustic analysis (psEarlyWindowOut; DTFE_EARLY_WINDOW_REJECT=0: after them, as before).
+        // Only the dropped-tet counts (degenerate, released) and the mass audit would see fewer tets: off under the audit
+        // and --ps-halo-release (whose count of released tets stays the partition's).
+        bool const earlyRejectL = windowModeL && !auditL && !( psHaloRelease > 0. ) && PSCpuProfile::earlyWindowReject();
+        bool const flipNearL = NO_DIM == 3 && psExact && PSCpuProfile::flipNear();
+        std::vector<int> &flipPieces = TH.flipPieces;
+        std::vector<int> &flipZ = TH.flipZ;
         // the fixed-point mass grid (null: the float density) and how this thread adds to it: atomically when
         // the copy mode's threads share it, plainly when this thread owns its cells (one thread, or a slab); its
         // handle (psFxAdd: the unit, the cap and this thread's carry list)
@@ -648,6 +739,12 @@ void interpolateGrid_phaseSpace(DT &dt,
         PSFxSink fxSinkL[PS_FX_CPU_N];
         for (int g = 0; g < PS_FX_CPU_N; ++g) { fxSinkL[g] = fxg[g].sink( th ); fxWL[g] = fxSinkL[g].w; }
         bool const dwOffL = massFxOn;
+        // DTFE_SHARE_PREFETCH (default 1): the exact deposit's pieces prefetch their grid words (addPiece)
+        bool const sharePrefetchL = Env::integer( "DTFE_SHARE_PREFETCH", 1 ) != 0;
+        // DTFE_EXACT_PROJ (default 1): the exact deposit's cell volumes and moments from the faces in projection (exact_proj.h)
+        bool const projVolL = NO_DIM == 3 && PSCpuProfile::projVolumes();
+        int64_t const *const massPfL = ( fDenL && massFxL ) ? massSinkL.w : nullptr;
+        int64_t const *const svPfL = fxSinkL[PS_FX_SV].w;
         auto fxAddL = [&](int const g, size_t const at, Real const v)
         { psFxAdd( fxSinkL[g], at, double(v), g, massFxAtomicL ); };
         // --face-gradient: the face sums' words (null: off), shared by every thread like the moments' (psDepositFaces).
@@ -658,7 +755,7 @@ void interpolateGrid_phaseSpace(DT &dt,
         PSFxSink const faceNL = faceHereL ? fx.faceN.sink( th ) : PSFxSink();
         PSFxSink const facePL = faceHereL ? fx.faceP.sink( th ) : PSFxSink();
         int64_t *const faceSWL = faceSL.w;
-        double const avgDensityL = double( userOptions.averageDensity );
+        double const avgDensityL = userOptions.rhoBar();   // rho_bar in double (User_options::rhoBar)
         (void)faceSL; (void)faceNL; (void)facePL; (void)faceSWL; (void)avgDensityL;
         // slab mode (slab >= 0): this slab's tetrahedra, in the loop's order, and the local x planes it
         // owns -- every write below skips the cells of other planes
@@ -669,9 +766,12 @@ void interpolateGrid_phaseSpace(DT &dt,
         for (int d = 1; d < NO_DIM; ++d) planeL *= subDims[d];
         size_t slabK = 0, curOrd = 0;
         size_t idx = 0, cellOrdCounter = 0, nextDeferred = 0;
+        uint64_t const *const fileOrdL = passCtx.cellOrd;   // (null: the cells' own ordinals)
         auto itC = PS_FINITE_CELLS_BEGIN;
         auto const itEnd = PS_FINITE_CELLS_END;
         PSBlockClaim<PSCellIt> *const claimL = deferred ? nullptr : blockClaim;   // the dynamic team: claimed blocks
+        PSBlockClaim<Cell_handle const*> *const keptClaimL = deferred ? nullptr : keptClaim;   // ... of the kept list
+        Cell_handle const *keptIt = nullptr;
         size_t inBlockL = 0;                                                       // cells left in the claimed block
         for (;;)
         {
@@ -681,6 +781,13 @@ void interpolateGrid_phaseSpace(DT &dt,
                 if ( slabK == slabList->size() ) break;
                 curOrd = (*slabList)[slabK++];
                 cell = slabTets[curOrd];
+            }
+            else if ( keptClaimL )
+            {
+                if ( inBlockL == 0 && !keptClaimL->claim( th, keptIt, inBlockL ) ) break;   // every chunk taken
+                cell = *keptIt;
+                ++keptIt;
+                --inBlockL;
             }
             else if ( claimL )
             {
@@ -701,8 +808,8 @@ void interpolateGrid_phaseSpace(DT &dt,
                     if ( size_t(deferredOrd[nextDeferred]) != cellOrd ) continue;
                     ++nextDeferred;
                 }
-                else if ( ( (idx++ / DEP_BLOCK) % nT ) != th )
-                    continue;
+                else if ( ( ( ( fileOrdL ? size_t( fileOrdL[idx++] ) : idx++ ) / DEP_BLOCK ) % nT ) != th )
+                    continue;   // (a window-loaded partition: the block of the cell's file ordinal, as the full load's)
             }
         do {
 
@@ -710,12 +817,29 @@ void interpolateGrid_phaseSpace(DT &dt,
             // ownership, hull handling, minimum-image wrap, degeneracy + zero-inverse checks.
             PSCellGeometry geo;
             size_t degenerateHere = 0;
-            if ( !psFilterCell(cell, userOptions, boxCoordinates, true, &degenerateHere, geo) )
+            PSCpuProfile::Guard profG( ( profL && ( profK++ & PSCpuProfile::SAMPLE_MASK ) == 0 ) ? profL : nullptr );
+            if ( profL ) ++profL->n[PSCpuProfile::WALKED];
+            bool earlyOut = false;
+            bool const keptTet = earlyRejectL
+                ? psFilterCell(cell, userOptions, boxCoordinates, true, &degenerateHere, geo, false,
+                               [&](Real const (&ep)[NO_DIM+1][NO_DIM])
+                               { return earlyOut = psEarlyWindowOut( ep, boxL, dxL, nGridL, periodicL, subOriginL, subDimsL ); })
+                : psFilterCell(cell, userOptions, boxCoordinates, true, &degenerateHere, geo);
+            if ( !keptTet )
             {
+                if ( profL && earlyOut ) ++profL->n[PSCpuProfile::EARLY_OUT];
                 if ( !slabList || int(slabFirst[curOrd]) == slab ) nDegenerateInverse += degenerateHere;   // once per tet
                 continue;
             }
-            if ( !metalDeposited ) markFlipped(geo, flippedFlag, slabLoL, slabHiL, countAtomicL);   // (GPU-deferred tets: the host loop marked them)
+            if ( profL ) ++profL->n[PSCpuProfile::KEPT];
+            profG.mark( PSCpuProfile::MASS );
+            // a folded tet's flipped cells (GPU-deferred tets: the host loop marked them). DTFE_FLIP_NEAR: one the exact
+            // deposit clips tests only the cells near its pieces, after the clip (psMarkFlippedNear); any tet that leaves
+            // before (no piece, released, outside the window or grid) still walks its whole hull, at its end (flipPending)
+            bool const flipLater = !metalDeposited && flipNearL && geo.cellDet < 0.;
+            auto flipFull = [&]() { markFlipped(geo, flippedFlag, slabLoL, slabHiL, countAtomicL); };
+            PSScopeExit<decltype(flipFull)> flipPending{ flipFull, flipLater };
+            if ( !metalDeposited && !flipLater ) flipFull();
             Real (&eulerPos)[NO_DIM+1][NO_DIM] = geo.eulerPos;
             Real (&posMatInv)[NO_DIM][NO_DIM] = geo.posMatInv;
 
@@ -724,6 +848,7 @@ void interpolateGrid_phaseSpace(DT &dt,
             // than point-sample rho = m / V_eul, which at a caustic (V_eul -> 0) either misses the thin simplex or splats a huge
             // value over a whole cell. Depositing m is exact at any nSubL.
             Real tetMass;
+            double tetMassD;   // the same in double: the exact deposit's shares (a float mass rounds all equal-mass tets alike)
             double absDetLag;
             // --ps-caustics: the tetrahedron's caustic bits (collapse multiplicity, umbilic indicator), computed HERE where both
             // edge matrices exist (J = Ax * Lag^-1 is constant inside the tet) and OR-ed into every cell it deposits into.
@@ -736,14 +861,18 @@ void interpolateGrid_phaseSpace(DT &dt,
                 // absDetLag always computed: the --ps-halo-release classification stays geometric
                 // (V_lag/V_eul) so kept/released sets are identical under either mass convention
                 absDetLag = std::fabs(determinant(Lag));
-                tetMass = psVertexMassL ? Real( psVertexShareMass(cell) )
-                                       : Real( double(userOptions.averageDensity) * absDetLag / factorial(NO_DIM) );  // = rho_bar * V_lag
-                if (tetMass < Real(0.)) tetMass = Real(0.);
+                tetMassD = psVertexMassL ? psVertexShareMass(cell)
+                                         : avgDensityL * absDetLag / factorial(NO_DIM);  // = rho_bar * V_lag
+                if (tetMassD < 0.) tetMassD = 0.;
+                tetMass = Real( tetMassD );
                 if ( fixedShareTestNanEvery() && fixedShareTestNan( double(cell->vertex(0)->point()[0]), double(cell->vertex(0)->point()[1]),
                                                                     double(cell->vertex(0)->point()[NO_DIM-1]) ) )
-                    tetMass = std::numeric_limits<Real>::quiet_NaN();   // DTFE_TEST_NAN_SHARE (ps_deposit_params.h)
+                {   // DTFE_TEST_NAN_SHARE (ps_deposit_params.h)
+                    tetMass = std::numeric_limits<Real>::quiet_NaN();
+                    tetMassD = std::numeric_limits<double>::quiet_NaN();
+                }
                 if ( auditL && ( !slabList || int(slabFirst[curOrd]) == slab ) )   // once per tet
-                { TH.auditTets += double(tetMass); ++TH.auditNTets; }
+                { TH.auditTets += tetMassD; ++TH.auditNTets; }
                 if ( psCausticsL )
                 {
                     PSCausticClass::TetDeformation const self = PSCausticClass::analyzeTet( geo.Ax, Lag );
@@ -865,6 +994,7 @@ void interpolateGrid_phaseSpace(DT &dt,
             // single-cell deposit with the centroid-evaluated velocity.
             bool const released = psHaloRelease > 0. && absDetLag > psHaloRelease * geo.cellAbsDet;
             if (released && (!slabList || int(slabFirst[curOrd]) == slab)) ++nReleased;   // once per tet
+            profG.mark( PSCpuProfile::SPAN );
 
             // Eulerian bounding box of this cell (from the wrapped positions). psLoopSpanReaches repeats this block's
             // span, "outsideGrid" and window test for psFaceWalk, and psOwnsUpperBoundarySection its face-only case:
@@ -938,6 +1068,7 @@ void interpolateGrid_phaseSpace(DT &dt,
             }
             if (released)
                 for (int d = 0; d < NO_DIM; ++d) iMax[d] = iMin[d];   // zero-trip PASS 1 -> centroid fallback
+            if ( profL ) ++profL->n[PSCpuProfile::SPAN_REACH];
 
             // (density is deposited as the per-tetrahedron mass tetMass computed above; no per-vertex
             //  density gradient is needed for the scatter.)
@@ -976,6 +1107,12 @@ void interpolateGrid_phaseSpace(DT &dt,
                 // the moments of a piece: [1, x.., then the second moments a <= b row by row] --
                 // 10 in 3D (r3d's order-2 layout), 6 in 2D (ps_clip2d.h)
                 static int const NMOM = 1 + NO_DIM + NO_DIM*(NO_DIM+1)/2;
+                // the moments a piece keeps (exMom's stride): only those of the order the fields read (3D: 1, 4 or 10)
+    #if NO_DIM==3
+                int const nMomL = exMomOrderL == 0 ? 1 : exMomOrderL == 1 ? 4 : NMOM;
+    #else
+                int const nMomL = NMOM;
+    #endif
     #if NO_DIM==3
                 r3d_rvec3 tv[NO_DIM+1];
                 for (int v = 0; v <= NO_DIM; ++v)
@@ -988,7 +1125,7 @@ void interpolateGrid_phaseSpace(DT &dt,
                     r3d_rvec3 const tmp = tv[1]; tv[1] = tv[2]; tv[2] = tmp;
                 }
                 r3d_poly tetPoly;
-                r3d_init_tet(&tetPoly, tv);
+                if ( !projVolL ) r3d_init_tet(&tetPoly, tv);
     #else
                 // 2D: the triangle in the vertex-0 frame, counter-clockwise (a folded one swapped)
                 double tri2[NO_DIM+1][NO_DIM];
@@ -1014,6 +1151,15 @@ void interpolateGrid_phaseSpace(DT &dt,
                     cLo[d] = int(hl); cHi[d] = int(hh);
                 }
                 if ( missesWindow ) continue;   // next tetrahedron: nothing of it lies in the window
+                if ( flipPending.on ) flipPieces.clear();
+                if ( profL )
+                {
+                    ++profL->n[PSCpuProfile::CLIPPED];
+                    uint64_t nb = 1;
+                    for (int d = 0; d < NO_DIM; ++d) nb *= uint64_t( std::max( 0, cHi[d] - cLo[d] ) );
+                    profL->n[PSCpuProfile::BBOX_CELLS] += nb;
+                }
+                profG.mark( PSCpuProfile::CLIP );
                 insideFlat.clear();          // reused scratch: flat sub-grid index per hit cell
                 exMom.clear();
                 exW.clear();
@@ -1021,31 +1167,82 @@ void interpolateGrid_phaseSpace(DT &dt,
                 // a hit cell's moments and its mass weight: the exact volume
                 auto addPiece = [&](size_t const flatIdx, double const *mom)
                 {
+                    // the words PASS 2 adds this piece to, fetched while the sweep clips on (DTFE_SHARE_PREFETCH=0: not):
+                    // a window's grids are far beyond the caches, and an atomic add that misses stalls its thread
+                    if ( sharePrefetchL )
+                    {
+                        if ( massPfL ) __builtin_prefetch( massPfL + flatIdx, 1, 3 );
+                        if ( svPfL ) __builtin_prefetch( svPfL + flatIdx, 1, 3 );
+                        __builtin_prefetch( streamCount.data() + flatIdx, 1, 3 );
+                        if ( psCausticsL ) __builtin_prefetch( orientBits.data() + flatIdx, 1, 3 );
+                    }
                     insideFlat.push_back(flatIdx);
-                    for (int m = 0; m < NMOM; ++m) exMom.push_back(mom[m]);
+                    exMom.insert( exMom.end(), mom, mom + nMomL );
                     double w = mom[0];
                     exW.push_back(w);
                     sumW += w;
+                    if ( profL )
+                    {
+                        ++profL->n[PSCpuProfile::PIECES];
+                        if ( w >= cellVolDL * ( 1. - 1e-9 ) ) ++profL->n[PSCpuProfile::INTERIOR];
+                    }
                 };
     #if NO_DIM==3
                 // the window's cells, each clipped by its 6 planes (exact_sweep.h: once per slab and column).
                 // The planes are in the vertex-0 frame at the RAW indices (the periodic image the wrapped tet
                 // actually intersects). A cell outside the sub-box is not clipped: a partition's box holds every
                 // cell its tets touch, and a window's hull may hold cells outside the window.
+                auto const cellLocal = [&](int const d, int const raw) -> long
+                {
+                    // (the wrap only off the grid's own range: the same index, without two integer divisions per piece)
+                    int const n = (int)nGridL[d];
+                    int const wg = ( periodicL && ( raw < 0 || raw >= n ) ) ? ((raw % n + n) % n) : raw;
+                    long loc = (long)wg - (long)subOriginL[d];
+                    if (loc < 0) loc += (long)nGridL[d];        // sub-box may wrap a periodic axis
+                    return (loc < 0 || loc >= (long)subDimsL[d]) ? -1 : loc;
+                };
+                // a cell's lower plane in the vertex-0 frame at its RAW index (cell raw spans [plane(raw), plane(raw + 1)])
+                auto const cellPlane = [&](int const d, int const raw) -> double
+                { return double(boxL[2*d]) + raw * double(dxL[d]) - double(eulerPos[0][d]); };
+                // a folded tet's piece for psMarkFlippedNear (flipPending): its raw cell, and under DTFE_FLIP_TABLE whether
+                // it is solid (flipSolidVolL)
+                auto const flipPush = [&](int const *rawIdx, double const vol)
+                {
+                    flipPieces.push_back( rawIdx[0] ); flipPieces.push_back( rawIdx[1] ); flipPieces.push_back( rawIdx[2] );
+                    if ( flipTableL ) flipPieces.push_back( vol > flipSolidVolL ? 1 : 0 );
+                };
+                if ( projVolL )
+                {
+                    // each cell's volume (and the moments the fields read, exMomOrderL) from the faces in projection
+                    // (exact_proj.h), the same planes, cells and order as the r3d sweep below, the moments in the same
+                    // vertex-0 frame and layout; a volume at or below 0 (a grazed cell's rounding) is no piece
+                    double pv[NO_DIM+1][NO_DIM];
+                    for (int v = 0; v <= NO_DIM; ++v)
+                        for (int d = 0; d < NO_DIM; ++d) pv[v][d] = tv[v].xyz[d];
+                    auto const projPiece = [&](int const *rawIdx, long const *loc, double const *mom)
+                    {
+                        if ( !(mom[0] > 0.) ) return;
+                        if ( flipPending.on ) flipPush( rawIdx, mom[0] );
+                        addPiece( (size_t(loc[0]) * subDimsL[1] + size_t(loc[1])) * subDimsL[2] + size_t(loc[2]), mom );
+                    };
+                    if ( exMomOrderL == 0 )
+                        exactProj::sweep( pv, cLo, cHi, cellPlane, cellLocal,
+                            [&](int const *rawIdx, long const *loc, double const vol) { projPiece( rawIdx, loc, &vol ); } );
+                    else if ( exMomOrderL == 1 )
+                        exactProj::sweepMoments<1>( pv, cLo, cHi, cellPlane, cellLocal,
+                            projPiece );
+                    else
+                        exactProj::sweepMoments<2>( pv, cLo, cHi, cellPlane, cellLocal, projPiece );
+                }
+                else
                 exactSweep::sweep( tetPoly, cLo, cHi,
                     [&](int const d, int const raw, double &lo, double &hi)
                     {
-                        lo = double(boxL[2*d]) + raw * double(dxL[d]) - double(eulerPos[0][d]);
+                        lo = cellPlane( d, raw );
                         hi = lo + double(dxL[d]);
                     },
-                    [&](int const d, int const raw) -> long
-                    {
-                        int const wg = periodicL ? ((raw % (int)nGridL[d] + (int)nGridL[d]) % (int)nGridL[d]) : raw;
-                        long loc = (long)wg - (long)subOriginL[d];
-                        if (loc < 0) loc += (long)nGridL[d];        // sub-box may wrap a periodic axis
-                        return (loc < 0 || loc >= (long)subDimsL[d]) ? -1 : loc;
-                    },
-                    [&](int const *, long const *loc, r3d_poly &piece)
+                    cellLocal,
+                    [&](int const *rawIdx, long const *loc, r3d_poly &piece)
                     {
                         // only the moments the fields read (exMomOrderL), the rest left 0: a lower order's moments
                         // are the same moments of order 2 to the bit (exact_sweep.h)
@@ -1054,6 +1251,7 @@ void interpolateGrid_phaseSpace(DT &dt,
                         else if ( exMomOrderL == 1 ) exactSweep::reduce<1>( piece, mom );
                         else exactSweep::reduce<0>( piece, mom );
                         if ( !(mom[0] > 0.) ) return;
+                        if ( flipPending.on ) flipPush( rawIdx, mom[0] );
                         addPiece( (size_t(loc[0]) * subDimsL[1] + size_t(loc[1])) * subDimsL[2] + size_t(loc[2]), mom );
                     } );
     #else
@@ -1092,6 +1290,14 @@ void interpolateGrid_phaseSpace(DT &dt,
     #endif
 
     #if NO_DIM==3
+                profG.mark( PSCpuProfile::FLIP );
+                if ( flipPending.on && !flipPieces.empty()
+                     && psMarkFlippedNear( passCtx, geo, flippedFlag, slabLoL, slabHiL, countAtomicL, flipPieces, flipTableL ? 4 : 3, flipZ ) )
+                    flipPending.on = false;
+    #endif
+                profG.mark( PSCpuProfile::SHARES );
+                if ( profL && !( sumW > 0. ) ) ++profL->n[PSCpuProfile::EMPTY];
+    #if NO_DIM==3
                 // --face-gradient: this tetrahedron's face sums (psDepositFaces). Ahead of the volume gate below, not
                 // under it: psFaceWalk forms the same sums beside a GPU deposit and knows no clipped volume, so both take
                 // every tetrahedron that passed the filter and the span test above (and the span block's face-only
@@ -1122,22 +1328,25 @@ void interpolateGrid_phaseSpace(DT &dt,
                         double wFull = vol;
                         norm = std::max( sumW, wFull );
                     }
-                    double const shareFac = double(tetMass) / norm;
+                    double const shareFac = tetMassD / norm;
                     for (size_t c = 0; c < insideFlat.size(); ++c)
                     {
                         size_t const flatIdx = insideFlat[c];
                         if ( slabList ) { long const xl = long(flatIdx / planeL); if ( xl < slabLoL || xl >= slabHiL ) continue; }
-                        double const *m = &exMom[c*NMOM];
-                        Real const massShare = Real( exW[c] * shareFac );
+                        double const *m = &exMom[c*size_t(nMomL)];
+                        // (into the fixed-point grid unrounded: every run of a partition, a --grid-window one too, sums it
+                        // in the same unit, psVertexMassBound, so a window's cells equal the full grid's bit for bit)
+                        double const massShareD = exW[c] * shareFac;
+                        Real const massShare = Real( massShareD );
                         // moment weight: the analytic intersection volume V_int (the exact continuum volume share)
                         Real const momShare = Real( m[0] );
                         if (fDenL)
                         {
                             if ( massFxL )
-                                psFxAdd( massSinkL, flatIdx, double(massShare), FX_DROP_MASS, massFxAtomicL );
+                                psFxAdd( massSinkL, flatIdx, massShareD, FX_DROP_MASS, massFxAtomicL );
                             else quantities->density[flatIdx] += massShare;
                         }
-                        if (auditL) TH.auditShares += double(massShare);
+                        if (auditL) TH.auditShares += massShareD;
                         if (needWeightL)
                         {
                             if ( fxWL[PS_FX_MOMW] ) fxAddL( PS_FX_MOMW, flatIdx, momShare );
@@ -1254,6 +1463,7 @@ void interpolateGrid_phaseSpace(DT &dt,
             }
 
             // ===================== Mass-conserving deposit of this tetrahedron =====================
+            profG.mark( PSCpuProfile::SAMPLED );
             // PASS 1: gather every sub-sample point (nSubL^NO_DIM per grid cell in the Eulerian bbox) that
             // lies inside the Eulerian simplex, recording its grid cell (flatIdx) and offset rel from
             // vertex 0. Sub-sampling probes the simplex volume uniformly.
@@ -1554,6 +1764,7 @@ void interpolateGrid_phaseSpace(DT &dt,
             }
         } while (false);
         }   // end cell loop
+        if ( profL ) profL->loopSec += PSCpuProfile::now() - profT0;
     };
 
     double const auditGridBefore = ( massAudit && field.density ) ? gridSum() : 0.;   // the CPU loop's starting grid
@@ -1564,14 +1775,31 @@ void interpolateGrid_phaseSpace(DT &dt,
     {   // the dynamic team (PSBlockClaim): depT holds a thread's state for every thread it may grow to
         size_t const nT = size_t(nDepThreads);
         PSBlockClaim<PSCellIt> claim;
-        claim.blockLen = DEP_BLOCK;
-        claim.blockStart.reserve( noTotalCells / DEP_BLOCK + 1 );
+        PSBlockClaim<Cell_handle const*> kclaim;   // the kept list's chunks (PSKeptList): the loop's cells only
+        bool const useKept = keptList.valid;
+        size_t claimBlocks = 0;
+        if ( useKept )
         {
+            size_t const KEPT_CHUNK = 16;   // (a kept cell is a clipped tet: far more work than a walked one)
+            kclaim.blockLen = KEPT_CHUNK;
+            kclaim.nCells = keptList.cells.size();
+            kclaim.blockStart.reserve( kclaim.nCells / KEPT_CHUNK + 1 );
+            for (size_t k = 0; k < kclaim.nCells; k += KEPT_CHUNK) kclaim.blockStart.push_back( keptList.cells.data() + k );
+            claimBlocks = kclaim.blockStart.size();
+            depT[0].nDegenerateInverse += keptList.nDegenerate;   // (the walk's filter dropped them; the loop's count)
+        }
+        else
+        {
+            claim.blockLen = DEP_BLOCK;
+            claim.blockStart.reserve( noTotalCells / DEP_BLOCK + 1 );
             size_t k = 0;
             for (auto it = PS_FINITE_CELLS_BEGIN; it != PS_FINITE_CELLS_END; ++it, ++k)
                 if ( k % DEP_BLOCK == 0 ) claim.blockStart.push_back( it );
             claim.nCells = k;
+            claimBlocks = claim.blockStart.size();
         }
+        std::atomic<size_t> &claimNext = useKept ? kclaim.next : claim.next;
+        std::function<void()> &claimRecruit = useKept ? kclaim.recruit : claim.recruit;
         std::vector<std::exception_ptr> errors( nT );
         auto run = [&](size_t const th)
         {
@@ -1583,7 +1811,8 @@ void interpolateGrid_phaseSpace(DT &dt,
         CorePool::Hold const pinnedHold( teamGrows ? 0 : int(nT) - 1 );   // (a pinned team does not ask the pool)
         std::vector<std::thread> team;
         team.reserve( nT );
-        blockClaim = &claim;  // (before the first helper starts: every thread of the team must see the claim)
+        blockClaim = useKept ? nullptr : &claim;  // (before the first helper starts: every thread of the team must see the claim)
+        keptClaim = useKept ? &kclaim : nullptr;
         size_t started = 1;   // threads started (this one included); thread th takes depT[th]
         auto start = [&]() -> bool
         {
@@ -1596,9 +1825,9 @@ void interpolateGrid_phaseSpace(DT &dt,
         {
             for (int k = CorePool::take( int(nT) - 1 ); k > 0; --k)
                 if ( !start() ) { CorePool::give( k ); break; }
-            claim.recruit = [&]()   // (not for the last couple of blocks: a helper would find none)
+            claimRecruit = [&]()   // (not for the last couple of blocks: a helper would find none)
             {
-                if ( started < nT && claim.next.load( std::memory_order_relaxed ) + 2 < claim.blockStart.size()
+                if ( started < nT && claimNext.load( std::memory_order_relaxed ) + 2 < claimBlocks
                      && CorePool::take( 1 ) == 1 && !start() ) CorePool::give( 1 );
             };
         }
@@ -1608,13 +1837,18 @@ void interpolateGrid_phaseSpace(DT &dt,
             message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " CPU deposit on " << started
                     << ( started == 1 ? " thread" : " threads" ) << " (copy mode: 0 MB of private accumulators per extra "
                     << "thread, budget " << psDepositThreadBytes() / 1.e9 << " GB; the fixed-point grids, counts and flags "
-                    << "are shared), a dynamic team: blocks of " << DEP_BLOCK << " cells claimed from one counter"
+                    << "are shared), a dynamic team: "
+                    << ( useKept ? "chunks of the window's kept list (" + std::to_string( keptList.cells.size() )
+                                   + " cells, the bound walk's) of " + std::to_string( kclaim.blockLen )
+                                 : "blocks of " + std::to_string( DEP_BLOCK ) )
+                    << " cells claimed from one counter"
                     << ( teamGrows ? ", the team grown to at most " : " by the " ) << nT
                     << ( teamGrows ? " threads as cores come free.\n" : " pinned threads.\n" ) << MESSAGE::Flush;
         run( 0 );
-        claim.recruit = nullptr;
+        claimRecruit = nullptr;
         for (std::thread &x : team) x.join();
         blockClaim = nullptr;
+        keptClaim = nullptr;
         nDepThreads = int( started );   // (the threads it grew to: depT beyond them is untouched)
         for (std::exception_ptr const &e : errors)
             if ( e ) std::rethrow_exception( e );
@@ -1679,6 +1913,12 @@ void interpolateGrid_phaseSpace(DT &dt,
             for (std::thread &x : pool) x.join();
         }
     }
+    if ( PSCpuProfile::on() )
+    {
+        PSCpuProfile::Acc pass;
+        for (DepositThread const &D : depT) pass.add( D.prof );   // (threads the team never grew to: zeros)
+        message << PSCpuProfile::report( pass, nDepThreads ) << MESSAGE::Flush;
+    }
     for (DepositThread const &D : depT)
     {
         nDegenerateInverse += D.nDegenerateInverse;
@@ -1723,6 +1963,9 @@ void interpolateGrid_phaseSpace(DT &dt,
     // (dtfeReleaseTessellationMemory).
     if ( mayClearDT )
     {
+#if NO_DIM==3
+        TessellationCache::forgetWindowLoad( dt );
+#endif
         dt.clear();
         dtfeReleaseTessellationMemory();
     }
@@ -1754,12 +1997,17 @@ void interpolateGrid_phaseSpace(DT &dt,
     double const auditGridPre = ( massAudit && field.density ) ? gridSum() : -1.;
     if ( field.density )
     {
-        Real const invRhoBar = userOptions.averageDensity > Real(0.)
-                             ? Real(1.) / userOptions.averageDensity : Real(1.);
+        // the factor 1 / (rho_bar V_cell) in double, each cell rounded once: a factor rounded to float scaled the whole grid
+        // by up to ~1e-7 (the run's mass off by that much); rho_bar in double where known (User_options::rhoBar)
+        double cellVolumeD = 1.;
+        for (int d = 0; d < NO_DIM; ++d)
+            cellVolumeD *= ( double(boxCoordinates[2*d+1]) - double(boxCoordinates[2*d]) ) / double(nGrid[d]);
+        double const rhoBarD = userOptions.rhoBar();
+        double const factor = rhoBarD > 0. ? 1. / ( rhoBarD * cellVolumeD ) : 1. / cellVolumeD;
         psCellRanges( totalGrid, [&](size_t const lo, size_t const hi)   // (cell by cell: over the free cores)
         {
             for (size_t i = lo; i < hi; ++i)
-                quantities->density[i] *= invRhoBar / cellVolume;
+                quantities->density[i] = Real( double(quantities->density[i]) * factor );
         } );
     }
     psMassAuditLine( passCtx, massAudit, audit, gridSum, cellVolume, auditGridPre );

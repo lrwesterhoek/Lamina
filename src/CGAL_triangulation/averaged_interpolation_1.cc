@@ -76,7 +76,8 @@ int dtfeGpuFallbacksTaken(bool reset)
 // loop -- rejected at parsing). r3d.h carries its own extern "C" guard.
 #if NO_DIM==3 && !defined(MY_SCALAR)
 #include "../../third_party/r3d/r3d.h"
-#include "exact_sweep.h"    // the per-slab/column clipping of the exact average
+#include "exact_sweep.h"    // the per-slab/column clipping of the exact average (DTFE_EXACT_PROJ=0)
+#include "exact_proj.h"     // the exact average's cell moments from the faces in projection (the default)
 #elif NO_DIM==2 && !defined(MY_SCALAR)
 #include "ps_clip2d.h"
 #endif
@@ -944,8 +945,10 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
             tv[v].xyz[d] = vertexMatrix[v-1][d];
     if ( determinant(vertexMatrix) < 0. )   // r3d wants positive orientation
     { r3d_rvec3 const tmp = tv[1]; tv[1] = tv[2]; tv[2] = tmp; }
+    // DTFE_EXACT_PROJ (default 1): each cell's volume and centroid from the faces in projection (exact_proj.h); =0: r3d
+    static bool const projL = Env::integer( "DTFE_EXACT_PROJ", 1 ) != 0;
     r3d_poly tetPoly;
-    r3d_init_tet(&tetPoly, tv);
+    if ( !projL ) r3d_init_tet(&tetPoly, tv);
 
     // window of grid cells overlapped by the tet bbox: sub-grid indices from the offsets to the base cell, clamped
     int iLo[NO_DIM], iHi[NO_DIM];
@@ -963,19 +966,12 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
         if (iHi[d] > int(nGrid[d])) iHi[d] = int(nGrid[d]);
     }
 
-    // the window's cells, each clipped by its 6 half-spaces (exact_sweep.h: once per slab and
-    // column); another thread's x planes are not clipped
-    exactSweep::sweep( tetPoly, iLo, iHi,
-        [&](int const d, int const g, double &lo, double &hi)
-        {
-            lo = double( g - tf.cell[d] ) * F.dxG[d] - tf.base[d];
-            hi = lo + F.dxG[d];
-        },
-        [&](int const d, int const g) -> long { return ( d == 0 and nT > 1 and not C.owns( th, g ) ) ? -1 : g; },
-        [&](int const *g, long const *, r3d_poly &piece)
+    // the window's cells, each clipped by its 6 half-spaces (exact_sweep.h: once per slab and column) or integrated
+    // from the faces in projection (exact_proj.h, the cells' planes shared); another thread's x planes are skipped
+    auto const cellPlane = [&](int const d, int const g) -> double { return double( g - tf.cell[d] ) * F.dxG[d] - tf.base[d]; };
+    auto const cellLocal = [&](int const d, int const g) -> long { return ( d == 0 and nT > 1 and not C.owns( th, g ) ) ? -1 : g; };
+    auto const piece = [&](int const *g, double const *mom)
     {
-        r3d_real mom[4];
-        exactSweep::reduce<1>( piece, mom );
         if ( !(mom[0] > 0.) ) return;
 
         index = ( size_t(g[0])*nGrid[1] + size_t(g[1]) )*nGrid[2] + size_t(g[2]);
@@ -1048,7 +1044,29 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
         if ( dummy.dummyNeighbors ) updateDummyGridCells( index, dummy.incompleteCells_d );
         if ( dummy.dummyVertices ) updateDummyGridCells( index, dummy.incompleteCells );
 #endif
-    } );
+    };
+    if ( projL )
+    {
+        double pv[NO_DIM+1][NO_DIM];
+        for (int v = 0; v <= NO_DIM; ++v)
+            for (int d = 0; d < NO_DIM; ++d) pv[v][d] = tv[v].xyz[d];
+        exactProj::sweepMoments<1>( pv, iLo, iHi, cellPlane, cellLocal,
+            [&](int const *g, long const *, double const *mom) { piece( g, mom ); } );
+    }
+    else
+        exactSweep::sweep( tetPoly, iLo, iHi,
+            [&](int const d, int const g, double &lo, double &hi)
+            {
+                lo = cellPlane( d, g );
+                hi = lo + F.dxG[d];
+            },
+            cellLocal,
+            [&](int const *g, long const *, r3d_poly &rp)
+            {
+                r3d_real mom[4];
+                exactSweep::reduce<1>( rp, mom );
+                piece( g, mom );
+            } );
 }
 #elif NO_DIM==2 && !defined(MY_SCALAR)
 // ----- exact area average (--exact), 2D: the same integral with the triangle clipped

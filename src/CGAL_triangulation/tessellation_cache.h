@@ -14,7 +14,9 @@
 #endif
 
 #include <algorithm>
+#include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -26,9 +28,13 @@
 #include <new>
 #include <thread>
 #include <sstream>
+#include <system_error>
 #include <string>
 #include <unordered_map>
 #include <vector>
+#include <cmath>
+#include <mutex>
+#include <type_traits>
 
 #include <sys/stat.h>
 #include <sys/statvfs.h>
@@ -74,13 +80,22 @@ static const size_t CHUNK_BYTES     = size_t(16) << 20;
 
 inline std::atomic<int> &activeLoads() { static std::atomic<int> n{ 0 }; return n; }
 
-// threads for one load's or save's chunks: a few (at most 4, half the hardware threads), fewer while other loads run
-// (the composite server loads up to 8 partitions at once)
+// threads for one save's chunks: a few (at most 4, half the hardware threads), fewer while loads run
 inline size_t chunkThreads()
 {
     unsigned const hw = unsigned( dtfeHardwareThreads() );
     int const others = std::max( 0, activeLoads().load() - 1 );
     return std::max<size_t>( 1, std::min<size_t>( 4, size_t(hw) / size_t(1 + others) / 2 ) );
+}
+
+// ... and for one load's chunks: at most 4, the run mode's budget shared among the loads in flight (the composite server
+// loads up to 8 partitions at once). A load's chunk threads and its parse threads (parseThreads) take turns more than
+// they compete: the parse waits for the next chunk, the inflation for room ahead of the parse.
+inline size_t loadChunkThreads()
+{
+    unsigned const hw = unsigned( dtfeHardwareThreads() );
+    int const loads = std::max( 1, activeLoads().load() );
+    return std::max<size_t>( 1, std::min<size_t>( 4, size_t(hw) / size_t(loads) ) );
 }
 
 /* libdeflate (compiled in when installed, LIBDEFLATE=0 forces zlib): the chunks are whole buffers of known size, what
@@ -276,7 +291,7 @@ public:
     ChunkInflateBuf(std::string path, std::vector<uint64_t> off, std::vector<uint64_t> csize, std::vector<uint64_t> usize)
         : path_(std::move(path)), off_(std::move(off)), csize_(std::move(csize)), usize_(std::move(usize))
     {
-        threads_ = chunkThreads();
+        threads_ = loadChunkThreads();
         setg( nullptr, nullptr, nullptr );
     }
     bool good() const { return ok_; }
@@ -594,6 +609,33 @@ inline int writeTriangulationBlocks(std::streambuf &sb, Tr const &dt)
     return good ? 1 : -1;
 }
 
+/* The parse's threads (DTFE_TESSELLATION_LOAD_THREADS=N sets them; 1 = the one-thread parse): the run mode's budget,
+   shared among the loads in flight, at most 8. The structure is the same at every count: the cells are CREATED in file
+   order on the calling thread (the containers' iteration order is CGAL's reader's), only the handles they store are set
+   on the others, each cell and each vertex by one thread. */
+inline size_t parseThreads()
+{
+    static long const env = Env::integer( "DTFE_TESSELLATION_LOAD_THREADS", 0 );
+    if ( env > 0 ) return size_t( env );
+    unsigned const hw = unsigned( dtfeHardwareThreads() );
+    int const loads = std::max( 1, activeLoads().load() );
+    return std::max<size_t>( 1, std::min<size_t>( 8, size_t(hw) / size_t(loads) ) );
+}
+
+// f(begin, end) over [0, n) in contiguous slices, one per thread (the calling thread takes the first)
+template <class F>
+inline void parallelSlices(size_t const n, size_t threads, F const &f)
+{
+    threads = std::min( threads, n / 16384 );
+    if ( threads <= 1 ) { f( size_t(0), n ); return; }
+    std::vector<std::thread> pool;
+    pool.reserve( threads - 1 );
+    for (size_t t = 1; t < threads; ++t)
+        pool.emplace_back( [&f, n, t, threads]() { f( n * t / threads, n * (t + 1) / threads ); } );
+    f( size_t(0), n / threads );
+    for (std::thread &th : pool) th.join();
+}
+
 template <class Tr>
 inline bool readTriangulationBlocks(std::streambuf &sb, Tr &dt)
 {
@@ -627,7 +669,7 @@ inline bool readTriangulationBlocks(std::streambuf &sb, Tr &dt)
     dt.set_infinite_vertex( tds.create_vertex() );
     tds.set_dimension( 3 );
 
-    std::size_t const BLOCK = size_t(1) << 18;         // items per block read (8 MB of cell indices)
+    std::size_t const BLOCK = size_t(1) << 18;         // vertices per block read
     std::vector<Vertex_handle> V( n + 1 );
     V[0] = dt.infinite_vertex();
     {
@@ -647,42 +689,68 @@ inline bool readTriangulationBlocks(std::streambuf &sb, Tr &dt)
     }
 
     if ( not get( &m, sizeof m ) or m == 0 or m > ( size_t(1) << 42 ) ) return false;
+    size_t const T = parseThreads();
+    std::size_t const CELLS_PER_BLOCK = size_t(1) << 20;        // cells per block read (32 MB of indices)
     std::vector<Cell_handle> C( m );
-    std::vector<std::size_t> idx( 4 * std::min( BLOCK, m ) );
+    std::vector<std::size_t> idx( 4 * std::min( CELLS_PER_BLOCK, m ) );
+    // a vertex's cell is the LAST cell naming it (CGAL's reader sets it at every naming): 1 + that cell's index, the
+    // largest one any thread saw, set once all cells are read
+    std::unique_ptr<std::atomic<uint64_t>[]> last( new std::atomic<uint64_t>[ n + 1 ] );
+    parallelSlices( n + 1, T, [&last](size_t a, size_t b)
+    { for (size_t v = a; v < b; ++v) last[v].store( 0, std::memory_order_relaxed ); } );
+    std::atomic<bool> bad{ false };
     for (std::size_t i = 0; i < m; )                   // the cells, by their vertices
     {
-        std::size_t const k = std::min( BLOCK, m - i );
+        std::size_t const k = std::min( CELLS_PER_BLOCK, m - i );
         if ( not get( idx.data(), k * 4 * sizeof(std::size_t) ) ) return false;
-        for (std::size_t j = 0; j < k; ++j)
+        for (std::size_t j = 0; j < k; ++j) C[i + j] = tds.create_cell();      // (in file order: CGAL's iteration order)
+        parallelSlices( k, T, [&, i](size_t a, size_t b)
         {
-            Cell_handle const c = tds.create_cell();
-            for (int q = 0; q < 4; ++q)
+            for (std::size_t j = a; j < b; ++j)
             {
-                std::size_t const ik = idx[4*j + q];
-                if ( ik > n ) return false;
-                c->set_vertex( q, V[ik] );
-                V[ik]->set_cell( c );
+                Cell_handle const c = C[i + j];
+                uint64_t const me = uint64_t( i + j ) + 1;
+                for (int q = 0; q < 4; ++q)
+                {
+                    std::size_t const ik = idx[4*j + q];
+                    if ( ik > n ) { bad.store( true, std::memory_order_relaxed ); continue; }
+                    c->set_vertex( q, V[ik] );
+                    uint64_t cur = last[ik].load( std::memory_order_relaxed );
+                    while ( cur < me and not last[ik].compare_exchange_weak( cur, me, std::memory_order_relaxed ) ) {}
+                }
             }
-            C[i + j] = c;
-        }
+        } );
+        if ( bad.load() ) return false;
         i += k;
     }
     for (std::size_t i = 0; i < m; )                   // their neighbours
     {
-        std::size_t const k = std::min( BLOCK, m - i );
+        std::size_t const k = std::min( CELLS_PER_BLOCK, m - i );
         if ( not get( idx.data(), k * 4 * sizeof(std::size_t) ) ) return false;
-        for (std::size_t j = 0; j < k; ++j)
+        parallelSlices( k, T, [&, i](size_t a, size_t b)
         {
-            Cell_handle const c = C[i + j];
-            for (int q = 0; q < 4; ++q)
+            for (std::size_t j = a; j < b; ++j)
             {
-                std::size_t const ik = idx[4*j + q];
-                if ( ik >= m ) return false;
-                c->set_neighbor( q, C[ik] );
+                Cell_handle const c = C[i + j];
+                for (int q = 0; q < 4; ++q)
+                {
+                    std::size_t const ik = idx[4*j + q];
+                    if ( ik >= m ) { bad.store( true, std::memory_order_relaxed ); continue; }
+                    c->set_neighbor( q, C[ik] );
+                }
             }
-        }
+        } );
+        if ( bad.load() ) return false;
         i += k;
     }
+    parallelSlices( n + 1, T, [&](size_t a, size_t b)
+    {
+        for (size_t v = a; v < b; ++v)
+        {
+            uint64_t const l = last[v].load( std::memory_order_relaxed );
+            if ( l != 0 ) V[v]->set_cell( C[size_t( l - 1 )] );
+        }
+    } );
     return true;                                       // the cells carry nothing more in this format
 }
 
@@ -847,6 +915,670 @@ inline bool readPayload(std::istream &is, DT &dt)
 }
 
 
+/* ---------------------------------------------------------------- the window-only load (--grid-window)
+   A CPU --grid-window run deposits from the cells that reach its window, and reads beyond them only the stars of their
+   vertices (the lazy vertex degrees) and their face neighbours. The window load builds just that part of a cached
+   partition: EVERY vertex with its point and payload (the vertex loops, the mass unit and the payload stay the full
+   load's), but only the cells within reach -- K0, the finite cells whose Eulerian bounding box, wrapped as psFilterCell
+   wraps it and widened by four cells, meets the window (a superset of every cell the deposit's early cull keeps), and L,
+   every cell holding a vertex of a K0 cell: such a vertex keeps its whole star, and its cell (the last one naming it) is
+   the full load's. The L cells are created in file order, so the finite cells iterate in the full load's order with the
+   others left out; a neighbour outside L is one stub cell of four infinite vertices. The file's finite-cell ordinal of
+   each loaded cell is kept (windowLoaded), so the deposit groups the cells into the full load's blocks (the bound walk's
+   sums, the static thread rule): the window's grids are the full load's bit for bit. DTFE_WINDOW_LOAD=0: the full load. */
+
+struct WindowLoad
+{
+    size_t nVertices = 0;          // dt.number_of_vertices() (the record's check)
+    size_t nCellsLoaded = 0;       // every cell of the loaded structure, the stub included (tds().number_of_cells())
+    uint64_t cellsInFile = 0;      // the file's cells, infinite ones included
+    uint64_t finiteInFile = 0;     // ... its finite cells
+    std::vector<uint64_t> ord;     // the file's finite-cell ordinal of each loaded finite cell, in iteration order
+};
+
+inline std::mutex &windowLoadMutex() { static std::mutex m; return m; }
+inline std::unordered_map<void const*, std::shared_ptr<WindowLoad const>> &windowLoadTable()
+{
+    static std::unordered_map<void const*, std::shared_ptr<WindowLoad const>> t;
+    return t;
+}
+
+// the tessellation is loaded again, cleared or about to go: its window-load record goes
+inline void forgetWindowLoad(DT const &dt)
+{
+    std::lock_guard<std::mutex> lock( windowLoadMutex() );
+    windowLoadTable().erase( static_cast<void const*>( &dt ) );
+}
+
+// the window-load record of 'dt', or null (a full load, a build, or a record that does not fit it any more)
+inline std::shared_ptr<WindowLoad const> windowLoaded(DT const &dt)
+{
+    std::shared_ptr<WindowLoad const> w;
+    {
+        std::lock_guard<std::mutex> lock( windowLoadMutex() );
+        auto const it = windowLoadTable().find( static_cast<void const*>( &dt ) );
+        if ( it == windowLoadTable().end() ) return w;
+        w = it->second;
+    }
+    if ( w->nVertices != size_t( dt.number_of_vertices() ) or w->nCellsLoaded != size_t( dt.tds().number_of_cells() ) )
+        return std::shared_ptr<WindowLoad const>();
+    return w;
+}
+
+// Whether this partition's load may be the window load: a CPU --grid-window deposit whose loop keeps the window's cells
+// (the kept list: no mass audit, halo release, cusp stencil, nor the early cull or the list switched off), not the
+// server, not on the GPU (the caller rules out point evaluation and the composite server's own loads).
+inline bool windowLoadWanted(User_options const &o)
+{
+#if defined(PHASE_SPACE) && NO_DIM == 3
+    static bool const on = Env::integer( "DTFE_WINDOW_LOAD", 1 ) != 0;
+    if ( not on or useCgalIO() or not o.psWindowOn or o.psServe or o.psUseMetal or o.psCausticCusps ) return false;
+    if ( o.psHaloRelease > Real(0.) ) return false;
+    if ( Env::integer( "DTFE_MASS_AUDIT", 0 ) != 0 or Env::integer( "DTFE_EARLY_WINDOW_REJECT", 1 ) == 0
+         or Env::integer( "DTFE_KEPT_LIST", 1 ) == 0 ) return false;
+    if ( o.gridSize.size() < size_t(NO_DIM) or o.region.coords.size() < size_t(2*NO_DIM) ) return false;
+    for (int d = 0; d < NO_DIM; ++d)
+        if ( o.gridSize[d] == 0 or o.psWindowDims[d] == 0
+             or not ( double( o.region.coords[2*d+1] ) > double( o.region.coords[2*d] ) ) ) return false;
+    return true;
+#else
+    (void)o;
+    return false;
+#endif
+}
+
+// The chunked body as random-access ranges: chunk i holds the body's bytes [ustart[i], ustart[i+1]).
+struct BodyChunks
+{
+    std::string path;
+    std::vector<uint64_t> off, csize, usize, ustart;
+    mutable std::vector<char> first;   // chunk 0, once inflated (forChunks serves it from here)
+    BodyChunks(std::string p, std::vector<uint64_t> const &o, std::vector<uint64_t> const &c, std::vector<uint64_t> const &u)
+        : path( std::move( p ) ), off( o ), csize( c ), usize( u ), ustart( u.size() + 1, 0 )
+    {
+        for (size_t i = 0; i < u.size(); ++i) ustart[i+1] = ustart[i] + u[i];
+    }
+    uint64_t total() const { return ustart.back(); }
+    size_t chunkAt(uint64_t const pos) const   // the chunk holding body byte pos (< total())
+    { return size_t( std::upper_bound( ustart.begin(), ustart.end(), pos ) - ustart.begin() ) - 1; }
+};
+
+// One member into the caller's buffers (kept across calls: no allocation, no zeroing per chunk).
+inline bool inflateChunkInto(std::string const &path, uint64_t const off, uint64_t const csize, uint64_t const usize,
+                             std::vector<char> &in, std::vector<char> &out)
+{
+    std::ifstream f( path.c_str(), std::ios::binary );
+    if ( not f ) return false;
+    f.seekg( std::streamoff( off ) );
+    if ( in.size() < csize ) in.resize( size_t( csize ) );
+    f.read( in.data(), std::streamsize( csize ) );
+    if ( not f ) return false;
+    if ( out.size() < usize ) out.resize( size_t( usize ) );
+#ifdef DTFE_HAVE_LIBDEFLATE
+    if ( useLibdeflate() )
+    {
+        libdeflate_decompressor *d = threadDecompressor();
+        if ( d == nullptr ) return false;
+        size_t got = 0;
+        return libdeflate_gzip_decompress( d, in.data(), size_t( csize ), out.data(), size_t( usize ), &got )
+               == LIBDEFLATE_SUCCESS and got == size_t( usize );
+    }
+#endif
+    z_stream z;
+    std::memset( &z, 0, sizeof z );
+    if ( inflateInit2( &z, 15 + 16 ) != Z_OK ) return false;
+    z.next_in   = reinterpret_cast<Bytef*>( in.data() );
+    z.avail_in  = uInt( csize );
+    z.next_out  = reinterpret_cast<Bytef*>( out.data() );
+    z.avail_out = uInt( usize );
+    int const rc = inflate( &z, Z_FINISH );
+    bool const ok = ( rc == Z_STREAM_END and z.total_out == usize );
+    inflateEnd( &z );
+    return ok;
+}
+
+// f(i, bytes) for every chunk i in [c0, c1] with want(i), inflated on up to T threads (each its own buffers); false
+// when a chunk does not inflate. f runs concurrently on different chunks and must not throw.
+template <class W, class F>
+inline bool forChunks(BodyChunks const &B, size_t const c0, size_t const c1, size_t T, W const &want, F const &f)
+{
+    if ( c1 < c0 ) return true;
+    std::atomic<size_t> next{ c0 };
+    std::atomic<bool> bad{ false };
+    auto run = [&]()
+    {
+        std::vector<char> in, out;
+        for (size_t i = next++; i <= c1 and not bad.load( std::memory_order_relaxed ); i = next++)
+        {
+            if ( not want( i ) ) continue;
+            if ( i == 0 and B.first.size() >= B.usize[0] ) { f( i, static_cast<char const*>( B.first.data() ) ); continue; }
+            bool ok = false;
+            try { ok = inflateChunkInto( B.path, B.off[i], B.csize[i], B.usize[i], in, out ); }
+            catch ( ... ) { ok = false; }
+            if ( not ok ) { bad.store( true ); break; }
+            f( i, static_cast<char const*>( out.data() ) );
+        }
+    };
+    T = std::max<size_t>( 1, std::min( T, c1 - c0 + 1 ) );
+    std::vector<std::thread> pool;
+    for (size_t t = 1; t < T; ++t)
+    {
+        try { pool.emplace_back( run ); }
+        catch ( ... ) { break; }   // (fewer threads)
+    }
+    run();
+    for (std::thread &th : pool) th.join();
+    return not bad.load();
+}
+
+// The body's bytes [a, b) into dst.
+inline bool readRange(BodyChunks const &B, uint64_t const a, uint64_t const b, char *dst, size_t const T)
+{
+    if ( b <= a ) return true;
+    if ( b > B.total() ) return false;
+    return forChunks( B, B.chunkAt( a ), B.chunkAt( b - 1 ), T, [](size_t) { return true; },
+                      [&](size_t const i, char const *p)
+                      {
+                          uint64_t const s = std::max( a, B.ustart[i] ), e = std::min( b, B.ustart[i+1] );
+                          std::memcpy( dst + ( s - a ), p + ( s - B.ustart[i] ), size_t( e - s ) );
+                      } );
+}
+
+// f(k, bytes) for every element k of the section [s, e) of E-byte elements that lies in a chunk with want(chunk); an
+// element across two chunks (both wanted) is put together first. f runs concurrently on different elements.
+template <class W, class F>
+inline bool forElements(BodyChunks const &B, uint64_t const s, uint64_t const e, uint64_t const E, size_t const T,
+                        W const &want, F const &f)
+{
+    if ( e <= s ) return true;
+    if ( e > B.total() or ( e - s ) % E != 0 or E > 64 ) return false;
+    size_t const c0 = B.chunkAt( s ), c1 = B.chunkAt( e - 1 );
+    for (size_t i = c0; i < c1; ++i)
+        if ( B.usize[i] < 2 * E ) return false;          // (so an element meets at most two chunks)
+    size_t const nb = c1 - c0;                           // the chunk boundaries inside the section
+    std::vector< std::array<char, 64> > strad( nb );     // the element across boundary b, from both sides
+    bool const ok = forChunks( B, c0, c1, T, want, [&](size_t const i, char const *p)
+    {
+        uint64_t const cs = B.ustart[i], ce = B.ustart[i+1];
+        uint64_t const a = std::max( s, cs ), z = std::min( e, ce );
+        for (uint64_t k = ( a - s + E - 1 ) / E, kEnd = ( z - s ) / E; k < kEnd; ++k)
+            f( size_t( k ), p + ( s + k * E - cs ) );
+        if ( i > c0 )                                    // the end of the element across this chunk's start
+        {
+            uint64_t const es = s + ( ( cs - s ) / E ) * E;
+            if ( es < cs ) std::memcpy( strad[i-1-c0].data() + ( cs - es ), p, size_t( es + E - cs ) );
+        }
+        if ( i < c1 )                                    // the start of the element across its end
+        {
+            uint64_t const ee = s + ( ( ce - s ) / E ) * E;
+            if ( ee < ce ) std::memcpy( strad[i-c0].data(), p + ( ee - cs ), size_t( ce - ee ) );
+        }
+    } );
+    if ( not ok ) return false;
+    for (size_t b = 0; b < nb; ++b)
+    {
+        uint64_t const ce = B.ustart[c0 + b + 1];
+        uint64_t const k = ( ce - s ) / E;
+        if ( s + k * E < ce and want( c0 + b ) and want( c0 + b + 1 ) ) f( size_t( k ), strad[b].data() );
+    }
+    return true;
+}
+
+// f(t, a, b) on thread t of S over the slice [a, b) of [0, n) (the calling thread takes slice 0)
+template <class F>
+inline void forSlices(size_t const n, size_t const S, F const &f)
+{
+    if ( S <= 1 ) { f( size_t(0), size_t(0), n ); return; }
+    std::vector<std::thread> pool;
+    pool.reserve( S - 1 );
+    for (size_t t = 1; t < S; ++t) pool.emplace_back( [&f, n, S, t]() { f( t, n * t / S, n * (t + 1) / S ); } );
+    f( size_t(0), size_t(0), n / S );
+    for (std::thread &th : pool) th.join();
+}
+
+// --grid-window's span test (psSpanTouches, ps_interpolation.cc): does the cell span [lo, hi) meet the window
+// [w0, w0 + wN) on an axis of n cells (both may wrap a periodic axis)?
+inline bool windowSpanTouches(long lo, long hi, long const n, bool const periodic, long const w0, long const wN)
+{
+    if ( hi <= lo ) return false;
+    if ( not periodic )
+    {
+        lo = std::max( lo, 0L ); hi = std::min( hi, n );
+        if ( hi <= lo ) return false;
+    }
+    else if ( hi - lo >= n ) return true;
+    long A[2][2], Bw[2][2];
+    auto pieces = [n](long a, long b, long (&out)[2][2]) -> int
+    {
+        long const len = b - a;
+        a = ( ( a % n ) + n ) % n; b = a + len;
+        if ( b <= n ) { out[0][0] = a; out[0][1] = b; return 1; }
+        out[0][0] = a; out[0][1] = n; out[1][0] = 0; out[1][1] = b - n; return 2;
+    };
+    int const na = pieces( lo, hi, A ), nw = pieces( w0, w0 + wN, Bw );
+    for (int i = 0; i < na; ++i)
+        for (int j = 0; j < nw; ++j)
+            if ( A[i][0] < Bw[j][1] and Bw[j][0] < A[i][1] ) return true;
+    return false;
+}
+
+// a read-only stream over a buffer (the payload, for readPayload)
+struct MemReadBuf : std::streambuf
+{
+    MemReadBuf(char *p, size_t const n) { setg( p, p, p + n ); }
+};
+
+/* The window load of a partition (see above): 1 = loaded (the record in 'info'), 0 = not here (the caller clears dt and
+   runs the full load, which also judges a damaged file). The body's layout is the block writer's: int d, size_t n, n
+   points, size_t m, m x 4 vertex indices, m x 4 neighbour indices, then the payload (writePayload). */
+template <class Tr>
+inline int readTriangulationWindow(BodyChunks const &B, Tr &dt, User_options const &o, WindowLoad &info)
+{
+    typedef typename Tr::Triangulation_data_structure Tds;
+    typedef typename Tr::Vertex_handle                Vertex_handle;
+    typedef typename Tr::Cell_handle                  Cell_handle;
+    typedef typename Tr::Point                        TrPoint;
+    static_assert( sizeof(std::size_t) == 8, "the cache format stores size_t as 8 bytes" );
+    size_t const T = parseThreads();
+    // DTFE_WINDOW_LOAD_PROFILE=1: the stages' wall times on stderr
+    static bool const prof = Env::flag( "DTFE_WINDOW_LOAD_PROFILE" );
+    auto const tStart = std::chrono::steady_clock::now();
+    auto tLap = tStart;
+    char profLine[512];
+    int profLen = 0;
+    auto lap = [&](char const *what)
+    {
+        if ( not prof ) return;
+        auto const now = std::chrono::steady_clock::now();
+        double const sec = std::chrono::duration<double>( now - tLap ).count();
+        tLap = now;
+        if ( profLen >= 0 and size_t( profLen ) < sizeof profLine )
+            profLen += std::snprintf( profLine + profLen, sizeof profLine - size_t( profLen ), " %s %.3f", what, sec );
+    };
+
+    // the counts: n from chunk 0 (inflated once: its points are read again below), m from the body's length (checked
+    // against the stored one when the points are read)
+    int d = 0;
+    uint64_t n = 0, m = 0;
+    if ( B.usize.empty() or B.total() < 20 ) return 0;
+    {
+        std::vector<char> in;
+        if ( not inflateChunkInto( B.path, B.off[0], B.csize[0], B.usize[0], in, B.first ) ) return 0;
+        if ( B.usize[0] < 12 ) return 0;
+        std::memcpy( &d, B.first.data(), 4 );
+        std::memcpy( &n, B.first.data() + 4, 8 );
+        if ( d != 3 or n == 0 or n > ( uint64_t(1) << 40 ) or 20 + 24 * n > B.total() ) return 0;
+    }
+    size_t perVertex = 2, eulOff = 2;
+#ifdef VELOCITY
+    perVertex += noVelComp; eulOff += noVelComp;
+#endif
+#ifdef SCALAR
+    perVertex += noScalarComp; eulOff += noScalarComp;
+#endif
+    perVertex += NO_DIM;
+    uint64_t const payBytes = 8 + n * ( uint64_t( perVertex * sizeof(Real) ) + 1 + 8 + 4 );
+    if ( B.total() < 20 + 24 * n + payBytes or ( B.total() - 20 - 24 * n - payBytes ) % 64 != 0 ) return 0;
+    m = ( B.total() - 20 - 24 * n - payBytes ) / 64;
+    if ( m == 0 or m > ( uint64_t(1) << 42 ) ) return 0;
+    if ( n + 1 >= uint64_t( UINT32_MAX ) or m >= uint64_t( UINT32_MAX ) ) return 0;   // (32-bit indices below)
+    uint64_t const sV = 12, sC = 20 + 24 * n, sN = sC + 32 * m, sP = sN + 32 * m;
+    (void)sN;
+
+    Tds &tds = dt.tds();
+    tds.clear();                                       // as CGAL's operator>>: the infinite vertex first
+    dt.set_infinite_vertex( tds.create_vertex() );
+    tds.set_dimension( 3 );
+    std::vector<Vertex_handle> V( size_t( n + 1 ) );
+    V[0] = dt.infinite_vertex();
+    // every vertex, on a thread of its own beside the cells' pass (created in file order: CGAL's iteration order)
+    std::atomic<bool> vertsOk{ true };
+    std::thread vertexThread( [&]()
+    {
+        try
+        {
+            std::vector<double> xyz( size_t( 3 * n + 1 ) );   // the points, then the stored cell count
+            if ( not readRange( B, sV, sV + 24 * n + 8, reinterpret_cast<char*>( xyz.data() ), 2 ) ) { vertsOk = false; return; }
+            uint64_t mStored = 0;
+            std::memcpy( &mStored, &xyz[3 * n], 8 );
+            if ( mStored != m ) { vertsOk = false; return; }
+            for (size_t i = 1; i <= size_t( n ); ++i)
+            {
+                Vertex_handle const v = tds.create_vertex();
+                v->set_point( TrPoint( xyz[3*(i-1)], xyz[3*(i-1)+1], xyz[3*(i-1)+2] ) );
+                V[i] = v;
+            }
+        }
+        catch ( ... ) { vertsOk = false; }
+    } );
+    struct Join { std::thread &t; ~Join() { if ( t.joinable() ) t.join(); } } joinVertices{ vertexThread };
+
+    // the payload first: its Eulerian positions say which cells are within reach
+    std::vector<char> payload( static_cast<size_t>( payBytes ) );
+    if ( not readRange( B, sP, sP + payBytes, payload.data(), T ) ) return 0;
+    {
+        uint64_t count = 0;
+        std::memcpy( &count, payload.data(), 8 );
+        if ( count != n ) return 0;
+    }
+    Real const *const reals = reinterpret_cast<Real const*>( payload.data() + 8 );
+    lap( "payload" );
+
+    // each vertex's window-grid cell (floor of its position in cells; 16 bits: a cache-friendly table), INT16_MIN where not
+    // finite or more than 30000 cells off (such a cell counts as within reach)
+    long ng[NO_DIM], w0[NO_DIM], wN[NO_DIM];
+    double lo[NO_DIM], dxd[NO_DIM];
+    for (int a = 0; a < NO_DIM; ++a)
+    {
+        ng[a] = long( o.gridSize[a] );
+        w0[a] = long( o.psWindowLo[a] );
+        wN[a] = long( o.psWindowDims[a] );
+        lo[a] = double( o.region.coords[2*a] );
+        dxd[a] = ( double( o.region.coords[2*a+1] ) - lo[a] ) / double( ng[a] );
+        if ( ng[a] > 15000 ) return 0;   // (beyond the 16-bit table: the full load)
+    }
+    std::vector<int16_t> ix( size_t( 3 * ( n + 1 ) ), INT16_MIN );
+    forSlices( size_t( n ), std::max<size_t>( 1, std::min<size_t>( T, size_t( n ) / 65536 ) ),
+               [&](size_t, size_t const a, size_t const b)
+    {
+        for (size_t v = a; v < b; ++v)
+            for (int k = 0; k < NO_DIM; ++k)
+            {
+                double const q = ( double( reals[v * perVertex + eulOff + size_t(k)] ) - lo[k] ) / dxd[k];
+                if ( q > -30000. and q < 30000. ) ix[3 * ( v + 1 ) + size_t(k)] = int16_t( std::floor( q ) );
+            }
+    } );
+    // within reach (K0): on every axis the cell span, widened by 4 cells, meets the window, unwrapped or wrapped to the
+    // nearest image of vertex 0 (the deposit wraps when periodic, in Real: within 4 cells of half the box either image
+    // counts), so the test holds whichever rule the deposit applies. The span tests are windowSpanTouches' by tables:
+    // pre1 counts the window's cells (as residues) below each cell of the grid, pre2 the same over two box lengths, so a span
+    // meets the window when its count is not zero. The thinnest axis of the window goes first (most cells end there).
+    std::vector<int32_t> pre1[NO_DIM], pre2[NO_DIM];
+    int axisOrder[NO_DIM];
+    for (int a = 0; a < NO_DIM; ++a)
+    {
+        std::vector<char> in( size_t( ng[a] ), 0 );
+        if ( wN[a] >= ng[a] ) std::fill( in.begin(), in.end(), char(1) );
+        else for (long k = 0; k < wN[a]; ++k) in[size_t( ( ( w0[a] + k ) % ng[a] + ng[a] ) % ng[a] )] = 1;
+        pre1[a].assign( size_t( ng[a] ) + 1, 0 );
+        pre2[a].assign( 2 * size_t( ng[a] ) + 1, 0 );
+        for (long r = 0; r < ng[a]; ++r) pre1[a][size_t(r) + 1] = pre1[a][size_t(r)] + in[size_t(r)];
+        for (long r = 0; r < 2 * ng[a]; ++r) pre2[a][size_t(r) + 1] = pre2[a][size_t(r)] + in[size_t( r % ng[a] )];
+        axisOrder[a] = a;
+    }
+    std::sort( axisOrder, axisOrder + NO_DIM, [&](int const x, int const y)
+    { return double( wN[x] ) / double( ng[x] ) < double( wN[y] ) / double( ng[y] ); } );
+    auto reach = [&](uint32_t const (&vi)[4]) -> bool
+    {
+        int16_t const *const px[4] = { &ix[3 * size_t( vi[0] )], &ix[3 * size_t( vi[1] )], &ix[3 * size_t( vi[2] )],
+                                       &ix[3 * size_t( vi[3] )] };
+        for (int ai = 0; ai < NO_DIM; ++ai)
+        {
+            int const a = axisOrder[ai];
+            long const n_ = ng[a];
+            long c[4];
+            for (int q = 0; q < 4; ++q)
+            {
+                int16_t const x = px[q][a];
+                if ( x == INT16_MIN ) return true;
+                c[q] = long( x );
+            }
+            long rMin = c[0], rMax = c[0], pMin = c[0], pMax = c[0];
+            for (int q = 1; q < 4; ++q)
+            {
+                rMin = std::min( rMin, c[q] ); rMax = std::max( rMax, c[q] );
+                long const dd = c[q] - c[0];
+                long const e = 2 * ( dd < 0 ? -dd : dd ) - n_;
+                if ( e >= -8 and e <= 8 ) return true;
+                long const w = 2 * dd > n_ ? c[q] - n_ : 2 * dd < -n_ ? c[q] + n_ : c[q];
+                pMin = std::min( pMin, w ); pMax = std::max( pMax, w );
+            }
+            {   // unwrapped: the span clamped to the grid
+                long const lo_ = std::max( rMin - 4, 0L ), hi_ = std::min( rMax + 5, n_ );
+                if ( hi_ > lo_ and pre1[a][size_t( hi_ )] != pre1[a][size_t( lo_ )] ) continue;
+            }
+            {   // wrapped: the span's residues
+                long const len = pMax + 9 - pMin;
+                if ( len >= n_ ) continue;
+                long r = pMin - 4;
+                if ( r < 0 or r >= n_ ) r = ( ( r % n_ ) + n_ ) % n_;
+                if ( pre2[a][size_t( r + len )] != pre2[a][size_t( r )] ) continue;
+            }
+            return false;
+        }
+        return true;
+    };
+
+    // the cells' vertices (as 32-bit indices) and the vertices of the cells within reach (S0)
+    std::vector<uint32_t> cv( size_t( 4 * m ) );
+    std::vector<uint8_t> s0( size_t( n + 1 ), 0 );
+    std::atomic<bool> bad{ false };
+    bool const cellsOk = forElements( B, sC, sN, 32, T, [](size_t) { return true; }, [&](size_t const k, char const *p)
+    {
+        uint64_t x[4];
+        std::memcpy( x, p, 32 );
+        uint32_t vi[4];
+        bool finite = true;
+        for (int q = 0; q < 4; ++q)
+        {
+            if ( x[q] > n ) { bad.store( true, std::memory_order_relaxed ); return; }
+            vi[q] = uint32_t( x[q] );
+            cv[4 * k + size_t(q)] = vi[q];
+            finite = finite and vi[q] != 0;
+        }
+        if ( finite and reach( vi ) )
+            for (int q = 0; q < 4; ++q) __atomic_store_n( &s0[vi[q]], uint8_t(1), __ATOMIC_RELAXED );
+    } );
+    lap( "cells" );
+    vertexThread.join();
+    lap( "vertices(wait)" );
+    if ( not cellsOk or bad.load() or not vertsOk.load() ) return 0;
+    std::vector<int16_t>().swap( ix );
+
+    // L: the cells holding a vertex of S0, numbered in file order; the finite ones' file ordinals
+    uint32_t const kNoL = UINT32_MAX;
+    size_t const mm = size_t( m );
+    size_t const S = std::max<size_t>( 1, std::min<size_t>( T, mm / 65536 ) );
+    std::vector<uint64_t> nL( S, 0 ), nF( S, 0 ), nLF( S, 0 );
+    std::vector<uint32_t> lmap( mm );
+    forSlices( mm, S, [&](size_t const t, size_t const a, size_t const b)
+    {
+        uint64_t l = 0, f = 0, lf = 0;
+        for (size_t k = a; k < b; ++k)
+        {
+            uint32_t const *c = &cv[4 * k];
+            bool const finite = c[0] != 0 and c[1] != 0 and c[2] != 0 and c[3] != 0;
+            bool const inL = s0[c[0]] or s0[c[1]] or s0[c[2]] or s0[c[3]];
+            lmap[k] = inL ? 1u : 0u;
+            l += inL; f += finite; lf += inL and finite;
+        }
+        nL[t] = l; nF[t] = f; nLF[t] = lf;
+    } );
+    uint64_t totL = 0, totF = 0, totLF = 0;
+    std::vector<uint64_t> l0( S ), f0( S ), lf0( S );
+    for (size_t t = 0; t < S; ++t)
+    {
+        l0[t] = totL; f0[t] = totF; lf0[t] = totLF;
+        totL += nL[t]; totF += nF[t]; totLF += nLF[t];
+    }
+    info.ord.assign( size_t( totLF ), 0 );
+    forSlices( mm, S, [&](size_t const t, size_t const a, size_t const b)
+    {
+        uint64_t l = l0[t], f = f0[t], lf = lf0[t];
+        for (size_t k = a; k < b; ++k)
+        {
+            uint32_t const *c = &cv[4 * k];
+            bool const finite = c[0] != 0 and c[1] != 0 and c[2] != 0 and c[3] != 0;
+            if ( lmap[k] )
+            {
+                lmap[k] = uint32_t( l++ );
+                if ( finite ) info.ord[size_t( lf++ )] = f;
+            }
+            else lmap[k] = kNoL;
+            f += finite;
+        }
+    } );
+
+    lap( "select" );
+    // the L cells, created in file order, then the stub; their vertices (a vertex's cell: the last L cell naming it)
+    std::vector<Cell_handle> cellsL( static_cast<size_t>( totL ) );
+    for (size_t j = 0; j < cellsL.size(); ++j) cellsL[j] = tds.create_cell();
+    Cell_handle const stub = tds.create_cell();
+    Vertex_handle const inf = dt.infinite_vertex();
+    stub->set_vertices( inf, inf, inf, inf );
+    stub->set_neighbors( stub, stub, stub, stub );
+    std::unique_ptr<std::atomic<uint32_t>[]> last( new std::atomic<uint32_t>[ size_t( n + 1 ) ] );
+    forSlices( size_t( n + 1 ), S, [&](size_t, size_t const a, size_t const b)
+    { for (size_t v = a; v < b; ++v) last[v].store( 0, std::memory_order_relaxed ); } );
+    std::vector<uint32_t> cvL( 4 * cellsL.size() );          // the L cells' vertex indices, for their faces below
+    forSlices( mm, S, [&](size_t, size_t const a, size_t const b)
+    {
+        for (size_t k = a; k < b; ++k)
+        {
+            uint32_t const j = lmap[k];
+            if ( j == kNoL ) continue;
+            Cell_handle const c = cellsL[j];
+            for (int q = 0; q < 4; ++q)
+            {
+                uint32_t const iv = cv[4 * k + size_t(q)];
+                cvL[4 * size_t(j) + size_t(q)] = iv;
+                c->set_vertex( q, V[iv] );
+                uint32_t cur = last[iv].load( std::memory_order_relaxed );
+                while ( cur < j + 1 and not last[iv].compare_exchange_weak( cur, j + 1, std::memory_order_relaxed ) ) {}
+            }
+        }
+    } );
+    std::vector<uint32_t>().swap( cv );
+    std::vector<uint32_t>().swap( lmap );
+    lap( "build" );
+
+    // their neighbours, from the faces (the file's neighbour records are not read): in a triangulation a face is shared by
+    // exactly two cells, so the cell across face q of an L cell is the other L cell holding the face's three vertices, or,
+    // where no L cell does, a cell outside L: the stub. Only faces with a vertex of S0 are paired (both their cells hold it,
+    // so both are in L); the deposit crosses no other face (a vertex's star walk crosses the faces holding the vertex), and
+    // those keep the stub. Each face goes to the group of its least vertex (a counting sort), and a group's faces are
+    // paired by their other two vertices.
+    {
+        struct FaceRec { uint64_t bc; uint32_t slot; uint32_t pad; };
+        size_t const nV1 = size_t( n ) + 1;
+        std::unique_ptr<uint32_t[]> cnt( new uint32_t[ nV1 + 1 ] );
+        forSlices( nV1 + 1, S, [&](size_t, size_t const a, size_t const b) { std::fill( &cnt[0] + a, &cnt[0] + b, 0u ); } );
+        // face q of L cell j: its vertices sorted (a < b < c), or false where none is in S0 (the stub, set here)
+        auto faceOf = [&](size_t const j, int const q, uint32_t &a, uint32_t &b, uint32_t &c) -> bool
+        {
+            uint32_t w[3];
+            int k = 0;
+            for (int r = 0; r < 4; ++r)
+                if ( r != q ) w[k++] = cvL[4 * j + size_t(r)];
+            if ( not ( s0[w[0]] or s0[w[1]] or s0[w[2]] ) ) return false;
+            if ( w[0] > w[1] ) std::swap( w[0], w[1] );
+            if ( w[1] > w[2] ) std::swap( w[1], w[2] );
+            if ( w[0] > w[1] ) std::swap( w[0], w[1] );
+            a = w[0]; b = w[1]; c = w[2];
+            return true;
+        };
+        // the cell across each face, as an L index (kNoL: the stub), set on the cells in one pass at the end
+        std::vector<uint32_t> nbj( 4 * cellsL.size(), kNoL );
+        forSlices( cellsL.size(), S, [&](size_t, size_t const lo_, size_t const hi_)
+        {
+            for (size_t j = lo_; j < hi_; ++j)
+                for (int q = 0; q < 4; ++q)
+                {
+                    uint32_t a, b, c;
+                    if ( not faceOf( j, q, a, b, c ) ) continue;
+                    if ( S > 1 ) __atomic_fetch_add( &cnt[a + 1], 1u, __ATOMIC_RELAXED );
+                    else ++cnt[a + 1];
+                }
+        } );
+        for (size_t v = 0; v < nV1; ++v) cnt[v + 1] += cnt[v];     // cnt[v]: group v's first face
+        std::vector<FaceRec> faces( static_cast<size_t>( cnt[nV1] ) );
+        std::unique_ptr<uint32_t[]> cur( new uint32_t[ nV1 ] );
+        forSlices( nV1, S, [&](size_t, size_t const a, size_t const b) { std::copy( &cnt[0] + a, &cnt[0] + b, &cur[0] + a ); } );
+        forSlices( cellsL.size(), S, [&](size_t, size_t const lo_, size_t const hi_)
+        {
+            for (size_t j = lo_; j < hi_; ++j)
+                for (int q = 0; q < 4; ++q)
+                {
+                    uint32_t a, b, c;
+                    if ( not faceOf( j, q, a, b, c ) ) continue;
+                    uint32_t const at = S > 1 ? __atomic_fetch_add( &cur[a], 1u, __ATOMIC_RELAXED ) : cur[a]++;
+                    faces[at] = FaceRec{ ( uint64_t( b ) << 32 ) | c, uint32_t( 4 * j + size_t(q) ), 0u };
+                }
+        } );
+        cur.reset();
+        // each group in order of (b, c), then paired (a group is a few dozen faces: an insertion sort)
+        forSlices( nV1, S, [&](size_t, size_t const a, size_t const b)
+        {
+            for (size_t v = a; v < b and not bad.load( std::memory_order_relaxed ); ++v)
+            {
+                FaceRec *const g = faces.data() + cnt[v];
+                size_t const len = cnt[v + 1] - cnt[v];
+                for (size_t i = 1; i < len; ++i)
+                {
+                    FaceRec const x = g[i];
+                    size_t k = i;
+                    while ( k > 0 and ( g[k-1].bc > x.bc or ( g[k-1].bc == x.bc and g[k-1].slot > x.slot ) ) ) { g[k] = g[k-1]; --k; }
+                    g[k] = x;
+                }
+                for (size_t i = 0; i < len; )
+                {
+                    size_t e = i + 1;
+                    while ( e < len and g[e].bc == g[i].bc ) ++e;
+                    if ( e - i > 2 ) { bad.store( true, std::memory_order_relaxed ); break; }   // (not a triangulation)
+                    if ( e - i == 2 )
+                    {
+                        uint32_t const sx = g[i].slot, sy = g[i + 1].slot;
+                        nbj[sx] = sy / 4;
+                        nbj[sy] = sx / 4;
+                    }
+                    i = e;
+                }
+            }
+        } );
+        std::vector<FaceRec>().swap( faces );
+        forSlices( cellsL.size(), S, [&](size_t, size_t const lo_, size_t const hi_)
+        {
+            for (size_t j = lo_; j < hi_; ++j)
+                for (int q = 0; q < 4; ++q)
+                {
+                    uint32_t const jn = nbj[4 * j + size_t(q)];
+                    cellsL[j]->set_neighbor( q, jn == kNoL ? stub : cellsL[jn] );
+                }
+        } );
+    }
+    if ( bad.load() ) return 0;
+    lap( "neighbours" );
+    forSlices( size_t( n + 1 ), S, [&](size_t, size_t const a, size_t const b)
+    {
+        for (size_t v = a; v < b; ++v)
+        {
+            uint32_t const l = last[v].load( std::memory_order_relaxed );
+            if ( l != 0 ) V[v]->set_cell( cellsL[l - 1] );
+            else if ( v == 0 ) V[v]->set_cell( stub );
+        }
+    } );
+
+    // the payload, as the full load reads it
+    {
+        MemReadBuf mb( payload.data(), payload.size() );
+        std::istream pin( &mb );
+        if ( not readPayload( pin, dt ) ) return 0;
+    }
+    lap( "payload-apply" );
+    if ( prof )
+    {
+        std::fprintf( stderr, "DTFE_WINDOW_LOAD_PROFILE: %zu thread(s), %zu of %zu cells;%s; total %.3f s\n", T,
+                      cellsL.size(), size_t( m ), profLine,
+                      std::chrono::duration<double>( std::chrono::steady_clock::now() - tStart ).count() );
+    }
+    info.nVertices = size_t( dt.number_of_vertices() );
+    info.nCellsLoaded = cellsL.size() + 1;
+    info.cellsInFile = m;
+    info.finiteInFile = totF;
+    return 1;
+}
+
+
 /* ---------------------------------------------------------------- the two entry points */
 
 // True when this partition's cache file exists and was written for exactly these inputs in this format (the header
@@ -875,8 +1607,10 @@ inline bool headerMatches(User_options const &userOptions)
 // Loads the tessellation for this partition into 'dt'. Returns false (a miss) when the file is absent, unreadable or
 // written for different inputs. The cells keep the file's vertex numbering; a PS-DTFE file holds the canonical vertex
 // order (ps_vertex_order.h), so a loaded tessellation needs no pass.
-inline bool tryLoad(DT &dt, User_options const &userOptions)
+// windowAllowed: the caller's deposit may take the window load (windowLoadWanted decides the rest; windowLoaded tells).
+inline bool tryLoad(DT &dt, User_options const &userOptions, bool const windowAllowed = false)
 {
+    forgetWindowLoad( dt );
     if ( userOptions.tessellationCacheDir.empty() ) return false;
     if ( not usable( userOptions ) ) { warnUnusable( userOptions ); return false; }
 
@@ -920,6 +1654,27 @@ inline bool tryLoad(DT &dt, User_options const &userOptions)
     std::vector<uint64_t> off, csize, usize;
     if ( not readChunkIndex( is, off, csize, usize ) ) return false;   // no chunk marker, or a broken footer/index
     is.close();
+#if NO_DIM == 3 && defined(PHASE_SPACE)
+    // --grid-window: only the cells within reach of the window (readTriangulationWindow); else, or where it declines, the
+    // full load below
+    if ( windowAllowed and windowLoadWanted( userOptions ) )
+    {
+        BodyChunks const body( path, off, csize, usize );
+        std::shared_ptr<WindowLoad> info( new WindowLoad );
+        int r = 0;
+        dt.clear();
+        try { r = readTriangulationWindow( body, dt, userOptions, *info ); }
+        catch ( std::bad_alloc const & ) { r = 0; }
+        catch ( std::system_error const & ) { r = 0; }   // (no thread)
+        if ( r > 0 )
+        {
+            std::lock_guard<std::mutex> lock( windowLoadMutex() );
+            windowLoadTable()[ static_cast<void const*>( &dt ) ] = info;
+            return true;
+        }
+        dt.clear();
+    }
+#endif
     std::unique_ptr<std::streambuf> zbufp( new ChunkInflateBuf( path, std::move( off ), std::move( csize ),
                                                                 std::move( usize ) ) );
     std::istream zin( zbufp.get() );

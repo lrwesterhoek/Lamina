@@ -194,7 +194,7 @@ static inline void psMassAuditCount(PSPassCtx const &passCtx, bool const massAud
             for (int v = 0; v < NO_DIM; ++v)
                 for (int i = 0; i < NO_DIM; ++i)
                     Lag[v][i] = double(cell->vertex(v+1)->point()[i]) - double(cell->vertex(0)->point()[i]);
-            double const lagMass = double(userOptions.averageDensity) * std::fabs(determinant(Lag)) / factorial(NO_DIM);
+            double const lagMass = userOptions.rhoBar() * std::fabs(determinant(Lag)) / factorial(NO_DIM);
             if ( psFilterCell(cell, userOptions, boxCoordinates, true, NULL, g) )
             {
                 audit.tets += psVertexMass ? psVertexShareMass(cell) : lagMass;
@@ -449,6 +449,32 @@ static inline bool psFaceUnits(PSFxState &fx, PSFixedBounds const &fb, size_t co
     return true;
 }
 
+// The mass grid's fixed-point bound of a pass: one walk over the tessellation's vertices -- under --ps-vertex-mass their total
+// weight, else rho_bar times their Lagrangian bounding box; the larger of the two, deterministic. A --grid-window pass takes it
+// too, not its window's own total: a share finer than the unit rounds to it, so a window's cells equal the full grid's bit for
+// bit only in the same unit (the full run's, from the same partition's vertices).
+static inline double psVertexMassBound(DT &dt, User_options const &userOptions)
+{
+    double wSum = 0., lagLo[NO_DIM], lagHi[NO_DIM];
+    for (int d = 0; d < NO_DIM; ++d) { lagLo[d] = std::numeric_limits<double>::max(); lagHi[d] = -lagLo[d]; }
+    for (DT::Finite_vertices_iterator vit = dt.finite_vertices_begin(); vit != dt.finite_vertices_end(); ++vit)
+    {
+#ifdef TEST_PADDING
+        if ( vit->info().isDummy() ) continue;   // the filters drop every tet that touches one
+#endif
+        wSum += std::fabs( double(vit->info().weight()) );
+        for (int d = 0; d < NO_DIM; ++d)
+        {
+            double const p = double( vit->point()[d] );
+            lagLo[d] = std::min( lagLo[d], p );
+            lagHi[d] = std::max( lagHi[d], p );
+        }
+    }
+    double lagVolume = 1.;
+    for (int d = 0; d < NO_DIM; ++d) lagVolume *= std::max( 0., lagHi[d] - lagLo[d] );
+    return std::max( wSum, std::fabs( userOptions.rhoBar() ) * lagVolume );
+}
+
 // The CPU deposit's fixed-point units: the mass accumulator and the moment grids' units.
 static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &gridsCtx, bool const metalDeposited,
                                    PSFxState &fx, bool const psVertexMass)
@@ -459,7 +485,6 @@ static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &g
     User_options &userOptions = passCtx.userOptions;
     Quantities *quantities = passCtx.quantities;
     Field &field = passCtx.field;
-    bool const windowMode = passCtx.windowMode;
     size_t const totalGrid = gridsCtx.totalGrid;
     PSFxWords &massFx = gridsCtx.massFx;
     float &massFxScale = gridsCtx.massFxScale;
@@ -468,7 +493,7 @@ static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &g
     bool const massFxWanted = gridsCtx.massFxWanted, fxMomWanted = gridsCtx.fxMomWanted;
     PSFixedBounds walkBounds;
     bool walked = false;
-    // the pass's bounds, once per pass whoever asks first (mass grid under --grid-window, moment grids, face sums): the bound
+    // the pass's bounds, once per pass whoever asks first (moment grids, face sums): the bound
     // walk, or after a GPU deposit the sums its extraction made over the same tets (fx.gpuBounds; only the face sums ask then)
     bool const boundsFromGpu = psFxBoundsFromGpu( metalDeposited, fx );
     auto bounds = [&]() -> PSFixedBounds const &
@@ -480,39 +505,13 @@ static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &g
 
     // The CPU deposits the whole pass (no GPU, or declined or gave up): its mass accumulator is allocated here, the density (double
     // build) or the fixed-point grid from zero (massFx). Its unit must hold the pass's mass before the loop sees a tet, so it
-    // comes from an upper bound found in one walk over the vertices: under --ps-vertex-mass the vertices' total weight, else
-    // rho_bar times the vertices' Lagrangian bounding box; the larger of the two, deterministic. --grid-window: the window's own
-    // total, B[DW] of the bound walk, which a GPU window deposit takes too (PSFixedUnits.massTotal): both deposit the same integers.
+    // comes from an upper bound found in one walk over the vertices (psVertexMassBound), under --grid-window too, as a GPU window
+    // deposit takes it (PSFixedUnits.massTotal): every run of a partition sums its shares in the same unit.
     if ( !metalDeposited && field.density && !massFxWanted )
         quantities->density.assign( totalGrid, Real(0.) );   // the float (double build: double) accumulator
     else if ( !metalDeposited && field.density )
     {
-        double bound = 0.;
-        if ( windowMode )
-        {
-            bound = bounds().B[PS_FX_DW];
-        }
-        else
-        {
-            double wSum = 0., lagLo[NO_DIM], lagHi[NO_DIM];
-            for (int d = 0; d < NO_DIM; ++d) { lagLo[d] = std::numeric_limits<double>::max(); lagHi[d] = -lagLo[d]; }
-            for (DT::Finite_vertices_iterator vit = dt.finite_vertices_begin(); vit != dt.finite_vertices_end(); ++vit)
-            {
-#ifdef TEST_PADDING
-                if ( vit->info().isDummy() ) continue;   // the filters drop every tet that touches one
-#endif
-                wSum += std::fabs( double(vit->info().weight()) );
-                for (int d = 0; d < NO_DIM; ++d)
-                {
-                    double const p = double( vit->point()[d] );
-                    lagLo[d] = std::min( lagLo[d], p );
-                    lagHi[d] = std::max( lagHi[d], p );
-                }
-            }
-            double lagVolume = 1.;
-            for (int d = 0; d < NO_DIM; ++d) lagVolume *= std::max( 0., lagHi[d] - lagLo[d] );
-            bound = std::max( wSum, std::fabs( double(userOptions.averageDensity) ) * lagVolume );
-        }
+        double const bound = psVertexMassBound( dt, userOptions );
         float scale = 0.f;
         if ( psMassFixedScale( bound, scale ) )
         {

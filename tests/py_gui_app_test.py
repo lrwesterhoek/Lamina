@@ -48,6 +48,8 @@ SECRET = "gui-test-secret-key-0123"
 # the grey 'Runs on' line of a job on Automatic before a memory check of its settings, and on a build without the GPU
 RUNS_ON_PICKS = "Runs on: the device the program picks ('Check memory' names it)"
 RUNS_ON_NO_GPU = "Runs on: the CPU (this build has no GPU)"
+RUNS_ON_SPEED = "Runs on: the CPU and the GPU together (Speed)"     # PS-DTFE's Exact on a GPU build, at Speed
+RUNS_ON_ACCURACY = "Runs on: the CPU (Accuracy)"     # ... at Accuracy (the default since the Dec 2026 CPU deposit)
 
 # Stands in for wget, as scripts/download_snapshots.sh calls it (never touches the network):
 #  - '-O - <listing>?format=json' prints the product's JSON listing, one link per fixture chunk of the
@@ -417,7 +419,8 @@ def _pipeline_options(qa, w, tmp, sim, seen, tick):
     # the caustic classes are on by default (run_ps_dtfe.sh's default, the production runs'), so the
     # cusps box is enabled (unticked) from the start; Exact (the default), the device the program's
     check("the run options show the scripts' defaults; cusps wait for caustics, the slab and projection for planes",
-          w.p_quality.value() == "exact" and w.pipe.quality == "exact" and w.pipe.mode().gpu is None
+          w.p_quality.value() == "exact" and w.pipe.quality == "exact"
+          and w.pipe.mode().gpu is (False if rs.favor_applies(w.pipe) else None)    # (Accuracy: the CPU)
           and w.p_ca.isChecked()
           and w.p_cu.isEnabled() and not w.p_cu.isChecked() and w.p_planes.value() == 1
           and not w.p_thick.isEnabled() and w.p_super.value() == 1 and not w.p_rproject.isEnabled()
@@ -484,10 +487,12 @@ def _pipeline_options(qa, w, tmp, sim, seen, tick):
     w.p_quality.button("exact").setChecked(True)
     qa.processEvents()
     penv = w.pipe.command()[1]
-    check("Exact: the exact deposit (no sample count), the device the program's (DTFE_GPU=auto); the grey lines say "
-          "what it is and where it runs",
-          w.pipe.quality == "exact" and w.pipe.mode().gpu is None and penv["DTFE_EXACT_AVERAGE"] == "1"
-          and penv["SUBSAMPLES"] == "" and penv["DTFE_GPU"] == "auto"
+    acc = rs.favor_applies(w.pipe)                      # a GPU build: Accuracy, the default, pins the CPU
+    check("Exact: the exact deposit (no sample count), the device the program's (DTFE_GPU=auto; on a GPU build "
+          "Accuracy's CPU, DTFE_GPU=0); the grey lines say what it is and where it runs",
+          w.pipe.quality == "exact" and w.pipe.mode().gpu is (False if acc else None)
+          and penv["DTFE_EXACT_AVERAGE"] == "1"
+          and penv["SUBSAMPLES"] == "" and penv["DTFE_GPU"] == ("0" if acc else "auto")
           and w.p_quality_note.text() == rs.QUALITY_TEXT["ps"]["exact"]
           and w.p_runs_on.text() == rs.runs_on_text(w.pipe, w.mem_results)
           and not any("Fast" in t for t in texts()), str(penv))
@@ -645,11 +650,16 @@ def _memory_check(qa, w, sim):
                                                                   for r in res.values()), str(res))
     rep = rs.reported_device(w.spec, w.mem_results)       # (the check names the device, not a share)
     check("... each report names the device the program picked (its header's device line), and the grey 'Runs on' "
-          "line says it (a build without the GPU says so instead)",
+          "line says it (a build without the GPU says so instead; PS-DTFE's Exact on a GPU build: the CPU under "
+          "Accuracy, the default, and the CPU and the GPU together where the GPU is picked under Speed)",
           rep in ("cpu", "gpu") and all(r.get("device") == rep for r in res.values())
           and w.runs_on_note.text() == rs.runs_on_text(w.spec, w.mem_results)
-          and w.runs_on_note.text() == (f"Runs on: the {rep.upper()} (as the memory check reported)"
-                                        if rs.gpu_built("ps") else RUNS_ON_NO_GPU),
+          and w.runs_on_note.text() == (RUNS_ON_NO_GPU if not rs.gpu_built("ps")
+                                        else RUNS_ON_ACCURACY if rs.favor_applies(w.spec)
+                                        and w.spec.favor == "accuracy"
+                                        else RUNS_ON_SPEED if rep == "gpu" and rs.favor_applies(w.spec)
+                                        and w.spec.favor == "speed"
+                                        else f"Runs on: the {rep.upper()} (as the memory check reported)"),
           f"{rep} {w.runs_on_note.text()}")
     os.environ["DTFE_MEM_BUDGET_GB"] = "0.0001"             # a machine far too small
     w.mem_action.trigger()                                    # this time from the menu
@@ -1011,6 +1021,7 @@ def new_user_features(qa, w, tmp, data, sim):
     _layout(qa, w)
     _presets(qa, w, P)
     _machine_use(qa, w, P)
+    _favor_and_grid_buttons(qa, w)
     demo, root, json = _custom_snapshot(qa, w, tmp, P)
     _runs(qa, w)
     x, s99, QTest = _explore(qa, w, tmp, sim, root)
@@ -1251,20 +1262,21 @@ def _polish(qa, w):
                     argv, env = job.command()
                     same = (argv, env) == bare.command()
                 e = getattr(job, "estimator", "ps")
+                dev = "0" if rs.favor_applies(job) and rs.job_favor(job) == "accuracy" else "auto"  # (Accuracy: CPU)
                 same = same and job.to_dict() == dict(b, quality=q)
                 if t == "grids":
                     flags = (("-e" in argv) == (q == "exact")
                              and (("-n" in argv and argv[argv.index("-n") + 1] == "1") == (q == "fast" and e == "ps"))
-                             and "-m" not in argv and env.get("DTFE_GPU") == "auto"
+                             and "-m" not in argv and env.get("DTFE_GPU") == dev
                              and env.get("DTFE_EXACT_AVERAGE") == ("1" if q == "exact" else "0"))
                 elif t == "pipeline":
                     flags = (env["DTFE_EXACT_AVERAGE"] == ("1" if q == "exact" else "0")
                              and env["SUBSAMPLES"] == ("" if q == "exact" else "1")
-                             and env["DTFE_GPU"] == "auto")
+                             and env["DTFE_GPU"] == dev)
                 else:
                     flags = (("--exact" in argv) == (q == "exact") and ("--sampled" in argv) == (q == "fast")
                              and ("--subsamples" in argv) == (q == "fast" and e == "ps")
-                             and "--gpu" not in argv and env.get("DTFE_GPU") == "auto")
+                             and "--gpu" not in argv and env.get("DTFE_GPU") == dev)
                 line = w._shared(t, "quality_note").text() == rs.QUALITY_TEXT[e][q]
                 got.append((t, e, q, same, flags, line))
                 if not (same and flags and line):
@@ -1277,7 +1289,7 @@ def _polish(qa, w):
     check("switching the Quality pair (Grids and Custom: both estimators; Pipeline: PS-DTFE) changes only the job's "
           "quality, the grey line to the estimator's text, and the command as the mode says: Exact -e / --exact, "
           "Fast the sampled average (PS-DTFE: -n 1 / --subsamples 1), no device flag and DTFE_GPU=auto (the program "
-          "picks)",
+          "picks; on a GPU build PS-DTFE's Exact at Accuracy, the default, DTFE_GPU=0)",
           len(got) == 10 and not bad, str(bad[:2]))
     # the controls the two modes replaced are gone: no widget, label or window attribute of theirs is left
     old_names = ["deposit_combo", "o_deposit", "p_deposit", "nsub_spin", "o_nsub", "p_nsub", "gpu_check", "o_gpu",
@@ -1443,10 +1455,23 @@ def _machine_use(qa, w, P):
     w.run_mode_combo.setCurrentIndex(w.run_mode_combo.findData("performance"))
     qa.processEvents()
     mixed = (w.spec.mode().gpu, w.runs_on_note.text(), rs.shell(*w.spec.command()), w.runs_on_note.toolTip())
-    check("PS-DTFE's Exact in performance: the program picks the device (the grey line says so, no tooltip before a "
-          "memory check); its job passes GPU_SHARE=auto and DTFE_RUN_MODE=performance",
-          mixed[0] is None and mixed[1] == auto(ps_gpu) and mixed[3] == ""
-          and " GPU_SHARE=auto " in f" {mixed[2]} " and " DTFE_RUN_MODE=performance " in f" {mixed[2]} ", str(mixed[:2]))
+    check("PS-DTFE's Exact in performance: on a GPU build at Accuracy, the default, the CPU alone (DTFE_GPU=0; the grey "
+          "line says so, no tooltip), elsewhere the program picks the device; its job passes GPU_SHARE=auto and "
+          "DTFE_RUN_MODE=performance",
+          mixed[0] is (False if ps_gpu else None) and mixed[1] == (RUNS_ON_ACCURACY if ps_gpu else auto(ps_gpu))
+          and mixed[3] == "" and " GPU_SHARE=auto " in f" {mixed[2]} " and (" DTFE_GPU=0 " in f" {mixed[2]} ") == ps_gpu
+          and " DTFE_RUN_MODE=performance " in f" {mixed[2]} ", str(mixed[:2]))
+    if ps_gpu:                                              # Speed: the CPU and the GPU together, Speed's share
+        w.favor_pair.button("speed").setChecked(True)
+        qa.processEvents()
+        mixed = (w.spec.mode().gpu, w.runs_on_note.text(), rs.shell(*w.spec.command()), w.runs_on_note.toolTip())
+        w.favor_pair.button("accuracy").setChecked(True)
+        qa.processEvents()
+        check("... at Speed the program picks the device: the CPU and the GPU together (the grey line and its tooltip "
+              "say so), the job passes Speed's GPU share",
+              mixed[0] is None and mixed[1] == RUNS_ON_SPEED and mixed[3] != ""
+              and f" GPU_SHARE={rs.FAVOR_GPU_SHARE} " in f" {mixed[2]} "
+              and " DTFE_RUN_MODE=performance " in f" {mixed[2]} " and w.spec.favor == "accuracy", str(mixed[:2]))
     w.o_run_mode.setCurrentIndex(w.o_run_mode.findData("gentle"))
     w.p_run_mode.setCurrentIndex(w.p_run_mode.findData("performance"))
     qa.processEvents()
@@ -1474,6 +1499,98 @@ def _machine_use(qa, w, P):
     qa.processEvents()
     check("... and back at balanced on every tab", (w.spec.run_mode, w.pipe.run_mode, w.custom.run_mode)
           == ("balanced",) * 3 and w.spec.estimator == "ps" and w.spec.quality == "exact")
+
+
+def _favor_and_grid_buttons(qa, w):
+    """PS-DTFE Exact's 'Exact deposit' row (Speed: the CPU and the GPU together; Accuracy: the CPU alone) on the three
+    run tabs, on a GPU build (faked) and without one; the Grid row's size buttons. Ends where it began: Accuracy (the
+    default since the Dec 2026 CPU deposit), PS-DTFE Exact, the grids as they were."""
+    print("exact deposit favor, grid buttons:")
+    import app_tabs as T
+    built = rs.gpu_built
+    pairs = [w._shared(t, "favor") for t in T.RUN_TABS]
+    shown = lambda f: f.parentWidget().layout().isRowVisible(f)          # noqa: E731
+    w.tabs.setCurrentIndex(A.GRIDS)
+    w.ps_radio.setChecked(True)
+    w.quality_pair.button("exact").setChecked(True)
+    p_quality = w.p_quality.value()                  # (the Pipeline tab is on Fast after its own tests)
+    w.p_quality.button("exact").setChecked(True)
+    qa.processEvents()
+    try:
+        rs.gpu_built = lambda est, precision="single", dim=3: dim != 2
+        w.refresh()
+        qa.processEvents()
+        start = ([p.value() for p in pairs], [s.favor for s in (w.spec, w.custom, w.pipe)], [shown(p) for p in pairs])
+        cmd, env, penv = rs.shell(*w.spec.command()), w.spec.command()[1], w.pipe.command()[1]
+        check("a GPU build: the 'Exact deposit' row on the three run tabs, Accuracy at the start: the CPU alone "
+              "(DTFE_GPU=0, no GPU share of its own), in the spec, the command, the pipeline's environment and the "
+              "grey line",
+              start == (["accuracy"] * 3, ["accuracy"] * 3, [True] * 3)
+              and " DTFE_GPU=0 " in f" {cmd} " and env["GPU_SHARE"] == "auto"
+              and w.runs_on_note.text() == "Runs on: the CPU (Accuracy)" and w.runs_on_note.toolTip() == ""
+              and penv["DTFE_GPU"] == "0" and penv["GPU_SHARE"] == "auto", f"{start} {cmd}")
+        w.favor_pair.button("speed").setChecked(True)
+        w.p_favor.button("speed").setChecked(True)
+        qa.processEvents()
+        env, penv = w.spec.command()[1], w.pipe.command()[1]
+        speed = (w.runs_on_note.text(), w.runs_on_note.toolTip(), env["GPU_SHARE"], penv["GPU_SHARE"],
+                 env["DTFE_GPU"], penv["DTFE_GPU"])
+        check(f"... Speed: a GPU share of {rs.FAVOR_GPU_SHARE} in the jobs, the device the program's (DTFE_GPU=auto), "
+              "the grey line says the CPU and the GPU together; the Custom tab keeps its own choice",
+              w.spec.favor == "speed" and w.pipe.favor == "speed"
+              and speed[0] == "Runs on: the CPU and the GPU together (Speed)" and speed[1] != ""
+              and speed[2] == speed[3] == rs.FAVOR_GPU_SHARE and speed[4] == speed[5] == "auto"
+              and w.custom.favor == "accuracy" and w.o_favor.value() == "accuracy", str(speed))
+        w.quality_pair.button("fast").setChecked(True)
+        qa.processEvents()
+        fast = shown(w.favor_pair)
+        w.dtfe_radio.setChecked(True)
+        w.quality_pair.button("exact").setChecked(True)
+        qa.processEvents()
+        dtfe = shown(w.favor_pair)
+        w.ps_radio.setChecked(True)
+        qa.processEvents()
+        check("... the row only for PS-DTFE's Exact (hidden for Fast and for standard DTFE); the choice stays",
+              not fast and not dtfe and shown(w.favor_pair) and w.favor_pair.value() == "speed", f"{fast} {dtfe}")
+        rs.gpu_built = lambda *a, **k: False
+        w.refresh()
+        qa.processEvents()
+        check("a build without the GPU: no 'Exact deposit' row on any tab, the job the CPU's as before",
+              not any(shown(p) for p in pairs) and w.spec.command()[1]["GPU_SHARE"] == "auto"
+              and w.runs_on_note.text() == "Runs on: the CPU (this build has no GPU)", w.runs_on_note.text())
+    finally:
+        rs.gpu_built = built
+        w.favor_pair.button("accuracy").setChecked(True)
+        w.p_favor.button("accuracy").setChecked(True)
+        w.p_quality.button(p_quality).setChecked(True)
+        w.refresh()
+        qa.processEvents()
+    check("... and back at Accuracy", [s.favor for s in (w.spec, w.custom, w.pipe)] == ["accuracy"] * 3
+          and w.spec.estimator == "ps" and w.spec.quality == "exact" and w.pipe.quality == p_quality)
+    combos = [w._shared(t, "grid") for t in T.RUN_TABS]
+    was = [c.currentText() for c in combos]
+    texts = [[b.text() for b in c.presets] for c in combos]
+    w.grid_combo.presets[2].click()                  # 2048
+    w.p_grid.presets[3].click()                      # 4096
+    qa.processEvents()
+    clicked = (w.spec.grid, w.grid_combo.currentText(), [b.isChecked() for b in w.grid_combo.presets],
+               w.pipe.grid, [b.isChecked() for b in w.p_grid.presets], w.custom.grid)
+    w.grid_combo.setCurrentText("300")
+    qa.processEvents()
+    typed = (w.spec.grid, [b.isChecked() for b in w.grid_combo.presets])
+    w.grid_combo.setCurrentText("512")
+    qa.processEvents()
+    picked = [b.isChecked() for b in w.grid_combo.presets]
+    check("the Grid row: a button per usual size (512, 1024, 2048, 4096) on the three run tabs; a click sets the grid "
+          "(the spec, the combo), the button of the size in the combo shows pressed, none for another size",
+          texts == [["512", "1024", "2048", "4096"]] * 3
+          and clicked == (2048, "2048", [False, False, True, False], 4096, [False, False, False, True], int(was[1]))
+          and typed == (300, [False] * 4) and picked == [True, False, False, False], f"{texts[0]} {clicked} {typed}")
+    for c, t in zip(combos, was):
+        c.setCurrentText(t)
+    qa.processEvents()
+    check("... and back at the grids it had", [c.currentText() for c in combos] == was
+          and str(w.spec.grid) == was[0] and str(w.pipe.grid) == was[2], f"{was}")
 
 
 def _custom_snapshot(qa, w, tmp, P):
@@ -1572,10 +1689,12 @@ def _custom_snapshot(qa, w, tmp, P):
     combo.setCurrentIndex(combo.findData("Standard"))
     w._apply_preset("custom")
     qa.processEvents()
-    check("... and Standard is Exact: PS-DTFE's exact deposit, the device the program's; the pair and the grey lines "
-          "follow",
-          w.custom.quality == "exact" and w.o_quality.value() == "exact" and w.custom.mode().gpu is None
-          and w.o_runs_on.text() == auto
+    acc = rs.favor_applies(w.custom)                    # (a GPU build: Accuracy, the default, the CPU alone)
+    check("... and Standard is Exact: PS-DTFE's exact deposit, the device the program's (on a GPU build at Accuracy, "
+          "the default, the CPU alone); the pair and the grey lines follow",
+          w.custom.quality == "exact" and w.o_quality.value() == "exact"
+          and w.custom.mode().gpu is (False if acc else None)
+          and w.o_runs_on.text() == (RUNS_ON_ACCURACY if rs.gpu_built("ps") else auto)
           and w.o_quality_note.text() == rs.QUALITY_TEXT["ps"]["exact"], w.o_runs_on.text())
     for name in ("Quick look", "Standard", "Publication"):
         combo.setCurrentIndex(combo.findData(name))

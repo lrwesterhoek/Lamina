@@ -20,7 +20,9 @@ static inline void psDepositThreadMode(PSPassCtx const &passCtx, PSLayoutCtx con
         double const extra = psDepositThreadBytes();
         if ( accBytes > 0. )   // (the quotient capped before the int conversion: a few cells' copy is a few bytes)
             nDepThreads = std::max( 1, std::min( nDepThreads, 1 + int( std::min( double(nDepThreads), extra / accBytes ) ) ) );
-        size_t const blocks = noTotalCells / 256 + 1;                      // at least a few blocks per thread (DEP_BLOCK)
+        // at least a few blocks per thread (DEP_BLOCK); a window-loaded partition counts the file's cells, so its team and
+        // mode are the full load's (the static rule's sums depend on them)
+        size_t const blocks = passCtx.noTotalCellsFile / 256 + 1;
         int const blockCap = std::max( 1, int( blocks / 4 ) + 1 );
         nDepThreads = std::max( 1, std::min( nDepThreads, blockCap ) );
         int const slabThreads = std::max( 1, std::min( wantThreads, blockCap ) );

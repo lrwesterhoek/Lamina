@@ -25,11 +25,12 @@ RUN_TABS = ("grids", "custom", "pipeline")
 # the widgets the three run tabs share, built by _quality_group, _ps_options_group, _fields_group and _more_group,
 # under each tab's own attribute names (the other mixins, app_specs.py and the tests reach them by these names);
 # None: the tab has no such widget. Per estimator there are two quality modes, Exact and Fast (runspec.quality_mode
-# says what each implies): no other control for the accuracy or the speed of a run
+# says what each implies), and under PS-DTFE's Exact in 3D the favor, Speed or Accuracy (runspec.favor_applies)
 SHARED_WIDGETS = {
     #  role                      Grids            Custom snapshot   Pipeline
     "quality":                 ("quality_pair",  "o_quality",      "p_quality"),
     "quality_note":            ("quality_note",  "o_quality_note", "p_quality_note"),
+    "favor":                   ("favor_pair",    "o_favor",        "p_favor"),
     "grid":                    ("grid_combo",    "o_grid",         "p_grid"),
     "grid_cells":              ("grid_cells",    "o_grid_cells",   "p_grid_cells"),
     "run_mode":                ("run_mode_combo", "o_run_mode",    "p_run_mode"),
@@ -354,6 +355,10 @@ class TabsMixin:
         pair = ChoiceRadios([(q, rs.QUALITY_NAME[q], rs.QUALITY_TIP[q]) for q in rs.QUALITIES])
         pair.changed.connect(self._changed)
         note = FormNote()                   # what the choice is for the tab's estimator (_sync_quality)
+        # PS-DTFE Exact's devices (runspec.FAVORS): a row only where the favor decides them (_sync_quality)
+        favor = ChoiceRadios([(f, rs.FAVOR_NAME[f] + (" (CPU + GPU)" if f == "speed" else " (CPU, exact)"),
+                               rs.FAVOR_TIP[f]) for f in rs.FAVORS])
+        favor.changed.connect(self._changed)
         row, combo, cells = grid_row(self, self._changed)
         # the machine use (--run-mode, the drivers' DTFE_RUN_MODE), then where the run goes (rs.runs_on_text: a Device
         # override, else the program's pick, named once a memory check reported it), information only
@@ -368,10 +373,11 @@ class TabsMixin:
         runs_on = FormNote()
         g.form.addRow(L["quality"], pair)
         g.form.addRow("", note)
+        g.form.addRow("Exact deposit", favor)
         g.form.addRow("Grid", row)
         g.form.addRow(P.label("run_mode"), mode)
         g.form.addRow("", runs_on)
-        for role, w in (("quality", pair), ("quality_note", note), ("grid", combo), ("grid_cells", cells),
+        for role, w in (("quality", pair), ("quality_note", note), ("favor", favor), ("grid", combo), ("grid_cells", cells),
                         ("run_mode", mode), ("runs_on", runs_on)):
             self._set_shared(tab, role, w)
         return g
@@ -387,6 +393,11 @@ class TabsMixin:
         if est == "ps" and q == "fast" and spec.mode().nsub != 1:   # an Advanced count: the line names none
             text = rs.QUALITY_TEXT_PS_FAST_SAMPLES
         self._shared(tab, "quality_note").setText(text)
+        favor = self._shared(tab, "favor")
+        favor.parentWidget().layout().setRowVisible(favor, rs.favor_applies(spec))
+        on_device_row = "gpu" in rs.job_advanced(spec) and "gpu" not in rs.advanced_refused(spec)
+        favor.setEnabled(not on_device_row)     # (an Advanced Device the job passes decides the device instead)
+        favor.setToolTip("The Advanced Device row decides the device" if on_device_row else "")
         runs_on = self._shared(tab, "runs_on")
         runs_on.setText(rs.runs_on_text(spec, self.mem_results))
         runs_on.setToolTip(rs.runs_on_tip(spec, self.mem_results))
