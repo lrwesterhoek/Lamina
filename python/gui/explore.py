@@ -148,6 +148,9 @@ GRID_ZOOM_KIND_TIP = ("What a zoomed panel shows of its square. Magnify: the pan
 GROUP_CUSTOM = "custom snapshots"
 GROUP_OPENED = "opened files"
 KEPT_ZOOM_TEXT = "zoom window "     # the zoom line's start when a window carried from another output is not shown
+# the points (cells) along each side of a zoom evaluated again, the map's and the nested zoom's squares: as fine as the
+# 4096² hi-res slices (Luuk, Dec 2026). A 4096² point zoom holds ~3 GB of fields in the GUI, an exact one ~1.5 GB
+ZOOM_RES_DEFAULT = 4096
 # what a drag on the map computes (the Zoom group's pair): the query server's point values, at once, or the program
 # run again on the region for its exact cell averages. Both are exact in their own way: the words are not Fast/Exact
 ZOOM_VIEW_TEXT = "Magnify (instant)"
@@ -1101,7 +1104,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         tip_auto(self.grid_zoom_kind, GRID_ZOOM_KIND_TIP)
         self.grid_zoom_kind.currentIndexChanged.connect(self._grid_zoom_kind_changed)
         erow.addWidget(self.grid_zoom_kind)
-        self.grid_zoom_res = QSpinBox(minimum=64, maximum=4096, value=512, singleStep=64)
+        self.grid_zoom_res = QSpinBox(minimum=64, maximum=4096, value=ZOOM_RES_DEFAULT, singleStep=64)
         self.grid_zoom_res.setSuffix(" per side")
         self.grid_zoom_res.setToolTip("Points along each side of an evaluated square (exact cell averages: cells)")
         self.grid_zoom_res.editingFinished.connect(self._grid_zoom_kind_changed)
@@ -1203,7 +1206,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         tip_auto(self.zoom_kind.button("exact"), ZOOM_EXACT_TIP)
         v.addWidget(self.zoom_kind)
         zrow = QHBoxLayout()
-        self.zoom_res = QSpinBox(minimum=64, maximum=4096, value=512, singleStep=64)
+        self.zoom_res = QSpinBox(minimum=64, maximum=4096, value=ZOOM_RES_DEFAULT, singleStep=64)
         self.zoom_res.setSuffix(" per side")
         self.zoom_res.setToolTip("Points along each side of the zoomed region (exact cell averages: cells)")
         zrow.addWidget(self.zoom_res)

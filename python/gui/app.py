@@ -489,6 +489,7 @@ class MainWindow(TabsMixin, SpecsMixin, RunMixin, MenusMixin, CheckMixin, Advanc
         self.fields_box.sync_lambda()
         self.cu_check.setEnabled(s.caustics)
         self.vg_check.setEnabled(bool(s.slice_plane))       # the hi-res slice works with both estimators
+        self._sync_output()                 # grid files or a slice stack: their own groups and rows
         # ---- Custom snapshot tab
         c = self.custom
         cps = c.estimator == "ps"
@@ -570,7 +571,8 @@ class MainWindow(TabsMixin, SpecsMixin, RunMixin, MenusMixin, CheckMixin, Advanc
                      or (tab == PIPELINE and bool(self.pipe.sims) and rs.root_ok(job.data_root))
                      or (tab == OWN and self._custom_checkable()))
         mem_ok = self._mcheck is not None or (checkable and self.proc is None)
-        self.mem_btn.setVisible(tab in (GRIDS, PIPELINE, OWN))
+        # (a slice stack sizes its runs from the memory itself: no memory check)
+        self.mem_btn.setVisible(tab in (GRIDS, PIPELINE, OWN) and not (tab == GRIDS and self.spec.is_stack()))
         self.mem_btn.setText("Cancel check" if self._mcheck is not None else "Check memory")
         self.mem_btn.setEnabled(mem_ok)
         self.stop_btn.setEnabled(self.proc is not None or self._queue_running)
@@ -592,6 +594,8 @@ class MainWindow(TabsMixin, SpecsMixin, RunMixin, MenusMixin, CheckMixin, Advanc
             size = (f"   ·   ≈ {raw / 1e9:.1f} GB to download, {merged / 1e9:.1f} GB merged"
                     if rs.dm_particles(d.sim) and (raw or merged) else "")
             return f"{len(steps)} step{'s' if len(steps) != 1 else ''}{size}{free}"
+        if tab == GRIDS and self.spec.is_stack():
+            return self.spec.stack_estimate()
         if tab == GRIDS:
             s = self.spec
             n = len(s.snapshots)
@@ -798,6 +802,7 @@ class MainWindow(TabsMixin, SpecsMixin, RunMixin, MenusMixin, CheckMixin, Advanc
         self.spec.advanced = {}
         self.spec.sim = rec.sim
         self.spec.snapshots = [rec.snap] if rec.snap is not None else []
+        self.spec.output = "grids"              # (a run log is a run of the grid files, never a slice stack)
         rs.keep_run_count(self.spec, rec)
         self._load_into_widgets()
         switched, now = self._advanced_loaded, rs.job_advanced(self.spec)

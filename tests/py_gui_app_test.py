@@ -169,6 +169,7 @@ def main():
         _window(qa, w, spec)
         _form_widths(qa, w)
         seen, tick = _grids_run(w, sim)
+        _slice_stack(qa, w, tmp, sim)
         _plots_run(qa, w)
         _pipeline_run(qa, w, sim)
         _pipeline_options(qa, w, tmp, sim, seen, tick)
@@ -332,6 +333,88 @@ def _grids_run(w, sim):
     check("outputs written with the chosen prefix",
           all((sim / f"snapdir_{n:03d}" / "ps_gui.a_den").is_file() for n in (50, 99)))
     return seen, tick
+
+
+def _slice_stack(qa, w, tmp, sim):
+    """The Grids tab's Output: Slice stack: its own groups and rows, the stack tool's command per snapshot, the estimate;
+    a REAL stack from the Run button (the slice bar, the stack on disk), the same job again (complete), other fields
+    refused, the column copy after it; then back to the grid files."""
+    print("slice stack:")
+    w.tabs.setCurrentIndex(A.GRIDS)
+    w.grid_combo.setCurrentText("16")
+    w.output_pair.set_value("stack")
+    qa.processEvents()
+    s = w.spec
+    check("Output: Slice stack shows the stack's fields (the stack tool's three ticked) in place of the Fields, Phase "
+          "space and Hi-res slice groups, a grey line naming the stack folder; no output prefix, start over, scratch "
+          "folder or memory check",
+          s.is_stack() and s.stack_fields == ["density", "streams", "caustic"]
+          and [n for n, cb in w.stack_checks.items() if cb.isChecked()] == ["density", "streams", "caustic"]
+          and not w.stack_box.isHidden() and w.fields_box.isHidden() and w.ps_group.isHidden()
+          and w.slice_group.isHidden() and not w.output_note.isHidden() and "exact_stack_z16x16" in w.output_note.text()
+          and w.prefix_edit.isHidden() and w.so_check.isHidden() and w.scratch_edit.isHidden()
+          and not w.tess_edit.isHidden() and w.mem_btn.isHidden(), w.output_note.text())
+    cmd = w.cmd_view.toPlainText()
+    check("the command is the stack tool's, one per ticked snapshot (exact, the grid, the stack's fields); the estimate "
+          "gives the stack's size and the free disk",
+          cmd.count("python/tools/pointeval_stack.py") == 2 and "--snap 50" in cmd and "--snap 99" in cmd
+          and "--method exact --grid 16 --fields density streams caustic" in cmd
+          and w.estimate.text().startswith("slice stack 16³") and "free" in w.estimate.text()
+          and w.run_btn.isEnabled(), cmd + " | " + w.estimate.text())
+    w.snap_list.item(0).setCheckState(w.snap_list.item(0).checkState().Unchecked)     # snapshot 050 off
+    w.tess_edit.setText(str(tmp / "stack cache"))        # (not the data root's: the Explore checks build that one)
+    w.tess_edit.editingFinished.emit()
+    qa.processEvents()
+    seen = set()
+    w.bar.valueChanged.connect(lambda v: w.proc is not None and seen.add((v, w.bar.maximum(), w.bar.format())))
+    w.run_btn.click()
+    dt = wait_idle(w, 300)
+    folder = sim / "snapdir_099" / "exact_stack_z16x16"
+    done = (folder / "done.u8").read_bytes() if (folder / "done.u8").is_file() else b""
+    log = w.log.toPlainText()
+    check(f"a real stack from the Run button finishes ({dt:.0f} s): the slice bar reached 16/16, every slice marked "
+          "done, the tessellation cache in the folder the tab names",
+          w.status.text() == "Finished" and (16, 16, "slices %v/%m") in seen and done == b"\x01" * 16
+          and "16/16 slices written" in log and (tmp / "stack cache").is_dir(),
+          f"{w.status.text()} {sorted(seen)[-2:]} {done!r}")
+    qa.processEvents()
+    lines = [w.checks.item(i).text() for i in range(w.checks.count())]
+    check("... then the checks say it is complete: nothing to compute", any("is complete" in t for t in lines),
+          " | ".join(lines))
+    w.stack_checks["velocity"].setChecked(True)
+    qa.processEvents()
+    lines = [w.checks.item(i).text() for i in range(w.checks.count())]
+    check("other fields than the stack folder holds: an error, Run off (the folder is never overwritten)",
+          any("other fields (density, streams, caustic)" in t for t in lines) and not w.run_btn.isEnabled(),
+          " | ".join(lines))
+    w.stack_checks["velocity"].setChecked(False)
+    w.stack_cols.setChecked(True)
+    qa.processEvents()
+    check("the column copy: a step after the stack (stack_columns.py on its folder), counted in the estimate",
+          "python/tools/stack_columns.py" in w.cmd_view.toPlainText() and "column copy" in w.estimate.text()
+          and [st.after for st in w.spec.steps()] == ["", "exact stack GUITEST-1-Dark 099"], w.cmd_view.toPlainText())
+    w.run_btn.click()
+    dt = wait_idle(w, 300)
+    log = w.log.toPlainText()
+    check(f"... run: the complete stack computes nothing, the copy is written ({dt:.0f} s)",
+          w.status.text() == "Finished" and "nothing to do" in log
+          and all((folder / f).is_file() for f in ("density.f32.cols", "streams.u16.cols", "caustic.u8.cols")),
+          w.status.text() + " " + log[-400:])
+    w.stack_cols.setChecked(False)
+    w.tess_edit.setText("")
+    w.tess_edit.editingFinished.emit()
+    w.output_pair.set_value("grids")
+    w.grid_combo.setCurrentText("32")
+    w._select_snaps("all")
+    qa.processEvents()
+    shutil.rmtree(folder, ignore_errors=True)
+    shutil.rmtree(tmp / "stack cache", ignore_errors=True)
+    check("back to the grid files: the Fields, Phase space and Hi-res slice groups, the prefix row, the memory check and "
+          "the run script's command again",
+          not w.spec.is_stack() and not w.fields_box.isHidden() and not w.ps_group.isHidden()
+          and not w.slice_group.isHidden() and w.stack_box.isHidden() and w.output_note.isHidden()
+          and not w.prefix_edit.isHidden() and not w.mem_btn.isHidden()
+          and w.cmd_view.toPlainText() == w.spec.shell_line() and w.spec.grid == 32 and w.spec.snapshots == [50, 99])
 
 
 def _plots_run(qa, w):
@@ -1415,10 +1498,17 @@ def _machine_use(qa, w, P):
         form = combo.parentWidget().layout()
         row = form.getWidgetPosition(combo)[0]
         above = form.itemAt(row - 1, QFormLayout.LabelRole)
+        if combo is w.run_mode_combo:       # (the Grids tab: its Output row and grey line between)
+            out = form.itemAt(row - 2, QFormLayout.LabelRole)
+            if not (form.itemAt(row - 1, QFormLayout.FieldRole).widget() is w.output_note
+                    and out.widget().text() == "Output" and form.labelForField(w.output_pair) is out.widget()):
+                return False
+            above = form.itemAt(row - 3, QFormLayout.LabelRole)
         return (form.getWidgetPosition(line)[0] == row + 1 and form.labelForField(combo).text() == "Machine use"
                 and above is not None and above.widget() is not None and above.widget().text() == "Grid")
     tips = [str(c.itemData(i, Qt.ToolTipRole) or "") for c in combos for i in range(c.count())]
-    check("the Machine use selector sits below the grid row on the Grids, Custom snapshot and Pipeline tabs, its grey "
+    check("the Machine use selector sits below the grid row on the Grids (its Output row between), Custom snapshot and "
+          "Pipeline tabs, its grey "
           "'Runs on' line right below it: one kind of widget, the three modes in order, balanced at the start, each "
           "item with its tip (at most two lines, no '--'); the tooltip the first sentence of the binary's own help",
           all(isinstance(c, QComboBox) and placed(c, ln) for c, ln in zip(combos, lines))

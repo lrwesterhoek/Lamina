@@ -89,6 +89,10 @@ class SpecsMixin:
         self.prefix_edit.setText(s.output_prefix)
         self.so_check.setChecked(s.start_over)
         self.run_mode_combo.setCurrentIndex(self.run_mode_combo.findData(self._known_mode(s.run_mode)))
+        self.output_pair.set_value(s.output)
+        for name, cb in self.stack_checks.items():
+            cb.setChecked(name in s.stack_fields)
+        self.stack_cols.setChecked(s.stack_columns)
         # Pipeline
         self.p_nu.setCurrentText(str(p.nu))
         self.p_adaptive.setChecked(p.adaptive)
@@ -206,6 +210,9 @@ class SpecsMixin:
         s.output_prefix = self.prefix_edit.text().strip()
         s.start_over = self.so_check.isChecked()
         s.run_mode = self.run_mode_combo.currentData() or "balanced"
+        s.output = self.output_pair.value()
+        s.stack_fields = [n for n, _, _ in rs.STACK_FIELDS if self.stack_checks[n].isChecked()]
+        s.stack_columns = self.stack_cols.isChecked()
         # Pipeline
         p.sims = _checked(self.p_sims)
         p.nu = _int(self.p_nu.currentText())

@@ -25,7 +25,8 @@ class CheckMixin:
         self._read_widgets()
         tab = self.tabs.currentIndex()
         if tab == _app.GRIDS:
-            if not self.spec.snapshots:         # either estimator: run_ps_dtfe.sh or run_dtfe.sh AUTO_TUNE_REPORT=1
+            # either estimator: run_ps_dtfe.sh or run_dtfe.sh AUTO_TUNE_REPORT=1 (a slice stack sizes its runs itself)
+            if not self.spec.snapshots or self.spec.is_stack():
                 return
             key = self.spec.memory_key()
             passes = [(self.spec.sim, None, sorted(self.spec.snapshots))]
@@ -176,7 +177,7 @@ class CheckMixin:
         if self._mcheck is not None:
             return [("info", "checking memory…")]
         out: list[tuple[str, str]] = []
-        if tab == _app.GRIDS and self.spec.sim:
+        if tab == _app.GRIDS and self.spec.sim and not self.spec.is_stack():
             s = self.spec
             res = self.mem_results.get(s.memory_key(), {})
             fits, unchecked = [], []

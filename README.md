@@ -419,7 +419,11 @@ start asks for the data folder, builds the programs if needed and offers a demo 
 Quality (Exact or Fast), under PS-DTFE's Exact on a GPU build the Exact deposit (Speed: the CPU and the GPU together;
 Accuracy: the CPU alone), the Grid (a button per usual size, 512 to 4096, or any size) and the Machine use (Gentle,
 Balanced or Performance) and shows the commands its choices stand for, which it can export as a bash script or a
-SLURM job.
+SLURM job. The Grids tab's *Output* writes the run scripts' *Grid files* or a *Slice stack*: the same grid's exact cell
+averages a few slices at a time, through `python/tools/pointeval_stack.py --method exact --grid N` into
+`<snapdir>/exact_stack_z<N>x<N>/` (so a 4096^3 field needs a few GB of memory), with its own fields (density, stream
+count and caustics by default), after a check of the free disk. A stopped stack continues where it was, a tick adds its
+column copy, and the bar shows the slices written and the ETA.
 
 `python/analyze.py` runs the core analysis of one simulation on its grids: `check` (which snapshots have grids),
 `compute` (caches the smoothed density, Hessian and void catalogue), `plot` (the core figures), `all` (the default),

@@ -154,6 +154,7 @@ def main():
         device_cpu_gpu(tmp)
         favor_choice(tmp)
         finishing_round(tmp)
+        slice_stacks(tmp, sim)
     finally:
         shutil.rmtree(tmp.parent)
     print("-" * 60)
@@ -4850,6 +4851,206 @@ def older_version_logs():
               == [True, False, True, False])
     finally:
         shutil.rmtree(d, ignore_errors=True)
+
+
+def slice_stacks(tmp: Path, sim: Path):
+    """The Grids tab's Output: Slice stack (rs.OUTPUTS): pointeval_stack.py's exact stack of the job's N^3 grid per
+    snapshot, with the job's fields, machine use, device, partitions and cache; the column copy after it; the numbers
+    the launcher repeats from the stack tool; the checks (PS-DTFE's Exact, merged snapshots, a stack folder that holds
+    another stack, the free disk); the estimate, the progress line, the queue summary, the export."""
+    print("launcher: slice stacks:")
+    import json
+    import numpy as np
+    sys.path.insert(0, str(ROOT / "python" / "tools"))
+    import pointeval_stack as PES
+    from dtfelib import pointstack as PS
+    root = str(tmp)
+    run = lambda adv=None, **k: rs.RunSpec(**{"data_root": root, "sim": "TNG100-3-Dark", "snapshots": [99],  # noqa
+                                              "grid": 64, "output": "stack", "advanced": adv or {}, **k})
+    plain = rs.RunSpec(data_root=root, sim="TNG100-3-Dark", snapshots=[99])
+    check("the grid files are the default output; a stack's fields default to the stack tool's three; an unknown output "
+          "reads as the grid files; unknown or repeated stack fields are dropped, the rest kept in the tool's order",
+          plain.output == "grids" and not plain.is_stack() and plain.stack_fields == list(PS.DEFAULT_FIELDS)
+          and rs.RunSpec.from_dict(dict(plain.to_dict(), output="bogus")).output == "grids"
+          and rs.RunSpec.from_dict(dict(plain.to_dict(), stack_fields=["velDiv", "bogus", "density", "velDiv"]))
+          .stack_fields == ["density", "velDiv"]
+          and rs.RunSpec.from_dict(run(stack_columns=True).to_dict()).stack_columns is True)
+    files = {n: PS.FIELDS[n][0] for n in PS.FIELDS}
+    nbytes = {n: PS.FIELDS[n][2] * np.dtype(PS.FIELDS[n][1]).itemsize for n in PS.FIELDS}
+    check("the launcher's copies of the stack tool's numbers are the tool's: the fields, their files and bytes per "
+          "cell, the window's memory per cell, its share of the memory, the most slices per run",
+          [n for n, _, _ in rs.STACK_FIELDS] == list(PS.FIELDS) and rs.STACK_FILES == files and rs.STACK_BYTES == nbytes
+          and rs.STACK_CELL_BYTES == PES.EXACT_CELL_BYTES and rs.STACK_MEMORY_SHARE == PES.EXACT_MEMORY_SHARE
+          and rs.STACK_MAX_SLICES_PER_RUN == PES.EXACT_MAX_SLICES_PER_RUN and rs.STACK_AXIS == "z",
+          f"{rs.STACK_FILES} {rs.STACK_BYTES}")
+
+    def after(a, flag):
+        return a[a.index(flag) + 1] if flag in a else None
+    st = run(run_mode="performance").steps()
+    argv, env = st[0].argv, st[0].env
+    parsed = PES.parse_args(argv[2:])
+    check("a stack step runs the stack tool for each snapshot: exact cell averages of the job's grid along z with the "
+          "stack's fields and the machine use, the data root in its environment; the tool's own parser takes it",
+          len(st) == 1 and argv[:2] == [rs.PYTHON, str(rs.STACK_SCRIPT)] and after(argv, "--method") == "exact"
+          and after(argv, "--grid") == "64" and after(argv, "--snap") == "99" and after(argv, "--sim") == "TNG100-3-Dark"
+          and argv[argv.index("--fields") + 1:argv.index("--run-mode")] == ["density", "streams", "caustic"]
+          and after(argv, "--run-mode") == "performance" and env.get("DTFE_DATA_ROOT") == root
+          and parsed.method == "exact" and parsed.grid == 64 and parsed.fields == ["density", "streams", "caustic"]
+          and "--cache" not in argv and "--partition" not in argv and st[0].label == "exact stack TNG100-3-Dark 099",
+          rs.shell(argv, env))
+    two = run(snapshots=[99, 4], stack_columns=True).steps()
+    check("two snapshots: a stack each, in snapshot order, each followed by its column copy (stack_columns.py on that "
+          "stack's folder, only after the stack ran)",
+          [x.label for x in two] == ["exact stack TNG100-3-Dark 004", "column copy TNG100-3-Dark 004",
+                                     "exact stack TNG100-3-Dark 099", "column copy TNG100-3-Dark 099"]
+          and two[1].argv == [rs.PYTHON, str(rs.COLUMNS_SCRIPT), str(sim / "snapdir_004" / "exact_stack_z64x64")]
+          and two[1].after == two[0].label and two[3].after == two[2].label, str([x.label for x in two]))
+    with fake_build("gpu"):
+        acc, speed = run().stack_command(99), run(favor="speed").stack_command(99)
+        dev = {v: run({"gpu": v}).stack_command(99) for v in (True, False, "mixed")}
+        knobs = run({"partition": 4, "max_concurrent": 2, "mem_budget_gb": 40},
+                    tess_cache=str(tmp / "tc"), stack_fields=["velocity", "density"]).stack_command(99)
+        refused = run({"nsub": 3, "precision": "double", "parallel_triangulation": True, "ordered_merge": False,
+                       "face_gradient": False})
+        ref_lines = [m for lv, m in refused.problems() if lv == "warning" and "Advanced" in m]
+        ref_cmd, base_cmd = refused.stack_command(99), run().stack_command(99)
+    check("the device as on the run tabs: Accuracy the CPU ('--favor accuracy', DTFE_GPU=0), Speed both ('--favor "
+          "speed', the tool's share); an Advanced Device GPU alone '--gpu-share 1', CPU + GPU Speed, CPU Accuracy",
+          after(acc[0], "--favor") == "accuracy" and acc[1]["DTFE_GPU"] == "0"
+          and after(speed[0], "--favor") == "speed" and "--gpu-share" not in speed[0] and speed[1]["DTFE_GPU"] == "auto"
+          and after(dev[True][0], "--favor") == "speed" and after(dev[True][0], "--gpu-share") == "1"
+          and after(dev["mixed"][0], "--favor") == "speed" and "--gpu-share" not in dev["mixed"][0]
+          and after(dev[False][0], "--favor") == "accuracy",
+          f"{acc} {speed} {dev}")
+    check("... the Advanced partitions, concurrent partitions and memory budget, the tessellation cache folder; the "
+          "fields in the tool's order",
+          after(knobs[0], "--partition") == "4" and after(knobs[0], "--max-concurrent") == "2"
+          and knobs[1].get("DTFE_MEM_BUDGET_GB") == "40" and after(knobs[0], "--cache") == str(tmp / "tc")
+          and knobs[0][knobs[0].index("--fields") + 1:knobs[0].index("--run-mode")] == ["density", "velocity"],
+          str(knobs))
+    check("... the overrides a stack does not take are listed as not passed, and its command does not change",
+          len(ref_lines) == 5 and all("slice" in m and "Automatic applies" in m for m in ref_lines)
+          and ref_cmd == base_cmd, " | ".join(ref_lines))
+
+    def msgs(spec, level="error"):
+        return [m for lv, m in spec.problems() if lv == level]
+    check("a stack is PS-DTFE's Exact with at least one field, and needs the merged snapshot (the checks say so)",
+          any("choose PS-DTFE" in m for m in msgs(run(estimator="dtfe")))
+          and any("choose Exact" in m for m in msgs(run(quality="fast")))
+          and any("no stack fields" in m for m in msgs(run(stack_fields=[])))
+          and any("combined_NNN.hdf5" in m and "007" in m for m in msgs(run(snapshots=[7])))
+          and not msgs(run()), str(msgs(run())))
+    check("... no grid-file checks (scratch folder, prefix, the grids' memory) for a stack",
+          not msgs(run(scratch_dir="/nonexistent/scratch", output_prefix="two words"))
+          and not any("full-resolution" in m for m in msgs(run(grid=4096), "warning")))
+    # each snapshot's stack folder as the job finds it
+    folder = sim / "snapdir_099" / "exact_stack_z64x64"
+
+    def fake_stack(fields, written, slices=64, method="exact", text=None):
+        shutil.rmtree(folder, ignore_errors=True)
+        folder.mkdir(parents=True)
+        (folder / "stack.json").write_text(text if text is not None else json.dumps(
+            {"method": method, "fields": fields, "slices": slices, "nu": 64, "nv": 64}))
+        (folder / "done.u8").write_bytes(bytes([1] * written + [0] * (slices - written)))
+    try:
+        fake_stack(["density", "streams", "caustic"], 40)
+        part = run()
+        plan = part.stack_plan()
+        part_info = msgs(part, "info")
+        fake_stack(["density", "caustic", "streams"], 64)
+        done = run()
+        done_info, done_cmd = msgs(done, "info"), done.stack_command(99)[0]
+        done_plan = done.stack_plan()
+        fake_stack(["density"], 10)
+        other = msgs(run())
+        fake_stack(["density", "streams", "caustic"], 1, slices=32)
+        other_geo = msgs(run())
+        fake_stack([], 0, text="{not json")
+        broken = msgs(run())
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+    total = 64 ** 3 * 7
+    check("a stack folder of the same stack half written: the job continues it (the bytes still to write: the slices "
+          "left)", plan[0]["status"] == "continue" and plan[0]["left"] == total * 24 // 64
+          and any("40 of 64 slices written" in m for m in part_info), f"{plan} {part_info}")
+    check("... complete: nothing to compute, nothing to write; its fields passed in the folder's own order (the tool "
+          "compares the lists)", done_plan[0]["status"] == "complete" and done_plan[0]["left"] == 0
+          and any("is complete" in m for m in done_info)
+          and done_cmd[done_cmd.index("--fields") + 1:done_cmd.index("--run-mode")] == ["density", "caustic", "streams"],
+          f"{done_plan} {done_info}")
+    check("... other fields, another stack, or an unreadable stack.json: an error (the folder is never overwritten)",
+          any("other fields (density): tick those" in m for m in other)
+          and any("holds another stack" in m for m in other_geo)
+          and any("cannot be read" in m for m in broken), f"{other} {other_geo} {broken}")
+    orig = rs.shutil.disk_usage
+    try:
+        rs.shutil.disk_usage = lambda p: shutil._ntuple_diskusage(10 ** 13, 10 ** 13, 64 ** 3 * 7 + 1.0e9)
+        short = msgs(run())
+        tight_free = 64 ** 3 * 7 + 2e9 + run().stack_run_bytes() / 2
+        rs.shutil.disk_usage = lambda p: shutil._ntuple_diskusage(10 ** 13, 10 ** 13, tight_free)
+        tight = msgs(run(), "warning") + msgs(run())
+        tight_cols = msgs(run(stack_columns=True))
+        rs.shutil.disk_usage = lambda p: shutil._ntuple_diskusage(10 ** 13, 10 ** 13, 10 ** 12)
+        roomy = msgs(run()) + msgs(run(), "warning")
+        est = run(snapshots=[4, 99]).stack_estimate()
+        est1 = run().stack_estimate()
+    finally:
+        rs.shutil.disk_usage = orig
+    check("the free disk: less than the stacks still to write + 2 GB (the tool's own margin) is an error; room for "
+          "that but not for a run's grids beside it a warning; the column copy counts too",
+          any("not enough free disk" in m for m in short) and not any("not enough" in m for m in roomy)
+          and any("nearly full" in m for m in tight) and not any("not enough" in m for m in tight)
+          and any("not enough free disk" in m for m in tight_cols),
+          f"{short} {tight} {tight_cols} {roomy}")
+    check("the estimate: the stack's size per snapshot, the slices per run, what is left to write, the free disk, "
+          "the folder of a single snapshot's stack",
+          est.startswith("slice stack 64³, ") and "slices per run" in est and "GB to write, 1,000 GB free" in est
+          and est.endswith("2 snapshots") and "into snapdir_099/exact_stack_z64x64" in est1, f"{est} | {est1}")
+    check("the machine use: an info line unless Performance (a stack runs for hours)",
+          any("Machine use balanced" in m for m in msgs(run(), "info"))
+          and not any("Machine use" in m for m in msgs(run(run_mode="performance"), "info")))
+    ps_out = ("  101     1 /Users/l/.venvs/dtfe-gui/bin/python python/tools/pointeval_stack.py --sim TNG100-3-Dark "
+              "--snap 99 --method exact --grid 64 --partition 4 --slices-per-run 8\n"
+              "  102   101 caffeinate -i -w 101\n"
+              "  103     1 /bin/bash -c python3 python/tools/pointeval_stack.py --sim TNG100-3-Dark --snap 99\n"
+              "  104     1 /opt/x/Python.app/Contents/MacOS/Python /Users/l/Fate of Cosmic Voids/DTFE/python/tools/"
+              "pointeval_stack.py --sim=TNG100-3-Dark --snap=099 --method=exact --grid=64\n"
+              "  105   777 python3 python/tools/pointeval_stack.py --sim TNG100-3-Dark --snap 99 --method exact --grid 64\n")
+    found = rs.stack_writer_lines(ps_out, 777)
+    folder = sim / "snapdir_099" / "exact_stack_z64x64"
+    hits = {pid: rs.writes_stack(a, "TNG100-3-Dark", 99, 64, folder) for pid, a in found}
+    others = [rs.writes_stack(found[0][1].replace("--grid 64", "--grid 128"), "TNG100-3-Dark", 99, 64, folder),
+              rs.writes_stack(found[0][1].replace("--snap 99", "--snap 98"), "TNG100-3-Dark", 99, 64, folder),
+              rs.writes_stack(found[0][1].replace("--method exact ", ""), "TNG100-3-Dark", 99, 64, folder),
+              rs.writes_stack(found[0][1] + " -o /elsewhere", "TNG100-3-Dark", 99, 64, folder),
+              rs.writes_stack(f"python x/pointeval_stack.py --combined c.hdf5 -o {folder}", "X", 1, 1, folder)]
+    orig = rs.stack_writers
+    try:
+        rs.stack_writers = lambda max_age=2.0: found
+        busy = msgs(run())
+        free99 = msgs(run(snapshots=[4]))
+    finally:
+        rs.stack_writers = orig
+    check("a stack another run is writing now (a Terminal's: a Python running the stack tool, not this launcher's child, "
+          "not its caffeinate or a shell) is an error: the same slices twice, twice the memory",
+          [pid for pid, _ in found] == [101, 104] and hits == {101: True, 104: True} and others == [False] * 4 + [True]
+          and any("is being written now by another run (pid 101" in m for m in busy)
+          and not any("being written" in m for m in free99), f"{found} {hits} {others} {busy}")
+    line = ("slice 368/4096 (z = 0.0899): 19.4 s (its run's share), mean density 0.998, max streams 412 | 368/4096 "
+            "written, ETA 20 h 41 min (about 16:52)")
+    last = "slice 4096/4096 (z = 0.9999): 21.0 s (its run's share), mean density 1, max streams 3 | 4096/4096 written"
+    check("the stack tool's slice lines feed the slice bar and its ETA (none at the last slice)",
+          rs.parse_progress(line).get("slices") == (368, 4096)
+          and rs.parse_progress(line).get("slices_eta") == "20 h 41 min (16:52)"
+          and rs.parse_progress(last).get("slices") == (4096, 4096) and rs.parse_progress(last).get("slices_eta") == "",
+          str(rs.parse_progress(line)))
+    check("the queue names a stack job; the stack tool keeps the Mac awake itself; an exported SLURM job runs it at "
+          "performance",
+          "PS-DTFE slice stack 64³" in rs.job_summary("grids", run())
+          and "slice stack" not in rs.job_summary("grids", plain)
+          and "pointeval_stack.py" in rs.SELF_CAFFEINATED
+          and "--run-mode performance" in rs.export_script(run().steps(), "t", slurm={}),
+          rs.job_summary("grids", run()))
 
 
 if __name__ == "__main__":

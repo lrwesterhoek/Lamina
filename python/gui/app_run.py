@@ -346,8 +346,8 @@ class RunMixin:
     def _job_estimate(self, spec, kind_or_tab, per_snapshot: bool = False) -> float | None:
         """Seconds a Grids job will take (per snapshot, or all of it) from earlier runs of the same settings;
         None for other jobs or without earlier runs."""
-        if not isinstance(spec, rs.RunSpec) or kind_or_tab not in (_app.GRIDS, "grids"):
-            return None
+        if not isinstance(spec, rs.RunSpec) or kind_or_tab not in (_app.GRIDS, "grids") or spec.is_stack():
+            return None             # (a slice stack: its log gives the ETA once its first slices are written)
         m = spec.mode()
         t = R.time_estimate(self._runs(), sim=spec.sim, grid=spec.grid, estimator=spec.estimator,
                             gpu=m.gpu, sliced=bool(spec.slice_plane), precision=rs.job_precision(spec),
@@ -479,6 +479,11 @@ class RunMixin:
                 self._dl_bytes += nbytes
                 self.snap_label.setText(f"{self._dl_files} file{'s' if self._dl_files != 1 else ''}, "
                                         f"{self._dl_bytes / 1e9:.2f} GB downloaded")
+            if "slices" in info:                                # a slice stack: '| 368/4096 written, ETA ...'
+                self.bar.setFormat("slices %v/%m")
+                self.bar.setRange(0, info["slices"][1])
+                self.bar.setValue(info["slices"][0])
+                self.eta.setText(f"ETA ~{info['slices_eta']}" if info.get("slices_eta") else "")
             if "chunk" in info:
                 self.bar.setFormat("chunks %v/%m")
                 self.bar.setRange(0, info["chunk"][1])

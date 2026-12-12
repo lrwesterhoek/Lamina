@@ -50,6 +50,15 @@ SHARED_WIDGETS = {
 PS_OPTIONS = ("caustics", "caustic_cusps")
 
 
+def form_row(form: QFormLayout, label: str) -> int:
+    """The row of a form whose label reads 'label' (-1: none)."""
+    for r in range(form.rowCount()):
+        item = form.itemAt(r, QFormLayout.LabelRole)
+        if item is not None and isinstance(item.widget(), QLabel) and item.widget().text() == label:
+            return r
+    return -1
+
+
 def field_label(name: str, label: str) -> str:
     """A field's name in the run tabs: the Explore tab's (grids.FIELD_LABELS: 'density ρ/ρ̄', 'T-web class'),
     else runspec's."""
@@ -440,7 +449,17 @@ class TabsMixin:
         est.addWidget(self.dtfe_radio)
         est.addStretch(1)
         # (the Quality pair stays as it is across an estimator switch: Exact or Fast means the same for both)
-        col.addWidget(self._quality_group("grids", L["estimator_quality"], ("Estimator", est)))
+        qg = self._quality_group("grids", L["estimator_quality"], ("Estimator", est))
+        # what the job writes, under the Grid row: the grid files, or a slice stack per snapshot (rs.OUTPUTS), with a
+        # grey line saying where a stack goes (refresh)
+        self.output_pair = ChoiceRadios([(o, rs.OUTPUT_NAME[o], rs.OUTPUT_TIP[o]) for o in rs.OUTPUTS])
+        self.output_pair.changed.connect(self._changed)
+        self.output_note = FormNote()
+        r = form_row(qg.form, "Grid") + 1
+        qg.form.insertRow(r, "Output", self.output_pair)
+        qg.form.insertRow(r + 1, "", self.output_note)
+        self.grids_form = qg.form
+        col.addWidget(qg)
         self.ps_radio.toggled.connect(self._changed)
 
         g, self.field_checks = self._fields_group()
@@ -449,6 +468,7 @@ class TabsMixin:
         g.layout().addWidget(self.fields_note, g.layout().rowCount(), 0, 1, 3)      # below the threshold row
         col.addWidget(g)
         col.addWidget(self._ps_options_group("grids"))
+        col.addWidget(self._stack_group())
 
         self.slice_group = QGroupBox(L["slice"])
         f = QFormLayout(self.slice_group)
@@ -466,6 +486,44 @@ class TabsMixin:
         w = QWidget()
         w.setLayout(col)
         return w
+
+    def _sync_output(self):
+        """The Grids tab after a change of its Output: a slice stack shows its own fields in place of the Fields, Phase
+        space and Hi-res slice groups, a grey line of where it goes, and no output prefix, start over or scratch
+        directory (a stack has its own folder and always continues); the grid files the other way round."""
+        s = self.spec
+        stack = s.is_stack()
+        self.fields_box.setVisible(not stack)
+        self.ps_group.setVisible(s.estimator == "ps" and not stack)
+        self.slice_group.setVisible(not stack)
+        self.stack_box.setVisible(stack)
+        self.output_note.setText(f"PS-DTFE's exact cell averages, {s.grid} slices of {s.grid}² into "
+                                 f"exact_stack_{rs.STACK_AXIS}{s.grid}x{s.grid} in each snapshot folder, a few at a "
+                                 "time; a stopped stack continues where it was. Explore: Hi-res slice." if stack else "")
+        self.grids_form.setRowVisible(self.output_note, stack)
+        more = self.more_group.form
+        for label in ("Output prefix", "Scratch directory"):
+            more.setRowVisible(form_row(more, label), not stack)
+        more.setRowVisible(self.so_check, not stack)
+        self.tess_edit.setPlaceholderText("the stack tool's, beside the data (.dtfe-tessellation-cache)" if stack
+                                          else "none: triangulate every run")
+
+    def _stack_group(self) -> QGroupBox:
+        """The Grids tab's 'Stack fields' (Output: Slice stack, in place of the Fields and Phase space groups): the
+        fields a stack stores (rs.STACK_FIELDS, the stack tool's three by default) and its column copy."""
+        g = QGroupBox("Stack fields")
+        grid, self.stack_checks = field_grid([(n, label) for n, label, _ in rs.STACK_FIELDS], 3, self._changed)
+        for n, _, b in rs.STACK_FIELDS:
+            self.stack_checks[n].setToolTip(f"{b} byte{'s' if b != 1 else ''} per cell: {b * 64:g} GiB at 4096³")
+        self.stack_cols = QCheckBox("Column copy for fast x- and y-planes (as big as the stack again)")
+        tip(self.stack_cols, "After each stack, python/tools/stack_columns.py writes every field again in column order",
+            "A plane across the slices reads one value of every row of every slice, the whole field file; the column "
+            "copy makes it one contiguous read. Explore uses it for the x- and y-planes of a z-stack.")
+        self.stack_cols.toggled.connect(self._changed)
+        grid.addWidget(self.stack_cols, (len(rs.STACK_FIELDS) + 2) // 3, 0, 1, 3)
+        g.setLayout(grid)
+        self.stack_box = g
+        return g
 
     def _fields_group(self, title: str = L["fields"]) -> tuple[QGroupBox, dict[str, QCheckBox]]:
         g = QGroupBox(title)
@@ -541,6 +599,9 @@ class TabsMixin:
         """The folded More group's one line: 'prefix ps_output · grids in RAM · tessellation cache · start over'."""
         w = lambda role: self._shared(tab, role)            # noqa: E731
         parts = []
+        if tab == "grids" and self.spec.is_stack():         # (a stack: its folder, never a scratch disk or a resume)
+            return ("own tessellation cache" if w("tess").text().strip()
+                    else "tessellation cache beside the data")
         ps = getattr(self._tab_spec(tab), "estimator", "ps") == "ps"     # (run_dtfe.sh names its own outputs)
         if w("prefix") is not None and w("prefix").text().strip() and ps:
             parts.append(f"prefix {w('prefix').text().strip()}")

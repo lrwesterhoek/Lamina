@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -25,6 +26,8 @@ import config  # noqa: E402  (python/config.py: only dtfelib.cli at import; its 
 PS_SCRIPT = REPO_ROOT / "scripts" / "run_ps_dtfe.sh"
 DTFE_SCRIPT = REPO_ROOT / "scripts" / "run_dtfe.sh"
 PIPELINE_SCRIPT = REPO_ROOT / "scripts" / "run_ps_pipeline.sh"
+STACK_SCRIPT = REPO_ROOT / "python" / "tools" / "pointeval_stack.py"      # a Grids job's slice stacks (OUTPUTS)
+COLUMNS_SCRIPT = REPO_ROOT / "python" / "tools" / "stack_columns.py"     # ... and their column copies
 PLOT_DIR = REPO_ROOT / "python" / "plot"
 # FIGURES_ROOT (dtfelib.cli, = config.LOCAL_FIGURES_ROOT): DTFE_FIGURES_ROOT, else python/figures
 LEGACY_FIGURES_ROOT = REPO_ROOT / "python" / "figures"     # an earlier default, saved verbatim in specs
@@ -184,6 +187,58 @@ FAVOR_TIP = {"speed": "The CPU and the GPU together: the GPU deposits some parti
 FAVOR_TEXT = {"speed": "The CPU and the GPU share the deposit: cells within ~3e-5 of Accuracy.",
               "accuracy": "The CPU alone, in double: exact up to the output's rounding, and the quicker one."}
 FAVOR_GPU_SHARE = "0.4"              # Speed's --gpu-share: the fastest split on the 2048^3 TNG windows and the 1024^3 box
+# What a Grids job writes (its Output row, OUTPUTS): the run scripts' grid files (the whole grid in memory at once), or a
+# SLICE STACK: PS-DTFE's exact cell averages of the same N^3 grid, written a few slices at a time by
+# python/tools/pointeval_stack.py ('--method exact --grid N') into <snapdir>/exact_stack_z<N>x<N>/ (stack_dir), so a
+# 4096^3 field needs a few GB of memory; a stopped stack continues at its first unfinished slice, and Explore's Hi-res
+# slice menu opens it. A stack stores its own fields (STACK_FIELDS, the bytes per cell of dtfelib.pointstack.FIELDS;
+# the stack tool's three by default) and, ticked, its column copy after it (stack_columns.py: x- and y-planes read
+# fast; as big again).
+OUTPUTS = ("grids", "stack")
+OUTPUT_NAME = {"grids": "Grid files", "stack": "Slice stack"}
+OUTPUT_TIP = {"grids": "The run scripts' grid files: the whole grid in memory at once (the default)",
+              "stack": "PS-DTFE's exact cell averages written slice by slice into a stack folder:\n"
+                       "4096³ fits in memory, a stopped stack continues, Explore's Hi-res slice opens it"}
+STACK_FIELDS = [("density", "density ρ/ρ̄", 4), ("streams", "stream count", 2), ("caustic", "caustics", 1),
+                ("velocity", "velocity", 12), ("dispTrace", "velocity dispersion σ", 4), ("velDiv", "divergence", 4)]
+STACK_BYTES = {name: b for name, _, b in STACK_FIELDS}
+STACK_FILES = {"density": "density.f32", "streams": "streams.u16", "caustic": "caustic.u8",
+               "velocity": "velocity.f32", "dispTrace": "dispTrace.f32", "velDiv": "velDiv.f32"}
+STACK_DEFAULT_FIELDS = ["density", "streams", "caustic"]     # pointeval_stack.py's (dtfelib.pointstack.DEFAULT_FIELDS)
+STACK_AXIS = "z"                     # the stack tool's default axis: x-y slices, as the pipeline's image plane
+# pointeval_stack.py's own numbers that the launcher's disk check repeats (tests/py_gui_runspec_test.py holds them
+# equal): the free disk it keeps beyond a new stack, the window's memory per cell for each stored field and the share of
+# the memory a run's window takes (its slices per run, at most STACK_MAX_SLICES_PER_RUN), and the grids each run writes
+# into the stack folder before they are copied in (4-byte words per cell: 6, + 3 velocity, 7 dispersion, 9 gradient)
+STACK_MARGIN_GB = 2.0
+STACK_CELL_BYTES = {"density": 86, "streams": 0, "caustic": 27, "velocity": 108, "dispTrace": 282, "velDiv": 710}
+STACK_MEMORY_SHARE = 0.30
+STACK_MAX_SLICES_PER_RUN = 64
+STACK_COLUMNS_MARGIN_GB = 5.0        # stack_columns.py keeps this much free
+# the Advanced overrides a slice stack does not take (_refusal: the checks list says so); its partitions, concurrent
+# partitions, memory budget and device it does (stack_command)
+STACK_REFUSED = {"nsub": "a slice stack holds exact cell averages",
+                 "face_gradient": "a slice stack takes the face integrals for its divergence",
+                 "parallel_triangulation": "not a slice-stack setting",
+                 "ordered_merge": "not a slice-stack setting",
+                 "precision": "a slice stack runs the single-precision program"}
+
+
+def stack_state(path) -> dict | None:
+    """What a stack folder holds, from its stack.json and done.u8 (a few KB): None when there is no stack there, else
+    {'method', 'fields', 'slices', 'nu', 'nv', 'written'} (written: the slices marked done), or {'error': why}."""
+    side = Path(path) / "stack.json"
+    if not side.is_file():
+        return None
+    try:
+        d = json.loads(side.read_text())
+        done = Path(path) / "done.u8"
+        written = len(done.read_bytes().replace(b"\x00", b"")) if done.is_file() else 0
+        return {"method": d.get("method", "point"), "fields": [str(f) for f in d.get("fields", [])],
+                "slices": int(d.get("slices", 0)), "nu": int(d.get("nu", 0)), "nv": int(d.get("nv", 0)),
+                "written": written}
+    except (OSError, ValueError, TypeError, AttributeError) as e:
+        return {"error": str(e) or type(e).__name__}
 
 
 def favor_applies(spec, deposit: str | None = None) -> bool:
@@ -324,6 +379,8 @@ def _refusal(spec, key: str, value, deposit: str) -> str:
     DTFE_GPU=auto, no -m / --gpu), and the checks list says so ('Automatic applies', advanced_problems)."""
     est, dim = getattr(spec, "estimator", "ps"), getattr(spec, "dim", 3)
     ps = est == "ps"
+    if key in STACK_REFUSED and getattr(spec, "output", "grids") == "stack":
+        return STACK_REFUSED[key]
     if key == "gpu":
         named = extra_device_flags(spec)
         if value is False and "--gpu" not in named:     # the CPU, also beside a GPU share the extra options give alone
@@ -677,6 +734,9 @@ class RunSpec:
     start_over: bool = False         # DTFE_RESUME=0 (both drivers): a killed run's checkpoint is NOT resumed, the run
                                      # starts from the beginning and replaces it (the way out of a refused resume --
                                      # other settings, an incomplete checkpoint -- which fails every time)
+    output: str = "grids"            # "grids" | "stack" (OUTPUTS): the grid files, or a slice stack per snapshot
+    stack_fields: list[str] = field(default_factory=lambda: list(STACK_DEFAULT_FIELDS))   # a stack's (STACK_FIELDS)
+    stack_columns: bool = False      # a stack's column copy too, after it (stack_columns.py: as big as the stack)
     advanced: dict = field(default_factory=dict)   # the Advanced overrides (ADVANCED_KEYS -> value; absent =
                                      # Automatic); saved only when not empty (_with_advanced). The last field
 
@@ -684,7 +744,15 @@ class RunSpec:
         if not self.quality:
             self.quality = QUALITY_DEFAULT
         self.favor = job_favor(self)
+        if self.output not in OUTPUTS:              # (a hand-edited setting: the grid files, the default)
+            self.output = "grids"
+        names = self.stack_fields if isinstance(self.stack_fields, (list, tuple)) else STACK_DEFAULT_FIELDS
+        self.stack_fields = [n for n, _, _ in STACK_FIELDS if n in names]     # known ones, in the stack tool's order
         self.advanced = clean_advanced(self.advanced, type(self))
+
+    def is_stack(self) -> bool:
+        """Does the job write slice stacks (its Output row), not grid files?"""
+        return self.output == "stack"
 
     def mode(self) -> QualityMode:
         """What this job's quality implies (quality_mode), with the Advanced overrides it passes (apply_advanced)."""
@@ -706,6 +774,8 @@ class RunSpec:
             out.append(("error", "no snapshots selected"))
         if self.grid < 8 or self.grid > 4096:
             out.append(("error", f"grid {self.grid}^3 is outside 8..4096"))
+        if self.is_stack():
+            return out + self.stack_problems()
         out += _scratch_problems(self.scratch_dir)
         out += _run_option_problems(self)
         out += advanced_problems(self)
@@ -735,7 +805,9 @@ class RunSpec:
                                    + (f" + ~{slice_pts * 545e-9:.0f} GB for {slice_pts/1e6:.0f}M slice points"
                                       if slice_pts else "")
                                    + " will not fit next to the triangulation on 64 GB: set a scratch "
-                                     "directory (bit-identical results, grids on disk)"))
+                                     "directory (bit-identical results, grids on disk)"
+                                   + ("" if self.estimator != "ps" or slice_pts else
+                                      ", or write a slice stack (Output), a few slices at a time")))
         return out
 
     def grid_gb(self) -> float:
@@ -843,8 +915,181 @@ class RunSpec:
         return Step(f"memory check {self.sim}", argv, env)
 
     def steps(self) -> list["Step"]:
+        if self.is_stack():
+            return self.stack_steps()
         argv, env = self.command()
         return [Step(f"{Path(argv[0]).name} {' '.join(argv[len(argv) - len(self.snapshots):])}", argv, env)]
+
+    # ------------------------------------------------------------------ slice stacks (Output: Slice stack)
+    def stack_dir(self, snap: int) -> Path:
+        """Where pointeval_stack.py writes snapshot 'snap''s stack of this grid (its default folder for '--grid N')."""
+        return self.sim_path() / f"snapdir_{int(snap):03d}" / f"exact_stack_{STACK_AXIS}{self.grid}x{self.grid}"
+
+    def stack_bytes(self) -> int:
+        """One snapshot's stack on the disk: the grid's cells times the stored fields' bytes (the column copy as much
+        again)."""
+        return self.grid ** 3 * sum(STACK_BYTES[n] for n in self.stack_fields)
+
+    def stack_slices_per_run(self) -> int:
+        """The slices each PS-DTFE run of the stack takes (pointeval_stack.py exact_slices_per_run, from the memory)."""
+        per_slice = self.grid ** 2 * (STACK_CELL_BYTES["density"]
+                                      + sum(STACK_CELL_BYTES[n] for n in self.stack_fields if n != "density")) * 1.25
+        ram = machine_ram_gb() * 1e9 or 16e9
+        return max(1, min(STACK_MAX_SLICES_PER_RUN, self.grid, int(STACK_MEMORY_SHARE * ram // per_slice)))
+
+    def stack_run_bytes(self) -> int:
+        """The grids a run writes into the stack folder before they are copied in (gone after each run)."""
+        words = (6 + 3 * ("velocity" in self.stack_fields) + 7 * ("dispTrace" in self.stack_fields)
+                 + 9 * ("velDiv" in self.stack_fields))
+        return self.stack_slices_per_run() * self.grid ** 2 * 4 * words
+
+    def stack_plan(self) -> list[dict]:
+        """Each snapshot's stack as the job finds it: {'snap', 'dir', 'state' (stack_state), 'status': new | continue |
+        complete | other | unreadable, 'left' (bytes still to write), 'columns' (bytes of a column copy to write)}."""
+        out, total = [], self.stack_bytes()
+        for n in sorted(set(self.snapshots)):
+            d = self.stack_dir(n)
+            st = stack_state(d)
+            row = {"snap": n, "dir": d, "state": st, "left": 0, "columns": 0}
+            if st is None:
+                row.update(status="new", left=total)
+            elif "error" in st:
+                row["status"] = "unreadable"
+            elif (st["method"] != "exact" or (st["slices"], st["nu"], st["nv"]) != (self.grid,) * 3
+                  or set(st["fields"]) != set(self.stack_fields)):
+                row["status"] = "other"
+            else:
+                left = st["slices"] - st["written"]
+                row.update(status="continue" if left else "complete", left=total * left // max(1, st["slices"]))
+            if self.stack_columns and row["status"] in ("new", "continue", "complete"):
+                cols = [d / (STACK_FILES[f] + ".cols") for f in self.stack_fields]
+                if row["status"] != "complete" or not all(c.is_file() for c in cols):
+                    row["columns"] = total
+            out.append(row)
+        return out
+
+    def stack_fields_of(self, snap: int) -> list[str]:
+        """The fields to pass for snapshot 'snap': in the order its stack folder holds them when it holds the same ones
+        (the stack tool compares the lists), else in STACK_FIELDS order."""
+        st = stack_state(self.stack_dir(snap))
+        if st and "error" not in st and set(st["fields"]) == set(self.stack_fields):
+            return list(st["fields"])
+        return list(self.stack_fields)
+
+    def stack_command(self, snap: int) -> tuple[list[str], dict[str, str]]:
+        """pointeval_stack.py's call for one snapshot's stack: the exact cell averages of this grid, along z, with the
+        job's fields, machine use, device (the Exact deposit row, or a passed Advanced Device), partitions, concurrent
+        partitions and tessellation cache (none: the stack tool's, '.dtfe-tessellation-cache' beside the data)."""
+        m = self.mode()
+        env = {"DTFE_DATA_ROOT": str(self.data_root)}
+        env.update(gpu_pin_env(m.gpu))
+        budget = job_memory_budget(self)
+        if budget > 0:
+            env["DTFE_MEM_BUDGET_GB"] = f"{budget:g}"
+        argv = [PYTHON, str(STACK_SCRIPT), "--sim", self.sim, "--snap", str(int(snap)), "--method", "exact",
+                "--grid", str(self.grid), "--fields", *self.stack_fields_of(snap), "--run-mode", self.run_mode]
+        if m.favor == "speed" or m.gpu:     # Speed, or the Advanced Device: the GPU (alone: '--gpu-share 1') or both
+            argv += ["--favor", "speed"] + (["--gpu-share", "1"] if m.gpu and m.gpu_share == "1" else [])
+        elif m.gpu is False:                # Accuracy, or the Advanced Device CPU
+            argv += ["--favor", "accuracy"]
+        part, conc = job_partition(self), job_concurrency(self)
+        if part > 0:
+            argv += ["--partition", str(part)]
+        if conc > 0:
+            argv += ["--max-concurrent", str(conc)]
+        if self.tess_cache:
+            argv += ["--cache", str(Path(self.tess_cache).expanduser())]
+        return argv, env
+
+    def stack_steps(self) -> list["Step"]:
+        """One stack per snapshot, each followed by its column copy when that is ticked (only after the stack ran)."""
+        out = []
+        for n in sorted(set(self.snapshots)):
+            argv, env = self.stack_command(n)
+            label = f"exact stack {self.sim} {int(n):03d}"
+            out.append(Step(label, argv, env))
+            if self.stack_columns:
+                out.append(Step(f"column copy {self.sim} {int(n):03d}",
+                                [PYTHON, str(COLUMNS_SCRIPT), str(self.stack_dir(n))], {}, after=label))
+        return out
+
+    def stack_problems(self) -> list[tuple[str, str]]:
+        """The checks of a slice-stack job (problems() did the data root, simulation, snapshots and grid): PS-DTFE's
+        Exact, the fields, the merged snapshots, each snapshot's stack folder (another stack there is never touched),
+        and the free disk for all of them."""
+        out = _run_option_problems(self) + advanced_problems(self)
+        if self.estimator != "ps":
+            out.append(("error", "a slice stack is PS-DTFE's: choose PS-DTFE"))
+        if self.quality == "fast":
+            out.append(("error", "a slice stack holds exact cell averages: choose Exact"))
+        if not self.stack_fields:
+            out.append(("error", "no stack fields ticked"))
+        if not binary_built("ps"):
+            out.append(("error", f"PS-DTFE is not built ({build_hint()})"))
+        if not self.sim or not self.snapshots or not root_ok(self.data_root) or not self.sim_path().is_dir():
+            return out + _busy_problems()
+        missing = [n for n in sorted(set(self.snapshots))
+                   if not (self.sim_path() / f"snapdir_{n:03d}" / f"combined_{n:03d}.hdf5").is_file()]
+        if missing:
+            out.append(("error", "no merged snapshot (combined_NNN.hdf5) for " + _snaps_text(missing)
+                                 + ": merge it on the Data tab"))
+        plan = self.stack_plan()
+        writers = stack_writers()
+        for r in plan:
+            st, where = r["state"], f"snapshot {r['snap']:03d}: {r['dir'].name}"
+            busy = [pid for pid, args in writers if writes_stack(args, self.sim, r["snap"], self.grid, r["dir"])]
+            if busy:            # (two runs of one stack: the same slices twice, and twice the memory)
+                out.append(("error", f"{where} is being written now by another run (pid {busy[0]}, started outside "
+                                     "this window): wait for it to finish, or stop it first"))
+                continue
+            if r["status"] == "unreadable":
+                out.append(("error", f"{where}: its stack.json cannot be read ({st['error']}); move the folder away"))
+            elif r["status"] == "other":
+                same = st["method"] == "exact" and (st["slices"], st["nu"], st["nv"]) == (self.grid,) * 3
+                out.append(("error", f"{where} holds " + (f"other fields ({', '.join(st['fields'])}): tick those to "
+                                                         "continue it" if same else "another stack")
+                                     + ", or move the folder away (it is never overwritten)"))
+            elif r["status"] == "continue":
+                out.append(("info", f"{where}: {st['written']} of {st['slices']} slices written; the job continues it"))
+            elif r["status"] == "complete":
+                out.append(("info", f"{where} is complete: nothing to compute"
+                                    + (", only its column copy" if r["columns"] else "")))
+        need = sum(r["left"] + r["columns"] for r in plan)
+        if need:
+            try:
+                free = shutil.disk_usage(self.sim_path()).free
+            except OSError:
+                free = None
+            margin = (STACK_MARGIN_GB + STACK_COLUMNS_MARGIN_GB * self.stack_columns) * 1e9
+            if free is not None and need + margin > free:
+                out.append(("error", f"not enough free disk: the stacks need {_size_gb(need)} more "
+                                     f"(+{margin / 1e9:.0f} GB), {_size_gb(free)} is free on the data disk"))
+            elif free is not None and need + margin + self.stack_run_bytes() > free:
+                out.append(("warning", f"the disk is nearly full: each run also writes about "
+                                       f"{_size_gb(self.stack_run_bytes())} of grids into the stack folder before "
+                                       "they are copied in, so the last runs may not fit"))
+        if self.run_mode != "performance":
+            out.append(("info", f"Machine use {self.run_mode}: a whole stack runs for hours (4096³: a day or more); "
+                                "Performance gives it every core"))
+        return out + _busy_problems()
+
+    def stack_estimate(self) -> str:
+        """The Grids tab's estimate line for a stack job: its size, what is left to write, the free disk."""
+        plan = self.stack_plan() if self.sim and root_ok(self.data_root) and self.sim_path().is_dir() else []
+        n = len(set(self.snapshots))
+        text = (f"slice stack {self.grid}³, {_size_gb(self.stack_bytes())} per snapshot"
+                + (" (+ its column copy)" if self.stack_columns else "")
+                + f", {self.stack_slices_per_run()} slices per run")
+        if plan:
+            need = sum(r["left"] + r["columns"] for r in plan)
+            try:
+                free = f", {_size_gb(shutil.disk_usage(self.sim_path()).free)} free"
+            except OSError:
+                free = ""
+            text += f"   ·   {_size_gb(need)} to write{free}" if need else "   ·   complete"
+            if n == 1:
+                text += f"   ·   into snapdir_{plan[0]['snap']:03d}/{plan[0]['dir'].name}"
+        return text + f"   ·   {n} snapshot{'s' if n != 1 else ''}"
 
     def to_dict(self) -> dict:
         return _with_advanced(self, asdict(self))
@@ -1669,7 +1914,8 @@ def job_summary(kind: str, spec) -> str:
                 f"{spec.output_root()}")
     if kind == "grids":
         est = "PS-DTFE" if spec.estimator == "ps" else "DTFE"
-        return f"Grids · {spec.sim} · {_snaps_text(spec.snapshots)} · {est} {spec.grid}³{quality}{mode}"
+        what = " slice stack" if spec.is_stack() else ""
+        return f"Grids · {spec.sim} · {_snaps_text(spec.snapshots)} · {est}{what} {spec.grid}³{quality}{mode}"
     if kind == "pipeline":
         return (f"Pipeline · {', '.join(spec.sims)} · plane {spec.nu}² · grid {spec.grid}³" + quality + mode
                 + (" · plan only" if spec.plan_only else " · + figures" if spec.render else ""))
@@ -1945,14 +2191,66 @@ def _kind(ppid: int, args: str, me: int) -> str:
     return "run"
 
 
+_STACK_RUNS: tuple[float, list] = (-1e9, [])
+
+
+def stack_writers(max_age: float = 2.0) -> list[tuple[int, str]]:
+    """(pid, command line) of the slice-stack runs (pointeval_stack.py) alive on this machine that this launcher did
+    not start itself (a Terminal's, another launcher's): one ps call, kept for max_age seconds."""
+    global _STACK_RUNS
+    now = time.monotonic()
+    if now - _STACK_RUNS[0] > max_age:
+        try:
+            text = subprocess.run(["ps", "-axww", "-o", "pid=,ppid=,args="], capture_output=True, text=True,
+                                  timeout=5).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            text = ""
+        _STACK_RUNS = (now, stack_writer_lines(text, os.getpid()))
+    return list(_STACK_RUNS[1])
+
+
+def stack_writer_lines(text: str, me: int) -> list[tuple[int, str]]:
+    """The pointeval_stack.py processes in ps output ('pid ppid args' lines), but this launcher's own children."""
+    out = []
+    for line in text.splitlines():
+        parts = line.split(None, 2)
+        if (len(parts) == 3 and parts[0].isdigit() and parts[1].isdigit() and int(parts[1]) != me
+                and _STACK_PROCESS.match(parts[2])):
+            out.append((int(parts[0]), parts[2]))
+    return out
+
+
+# a Python running the stack tool: the interpreter (any path; macOS's framework 'Python'), its flags, the script (a path
+# that may hold spaces)
+_STACK_PROCESS = re.compile(r"(?i)^\S*python[\d.]*\s+(?:-\S+\s+)*.*?pointeval_stack\.py(?:\s|$)")
+
+
+def writes_stack(args: str, sim: str, snap: int, grid: int, folder) -> bool:
+    """Is this pointeval_stack.py command line writing snapshot 'snap''s exact stack of an N^3 grid of 'sim' (its
+    default folder), or the folder 'folder' (an explicit -o)?"""
+    if str(folder) in args:
+        return True
+    word = lambda flag, v: re.search(rf"(?:^|\s){flag}(?:\s+|=){v}(?:\s|$)", args)      # noqa: E731
+    return bool(word("--sim", re.escape(sim)) and word("--snap", f"0*{int(snap)}") and word("--grid", str(grid))
+                and word("--method", "exact") and not re.search(r"--axis(?:\s+|=)[xy]\b", args)
+                and not re.search(r"(?:^|\s)(?:-o|--out)(?:\s|=)", args)
+                and not re.search(r"--(?:window|range|nu|slices)(?:\s|=)", args))
+
+
+def _size_gb(b: float) -> str:
+    """Bytes as the launcher's GB (1e9): whole ones from 10 GB, else one decimal."""
+    gb = b / 1e9
+    return f"{gb:,.0f} GB" if gb >= 10 else f"{gb:.1f} GB" if gb >= 0.05 else "< 0.1 GB"
+
+
 def _gb_text(gb) -> str:
     return "" if gb is None else f", {gb:.1f} GB"
 
 
 # ---------------------------------------------------------------------- keep-awake
 # the run scripts hold their own power assertion ('caffeinate -i -m -w $$'); run_ps_pipeline.sh runs
-# run_ps_dtfe.sh, so it is covered too
-SELF_CAFFEINATED = ("run_ps_dtfe.sh", "run_dtfe.sh", "run_ps_pipeline.sh")
+# run_ps_dtfe.sh, so it is covered too; pointeval_stack.py (a slice stack) holds its own ('caffeinate -i -w <pid>')
+SELF_CAFFEINATED = ("run_ps_dtfe.sh", "run_dtfe.sh", "run_ps_pipeline.sh", "pointeval_stack.py")
 
 
 def keep_awake_argv(step_argv, pid: int) -> list[str] | None:
@@ -2131,6 +2429,8 @@ _SNAP = re.compile(r"Processing snapshot (\d+)")
 # reaches run_ps_dtfe.sh in the environment; the pattern takes a ' -m' before the snapshots too)
 _PLAN = re.compile(r"^\+ .*run_ps_dtfe\.sh -s (\S+) -g \d+(?: -m)?((?: \d+)+)\s*$")
 _SIM = re.compile(r"^== (\S+): snapshots")
+# pointeval_stack.py, each slice written: '... | 368/4096 written, ETA 20 h 41 min (about 16:52)' (no ETA at the last)
+_STACK = re.compile(r"\| (\d+)/(\d+) written(?:, ETA ([^(]+?) \(about (\d{1,2}:\d{2})\))?\s*$")
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 
 
@@ -2162,4 +2462,8 @@ def parse_progress(text: str) -> dict:
         m = _SIM.match(line)
         if m:
             info["sim"] = m.group(1)
+        m = _STACK.search(line)
+        if m:
+            info["slices"] = (int(m.group(1)), int(m.group(2)))
+            info["slices_eta"] = f"{m.group(3).strip()} ({m.group(4)})" if m.group(3) else ""
     return info

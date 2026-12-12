@@ -6874,6 +6874,9 @@ def nested_zoom_gui():
         wait_for(qa, lambda: not x._busy and x.current is not None and x._plane is not None, 30)
         x.field.setCurrentIndex(x.field.findData("density"))
         wait_for(qa, lambda: not x._busy and x._req["field"] == "density", 30)
+        check("the zoom's resolution and the nested zoom squares' start at 4096 per side (the hi-res slices' own)",
+              x.zoom_res.value() == 4096 and x.grid_zoom_res.value() == 4096 and E.ZOOM_RES_DEFAULT == 4096,
+              f"{x.zoom_res.value()} {x.grid_zoom_res.value()}")
         x.grid_set_layout(2, 2)
         x.grid_set_row(0, None)                         # a panel left over from another grid: refilled by the tick
         x.grid_zoom.setChecked(True)
