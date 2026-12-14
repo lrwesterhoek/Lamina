@@ -11,7 +11,7 @@ import numpy as np
 FORMATS = {"png": ("PNG image", ("png",)), "pdf": ("PDF, vector", ("pdf",)), "svg": ("SVG, vector", ("svg",)),
            "tiff": ("TIFF image", ("tif", "tiff"))}
 UNITS = (("mpc", "Mpc"), ("mpc_h", "Mpc/h"), ("cells", "cells"))
-MARGINS = (("tight", "Tight crop (as before)"), ("pad", "Tight crop with this padding"),
+MARGINS = (("tight", "Tight crop"), ("pad", "Tight crop with this padding"),
            ("none", "None: the map fills the file"))
 DPI_MIN, DPI_MAX = 72, 1200
 FULL_DPI = 100.0                # the full-resolution file's nominal dpi: the outlines' line widths, a vector page size
@@ -58,7 +58,7 @@ _BARE = {"kind": "full", "margins": "none", "title": False, "panel_titles": Fals
          "voids": False}
 PRESETS = {"standard": {}, "publication": {"format": "pdf", "dpi": 300, "serif": True}, "bare": _BARE,
            "slide": {"font_scale": 1.8}}
-PRESET_NAMES = (("standard", "Standard (as before)"), ("publication", "Publication: vector PDF, 300 dpi"),
+PRESET_NAMES = (("standard", "Standard"), ("publication", "Publication: vector PDF, 300 dpi"),
                 ("bare", "Bare image: the map alone, full resolution"), ("slide", "Slide: large fonts"))
 PRESET_SHORT = {"standard": "Standard", "publication": "Publication", "bare": "Bare image", "slide": "Slide"}
 PRESET_TIPS = {
@@ -610,7 +610,7 @@ def _dialog_class():
             self.margins = q["QComboBox"]()
             for m, t in MARGINS:
                 self.margins.addItem(t, m)
-            self.margins.setToolTip("Tight crop: the white space around the figure cut away (as before); None: the "
+            self.margins.setToolTip("Tight crop: the white space around the figure cut away; None: the "
                                     "map fills the whole file, without title, axes or colour bar")
             mrow.addWidget(self.margins, 1)
             self.pad = q["QDoubleSpinBox"]()

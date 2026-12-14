@@ -10,8 +10,6 @@ the computed fields. */
 #include "../particle_data.h"
 #include "../quantities.h"
 #include "../user_options.h"
-
-// Reads the input particles (and any user sampling points) according to the chosen input format.
 void readInputData(std::vector<Particle_data> *p,
                    std::vector<Sample_point> *samplingCoordinates,
                    User_options *userOptions);

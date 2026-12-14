@@ -2528,21 +2528,13 @@ def _run_logs(tmp, sim, dt, R):
           and {p.name for p in r0.outputs} >= {"ps_output.a_den", "ps_output.a_streams", "ps_output.a_vel"}
           and not any(p.suffix == ".runlog" for p in r0.outputs), f"{r0}")
     reasons = R.stale_reasons(r0)
-    check("stale: '.streams' without '.hidden_streams' (stream counts with centroid-fallback tetrahedra) and a TNG PS "
-          "run without --ps-vertex-mass are flagged, a warning each, and nothing else",
-          len(reasons) == 2 and all(lv == "warning" for lv, _ in reasons)
-          and "centroid-fallback" in reasons[0][1] and "tetrahedron masses" in reasons[1][1], str(reasons))
+    check("stale: a TNG PS run without --ps-vertex-mass is flagged, a warning, and nothing else",
+          len(reasons) == 1 and reasons[0][0] == "warning" and "tetrahedron masses" in reasons[0][1], str(reasons))
     _write_log(log, head.replace(RUN_MODE_LINE, ""))
     ro = R.scan_runs(tmp)[0]
     check("stale: a log without the header's 'run mode' line (an older version's): its one notice, a warning with "
           "the exact text, then the two checks on its outputs and its command (they read an older log too)",
           ro.older and R.stale_reasons(ro) == [("warning", OLDER_NOTE)] + reasons, str(R.stale_reasons(ro)))
-    (snapdir / "ps_output.a_unresolved").write_bytes(b"\0" * 32)       # the old name of '.hidden_streams'
-    _write_log(log, head.replace("--gpu\n", "--gpu --ps-vertex-mass\n"))
-    reasons = R.stale_reasons(R.scan_runs(tmp)[0])
-    check("stale: '.unresolved', the old name of the hidden-streams flag, counts as the flag; with --ps-vertex-mass "
-          "nothing is flagged", reasons == [], str(reasons))
-    (snapdir / "ps_output.a_unresolved").unlink()                    # a current build writes the new name
     (snapdir / "ps_output.a_hidden_streams").write_bytes(b"\0" * 32)
     _write_log(log, head.replace("2026-09-01T10:00", "2026-09-30T18:00").replace("--gpu\n", "--gpu --ps-vertex-mass\n"))
     r1 = R.scan_runs(tmp)[0]
@@ -2697,7 +2689,7 @@ def _presets_help(sim, P, R):
                 for fs in rs.FIGURE_SETS])
     check("no '--' in the stale-output notes, failure advice (but the unknown option's), presets, option tooltips or "
           "figure sets",
-          len(R.stale_reasons(every_note)) == 3 and not [t for t in texts if "--" in t],
+          len(R.stale_reasons(every_note)) == 2 and not [t for t in texts if "--" in t],
           str([t for t in texts if "--" in t][:3]))
     check("plain_help: option names lose their dashes, ' -- ' and 'a--b' become real dashes",
           P.plain_help("use '--partition' -- or --serve; the div--density slope")
@@ -3552,9 +3544,9 @@ def fixed_r_size_function(tmp: Path):
 
 
 def crossbox_smoothing_constant():
-    """The cross-box smoothing is python/config.py's CROSSBOX_SMOOTHING_MPC (2.1625 when a config lacks it): a
+    """The cross-box smoothing is python/dtfelib/config.py's CROSSBOX_SMOOTHING_MPC (2.1625 when a config lacks it): a
     changed config value is the launcher's default and its unchanged-default test."""
-    code = ("import sys; sys.path[:0] = ['python', 'python/gui']; import config; "
+    code = ("import sys; sys.path[:0] = ['python', 'python/gui']; from dtfelib import config; "
             "config.CROSSBOX_SMOOTHING_MPC = 3.25; import runspec as rs; "
             "print(rs.CROSSBOX_SMOOTH_MPC, rs.FIGURE_SET['crossbox'].opts[1].default, "
             "'--smooth-mpc' in rs.PlotSpec(sim='X', sets=['crossbox']).steps()[0].argv)")
@@ -3562,7 +3554,7 @@ def crossbox_smoothing_constant():
                        env=dict(os.environ, DTFE_FIGURES_ROOT=FIGS_TMP))
     check("the cross-box smoothing comes from config.CROSSBOX_SMOOTHING_MPC (default and its no-flag test)",
           r.stdout.split() == ["3.25", "3.25", "False"], r.stdout + r.stderr[-400:])
-    code0 = ("import sys; sys.path[:0] = ['python', 'python/gui']; import config\n"
+    code0 = ("import sys; sys.path[:0] = ['python', 'python/gui']; from dtfelib import config\n"
              "if hasattr(config, 'CROSSBOX_SMOOTHING_MPC'): del config.CROSSBOX_SMOOTHING_MPC\n"
              "import runspec as rs; print(rs.CROSSBOX_SMOOTH_MPC)")
     r = subprocess.run([rs.PYTHON, "-c", code0], capture_output=True, text=True, cwd=ROOT,
@@ -4356,7 +4348,7 @@ def figures_root_rule():
     check("this suite's figures go to its temp folder (DTFE_FIGURES_ROOT, set before runspec is imported)",
           rs.FIGURES_ROOT == Path(FIGS_TMP), str(rs.FIGURES_ROOT))
     env = {k: v for k, v in os.environ.items() if k != "DTFE_FIGURES_ROOT"}
-    out = subprocess.run([sys.executable, "-c", "import config, dtfelib.cli as c; print(c.FIGURES_ROOT); "
+    out = subprocess.run([sys.executable, "-c", "from dtfelib import config; import dtfelib.cli as c; print(c.FIGURES_ROOT); "
                           "print(config.LOCAL_FIGURES_ROOT)"], cwd=ROOT / "python", env=env,
                          capture_output=True, text=True).stdout.split("\n")
     want = str(ROOT / "python" / "figures")

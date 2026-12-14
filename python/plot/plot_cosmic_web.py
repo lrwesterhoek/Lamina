@@ -2,13 +2,14 @@
 simulation-agnostic: all file naming, grid geometry and metadata come from dtfelib.FieldSet."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-import config
+from dtfelib import config
 from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
 
-from dtfelib import make_parser, snapdir, FieldSet, add_ps_gradient_arg, mean_field_wanted
+from dtfelib import FieldSet
+from dtfelib.cli import make_parser, snapdir, add_ps_gradient_arg, mean_field_wanted
 from dtfelib import figures as style
 
 style.apply()                                   # the house style (serif, SHOW_TITLES, DPI)

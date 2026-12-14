@@ -15,7 +15,7 @@ drivers read must be documented somewhere a user looks.
      where the table gives a plain value as the default it equals the scripts' 'VAR="${VAR:-default}"'
      (scripts/config.sh / run_ps_dtfe.sh / run_dtfe.sh);
   D) the other way round: every knob of the drivers and the pipeline, and every DTFE_* variable that
-     scripts/config.sh or python/config.py reads, is named in one of the documents or in a script's --help
+     scripts/config.sh or python/dtfelib/config.py reads, is named in one of the documents or in a script's --help
      header (the comment block a script's --help prints);
   E) every variable the documents set as 'NAME=value' (a knob, an environment or a make variable) is read by
      the code or a test (B's reads), except a shell variable a document sets and expands itself ('$NAME');
@@ -347,9 +347,9 @@ def main():
     check(not miss, f"{len(knobs)} driver knobs, each in a document or a script's --help"
           + (f" -- undocumented: {' '.join(miss)}" if miss else ""))
     env = set(re.findall(r"\$\{(DTFE_[A-Z0-9_]+)", read("scripts/config.sh")))
-    env |= set(re.findall(r"""(?:environ(?:\.get)?\(|environ\[|getenv\()\s*["'](DTFE_[A-Z0-9_]+)""", read("python/config.py")))
+    env |= set(re.findall(r"""(?:environ(?:\.get)?\(|environ\[|getenv\()\s*["'](DTFE_[A-Z0-9_]+)""", read("python/dtfelib/config.py")))
     miss = sorted(e for e in env if not re.search(r"\b" + e + r"\b", documented))
-    check(not miss, f"{len(env)} DTFE_* variables of scripts/config.sh and python/config.py, each documented"
+    check(not miss, f"{len(env)} DTFE_* variables of scripts/config.sh and python/dtfelib/config.py, each documented"
           + (f" -- undocumented: {' '.join(miss)}" if miss else ""))
 
     print("(E) every NAME=value the docs set is read by the code")

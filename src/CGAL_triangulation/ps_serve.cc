@@ -2,12 +2,12 @@
    tessellations, plus the partitions' occupancy maps (which a batch '--grid-window' run reads too). Every request is answered by
    the '--sample-points' machinery of ps_point_eval.cc, so an answer is bit-identical to a batch run's. */
 
-#include "ps_point_eval_detail.h"   // the point evaluation's context, records and workers
+#include "ps_point_eval_detail.h"
 
-#include "tessellation_cache.h" // composite --serve: partitions reloaded from '--tessellation-cache'
-#include "../auto_tune.h"       // composite --serve: the memory budget that sizes the resident set
+#include "tessellation_cache.h"
+#include "../auto_tune.h"
 #include "../env_knobs.h"
-#include "../run_mode.h"        // dtfeHardwareThreads: the run mode's thread budget (the loaders)
+#include "../run_mode.h"
 
 
 // '--tessellation-cache' load or build of a tessellation plus its vertex densities (triangulation.cpp,

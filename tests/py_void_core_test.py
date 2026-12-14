@@ -124,7 +124,7 @@ class _FieldFixture:
 
 
 def _products_class(fx, reads, grid_file):
-    import config
+    from dtfelib import config
     from dtfelib import pipeline
 
     class _P(pipeline.SnapshotProducts):
@@ -149,7 +149,7 @@ def _products_class(fx, reads, grid_file):
 
 
 def t_r_v_cache_identity():
-    import config
+    from dtfelib import config
     from dtfelib import pipeline
     fx = _FieldFixture()
     root = Path(tempfile.mkdtemp(prefix="void_core_cache_"))
@@ -205,7 +205,7 @@ def t_r_v_cache_identity():
 
 
 def t_void_gate_and_export():
-    import config
+    from dtfelib import config
     from dtfelib import catalog, pipeline
     fx = _FieldFixture()
     root = Path(tempfile.mkdtemp(prefix="void_core_gate_"))
@@ -268,7 +268,7 @@ def _config_in_child(env_extra, expr):
     env = {k: v for k, v in os.environ.items() if k not in ("DTFE_CACHE_DIR", "DTFE_VOID_GATE")}
     env["XDG_CONFIG_HOME"] = _NO_SETTING        # never this machine's own ~/.config/dtfe/cache_dir: the default tested
     env.update(env_extra)
-    return subprocess.run([sys.executable, "-c", f"import config; print({expr})"], cwd=str(_PY), env=env,
+    return subprocess.run([sys.executable, "-c", f"from dtfelib import config; print({expr})"], cwd=str(_PY), env=env,
                           capture_output=True, text=True, timeout=120)
 
 
@@ -326,7 +326,7 @@ def t_crossbox_constant():
     default and analyze.py's cache inventory (dtfelib/cache.py, re-exported by analyze) import it (an assignment that
     names it, not an equal literal)."""
     import re
-    import config
+    from dtfelib import config
     assert config.CROSSBOX_SMOOTHING_MPC == 2.1625, config.CROSSBOX_SMOOTHING_MPC
     sys.path.insert(0, str(_PY / "plot"))
     try:
@@ -344,7 +344,7 @@ def t_crossbox_constant():
 def t_r_v_cap():
     """The R_v search cap: 24 sigma, not 15 (17-25% of the underdense minima have no crossing within 15 sigma), never
     above half the production box minus a sigma."""
-    import config
+    from dtfelib import config
     from dtfelib import pipeline
     n, sig = 128, 2.0
     assert 20.0 < pipeline.R_V_MAX_SIGMA
@@ -362,7 +362,7 @@ def t_r_v_cap():
 def t_r_v_half_box_margin():
     """The R_v search's half-box clause has a sigma's margin, min(cap sigma, L/2 - sigma), and the catalogue records
     the reach it searched (r_v_settings' sixth element) rather than an algorithm number."""
-    import config
+    from dtfelib import config
     from dtfelib import pipeline
     # the rule itself, on the real namespaces' numbers
     assert pipeline.r_v_reach_cells(10.0, 512) == 240.0 == pipeline.r_v_reach_cells(10.0, 512, False)
@@ -437,7 +437,7 @@ def t_cache_move():
     """'analyze.py cache --move DIR' on a synthetic cache: a dry run by default (nothing moved, no setting); refused
     while a cache user runs, into a folder holding a namespace of the same name, or when a copy does not verify
     (the old cache untouched, no partial copy left)"""
-    import config
+    from dtfelib import config
     import analyze
     root = Path(tempfile.mkdtemp(prefix="void_core_move_"))
     src, dest, xdg = root / "repo" / "cache", root / "local caches" / "DTFE", root / "xdg"
@@ -497,11 +497,11 @@ def t_cache_move():
         assert config.read_cache_setting(setting) == dest.resolve() and config.CACHE_DIR == dest.resolve()
         env = {k: v for k, v in os.environ.items() if k != "DTFE_CACHE_DIR"}
         env["XDG_CONFIG_HOME"] = str(xdg)
-        r = subprocess.run([sys.executable, "-c", "import config; print(config.CACHE_DIR); print(config.CACHE_DIR_SOURCE)"],
+        r = subprocess.run([sys.executable, "-c", "from dtfelib import config; print(config.CACHE_DIR); print(config.CACHE_DIR_SOURCE)"],
                            cwd=str(_PY), env=env, capture_output=True, text=True, timeout=120)
         out = r.stdout.strip().splitlines()
         assert r.returncode == 0 and Path(out[0]) == dest.resolve() and str(setting) in out[1], (r.stdout, r.stderr[-300:])
-        r = subprocess.run([sys.executable, "-c", "import config; print(config.CACHE_DIR)"], cwd=str(_PY),
+        r = subprocess.run([sys.executable, "-c", "from dtfelib import config; print(config.CACHE_DIR)"], cwd=str(_PY),
                            env=dict(env, DTFE_CACHE_DIR=str(root / "env")), capture_output=True, text=True, timeout=120)
         assert Path(r.stdout.strip()) == root / "env", r.stdout                    # the variable still wins
         # the command line: a dry run by default; --yes only with --prune or --move
@@ -535,7 +535,7 @@ def t_setup_wizard_cache_offer():
     """The setup's first page offers to keep the caches outside iCloud Drive only while the repository is synced AND
     the caches are inside it (config.icloud_cache_offer: ~/Library/Caches/DTFE on macOS, ~/.cache/dtfe elsewhere),
     and its button runs analyze.py's own move (cache_move_command), here on a synthetic cache."""
-    import config
+    from dtfelib import config
     try:
         from PySide6.QtWidgets import QApplication
     except ImportError:

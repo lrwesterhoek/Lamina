@@ -160,7 +160,7 @@ def correlation_max_sep():
 VOID_EIGENVALUE_CRITERION = 'trace'
 
 
-_REPO_ROOT = Path(__file__).resolve().parent
+_PYTHON_DIR = Path(__file__).resolve().parents[1]     # python/ (this file is python/dtfelib/config.py)
 
 LOCAL_FIGURES_ROOT = str(FIGURES_ROOT)     # dtfelib.cli: DTFE_FIGURES_ROOT, else python/figures
 
@@ -192,7 +192,7 @@ def figures_path(analysis_key):
 # DTFE_CACHE_DIR moves the derived-product caches (python/cache) elsewhere, e.g. off a cloud-synced folder.
 # A persistent per-user setting does the same: the one line of cache_setting_file() (~/.config/dtfe/cache_dir),
 # written by 'analyze.py cache --move DIR'. Order: the variable, then the setting, then python/cache.
-DEFAULT_CACHE_DIR = _REPO_ROOT / 'cache'
+DEFAULT_CACHE_DIR = _PYTHON_DIR / 'cache'
 
 
 def cache_setting_file():
@@ -258,7 +258,7 @@ def icloud_cache_offer(repo_root=None, cache_dir=None):
     """The folder to offer for the caches (local_cache_dir) when the repository sits in iCloud Drive AND the cache
     is still inside it (the setup's question); None when there is nothing to offer: the repository is
     not synced, or the cache already lives elsewhere (DTFE_CACHE_DIR or the setting)."""
-    repo = Path(_REPO_ROOT.parent if repo_root is None else repo_root)
+    repo = Path(_PYTHON_DIR.parent if repo_root is None else repo_root)
     cache = Path(CACHE_DIR if cache_dir is None else cache_dir)
     if not in_icloud(repo) or not in_icloud(cache):
         return None
@@ -348,4 +348,4 @@ def __getattr__(name):
     BOX_SIZE, CELL_SIZE or SMOOTHING_SIGMA_MPC raises NoSimulation instead of using a default box."""
     if name in ("BOX_SIZE", "CELL_SIZE", "SMOOTHING_SIGMA_MPC"):
         require_sim(SIMULATION)
-    raise AttributeError(f"module 'config' has no attribute {name!r}")
+    raise AttributeError(f"module 'dtfelib.config' has no attribute {name!r}")

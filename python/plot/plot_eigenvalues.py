@@ -6,11 +6,11 @@ from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 from dtfelib.figures import save_figure
-import config
+from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import pipeline
-from dtfelib import make_parser
-from dtfelib import snapshot_series, run_series, report_series
+from dtfelib.cli import make_parser
+from dtfelib.cli import snapshot_series, run_series, report_series
 
 style.apply()
 

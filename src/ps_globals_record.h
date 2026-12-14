@@ -13,7 +13,7 @@
 #include <string>
 #include <vector>
 #include <sys/stat.h>
-#include <unistd.h>     // getpid: the writer's own temp name
+#include <unistd.h>
 
 #include "canonical_path.h"
 #include "user_options.h"

@@ -20,9 +20,8 @@ the simulation's initial positions, --padding 50, --periodic). Two methods:
 
 --grid N is the whole box as an N^3 grid (512, 1024, 2048 or 4096): N pixels across and one slice per cell along the
 axis. --favor (--method exact) picks accuracy, the default (the CPU alone, in double: the reference to the byte, and
-since the Dec 2026 CPU deposit also the quicker one on the 2048^3 TNG windows), or speed (the GPU takes about a third of
-each run's partitions: its float32 deposit moves a cell by ~3e-5 rms, which no density PDF, power spectrum, void
-fraction or stream count shows; now 10-40% slower than accuracy on those windows).
+also the quicker one on the 2048^3 TNG windows), or speed (the GPU takes about a third of each run's partitions: its
+float32 deposit moves a cell by ~3e-5 rms, which no density PDF, power spectrum, void fraction or stream count shows).
 
 RESUMABLE: every finished slice is flushed to disk and marked in 'done.u8' before the next one starts, so a run that is
 stopped (Ctrl-C, a crash, a reboot) continues at the first unfinished slice when the same command is given again, and the
@@ -73,14 +72,13 @@ EXACT_MEMORY_SHARE = 0.30
 STREAMS_CAP = min(PS.STREAMS_MAX, int(os.environ.get("DTFE_STACK_STREAMS_CAP", PS.STREAMS_MAX)))
 EXACT_MAX_SLICES_PER_RUN = 64
 # --method exact: partitions in flight in each run, and what the program's memory gate books for each when every partition
-# comes from the tessellation cache (DTFE_CACHED_PARTITION_GB). Measured on TNG100-3-Dark z=0, 2048^2 x 32-slice windows,
-# M1 Max: 1 / 2 / 3 in flight 364 / 228 / 185 s, peak footprint ~17 / 27 / 30 GB, identical bytes; the tuner's own
-# booking (24 GB a partition, a build's) ran them one at a time. A run that still builds partitions keeps that booking.
+# comes from the tessellation cache (DTFE_CACHED_PARTITION_GB; fitted on TNG100-3-Dark 2048^2 x 32-slice windows: three
+# in flight were the quickest, the same bytes). A run that still builds partitions keeps the tuner's booking.
 EXACT_MAX_CONCURRENT = 3
 EXACT_CACHED_PARTITION_GB = 6.0
 # ... and where a partition that finishes before its turn in the ordered merge waits: in RAM up to this many GB, else it
-# holds its thread until its turn (DTFE_MERGE_STAGE_GB, DTFE_MERGE_SPILL=0). The program's own rule spills them to the
-# system disk instead: 19-54 GB written per 32-slice window, terabytes over a cube.
+# holds its thread until its turn (DTFE_MERGE_STAGE_GB, DTFE_MERGE_SPILL=0), not the program's spill to the system disk
+# (tens of GB per window, terabytes over a cube).
 EXACT_MERGE_PARK_GB = 8.0
 # --method exact, --gpu-split: how each run's partitions are split between the GPU and the CPU. 'share' leaves the program's
 # fixed rule of the partition index (--gpu-share auto); 'live' gives the free device each partition (--gpu-share live: both
@@ -88,17 +86,13 @@ EXACT_MERGE_PARK_GB = 8.0
 # window tetrahedra per partition (a count the program logs, the same on either device), heaviest first, so the GPU gets
 # --gpu-tet-share of them: a rule of the data alone, so a rerun of the stack gives the same bytes. The splits each run took
 # are kept in gpu_split.json beside the stack (a restarted stack plans from them; a 'list:' value replays any run).
-# The defaults from the 2048^3 TNG50/100/300-3 windows (Dec 2026, 32 slices, 3 partitions in flight): a fixed share of 0.4
-# (0.33-0.36 of the window's tetrahedra on the GPU) was the fastest on TNG100 and TNG300 and within 4% of 0.3 on TNG50;
-# CPU only was 25-30% slower, 0.2 10-17% slower, the GPU alone slower than the CPU alone. A plan aims at that tet share.
+# The defaults were the quickest split on the 2048^3 TNG50/100/300-3 windows: a fixed share of 0.4 (about a third of the
+# window's tetrahedra on the GPU). A plan aims at that tet share.
 EXACT_GPU_SPLIT = "share"
 EXACT_GPU_SHARE = "0.4"
 # --favor: accuracy (every partition on the CPU, in double: the same bytes as a CPU-only run, the exact field up to the
-# float32 output's rounding) or speed (the split above). Measured on the 2048^2 x 32-slice TNG windows (Dec 2026, the CPU
-# cell volumes from the faces in projection): accuracy 65 / 94 / 133 s vs speed 82 / 105 / 185 s (TNG100 / TNG300 /
-# TNG50; with the earlier r3d clip accuracy took 122 / 141 / 285 s and speed 105 / 126 / 260 s); speed vs accuracy:
-# density rms 2.7-3.8e-5, max 0.8-3.5% in a few cells, density PDF bins within 0.1 sigma, P(k) within 2.3e-6, void
-# fractions within 6e-7, single-stream and caustic cell counts within 6e-6.
+# float32 output's rounding) or speed (the split above). On the TNG windows accuracy is also the quicker one; speed moves
+# the density by ~3e-5 rms, which no density PDF, P(k), void fraction or stream count shows.
 FAVORS = ("speed", "accuracy")
 FAVOR_DEFAULT = "accuracy"
 # --grid: the usual whole-box resolutions (any N >= 2 is taken)

@@ -30,12 +30,12 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
-#include <chrono>   // partition-loop progress + ETA
-#include <thread>      // the partition look-ahead
+#include <chrono>
+#include <thread>
 #include <exception>
 #include <memory>
-#include <map>       // the staged ordered merge's parked sub-grids
-#include <functional>   // the standard look-ahead's memory estimate
+#include <map>
+#include <functional>
 #ifdef OPEN_MP
     #include <omp.h>
 #endif
@@ -48,36 +48,32 @@
 #include "quantities.h"
 #include "subpartition.h"
 #include "miscellaneous.h"
-#include "phase_totals.h"   // the run's per-stage totals (dtfeFinishFields prints them)
+#include "phase_totals.h"
 #include <limits>
 
 #include "message.h"
 #include "env_knobs.h"
-#include "run_mode.h"   // the run mode's core budget (dtfeOmpMax) and the look-ahead thread's (dtfeAdoptCoreBudget)
-#include "thread_count.h"   // CorePool::Hold: the look-ahead thread's core counted in the core pool
+#include "run_mode.h"
+#include "thread_count.h"
 #include "auto_tune.h"
 #include "scratch_alloc.h"
 #include "ps_point_eval.h"
 #include "ps_globals_record.h"
-#include "fixed_units.h"   // the run-wide fixed-point units (runUnitsSetup)
-#include "run_progress.h"   // the '<output>.runlog.progress' sidecar
-#include "partition_checkpoint.h"   // checkpoint + '--resume' of a partitioned run (both binaries)
-#include "web_fields.h"   // postProcessWebFields: the derived velocity fields and the V-web / T-web (web_fields.cc)
+#include "fixed_units.h"
+#include "run_progress.h"
+#include "partition_checkpoint.h"
+#include "web_fields.h"
 #ifdef PHASE_SPACE
-#include "CGAL_triangulation/ps_mass_audit.h"   // DTFE_MASS_AUDIT=1: the run's mass closure after the merge
-#include "ps_merge_spill.h"   // the staged ordered merge's spill of parked sub-grids to disk
+#include "CGAL_triangulation/ps_mass_audit.h"
+#include "ps_merge_spill.h"
 #endif
-#include "io/io.h"         // readInputData: the late read of a --grid-window run that started without its particles
-#include "CGAL_triangulation/ps_deposit_params.h"   // fixedShareDrops: the non-finite guard's counts
+#include "io/io.h"
+#include "CGAL_triangulation/ps_deposit_params.h"
 
 
 using namespace std;
 
 #include "interpolations.h"
-
-
-
-// Interpolates the fields, splitting the work across OpenMP threads when enabled.
 void DTFE_parallel(vector<Particle_data> *allParticles,
                    vector<Sample_point> &samples,
                    User_options & userOptions,
@@ -240,16 +236,16 @@ struct DTFE_State {
     User_options options;
 };
 
-#include "dtfe/ps_partition_plan.cc"   // PS: the Lagrangian box, the partition plan and costs, the GPU share
-#include "dtfe/setup.cc"               // the run's setup: units, DTFE_setup, padding, the thread sub-domains
+#include "dtfe/ps_partition_plan.cc"
+#include "dtfe/setup.cc"
 
 #ifdef PHASE_SPACE
-#include "dtfe/ps_partition_setup.cc"   // PS: normalization, periodic setup, window, serve, grids, deferred read
-#include "dtfe/ps_partition_loop.cc"    // PS: the partition loop and its merge staging
-#include "dtfe/ps_partitioned_run.cc"   // PS: closing the moments, the report, psPartitionedRun
+#include "dtfe/ps_partition_setup.cc"
+#include "dtfe/ps_partition_loop.cc"
+#include "dtfe/ps_partitioned_run.cc"
 #endif // PHASE_SPACE
 
-#include "dtfe/std_partitioned_run.cc"   // standard: the composite serve and dtfePartitionedRun
+#include "dtfe/std_partitioned_run.cc"
 
 // After the interpolation: the point records reduced, the masks finalized, the web fields made, the counts reported.
 static void dtfeFinishFields(DTFE_State &state, User_options &userOptions, Quantities *uQuantities,
@@ -554,8 +550,6 @@ Pvector<Real,noScalarComp> Data_structure::_scalar = Pvector<Real,noScalarComp>:
 
 #ifdef TRIANGULATION
 #include "DTFE.h"
-
-// Builds the triangulation and interpolates to grid, also returning the Delaunay triangulation.
 extern void DTFE_interpolation(vector<Particle_data> *p,
                                vector<Sample_point> &samples,
                                User_options &userOptions,

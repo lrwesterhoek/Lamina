@@ -222,7 +222,7 @@ class RunsBrowser(QWidget):
         if stale or not r.ok:
             lines.append("")
         build = f"{r.binary} {r.build_rev}, built {r.build_time:%Y-%m-%d %H:%M}" if r.build_time else \
-            f"{r.binary or 'binary'} (build not recorded: logs before 2026-09-30 carry no build stamp)"
+            f"{r.binary or 'binary'} (build not recorded)"
         lines += [f"build     {build}",
                   f"finished  {r.finished:%Y-%m-%d %H:%M}" if r.finished else "finished  —",
                   f"wall      {R.format_duration(r.wall_seconds)}    peak memory {_gb(r.footprint_gb)} footprint, "

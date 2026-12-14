@@ -84,7 +84,7 @@ def cosmology(o) -> dict:
         except Exception:
             out = None
     if out is None:
-        import config
+        from dtfelib import config
         c = config.COSMOLOGY
         out = {"H0": float(c["H0"]), "Om": float(c["Omega_m"]), "OL": float(c["Omega_Lambda"])}
     try:

@@ -24,10 +24,10 @@
 /* Volume-averaged grid interpolation, method 1 (= sample points chosen inside the
    Delaunay cell, proportional to cell volume). */
 #include "triangulation_common.h"
-#include "face_sweep.h"          // --face-gradient: exact face integrals (avg1FacePass)
+#include "face_sweep.h"
 #include "../env_knobs.h"
-#include "../thread_count.h"   // coresPerTeam: the exact average's CPU threads
-#include "ps_deposit_params.h"   // fixedShareDropped: the run-wide words' guard counts its dropped shares (any build)
+#include "../thread_count.h"
+#include "ps_deposit_params.h"
 #include <stdio.h>
 #include <algorithm>
 #include <atomic>
@@ -76,8 +76,8 @@ int dtfeGpuFallbacksTaken(bool reset)
 // loop -- rejected at parsing). r3d.h carries its own extern "C" guard.
 #if NO_DIM==3 && !defined(MY_SCALAR)
 #include "../../third_party/r3d/r3d.h"
-#include "exact_sweep.h"    // the per-slab/column clipping of the exact average (DTFE_TEST_EXACT_R3D=1)
-#include "exact_proj.h"     // the exact average's cell moments from the faces in projection (the default)
+#include "exact_sweep.h"
+#include "exact_proj.h"
 #elif NO_DIM==2 && !defined(MY_SCALAR)
 #include "ps_clip2d.h"
 #endif

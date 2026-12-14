@@ -23,20 +23,20 @@
 /* User_options implementation: defaults, command-line/config parsing, validation, and the run-configuration printout. */
 
 
-#include <algorithm>   // std::max
+#include <algorithm>
 #include <fstream>
 #include <cstdio>
-#include <cstring>     // std::strchr, std::strerror
-#include <cmath>       // HUGE_VAL
-#include <cerrno>      // errno (applyRunMode: gentle's nice)
+#include <cstring>
+#include <cmath>
+#include <cerrno>
 #include <sys/stat.h>
-#include <sys/resource.h>   // getpriority / setpriority (applyRunMode)
+#include <sys/resource.h>
 #ifdef __APPLE__
-#include <sys/sysctl.h>     // hw.perflevel0.logicalcpu (applyRunMode)
+#include <sys/sysctl.h>
 #endif
 #include "user_options.h"
-#include "env_knobs.h"    // DTFE_FACE_GRADIENT (the default gradient route), DTFE_EXACT_AVERAGE (the '_a' average's pin), DTFE_GPU (the device's)
-#include "run_mode.h"     // the run mode's process-wide state (applyRunMode)
+#include "env_knobs.h"
+#include "run_mode.h"
 
 using namespace std;
 

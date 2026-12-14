@@ -6,9 +6,6 @@
 #include "../ps_point_eval.h"
 
 #include "triangulation_common.h"
-
-
-// Auto-tune support: the mean stream count at a random point is sum|V_Euler| / sum V_Lagrange over all tetrahedra, estimated on
 // up to 256 random Lagrangian patches of 20 mean spacings a side: Delaunay-triangulate each patch, keep the tets whose Lagrangian
 // centroid lies 3 spacings inside it (hull tets are artefacts of the cut), sum both volumes. A real plane's '.pts_streams' can
 // differ (its own count differs from the box mean), so the tuner books a margin.

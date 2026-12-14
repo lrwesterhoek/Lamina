@@ -47,10 +47,10 @@
 #include "quantities.h"
 #include "message.h"
 #include "env_knobs.h"
-#include "fixed_units.h"   // runUnitsKeyLine: the run-wide units' line of the key
+#include "fixed_units.h"
 #include "cache_key_lines.h"
 #include "output_staging.h"
-#include "ps_point_eval.h"   // the '--sample-points' records of the merged partitions
+#include "ps_point_eval.h"
 
 // the binary's provenance (src/build_info.cc, linked into DTFE / PS-DTFE). WEAK fallbacks: libDTFE links
 // no build_info.cc but compiles DTFE.cpp, whose standard partition loop includes this header; the binaries'

@@ -1,7 +1,7 @@
 """Density power spectrum P(k): the estimators' grids against linear theory."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-import config
+from dtfelib import config
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +11,8 @@ import matplotlib.pyplot as plt
 
 from scipy.stats import chi2
 
-from dtfelib import make_parser, FieldSet, snapdir_path, spectra, add_snaps_arg, add_out_arg
+from dtfelib import FieldSet, spectra
+from dtfelib.cli import make_parser, snapdir_path, add_snaps_arg, add_out_arg
 from dtfelib import figures as style
 
 OUTPUT_DIR = Path(config.figures_path("power_spectrum"))

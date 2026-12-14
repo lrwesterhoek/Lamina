@@ -123,7 +123,7 @@ def membership_cap_cells(sigma_cells=None) -> float:
     config.SMOOTHING_SIGMA_CELLS; a catalogue records no sigma of its own). A sigma below one cell counts as one,
     as in the R_v search (pipeline.void_radii_cells)."""
     if sigma_cells is None:
-        import config
+        from . import config
         sigma_cells = config.SMOOTHING_SIGMA_CELLS
     return FATE_MAX_SIGMA * max(float(sigma_cells), 1.0)
 
@@ -597,7 +597,7 @@ class VoidSnapshot:
     the catalogue's R_v settings (r_v_record). The pool is read in ONE streamed pass (stream_links)."""
 
     def __init__(self, sim, snap, method=None, prefix=None, data_root=None, exclusive=False):
-        import config
+        from . import config
         from . import catalog, pipeline
         self.sim, self.snap, self.exclusive = sim, int(snap), bool(exclusive)
         self.path = combined_path(sim, snap, data_root)

@@ -8,9 +8,6 @@
 #include "particle_data.h"
 #include "quantities.h"
 #include "user_options.h"
-
-
-// NGP (Nearest Grid Point) interpolation
 void NGP_interpolation(std::vector<Particle_data> *particles,
                        std::vector<Sample_point> &samples,
                        User_options &userOptions,

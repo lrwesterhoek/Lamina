@@ -10,8 +10,6 @@
 
 #include <fftw3.h>
 #include "fftw_plans64.h"
-
-// FFTW precision follows the Real type
 #ifdef DOUBLE
     #define FFTW_PLAN       fftw_plan
     #define FFTW_COMPLEX    fftw_complex

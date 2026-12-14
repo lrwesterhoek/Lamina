@@ -28,7 +28,7 @@
 #include <vector>
 #include <cmath>
 
-#include "kdtree/kdtree2.hpp"  // uses the boost multi_array library
+#include "kdtree/kdtree2.hpp"
 
 #include "define.h"
 #include "particle_data.h"
@@ -36,7 +36,7 @@
 #include "box.h"
 #include "user_options.h"
 #include "message.h"
-#include "elapsed_time.h"   // printElapsedTime
+#include "elapsed_time.h"
 
 
 

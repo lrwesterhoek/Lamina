@@ -34,9 +34,9 @@
 #include <string>
 #include <sstream>
 #include <cstdlib>
-#include <unistd.h>   // isatty -> only colour a real terminal
+#include <unistd.h>
 
-#include "env_knobs.h"   // NO_COLOR, CLICOLOR_FORCE
+#include "env_knobs.h"
 
 
 #define OUT std::cout

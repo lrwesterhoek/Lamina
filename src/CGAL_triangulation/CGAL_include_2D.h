@@ -27,7 +27,7 @@
 #include <CGAL/Exact_predicates_inexact_constructions_kernel.h>
 #include <CGAL/Delaunay_triangulation_2.h>
 #include <CGAL/Triangulation_vertex_base_with_info_2.h>
-#include <CGAL/Real_timer.h>   // wall-clock timer, not CPU time (see CGAL_include_3D.h note)
+#include <CGAL/Real_timer.h>
 #include <CGAL/Cartesian.h>
 #include <CGAL/Bbox_2.h>
 #include <CGAL/spatial_sort.h>

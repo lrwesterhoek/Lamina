@@ -24,7 +24,7 @@
 #ifndef VERTEX_DATA_HEADER
 #define VERTEX_DATA_HEADER
 
-#include <cstring>   // memcpy: the star sum's low limb in the double scratch's bytes
+#include <cstring>
 #include "../define.h"
 #include "../particle_data.h"
 

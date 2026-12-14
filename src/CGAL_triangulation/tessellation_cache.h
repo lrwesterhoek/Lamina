@@ -39,16 +39,16 @@
 #include <sys/stat.h>
 #include <sys/statvfs.h>
 #include <cerrno>
-#include <dirent.h>     // removeStaleParts: a dead writer's temp file
-#include <signal.h>     // ... kill(pid, 0): is that writer still running
-#include <unistd.h>     // getpid: each writer's own temp name
+#include <dirent.h>
+#include <signal.h>
+#include <unistd.h>
 
 #include "../canonical_path.h"
-#include "../cache_key_lines.h"   // the build lines and file stamps of the key (shared with auto_tune.h)
+#include "../cache_key_lines.h"
 #include "../define.h"
 #include "../env_knobs.h"
 #include "../message.h"
-#include "../run_mode.h"          // dtfeHardwareThreads: the run mode's thread budget
+#include "../run_mode.h"
 #include "../user_options.h"
 
 

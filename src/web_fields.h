@@ -8,8 +8,6 @@
 #include "define.h"
 #include "user_options.h"
 #include "quantities.h"
-
-// Derives velocity divergence, shear and vorticity from the stored velocity gradient.
 void computeDivergenceShearVorticity(Field &fields,
                                      int const verboseLevel,
                                      Quantities *quantities);

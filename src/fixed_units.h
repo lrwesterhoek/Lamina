@@ -34,8 +34,6 @@
 #include "define.h"
 #include "env_knobs.h"
 #include "message.h"
-
-// DTFE_TEST_RUN_UNIT_SHIFT=n: every run-wide unit 2^n finer (the overflow and split tests); 0 unset or out of range
 inline int runUnitShift()
 {
     static int const n = [] { long const v = Env::integer( "DTFE_TEST_RUN_UNIT_SHIFT", 0 );

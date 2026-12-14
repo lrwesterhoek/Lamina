@@ -11,9 +11,10 @@ import matplotlib.colors as colors
 from scipy.stats import pearsonr
 from dtfelib import fields as dtfe
 from dtfelib.figures import save_figure
-from dtfelib import FieldSet, make_parser, snapdir_path, add_ps_gradient_arg, mean_field_wanted
-from dtfelib import snapshot_series, run_series, report_series
-import config
+from dtfelib import FieldSet
+from dtfelib.cli import make_parser, snapdir_path, add_ps_gradient_arg, mean_field_wanted
+from dtfelib.cli import snapshot_series, run_series, report_series
+from dtfelib import config
 from dtfelib import figures as style
 
 style.apply()

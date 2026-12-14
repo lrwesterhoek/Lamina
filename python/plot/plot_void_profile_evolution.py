@@ -10,9 +10,10 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-import config
-from dtfelib import make_parser, use_data_root, require_data_root, pipeline, profiles, catalog, snapshot_ladder
-from dtfelib import add_snaps_arg, add_out_arg, add_rv_definition_arg, add_list_arg
+from dtfelib import config
+from dtfelib import pipeline, profiles, catalog
+from dtfelib.cli import make_parser, use_data_root, require_data_root, snapshot_ladder
+from dtfelib.cli import add_snaps_arg, add_out_arg, add_rv_definition_arg, add_list_arg
 from dtfelib import figures as style
 from dtfelib import fields as dtfe
 

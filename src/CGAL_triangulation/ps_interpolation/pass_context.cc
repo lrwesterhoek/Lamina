@@ -147,7 +147,7 @@ static inline void psLazyDegrees(DT const &dt, User_options &userOptions, Box &b
         star.clear();
         star.push_back( vh->cell() );
         // the cells seen so far, in a small open-addressing set of their addresses (a star holds a few dozen cells; past
-        // half the table, the list search as before)
+        // half the table, a linear search of the list)
         static int const SEEN = 256;
         void const *seen[SEEN] = {};
         auto const slotOf = [](void const *p) { return int( ( reinterpret_cast<uintptr_t>( p ) >> 4 ) * 0x9E3779B97F4A7C15ull >> 56 ); };

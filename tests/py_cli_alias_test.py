@@ -144,7 +144,7 @@ def t_no_abbreviation():
 def t_smooth_mpc_env():
     """DTFE_SMOOTH_MPC fixes the void smoothing in Mpc: config's smoothing differs from the production one under
     it."""
-    probe = "import config; print(config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE)"
+    probe = "from dtfelib import config; print(config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE)"
 
     def run(**env):
         e = {k: v for k, v in os.environ.items() if k != "DTFE_SMOOTH_MPC"}

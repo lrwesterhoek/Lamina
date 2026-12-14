@@ -200,7 +200,6 @@ def zeldovich():
           [b.redshift for b in chain] == [3.0, 2.0, 1.0, 0.5, 0.0] and chain[-1] is o,
           f"{[b.redshift for b in chain]}")
     grids = [F.flow_grid(b) for b in chain]
-    a = np.array([g.a for g in grids])
     check("flow grids in peculiar km/s: the stored u-units times sqrt(a) (the velocity_factor)",
           all(abs(g.a - 1.0 / (1.0 + b.redshift)) < 1e-12 for g, b in zip(grids, chain)) and grids[-1].vmax > 0)
     fl = F.Flow(grids, F.cosmology(o))

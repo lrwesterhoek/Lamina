@@ -15,7 +15,7 @@ import zlib
 import numpy as np
 from pathlib import Path
 
-import config
+from . import config
 from .io import FieldSet
 from .cli import require_sim, sim_dir
 from . import fields as dtfe
@@ -285,7 +285,7 @@ def snapshot_frame(products: SnapshotProducts) -> tuple[float, float, int, str]:
         if products.sim != config.SIMULATION:
             why.append(f"run with DTFE_SIM={products.sim}")
         if n != config.FIELD_RESOLUTION:
-            why.append(f"set config.FIELD_RESOLUTION = {n} (this grid's; hard-coded in python/config.py) or regrid at "
+            why.append(f"set config.FIELD_RESOLUTION = {n} (this grid's; hard-coded in python/dtfelib/config.py) or regrid at "
                        f"{config.FIELD_RESOLUTION}")
         if not why:
             why.append(f"the header's box {box:g} Mpc is not config.BOX_SIZE {config.BOX_SIZE:g} "

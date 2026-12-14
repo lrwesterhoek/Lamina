@@ -31,10 +31,6 @@
 #include <cmath>
 
 #include "message.h"
-
-
-
-// Error out unless minValue <= target <= maxValue.
 template <typename T1>
 void intervalCheck(T1 const target,
                    T1 const minValue, T1 const maxValue,

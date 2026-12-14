@@ -7,7 +7,7 @@
 
 #ifdef PHASE_SPACE   // both consumers (ps_interpolation.cc, ps_point_eval.cc) are PS-only
 
-#include <algorithm>   // std::sort / std::max in the labelling-independent degeneracy scale
+#include <algorithm>
 
 // Geometry of a cell that passed psFilterCell().
 struct PSCellGeometry

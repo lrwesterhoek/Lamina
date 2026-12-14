@@ -272,8 +272,7 @@ class RunRecord:
     @property
     def exact(self) -> bool:
         """The run's cell averages were exact (standard DTFE's '_a' fields; PS-DTFE's grid deposit): the header's line
-        says so when the log has one (a binary since 2026-11-09 prints it either way, and resolves a command
-        without a flag to its exact default)."""
+        says so when the log has one (and a command without a flag resolves to the exact default)."""
         if self.header_average:
             return self.header_average == "exact"
         return self.has("--exact")
@@ -769,11 +768,6 @@ def void_status(records, data_root, python: str | None = None, timeout: float = 
 
 
 # ---------------------------------------------------------------------- what to know before using a run's outputs
-def _any_output(rec: RunRecord, *suffixes) -> bool:
-    names = {p.name[len(rec.prefix) + 1:] for p in rec.outputs}
-    return any(s in names for s in suffixes)
-
-
 # the launcher's start-over control, as the notes name it (no '--': launcher text)
 START_OVER_HINT = "'Start over' on the Grids or Pipeline tab (DTFE_RESUME=0, both run scripts)"
 
@@ -829,13 +823,6 @@ def stale_reasons(rec: RunRecord) -> list[tuple[str, str]]:
     if rec.older:
         out.append(("warning", "made by an older version of the programs: its settings are not read here, and fixes "
                                "made since may apply to it; recompute it before use"))
-    # file-based: '.streams' without '.hidden_streams' (or its old name '.unresolved') predates the
-    # stream-count fix
-    if rec.estimator == "ps" and _any_output(rec, "streams", "a_streams") \
-            and not _any_output(rec, "hidden_streams", "a_hidden_streams", "unresolved", "a_unresolved"):
-        out.append(("warning", "the stream counts still include centroid-fallback tetrahedra (+1 each; "
-                               "fixed 2026-09-28): stream fractions are inflated, so regenerate "
-                               "before quoting them"))
     if rec.estimator == "ps" and rec.sim.startswith("TNG") and rec.command and not rec.has("--ps-vertex-mass"):
         out.append(("warning", "made without tetrahedron masses from the particles: with TNG's z=127 "
                                "initial positions the density contrast is suppressed by 1 - D(127)/D(z)"))

@@ -33,10 +33,10 @@
 #include <cmath>
 #include <chrono>
 #include <utility>
-#include <fftw3.h>   // T-web tidal tensor (FFT Poisson solve of the density grid)
-#include "fftw_plans64.h"   // ... planned with 64-bit sizes
-#include <new>              // std::align_val_t (the aligned FFT buffers)
-#include <complex>          // ... into std::complex buffers (FFTW guarantees the layout of fftw_complex)
+#include <fftw3.h>
+#include "fftw_plans64.h"
+#include <new>
+#include <complex>
 
 #include "define.h"
 #include "user_options.h"

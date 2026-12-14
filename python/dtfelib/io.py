@@ -134,7 +134,7 @@ def mean_field_files(velocity, box_mpc: float) -> dict:
 # '<dir>/coarse<L>/<prefix>.coarse.json' -- written last -- names the full grid as it is now (size, mtime).
 COARSE_LEVELS = (512, 256)
 COARSE_NGP = ("tweb", "velVweb")                                      # labels: the block's first cell
-COARSE_OR = ("hidden_streams", "unresolved", "caustic", "causticClass")   # bitmasks and flags: OR over the block
+COARSE_OR = ("hidden_streams", "caustic", "causticClass")   # bitmasks and flags: OR over the block
 
 
 def coarse_mode(suffix: str) -> str:
@@ -185,8 +185,6 @@ def coarse_files(root, level: int) -> dict:
 # single grid for them regardless of the u/a pass (see writeOutputData in src/input_output.cc).
 # Without this, averaged=True (the default) would look for a nonexistent 'ps_output.a_caustic'.
 _NO_AVG_VARIANT = {"caustic", "caustic_class", "tet_touch"}
-# a field's file suffix before a rename: read when the current name is absent (old outputs)
-LEGACY_SUFFIX = {"hidden_streams": "unresolved"}
 
 
 # Bit layout of the 'caustic_class' mask, mirroring src/CGAL_triangulation/ps_caustic_class.h.
@@ -457,7 +455,7 @@ class FieldSet:
         # only real field grids count -- run logs and other same-prefix artifacts (e.g. the
         # ps_output.runlog an aborted run leaves behind) must not trigger detection, or a
         # snapshot with no usable PS grids would be classified 'ps' and then fail to load
-        suffixes = {s for s, _, _ in FIELDS.values()} | set(LEGACY_SUFFIX.values())
+        suffixes = {s for s, _, _ in FIELDS.values()}
         return any(p.name[len(prefix):].removeprefix("a_") in suffixes
                    for p in self.snapdir.glob(prefix + "*"))
 
@@ -481,12 +479,7 @@ class FieldSet:
         if ps_only and self.method != "ps":
             raise ValueError(f"field {name!r} is only produced by PS-DTFE (method='ps')")
         avg = "a_" if (self.averaged and name not in _NO_AVG_VARIANT) else ""
-        path = self.snapdir / f"{self.prefix}{avg}{suffix}"
-        if name in LEGACY_SUFFIX and not path.exists():
-            old = self.snapdir / f"{self.prefix}{avg}{LEGACY_SUFFIX[name]}"
-            if old.exists():
-                return old
-        return path
+        return self.snapdir / f"{self.prefix}{avg}{suffix}"
 
     @property
     def face_gradient(self) -> bool:

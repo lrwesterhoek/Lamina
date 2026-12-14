@@ -12,11 +12,9 @@
 #include <string>
 #include <vector>
 
-#include "gpu_host.h"            // DTFEGpuGrids, DTFEGpuRunUnits
+#include "gpu_host.h"
 #include "ps_deposit_params.h"
 #include "../env_knobs.h"
-
-// Per-batch units: grid g holds integers in units of 1/scale[g], scale = 2^k, from a bound B of sum |share| over
 // everything the batch can deposit (V_tet * max|value| per tetrahedron; the interpolant is a convex combination of
 // vertex values). psMassFixedScale puts B at 2^60..2^61: a factor 4 below the signed 2^63 for the kernel's float
 // rounding of a sample value. The gradient bound uses the kernel's float edges with the degeneracy cut relaxed to

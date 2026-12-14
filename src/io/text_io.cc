@@ -25,10 +25,6 @@
 /* This file implements functions for reading and writing the data from/to text files. */
 #include <cmath>
 
-
-
-// Readers for text input files.
-
 // Example reader. Line 1 = particle count; line 2 = box; line 3+ = "posX posY posZ weight" per
 // particle (matches demo/example_input_data_from_text_file.txt and the '--input-format 111' help).
 // Sized Read_data accessors allocate AND mark the array as assigned -- transferData then copies

@@ -175,41 +175,25 @@ class MenusMixin:
         self.whats_this_action = QWhatsThis.createAction(self)
         self.whats_this_action.setText("What's This?")
         help_menu.addAction(self.whats_this_action)
+        self._stall_watch = None
+        if os.environ.get("DTFE_GUI_STALLS") != "1":
+            return
+        # DTFE_GUI_STALLS=1: the freeze recorder (stall_watch.py) logs every moment the window stops answering, and
+        # what it was doing then
+        import stall_watch as SW
+        self._stall_watch = SW.StallWatch()
+        self._stall_watch.start(QApplication.instance())
         help_menu.addSeparator()
-        # the freeze recorder (stall_watch.py): every moment the window stops answering, and what it was doing then
-        self.slowdown_action = QAction("Record Slowdowns", self, checkable=True)
-        self.slowdown_action.setToolTip("Log every moment the window freezes for more than a quarter second, with what "
-                                        "it was doing, to ~/Library/Logs/Lamina-slowdowns.log (remembered)")
-        self.slowdown_action.toggled.connect(self._record_slowdowns)
-        help_menu.addAction(self.slowdown_action)
         show = QAction("Show Slowdown Log", self)
         show.triggered.connect(self._show_slowdown_log)
         help_menu.addAction(show)
-        self._stall_watch = None
-        on = os.environ.get("DTFE_GUI_STALLS") == "1" or (
-            self.remember and str(self.settings.value("record_slowdowns", False)).lower() == "true")
-        if on:
-            self.slowdown_action.setChecked(True)
-
-    def _record_slowdowns(self, on: bool):
-        import stall_watch as SW
-        if on and self._stall_watch is None:
-            self._stall_watch = SW.StallWatch()
-            self._stall_watch.start(QApplication.instance())
-            self.statusBar().showMessage(f"recording slowdowns to {self._stall_watch.path}", 8000)
-        elif not on and self._stall_watch is not None:
-            self._stall_watch.stop()
-            self._stall_watch = None
-        if self.remember:
-            self.settings.setValue("record_slowdowns", bool(on))
 
     def _show_slowdown_log(self):
-        import stall_watch as SW
         from PySide6.QtCore import QUrl
         from PySide6.QtGui import QDesktopServices
-        path = self._stall_watch.path if self._stall_watch is not None else SW.default_log()
+        path = self._stall_watch.path
         if not path.exists():
-            self.statusBar().showMessage(f"no slowdowns recorded yet ({path}): tick Help > Record Slowdowns", 8000)
+            self.statusBar().showMessage(f"no slowdowns recorded yet ({path})", 8000)
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 

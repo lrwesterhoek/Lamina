@@ -30,7 +30,7 @@
 #include <CGAL/Exact_predicates_inexact_constructions_kernel.h>
 #include <CGAL/Delaunay_triangulation_3.h>
 #include <CGAL/Triangulation_vertex_base_with_info_3.h>
-#include <CGAL/Real_timer.h>   // wall-clock; CGAL::Timer sums CPU time across partition threads
+#include <CGAL/Real_timer.h>
 #include <CGAL/Cartesian.h>
 #include <CGAL/Bbox_2.h>
 #include <CGAL/spatial_sort.h>

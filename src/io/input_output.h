@@ -26,7 +26,7 @@
 binary/text files for input/output. */
 
 #include <algorithm>
-#include "../output_staging.h"   // crash-safe outputs: openOutput*File stages every file
+#include "../output_staging.h"
 
 
 // Owning pointer + allocated flag for one Read_data array; frees its buffer on destruction.

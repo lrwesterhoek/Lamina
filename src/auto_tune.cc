@@ -4,22 +4,21 @@
 
 #include "auto_tune.h"
 
-#include <cstdint>     // UINT32_MAX: the GPU's sub-grid cell cap
+#include <cstdint>
 #include <cstdlib>
 #include <cmath>
 #include <limits>
 #include <sys/statvfs.h>
 #include <sys/stat.h>
 #include <fstream>
-#include <dirent.h>    // autoTuneServe: the cached partition splits of a snapshot
+#include <dirent.h>
 #include <map>
-#include <functional>  // the standard-DTFE split replay (stdTuneSplit)
+#include <functional>
 #include <sstream>
-#include <optional>    // the plan phases that may decide the split (AutoTunePSPlanner::choose)
+#include <optional>
 #include "cache_key_lines.h"
-#include "ps_point_eval.h"   // psEstimateMeanStreams: the sample-point stream count, from the data
+#include "ps_point_eval.h"
 #include "message.h"
-// for PSCausticClass::CausticMask, so the --ps-caustics per-cell accumulator is budgeted at its
 // real width rather than a literal that would drift the next time a bit is added
 #include "CGAL_triangulation/ps_caustic_class.h"
 
@@ -29,7 +28,7 @@ void optimalSplit(std::vector<size_t> &counts, size_t const noPartitions, size_t
 void parallelGrid(size_t const noAvailableProcessors, User_options const &userOptions, size_t *grid);
 #endif
 
-#include "auto_tune/model.cc"   // the memory model: its constants, the bytes per vertex, cell and grid
+#include "auto_tune/model.cc"
 
 void autoTuneServe(User_options &u, size_t const nParticles)
 {
@@ -127,13 +126,13 @@ void autoTuneServe(User_options &u, size_t const nParticles)
     message << buf << MESSAGE::Flush;
 }
 
-#include "auto_tune/std_plan.cc"   // standard DTFE's planner (AutoTuneStdPlanner)
+#include "auto_tune/std_plan.cc"
 
 #ifdef PHASE_SPACE
 namespace {
 
-#include "auto_tune/ps_inputs.cc"    // the PS planner's inputs (AutoTunePSInputs)
-#include "auto_tune/ps_planner.cc"   // the PS planner (AutoTunePSPlanner)
+#include "auto_tune/ps_inputs.cc"
+#include "auto_tune/ps_planner.cc"
 
 }  // namespace
 #endif

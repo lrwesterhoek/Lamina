@@ -20,14 +20,14 @@
 #include <cstdint>
 #include <cstdio>
 #include <algorithm>
-#include <iterator>    // std::distance: the memory gate's blockers
+#include <iterator>
 #include <string>
 #include <vector>
 #include <mutex>
 #include <condition_variable>
 #include <chrono>
 #include <set>
-#include <atomic>      // the memory gate's live partition count (dynamic concurrency)
+#include <atomic>
 
 #ifdef __APPLE__
 #include <sys/types.h>
@@ -43,7 +43,7 @@
 #include "user_options.h"
 #include "particle_data.h"
 #include "env_knobs.h"
-#include "run_mode.h"      // the run mode's core budget (autoTuneCores) and threads (autoTuneGpuShare)
+#include "run_mode.h"
 
 
 // The free memory the tuner leaves untouched: the budget is capped at what the other programs leave free minus this,

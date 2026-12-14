@@ -8,10 +8,11 @@ import matplotlib.pyplot as plt
 
 from dtfelib import fields as dtfe
 from dtfelib.figures import save_figure
-import config
+from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import pipeline
-from dtfelib import FieldSet, make_parser, snapdir_path
+from dtfelib import FieldSet
+from dtfelib.cli import make_parser, snapdir_path
 
 style.apply()
 

@@ -33,8 +33,8 @@
 #include "scratch_alloc.h"
 #include "message.h"
 #ifdef PHASE_SPACE
-#include "thread_count.h"   // poolRanges: the parallel merge and normalization
-#include "web_fields.h"     // velocityShear / velocityVorticity: the regular part's twins, the stored grids' arithmetic
+#include "thread_count.h"
+#include "web_fields.h"
 #endif
 
 

@@ -1,6 +1,5 @@
-"""dtfelib: unified access to DTFE / PS-DTFE outputs for the analysis pipeline.
-
-The C++ binaries are the only producers of raw field grids; everything downstream goes through this package."""
+"""dtfelib: load DTFE / PS-DTFE outputs (FieldSet, PointPlane), query a live tessellation (Estimator), and the
+analysis behind the figure scripts. The command-line helpers the scripts share are in dtfelib.cli."""
 
 from .io import FieldSet, FIELDS, STREAM_TOL, SnapshotMeta, PointPlane
 try:
@@ -9,22 +8,5 @@ except ModuleNotFoundError as _e:   # the loaders and the Estimator need only nu
     if not (_e.name or "").startswith("matplotlib"):   # only the figures need matplotlib
         raise
 from .estimator import Estimator, PointFields, find_binary
-from .cli import make_parser, make_fieldset, snapdir, sim_dir, find_sims, use_data_root, DEFAULT_SNAP
-from .cli import snapdir_path, snapshot_ladder
-from .cli import NoSimulation, require_sim, NoDataRoot, require_data_root
-from .cli import add_ps_gradient_arg, mean_field_wanted
-from .cli import add_sim_arg, add_snaps_arg, add_out_arg, add_rv_definition_arg, add_estimator_arg
-from .cli import new_parser, add_list_arg, choice_type
-from .cli import snapshot_series, run_series, report_series
 
-__all__ = [
-    "FieldSet", "FIELDS", "STREAM_TOL", "SnapshotMeta", "PointPlane",
-    "Estimator", "PointFields", "find_binary",
-    "make_parser", "make_fieldset", "snapdir",
-    "DEFAULT_SNAP", "NoSimulation", "require_sim", "NoDataRoot", "require_data_root", "sim_dir", "find_sims",
-    "use_data_root", "snapdir_path", "snapshot_ladder",
-    "add_ps_gradient_arg", "mean_field_wanted",
-    "add_sim_arg", "add_snaps_arg", "add_out_arg", "add_rv_definition_arg", "add_estimator_arg",
-    "new_parser", "add_list_arg", "choice_type",
-    "snapshot_series", "run_series", "report_series",
-]
+__all__ = ["FieldSet", "FIELDS", "STREAM_TOL", "SnapshotMeta", "PointPlane", "Estimator", "PointFields", "find_binary"]

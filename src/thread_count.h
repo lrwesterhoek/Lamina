@@ -15,8 +15,6 @@
 
 #include "env_knobs.h"
 #include "run_mode.h"
-
-// the PS partition loop's partitions in flight under its dynamic concurrency (DTFE.cpp; 0 otherwise): the core pool's
 // holders and the per-partition teams count these, not the loop's threads (some of which wait in the memory gate)
 extern std::atomic<int> dtfePartitionsInFlight;
 

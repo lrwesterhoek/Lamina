@@ -13,8 +13,6 @@
 #include <algorithm> 
 #include <iostream>
 
-// utility
-
 inline float squared(const float x) {
   return(x*x);
 }

@@ -9,10 +9,10 @@ from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 
-import config
+from dtfelib import config
 from dtfelib import pipeline
 from dtfelib import lagrangian as L
-from dtfelib import make_parser, use_data_root, snapshot_ladder, add_snaps_arg, add_out_arg
+from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, add_snaps_arg, add_out_arg
 from dtfelib import groupcat as gc
 from dtfelib import figures as style
 

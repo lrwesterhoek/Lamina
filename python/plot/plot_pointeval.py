@@ -13,7 +13,7 @@ from pathlib import Path
 import matplotlib
 matplotlib.use("Agg")
 
-import config
+from dtfelib import config
 from dtfelib import pointeval
 from dtfelib.cli import NoDataRoot, find_sims, require_data_root, sim_dir, snapdir_path, snapshot_ladder
 from dtfelib.cli import new_parser, add_list_arg, add_estimator_arg

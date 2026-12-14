@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import numpy as np
 
-import config
+from . import config
 
 
 R_V_STEP_SIGMA = 0.2      # radial step of the R_v search, in smoothing lengths (the crossing is interpolated)

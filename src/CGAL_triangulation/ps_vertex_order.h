@@ -9,9 +9,9 @@
 
 #include <atomic>
 #include <cstddef>
-#include <utility>   // std::swap
+#include <utility>
 
-#include "triangulation_common.h"   // DT, Point, Cell_handle, Timer, printComputationTime, MESSAGE
+#include "triangulation_common.h"
 
 
 // strict lexicographic order of two Lagrangian points (a tessellation holds no point twice)

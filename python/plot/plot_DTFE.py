@@ -2,14 +2,15 @@
 across a snapshot series."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-import config
+from dtfelib import config
 from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.ndimage import gaussian_filter
 
-from dtfelib import make_parser, FieldSet, sim_dir, snapdir_path, add_ps_gradient_arg, mean_field_wanted
+from dtfelib import FieldSet
+from dtfelib.cli import make_parser, sim_dir, snapdir_path, add_ps_gradient_arg, mean_field_wanted
 from dtfelib import figures as style
 from dtfelib.fields import extract_2d_slice as extract_slice, extract_velocity_slice, block_mean_slice
 

@@ -149,7 +149,7 @@ GROUP_CUSTOM = "custom snapshots"
 GROUP_OPENED = "opened files"
 KEPT_ZOOM_TEXT = "zoom window "     # the zoom line's start when a window carried from another output is not shown
 # the points (cells) along each side of a zoom evaluated again, the map's and the nested zoom's squares: as fine as the
-# 4096² hi-res slices (Luuk, Dec 2026). A 4096² point zoom holds ~3 GB of fields in the GUI, an exact one ~1.5 GB
+# 4096² hi-res slices. A 4096² point zoom holds ~3 GB of fields in the GUI, an exact one ~1.5 GB
 ZOOM_RES_DEFAULT = 4096
 # what a drag on the map computes (the Zoom group's pair): the query server's point values, at once, or the program
 # run again on the region for its exact cell averages. Both are exact in their own way: the words are not Fast/Exact
@@ -2444,7 +2444,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
             self._full_note()
 
     def _full_failed(self, job: dict, _msg: str) -> None:
-        self._full_loaded(job)                  # (stopped for another map, or a read failed: the planes read as before)
+        self._full_loaded(job)                  # (stopped for another map, or a read failed: the planes already read stay)
 
     def _full_note(self) -> None:
         """The quiet line beside the slice's place: the other planes loading, how far; nothing otherwise."""

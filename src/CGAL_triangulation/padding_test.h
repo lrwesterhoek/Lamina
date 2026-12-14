@@ -34,10 +34,6 @@
    Delaunay tessellation is incomplete (their cell has dummy vertices/neighbors). */
 #include <cstdio>
 #include <fstream>
-
-
-
-// Inserts a sheet of dummy vertices on the padded-box boundary to probe tessellation completeness;
 // cells touching them mark the interior cells whose interpolation may be unreliable.
 inline void insertDummyTestParticles(DT &dt,
                             User_options &userOptions)

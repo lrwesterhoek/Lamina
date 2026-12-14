@@ -36,7 +36,7 @@
 #include "box.h"
 #include "user_options.h"
 #include "message.h"
-#include "elapsed_time.h"   // printElapsedTime
+#include "elapsed_time.h"
 
 using namespace std;
 typedef vector<Particle_data>::iterator     vectorIterator;

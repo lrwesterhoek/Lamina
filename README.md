@@ -18,6 +18,10 @@ Around the two programs: exact cell averages, the T-web and V-web, zoom regions 
 (Metal, Apple Silicon), an automatic split of large boxes to fit the memory, resumable runs, a tessellation cache,
 batch drivers for IllustrisTNG snapshots, the Python package `dtfelib` and a graphical launcher.
 
+The programs read any Gadget (binary or HDF5) or text particle file. The batch drivers, the figure scripts in
+`python/plot/` and the void analysis (voids from the density minima, their profiles, size function and fate) are
+written for the IllustrisTNG dark-matter runs, the worked example throughout; see [docs/tng.md](docs/tng.md).
+
 ![The 2D Delaunay tessellation of particles from a cosmological simulation](figures/DTFE_filament.png)
 
 *The 2D Delaunay tessellation of a set of particles from a cosmological simulation. Courtesy: Willem Schaap.*

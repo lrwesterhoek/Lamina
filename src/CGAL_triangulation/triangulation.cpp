@@ -24,17 +24,17 @@
 /* Top-level DTFE driver: builds the Delaunay triangulation, estimates per-vertex
    densities, and dispatches field interpolation (standard, Voronoi, or PS-DTFE). */
 
-#include <memory>   // the look-ahead tessellation handle
+#include <memory>
 #include "triangulation_common.h"
 #include <atomic>
 #include <thread>
 #if defined(PARALLEL_TRIANGULATION)
-#include <tbb/scalable_allocator.h>   // dtfeReleaseTessellationMemory
+#include <tbb/scalable_allocator.h>
 #endif
 #if defined(PARALLEL_TRIANGULATION) && NO_DIM==3
 #include <tbb/task_arena.h>
 #include <cstdlib>
-#include "../thread_count.h"   // CorePool::Hold: the parallel insertion's cores counted in the core pool
+#include "../thread_count.h"
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
@@ -70,10 +70,10 @@ void interpolateGrid_phaseSpace(DT &dt, User_options &userOptions, Quantities *q
 // --sample-points point evaluation, both binaries (ps_point_eval.cc): PS build = one stream
 // per folded tetrahedron; standard build = the Eulerian DTFE interpolant, 0/1 coverage.
 #include "../ps_point_eval.h"
-#include "tessellation_cache.h"   // '--tessellation-cache': reuse the tessellation across runs
+#include "tessellation_cache.h"
 #include "../env_knobs.h"
 #ifdef PHASE_SPACE
-#include "ps_vertex_order.h"      // psVertexOrderPass: the canonical vertex order of the cells
+#include "ps_vertex_order.h"
 #endif
 #ifdef PHASE_SPACE
 void interpolatePoints_phaseSpace(DT &dt, User_options &userOptions);   // ps_point_eval.cc

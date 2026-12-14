@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import numpy as np
 
-import config
+from . import config
 
 from ._threads import map_chunks
 from ._fft import rfftn as _rfftn                         # scipy.fft on every core, else numpy.fft

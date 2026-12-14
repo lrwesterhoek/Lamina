@@ -49,7 +49,7 @@ SECRET = "gui-test-secret-key-0123"
 RUNS_ON_PICKS = "Runs on: the device the program picks ('Check memory' names it)"
 RUNS_ON_NO_GPU = "Runs on: the CPU (this build has no GPU)"
 RUNS_ON_SPEED = "Runs on: the CPU and the GPU together (Speed)"     # PS-DTFE's Exact on a GPU build, at Speed
-RUNS_ON_ACCURACY = "Runs on: the CPU (Accuracy)"     # ... at Accuracy (the default since the Dec 2026 CPU deposit)
+RUNS_ON_ACCURACY = "Runs on: the CPU (Accuracy)"     # ... at Accuracy, the default
 
 # Stands in for wget, as scripts/download_snapshots.sh calls it (never touches the network):
 #  - '-O - <listing>?format=json' prints the product's JSON listing, one link per fixture chunk of the
@@ -1594,7 +1594,7 @@ def _machine_use(qa, w, P):
 def _favor_and_grid_buttons(qa, w):
     """PS-DTFE Exact's 'Exact deposit' row (Speed: the CPU and the GPU together; Accuracy: the CPU alone) on the three
     run tabs, on a GPU build (faked) and without one; the Grid row's size buttons. Ends where it began: Accuracy (the
-    default since the Dec 2026 CPU deposit), PS-DTFE Exact, the grids as they were."""
+    default), PS-DTFE Exact, the grids as they were."""
     print("exact deposit favor, grid buttons:")
     import app_tabs as T
     built = rs.gpu_built

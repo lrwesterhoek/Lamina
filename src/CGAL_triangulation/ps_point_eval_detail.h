@@ -10,8 +10,8 @@
 #include "../ps_point_eval.h"
 
 #include "triangulation_common.h"
-#include "ps_caustic_class.h"   // --ps-caustics: per-tetrahedron caustic stratification bits
-#include "ps_exact_inside.h"    // exact, tie-consistent containment (shared with the grid deposit)
+#include "ps_caustic_class.h"
+#include "ps_exact_inside.h"
 
 // the triangulation's finite simplices: CGAL calls them faces in 2D, cells in 3D
 #if NO_DIM == 2
@@ -32,7 +32,7 @@ typedef DT::Finite_cells_iterator PSFiniteCellIterator;
 #include <cerrno>
 #include <cmath>
 #include <cstdint>
-#include <cstdarg>   // --serve-progress: serveProgress(fmt, ...)
+#include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -40,15 +40,15 @@ typedef DT::Finite_cells_iterator PSFiniteCellIterator;
 #include <fstream>
 #include <iostream>
 #include <limits>
-#include <condition_variable>   // composite --serve: parallel partition loads
+#include <condition_variable>
 #include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
-#include <unistd.h>   // --serve: dup/dup2/read/write on the protocol channel
-#include <sstream>    // --resume: the point-record files' text headers
-#include <dirent.h>   // --resume: an earlier run's point-record files
-#include <sys/stat.h> // --resume: a point-record file's size
+#include <unistd.h>
+#include <sstream>
+#include <dirent.h>
+#include <sys/stat.h>
 #ifdef OPEN_MP
 #include <omp.h>
 #endif

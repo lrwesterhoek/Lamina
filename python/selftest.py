@@ -80,7 +80,7 @@ def run_one(target, tmp):
 
     # The data-root/simulation sandbox comes from the DTFE_DATA_ROOT / DTFE_SIM env vars set by the parent.
     # Patch here only what has no environment hook.
-    import config
+    from dtfelib import config
     assert config.SIMULATION == SIM, "selftest child must run with DTFE_SIM set"
     config.FIELD_RESOLUTION = N
     config.CELL_SIZE = config.BOX_SIZE / N

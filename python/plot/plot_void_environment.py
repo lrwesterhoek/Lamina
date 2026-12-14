@@ -10,10 +10,10 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-import config
+from dtfelib import config
 from dtfelib import pipeline, catalog, classify
 from dtfelib.catalog import output_tag
-from dtfelib import make_parser, use_data_root, snapshot_ladder, add_snaps_arg, add_rv_definition_arg
+from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, add_snaps_arg, add_rv_definition_arg
 from dtfelib import groupcat as gc
 from dtfelib import voids as V
 from dtfelib import figures as style

@@ -8,7 +8,7 @@ import subprocess
 import time
 from pathlib import Path
 
-import config
+from . import config
 
 
 # ---------------------------------------------------------------- cache (list / prune the namespaces)

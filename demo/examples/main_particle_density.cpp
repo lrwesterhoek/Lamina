@@ -31,7 +31,7 @@
 #include "../../src/io/input_output.h"
 
 using namespace std;
-#include "../../src/CGAL_triangulation/triangulation_miscellaneous.h"   // vertexPositionMatrix (expects std names in scope)
+#include "../../src/CGAL_triangulation/triangulation_miscellaneous.h"
 
 
 

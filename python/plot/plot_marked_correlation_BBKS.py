@@ -9,9 +9,9 @@ import matplotlib.pyplot as plt
 from scipy.ndimage import gaussian_filter1d
 
 from dtfelib.figures import save_figure
-from dtfelib import make_parser
-from dtfelib import snapshot_series
-import config
+from dtfelib.cli import make_parser
+from dtfelib.cli import snapshot_series
+from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import pipeline
 

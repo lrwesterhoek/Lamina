@@ -42,12 +42,12 @@
 #include "define.h"
 #include "particle_data.h"
 #include "user_options.h"
-#include "elapsed_time.h"   // printElapsedTime (defined below)
+#include "elapsed_time.h"
 #include "quantities.h"
 #include "box.h"
 #include "miscellaneous.h"
 #include "message.h"
-#include "run_mode.h"       // dtfeOmpMax: the run mode's thread budget
+#include "run_mode.h"
 #include <limits>
 #ifdef OPEN_MP
     #include <omp.h>

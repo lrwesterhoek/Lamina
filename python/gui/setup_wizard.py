@@ -16,7 +16,7 @@ from PySide6.QtWidgets import (
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import runspec as rs  # noqa: E402
-import config  # noqa: E402  (python/ is on the path: runspec puts it there)
+from dtfelib import config  # noqa: E402  (python/ is on the path: runspec puts it there)
 from app_widgets import SECTION_GAP  # noqa: E402
 
 TNG_REGISTER = "https://www.tng-project.org/users/register/"

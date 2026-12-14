@@ -20,12 +20,12 @@
 #include <sys/statvfs.h>
 #include <unistd.h>
 #ifdef __linux__
-#include <sys/vfs.h>   // statfs: a tmpfs default folder is RAM, where a spill saves nothing
+#include <sys/vfs.h>
 #endif
 
 #include "env_knobs.h"
 #include "quantities.h"
-#include "partition_checkpoint.h"   // forEachAccumulator: the one list of a Quantities' accumulators
+#include "partition_checkpoint.h"
 
 namespace PSMergeSpill
 {

@@ -2,13 +2,13 @@
 the DTFE / PS-DTFE FIELD ENVIRONMENT."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-import config
+from dtfelib import config
 from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
 
-from dtfelib import make_parser, use_data_root, add_ps_gradient_arg, mean_field_wanted
+from dtfelib.cli import make_parser, use_data_root, add_ps_gradient_arg, mean_field_wanted
 from dtfelib.trees import TreeSet
 from dtfelib import groupcat as gc
 from dtfelib import environment as env

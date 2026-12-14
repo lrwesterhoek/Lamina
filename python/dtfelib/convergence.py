@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-import config
+from . import config
 from . import pipeline, catalog, profiles
 from . import fields as dtfe
 from .voids import match_catalog_void

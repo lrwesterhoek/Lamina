@@ -17,7 +17,7 @@ if str(REPO_ROOT / "python") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from dtfelib.cli import PS_GRADIENT_CHOICES  # noqa: E402,F401  (the figure scripts' '--ps-gradient' choices)
-from dtfelib.io import (FIELDS as _IO_FIELDS, LEGACY_SUFFIX, MEAN_FIELD_NAMES, _VELOCITY_SCALE_EXP,  # noqa: E402
+from dtfelib.io import (FIELDS as _IO_FIELDS, MEAN_FIELD_NAMES, _VELOCITY_SCALE_EXP,  # noqa: E402
                         caustic_is_fold, coarse_files, mean_field_files, output_estimator, run_lambda_th)
 from dtfelib.io import COARSE_LEVELS  # noqa: E402
 
@@ -58,8 +58,7 @@ FIELD_HELP = {
                       "thinner than the sampling).\n2 = a tetrahedron too small to be sampled "
                       "left its mass here (usually of the same stream).\n3 = both.",
     "caustic": "1 = a fold caustic crosses the cell: a folded tetrahedron overlaps it (stream count above 1, or "
-               "hidden-streams bit 1). Exact for every periodic phase-space run, also those made before "
-               "2026-10-13, whose stored caustic grid missed the folds thinner than the sampling.",
+               "hidden-streams bit 1). Exact for every periodic phase-space run.",
     "scalar": "The particles' own value of the run's scalar dataset (SCALAR_DATASET, e.g. the potential): in standard "
               "DTFE the cell average of the linear interpolant of the particles' values, in PS-DTFE the streams' mean "
               "weighted by their volume in the cell. A TNG field is shown in physical units: the stored value times "
@@ -589,11 +588,10 @@ class OutputSet:
         self.sim, self.snap = sim, snap          # the TNG layout's simulation and snapshot number ("" / None otherwise)
         found: dict[str, tuple[Path, bool]] = {}
         for name, (suffix, _ncomp, _ps) in FIELDS.items():
-            for sfx in (suffix, LEGACY_SUFFIX.get(name)):   # the current name, then a renamed one
-                for averaged in (True, False):              # prefer the volume-averaged grid
-                    p = self.dir / f"{self.prefix}.{'a_' if averaged else ''}{sfx}"
-                    if sfx and p.is_file() and name not in found:
-                        found[name] = (p, averaged)
+            for averaged in (True, False):                  # prefer the volume-averaged grid
+                p = self.dir / f"{self.prefix}.{'a_' if averaged else ''}{suffix}"
+                if p.is_file() and name not in found:
+                    found[name] = (p, averaged)
         paths = {name: p for name, (p, _a) in found.items()}
         if dim not in (2, 3):
             side = sidecar(self.root) or {}
@@ -1972,9 +1970,9 @@ MARK_PT = 3.2                   # a void centre's mark in a saved figure (points
 
 
 def draw_void_overlay_mpl(ax, ov: dict, color="white") -> int:
-    """void_overlay_mpc's outlines on a matplotlib axes as the screen draws them: the circles (draw_void_circles_mpl:
-    exactly as before the ellipsoids), the ellipses white over a dark edge, the centres' marks (filled on their own
-    layer, a ring elsewhere); clipped to the axes. Returns the outlines and marks drawn."""
+    """void_overlay_mpc's outlines on a matplotlib axes as the screen draws them: the circles (draw_void_circles_mpl),
+    the ellipses white over a dark edge, the centres' marks (filled on their own layer, a ring elsewhere); clipped to
+    the axes. Returns the outlines and marks drawn."""
     from matplotlib.lines import Line2D
     from matplotlib.patches import Ellipse
     n = draw_void_circles_mpl(ax, ov.get("circles") or (), ov.get("dashed") or (), color) \

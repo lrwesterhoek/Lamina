@@ -9,9 +9,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-import config
+from dtfelib import config
 from dtfelib import pipeline, catalog, profiles, convergence as cv
-from dtfelib import make_parser, use_data_root, snapshot_ladder, add_out_arg
+from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, add_out_arg
 from dtfelib import figures as style
 from dtfelib import groupcat as gc
 

@@ -8,7 +8,7 @@ import math
 
 import numpy as np
 
-import config
+from . import config
 from . import spectra
 
 DELTA_V_LINEAR = -2.71        # SvdW's linear shell-crossing threshold (Sheth & van de Weygaert 2004)

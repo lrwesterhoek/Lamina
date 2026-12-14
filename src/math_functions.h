@@ -28,8 +28,6 @@
 #include <cmath>
 #include <algorithm>
 #include "define.h"
-
-// Singularity threshold of matrixInverse(), RELATIVE: singular when |det| is below REAL_PRECISSION times the product
 // of the row norms (a shape measure in [0,1] by Hadamard, independent of the length unit and the simplex size).
 // An absolute |det| limit would drop every small well-shaped tetrahedron.
 #define REAL_PRECISSION 1.e-6

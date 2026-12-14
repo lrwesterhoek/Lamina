@@ -26,13 +26,13 @@
 #include <unistd.h>
 
 #include "gpu_host.h"
-#include "dtfe_gpu_fixed.h"     // batchFixedScales + psMassFixedMass: the exact sums' units
-#include "dtfe_deposit_params.h" // DTFEDepositParams: the kernels' parameter block
-#include "../fixed_units.h"     // fxLimbsValue + fxToReal: the run-wide 128-bit words into floats
-#include "dtfe_deposit_msl.h"   // generated: static const char DTFE_DEPOSIT_MSL[]
+#include "dtfe_gpu_fixed.h"
+#include "dtfe_deposit_params.h"
+#include "../fixed_units.h"
+#include "dtfe_deposit_msl.h"
 #define ITEM_BLOCK_SHIFT 5      // == the kernel's: log2 of the items per entry of the block table
-#include "../message.h"         // ANSI colour helpers only (retry warning below)
-#include "../run_mode.h"        // runModeState(): the run mode's pace base (gpu_metal_retry.h gpuPace)
+#include "../message.h"
+#include "../run_mode.h"
 extern std::atomic<int> dtfeGpuRetries;            // averaged_interpolation_1.cc (run_progress.h)
 extern std::atomic<int> dtfeGpuRetriesByCause[4];  // ... by cause: innocent, timeout, oom, other
 
@@ -44,8 +44,6 @@ using DepositParams = DTFEDepositParams;
 // The checkpoints and cause-aware retry policy, shared with ps_metal_host.cc (gpu_metal_retry.h); runBatch runs a
 // batch through its pass loop gpuRunPass.
 #include "gpu_metal_retry.h"
-
-// the run's retry counters by gpuRetryCause's index; averaged_interpolation_1.cc defines them
 void countGpuRetry(GpuFault f, long code, std::string const& desc)
 {
     int const k = gpuRetryCause(f, code, desc);

@@ -33,10 +33,10 @@ NO_GRID = (".json", ".runlog", ".partial", ".lock", ".tmp", ".failed", ".txt", "
 
 
 def _grid_suffixes() -> list[str]:
-    """Every suffix a grid file of an output can have: dtfelib's fields (averaged and not, and the renamed ones), the
+    """Every suffix a grid file of an output can have: dtfelib's fields (averaged and not), the
     mean-field grids (tools/mean_field_grids.py) and the launcher's extra fields (the per-particle scalar, standard
     DTFE's velocity spread)."""
-    base = [sfx for sfx, _n, _ps in IO.FIELDS.values()] + list(IO.LEGACY_SUFFIX.values()) \
+    base = [sfx for sfx, _n, _ps in IO.FIELDS.values()] \
         + ["scalar", "scalarGrad", "velStd"] + [f"vel{s}" for s in IO.MEAN_FIELD_FILES.values()]
     return sorted({p + s for s in base for p in ("a_", "")})
 

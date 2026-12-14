@@ -9,9 +9,9 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.ticker import FormatStrFormatter
 
-import config
+from dtfelib import config
 from dtfelib import pipeline, catalog, theory, raw_radius
-from dtfelib import make_parser, use_data_root, snapshot_ladder
+from dtfelib.cli import make_parser, use_data_root, snapshot_ladder
 from dtfelib import figures as style
 from dtfelib import groupcat as gc
 

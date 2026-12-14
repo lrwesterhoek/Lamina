@@ -32,9 +32,6 @@
 #include "user_options.h"
 #include "particle_data.h"
 #include "quantities.h"
-
-
-// Runs the full DTFE/PS-DTFE pipeline, filling uQuantities (sampled) and aQuantities (cell-averaged). Clears allParticles.
 void DTFE(std::vector<Particle_data> *allParticles,
           std::vector<Sample_point> &samples,
           User_options &userOptions,
@@ -51,8 +48,6 @@ void DTFE(std::vector<Particle_data> *allParticles,
 #include "CGAL_triangulation/CGAL_include_3D.h"
 #endif
 #include "math_functions.h"
-
-// As above but single-triangulation only (no --partition without --partition-index); also returns delaunay_triangulation.
 void DTFE(std::vector<Particle_data> *allParticles,
           std::vector<Sample_point> &samples,
           User_options &userOptions,

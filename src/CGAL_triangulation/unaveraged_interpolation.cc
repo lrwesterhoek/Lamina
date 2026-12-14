@@ -27,11 +27,6 @@
 
 #include "triangulation_common.h"
 #include "sample_eval.h"
-
-
-
-
-// Interpolates fields at the center of each cell of a regular grid (point value, not cell-averaged).
 // 'dt' carries vertex densities; 'quantities' receives the output grid fields.
 void interpolateGrid(DT &dt,
                      User_options &userOptions,

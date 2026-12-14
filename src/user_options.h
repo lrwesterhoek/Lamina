@@ -41,8 +41,6 @@ namespace po = boost::program_options;
 #include "box.h"
 #include "message.h"
 #include "run_mode.h"
-
-// '--gpu-share list:I,J,...' (and a checkpoint key's 'gpu-share=list:' line): the comma-separated partition indices after
 // 'list:', sorted and without repeats; false for anything else than non-negative integers (an empty list is valid: no
 // partition on the GPU)
 inline bool psParseGpuList(std::string const &body, std::vector<int> &out)
@@ -64,10 +62,6 @@ inline bool psParseGpuList(std::string const &body, std::vector<int> &out)
     return true;
 }
 #include "fixed_units.h"
-
-
-
-// Boolean selectors for which fields to interpolate, with helpers to set/query them by name.
 struct Field
 {
     bool triangulation;

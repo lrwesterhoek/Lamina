@@ -9,7 +9,7 @@ from pathlib import Path
 
 import numpy as np
 
-import config
+from . import config
 from . import pipeline
 
 # (name, unit, description) -- the order of the columns in both files

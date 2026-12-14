@@ -7,9 +7,9 @@ from scipy.optimize import curve_fit
 from scipy.stats import norm
 import warnings
 from dtfelib.figures import save_figure
-from dtfelib import make_parser, sim_dir
-from dtfelib import run_series, report_series
-import config
+from dtfelib.cli import make_parser, sim_dir
+from dtfelib.cli import run_series, report_series
+from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import pipeline
 

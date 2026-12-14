@@ -1,7 +1,7 @@
 """Stream multiplicity (and caustic class, when the run wrote one) by cosmic-web environment."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-import config
+from dtfelib import config
 from pathlib import Path
 
 import numpy as np
@@ -9,8 +9,9 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from dtfelib import make_parser, FieldSet, snapdir_path, snapshot_ladder, add_ps_gradient_arg, mean_field_wanted
-from dtfelib import add_snaps_arg, add_out_arg
+from dtfelib import FieldSet
+from dtfelib.cli import make_parser, snapdir_path, snapshot_ladder, add_ps_gradient_arg, mean_field_wanted
+from dtfelib.cli import add_snaps_arg, add_out_arg
 from dtfelib import figures as style
 from dtfelib import webstreams as ws
 

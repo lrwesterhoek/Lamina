@@ -11,7 +11,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-import config
+from dtfelib import config
 from dtfelib import figures as style
 from dtfelib.cli import add_out_arg, new_parser, add_estimator_arg, SMOOTH_MPC_ENV
 
@@ -71,7 +71,8 @@ def measure(sim, method="ps", prefix=None, data_root=None, zs=DEFAULT_Z, rv_rang
     """Every snapshot of 'sim' with grids: plot_void_population.snapshot_stats (counts, R_v of the distinct
     resolved voids); at the snapshots nearest 'zs' (within Z_TOLERANCE) the profiles of the distinct resolved
     voids in r/R_v, stacked over rv_range_sigma x sigma."""
-    from dtfelib import pipeline, catalog, profiles, use_data_root, require_data_root, snapshot_ladder
+    from dtfelib import pipeline, catalog, profiles
+    from dtfelib.cli import use_data_root, require_data_root, snapshot_ladder
     from dtfelib import groupcat as gc
     import plot_void_population as pop
 

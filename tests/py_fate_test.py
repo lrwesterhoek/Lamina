@@ -282,7 +282,7 @@ def _fake_ladder():
 
 
 def t_fate_census_script():
-    import config
+    from dtfelib import config
     from dtfelib import lagrangian as L
     import plot_void_fate as F
     saved = config.CACHE_DIR
@@ -338,7 +338,7 @@ def _pool_universe(seed=7):
 
 def t_pool_unresolved():
     """The descendants are every minimum of the next catalogue, not the followed sample alone."""
-    import config
+    from dtfelib import config
     from dtfelib import lagrangian as L
     import plot_void_fate as F
     u = _pool_universe()
@@ -418,7 +418,7 @@ def t_membership_cap():
     """The membership spheres are capped at FATE_MAX_SIGMA (15) smoothing lengths -- the R_v search reaches 24, the
     census keeps the spheres its numbers come from: a followed void and a pool minimum whose radius exceeds the cap
     get the capped sphere."""
-    import config
+    from dtfelib import config
     from dtfelib import lagrangian as L
     n, sig = 128, 2.0
     cap = 30.0                                                       # 15 sigma of 2 cells
@@ -554,7 +554,7 @@ def t_link_cache_r_v_key():
     """The link caches are keyed on both catalogues' R_v settings (their r_v_settings record): a
     changed R_v search rebuilds the link even when the spheres it recorded are the same; a cache without the record
     (made before it) is rebuilt once; an unchanged one is served."""
-    import config
+    from dtfelib import config
     from dtfelib import lagrangian as L
     import plot_void_fate as F
     saved = config.CACHE_DIR
@@ -620,7 +620,7 @@ def _tracking_catalog(centre_frac, n, delta, decoy_frac):
 
 
 def t_tracker_trees():
-    import config
+    from dtfelib import config
     from dtfelib import voids as V
     import plot_void_tracking as T
     n, box = 64, 35000.0
@@ -713,7 +713,7 @@ def t_tracker_link_tag():
     """plot_void_tracking --link particles reads the census's link files: lagrangian.link_tag is the one
     rule ('' for PS-DTFE's grids, '_dtfe', '_<prefix>'), plot_void_fate.name_tag is it, and the tracker passes it to
     cached_link (without it a --prefix run would read and rewrite the default grids' links)."""
-    import config
+    from dtfelib import config
     import plot_void_fate as F
     import plot_void_tracking as T
     from dtfelib import lagrangian as L

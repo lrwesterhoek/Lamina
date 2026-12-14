@@ -22,15 +22,15 @@
 
 #include <vector>
 #include <iomanip>
-#include <chrono>           // total wall time for the run summary
-#include <sys/resource.h>   // getrusage -> peak RSS report
+#include <chrono>
+#include <sys/resource.h>
 
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #ifdef __APPLE__
-#include <mach-o/dyld.h>    // _NSGetExecutablePath
-#include <unistd.h>         // execv
+#include <mach-o/dyld.h>
+#include <unistd.h>
 #endif
 
 #include "DTFE.h"
@@ -38,9 +38,9 @@
 #include "interlacing.h"
 #include "ps_point_eval.h"
 #include "ps_globals_record.h"
-#include "run_progress.h"     // '<output>.runlog.progress'
-#include "output_staging.h"   // '<file>.part.<pid>' + rename, rescue folder
-#include "env_knobs.h"       // Env::isSet
+#include "run_progress.h"
+#include "output_staging.h"
+#include "env_knobs.h"
 
 using namespace std;
 

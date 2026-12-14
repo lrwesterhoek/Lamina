@@ -775,7 +775,7 @@ class MainWindow(TabsMixin, SpecsMixin, RunMixin, MenusMixin, CheckMixin, Advanc
         if not rec.sim:
             side = R.custom_settings(rec)
             if side is None:
-                self.status_message(f"{rec.prefix}: no settings file beside its log (made before 2026-09-30?)")
+                self.status_message(f"{rec.prefix}: no settings file beside its log")
                 return
             # the tab's machine use stays (it is about this machine now, not about the run)
             had = rs.job_advanced(self.custom)

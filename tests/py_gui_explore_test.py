@@ -3866,7 +3866,7 @@ def fold_map():
         check("the caustic map of a periodic PS run is the exact fold flag (the thin fold and the whole sheet), not "
               "the stored per-sample grid; its tooltip says so",
               ok and plane is not None and plane.shape == exp.shape and np.array_equal(plane, exp)
-              and not np.array_equal(plane, np.take(raw, k, axis=ax)) and "2026-10-13" in tip and "--" not in tip,
+              and not np.array_equal(plane, np.take(raw, k, axis=ax)) and "Exact for every periodic" in tip and "--" not in tip,
               f"{ok} {ax} {k} {None if plane is None else (plane.sum(), exp.sum())}")
         o = x.current
         check("... the click readout too (a thin-fold cell reads 1, a bit-2-only cell 0)",
@@ -4364,7 +4364,7 @@ def face_gradient_zoom():
             os.environ["DTFE_GPU"] = was
     pin = "0" if rs.FAVOR_DEFAULT == "accuracy" else "auto"
     check("9. the exact zoom's run: DTFE_GPU pinned, whatever DTFE_GPU the launcher's own environment holds: PS-DTFE "
-          "on the CPU (0: Accuracy, the default since the Dec 2026 CPU deposit), standard DTFE auto (the program "
+          "on the CPU (0: Accuracy, the default), standard DTFE auto (the program "
           "picks) (L2)",
           seen_env == [pin, pin, "auto"] and failed == ["not started"] * 3, f"{seen_env} {failed}")
 

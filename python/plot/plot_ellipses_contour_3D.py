@@ -7,11 +7,11 @@ import numpy as np
 import matplotlib.pyplot as plt
 from matplotlib.patches import Ellipse
 from dtfelib.figures import save_figure
-import config
+from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import pipeline
-from dtfelib import make_parser, sim_dir
-from dtfelib import run_series, report_series
+from dtfelib.cli import make_parser, sim_dir
+from dtfelib.cli import run_series, report_series
 
 style.apply()
 

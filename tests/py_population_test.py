@@ -27,7 +27,7 @@ _trapz = getattr(np, "trapezoid", None) or np.trapz
 # ---------------------------------------------------------------- theory
 def t_sigma8_growth():
     """sigma(8/h Mpc, z=0) = config's sigma_8; D(0) = 1; D(z)(1+z) flat in the matter era; D(1) of Planck 2015."""
-    import config
+    from dtfelib import config
     from dtfelib import theory
     s8 = theory.sigma_tophat(8.0 / config.HUBBLE_H)
     assert abs(s8 / config.COSMOLOGY["sigma8"] - 1.0) < 1e-4, s8
@@ -170,7 +170,7 @@ def t_size_smooth():
     production footprint) and restores the process's even on an exception; the names are untagged at the default
     and '_ss<cells>' otherwise."""
     import subprocess
-    import config
+    from dtfelib import config
     import plot_void_population as pop
     from dtfelib import pipeline
     saved = (config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE, config.SMOOTHING_SIGMA_MPC)

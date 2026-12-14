@@ -12,21 +12,21 @@
 
 #include "triangulation_common.h"
 
-#include <algorithm> // sort/unique for the deduplicated nearest-N cusp stencil
-#include <atomic>    // the slab deposit's dynamic slab pickup
-#include <chrono>    // timing of the GPU-deferred CPU deposits
-#include <climits>   // LONG_MAX (markFlipped's default slab bounds)
-#include <cstring>   // memcpy in the in-place cost-sort permutation
-#include <exception> // the deposit threads hand their errors back
-#include <functional> // the dynamic team's recruit hook (PSBlockClaim)
-#include <iomanip>   // the phase-timing line
-#include <mutex>     // the stream statistics over cell ranges (psStreamStats)
-#include <new>       // std::bad_alloc: the face walk beside the GPU deposit falls back when its words do not fit
-#include <sstream>   // the phase-timing line
-#include <system_error> // a thread the system refuses (PSEarlyFaceWalk)
-#include <thread>    // the CPU deposit's threads (psDepositThreads)
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <climits>
+#include <cstring>
+#include <exception>
+#include <functional>
+#include <iomanip>
+#include <mutex>
+#include <new>
+#include <sstream>
+#include <system_error>
+#include <thread>
 #include <type_traits>
-#include <unordered_map>   // DTFE_TEST_DEGREES self-check
+#include <unordered_map>
 #ifdef OPEN_MP
 #include <omp.h>
 #endif
@@ -34,8 +34,8 @@
 // gpu_host.h declares the GPU deposit API (the CPU deposit is the fallback) and defines psWindowHull, which the CPU loop uses
 // in every build, so it is included unconditionally.
 #include "gpu_host.h"
-#include "ps_clip2d.h"      // the 2D exact deposit's clipper (DIM=2 builds)
-#include "../thread_count.h" // coresPerTeam: the CPU deposit's threads (psDepositThreads)
+#include "ps_clip2d.h"
+#include "../thread_count.h"
 
 // The deposit passes meant for the GPU, asked or picked, that ran on the CPU (ps_point_eval.h psGpuFallbacksTaken).
 static std::atomic<int> psGpuFallbacks{ 0 };
@@ -160,22 +160,16 @@ static size_t const PS_NOT_IN_WINDOW = size_t(-1);
 // the GPU per-tet record (psFillTetRecord), and the fixed-point mass unit and the shares' guard (psMassFixedScale,
 // psFixedShareOk) that the CPU deposit uses in every build, GPU or not
 #include "ps_deposit_params.h"
-#include "face_sweep.h"   // --face-gradient: the face sections (psDepositFaces)
+#include "face_sweep.h"
 
-#include "ps_interpolation/fixed_point.cc"   // the CPU deposit's fixed-point sums, the face sums' deposit
+#include "ps_interpolation/fixed_point.cc"
 
 // --ps-caustics: per-tetrahedron caustic stratification bits. Included UNCONDITIONALLY -- the
 // classification is part of the CPU deposit and exists in 2D as well, so it must not sit behind
 // a GPU or 3D guard (doing so breaks the CPU-only and the 2D builds).
 #include "ps_caustic_class.h"
-
-// exact, tie-consistent sample-in-tetrahedron test (shared with the point evaluation)
 #include "ps_exact_inside.h"
-
-// psDepositThreadBytes: the memory the deposit threads' private copies may take (budgeted there too)
 #include "../auto_tune.h"
-
-// DTFE_MASS_AUDIT=1: the deposit's mass bookkeeping (opt-in diagnostic)
 #include "ps_mass_audit.h"
 
 #include "../env_knobs.h"
@@ -184,20 +178,20 @@ static size_t const PS_NOT_IN_WINDOW = size_t(-1);
 // --exact: analytic tetrahedron-cell intersection moments (Powell & Abel 2015).
 // Vendored C library; r3d.h carries its own extern "C" guard. 3D only.
 #include "../../third_party/r3d/r3d.h"
-#include "exact_sweep.h"    // the per-slab/column clipping of the exact deposit
-#include "exact_proj.h"     // the volume-only exact deposit's cell volumes from the faces in projection
-#include "ps_cpu_profile.h"  // DTFE_CPU_PROFILE
+#include "exact_sweep.h"
+#include "exact_proj.h"
+#include "ps_cpu_profile.h"
 #endif
 
-#include "tessellation_cache.h"   // windowLoaded: a --grid-window partition loaded with only the cells within reach
+#include "tessellation_cache.h"
 
-#include "ps_interpolation/tet_tests.cc"      // TetBoxSAT, psDepositThreads, the beyond-grid count
-#include "ps_interpolation/pass_context.cc"   // the cell-loop macros, the pass contexts, the per-tetrahedron tests
-#include "ps_interpolation/fx_state.cc"       // PSFxState, the bound walk, the face walk
-#include "ps_interpolation/pass_setup.cc"     // the pass's setup: sub-grid box to the CPU fixed-point units
-#include "ps_interpolation/cpu_threads.cc"    // the CPU deposit's thread mode, slab binning, thread start
-#include "ps_interpolation/pass_close.cc"     // the pass's close: fixed point to Real to the phase report
-#include "ps_interpolation/gpu_deposit.cc"    // the GPU extraction and deposit (psGpuExtractAndDeposit)
+#include "ps_interpolation/tet_tests.cc"
+#include "ps_interpolation/pass_context.cc"
+#include "ps_interpolation/fx_state.cc"
+#include "ps_interpolation/pass_setup.cc"
+#include "ps_interpolation/cpu_threads.cc"
+#include "ps_interpolation/pass_close.cc"
+#include "ps_interpolation/gpu_deposit.cc"
 
 /* Interpolates fields onto a regular grid via PS-DTFE: scatters each finite cell's contribution to the grid points it
    overlaps. nSub = sub-samples per axis for volume-averaged fields (1 = unaveraged). mayClearDT = the last use of an

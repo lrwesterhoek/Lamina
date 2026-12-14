@@ -12,7 +12,7 @@ from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import connected_components
 
 from ._threads import THREAD_MIN, THREADS, map_chunks
-from .io import (CAUSTIC_DEGENERATE, CAUSTIC_PARITY_POS, caustic_collapse_max, caustic_is_cusp,
+from .io import (CAUSTIC_DEGENERATE, caustic_collapse_max, caustic_is_cusp,
                  caustic_is_fold, caustic_is_swallowtail)
 
 CLASSES = ("none", "k=0", "k=1", "k=2", "k=3")                 # exclusive, = webstreams.COLLAPSE_BINS
@@ -26,14 +26,6 @@ def class_masks(caustic_class, fold=None) -> dict:
     geometric flag for any grid (the default is exact only for grids of the current binary)."""
     cc = np.rint(np.asarray(caustic_class)).astype(np.int64)
     kmax = caustic_collapse_max(cc)
-    # every deposited SAMPLE sets a parity bit TOGETHER with one collapse bit; a cell with the det>0 parity bit and
-    # no collapse bit comes from a parity-only grid, which would read as 99.96% 'none'. Bit 0 only: the det<0 bit
-    # is the geometric overlap, legitimately alone in a cell no sample reached; a parity-only grid carries bit 0
-    # in every deposited cell, so it is still refused.
-    if np.any(((cc & CAUSTIC_PARITY_POS) != 0) & (kmax == -1)):
-        raise ValueError("parity-only caustic_class grid (fold bits without collapse bits: an older binary's "
-                         "--ps-caustics --ps-linear-deposit --gpu run); the stratification needs the CPU or the GPU's "
-                         "full deposit")
     if fold is None:
         fold = caustic_is_fold(cc)
     else:

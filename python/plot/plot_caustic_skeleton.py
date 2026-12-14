@@ -1,7 +1,7 @@
 """The caustic skeleton of a '--ps-caustics' run: walls, filaments and nodes from the caustic_class grid."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-import config
+from dtfelib import config
 import json
 from pathlib import Path
 
@@ -11,8 +11,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
 
-from dtfelib import make_parser, FieldSet, snapdir_path, snapshot_ladder, skeleton as sk, catalog, pipeline
-from dtfelib import add_snaps_arg, add_out_arg
+from dtfelib import FieldSet, skeleton as sk, catalog, pipeline
+from dtfelib.cli import make_parser, snapdir_path, snapshot_ladder
+from dtfelib.cli import add_snaps_arg, add_out_arg
 from dtfelib import figures as style
 
 OUTPUT_DIR = Path(config.figures_path("caustic_skeleton"))
@@ -248,7 +249,6 @@ def main():
             if not fs.has("caustic_class"):
                 raise FileNotFoundError(f"no caustic_class grid in {snapdir} (a --ps-caustics run writes one)")
             cc = np.rint(fs.load("caustic_class")).astype(np.int32)
-            sk.class_masks(cc)                              # refuses a parity-only grid (no collapse bits) here, not later
             fold = fs.fold_mask()                           # the geometric fold, exact for older grids too
             den = fs.density(units="mean")
             z, cell = fs.meta.redshift, fs.cell_mpc

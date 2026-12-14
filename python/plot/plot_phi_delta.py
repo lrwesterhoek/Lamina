@@ -10,8 +10,8 @@ from scipy.spatial import cKDTree
 from scipy.stats import spearmanr
 
 from dtfelib.figures import save_figure
-from dtfelib import make_parser
-import config
+from dtfelib.cli import make_parser
+from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import pipeline
 

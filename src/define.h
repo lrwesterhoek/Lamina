@@ -6,10 +6,6 @@
 #define DEFINE_HEADER
 
 #include <cstddef>
-
-
-
-// number of spatial dimensions (2 or 3)
 #ifndef NO_DIM
      #define NO_DIM 3
 #endif

@@ -7,10 +7,10 @@ from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 
-import config
+from dtfelib import config
 from dtfelib import pipeline
 from dtfelib import catalog as C
-from dtfelib import make_parser, use_data_root, snapshot_ladder
+from dtfelib.cli import make_parser, use_data_root, snapshot_ladder
 from dtfelib.cli import DEFAULT_SNAP
 from dtfelib.trees import TreeSet
 from dtfelib import environment as env

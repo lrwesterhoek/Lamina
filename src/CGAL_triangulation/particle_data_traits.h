@@ -29,10 +29,6 @@
 
 #include "../define.h"
 #include "../particle_data.h"
-
-
-
-// Spatial-sort key: Lagrangian positions in PS-DTFE mode (the triangulation coords), Eulerian otherwise.
 #ifdef PHASE_SPACE
 #define SORT_POS lagPos
 #else

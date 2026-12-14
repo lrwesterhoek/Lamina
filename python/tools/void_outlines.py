@@ -181,7 +181,7 @@ def name_simulation(sim: str) -> None:
     """Make 'sim' the simulation config reads the box for. config reads DTFE_SIM once, when it is first imported
     (config.SIMULATION), so DTFE_SIM is set to 'sim' for this process before that; a process that imported config
     already must have it for this simulation, else SystemExit naming DTFE_SIM (void_cache.py build: the same rule)."""
-    cfg = sys.modules.get("config")
+    cfg = sys.modules.get("dtfelib.config")
     if cfg is None:
         os.environ["DTFE_SIM"] = sim
     elif cfg.SIMULATION != sim:
@@ -272,7 +272,7 @@ def main(argv=None):
     try:
         # importing config reads the box of --sim's simulation: an unknown one (KeyError) or no data root to look
         # it up under (NoDataRoot) is the same one-line exit as the missing grids
-        import config
+        from dtfelib import config
         if a.cache_dir is not None:
             config.CACHE_DIR = a.cache_dir
         with contextlib.redirect_stdout(sys.stderr):          # the pipeline's progress lines: not on the JSON line

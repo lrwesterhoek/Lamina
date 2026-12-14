@@ -25,10 +25,6 @@
    grid cell). */
 #include "triangulation_common.h"
 #include "sample_eval.h"
-
-
-
-// Volume-averaged grid interpolation (method 2): averages the field over NN Monte Carlo points drawn
 // inside each grid cell. The only method that can also report the per-cell velocity standard deviation.
 void interpolateGrid_averaged_2(DT &dt,
                                 User_options &userOptions,

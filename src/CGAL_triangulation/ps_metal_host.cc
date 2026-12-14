@@ -23,14 +23,14 @@
 
 #include "gpu_host.h"
 #include "ps_deposit_params.h"
-#include "ps_mass_audit.h"     // DTFE_MASS_AUDIT=1: the fixed-point grid's exact total
-#include "ps_deposit_msl.h"   // generated: static const char PS_DEPOSIT_MSL[]
-#include "../thread_count.h"   // CorePool: the core of a thread that waits for the GPU is lent to the pool
-#include "../run_mode.h"       // runModeState(): the run mode's pace base (gpu_metal_retry.h) and exact-item cap
+#include "ps_mass_audit.h"
+#include "ps_deposit_msl.h"
+#include "../thread_count.h"
+#include "../run_mode.h"
 #include <atomic>
 extern std::atomic<int> psGpuRetries;   // ps_interpolation.cc (run_progress.h)
 extern std::atomic<int> psGpuRetriesByCause[4];   // ... by cause: innocent, timeout, oom, other
-#include "../message.h"       // ANSI colour helpers only (retry warning below)
+#include "../message.h"
 
 namespace {
 
@@ -186,8 +186,6 @@ std::string gpuDeviceName()
 namespace {
 
 #include "gpu_metal_retry.h"
-
-// the run's retry counters (ps_interpolation.cc's), by gpuRetryCause's index
 void countGpuRetry(GpuFault f, long code, std::string const& desc)
 {
     int const k = gpuRetryCause(f, code, desc);

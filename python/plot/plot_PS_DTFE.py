@@ -3,13 +3,14 @@ and simulation-agnostic: all file naming, grid geometry, units and metadata come
 dtfelib.FieldSet."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-import config
+from dtfelib import config
 from pathlib import Path
 
 import numpy as np
 from scipy.ndimage import gaussian_filter
 
-from dtfelib import STREAM_TOL, make_fieldset
+from dtfelib import STREAM_TOL
+from dtfelib.cli import make_fieldset
 from dtfelib import pointeval
 from dtfelib import figures as style
 from dtfelib.fields import extract_2d_slice as extract_slice, smooth_components as _smooth_each

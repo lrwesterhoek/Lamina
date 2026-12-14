@@ -3,7 +3,7 @@ v_r panel are linear theory from the stacked density itself (profiles.linear_v_r
 expanded linearly."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
-import config
+from dtfelib import config
 from pathlib import Path
 
 import numpy as np
@@ -11,7 +11,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from dtfelib import make_parser, pipeline, profiles, add_snaps_arg, add_out_arg, add_list_arg
+from dtfelib import pipeline, profiles
+from dtfelib.cli import make_parser, add_snaps_arg, add_out_arg, add_list_arg
 from dtfelib import figures as style
 
 OUTPUT_DIR = Path(config.figures_path("void_profiles"))

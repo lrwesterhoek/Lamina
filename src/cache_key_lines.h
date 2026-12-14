@@ -10,8 +10,6 @@
 
 #include "define.h"
 #include "canonical_path.h"
-
-// "<size>:<mtime>", or "absent" / "missing"
 inline std::string cacheFileStamp(std::string const &path)
 {
     if ( path.empty() ) return "absent";

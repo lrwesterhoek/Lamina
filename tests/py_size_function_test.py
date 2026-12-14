@@ -87,7 +87,7 @@ def t_not_smoothing():
 class _FakeProducts:
     """A SnapshotProducts stand-in: a periodic grid, a header frame of config.CELL_SIZE, a cache path, a stamp."""
     def __init__(self, grid, cache_dir, stamp=(1, 2)):
-        import config
+        from dtfelib import config
         self.grid, self.reads = grid, 0
         self.sim, self.snapshot = "SYN", 99
         self.fs = SimpleNamespace(grid_n=grid.shape[0], meta=SimpleNamespace(box_mpc=grid.shape[0] * config.CELL_SIZE),
@@ -109,7 +109,7 @@ def t_cache():
     """raw_radii: only the asked rows measured (default the well-resolved ones), the cache reused without a grid
     read, extended by the rows asked later, and re-measured when the minima (the catalogue's identity), the grid
     stamp or the settings change; written whole (no temp file left)."""
-    import config
+    from dtfelib import config
     from dtfelib import raw_radius as rr
     d = Path(tempfile.mkdtemp(prefix="rawr_cache_"))
     try:
@@ -215,7 +215,7 @@ def t_recentre_cache():
     """raw_radii(recentre=True) caches beside the uncentred file under its own name (voids_raw08rc),
     leaves the uncentred radii as they were, is reused without a grid read, re-measures when a re-centring setting
     changes, and returns the re-centred cells, the offsets and R0."""
-    import config
+    from dtfelib import config
     from dtfelib import raw_radius as rr
     d = Path(tempfile.mkdtemp(prefix="rawr_rc_cache_"))
     try:
@@ -368,7 +368,7 @@ def t_tng100_raw():
     """TNG100-3-Dark z = 0 (DTFE_DATA_ROOT), production catalogue: the raw radius is defined for >= 90% of the
     distinct voids (the smoothed delta08: 30%) and its median is 1.5-3 sigma (the smoothed delta08's 0.72 sigma follows the
     smoothing). Reads the 512^3 density once (cached afterwards)."""
-    import config
+    from dtfelib import config
     if config.SIMULATION != "TNG100-3-Dark":
         raise Skip("needs DTFE_SIM=TNG100-3-Dark")
     data_root()                                     # a Skip without one
@@ -406,7 +406,7 @@ def t_fixed_r():
     """--size-fixed-r: the theory's bin average and range integral; the smoothings (default, Mpc ones, a duplicate
     scale dropped); the common range (3 x the largest sigma .. the scarcest smoothing's 5th largest radius, empty
     when too few)"""
-    import config
+    from dtfelib import config
     from dtfelib import theory
     import plot_void_population as pop
     # theory: the bin average is what a histogram measures, the range integral matches the cumulative's difference

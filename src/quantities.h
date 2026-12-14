@@ -216,8 +216,8 @@ struct Quantities
     }
     // BIT 1 = multi-stream volume that '.streams' does not show (a folded tetrahedron overlaps the cell while '.streams' reads
     // single-stream; exact in a periodic box). BIT 2 = the cell got MASS from a tetrahedron with no sub-sample in it
-    // (centroid fallback or --ps-halo-release): a quadrature note, not a stream count. Legacy '.unresolved' 0/1 reads
-    // as bit 1. finalizeHiddenStreams() clears bit 1 where '.streams' already reads multi-stream.
+    // (centroid fallback or --ps-halo-release): a quadrature note, not a stream count.
+    // finalizeHiddenStreams() clears bit 1 where '.streams' already reads multi-stream.
     std::vector<Real>                         hidden_streams;     // PS-DTFE bitmask in Real, written as '.hidden_streams' (bits above); OR-merged
     // PS-DTFE partition sub-grid in global grid-cell units, so addFromSubgrid() can map cells back.
     size_t ps_subOrigin[NO_DIM] = {0};

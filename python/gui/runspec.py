@@ -21,7 +21,7 @@ if str(REPO_ROOT / "python") not in sys.path:
 
 from dtfelib.cli import FIGURES_ROOT, find_sims  # noqa: E402  (after the path fix-up)
 from dtfelib.cli import sim_dir as _cli_sim_dir  # noqa: E402
-import config  # noqa: E402  (python/config.py: only dtfelib.cli at import; its h5py is lazy)
+from dtfelib import config  # noqa: E402  (python/dtfelib/config.py: only dtfelib.cli at import; its h5py is lazy)
 
 PS_SCRIPT = REPO_ROOT / "scripts" / "run_ps_dtfe.sh"
 DTFE_SCRIPT = REPO_ROOT / "scripts" / "run_dtfe.sh"
@@ -172,16 +172,15 @@ QUALITY_TIP = {"exact": "Slower, exact: the default",
 # PS-DTFE's Exact deposit in 3D (single precision, the Device on Automatic) favors speed or accuracy (the run tabs' row
 # under Quality): Speed shares a run split into partitions between the CPU and the GPU at FAVOR_GPU_SHARE (the GPU's
 # float32 clip; an unsplit run goes to the GPU the program picks); Accuracy keeps the deposit on the CPU (in double: the
-# exact field to the float32 output's rounding, the same bytes on every computer). Accuracy is the default: since the
-# CPU's cell volumes come from the faces in projection (exact_proj.h, Dec 2026) the CPU alone is also the quicker one,
-# measured on the 2048^2 x 32-slice TNG windows: 65 / 94 / 133 s against Speed's 82 / 105 / 185 s (TNG100 / 300 / 50).
+# exact field to the float32 output's rounding, the same bytes on every computer). Accuracy is the default: with the
+# cell volumes from the faces in projection (exact_proj.h) the CPU alone is also the quicker one on the TNG windows.
 # Speed's cells move by ~3e-5 rms (a few by 1-3%), below anything an analysis sees (density PDF bins within 0.1 sigma,
 # P(k) within 3e-6, void fractions within 1e-6, stream and caustic counts within 1e-5).
 FAVORS = ("speed", "accuracy")
 FAVOR_DEFAULT = "accuracy"
 FAVOR_NAME = {"speed": "Speed", "accuracy": "Accuracy"}
 FAVOR_TIP = {"speed": "The CPU and the GPU together: the GPU deposits some partitions in float32 (cells ~3e-5 rms\n"
-                      "off Accuracy); since the Dec 2026 CPU deposit, slower than Accuracy on the TNG windows",
+                      "off Accuracy); slower than Accuracy on the TNG windows",
              "accuracy": "The CPU alone, in double precision: the exact field up to the output's rounding,\n"
                          "the same bytes on every computer, and the quicker one on the TNG windows (the default)"}
 FAVOR_TEXT = {"speed": "The CPU and the GPU share the deposit: cells within ~3e-5 of Accuracy.",
@@ -261,7 +260,7 @@ def job_favor(spec) -> str:
 class QualityMode:
     """What a job's quality implies (quality_mode): the values its former controls had by default for that cell
     average (but the sampled deposit's count: one point per cell axis, the program's default now), in the
-    controls' own terms, which the builders turn into flags and driver knobs as before."""
+    controls' own terms, which the builders turn into flags and driver knobs."""
     deposit: str                    # the cell average: "exact" (-e, --exact) | "sampled" (-n nsub, --sampled)
     nsub: int                       # the sampled PS-DTFE deposit's points per cell axis (standard DTFE: the binary's)
     gpu: bool | None                # the device: None = Automatic, the program picks (DTFE_GPU=auto, no -m / --gpu);
@@ -366,7 +365,7 @@ def job_advanced(spec) -> dict:
 
 def _with_advanced(spec, d: dict) -> dict:
     """A job's to_dict: asdict's with the nested 'advanced' only when the job has an override, so a job without
-    one is saved byte for byte as before the Advanced settings (its last key: the field is the last one)."""
+    one saves the same bytes as a job from before the Advanced settings (its last key: the field is the last one)."""
     d.pop("advanced", None)
     adv = job_advanced(spec)
     if adv:
@@ -556,8 +555,7 @@ def advanced_choices(spec, key: str) -> list[tuple]:
 
 
 def advanced_rows(spec) -> tuple[str, ...]:
-    """The rows the Advanced group shows for this job (its tab, estimator, dimension and build), where each control
-    was before the two modes: the device in 3D; the samples, the merge order (2D too) for PS-DTFE; the velocity
+    """The rows the Advanced group shows for this job (its tab, estimator, dimension and build): the device in 3D; the samples, the merge order (2D too) for PS-DTFE; the velocity
     derivatives and the parallel insertion for PS-DTFE in 3D."""
     est, dim = getattr(spec, "estimator", "ps"), getattr(spec, "dim", 3)
     ps, three = est == "ps", dim != 2
@@ -1266,8 +1264,8 @@ def gpu_pin_env(gpu: bool | None) -> dict[str, str]:
 
 def zoom_gpu(cmd) -> bool | None:
     """The device an exact zoom's run is pinned to (gpu_pin_env, from the command it runs): PS-DTFE's exact cell
-    averages on the favor's default device (FAVOR_DEFAULT: Accuracy's CPU, since the Dec 2026 CPU deposit the quicker
-    one, a TNG100 512^2 zoom 7.5 s against 11.1 s with the GPU), standard DTFE's the program's pick (None)."""
+    averages on the favor's default device (FAVOR_DEFAULT: Accuracy's CPU, the quicker one), standard DTFE's the
+    program's pick (None)."""
     exe = Path(str(cmd[0])).name if cmd else ""
     return False if exe.startswith("PS-DTFE") and FAVOR_DEFAULT == "accuracy" else None
 
@@ -1533,7 +1531,7 @@ def _precision_problems(estimator: str, precision: str, dim: int = 3) -> list[tu
 
 
 def _plot_env(data_root: str, sim: str) -> dict[str, str]:
-    # DTFE_SIM keeps python/config.py (box size, figure names) on the plotted simulation;
+    # DTFE_SIM keeps python/dtfelib/config.py (box size, figure names) on the plotted simulation;
     # MPLBACKEND=Agg because several scripts end in plt.show(), which would block a GUI run
     return {"DTFE_DATA_ROOT": str(data_root), "DTFE_SIM": sim, "MPLBACKEND": "Agg"}
 
@@ -1580,7 +1578,7 @@ _RAW = Opt("raw", "Unaveraged fields", "bool", False,
            help="The raw fields instead of the volume-averaged ones")
 _PLANE = Opt("plane", "Image plane", "plane", "",
              help="the plane sidecar (.json) the .pts_* files were evaluated on")
-# the common cross-box smoothing (contract G2): python/config.py's, one number for every Python user;
+# the common cross-box smoothing (contract G2): python/dtfelib/config.py's, one number for every Python user;
 # 2.1625 (10.0002 TNG100-3-Dark cells) while a config predates the constant
 CROSSBOX_SMOOTH_MPC = float(getattr(config, "CROSSBOX_SMOOTHING_MPC", 2.1625))
 # the void figure sets' common options share one 'Void options' row on each set's page (radius, smoothing, overlaps)
@@ -1619,8 +1617,8 @@ _POP_OPTS = (
                                                                                    if d != SIZE_FUNCTION_RV)
         + ("delta08raw",),
         help="the void radius of the size function figure: " + _RV_HELP + " (the default, the theory's radius; "
-             "crossing while a catalogue lacks it); delta08raw: the same -0.8 radius on the unsmoothed density "
-             "(2026-10-11)", row="Size function"),
+             "crossing while a catalogue lacks it); delta08raw: the same -0.8 radius on the unsmoothed density",
+        row="Size function"),
     Opt("size_smooth", "smoothing (cells)", "float", SIZE_SMOOTH_CELLS,
         help=f"the size function's own catalogue smoothing in grid cells (default {SIZE_SMOOTH_CELLS:g}: at the "
              "production 10 cells the delta08 radius is mostly below the smoothing and undefined); 0 = the "
@@ -1671,7 +1669,7 @@ _ENV_OPTS = (
     Opt("criterion", "criterion", "choice", ENV_CRITERIA[0], ENV_CRITERIA,
         help="what makes a void void-in-cloud: velocity (default): net infall of the shell between 2 and 3 R_v; "
              "density-smoothed: the smoothed density enclosed within 3 R_v above the mean; density-raw: the raw "
-             "density enclosed within the factor below (2026-10-11)", row="Void type"),
+             "density enclosed within the factor below", row="Void type"),
     Opt("factor", "within (R_v)", "float", ENV_FACTOR,
         help=f"density-raw only: its raw density contrast is taken within this many R_v (default {ENV_FACTOR:g}, "
              f"Ceccarelli et al. 2013); the default criterion is the infall of the shell between 2 and 3 R_v, "
@@ -1822,7 +1820,7 @@ FIGURE_SETS: tuple[FigureSet, ...] = (
     FigureSet("core", "Core analysis set", "analyze.py", "series",
               "The core analysis figures (eigenvalues, void shapes, correlations, ...) through "
               "analyze.py: 'compute' fills python/cache from the standard-DTFE grids with the "
-              "smoothing of python/config.py, 'plot' draws from that cache, 'export' writes the void "
+              "smoothing of python/dtfelib/config.py, 'plot' draws from that cache, 'export' writes the void "
               "catalogues (CSV + HDF5, under void_catalog/<sim>).", "<analysis>/",
               common=False,
               opts=(Opt("mode", "Mode", "choice", "all", ("all", "compute", "plot", "check", "export")),
@@ -1846,10 +1844,10 @@ RAW_BYTES_PER_PARTICLE, MERGED_BYTES_PER_PARTICLE = 64, 52
 
 
 def _snapshot_ladder() -> dict[int, float]:
-    """python/config.py's SNAPSHOT_TO_REDSHIFT, read as data (importing config has side effects)."""
+    """python/dtfelib/config.py's SNAPSHOT_TO_REDSHIFT, read as data (importing config has side effects)."""
     import ast
     try:
-        tree = ast.parse((REPO_ROOT / "python" / "config.py").read_text())
+        tree = ast.parse((REPO_ROOT / "python" / "dtfelib" / "config.py").read_text())
         for node in tree.body:
             if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == "SNAPSHOT_TO_REDSHIFT"
                                                    for t in node.targets):

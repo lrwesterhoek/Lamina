@@ -368,7 +368,7 @@ def scaled(values: np.ndarray, log: bool, floor: float | None = None) -> np.ndar
 def value_range(values: np.ndarray, log: bool, progress: dict | None = None) -> tuple[tuple[float, float], float]:
     """The scaled values' range and the log floor (the smallest positive value; 1 when none), in chunks on the pool:
     no copy of the cube."""
-    spans = _chunks(values.shape[0])        # 8 rows a chunk, as before: which zero (+0 or -0) is the minimum
+    spans = _chunks(values.shape[0])        # 8 rows a chunk, fixed: which zero (+0 or -0) is the minimum
     parts = [None] * len(spans)             # depends on how the cells are grouped
 
     def one(k):

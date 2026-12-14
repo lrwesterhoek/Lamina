@@ -2,16 +2,16 @@
    tetrahedron containing the point) or the plain DTFE interpolant (standard binary: one containing tet), at Eulerian points.
    The bucket index, reduction and writers are shared; ps_serve.cc holds the '--serve' servers, ps_point_eval_detail.h what they share. */
 
-#include "ps_point_eval_detail.h"   // the context, records and helpers shared with ps_serve.cc
+#include "ps_point_eval_detail.h"
 
 // Partition protocol: the cell filters below are the CPU grid deposit's VERBATIM (ps_interpolation.cc), so a stream is
 // contributed by exactly one Lagrangian partition and the union over partitions is the serial stream set. Per-point records
 // accumulate across partitions and the moments are formed once, in psPointEvalFinalize, from the deterministically sorted
 // records, so results do not depend on partition or thread order. Containment is EXACT and tie-consistent (ps_exact_inside.h).
 
-#include "../output_staging.h"   // the .pts_* files are staged with the grids (crash-safe outputs)
+#include "../output_staging.h"
 #include "../env_knobs.h"
-#include "../thread_count.h" // coresPerTeam: the point evaluation's threads; CorePool::Hold: their cores in the pool
+#include "../thread_count.h"
 
 namespace psPointEvalDetail {
 

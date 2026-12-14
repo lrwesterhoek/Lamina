@@ -1,6 +1,6 @@
-"""The freeze recorder (Help > Record Slowdowns): whenever the window's thread does not get back to its event loop for
-longer than a threshold, a watcher thread writes what every Python thread is doing at that moment to a log, with the
-last thing the user did before it, and how long the freeze lasted once it ends. Off unless switched on: it costs a
+"""The freeze recorder, on with DTFE_GUI_STALLS=1 (Help > Show Slowdown Log): whenever the window's thread does not
+get back to its event loop for longer than a threshold, a watcher thread writes what every Python thread is doing at that
+moment to a log, with the last thing the user did before it, and how long the freeze lasted once it ends. It costs a
 timer tick every 50 ms and a look at each input event."""
 
 from __future__ import annotations

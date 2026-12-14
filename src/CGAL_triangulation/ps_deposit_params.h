@@ -8,8 +8,6 @@
 #include <cstring>
 
 #include "../env_knobs.h"
-
-// GPU per-tet record: PS_TET_STRIDE floats per tet; the layout is documented at TET_STRIDE in metal/ps_deposit.metal.
 constexpr int PS_TET_STRIDE = 16;
 
 // Fills one record from cv (the tet's vertices in the canonical frame of the exact inside test, in the build's own

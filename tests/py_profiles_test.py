@@ -132,7 +132,7 @@ def t_definition_fallback():
 # ---------------------------------------------------------------- synthetic: the script end to end
 def _pin_config(root, saved, n=64, box=64.0):
     """tests/py_dtfelib_test.py's _void_pin_config: the synthetic ladder's frame and the current catalogue knobs."""
-    import config
+    from dtfelib import config
     pins = {"CACHE_DIR": Path(root) / "cache", "LOCAL_FIGURES_ROOT": str(Path(root) / "figures"),
             "CELL_SIZE": box / n, "BOX_SIZE": box, "FIELD_RESOLUTION": n, "SMOOTHING_SIGMA_CELLS": 1.5,
             "PRODUCTION_SMOOTHING": (1.5, 11),
@@ -175,7 +175,7 @@ def _snapdir(data, snap, z, seed, n=64, box=64.0, multi_r=3.0):
 
 
 def t_script_synthetic():
-    import config
+    from dtfelib import config
     from dtfelib import cli, profiles
     plot_dir = str(REPO / "python" / "plot")
     sys.path.insert(0, plot_dir)

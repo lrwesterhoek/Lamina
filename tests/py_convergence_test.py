@@ -55,7 +55,7 @@ def _cats():
 def t_frame_and_blocks():
     """frame() sets the coarse grid's cell, sigma in its cells and the footprint, and restores config on an
     exception; block_average keeps the mean and is the exact block mean; the velocity mean is mass-weighted."""
-    import config
+    from dtfelib import config
     from dtfelib import convergence as cv, pipeline
     before = {k: getattr(config, k) for k in cv.FRAME_KEYS}
     try:
@@ -156,7 +156,7 @@ def t_coarse_catalog_matches():
     """The four analytic voids are found on the 64^3 grid and on its 2x block mean at the same sigma in Mpc, with
     the coarse grid's frame recorded; matched one to one (mutual), R_v within 2%, centres within one coarse cell;
     config untouched afterwards."""
-    import config
+    from dtfelib import config
     from dtfelib import convergence as cv, catalog
     before = {k: getattr(config, k) for k in cv.FRAME_KEYS}
     c = _cats()
@@ -274,7 +274,7 @@ def t_crossbox_and_missing():
     assert len(cross) == 1 and cross[0]["sim"] == "SYN-1"
     # an UNGATED run reads the ungated per-box files (plot_void_crossbox.sigma_tag's
     # '_gatenone'), never the gated one -- a glob for the gated name only would lose row (b) ungated
-    import config
+    from dtfelib import config
     saved_gate = config.VOID_GATE
     try:
         config.VOID_GATE = "none"

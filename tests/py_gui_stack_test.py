@@ -439,7 +439,6 @@ def gui(data: Path, exact: Path, point: Path):
         ok = wait_for(qa, lambda: not x._busy and x._req.get("stack_index") == 16 and x._plane is not None
                       and abs(float(x._plane[0, 0]) - 17.0) < 1e-6, 30)
         check("the next slice: the stack's slice 16", ok, str(x._plane[:1, :1] if x._plane is not None else None))
-        import explore_ahead as AH
         end = time.time() + 30
         while time.time() < end and not any(k == 17 for _, k in E.AHEAD._kept):
             qa.processEvents()

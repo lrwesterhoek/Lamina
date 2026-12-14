@@ -7,10 +7,10 @@ import numpy as np
 import matplotlib.pyplot as plt
 from dtfelib import fields as dtfe
 from dtfelib.figures import save_figure
-import config
+from dtfelib import config
 from dtfelib import figures as style
-from dtfelib import make_parser, snapdir_path, add_ps_gradient_arg, mean_field_wanted
-from dtfelib import snapshot_series
+from dtfelib.cli import make_parser, snapdir_path, add_ps_gradient_arg, mean_field_wanted
+from dtfelib.cli import snapshot_series
 from dtfelib.io import FieldSet
 
 style.apply()

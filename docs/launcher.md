@@ -100,3 +100,4 @@ where there is one; a larger grid without one is a pass over its velocity file o
 | `DTFE_FATE_WORKERS`, `DTFE_FATE_CHUNK` | `plot_void_fate.py`'s parallel chunks; its particles per read | up to 4, 8000000 |
 | `DTFE_BIN_DIR` | the folder holding the programs, for `Estimator` | the repository root, then `PATH` |
 | `DTFE_GUI_CUBE_GB` | the memory in GB Explore keeps whole grids in | a quarter of the memory, 1.5 GB to 16 GiB |
+| `DTFE_GUI_STALLS` | `1` logs every freeze of the window over a quarter second, with what it was doing (Help > Show Slowdown Log) | off |

@@ -50,7 +50,7 @@ def _early_env(argv) -> None:
 
 if __name__ == "__main__":
     _early_env(sys.argv[1:])
-import config                                                       # noqa: E402
+from dtfelib import config                                                       # noqa: E402
 from dtfelib.cli import SMOOTH_MPC_ENV, new_parser, add_out_arg, add_list_arg  # noqa: E402
 
 # Core figure set only: the tracking scripts (plot_PS_DTFE, plot_cosmic_web,
@@ -93,7 +93,7 @@ def grid_estimator(d):
     """The estimator the scripts' FieldSet(method='auto') loads from snapdir d: PS-DTFE when any ps_output.* field
     grid is there, else standard DTFE; None for neither (io.FieldSet._detect_method's rule: run logs do not count)."""
     from dtfelib import io
-    known = {s for s, _, _ in io.FIELDS.values()} | set(io.LEGACY_SUFFIX.values())
+    known = {s for s, _, _ in io.FIELDS.values()}
     for m in ('ps', 'dtfe'):
         pre = ESTIMATOR_PREFIX[m]
         if any(p.name[len(pre):].removeprefix('a_') in known for p in Path(d).glob(pre + '*')):

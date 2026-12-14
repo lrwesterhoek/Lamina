@@ -33,7 +33,7 @@
 #define TRIANGULATION_MISCELLANEOUS_HEADER
 
 #include "../math_functions.h"
-#include "../phase_totals.h"    // the run's per-stage totals (printComputationTime adds to them)
+#include "../phase_totals.h"
 
 
 // Report elapsed time for a computation stage.

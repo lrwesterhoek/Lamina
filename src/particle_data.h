@@ -35,11 +35,6 @@
 #include "Pvector.h"
 
 #include <cstdint>
-
-
-
-
-// Particle properties except position; split off so they can be carried on the triangulation vertices.
 class Data_structure
 {
     protected:

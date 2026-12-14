@@ -45,7 +45,7 @@
 #include "box.h"
 #include "user_options.h"
 #include "message.h"
-#include "elapsed_time.h"   // printElapsedTime
+#include "elapsed_time.h"
 
 
 // A boundary particle's stencil clipped to the grid: the cells tempInt-1 .. tempInt+S-2 that lie in

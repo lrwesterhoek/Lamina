@@ -1317,7 +1317,7 @@ class View3D(QWidget):
     def _gl_moving(self):
         """A change that may come in a stream (a range or opacity slider dragged, the window resized): with the GPU
         drawing, the turning frames until it rests (each settled 1024³ frame is 0.1-0.2 s on the GUI thread); else
-        as before (QPainter draws its quick picture meanwhile by itself)."""
+        the change at once (QPainter draws its quick picture meanwhile by itself)."""
         if not hasattr(self, "_gl_upload"):         # a resize while it is being built
             return
         r = self._gl_renderer() if self.style == "volume" and self.volume is not None else None

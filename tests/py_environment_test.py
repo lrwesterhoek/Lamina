@@ -101,7 +101,7 @@ def t_classify_catalog():
 
 # ---------------------------------------------------------------- synthetic: the figure script
 def t_environment_script():
-    import config
+    from dtfelib import config
     import plot_void_environment as pev
     from dtfelib import classify, catalog
     n, cell = 64, 1.5

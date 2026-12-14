@@ -116,7 +116,7 @@ def t_threaded_critical_points():
     the masks) every output is array_equal to the same function on scipy."""
     from scipy import ndimage
     from dtfelib import fields, pipeline
-    import config
+    from dtfelib import config
     rng = np.random.default_rng(11)
     f = fields.smooth_field(rng.standard_normal((256, 256, 256)).astype(np.float32), 2.0)
     f = (np.round(f * 40) / 40).astype(np.float32)          # plateaus: equal neighbours decide the masks
@@ -404,20 +404,13 @@ def t_velocity_single_stream_float_mask():
 
         # '.hidden_streams': bit 1 = multi-stream volume '.streams' does not show, so a cell with it set is masked
         # although its '.streams' reads 1. Bit 2 (a never-sampled tet's mass, usually of the SAME stream) must NOT
-        # mask on its own. Legacy outputs name it '.unresolved' with 0/1 = a mass flag, read as bit 1 (conservative):
-        # the legacy name is exercised first, then the current one.
+        # mask on its own.
         unres = np.zeros((n, n, n), dtype=np.float32)
-        unres[0, :4] = 1.0                 # bit 1 inside the single-stream rows (or an old 0/1 flag)
+        unres[0, :4] = 1.0                 # bit 1 inside the single-stream rows
         unres[1, :4] = 2.0                 # bit 2 only: same-stream sub-sample mass, kept
         unres[1, 4:6] = 3.0                # both bits: masked
         unres[2, 0] = 1.0                  # already multi-stream: masked either way
-        old = (unres != 0).astype(np.float32)          # a legacy output: 0/1 under the old name
-        old.tofile(d / "ps_output.unresolved")
-        fs = FieldSet(d, method="ps", averaged=False)
-        assert fs.has("hidden_streams"), "the old '.unresolved' file must be found under the new name"
-        kept = ~np.isnan(fs.velocity_single_stream()).any(axis=-1)
-        assert np.array_equal(kept, single & (old == 0)), "an old 0/1 flag must mask conservatively"
-        unres.tofile(d / "ps_output.hidden_streams")    # the current name wins over the old one
+        unres.tofile(d / "ps_output.hidden_streams")
         fs = FieldSet(d, method="ps", averaged=False)
         v1 = fs.velocity_single_stream()
         keep = single & ((unres.astype(np.int32) & 1) == 0)
@@ -489,7 +482,7 @@ def t_series_driver():
     import io as _io
     from argparse import Namespace
     from contextlib import redirect_stdout
-    import config
+    from dtfelib import config
     from dtfelib.cli import report_series, run_series, snapshot_series
     items = [("000", 20.05), ("050", 1.0), ("099", 0.0)]
     out, failed = run_series(items, lambda s, z: None if s == "050" else {"s": s})
@@ -903,7 +896,7 @@ def t_alternate_prefix():
 def t_limits_store():
     """analyze.py compute's cross-epoch limits survive a run on a subset or on nothing."""
     import json, shutil, tempfile
-    import config
+    from dtfelib import config
     from dtfelib import pipeline
     old, old_fl = config.CACHE_DIR, config.FIELD_LIMITS
     config.CACHE_DIR = Path(tempfile.mkdtemp(prefix="dtfe_limits_"))     # never the real cache
@@ -1068,7 +1061,7 @@ def t_void_catalog_export():
     synthetic field: every column against its source in the dict, the eigenvalues in the Mpc^-2 they are labelled
     with, the units read back from both files, every provenance value, a stdlib csv parse, the frame guard."""
     import shutil, tempfile, types
-    import config
+    from dtfelib import config
     from dtfelib import pipeline, catalog
     from dtfelib import fields as dtfe
     d = Path(tempfile.mkdtemp(prefix="dtfe_cat_"))
@@ -1347,7 +1340,7 @@ def t_void_cache_frame():
     """pipeline.SnapshotProducts.voids(): the snapshot header."""
     import io as _io, shutil, tempfile, types
     from contextlib import redirect_stdout
-    import config
+    from dtfelib import config
     from dtfelib import pipeline, catalog
     from dtfelib import fields as dtfe
     n = 16
@@ -1494,7 +1487,7 @@ def t_export_driver():
     """analyze.py export with pipeline.products stubbed: an id given as '0' is config's '000."""
     import io as _io, shutil, sys as _sys, tempfile, types
     from contextlib import redirect_stdout
-    import config
+    from dtfelib import config
     from dtfelib import pipeline, catalog
     from dtfelib import fields as dtfe
     import analyze
@@ -1604,7 +1597,7 @@ def t_void_profiles():
     cancelling, the single-stream fraction by NEAREST cell."""
     import io as _io, shutil, tempfile, types
     from contextlib import redirect_stdout
-    import config
+    from dtfelib import config
     from dtfelib import profiles, catalog, pipeline
     from dtfelib.io import single_stream_mask
     n, R = 64, 8.0
@@ -1793,7 +1786,7 @@ def t_void_profiles():
 def _void_pin_config(root, saved, n=64, box=64.0):
     """The void-script tests' config: the frame of the synthetic ladder (config's cell = the headers' box / n, else
     frame_of refuses everything), caches + figures under 'root."""
-    import config
+    from dtfelib import config
     pins = {"CACHE_DIR": Path(root) / "cache", "LOCAL_FIGURES_ROOT": str(Path(root) / "figures"),
             "CELL_SIZE": box / n, "BOX_SIZE": box, "FIELD_RESOLUTION": n, "SMOOTHING_SIGMA_CELLS": 1.5,
             "PRODUCTION_SMOOTHING": (1.5, 11),                    # the fixture's sigma IS its production: untagged names
@@ -1841,7 +1834,7 @@ def t_void_scripts():
     from contextlib import redirect_stdout
     import h5py
     import matplotlib
-    import config
+    from dtfelib import config
     from dtfelib import pipeline, catalog, cli
     from dtfelib import groupcat as gc
     n, box = 64, 64.0
@@ -2058,7 +2051,7 @@ def t_void_crossbox_outlines():
     import io as _io, json, os, sys as _sys, shutil, tempfile
     from contextlib import redirect_stdout
     import matplotlib
-    import config
+    from dtfelib import config
     from dtfelib import pipeline, catalog, cli, profiles
     from dtfelib import groupcat as gc
     n, box = 64, 64.0
@@ -2180,7 +2173,7 @@ def t_void_population_unreadable():
     import io as _io, shutil, sys as _sys, tempfile
     from contextlib import redirect_stdout
     import matplotlib
-    import config
+    from dtfelib import config
     from dtfelib import cli
     from dtfelib import groupcat as gc
     matplotlib.use("Agg")                                   # headless, as the plot scripts' test imports leave it
@@ -2236,7 +2229,7 @@ def t_power_spectrum():
     """The P(k) estimator on a field built with a KNOWN spectrum (a flat one comes back exactly, a power law within
     the bin average), Parseval over every mode, the Hermitian mode count -- for an even AND an odd N (the k_z = N/2
     plane is self-conjugate for even N only); the linear spectrum."""
-    import config
+    from dtfelib import config
     from dtfelib import spectra
     box = 100.0
     for n in (33, 64):                  # 33: the last rfft plane is NOT self-conjugate; 64 last, the power law below uses it
@@ -2434,21 +2427,12 @@ def t_caustic_skeleton():
     fr = sk.fractions(cc, den)
     assert abs(sum(v["volume"] for v in fr["exclusive"].values()) - 1.0) < 1e-12 and abs(sum(v["mass"] for v in fr["exclusive"].values()) - 1.0) < 1e-12
     assert abs(fr["exclusive"]["none"]["volume"] - 1 / n ** 3) < 1e-15 and fr["cumulative"]["sheet"]["mass"] > fr["cumulative"]["sheet"]["volume"]
-    # a parity-only grid (an older --ps-caustics --ps-linear-deposit --gpu run's: the fold flag without collapse bits) is refused, alone
-    # or as one det>0-parity cell in a full deposit; a parity bit WITH a collapse bit is an ordinary deposit.
-    # A lone det<0 bit is legitimate (the geometric overlap, in a cell a folded tetrahedron overlaps but
-    # no sample reached): read, as class 'none' and not a fold
-    one_pos, one_neg = cc.copy(), cc.copy()
-    one_pos[20, 20, 20], one_neg[20, 20, 20] = CAUSTIC_PARITY_POS, CAUSTIC_PARITY_NEG
+    # a parity bit WITH a collapse bit is an ordinary deposit. A lone det<0 bit is legitimate (the geometric overlap,
+    # in a cell a folded tetrahedron overlaps but no sample reached): read, as class 'none' and not a fold
+    one_neg = cc.copy()
+    one_neg[20, 20, 20] = CAUSTIC_PARITY_NEG
     mn = sk.class_masks(one_neg)
     assert mn["exclusive"]["none"][20, 20, 20] and not mn["indicator"]["fold"][20, 20, 20] and mn["exclusive"]["none"].sum() == 1
-    for bad in (np.full((4, 4, 4), fold, np.int32), np.full((4, 4, 4), CAUSTIC_PARITY_POS, np.int32), one_pos):
-        try:
-            sk.class_masks(bad)
-        except ValueError as e:
-            assert "parity-only" in str(e), e
-        else:
-            raise AssertionError("a parity-only caustic_class grid was read as a stratification")
     assert sk.class_masks(np.full((4, 4, 4), fold | CAUSTIC_COLLAPSE[0], np.int32))["exclusive"]["k=0"].all()
     # fold= replaces the mask's own fold bits (FieldSet.fold_mask(): the exact flag of an older grid), and only
     # them; fractions and skeleton_summary pass it on; a wrong shape is refused
@@ -2726,7 +2710,7 @@ def t_caustic_skeleton_script():
     import io as _io, json, shutil, sys as _sys, tempfile, types, warnings
     from contextlib import redirect_stdout
     import matplotlib
-    import config
+    from dtfelib import config
     from dtfelib import skeleton as sk
     from dtfelib.io import CAUSTIC_PARITY_POS, CAUSTIC_PARITY_NEG, CAUSTIC_COLLAPSE, CAUSTIC_CUSP, CAUSTIC_DEGENERATE
     root = Path(tempfile.mkdtemp(prefix="dtfe_skelrun_"))
@@ -2792,8 +2776,7 @@ def t_caustic_skeleton_script():
                 assert s == {"n": 2, "fold_shell_median": 0.0, "dist_reff_median": None, "beyond_cutout": 2} and v["bounded"].all(), s
                 json.dumps(s, allow_nan=False)
                 assert pcs._median_or_none([np.nan, 1.0, 3.0, np.inf]) == 2.0 and pcs._median_or_none([]) is None
-            # main(), in process: a snapshot with the grid (z = 0.5), one with no caustic_class (99), one parity-only (98),
-            # none at all (97)
+            # main(), in process: a snapshot with the grid (z = 0.5), one with no caustic_class (99), none at all (97)
             data = root / "data"
             d50 = _synthetic_snapdir(data, "SYN", 50, 0.5, n=n, grids=("den",))
             ccr = cc.copy()                                    # two node cells, edge neighbours: 1 node under 26, 2 under 6
@@ -2801,8 +2784,6 @@ def t_caustic_skeleton_script():
             ccr[2, 5, 2] |= CAUSTIC_COLLAPSE[3]
             ccr.astype(np.float32).tofile(str(d50 / "ps_output.causticClass"))     # written once: no 'a_' (io._NO_AVG_VARIANT)
             _synthetic_snapdir(data, "SYN", 99, 0.0, n=n, grids=("den",))
-            d98 = _synthetic_snapdir(data, "SYN", 98, 0.01, n=n, grids=("den",))
-            np.full((n, n, n), fold, np.float32).tofile(str(d98 / "ps_output.causticClass"))
 
             def run(args, fresh=True):
                 out = root / "out"
@@ -2838,9 +2819,9 @@ def t_caustic_skeleton_script():
             assert names == files("_c6"), names                                                 # its own files: '_c6'
             j = strict(root / "out" / "caustic_skeleton_z0.50_c6.json")
             assert code == 0 and j["connectivity"] == 6 and j["components"]["node"]["n"] == 2 and "connectivity 6" in text, (code, j["components"])
-            code, text, names = run(["--snaps", "50", "99", "98", "97"])
-            assert code == 1 and names == base and "failed: [99, 98, 97]" in text, (code, names, text[-600:])
-            assert "no caustic_class grid" in text and "parity-only" in text, text[-600:]
+            code, text, names = run(["--snaps", "50", "99", "97"])
+            assert code == 1 and names == base and "failed: [99, 97]" in text, (code, names, text[-600:])
+            assert "no caustic_class grid" in text, text[-600:]
             # --per-void asked for and refused (the header's 100 Mpc / 8 cell is not config.CELL_SIZE: the frame guard)
             assert abs(100.0 / n - config.CELL_SIZE) > 1e-3 * config.CELL_SIZE, config.CELL_SIZE
             code, text, names = run(["--snaps", "50", "--per-void", "--radius", "r_eff", "--keep-overlaps"])
@@ -2951,7 +2932,7 @@ def t_webstreams_script():
     from contextlib import redirect_stdout
     import json
     import matplotlib as mpl
-    import config
+    from dtfelib import config
     root = Path(tempfile.mkdtemp(prefix="dtfe_wsrun_"))
     old_figs, old_argv = config.LOCAL_FIGURES_ROOT, list(_sys.argv)
     plot_dir = str(Path(__file__).resolve().parent.parent / "python" / "plot")
@@ -3066,7 +3047,7 @@ def t_compute_missing_data():
     loop goes on, nothing recorded, exit 1."""
     import io as _io, shutil, tempfile
     from contextlib import redirect_stdout
-    import config
+    from dtfelib import config
     from dtfelib import pipeline
     import analyze
     root = Path(tempfile.mkdtemp(prefix="dtfe_compute_"))
@@ -3114,7 +3095,7 @@ def t_slice_maps():
     import matplotlib as mpl
     import matplotlib.pyplot as plt
     from matplotlib import colors as mcolors
-    import config
+    from dtfelib import config
     from dtfelib import figures as style
     root = Path(tempfile.mkdtemp(prefix="dtfe_maps_"))
     old_cfg = (config.LOCAL_FIGURES_ROOT, config.CACHE_DIR, config.SHOW_TITLES)
@@ -3357,7 +3338,7 @@ import json, runpy, sys
 from pathlib import Path
 py, script, figroot, argv = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
 sys.path[:0] = [py, str(Path(script).parent)]
-import config
+from dtfelib import config
 config.LOCAL_FIGURES_ROOT = figroot                    # plot_PS_DTFE reads FIGURE_ROOT at import: patch first
 import matplotlib as mpl
 from matplotlib.figure import Figure
@@ -3518,7 +3499,7 @@ def t_halo_tracking_grid_set():
 import sys, json
 import numpy as np
 sys.path[:0] = [sys.argv[1], sys.argv[2]]
-from dtfelib import use_data_root
+from dtfelib.cli import use_data_root
 use_data_root(sys.argv[3])
 import plot_halo_tracking as pht
 box = 100000.0 * 0.6774                                    # the synthetic header: h-free ckpc -> ckpc/h
@@ -3599,7 +3580,7 @@ print("RESULT " + json.dumps(seen))
         assert rc == 0 and line, log[-1500:]
         import json
         seen = json.loads(line[0][7:])
-        z50 = 1.0 + __import__("config").SNAPSHOT_TO_REDSHIFT["050"]
+        z50 = 1.0 + __import__("dtfelib.config", fromlist=["config"]).SNAPSHOT_TO_REDSHIFT["050"]
         assert len(seen) == 2 and all(sorted(x) == sorted([1.0, z50]) for fig in seen for x in fig), seen
         assert "Completed: 2/" in log, log[-600:]
     finally:
@@ -3612,7 +3593,7 @@ def t_science_fixes():
     older than its density grid is rebuilt; the profile bins are in smoothing lengths, closed at the wrap cap L/6."""
     import os as _os, tempfile as _tf
     from matplotlib.figure import Figure
-    import config
+    from dtfelib import config
     from dtfelib import figures as F, pipeline, profiles as prof
     tmp = Path(_tf.mkdtemp(prefix="dtfe_sci_"))
     old = (config.LOCAL_FIGURES_ROOT, config.SMOOTHING_SIGMA_CELLS, config.CACHE_DIR)
@@ -3727,7 +3708,7 @@ def t_void_radius_and_physical_smoothing():
     0) on an analytic field, an overdense minimum and the periodic wrap; distinct voids deepest first (and across
     the box edge); the smoothing in Mpc -- set_smoothing and DTFE_SMOOTH_MPC."""
     import os as _os, subprocess as _sp, sys as _sys
-    import config
+    from dtfelib import config
     from dtfelib import pipeline
     n = 64
     idx = np.indices((n, n, n)).astype(np.float64)
@@ -3782,7 +3763,7 @@ def t_void_radius_and_physical_smoothing():
         config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE, config.SMOOTHING_SIGMA_MPC = old
     # DTFE_SMOOTH_MPC at import (the module-level copies and analyze.py follow), in a fresh interpreter per box
     py = Path(__file__).resolve().parents[1] / "python"
-    probe = "import config; print(config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE, round(config.SMOOTHING_SIGMA_MPC, 6))"
+    probe = "from dtfelib import config; print(config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE, round(config.SMOOTHING_SIGMA_MPC, 6))"
     for sim, sig, want in (("TNG300-3-Dark", "2.1625", (2.1625 / (302.62769412459404 / 512), 5)),
                            ("TNG50-4-Dark", str(10 * 51.668142899320934 / 512), (10.0, 11))):
         env = dict(_os.environ, DTFE_SIM=sim, DTFE_SMOOTH_MPC=sig)
@@ -3798,7 +3779,7 @@ def t_distinct_claims():
     """catalog.distinct_mask takes its claims from EVERY well-resolved void, each the sphere of min(R_v, R_eff) (its
     R_eff when it has no R_v), then narrows to the caller's sample."""
     import sys as _sys, types
-    import config
+    from dtfelib import config
     from dtfelib import catalog, pipeline, profiles
     plot_dir = str(Path(__file__).resolve().parent.parent / "python" / "plot")
     _sys.path.insert(0, plot_dir)
@@ -3867,7 +3848,7 @@ def t_cache_atomic():
     identical and no temp sibling."""
     import io as _io, shutil, sys as _sys, tempfile, types, zipfile
     from contextlib import redirect_stdout
-    import config
+    from dtfelib import config
     from dtfelib import pipeline
     from dtfelib import fields as dtfe
     tmp = Path(tempfile.mkdtemp(prefix="dtfe_atomic_"))
@@ -3996,10 +3977,10 @@ py = sys.argv[1]
 sys.path[:0] = [py, os.path.join(py, "tools")]
 if os.environ.get("FIRST_SIM"):
     os.environ["DTFE_SIM"] = os.environ["FIRST_SIM"]
-    import config
+    from dtfelib import config
 import void_outlines as vo
 def probe(*a, **k):
-    import config
+    from dtfelib import config
     raise OSError(f"probe {config.SIMULATION} {config.BOX_SIZE:.4f}")
 vo.outlines = probe
 vo.main(sys.argv[2:])
@@ -4138,7 +4119,7 @@ def t_figures_path_and_analyze_plot():
     import io as _io, shutil, sys as _sys, tempfile
     from contextlib import redirect_stdout
     from matplotlib.figure import Figure
-    import config
+    from dtfelib import config
     from dtfelib import figures as F
     import analyze
     tmp = Path(tempfile.mkdtemp(prefix="dtfe_figpaths_"))
@@ -4177,7 +4158,7 @@ def t_analyze_ladder_on_disk():
     snapshots). check names the estimator it finds and accepts PS-DTFE's grids; an absent snapdir is 'not on disk."""
     import io as _io, shutil, sys as _sys, tempfile
     from contextlib import redirect_stdout
-    import config
+    from dtfelib import config
     from dtfelib import cli, pipeline
     import analyze
     root = Path(tempfile.mkdtemp(prefix="dtfe_ladder_"))
@@ -4300,7 +4281,7 @@ def t_cache_prune():
     --smooth in cells (s5_f11) and the 2.1625 Mpc one (s21.4291_f23) are kept."""
     import io as _io, subprocess, sys as _sys
     from contextlib import redirect_stdout
-    import config
+    from dtfelib import config
     import analyze
     from dtfelib import lagrangian
     root = Path(tempfile.mkdtemp(prefix="dtfe_cacheprune_"))

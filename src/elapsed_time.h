@@ -6,8 +6,6 @@
 #include <string>
 #include <boost/timer.hpp>
 #include "user_options.h"
-
-// Prints the elapsed wall-clock time for a step and adds it to userOptions->totalTime.
 void printElapsedTime(boost::timer *t, User_options *userOptions,
                       std::string computationQuantityName);
 

@@ -289,7 +289,7 @@ def snapshot_series(args) -> list:
     """The (snapshot id, redshift) pairs a series script runs over: config's whole ladder in its order
     (config.SNAPSHOT_TO_REDSHIFT, read at call time), or only --snap when one is given (zero-padded, its redshift
     from the ladder; None for an id the ladder lacks, which the script handles)."""
-    import config
+    from . import config
     if getattr(args, "snap", None) is None:
         return list(config.SNAPSHOT_TO_REDSHIFT.items())
     snap_id = f"{int(args.snap):03d}"

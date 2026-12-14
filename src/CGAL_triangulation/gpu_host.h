@@ -16,8 +16,8 @@
 #include <utility>
 #include <vector>
 
-#include "ps_deposit_params.h"   // PSFxGrid / PSFixedUnits: the moment grids' fixed-point words
-#include "../message.h"          // ANSI colour helpers only (psHostReportPasses)
+#include "ps_deposit_params.h"
+#include "../message.h"
 
 // Name of the backend compiled into this binary ("Metal").
 std::string gpuBackendName();

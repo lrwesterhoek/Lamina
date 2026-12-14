@@ -46,14 +46,12 @@ namespace bfs=boost::filesystem;
 
 
 #include "io/input_output.h"
-
-// data format readers and writers
 #include "io/gadget_reader_header.cc"
-#include "io/gadget_reader_binary.cc"  // binary Gadget files
-#include "io/gadget_reader_HDF5.cc" // Gadget snapshots in HDF5 format
-#include "io/binary_io.cc"      // binary writer
-#include "io/text_io.cc"        // text reader/writer
-#include "io/density_file_io.cc"    // own output file format
+#include "io/gadget_reader_binary.cc"
+#include "io/gadget_reader_HDF5.cc"
+#include "io/binary_io.cc"
+#include "io/text_io.cc"
+#include "io/density_file_io.cc"
 
 
 
