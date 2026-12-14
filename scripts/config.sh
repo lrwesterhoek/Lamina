@@ -705,6 +705,21 @@ snapshot_outcome() {
     return 1
 }
 
+# void_catalogue <output root>: after a run that wrote the density, the void catalogue of its grids beside them
+# (VOIDS, both drivers): './lamina voids <output root>' when it is built, '<prefix>.voids.h5' with the density's
+# minima, their ellipsoids and radii, and the other fields' extrema, which Explore reads. A failure, or no ./lamina,
+# leaves the run's grids as they are; Explore builds the catalogue itself when it is missing
+void_catalogue() {
+    [ "${VOIDS:-1}" = "1" ] && [ -f "$1.a_den" ] || return 0
+    if [ ! -x "${REPO_ROOT}/lamina" ]; then
+        echo "  Note: no void catalogue: ./lamina is not built (make lamina; VOIDS=0 leaves this out)"
+        return 0
+    fi
+    echo "  Void catalogue: ./lamina voids ${1}"
+    "${REPO_ROOT}/lamina" voids "$1" 2>&1 | sed 's/^/    /'
+    [ "${PIPESTATUS[0]}" -eq 0 ] || echo "  WARNING: no void catalogue was written ('./lamina voids ${1}' retries)"
+}
+
 # dry_run_exit <planned> <skipped> <data dir>: a dry run's summary line; exit 0 when a snapshot was planned, else 1.
 dry_run_exit() {
     echo "DRY RUN: $1 snapshot(s) planned, $2 skipped for missing inputs; nothing was run."

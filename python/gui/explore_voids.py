@@ -13,6 +13,7 @@ from PySide6.QtWidgets import QDoubleSpinBox, QMessageBox
 
 import grids as G
 import runspec as rs
+from dtfelib import config
 from dtfelib.cli import SMOOTH_MPC_ENV_NAMES
 from app_widgets import tip_auto
 
@@ -48,14 +49,44 @@ def duration_text(seconds: float) -> str:
 
 
 
+# the compiled finder's memory model (src/analysis/lamina_main.cc): bytes per cell of the grid it searches, the margin it
+# keeps, the block sizes it may average first while the smoothing still spans this many of their cells
+LAMINA_BYTES_PER_CELL = 29.0          # (its default rules: the transforms in double)
+LAMINA_HEADROOM_GB = 4.0
+LAMINA_COARSE_MIN_SIGMA = 4.0
+
+
+def lamina_coarsening(n: int, sigma_cells: float, free_gb: float | None) -> int:
+    """The block size lamina voids averages first (its own choice): the smallest of 1, 2, 4, 8 whose grid fits in the
+    free memory, the smoothing still over LAMINA_COARSE_MIN_SIGMA cells; 1 when the free memory is unknown."""
+    for k in (1, 2, 4, 8):
+        if k > 1 and (n % k or sigma_cells / k < LAMINA_COARSE_MIN_SIGMA):
+            break
+        if free_gb is None or LAMINA_BYTES_PER_CELL * (n / k) ** 3 / 1e9 <= free_gb - LAMINA_HEADROOM_GB:
+            return k
+    return 1
+
+
 def void_build_gb(n: int, sigma_cells: float) -> float | None:
     """None for an unknown grid."""
     if not n:
         return None
+    if _explore().lamina_bin() is not None:
+        k = lamina_coarsening(int(n), float(sigma_cells), G.available_gb())
+        return LAMINA_BYTES_PER_CELL * (float(n) / k) ** 3 / 1e9
     vo = _explore()._void_tool()
     free = G.available_gb()
     k = vo.coarsening(int(n), float(sigma_cells), None if free is None else free * 1e9) or 1
     return vo.BUILD_BYTES_PER_CELL * (float(n) / k) ** 3 / 1e9
+
+# the map's field -> the extrema of it that lamina voids' catalogue holds ('extrema' of its JSON), drawn with the voids
+FIELD_EXTREMA = {"divergence": "velocity_divergence_maxima", "divergence_streams": "velocity_divergence_maxima",
+                 "streams": "single_stream_regions", "hidden_streams": "single_stream_regions",
+                 "tweb": "potential_maxima", "tweb_eigenvalues": "potential_maxima"}
+EXTREMA_TEXT = {"velocity_divergence_maxima": "maxima of the smoothed velocity divergence, as +",
+                "single_stream_regions": "single-stream regions, dotted (the largest ball in each)",
+                "potential_maxima": "maxima of the gravitational potential, as +"}
+
 
 class VoidSigmaBox(QDoubleSpinBox):
     """The smoothing the voids are found at, in Mpc: 0 is 'production' (the special value); a real value is at least
@@ -92,10 +123,23 @@ class VoidsMixin:
     # ---------------------------------------------------------------- the voids' choices
     @staticmethod
     def voids_applicable(o) -> str:
-        """'' when the void outlines can be drawn over this output, else why not (the checkbox's tip): the
-        pipeline's catalogue needs a simulation snapshot's full-box 3D grids with a density."""
+        """'' when the void outlines can be drawn over this output, else why not (the checkbox's tip). The compiled
+        finder (lamina voids) takes any 3D output with a density and a box of cubic cells, a zoom's region too; the
+        Python helper (when lamina is not built) a simulation snapshot's full-box grids only."""
         if o is None:
             return "no output shown"
+        if _explore().lamina_bin() is not None:
+            if o.dim != 3:
+                return "only for 3D grids"
+            if "density" not in o.files:
+                return "needs the density grid"
+            if o.box is None:
+                return "needs the grid's box"
+            if (G.sidecar(o.root) or {}).get("window"):
+                return "not for a --grid-window output (only part of its grid is computed)"
+            if float(np.ptp(o.length)) > 1e-9 * float(np.max(o.length)):
+                return "needs cubic cells (the box is not a cube)"
+            return ""
         if not o.sim or o.snap is None:
             return "only for a simulation snapshot's grids (the analysis pipeline finds the voids per snapshot)"
         if o.dim != 3:
@@ -317,6 +361,7 @@ class VoidsMixin:
             self._void_note()
             self._voids_next()
             return
+        lamina = _explore().lamina_bin()
         root = o.dir.parent.parent                  # <data root>/<sim>/snapdir_NNN, or the family folder: both work
         proc = QProcess(self)
         env = QProcessEnvironment.systemEnvironment()
@@ -329,16 +374,25 @@ class VoidsMixin:
         proc.finished.connect(lambda code, _status, k=key, pr=proc: self._voids_done(k, pr, code))
         proc.errorOccurred.connect(lambda err, k=key, pr=proc: self._voids_start_failed(k, pr, err))
         self._void_proc, self._void_key, self._void_out = proc, key, o
-        method = "ps" if G.estimator_label(o) == "PS-DTFE" else "dtfe"
-        args = [str(_explore().VOID_TOOL), "--sim", o.sim, "--snap", str(int(o.snap)), "--estimator", method,
-                "--data-root", str(root)]
-        if o.prefix != ("ps_output" if method == "ps" else "output"):
-            args += ["--prefix", o.prefix]          # the production set: no prefix, so the analysis scripts' cache is shared
-        if key[-1] > 0:
-            args += ["--smooth-mpc", repr(key[-1])]  # a common physical sigma: its own cache namespace
         self._void_t0, self._void_est = time.time(), search_seconds(n, cells)
-        cache = _explore().VOID_CACHE_DIR
-        proc.start(rs.PYTHON, args + (["--cache-dir", str(cache)] if cache else []))
+        if lamina is not None:
+            # the compiled finder: the output's density file; its catalogue in the cache folder, never beside the data
+            # (one there, from a run's own build, is read)
+            args = ["voids", str(o.files["density"].path), "--json"]
+            if key[-1] > 0:
+                args += ["--smooth-mpc", repr(key[-1])]
+            cache = _explore().VOID_CACHE_DIR or (config.CACHE_DIR / "lamina")
+            proc.start(str(lamina), args + ["--cache-dir", str(cache)])
+        else:
+            method = "ps" if G.estimator_label(o) == "PS-DTFE" else "dtfe"
+            args = [str(_explore().VOID_TOOL), "--sim", o.sim, "--snap", str(int(o.snap)), "--estimator", method,
+                    "--data-root", str(root)]
+            if o.prefix != ("ps_output" if method == "ps" else "output"):
+                args += ["--prefix", o.prefix]      # the production set: no prefix, so the analysis scripts' cache is shared
+            if key[-1] > 0:
+                args += ["--smooth-mpc", repr(key[-1])]  # a common physical sigma: its own cache namespace
+            cache = _explore().VOID_CACHE_DIR
+            proc.start(rs.PYTHON, args + (["--cache-dir", str(cache)] if cache else []))
         self.status.emit(f"finding the voids of {o.title} ({duration_text(self._void_est)} the first time; a cached "
                          f"catalogue takes a second)")
         self._void_tick.start()
@@ -348,6 +402,7 @@ class VoidsMixin:
         if proc is not self._void_proc:             # stopped: a newer search, or the window closing
             proc.deleteLater()
             return
+        o = self._void_out                          # the output searched (its frame is checked below)
         self._void_proc = self._void_key = self._void_out = None
         self._void_tick.stop()
         out = bytes(proc.readAllStandardOutput()).decode(errors="replace").strip().splitlines()
@@ -357,6 +412,11 @@ class VoidsMixin:
             if code != 0 or not out:
                 raise ValueError(err[-1] if err else f"the helper exited with {code}")
             res = json.loads(out[-1])
+            if o is not None and o.box is not None and "lo_mpc" in res:   # lamina's frame: the map's, else no outlines
+                if not (np.allclose(res["lo_mpc"], o.lo, rtol=0, atol=1e-6 * float(np.max(o.length)))
+                        and abs(float(res["box_mpc"]) - float(o.length[0])) <= 1e-6 * float(o.length[0])):
+                    raise ValueError(f"the catalogue's box ({res['box_mpc']:.6g} Mpc from {res['lo_mpc']}) is not the "
+                                     f"map's ({float(o.length[0]):.6g} Mpc from {list(map(float, o.lo))})")
             res["_centres"] = np.asarray(res["centres_mpc"], dtype=np.float64).reshape(-1, 3)
             res["_r_v"] = np.array([np.nan if v is None else v for v in res["r_v_mpc"]], dtype=np.float64)
             res["_shown"] = np.asarray(res["distinct"], dtype=bool)
@@ -458,6 +518,17 @@ class VoidsMixin:
         self._void_note_set(self._void_field_text(res))
 
     def _void_field_text(self, res: dict) -> str:
+        """The density voids' note (_void_density_text), and the shown field's own extrema when drawn: 'also this
+        field's 412 maxima of the smoothed velocity divergence, as +'."""
+        text = self._void_density_text(res)
+        got = self._shown_extrema(res)
+        if got is None:
+            return text
+        kind, e = got
+        also = f"also this field's {len(e['centres_mpc'])} {EXTREMA_TEXT[kind]}"
+        return f"{text}; {also}" if text else also
+
+    def _void_density_text(self, res: dict) -> str:
         """'found in the density smoothed in 3D at 5.91 Mpc (10 cells): tick 3D and set Smoothing to 10 to see that
         field' while the map shows anything else (the steps that apply: show the density, tick 3D, set Smoothing;
         none where the 3D tick is greyed out on the density, its tooltip saying why)."""
@@ -519,6 +590,7 @@ class VoidsMixin:
         if self.void_reff.isChecked():
             other = res["_r_v"][rows] if shape == "ellipsoid" else res["_r_eff"][rows]
         return {"rows": rows, "centres": res["_centres"][rows], "box": float(res["box_mpc"]), "shape": shape,
+                "periodic": bool(res.get("periodic", True)),
                 "r_v": res["_r_v"][rows], "M": M, "reach": np.sqrt(np.einsum("kij,kij->ki", M, M)),   # sqrt(Q_aa)
                 "other": other, "cell": float(res.get("cell_mpc") or res["box_mpc"] / res["n_grid"])}
 
@@ -533,7 +605,31 @@ class VoidsMixin:
         v = self._void_set(res)
         o = self.current
         half = 0.5 * float(o.length[axis]) / float(o.n)
-        return G.void_overlay(v, axis, self._slice_position(), rest, lo, hi, n0, n1, half)
+        pos = self._slice_position()
+        ov = G.void_overlay(v, axis, pos, rest, lo, hi, n0, n1, half, v["periodic"])
+        ov["extrema"] = self._extrema_items(res, axis, pos, rest, lo, hi, n0, n1, half, v["periodic"])
+        return ov
+
+    def _shown_extrema(self, res: dict) -> tuple[str, dict] | None:
+        """The extrema of the field the map shows (FIELD_EXTREMA) in this catalogue: (kind, its JSON entry), or None."""
+        kind = FIELD_EXTREMA.get((self._req or {}).get("field"))
+        e = (res.get("extrema") or {}).get(kind) if kind else None
+        return (kind, e) if e and e.get("centres_mpc") else None
+
+    def _extrema_items(self, res: dict, axis, pos, rest, lo, hi, n0, n1, half, periodic) -> dict | None:
+        """The shown field's extrema on this slice (the canvas' 'extrema'): maxima within the smoothing of it, the
+        single-stream regions' balls where they cut it; None when the field has none."""
+        got = self._shown_extrema(res)
+        if got is None or pos is None:
+            return None
+        kind, e = got
+        c = np.asarray(e["centres_mpc"], dtype=np.float64).reshape(-1, 3)
+        box = float(res["box_mpc"])
+        if kind == "single_stream_regions":
+            r = np.asarray(e["radius_mpc"], dtype=np.float64)
+            return {"regions": G.void_circles(c, r, box, axis, pos, rest, lo, hi, n0, n1, periodic), "points": []}
+        reach = np.full(len(c), float(res.get("sigma_mpc") or 0.0))
+        return {"points": G.void_marks(c, reach, box, axis, pos, rest, lo, hi, n0, n1, half, periodic), "regions": []}
 
     def _void_circles(self, radius: str = "_r_v"):
         """The map's void outlines now (None: off, not applicable, or not found yet): the solid ones of the shape
@@ -551,6 +647,7 @@ class VoidsMixin:
         c.dashed = ov.get("dashed") if ov else None
         c.marks = ov.get("marks") or None
         c.mark_clips = None
+        c.extrema = ov.get("extrema") or None
 
     def _voids_redraw(self):
         if self._3d_shown:

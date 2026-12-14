@@ -72,6 +72,7 @@ python3 -m pip install -e python
 | `DIM=2` | The 2D pair, `./DTFE-2d` and `./PS-DTFE-2d` (CPU only) |
 | `TBB=0`, `LIBDEFLATE=0` | Build without those libraries |
 | `make library` | The shared library that `demo/examples` links against |
+| `make lamina` | `./lamina`, the void finder: `./lamina voids <output>` writes the voids of any grid output (and each field's extrema) next to it; `--python` rebuilds the Python pipeline's catalogue |
 
 Each set builds in object folders of its own, so the sets coexist. `./DTFE --version` prints a program's revision
 and build time.

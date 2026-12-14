@@ -423,7 +423,7 @@ def panel_overlay(it: dict, axis: int, n0: float, n1: float) -> dict:
     pos = float(o.lo[axis] + (it["idx"] + 0.5) * o.length[axis] / o.n)
     e = it["ext"]
     return G.void_overlay(v, axis, pos, it["rest"], (e[0], e[2]), (e[1], e[3]), n0, n1,
-                          0.5 * float(o.length[axis]) / float(o.n))
+                          0.5 * float(o.length[axis]) / float(o.n), v.get("periodic", True))
 
 
 def _grid_tile(req: dict, items: list, max_tile: int):
@@ -1307,6 +1307,7 @@ class GridMixin:
         self.view.canvas.setStyleSheet("")
         self.view.canvas.marker = None
         self.view.canvas.arrows = self.view.canvas.circles = self.view.canvas.dashed = None
+        self.view.canvas.extrema = None                 # the shown field's extrema: the map's alone
         self._flow_clear()                                          # the flow lines are the single map's
         self.view.canvas.labels = res["labels"]
         self.view.canvas.contours = res.get("contours") or None     # each panel's own contour lines (and the layer

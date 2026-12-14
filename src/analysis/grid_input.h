@@ -1,0 +1,60 @@
+// Finding and reading the density (and the other fields the extrema need) of one output: a grid set
+// '<dir>/<prefix>.*' written by the programs (a TNG snapshot folder's ps_output / output, or a launcher run with its
+// '<prefix>.gui.json'), or a slice stack folder (stack.json). Optionally averaged over k^3 blocks while it is read, so a
+// grid too large for memory (a 4096^3 stack) is never held whole.
+#pragma once
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "grid.h"
+#include "voids.h"
+
+namespace lamina {
+
+struct OutputInput {
+    std::string kind;                 // "grids" or "stack"
+    std::string root;                 // grids: '<dir>/<prefix>' (no trailing dot); stack: the folder
+    std::string density_path;         // the density file
+    std::vector<int64_t> stamp;       // (size, mtime_ns) of the density file, taken before it is read
+    int dim = 3;
+    int64_t n = 0;                    // cells along each axis of the stored grid
+    int bytes = 4;                    // 4 (float32) or 8 (float64) per value
+    Frame frame;                      // of the stored grid (cell, lower corner, periodic)
+    bool box_known = false;           // false: no box found, the frame is in cells (cell_mpc = 1)
+    double full_box_mpc = 0.0;        // the simulation box the grid is part of (the grid's own box when not known)
+    double rho_bar = 0.0;             // 1e10 Msun / Mpc^3 from the snapshot header (0: unknown)
+    std::string sim, snap, method, prefix;   // the TNG layout's names, where the path follows it
+    std::string field_path(const std::string& field) const;   // '' when the output has no such grid
+    // stacks: the geometry
+    std::string stack_axis;           // "x" | "y" | "z": the slice normal
+    int64_t slices = 0, nv = 0, nu = 0;
+};
+
+// Options that override what is found on disk.
+struct InputOverrides {
+    std::optional<double> box_mpc;               // a cubic box from 0 to this
+    std::optional<std::vector<double>> region;   // x0 x1 y0 y1 [z0 z1] in Mpc
+    std::optional<bool> periodic;
+    std::optional<int> dim;
+    std::string estimator;                       // "ps" | "dtfe" for a snapshot folder ('' = PS-DTFE when present)
+};
+
+// Resolve a path (output root, grid file, snapshot folder or stack folder). Throws std::runtime_error with a one-line
+// reason when it is none of them.
+OutputInput find_output(const std::string& path, const InputOverrides& ov);
+
+// The density in rho/rho_bar, float32, averaged over k^3 blocks (k = 1: as stored). A physical-units grid is divided
+// by the header's rho_bar, as FieldSet.density(units='mean').
+Grid<float> read_density(const OutputInput& in, int k);
+
+// Another field's grid averaged over k^3 blocks: 'divergence' (the velocity divergence) or 'streams' with
+// 'hidden_streams' (for the single-stream regions: a block is single-stream only where all its cells are). Empty
+// grid (n0 = 0) when the output has none.
+Grid<float> read_field(const OutputInput& in, const std::string& field, int k);
+
+// Bytes of memory the other programs leave free now (0 when it cannot be read).
+double available_memory_bytes();
+
+}  // namespace lamina

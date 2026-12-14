@@ -84,6 +84,7 @@ The drivers read these environment variables; the command-line options win where
 | `PS_CAUSTIC_CUSPS` | PS-DTFE: `--ps-caustic-cusps`, with `PS_CAUSTICS` (the deposit then runs on the CPU) | 0 |
 | `PS_STREAM_AVERAGE`, `PS_MASS_FLUX` | PS-DTFE: `0` passes `--ps-no-stream-average`; `0` passes `--ps-no-mass-flux` | 1, 1 |
 | `COARSE_GRIDS` | PS-DTFE: after a run of 512³ or more, write the grids' 512³ and 256³ coarse copies (`python/tools/coarse_grids.py`, `<snapdir>/coarse512/`, `coarse256/`) that Explore previews from; `0` = not | 1 |
+| `VOIDS` | after a run that wrote the density, its void catalogue beside the grids (`./lamina voids`, when built: `<prefix>.voids.h5`, the density's minima and the other fields' extrema, which Explore reads); `0` = not | 1 |
 | `PS_MERGE` | PS-DTFE: `--ps-merge`, `index-order` or `completion-order`, always passed | `index-order` |
 | `PS_LAGRANGIAN_INPUT` | PS-DTFE: the initial-positions file, passed when it exists | `combined_ics.hdf5` of the sim |
 | `PS_LAGRANGIAN_PADDING` | PS-DTFE: `--ps-lagrangian-padding` | unset: the program's 8 |

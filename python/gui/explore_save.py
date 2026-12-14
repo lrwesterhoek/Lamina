@@ -482,7 +482,8 @@ class SaveMixin:
             o = self.current
             half = 0.5 * float(o.length[axis]) / float(o.n)
             # the same voids as on screen (the Sizes range, the shape chosen), in Mpc, then in the axes' unit
-            ov = G.void_overlay_mpc(self._void_set(res), axis, self._slice_position(), rest, glo, ghi, half)
+            v = self._void_set(res)
+            ov = G.void_overlay_mpc(v, axis, self._slice_position(), rest, glo, ghi, half, v["periodic"])
             k0, k1 = um.k[0], um.k[1]
             ov["circles"] = [(um.x(u), um.y(v), r * k0, k) for u, v, r, k in ov["circles"]]
             ov["dashed"] = [(um.x(u), um.y(v), r * k0, k) for u, v, r, k in ov["dashed"]]

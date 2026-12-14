@@ -33,6 +33,19 @@ vel = np.fromfile("out.a_vel", dtype=np.float32).reshape(N, N, N, 3)
 `--ps-no-stream-average` and `--ps-no-mass-flux` leave the face gradient's extra grids out and lower the run's
 memory peak (in a periodic box the mean-flow grids stay the same to the byte).
 
+## The void catalogue
+
+After a run that wrote the density, the drivers run `./lamina voids <output root>` (`VOIDS=0`: not; see
+[building.md](building.md) for `make lamina`). It writes `<output root>.voids.h5` (`_avg<k>` in the name when the grid
+was averaged in k^3-cell blocks to fit in memory): the minima of the density contrast smoothed at 10 cells of a 512^3
+grid of the box, under `voids/` (cell `coords`, `positions_mpc`, Hessian `eigenvalues` (from double-precision
+transforms; `--python`: float32, as Python), `semi_axes` and `r_eff_mpc` at half the depth, `r_v_cells` where the
+shell-mean contrast first rises through 0, `r_v_delta08_cells` where the enclosed contrast rises through -0.8
+(`raw08_r_cells` on the raw density), `well_resolved`, `distinct`), and under `extrema/` the other fields' own: the
+velocity divergence's and the potential's maxima and the single-stream regions. The settings it was built with are
+attributes of the file; a run that changes the grids makes `./lamina voids` build it again, and `--python` writes the
+Python pipeline's catalogue. Explore draws both.
+
 ## Point outputs
 
 `--sample-points FILE` writes one record per point (`.pts_den`, `.pts_vel`, ...) instead of grids; see

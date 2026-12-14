@@ -112,6 +112,10 @@ class ImageCanvas(QLabel):
         # centre's own layer); for the figure grid each one's tile to clip to
         self.marks: list | None = None
         self.mark_clips: list | None = None
+        # the shown field's own extrema (lamina voids' catalogue, explore_voids.FIELD_EXTREMA): {'points': [(x, y, k,
+        # own)] its maxima within the smoothing of the slice (filled on their own layer), 'regions': [(x, y, rx, ry,
+        # k)] where its single-stream regions' spheres cut the slice}, in image pixels
+        self.extrema: dict | None = None
         self.labels: list | None = None     # [(x, y, text)] in image pixels: the figure grid's panel labels
         # the figure grid's nested zoom (explore_grid.grid_zoom_links): {'rects': [(x0, y0, x1, y1)], 'lines':
         # [(xa, ya, xb, yb)], 'tiles': [(x0, y0, w, h)]} in image pixels -- the squares, the lines from each to the panel
@@ -244,6 +248,8 @@ class ImageCanvas(QLabel):
             self._draw_circles(p, full)
         if self.marks:
             self._draw_marks(p, full)
+        if self.extrema:
+            self._draw_extrema(p, full)
         if self.links:
             self._draw_links(p, full)
         if self.labels:
@@ -546,6 +552,28 @@ class ImageCanvas(QLabel):
             if not own:
                 p.setPen(QPen(QColor("white"), 1.4))
                 p.drawEllipse(c, 2.4, 2.4)
+        p.restore()
+
+    def _draw_extrema(self, p: QPainter, t: QRectF):
+        """The shown field's own extrema: its maxima as crosses (filled-in on their own layer, thin within the
+        smoothing of it), its single-stream regions as dotted circles; amber over a dark edge, clipped to the map."""
+        s = t.width() / self._img.width()
+        p.save()
+        p.setRenderHint(QPainter.Antialiasing, True)
+        p.setClipRect(self._clip(t))
+        p.setBrush(Qt.NoBrush)
+        amber = QColor(255, 196, 0)
+        for x, y, rx, ry, _k in self.extrema.get("regions") or ():
+            c = QPointF(t.left() + x * s, t.top() + y * s)
+            for pen in (QPen(QColor(0, 0, 0, 170), 2.4, Qt.DotLine), QPen(amber, 1.2, Qt.DotLine)):
+                p.setPen(pen)
+                p.drawEllipse(c, rx * s, ry * s)
+        for x, y, _k, own in self.extrema.get("points") or ():
+            cx, cy, r = t.left() + x * s, t.top() + y * s, 4.5 if own else 3.0
+            for pen in (QPen(QColor(0, 0, 0, 170), 3.0 if own else 2.4), QPen(amber, 1.6 if own else 1.0)):
+                p.setPen(pen)
+                p.drawLine(QPointF(cx - r, cy), QPointF(cx + r, cy))
+                p.drawLine(QPointF(cx, cy - r), QPointF(cx, cy + r))
         p.restore()
 
     def resizeEvent(self, e):

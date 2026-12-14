@@ -82,7 +82,10 @@ SCALAR_DATASET="${SCALAR_DATASET:-}"   # a per-particle dataset of the input to 
                                  # scalar_dataset_resolve, as run_ps_dtfe.sh). The cell value is the cell average of the
                                  # linear interpolant of the particles' values, in the dataset's own units.
 
-knob_bool DTFE_EXACT_AVERAGE FACE_GRADIENT DRY_RUN AUTO_TUNE_REPORT PTS_VEL_GRAD DTFE_RESUME   # 1 or 0 (config.sh)
+VOIDS="${VOIDS:-1}"              # 1 (default) = after a run that wrote the density, its void catalogue beside the
+                                 # grids ('./lamina voids', when built: <prefix>.voids.h5, config.sh void_catalogue)
+
+knob_bool DTFE_EXACT_AVERAGE FACE_GRADIENT DRY_RUN AUTO_TUNE_REPORT PTS_VEL_GRAD DTFE_RESUME VOIDS   # 1 or 0 (config.sh)
 usage() { echo "Usage: $0 [-d DATA_DIR] [-s SIMULATION] [-g GRID_SIZE] [-n SUBSAMPLES] [-m] [-e | --sampled] [--run-mode MODE] [snapshot ...]"; }
 
 driver_help_version "${BASH_SOURCE[0]}" "${1:-}"   # -h / --help print the header and run nothing; --version the revision
@@ -236,6 +239,7 @@ for i in "${SNAPSHOTS[@]}"; do
     # (config.sh run_finish); the peak memory below is read from whichever log it became
     run_finish "${rc}" "${output_root}"
     [ "${rc}" -eq 0 ] || run_log="${run_log}.failed"
+    [ "${rc}" -eq 0 ] && void_catalogue "${output_root}"
     peak_txt="$(peak_memory_text "${run_log}")"
     [ -n "${peak_txt}" ] && echo "  Peak memory: ${peak_txt}"
     if snapshot_outcome "${rc}" "${run_log}"; then n_ok=$((n_ok + 1)); else n_failed=$((n_failed + 1)); fi

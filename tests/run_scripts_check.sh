@@ -10,6 +10,7 @@
 #   L install_lib.sh keeps a user's binaries through a failed rebuild   M run-log names (.partial, .runlog, .failed)   N Makefile stamps in the object dirs
 #   O single-instance lock and preflight   P run_ps_pipeline.sh freshness test against the run log   R PS_MERGE, SAMPLE_POINTS, --resume from a checkpoint
 #   T switches read 0/false/no/off as off   S production defaults, device banner, FACE_GRADIENT, rerun hygiene (.superseded)   U run mode and GPU share passing
+#   V the void catalogue after a run that wrote the density (VOIDS, ./lamina voids)
 
 set -euo pipefail
 
@@ -1831,6 +1832,54 @@ done
 check_rc "$([ -z "${u_bad}" ] && echo 0 || echo 1)" \
       "run_ps_pipeline.sh hands DTFE_GPU (unset, 0, 1), DTFE_RUN_MODE and GPU_SHARE (0.5, mixed, auto) to run_ps_dtfe.sh and its binary as given, no -m and no DTFE_GPU or DTFE_RUN_MODE word in its call; the header names '${PICK}', 'DTFE_GPU=<value>', '${MODE_DEFAULT}' or 'DTFE_RUN_MODE=<value>'${u_bad:+ -- differ:${u_bad}}"
 rm -rf "${SDATA}"
+
+echo ""
+echo "(V) the void catalogue after a run that wrote the density (VOIDS, './lamina voids <snapdir>/<prefix>')."
+# Real runs of the copied drivers beside the stand-ins of (M) and a stand-in ./lamina: it is asked only after a good run
+# that wrote '<prefix>.a_den', never with VOIDS=0; its failure or absence is said and leaves the run's exit status alone
+VDATA="${TMP}/voids_data"
+mkdir -p "${VDATA}/SIM/snapdir_099"
+: > "${VDATA}/SIM/snapdir_099/combined_099.hdf5"
+: > "${VDATA}/SIM/combined_ics.hdf5"
+cat > "${MREPO}/lamina" <<'LEOF'
+#!/usr/bin/env bash
+echo "fake lamina: $*"
+exit "${FAKE_LAMINA_RC:-0}"
+LEOF
+chmod +x "${MREPO}/lamina"
+vdrive() {   # <driver> <log> [VAR=value ...]: the copied driver on VDATA's SIM 99; echoes its exit status
+    local scr="$1" log="$2"; shift 2
+    local rc=0
+    env DTFE_DATA_ROOT="${VDATA}" "$@" "${MREPO}/scripts/${scr}" -s SIM -g 16 99 >"${log}" 2>&1 || rc=$?
+    echo "${rc}"
+}
+for pair in "run_dtfe.sh output" "run_ps_dtfe.sh ps_output"; do
+    scr="${pair% *}"; pfx="${pair#* }"
+    root="${VDATA}/SIM/snapdir_099/${pfx}"
+    lg="${TMP}/v_${pfx}"
+    rc=$(vdrive "${scr}" "${lg}_on.log" FAKE_MODE=write)
+    check_rc "$([ "${rc}" = "0" ] && [ "$(has01 "${lg}_on.log" "^    fake lamina: voids ${root}\$")" = 0 ] && echo 0 || echo 1)" \
+          "${scr}: after a good run that wrote ${pfx}.a_den, './lamina voids <snapdir>/${pfx}' builds its catalogue (exit ${rc})"
+    rc=$(vdrive "${scr}" "${lg}_off.log" FAKE_MODE=write VOIDS=0)
+    check_rc "$([ "${rc}" = "0" ] && [ "$(lacks "${lg}_off.log" 'lamina')" = 0 ] && echo 0 || echo 1)" \
+          "... VOIDS=0: not asked (exit ${rc})"
+    rc=$(vdrive "${scr}" "${lg}_noden.log" FAKE_MODE=ok)
+    check_rc "$([ "${rc}" = "0" ] && [ "$(lacks "${lg}_noden.log" 'lamina')" = 0 ] && echo 0 || echo 1)" \
+          "... a run that wrote no density (the earlier one's moved aside): not asked (exit ${rc})"
+    rc=$(vdrive "${scr}" "${lg}_fail.log" FAKE_MODE=fail)
+    check_rc "$([ "${rc}" = "1" ] && [ "$(lacks "${lg}_fail.log" 'lamina')" = 0 ] && echo 0 || echo 1)" \
+          "... a failed run: not asked (exit ${rc})"
+    rc=$(vdrive "${scr}" "${lg}_lfail.log" FAKE_MODE=write FAKE_LAMINA_RC=1)
+    check_rc "$([ "${rc}" = "0" ] && [ "$(has01 "${lg}_lfail.log" "WARNING: no void catalogue was written")" = 0 ] && echo 0 || echo 1)" \
+          "... ./lamina failing: a WARNING line, and the run still exits 0 (exit ${rc})"
+    mv "${MREPO}/lamina" "${MREPO}/lamina.off"
+    rc=$(vdrive "${scr}" "${lg}_none.log" FAKE_MODE=write)
+    mv "${MREPO}/lamina.off" "${MREPO}/lamina"
+    check_rc "$([ "${rc}" = "0" ] && [ "$(has01 "${lg}_none.log" "Note: no void catalogue: ./lamina is not built")" = 0 ] && echo 0 || echo 1)" \
+          "... no ./lamina built: a note says so, and the run exits 0 (exit ${rc})"
+done
+rm -f "${MREPO}/lamina"
+rm -rf "${VDATA}"
 
 echo ""
 echo "(N) the Makefile stamps BUILD_MODE, ARCH_FLAGS and EXTRA_FLAGS in the object dirs."

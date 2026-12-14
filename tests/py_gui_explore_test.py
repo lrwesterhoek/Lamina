@@ -141,11 +141,28 @@ def pure():
         est_512 = XV0.void_build_gb(512, 10.0)
     finally:
         G.available_gb = real_avail
-    check("the memory a void search asks about is the build the helper would run (void_build_gb): a 1024^3 set at 20 "
-          "cells with 29 GB free is its 2^3 average (~11 GB, not the full 86), with 2 GB free none fits (the full "
-          "86 GB is said), a 512^3 set its own", abs(est_29 - 80 * 512 ** 3 / 1e9) < 1e-6
-          and abs(est_2 - 80 * 1024 ** 3 / 1e9) < 1e-6 and abs(est_512 - 80 * 512 ** 3 / 1e9) < 1e-6
-          and XV0.void_build_gb(0, 10.0) is None, f"{est_29} {est_2} {est_512}")
+    if XV0._explore().lamina_bin() is None:
+        check("the memory a void search asks about is the build the helper would run (void_build_gb): a 1024^3 set at 20 "
+              "cells with 29 GB free is its 2^3 average (~11 GB, not the full 86), with 2 GB free none fits (the full "
+              "86 GB is said), a 512^3 set its own", abs(est_29 - 80 * 512 ** 3 / 1e9) < 1e-6
+              and abs(est_2 - 80 * 1024 ** 3 / 1e9) < 1e-6 and abs(est_512 - 80 * 512 ** 3 / 1e9) < 1e-6
+              and XV0.void_build_gb(0, 10.0) is None, f"{est_29} {est_2} {est_512}")
+    else:
+        G.available_gb = lambda: 12.0
+        try:
+            est_12 = XV0.void_build_gb(1024, 20.0)
+            G.available_gb = lambda: 40.0
+            est_40 = XV0.void_build_gb(1024, 20.0)
+        finally:
+            G.available_gb = real_avail
+        b = XV0.LAMINA_BYTES_PER_CELL
+        check("the memory a void search asks about is the build lamina voids would run (void_build_gb, 29 B a cell): a "
+              "1024^3 set at 20 cells fits whole with 40 GB free (31.1 GB), with 29 or 12 GB free its 2^3 average "
+              "(3.9 GB), with 2 GB free none fits (the full 31.1 GB is said), a 512^3 set its own",
+              b == 29.0 and abs(est_40 - b * 1024 ** 3 / 1e9) < 1e-6 and abs(est_29 - b * 512 ** 3 / 1e9) < 1e-6
+              and abs(est_12 - b * 512 ** 3 / 1e9) < 1e-6 and abs(est_2 - b * 1024 ** 3 / 1e9) < 1e-6
+              and abs(est_512 - b * 512 ** 3 / 1e9) < 1e-6 and XV0.void_build_gb(0, 10.0) is None,
+              f"{est_40} {est_29} {est_12} {est_2} {est_512}")
     check("r_v_stale / needs_build: the pipeline's own R_v test; older or unrecorded settings are stale and gated",
           st["today"] is None and all(st[n] for n in ("older", "unrecorded", "no_rv"))
           and "older settings" in st["older"] and not any("--" in str(v) for v in st.values())
@@ -848,6 +865,16 @@ def spin(qa, ms):
         time.sleep(0.01)
 
 
+def catalogue_semi(res, rows):
+    """The catalogue's semi-axes (Mpc) its eigenvalues give, by the helper's rule: 2 cells / sqrt(lambda) (the Python
+    helper), sqrt(|delta| / lambda) cells (lamina voids' half depth) or sqrt(2 |delta| / lambda) (its zero crossing)."""
+    cell = float(res["cell_mpc"])
+    ev = np.array([res["eigenvalues_cells"][k] for k in rows], dtype=float)
+    d = np.abs(np.asarray(res["delta"], float)[rows])[:, None]
+    rule = res.get("size_rule", "curvature")
+    return 2 * cell / np.sqrt(ev) if rule == "curvature" else cell * np.sqrt((2 if rule == "zero_crossing" else 1) * d / ev)
+
+
 def wait_for(qa, cond, limit):
     end = time.time() + limit
     while time.time() < end:
@@ -1002,7 +1029,7 @@ def gui():
         check("3. a sigma in Mpc: its own cache key, the helper finds the voids at that sigma under its own namespace",
               ok and key[-1] == 6.0 and "error" not in r6 and abs(r6.get("sigma_mpc", 0) - 6.0) < 1e-6
               and r6.get("namespace") != r0.get("namespace") and r0.get("sigma_asked_mpc") == 0.0
-              and any((TMP / "void cache").glob("*s6_*")), f"{key} {str(r6.get('error', ''))[:200]} "
+              and any((TMP / "void cache").rglob("*_s6*")), f"{key} {str(r6.get('error', ''))[:200]} "
               f"{r6.get('namespace')} {r0.get('namespace')}")
         st = x.state()
         check("3. the voids tick, R_eff and sigma are remembered", st.get("voids") is True and st.get("void_reff") is True
@@ -1315,9 +1342,10 @@ def voids_ellipsoids_gui():
         dr = G.drawn_ellipsoids(res)
         rows = [int(k) for k in np.nonzero(res["_shown"])[0]]
         ev = np.array([v for v in res["eigenvalues_cells"]], dtype=float)[rows]
-        check("15. the helper passes the Hessian's eigenvalues in the semi-axes' order: 2 cells / sqrt(lambda) is the "
-              "catalogue's semi-axes, so the drawn ones are those times sqrt(|delta|/2); every shown void has one",
-              np.allclose(2 * float(res["cell_mpc"]) / np.sqrt(ev), res["_semi"][rows], rtol=1e-4)
+        check("15. the helper passes the Hessian's eigenvalues in the semi-axes' order: the catalogue's semi-axes are "
+              "2 cells / sqrt(lambda) (the Python helper) or the drawn ones, sqrt(|delta| / lambda) cells (lamina "
+              "voids); every shown void has one",
+              np.allclose(catalogue_semi(res, rows), res["_semi"][rows], rtol=1e-4)
               and bool((ev > 0).all()) and bool(dr["ok"][rows].all()) and np.allclose(res["_r_ell"], dr["r"], equal_nan=True))
         k0 = max(rows, key=lambda k: dr["r"][k])
         cen = res["_centres"][k0]
@@ -1634,6 +1662,86 @@ def voids_ellipsoids_gui():
         XV.SEARCH_ASK_S = real_ask
         rs.dtfe_processes = real_procs
         os.environ.pop("DTFE_FREE_GB", None)
+        x.shutdown()
+
+
+def lamina_extrema_gui():
+    """16. lamina voids (when built) draws the shown field's own extrema with the density voids: the velocity
+    divergence's maxima as crosses on its map, the single-stream regions as dotted circles on the stream count's,
+    none on the density's; the note under the row names them."""
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError as e:
+        print(f"SKIP (field extrema): PySide6 is not importable ({e})")
+        return
+    import explore as E
+    import runspec as rs
+    if E.lamina_bin() is None:
+        print("SKIP (field extrema): ./lamina is not built (make lamina)")
+        return
+    print("field extrema (lamina voids)")
+    qa = QApplication.instance() or QApplication([])
+    data = TMP / "data_extrema"
+    d = make_snapdir(data, 99, 0.0, 11)
+    ii = np.indices((N, N, N))
+    div = np.zeros((N, N, N), np.float32)
+    streams = np.full((N, N, N), 3.0, np.float32)
+    for c in ((16, 16, 32), (46, 20, 30), (20, 48, 34)):           # outflow at three void centres, single-stream
+        r2 = sum((((ii[k] - c[k] + N // 2) % N) - N // 2) ** 2 for k in range(3))
+        div += 50.0 * np.exp(-0.5 * r2 / 6.0 ** 2)
+        streams[r2 < 8 ** 2] = 1.0
+    div.tofile(str(d / "ps_output.a_velDiv"))
+    streams.tofile(str(d / "ps_output.a_streams"))
+    E.VOID_CACHE_DIR = TMP / "void cache extrema"
+    view = E.ExploreView()
+    x = E.ExploreControls(view, lambda: str(data), lambda: [])
+    view.resize(900, 800)
+    view.show()
+    real_procs = rs.dtfe_processes
+    rs.dtfe_processes = lambda max_age=2.0: {"runs": [], "servers": []}
+    try:
+        x.refresh_outputs()
+        wait_for(qa, lambda: not x._busy and x._plane is not None, 30)
+        x.voids.setChecked(True)
+        ok = wait_for(qa, lambda: x._void_proc is None and bool(x._void_cache), 180)
+        res = next(iter(x._void_cache.values()), {})
+        ex = res.get("extrema") or {}
+        check("16. lamina voids' catalogue carries the fields' extrema: the divergence's three maxima, the three "
+              "single-stream regions (radius about 8 cells)", ok and "error" not in res and res.get("rules") == "lamina"
+              and len(ex.get("velocity_divergence_maxima", {}).get("centres_mpc", [])) == 3
+              and len(ex.get("single_stream_regions", {}).get("centres_mpc", [])) == 3, f"{str(res)[:300]}")
+        axis = x.axis.currentIndex()
+        cell = BOX / N
+        x.index.setValue(int(round(32 if axis == 2 else 16)))
+        wait_for(qa, lambda: not x._busy, 30)
+        c = view.canvas
+        check("16. on the density's map: its voids, no extrema", not c.extrema and bool(c.circles or c.marks),
+              f"{c.extrema}")
+        x.field.setCurrentIndex(x.field.findData("divergence"))
+        ok = wait_for(qa, lambda: not x._busy and (x._req or {}).get("field") == "divergence", 30)
+        x._voids_redraw()
+        pts = (c.extrema or {}).get("points") or []
+        check("16. on the velocity divergence's map: its maxima near the slice as crosses, the note says so",
+              ok and len(pts) >= 1 and "maxima of the smoothed velocity divergence" in x.void_note.text(),
+              f"{c.extrema} {x.void_note.text()!r}")
+        x.field.setCurrentIndex(x.field.findData("streams"))
+        ok = wait_for(qa, lambda: not x._busy and (x._req or {}).get("field") == "streams", 30)
+        x._voids_redraw()
+        reg = (c.extrema or {}).get("regions") or []
+        r_px = max((rx for _x, _y, rx, _ry, _k in reg), default=0.0)
+        check("16. on the stream count's map: the single-stream regions where they cut the slice, dotted circles of "
+              "their ball (a few cells across)", ok and len(reg) >= 1 and r_px > 0
+              and "single-stream regions" in x.void_note.text(), f"{reg} {x.void_note.text()!r}")
+        img = c.grab().toImage()
+        check("16. ... drawn (the canvas paints them)", not img.isNull())
+        x.voids.setChecked(False)
+        qa.processEvents()
+        x._voids_redraw()
+        check("16. voids off: no extrema", not c.extrema, f"{c.extrema}")
+    finally:
+        rs.dtfe_processes = real_procs
+        x.stop_void_search()
+        view.close()
         x.shutdown()
 
 
@@ -1976,7 +2084,8 @@ def view3d_gui():
               "semi-axes; remembered",
               sorted(drawn) == rows_e and bool(dr["ok"][rows_e].all()) and set(rows) <= set(rows_e) | set(rows)
               and np.allclose(dr["semi"][rows_e], float(res["cell_mpc"]) * np.sqrt(dl_e[:, None] / ev_e))
-              and np.allclose(dr["semi"][rows], semi * np.sqrt(np.abs(np.asarray(res["delta"], float)[rows]))[:, None] / 2)
+              and np.allclose(dr["semi"][rows], semi if res.get("size_rule") == "half_depth" else
+                              semi * np.sqrt(np.abs(np.asarray(res["delta"], float)[rows]))[:, None] / 2)
               and all(np.allclose(drawn[k][2], u[j]) and np.allclose(drawn[k][3], w[j]) for j, k in enumerate(rows_e))
               and v3.voids["labels"][0].startswith(f"void {rows_e[0]} · a, b, c = ")
               and x.state().get("void_as") == "ellipsoid", f"{sorted(drawn)} {rows_e}")
@@ -7307,6 +7416,7 @@ def main():
         volume_gl_parity()
         gui()
         voids_ellipsoids_gui()
+        lamina_extrema_gui()
         view3d_gui()
         planes3d_inside()
         view3d_volume_gui()

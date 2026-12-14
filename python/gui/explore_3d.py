@@ -801,7 +801,7 @@ class View3D(QWidget):
             if M is None:
                 continue
             cuts = V.plane_cuts(v["centres"], M, v["box"], a, pl["pos"], pl["lo2"], pl["hi2"], img.width(),
-                                img.height())
+                                img.height(), v.get("periodic", True))
             screens = V.cut_images(T9, cuts) if self.cam.perspective and T9 is not None else [None] * len(cuts)
             for (x, y, L, k), scr in zip(cuts, screens):
                 out.append(((x, y, L, int(v["rows"][k])), dashed, scr))   # k: the row of the arrays; the catalogue's
@@ -2134,8 +2134,10 @@ class View3DMixin:
         if self.void_reff.isChecked():
             r_eff = res["_r_v" if self._3d_ellipsoids() else "_r_eff"][rows]
         box = float(res["box_mpc"])
+        periodic = bool(res.get("periodic", True))
         if self._3d_close is not None:
-            centres = V.nearest_images(centres, self._3d_close["centre"], box)
+            if periodic:
+                centres = V.nearest_images(centres, self._3d_close["centre"], box)
             keep = V.in_window(centres, reach, self._3d_res["lo"], self._3d_res["hi"])
             rows, centres, M, reach = rows[keep], centres[keep], M[keep], reach[keep]
             labels = [t for t, k in zip(labels, keep) if k]
@@ -2143,7 +2145,7 @@ class View3DMixin:
         v3.selected = self._3d_selected()
         v3.focus = self._3d_close is not None
         v3.set_voids({"centres": centres, "M": M, "reach": reach, "rows": rows, "labels": labels, "r_eff": r_eff,
-                      "box": box})
+                      "box": box, "periodic": periodic})
         self._3d_buttons()
 
     def _3d_ellipsoids(self) -> bool:

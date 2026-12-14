@@ -44,6 +44,8 @@ from explore_voids import VoidsMixin  # noqa: E402
 from explore_zoom import ExactZoomWorker, ZoomMixin, load_exact_planes  # noqa: E402,F401
 
 VOID_TOOL = rs.REPO_ROOT / "python" / "tools" / "void_outlines.py"     # the voids of one snapshot, as JSON
+LAMINA_BIN = rs.REPO_ROOT / "lamina"    # the compiled void finder ('make lamina'): the voids of any output; when it is
+                                        # not built, the Python helper above (snapshot grids only)
 VOID_CACHE_DIR = None        # the helper's catalogue cache: None = the pipeline's own (config.CACHE_DIR); tests pin a temp one
 VOID_TIP = ("Draw the voids on the map and in the 3D view as their ellipsoids, or as spheres of R_v. How they are "
             "found: the analysis pipeline smooths the density in 3D (its production smoothing, or σ beside), takes "
@@ -447,6 +449,12 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 ZOOM_MEMO_BYTES = 1.5e9
 _REQ_LINE = re.compile(r"\[request (\d+)/(\d+)\] partition \d+(?:: (in memory|loading from the cache|building its cell index)| done)")
 _REQ_DONE = re.compile(r"\[request done\] (\d+) points, (\d+) of (\d+) partitions, (\d+) loaded from the cache in ([\d.]+) s")
+
+
+def lamina_bin():
+    """The compiled void finder (LAMINA_BIN) when it is built, else None."""
+    p = Path(LAMINA_BIN)
+    return p if p.is_file() and os.access(p, os.X_OK) else None
 
 
 def _void_tool():

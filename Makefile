@@ -1,4 +1,5 @@
-# Makefile for DTFE and PS-DTFE on macOS and Linux (x86_64, arm64). Targets: DTFE, PS-DTFE, library, clean, check.
+# Makefile for DTFE and PS-DTFE on macOS and Linux (x86_64, arm64). Targets: DTFE, PS-DTFE, library, lamina, clean,
+# check.
 # Override paths and flags on the command line (GSL_PATH_OVERRIDE=, BOOST_PATH_OVERRIDE=, CC_OVERRIDE=,
 # EXTRA_FLAGS=, BUILD_MODE=debug); see docs/building.md for the build options and dependencies.
 
@@ -564,8 +565,31 @@ library-build: set_directories set_directories_2 copy_headers $(LIBRARY_OBJS) $(
 	$(CC) $(COMPILE_FLAGS) -shared $(LIBRARY_OBJS) $(DTFE_GPU_L_OBJS) $(DTFE_LIB) $(GPU_LIBS) $(STD_TBB_LIBS) -o $(LIB_DIR)/libDTFE$(SHARED_EXT)
 
 
+############################# lamina: voids and each field's extrema of any output (src/analysis) ######################
+# C++20, separate from the DTFE objects. -ffp-contract=off with every compiler: the smoothing and the sums keep
+# numpy/scipy's own rounding, so 'lamina voids --python' rebuilds the Python pipeline's catalogues.
+LAMINA_OBJ_DIR = ./o_lamina
+LAMINA_NAMES = lamina_main voids extrema spectral catalogue_io grid_input json_impl
+LAMINA_OBJS = $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(LAMINA_NAMES)))
+LAMINA_OPENMP = $(if $(filter macos,$(PLATFORM)),-fopenmp=libomp,-fopenmp)
+LAMINA_FLAGS = $(if $(filter debug,$(BUILD_MODE)),-O0 -g3,-O3 -DNDEBUG) -std=c++20 $(LAMINA_OPENMP) -ffp-contract=off \
+               -Wall -Wno-sign-compare -MMD -MP $(ARCH_FLAGS) $(DEBUG_FLAGS) $(EXTRA_FLAGS) $(MACOS_ISYSROOT)
+LAMINA_LIBS = $(LIBRARIES) -lhdf5 -lboost_program_options -lfftw3f_threads -lfftw3f -lfftw3_threads -lfftw3 -lgsl -lgslcblas -lm
+
+# (the binary is ./lamina, so the target is the file itself, not a phony name beside it)
+lamina$(EXE_EXT): $(LAMINA_OBJS)
+	$(CC) $(LAMINA_FLAGS) $(LAMINA_OBJS) $(LAMINA_LIBS) -o $@
+
+$(LAMINA_OBJ_DIR)/%$(OBJ_EXT): $(SRC)/analysis/%.cc Makefile | $(LAMINA_OBJ_DIR)
+	$(CC) $(LAMINA_FLAGS) $(INCLUDES) -c $< -o $@
+
+$(LAMINA_OBJ_DIR):
+	@mkdir -p $@
+
+-include $(wildcard $(LAMINA_OBJ_DIR)/*.d)
+
 clean:
-	$(RM_RF) $(BIN_DIR)/DTFE$(EXE_EXT) $(BIN_DIR)/PS-DTFE$(EXE_EXT) $(BIN_DIR)/DTFE-double$(EXE_EXT) $(BIN_DIR)/PS-DTFE-double$(EXE_EXT) $(BIN_DIR)/DTFE-2d*$(EXE_EXT) $(BIN_DIR)/PS-DTFE-2d*$(EXE_EXT) ./o_2d*/*$(OBJ_EXT) ./o_ps_2d*/*$(OBJ_EXT) ./o_2d*/*.d ./o_ps_2d*/*.d ./o/*$(OBJ_EXT) ./o_ps/*$(OBJ_EXT) ./o/*.d ./o_ps/*.d ./o_d/*$(OBJ_EXT) ./o_ps_d/*$(OBJ_EXT) ./o_d/*.d ./o_ps_d/*.d $(LIB_DIR)/*DTFE$(SHARED_EXT)
+	$(RM_RF) $(BIN_DIR)/DTFE$(EXE_EXT) $(BIN_DIR)/PS-DTFE$(EXE_EXT) $(BIN_DIR)/DTFE-double$(EXE_EXT) $(BIN_DIR)/PS-DTFE-double$(EXE_EXT) $(BIN_DIR)/DTFE-2d*$(EXE_EXT) $(BIN_DIR)/PS-DTFE-2d*$(EXE_EXT) ./o_2d*/*$(OBJ_EXT) ./o_ps_2d*/*$(OBJ_EXT) ./o_2d*/*.d ./o_ps_2d*/*.d ./o/*$(OBJ_EXT) ./o_ps/*$(OBJ_EXT) ./o/*.d ./o_ps/*.d ./o_d/*$(OBJ_EXT) ./o_ps_d/*$(OBJ_EXT) ./o_d/*.d ./o_ps_d/*.d $(LIB_DIR)/*DTFE$(SHARED_EXT) $(BIN_DIR)/lamina$(EXE_EXT) $(LAMINA_OBJ_DIR)/*$(OBJ_EXT) $(LAMINA_OBJ_DIR)/*.d
 
 # ---- make check: a quick test of the built 3D pair, ./DTFE and ./PS-DTFE, with no simulation data. It builds nothing
 # (a plain 'make DTFE' could change the build mode and wipe a METAL=1 build). Runs tests/run_tests.py,

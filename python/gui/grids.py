@@ -1848,20 +1848,23 @@ def ellipsoid_sample(res: dict) -> np.ndarray:
     delta = np.array([np.nan if v is None else v for v in res["delta"]], dtype=np.float64)
     c = np.asarray(res["centres_mpc"], dtype=np.float64).reshape(-1, 3)
     box = float(res["box_mpc"])
+    periodic = bool(res.get("periodic", True))              # a zoom's region (lamina voids): no wrap
     out = np.zeros(n, dtype=bool)
     if cand.size:
         from scipy.spatial import cKDTree
-        tree = cKDTree(c[cand] % box, boxsize=box)          # every candidate's minimum, periodic
+        wrap = (lambda x: x % box) if periodic else (lambda x: x)
+        tree = cKDTree(wrap(c[cand]), boxsize=box if periodic else None)    # every candidate's minimum
         inside = np.zeros(n, dtype=bool)                    # a minimum inside a kept, deeper one's ellipsoid
         for k in cand[np.argsort(delta[cand], kind="stable")]:
             if inside[k]:
                 continue
             out[k] = True                                   # kept: the minima inside its ellipsoid are left out
-            near = cand[np.asarray(tree.query_ball_point(c[k] % box, float(np.nanmax(d["semi"][k]))), dtype=np.int64)]
+            near = cand[np.asarray(tree.query_ball_point(wrap(c[k]), float(np.nanmax(d["semi"][k]))), dtype=np.int64)]
             near = near[near != k]
             if near.size:
                 dx = c[near] - c[k]
-                dx -= box * np.round(dx / box)
+                if periodic:
+                    dx -= box * np.round(dx / box)
                 u = np.linalg.solve(d["M"][k], dx.T).T          # u = M^-1 (x - centre): inside where |u| < 1
                 inside[near[np.einsum("ki,ki->k", u, u) < 1.0]] = True
     res["_ell_sample"] = out

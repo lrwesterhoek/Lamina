@@ -77,6 +77,8 @@ PS_STREAM_AVERAGE="${PS_STREAM_AVERAGE:-1}"  # 0 = '--ps-no-stream-average': a f
 COARSE_GRIDS="${COARSE_GRIDS:-1}"    # 1 (default) = after a run of a grid of 512^3 or more, write its grids' coarse copies
                            # (python/tools/coarse_grids.py: <snapdir>/coarse512/, coarse256/, about 14% more disk) for
                            # the launcher's Explore to show at once; 0 = not
+VOIDS="${VOIDS:-1}"        # 1 (default) = after a run that wrote the density, its void catalogue beside the grids
+                           # ('./lamina voids', when built: <prefix>.voids.h5, config.sh void_catalogue); 0 = not
 TESSELLATION_CACHE="${TESSELLATION_CACHE:-}"  # directory for the reusable on-disk tessellation (--tessellation-cache):
                            # re-running a snapshot with another grid, field set or point set skips the triangulation
                            # and the vertex-density pass. A LOCAL, non-synced dir.
@@ -114,7 +116,7 @@ driver_help_version "${BASH_SOURCE[0]}" "${1:-}"   # -h / --help print the heade
 
 DRY_RUN="${DRY_RUN:-0}"          # 1 = print the commands and paths, run nothing
 # every switch 1 or 0 (config.sh knob_bool: 0, false, no, off are off, any other value on)
-knob_bool DRY_RUN AUTO_TUNE_REPORT PTS_VEL_GRAD DTFE_RESUME PS_VERTEX_MASS PS_CAUSTICS PS_CAUSTIC_CUSPS PS_MASS_FLUX PS_STREAM_AVERAGE COARSE_GRIDS \
+knob_bool DRY_RUN AUTO_TUNE_REPORT PTS_VEL_GRAD DTFE_RESUME PS_VERTEX_MASS PS_CAUSTICS PS_CAUSTIC_CUSPS PS_MASS_FLUX PS_STREAM_AVERAGE COARSE_GRIDS VOIDS \
           DTFE_EXACT_AVERAGE FACE_GRADIENT PARALLEL_TRIANGULATION
 own_option() {   # <letter>: this driver's own options; -d, -s, -h and the data checks are config.sh driver_options'
     case "$1" in
@@ -395,6 +397,7 @@ for i in "${SNAPSHOTS[@]}"; do
         "$(h5py_python)" "${REPO_ROOT}/python/tools/coarse_grids.py" "${output_root}" \
             || echo "  WARNING: the coarse copies were not written (python/tools/coarse_grids.py '${output_root}' retries)"
     fi
+    [ "${rc}" -eq 0 ] && void_catalogue "${output_root}"
 
     # peak memory (config.sh peak_memory_text; absent without TIME_WRAP) and the auto-tuner's budget
     peak_gb="$(peak_memory_text "${run_log}")"

@@ -44,6 +44,8 @@ stage_build() {
     make DTFE PS-DTFE DIM=2 ARCH_FLAGS="$ARCH" -j"$JOBS"
     ./DTFE --version; ./PS-DTFE --version; ./DTFE-double --version; ./PS-DTFE-double --version
     ./DTFE-2d --version; ./PS-DTFE-2d --version
+    step "build: lamina (voids and extrema of any output)"
+    make lamina ARCH_FLAGS="$ARCH" -j"$JOBS"
 }
 
 # the suites that run the programs (also the double pass, but for face_sweep_check and interlacing_check: they
@@ -154,6 +156,7 @@ stage_core() {
     step "skip / fail contract of run_tests.py and ps_double_check.sh"; tests/run_tests_check.sh --no-build
     # the void analyses, one suite each (synthetic; the data-backed parts skip without simulation data)
     step "void catalogue: R_v definitions, cache identity, gate"; MPLBACKEND=Agg "$PY" tests/py_void_core_test.py
+    step "lamina voids: --python == the Python catalogue, the default rules, --json"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_voids_test.py
     step "void profiles across z + HSW fits";   MPLBACKEND=Agg "$PY" tests/py_profiles_test.py
     step "size function theory, cross-box shapes"; MPLBACKEND=Agg "$PY" tests/py_population_test.py
     step "void environment + caustic control";  MPLBACKEND=Agg "$PY" tests/py_environment_test.py
