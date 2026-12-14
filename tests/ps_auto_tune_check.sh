@@ -886,7 +886,8 @@ else
     run_u p --per-tet-gradient
     u_prec=single
     if precision_double; then u_prec=double; fi
-    r="$("${PY}" - "${TMP}" "${u_prec}" <<'PYEOF'
+    # the script goes to a file first: macOS's bash 3.2 misparses this here-document inside $( )
+    cat > "${TMP}/at_u_read.py" <<'PYEOF'
 import re, sys
 def read(tag):  # the log, its report line and its AUTO-TUNE line ("" where missing)
     try:
@@ -922,7 +923,7 @@ except Exception as x:  # a missing report or debug line
     out.append(f"0|U not read from the plans ({type(x).__name__}: {x})")
 print("\n".join(out))
 PYEOF
-)"
+    r="$("${PY}" "${TMP}/at_u_read.py" "${TMP}" "${u_prec}")"
     [ -n "${r}" ] || r="0|U not read from the plans (no output)"
     while IFS= read -r u_line; do
         check_ok "${u_line#*|}" "${u_line%%|*}"

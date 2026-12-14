@@ -406,13 +406,20 @@ def modes(data: Path):
     hv = psi_at(hq)[:, rest]
     huse = hok & (1.0 + hlam > 0.5) & (np.linalg.norm(hv, axis=1) > 0.3 * rms)
     hang = angle(hd, hv)
+    # the heads follow the grid they are drawn from; against the exact velocity only where that grid is (matplotlib
+    # before 3.10 integrates in longer steps, so its lines reach more of the cells where the CIC grid is off)
+    hown = F.flow_grid(o).sample(lift(np.array([h[:2] for h in res["heads"]])))[:, rest]
+    hang_own, hgrid_off = angle(hd, hown), np.mean(angle(hown, hv)[huse] > 90)
     print(f"      streamline arrowheads: {len(hd)} for {len(res['lines'])} lines, none without a direction: "
-          f"{int(np.sum(np.hypot(hd[:, 0], hd[:, 1]) > 0))}; vs the exact velocity {np.median(hang[huse]):.1f} deg "
-          f"median, {int(np.sum(hang[huse] > 90))} of {int(huse.sum())} against it")
+          f"{int(np.sum(np.hypot(hd[:, 0], hd[:, 1]) > 0))}; along the grid's own velocity {np.median(hang_own):.1f} "
+          f"deg median; vs the exact velocity {np.median(hang[huse]):.1f} deg median, {int(np.sum(hang[huse] > 90))} "
+          f"of {int(huse.sum())} against it, where the grid itself is against it {100 * hgrid_off:.1f}%")
     check("streamlines: an arrowhead on every line, each with a direction (none dropped from the map), along the "
           "flow", len(hd) == len(res["lines"]) and np.all(np.hypot(hd[:, 0], hd[:, 1]) > 0)
-          and len(F.head_fractions(res["heads"], *win)) == len(res["lines"]) and np.median(hang[huse]) < 10.0
-          and np.mean(hang[huse] > 90) < 0.05, f"{len(hd)} {len(res['lines'])} {np.median(hang[huse]):.1f}")
+          and len(F.head_fractions(res["heads"], *win)) == len(res["lines"]) and np.median(hang_own) < 5.0
+          and np.median(hang[huse]) < 10.0 and np.mean(hang[huse] > 90) <= hgrid_off + 0.02,
+          f"{len(hd)} {len(res['lines'])} {np.median(hang_own):.1f} {np.median(hang[huse]):.1f} "
+          f"{np.mean(hang[huse] > 90):.3f} {hgrid_off:.3f}")
 
 
 def reads(data: Path):
@@ -538,7 +545,8 @@ def gui(data: Path):
         import matplotlib.pyplot as plt
         from matplotlib.collections import LineCollection
         figs, orig = [], plt.close
-        plt.close = lambda fig=None: figs.append(fig)
+        # (matplotlib before 3.8 also calls close("all") when it first picks its backend: not a figure)
+        plt.close = lambda fig=None: figs.append(fig) if fig is not None and not isinstance(fig, str) else None
         try:
             written = x.save_png(png)
         finally:

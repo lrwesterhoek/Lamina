@@ -180,8 +180,8 @@ static size_t const PS_NOT_IN_WINDOW = size_t(-1);
 #include "../../third_party/r3d/r3d.h"
 #include "exact_sweep.h"
 #include "exact_proj.h"
-#include "ps_cpu_profile.h"
 #endif
+#include "ps_cpu_profile.h"   // DTFE_CPU_PROFILE: the deposit loop's counters, in every dimension
 
 #include "tessellation_cache.h"
 

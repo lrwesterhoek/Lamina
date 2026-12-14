@@ -960,13 +960,18 @@ inline std::shared_ptr<WindowLoad const> windowLoaded(DT const &dt)
         if ( it == windowLoadTable().end() ) return w;
         w = it->second;
     }
-    if ( w->nVertices != size_t( dt.number_of_vertices() ) or w->nCellsLoaded != size_t( dt.tds().number_of_cells() ) )
+#if NO_DIM == 3
+    size_t const nCells = size_t( dt.tds().number_of_cells() );
+#else
+    size_t const nCells = size_t( dt.tds().number_of_faces() );   // 2D: the cells are faces (no window load is made there)
+#endif
+    if ( w->nVertices != size_t( dt.number_of_vertices() ) or w->nCellsLoaded != nCells )
         return std::shared_ptr<WindowLoad const>();
     return w;
 }
 
 // Whether this partition's load may be the window load: a CPU --grid-window deposit whose loop keeps the window's cells
-// (the kept list: no mass audit, halo release, cusp stencil, nor the early cull or the list switched off), not the
+// (the kept list: no mass audit, halo release or cusp stencil), not the
 // server, not on the GPU (the caller rules out point evaluation and the composite server's own loads).
 inline bool windowLoadWanted(User_options const &o)
 {

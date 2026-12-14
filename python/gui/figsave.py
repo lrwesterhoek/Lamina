@@ -309,7 +309,31 @@ def savefig(fig, path, opts: dict, dpi: float, fmt: str = "png") -> None:
     breaks for this size (settle_wraps), then savefig with save_kwargs."""
     check_pixels(*fig.get_size_inches(), dpi)
     settle_wraps(fig, dpi)
-    fig.savefig(path, **save_kwargs(opts, dpi, fmt))
+    kw = save_kwargs(opts, dpi, fmt)
+    box = crop_box(fig, opts, dpi)
+    if box is not None:
+        kw.pop("pad_inches", None)
+        kw["bbox_inches"] = box
+    fig.savefig(path, **kw)
+
+
+def crop_box(fig, opts: dict, dpi: float):
+    """For a figure fit_width sized: the tight crop with its padding, widened about its centre to exactly the width
+    asked (the layout can leave it a few pixels short), in inches; None otherwise."""
+    target = getattr(fig, "_figsave_width", None)
+    if target is None or opts["margins"] not in ("tight", "pad"):
+        return None
+    from matplotlib.transforms import Bbox
+    pad = 0.1 if opts["margins"] == "tight" else float(opts["pad"])
+    own = fig.dpi
+    fig.set_dpi(dpi)
+    try:
+        bb = fig.get_tightbbox(fig.canvas.get_renderer()).padded(pad)
+    finally:
+        fig.set_dpi(own)
+    width = max(bb.width, target) + 1e-3 / float(dpi)  # int(w dpi) must not round a whole pixel down
+    x0 = 0.5 * (bb.x0 + bb.x1 - width)
+    return Bbox.from_bounds(x0, bb.y0, width, bb.height)
 
 
 class TooLarge(ValueError):
@@ -351,19 +375,37 @@ def fit_width(fig, opts: dict, dpi: float, relayout=None) -> None:
     pad = 0.1 if opts["margins"] == "tight" else float(opts["pad"])
     own = fig.dpi
     fig.set_dpi(dpi)                                # the text's extent at the dpi it is saved at (hinting differs)
+    fig._figsave_width = target                     # savefig widens the crop to exactly this (crop_box)
     try:
-        for _ in range(6):
+        last = None                                 # the previous round's (figure width, cropped width)
+        rounds = []                                 # (cropped width, figure size) of every round
+        for _ in range(8):
             check_pixels(*fig.get_size_inches(), dpi)   # every renderer below allocates the whole figure
             if relayout is not None:
                 relayout()
             settle_wraps(fig, dpi)                  # measure the title as it will be drawn at this size
             bb = fig.get_tightbbox(fig.canvas.get_renderer())
             have = bb.width + 2 * pad
+            W, H = fig.get_size_inches()
+            rounds.append((have, (W, H)))
             if abs(have - target) * dpi < 0.5:
                 break
-            W, H = fig.get_size_inches()
-            f = max(0.1, (W + target - have) / W)
+            # the cropped width grows slower than the figure (the text keeps its size): the slope of the last two
+            # rounds, 1 in the first
+            slope = 1.0
+            if last is not None and abs(W - last[0]) > 1e-9:
+                s = (have - last[1]) / (W - last[0])
+                if 0.1 <= s <= 2.0:
+                    slope = s
+            last = (W, have)
+            f = max(0.1, (W + (target - have) / slope) / W)
             fig.set_size_inches(W * f, H * f)
+        else:
+            # not within half a pixel (the layout can jump: a tick label more or less): the round whose crop is the
+            # widest not over the target, which savefig then widens to it; none under it, the narrowest
+            under = [r for r in rounds if r[0] <= target + 0.5 / dpi]
+            have, size = max(under) if under else min(rounds)
+            fig.set_size_inches(*size)
         check_pixels(*fig.get_size_inches(), dpi)
         if relayout is not None:
             relayout()
