@@ -110,7 +110,7 @@ struct PSBlockClaim
     }
 };
 
-// THE KEPT LIST of a CPU --grid-window deposit (DTFE_KEPT_LIST, default on; psKeptListWanted says when): the bound walk
+// THE KEPT LIST of a CPU --grid-window deposit (psKeptListWanted says when): the bound walk
 // (psFxBoundWalk), which visits every finite cell anyway, keeps the cells that pass the deposit loop's own filter with its
 // early window cull (psEarlyWindowOut) -- the only cells the loop deposits from -- in block order, and computes the vertex
 // degrees of exactly those cells (--ps-vertex-mass: lazily, psLazyDegrees, instead of the full single-threaded degree pass
@@ -487,52 +487,19 @@ static inline void psMarkFlipped(PSPassCtx const &passCtx, PSCellGeometry const 
 }
 
 #if NO_DIM==3
-// psMarkFlipped for a folded tetrahedron the exact deposit has clipped (DTFE_FLIP_NEAR, the default): only the cells near
-// its pieces ('pieces': their raw indices, triples, not empty), i.e. per column the z range of the pieces of the 3x3
+// psMarkFlipped for a folded tetrahedron the exact deposit has clipped: only the cells near its pieces ('pieces': per
+// piece its raw indices and its solid flag, not empty), i.e. per column the z range of the pieces of the 3x3
 // columns around it, widened by a cell. A cell the tet overlaps with positive volume holds a piece itself or, a graze
 // below r3d's resolution, borders one, so these are the full walk's flags. False, marking nothing, when the hull has
 // more than 2^16 columns (the caller walks them all).
 static inline bool psMarkFlippedNear(PSPassCtx const &passCtx, PSCellGeometry const &geo, std::vector<unsigned char> &flags,
                                      long const xLo, long const xHi, bool const shared, std::vector<int> const &pieces,
-                                     int const stride, std::vector<int> &zRange)
+                                     std::vector<int> &zRange)
 {
     PSFlipCells const F = psFlipCellsSetup( passCtx, geo );
     if ( !F.live ) return true;
     long const nx = long(F.lHi[0]) - F.lLo[0], ny = long(F.lHi[1]) - F.lLo[1];
     if ( nx * ny > ( 1L << 16 ) ) return false;
-    if ( stride == 3 )
-    {
-        // (DTFE_FLIP_TABLE=0: the cell-by-cell form, psFlipCell per cell)
-        zRange.resize( size_t(2 * nx * ny) );   // per column: [lo, hi) of the cells to test; lo >= hi: none
-        for (long c = 0; c < nx * ny; ++c) { zRange[size_t(2*c)] = INT_MAX; zRange[size_t(2*c+1)] = INT_MIN; }
-        for (size_t p = 0; p + 2 < pieces.size(); p += 3)
-        {
-            // (a piece just beyond the hull's columns -- the clip's float span against this double one -- still widens
-            // the columns inside)
-            long const i = long(pieces[p]) - F.lLo[0], j = long(pieces[p+1]) - F.lLo[1];
-            int const zLo = pieces[p+2] - 1, zHi = pieces[p+2] + 2;
-            for (long a = std::max( 0L, i - 1 ); a <= std::min( nx - 1, i + 1 ); ++a)
-                for (long b = std::max( 0L, j - 1 ); b <= std::min( ny - 1, j + 1 ); ++b)
-                {
-                    int &lo = zRange[size_t(2*(a*ny + b))], &hi = zRange[size_t(2*(a*ny + b) + 1)];
-                    if ( zLo < lo ) lo = zLo;
-                    if ( zHi > hi ) hi = zHi;
-                }
-        }
-        TetBoxSAT const sat(F.v, F.half);
-        int raw[3];
-        for (long a = 0; a < nx; ++a)
-            for (long b = 0; b < ny; ++b)
-            {
-                int const lo = std::max( zRange[size_t(2*(a*ny + b))], F.lLo[2] );
-                int const hi = std::min( zRange[size_t(2*(a*ny + b) + 1)], F.lHi[2] );
-                raw[0] = int(F.lLo[0] + a);
-                raw[1] = int(F.lLo[1] + b);
-                for (raw[2] = lo; raw[2] < hi; ++raw[2])
-                    psFlipCell( passCtx, F, sat, geo.eulerPos, raw, flags, xLo, xHi, shared );
-            }
-        return true;
-    }
     // The same cells and tests as psFlipCell cell by cell, in tables: (1) each column's own pieces' z range, over the hull's
     // columns and a ring of one around them (a piece just beyond the hull's columns -- the clip's float span against this
     // double one -- still widens the columns inside; one further out widens none); (2) per hull column the range over the

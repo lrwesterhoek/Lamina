@@ -368,12 +368,12 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
                       PSCpuProfile::now() - profT0, nT, noTotalCells, n, windowMode ? " (in the window)" : "",
                       passCtx.cellOrd ? " (window load: the cells within reach)" : "" );
     }
-    // DTFE_DEBUG_FX_BOUNDS: the walk's 13 sums exactly (hex), with its team and blocks, one line per walk: the same
+    // DTFE_TEST_FX_BOUNDS: the walk's 13 sums exactly (hex), with its team and blocks, one line per walk: the same
     // sums at every thread count (tests/ps_fixed_moments_check.sh F6)
-    if ( Env::flag( "DTFE_DEBUG_FX_BOUNDS" ) )
+    if ( Env::flag( "DTFE_TEST_FX_BOUNDS" ) )
     {
         std::ostringstream line;
-        line << "DTFE_DEBUG_FX_BOUNDS: bound walk on " << nT << " thread(s), " << claim.blockStart.size()
+        line << "DTFE_TEST_FX_BOUNDS: bound walk on " << nT << " thread(s), " << claim.blockStart.size()
              << " blocks; sums";
         char word[48];
         for (int g = 0; g < PS_FX_CPU_N; ++g)

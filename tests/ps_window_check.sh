@@ -48,7 +48,7 @@ for mode in sampled exact; do
         run "$TMP/${mode}_winhrgpu" "$PS_BIN" "$SNAP" "$TMP/${mode}_winhrgpu" --grid $G "${BASE[@]}" "${EXTRA[@]}" --ps-halo-release 2 "${WA[@]}" --gpu
         # --ps-vertex-mass on the GPU computes the vertex degrees lazily for the window's tetrahedra:
         # the self-check compares every one with the full pass
-        DTFE_DEBUG_DEGREES=1 "$PS_BIN" "$SNAP" "$TMP/${mode}_degchk" --grid $G "${BASE[@]}" "${EXTRA[@]}" "${WA[@]}" \
+        DTFE_TEST_DEGREES=1 "$PS_BIN" "$SNAP" "$TMP/${mode}_degchk" --grid $G "${BASE[@]}" "${EXTRA[@]}" "${WA[@]}" \
             --gpu --ps-vertex-mass > "$TMP/${mode}_degchk.log" 2>&1 \
             || { echo "FAIL: the lazy-degree self-check failed (see $TMP/${mode}_degchk.log)"; exit 1; }
         nchk=$(grep -c "differ" "$TMP/${mode}_degchk.log"); nbad=$(grep "differ" "$TMP/${mode}_degchk.log" | grep -vc ", 0 differ")
@@ -194,16 +194,16 @@ for f in den vel streams caustic; do
     done
 done
 echo "  PASS ... with identical grids"
-# The GPU split (GPU builds): the extraction walk on 4 threads makes the 1 thread's records (DTFE_DEBUG_WALK compares them byte
+# The GPU split (GPU builds): the extraction walk on 4 threads makes the 1 thread's records (DTFE_TEST_WALK compares them byte
 # for byte) and grids; '--gpu-share live' gives the free device each partition and logs the 'list:' value that replays it byte
 # for byte; a live run killed after 2 partitions resumes with the checkpoint's live split
 if [ $GPU = 1 ]; then
     SPLIT=(--grid $G --periodic --mpc-unit 1 --field density velocity --ps-caustics --per-tet-gradient --exact "${PART[@]}" "${WA[@]}"
            --gpu --run-mode performance)
     run "$TMP/walk1" env DTFE_WALK_THREADS=1 "$PS_BIN" "$SNAP" "$TMP/walk1" "${SPLIT[@]}" --max-concurrent 2 --gpu-share 1 --ps-vertex-mass
-    run "$TMP/walk4" env DTFE_WALK_THREADS=4 DTFE_DEBUG_WALK=1 "$PS_BIN" "$SNAP" "$TMP/walk4" "${SPLIT[@]}" --max-concurrent 2 --gpu-share 1 --ps-vertex-mass
+    run "$TMP/walk4" env DTFE_WALK_THREADS=4 DTFE_TEST_WALK=1 "$PS_BIN" "$SNAP" "$TMP/walk4" "${SPLIT[@]}" --max-concurrent 2 --gpu-share 1 --ps-vertex-mass
     grep -q "using the CPU deposit\|deposit unavailable" "$TMP/walk4.log" && { echo "  FAIL the walk check fell back to the CPU"; exit 1; }
-    nw=$(grep -c "DTFE_DEBUG_WALK:" "$TMP/walk4.log"); nwb=$(grep "DTFE_DEBUG_WALK:" "$TMP/walk4.log" | grep -vc ": 0 of 8")
+    nw=$(grep -c "DTFE_TEST_WALK:" "$TMP/walk4.log"); nwb=$(grep "DTFE_TEST_WALK:" "$TMP/walk4.log" | grep -vc ": 0 of 8")
     [ "$nw" -ge 1 ] && [ "$nwb" = 0 ] && echo "  PASS the extraction walk on 4 threads makes the 1 thread's records ($nw partition passes checked)" \
         || { echo "  FAIL the threaded walk's records ($nw checks, $nwb differ; see $TMP/walk4.log)"; exit 1; }
     for f in den vel streams caustic; do
@@ -265,7 +265,7 @@ run "$TMP/wide" "$PS_BIN" "$SNAP" "$TMP/wide" --grid $G "${BASE[@]}" --subsample
 [ "$(skipped "$TMP/wide.log")" = 0 ] && echo "  PASS a window across the box skips no partition" || { echo "  FAIL the wide window skipped $(skipped "$TMP/wide.log")"; exit 1; }
 # a partition's grid is cropped to the part of the window its occupancy map reaches (psOccupancyWindowCrop): a stack-shaped
 # window (the whole plane, three cells deep) over 4x4x4 cached partitions, and a seam window: the same bytes as the whole
-# window (DTFE_WINDOW_CROP=0), every tet reaching the window inside the crop (DTFE_DEBUG_WINDOW_CROP's own walk)
+# window (DTFE_TEST_NO_WINDOW_CROP=1), every tet reaching the window inside the crop (DTFE_TEST_CHECK_WINDOW_CROP's own walk)
 echo ">> each partition's grid cropped to its occupancy footprint in the window: the same bytes as the whole window"
 CACHE4="$CACHE_ROOT/p444"; mkdir -p "$CACHE4"
 P4=(--partition 4 4 4)
@@ -280,13 +280,13 @@ for dev in "${CROPDEV[@]}"; do
              "sampled_wrap:--subsamples 2 --ps-halo-release 2:87.5 112.5 0 100 90 110"; do
         IFS=: read -r tag opts box <<< "$v"; read -r -a O <<< "$opts"; read -r -a WC <<< "$box"
         t="crop_${tag}_$dev"
-        run "$TMP/${t}_on"  env DTFE_DEBUG_WINDOW_CROP=1 "$PS_BIN" "$SNAP" "$TMP/${t}_on" --grid $G "${BASE[@]}" "${O[@]}" "${P4[@]}" \
+        run "$TMP/${t}_on"  env DTFE_TEST_CHECK_WINDOW_CROP=1 "$PS_BIN" "$SNAP" "$TMP/${t}_on" --grid $G "${BASE[@]}" "${O[@]}" "${P4[@]}" \
             --tessellation-cache "$CACHE4" --grid-window "${WC[@]}" ${D[@]+"${D[@]}"}
-        run "$TMP/${t}_off" env DTFE_WINDOW_CROP=0 "$PS_BIN" "$SNAP" "$TMP/${t}_off" --grid $G "${BASE[@]}" "${O[@]}" "${P4[@]}" \
+        run "$TMP/${t}_off" env DTFE_TEST_NO_WINDOW_CROP=1 "$PS_BIN" "$SNAP" "$TMP/${t}_off" --grid $G "${BASE[@]}" "${O[@]}" "${P4[@]}" \
             --tessellation-cache "$CACHE4" --grid-window "${WC[@]}" ${D[@]+"${D[@]}"}
         [ $dev = gpu ] && grep -q "using the CPU deposit\|deposit unavailable" "$TMP/${t}_on.log" && { echo "FAIL: the GPU crop run fell back to the CPU"; exit 1; }
         c=$(cropped "$TMP/${t}_on.log")
-        nchk=$(grep -ac "DTFE_DEBUG_WINDOW_CROP: crop" "$TMP/${t}_on.log"); nbad=$(grep -a "DTFE_DEBUG_WINDOW_CROP: crop" "$TMP/${t}_on.log" | grep -vc " 0 of them outside")
+        nchk=$(grep -ac "DTFE_TEST_CHECK_WINDOW_CROP: crop" "$TMP/${t}_on.log"); nbad=$(grep -a "DTFE_TEST_CHECK_WINDOW_CROP: crop" "$TMP/${t}_on.log" | grep -vc " 0 of them outside")
         [ -n "$c" ] && [ "${c%% *}" -gt 0 ] && [ "$nchk" -gt 0 ] && [ "$nbad" = 0 ] \
             || { echo "  FAIL $tag ($dev): crops '$c', $nchk self-checks, $nbad with tets outside the crop (see $TMP/${t}_on.log)"; exit 1; }
         nf=0

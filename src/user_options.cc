@@ -1081,7 +1081,7 @@ void User_options::printOptions()
     if ( this->psExactDeposit )
         message << "\t grid deposit           : EXACT tetrahedron-cell intersection moments (" << this->averageModeSource << "; "
                 << ( this->psUseMetal ? "z-sweep on the GPU"
-                     : ( NO_DIM == 3 && Env::integer( "DTFE_EXACT_PROJ", 1 ) != 0 )
+                     : ( NO_DIM == 3 && Env::integer( "DTFE_TEST_EXACT_R3D", 0 ) == 0 )
                        ? "cell volumes and moments from the faces in projection, exact_proj.h"
                        : "r3d clipping" ) << "; count "
                 << ( this->psAvgSubsamples < 1 ? 1 : this->psAvgSubsamples )

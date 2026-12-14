@@ -335,8 +335,9 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     std::vector<size_t> partTets( size_t( totalPartitions ), 0 );   // --grid-window: its tets in the window (psWindowTetsTaken)
     bool const windowRun = state.options.psWindowOn;
     // --grid-window: each partition's sub-grid is the part of the window its occupancy map reaches (psOccupancyWindowCrop: the
-    // same bytes, less to allocate, deposit into, normalize and merge); DTFE_WINDOW_CROP=0 keeps the whole window
-    bool const windowCrop = windowRun and Env::integer( "DTFE_WINDOW_CROP", 1 ) != 0;
+    // same bytes, less to allocate, deposit into, normalize and merge); DTFE_TEST_NO_WINDOW_CROP=1 keeps the whole window,
+    // the tests' reference
+    bool const windowCrop = windowRun and Env::integer( "DTFE_TEST_NO_WINDOW_CROP", 0 ) == 0;
     std::vector<double> partCropShare( size_t( totalPartitions ), -1. );   // its sub-grid's cells / the window's (-1 no deposit)
     bool splitReport = false;   // a GPU exact run whose partitions may deposit on both
 #if defined(PS_GPU) && NO_DIM==3   // (a build without the GPU deposit has no partition on the GPU to report)
@@ -492,8 +493,8 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
         if ( nPart > 0 )
             message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " --grid-window: " << nCrop << " of " << nPart
                     << " partitions cropped their grids to the part of the window their occupancy maps reach; "
-                    << std::round( 1000. * sum / nPart ) / 10. << "% of the window's cells per partition on average "
-                    << "(DTFE_WINDOW_CROP=0: the whole window).\n" << MESSAGE::Flush;
+                    << std::round( 1000. * sum / nPart ) / 10. << "% of the window's cells per partition on average.\n"
+                    << MESSAGE::Flush;
     }
     if ( dynamicConc )
     {

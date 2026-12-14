@@ -493,11 +493,11 @@ EOF
 if [ "$GPU" = "1" ]; then
     echo ">> the face walk's filter against the deposit loop's (--gpu): a window, non-periodic boxes, the NaN hook"
     JB=(--box 35.9375 64.0625 35.9375 64.0625 35.9375 64.0625)
-    run  gwin pan_2.0 OMP_NUM_THREADS=1 DTFE_DEBUG_FX_BOUNDS=1 -- --face-gradient \
+    run  gwin pan_2.0 OMP_NUM_THREADS=1 DTFE_TEST_FX_BOUNDS=1 -- --face-gradient \
         --grid-window 0.01 99.99 0.01 99.99 50.1 53.0 --gpu
     runb jc pan_2.0 OMP_NUM_THREADS=1 -- "${JB[@]}"
-    runb jg pan_2.0 OMP_NUM_THREADS=1 DTFE_DEBUG_FX_BOUNDS=1 -- "${JB[@]}" --gpu
-    runb lg lat     OMP_NUM_THREADS=1 DTFE_DEBUG_FX_BOUNDS=1 -- "${LB[@]}" --gpu
+    runb jg pan_2.0 OMP_NUM_THREADS=1 DTFE_TEST_FX_BOUNDS=1 -- "${JB[@]}" --gpu
+    runb lg lat     OMP_NUM_THREADS=1 DTFE_TEST_FX_BOUNDS=1 -- "${LB[@]}" --gpu
     gpu_walked() {   # the run deposited on the GPU and ran the face walk beside it
         grep -q " GPU (" "$TMP/$1.log" && ! grep -q "using the CPU deposit" "$TMP/$1.log" \
             && grep -q "face sums (--face-gradient) of the GPU-deposited" "$TMP/$1.log"
@@ -509,7 +509,7 @@ if [ "$GPU" = "1" ]; then
         if ! gpu_walked "$1"; then
             fail "P12 $2: the --gpu run did not deposit on the GPU or skipped the face walk (see $TMP/$1.log)"; return 1
         elif ! bounds_ok "$1"; then
-            fail "P12 $2: no bounds check line of DTFE_DEBUG_FX_BOUNDS (see $TMP/$1.log)"; return 1
+            fail "P12 $2: no bounds check line of DTFE_TEST_FX_BOUNDS (see $TMP/$1.log)"; return 1
         fi
     }
     pair() {         # pair <cpu run> <gpu run> <what>

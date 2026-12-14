@@ -76,7 +76,7 @@ int dtfeGpuFallbacksTaken(bool reset)
 // loop -- rejected at parsing). r3d.h carries its own extern "C" guard.
 #if NO_DIM==3 && !defined(MY_SCALAR)
 #include "../../third_party/r3d/r3d.h"
-#include "exact_sweep.h"    // the per-slab/column clipping of the exact average (DTFE_EXACT_PROJ=0)
+#include "exact_sweep.h"    // the per-slab/column clipping of the exact average (DTFE_TEST_EXACT_R3D=1)
 #include "exact_proj.h"     // the exact average's cell moments from the faces in projection (the default)
 #elif NO_DIM==2 && !defined(MY_SCALAR)
 #include "ps_clip2d.h"
@@ -945,8 +945,8 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
             tv[v].xyz[d] = vertexMatrix[v-1][d];
     if ( determinant(vertexMatrix) < 0. )   // r3d wants positive orientation
     { r3d_rvec3 const tmp = tv[1]; tv[1] = tv[2]; tv[2] = tmp; }
-    // DTFE_EXACT_PROJ (default 1): each cell's volume and centroid from the faces in projection (exact_proj.h); =0: r3d
-    static bool const projL = Env::integer( "DTFE_EXACT_PROJ", 1 ) != 0;
+    // each cell's volume and centroid from the faces in projection (exact_proj.h); DTFE_TEST_EXACT_R3D=1: r3d's clipping
+    static bool const projL = Env::integer( "DTFE_TEST_EXACT_R3D", 0 ) == 0;
     r3d_poly tetPoly;
     if ( !projL ) r3d_init_tet(&tetPoly, tv);
 

@@ -73,6 +73,15 @@ Tuning and diagnostic variables of the programs, for comparisons and profiling; 
 | `DTFE_GPU_CHUNK`, `PS_GPU_CHUNK` | the GPU's opening chunk: standard DTFE in work items, PS-DTFE in tetrahedra | automatic |
 | `DTFE_GPU_TIMING` | one timing line per GPU batch or kernel run | off |
 | `DTFE_GPU_CHECKPOINT_CHUNKS`, `DTFE_GPU_PACE_RECOVER_SEC` | a grid snapshot every n GPU buffers; seconds of clean work before an escalated pace eases | ~10 s of work, 90 |
+| `DTFE_CPU_PROFILE` | `1`: where PS-DTFE's CPU deposit loop spends its time, per pass and per run (changes no output) | off |
+| `DTFE_WINDOW_LOAD_PROFILE` | `1`: the stage times of a `--grid-window` run's cache load | off |
+| `DTFE_MASS_AUDIT` | `1`: PS-DTFE prints its deposit's mass bookkeeping per pass and per run (stderr; changes no output) | off |
+| `DTFE_FACE_CHECK` | `1`: standard DTFE compares the face gradient with the per-tetrahedron one, one `FACE-CHECK` line per sub-domain | off |
+
+Test hooks, set only by the suites: `DTFE_TEST_EXACT_R3D=1` (the exact deposit clips with r3d instead of the projection),
+`DTFE_TEST_NO_WINDOW_CROP=1` (each partition keeps the whole `--grid-window`), `DTFE_TEST_CHECK_WINDOW_CROP`,
+`DTFE_TEST_WALK`, `DTFE_TEST_DEGREES` and `DTFE_TEST_FX_BOUNDS` (internal consistency checks), `DTFE_GPU_FAULT_AT`
+(a simulated GPU fault).
 
 ## Upstream
 

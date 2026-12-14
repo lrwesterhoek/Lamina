@@ -5,12 +5,10 @@
      mass     the tet mass, the caustic analysis (cusp ring included), the halo-release test, markFlipped
      span     the bbox, the grid/window span tests, the velocity gradient, the clip window and r3d's tet
      clip     exactSweep (r3d clipping and the moments of every piece)
-     flip     a folded tet's flipped-cell flags near its pieces (DTFE_FLIP_NEAR; the full walk stays in 'mass')
+     flip     a folded tet's flipped-cell flags near its pieces (the full walk stays in 'mass')
      shares   the normalization and the fixed-point adds of the shares (and the face sums)
      sampled  the sampled path (a tet with no clipped piece outside --grid-window, --ps-halo-release)
-   "other" is the threads' loop time not in a stage: the cell iteration and block claims, and the timer itself.
-   DTFE_EARLY_WINDOW_REJECT (default 1) culls a --grid-window run's tetrahedra on their wrapped span before the edge matrix;
-   DTFE_FLIP_NEAR (default 1) tests a clipped folded tetrahedron's flips only near its pieces. */
+   "other" is the threads' loop time not in a stage: the cell iteration and block claims, and the timer itself. */
 
 #ifndef PS_CPU_PROFILE_H
 #define PS_CPU_PROFILE_H
@@ -31,17 +29,10 @@ enum Count { WALKED, KEPT, EARLY_OUT, SPAN_REACH, CLIPPED, BBOX_CELLS, PIECES, I
 char const *const stageName[NSTAGE] = { "filter", "mass+caustic", "span", "clip", "flip", "shares", "sampled" };
 
 inline bool on() { static bool const v = Env::integer( "DTFE_CPU_PROFILE", 0 ) != 0; return v; }
-inline bool earlyWindowReject() { static bool const v = Env::integer( "DTFE_EARLY_WINDOW_REJECT", 1 ) != 0; return v; }
-// DTFE_FLIP_NEAR (default 1): a folded tetrahedron the exact deposit clips tests only the cells near its pieces for
-// '.hidden_streams' bit 1 / the caustic parity (psMarkFlippedNear), not its whole bbox hull (=0: the full walk, as before)
-inline bool flipNear() { static bool const v = Env::integer( "DTFE_FLIP_NEAR", 1 ) != 0; return v; }
-// DTFE_FLIP_TABLE (default 1): psMarkFlippedNear finds its cells by tables (the columns' z ranges, each axis's local
-// indices once per tet), the same cells, tests and flags as cell by cell (=0, as before)
-inline bool flipTable() { static bool const v = Env::integer( "DTFE_FLIP_TABLE", 1 ) != 0; return v; }
-// DTFE_EXACT_PROJ (default 1): the exact deposit takes its cell volumes and moments from the tetrahedron's faces in projection
-// (exact_proj.h: 3-5x faster per piece for the volume alone, 2-3x with the velocity moments; closer to the exact values than
-// r3d in the tetrahedron's frame, not bit-identical to it); =0: every exact deposit clips with r3d (exact_sweep.h), as before
-inline bool projVolumes() { static bool const v = Env::integer( "DTFE_EXACT_PROJ", 1 ) != 0; return v; }
+// The exact deposit takes its cell volumes and moments from the tetrahedron's faces in projection (exact_proj.h);
+// DTFE_TEST_EXACT_R3D=1 clips every tetrahedron with r3d instead (exact_sweep.h), the reference tests/ps_exact_proj_check.sh
+// compares against (not bit-identical: the projection is closer to the exact values in the tetrahedron's frame)
+inline bool projVolumes() { static bool const v = Env::integer( "DTFE_TEST_EXACT_R3D", 0 ) == 0; return v; }
 unsigned long const SAMPLE_MASK = 7;   // one tet in 8 is timed
 
 inline double now() { return std::chrono::duration<double>( std::chrono::steady_clock::now().time_since_epoch() ).count(); }

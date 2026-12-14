@@ -1,6 +1,6 @@
 #!/bin/bash
-# The volume-only exact deposit's cell volumes from the faces in projection (exact_proj.h, DTFE_EXACT_PROJ=1, the default)
-# against r3d's clipping (DTFE_EXACT_PROJ=0): the same grids to float rounding, the same counts and flags but in grazed
+# The volume-only exact deposit's cell volumes from the faces in projection (exact_proj.h, DTFE_TEST_EXACT_R3D=0, the default)
+# against r3d's clipping (DTFE_TEST_EXACT_R3D=1): the same grids to float rounding, the same counts and flags but in grazed
 # cells, the same mass; a window and a partition split give the same cells as the full run.
 #   J1  density, '.streams' (exact multiplicity), gradient: projection vs r3d to float rounding (peak-rel < 1e-5)
 #   J2  '.tetTouch', '.caustic', '.causticClass', '.hidden_streams': projection vs r3d differ in at most 1e-4 of the cells
@@ -30,7 +30,7 @@ WB=(--grid-window 87.5 112.5 62.5 81.25 46.875 48.4375)
 run() { local out="$1"; shift; local t0=$SECONDS; env DTFE_GPU=0 "$@" > "$out.log" 2>&1 || { echo "FAIL: $* (see $out.log)"; exit 1; }; echo "   $(basename "$out"): $((SECONDS - t0)) s"; }
 echo ">> volume-only exact deposits: projection (default) and r3d, full, windows, a 2x2x2 split"
 run "$TMP/proj"      "$PS_BIN" "$SNAP" "$TMP/proj"      "${BASE[@]}"
-run "$TMP/r3d"       env DTFE_EXACT_PROJ=0 "$PS_BIN" "$SNAP" "$TMP/r3d" "${BASE[@]}"
+run "$TMP/r3d"       env DTFE_TEST_EXACT_R3D=1 "$PS_BIN" "$SNAP" "$TMP/r3d" "${BASE[@]}"
 run "$TMP/proj_win"  "$PS_BIN" "$SNAP" "$TMP/proj_win"  "${BASE[@]}" "${WA[@]}"
 run "$TMP/proj_seam" "$PS_BIN" "$SNAP" "$TMP/proj_seam" "${BASE[@]}" "${WB[@]}"
 run "$TMP/proj_part" "$PS_BIN" "$SNAP" "$TMP/proj_part" "${BASE[@]}" --partition 2 2 2
@@ -39,9 +39,9 @@ echo ">> with velocity (order-1 moments) and the dispersion (order 2): projectio
 V1=(--grid $G --periodic --mpc-unit 1 --field density velocity --ps-caustics --per-tet-gradient --exact --max-concurrent 1)
 V2=(--grid $G --periodic --mpc-unit 1 --field density velocity dispersion gradient --ps-caustics --per-tet-gradient --exact --max-concurrent 1)
 run "$TMP/vel1"     "$PS_BIN" "$SNAP" "$TMP/vel1" "${V1[@]}"
-run "$TMP/vel0"     env DTFE_EXACT_PROJ=0 "$PS_BIN" "$SNAP" "$TMP/vel0" "${V1[@]}"
+run "$TMP/vel0"     env DTFE_TEST_EXACT_R3D=1 "$PS_BIN" "$SNAP" "$TMP/vel0" "${V1[@]}"
 run "$TMP/disp1"    "$PS_BIN" "$SNAP" "$TMP/disp1" "${V2[@]}"
-run "$TMP/disp0"    env DTFE_EXACT_PROJ=0 "$PS_BIN" "$SNAP" "$TMP/disp0" "${V2[@]}"
+run "$TMP/disp0"    env DTFE_TEST_EXACT_R3D=1 "$PS_BIN" "$SNAP" "$TMP/disp0" "${V2[@]}"
 run "$TMP/disp1win" "$PS_BIN" "$SNAP" "$TMP/disp1win" "${V2[@]}" "${WA[@]}"
 run "$TMP/disp1seam" "$PS_BIN" "$SNAP" "$TMP/disp1seam" "${V2[@]}" "${WB[@]}"
 

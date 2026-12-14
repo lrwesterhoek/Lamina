@@ -974,8 +974,7 @@ inline bool windowLoadWanted(User_options const &o)
     static bool const on = Env::integer( "DTFE_WINDOW_LOAD", 1 ) != 0;
     if ( not on or useCgalIO() or not o.psWindowOn or o.psServe or o.psUseMetal or o.psCausticCusps ) return false;
     if ( o.psHaloRelease > Real(0.) ) return false;
-    if ( Env::integer( "DTFE_MASS_AUDIT", 0 ) != 0 or Env::integer( "DTFE_EARLY_WINDOW_REJECT", 1 ) == 0
-         or Env::integer( "DTFE_KEPT_LIST", 1 ) == 0 ) return false;
+    if ( Env::integer( "DTFE_MASS_AUDIT", 0 ) != 0 ) return false;
     if ( o.gridSize.size() < size_t(NO_DIM) or o.region.coords.size() < size_t(2*NO_DIM) ) return false;
     for (int d = 0; d < NO_DIM; ++d)
         if ( o.gridSize[d] == 0 or o.psWindowDims[d] == 0

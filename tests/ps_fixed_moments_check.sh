@@ -71,15 +71,15 @@ fi
 F6=0
 if ! precision_double; then
     F6=1
-    echo ">> F6: the bound walk's sums (DTFE_DEBUG_FX_BOUNDS=1) at 1, 3 and 6 threads, exact with the face sums"
+    echo ">> F6: the bound walk's sums (DTFE_TEST_FX_BOUNDS=1) at 1, 3 and 6 threads, exact with the face sums"
     FW=(--exact --face-gradient)
     WIN=(--grid-window 0.01 99.99 0.01 99.99 50.1 53.0)
     for t in 1 3 6; do
-        run "$TMP/w$t" env DTFE_DEPOSIT_THREADS=$t DTFE_DEPOSIT_SLABS=0 DTFE_DEBUG_FX_BOUNDS=1 \
+        run "$TMP/w$t" env DTFE_DEPOSIT_THREADS=$t DTFE_DEPOSIT_SLABS=0 DTFE_TEST_FX_BOUNDS=1 \
             "${PS_BIN}" "$SNAP" "$TMP/w$t" "${C[@]}" "${FW[@]}"
     done
     for t in 1 6; do
-        run "$TMP/ww$t" env DTFE_DEPOSIT_THREADS=$t DTFE_DEPOSIT_SLABS=0 DTFE_DEBUG_FX_BOUNDS=1 \
+        run "$TMP/ww$t" env DTFE_DEPOSIT_THREADS=$t DTFE_DEPOSIT_SLABS=0 DTFE_TEST_FX_BOUNDS=1 \
             "${PS_BIN}" "$SNAP" "$TMP/ww$t" "${C[@]}" "${FW[@]}" "${WIN[@]}"
     done
 fi
@@ -145,7 +145,7 @@ if os.environ.get("N5") == "1":
         check("F5", den.size > 0 and bool(np.isfinite(den).all()), f"{run}: '.a_den' finite everywhere ({den.size} cells)")
     clean = [r for r in (["c1_samp"] + (["g1_samp"] if gpu else [])) if DROP.search((tmp / f"{r}.log").read_text(errors="replace"))]
     check("F5", not clean, "runs without the hook report no dropped share" + (f" -- they do: {clean}" if clean else ""))
-WALK = re.compile(r"^DTFE_DEBUG_FX_BOUNDS: bound walk on (\d+) thread\(s\), (\d+ blocks; sums .*)$", re.M)
+WALK = re.compile(r"^DTFE_TEST_FX_BOUNDS: bound walk on (\d+) thread\(s\), (\d+ blocks; sums .*)$", re.M)
 if os.environ.get("F6") == "1":
     for what, runs in (("whole box", ("w1", "w3", "w6")), ("--grid-window", ("ww1", "ww6"))):
         walks = {r: WALK.findall((tmp / f"{r}.log").read_text(errors="replace")) for r in runs}

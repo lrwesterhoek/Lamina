@@ -26,7 +26,7 @@
 #include <system_error> // a thread the system refuses (PSEarlyFaceWalk)
 #include <thread>    // the CPU deposit's threads (psDepositThreads)
 #include <type_traits>
-#include <unordered_map>   // DTFE_DEBUG_DEGREES self-check
+#include <unordered_map>   // DTFE_TEST_DEGREES self-check
 #ifdef OPEN_MP
 #include <omp.h>
 #endif
@@ -128,7 +128,7 @@ static inline bool psSpanTouches(long lo, long hi, long n, bool periodic, long s
             if (A[i][0] < B[j][1] && B[j][0] < A[i][1]) return true;
     return false;
 }
-// The deposit loop's early --grid-window cull (DTFE_EARLY_WINDOW_REJECT, psFilterCell's earlyReject): true when the wrapped span,
+// The deposit loop's early --grid-window cull (psFilterCell's earlyReject): true when the wrapped span,
 // formed in Real as the loop's iMin/iMax block and widened by one cell on each side, misses the sub-box on some axis. The widening
 // keeps it inside the loop's own window test and markFlipped's double bbox: a tet it drops deposits and marks nothing there.
 static inline bool psEarlyWindowOut(Real const (&ep)[NO_DIM+1][NO_DIM], Real const *boxL, Real const *dxL, size_t const *nGridL,
@@ -186,7 +186,7 @@ static size_t const PS_NOT_IN_WINDOW = size_t(-1);
 #include "../../third_party/r3d/r3d.h"
 #include "exact_sweep.h"    // the per-slab/column clipping of the exact deposit
 #include "exact_proj.h"     // the volume-only exact deposit's cell volumes from the faces in projection
-#include "ps_cpu_profile.h"  // DTFE_CPU_PROFILE, DTFE_EARLY_WINDOW_REJECT
+#include "ps_cpu_profile.h"  // DTFE_CPU_PROFILE
 #endif
 
 #include "tessellation_cache.h"   // windowLoaded: a --grid-window partition loaded with only the cells within reach
@@ -326,14 +326,13 @@ void interpolateGrid_phaseSpace(DT &dt,
 #if defined(PS_GPU) && NO_DIM==3
     degreesLazy = psVertexMass && windowMode && userOptions.psUseMetal;
 #endif
-    // The CPU --grid-window deposit's kept list (PSKeptList, DTFE_KEPT_LIST=0: off): the bound walk keeps the cells the loop
+    // The CPU --grid-window deposit's kept list (PSKeptList): the bound walk keeps the cells the loop
     // deposits from and computes their vertex degrees, so the loop visits only them and no full degree pass runs. Only where
     // the loop culls with psEarlyWindowOut (earlyRejectL below) and its team sums order-free: not under the mass audit, the
     // halo release (their tallies count every tet) or the cusp stencil (one thread).
     PSKeptList keptList;
     keptList.want = NO_DIM == 3 && windowMode && !PSMassAudit::on() && !( userOptions.psHaloRelease > Real(0.) )
-                    && !userOptions.psCausticCusps && PSCpuProfile::earlyWindowReject()
-                    && Env::integer( "DTFE_KEPT_LIST", 1 ) != 0;
+                    && !userOptions.psCausticCusps;
     if ( keptList.want )
     {
         keptList.periodic = userOptions.periodic;
@@ -573,7 +572,7 @@ void interpolateGrid_phaseSpace(DT &dt,
             fullDegreePass();
             degreesLazy = false;
         }
-        else psDebugDegreesCheck( passCtx, degreesLazy, true );   // (DTFE_DEBUG_DEGREES: the walk's lazy degrees)
+        else psDebugDegreesCheck( passCtx, degreesLazy, true );   // (DTFE_TEST_DEGREES: the walk's lazy degrees)
     }
 
     // The per-cell scatter. The CPU deposit runs on nDepThreads threads (capped by the memory of their private accumulators):
@@ -600,7 +599,7 @@ void interpolateGrid_phaseSpace(DT &dt,
         std::vector<size_t> insideFlat;
         std::vector<Real>   insideRel;
         std::vector<double> exMom, exW;
-        std::vector<int> flipPieces, flipZ;   // DTFE_FLIP_NEAR: a folded tet's pieces (raw cells), the columns' z ranges
+        std::vector<int> flipPieces, flipZ;   // psMarkFlippedNear: a folded tet's pieces (raw cells), the columns' z ranges
         size_t nDegenerateInverse = 0, nReleased = 0;
         // DTFE_MASS_AUDIT=1: the mass of the tets this thread deposits (once per tet) and of the shares it writes
         double auditTets = 0., auditShares = 0.;
@@ -711,16 +710,15 @@ void interpolateGrid_phaseSpace(DT &dt,
         unsigned long profK = 0;
         double const profT0 = profL ? PSCpuProfile::now() : 0.;
         double const cellVolDL = [&]{ double v = 1.; for (int d = 0; d < NO_DIM; ++d) v *= double(dx[d]); return v; }();
-        // DTFE_FLIP_TABLE: a folded tet's pieces carry a 4th int for psMarkFlippedNear, 1 where the piece holds more than
-        // 1e-9 of its cell (an overlap far above any rounding: the cell is flagged without the separating-axis test)
-        bool const flipTableL = PSCpuProfile::flipTable();
+        // a folded tet's pieces carry a 4th int for psMarkFlippedNear, 1 where the piece holds more than 1e-9 of its cell
+        // (an overlap far above any rounding: the cell is flagged without the separating-axis test)
         double const flipSolidVolL = 1e-9 * cellVolDL;
         // --grid-window: a tetrahedron whose wrapped span misses the sub-box by more than a cell is dropped before its edge
-        // matrix, inverse, mass and caustic analysis (psEarlyWindowOut; DTFE_EARLY_WINDOW_REJECT=0: after them, as before).
+        // matrix, inverse, mass and caustic analysis (psEarlyWindowOut).
         // Only the dropped-tet counts (degenerate, released) and the mass audit would see fewer tets: off under the audit
         // and --ps-halo-release (whose count of released tets stays the partition's).
-        bool const earlyRejectL = windowModeL && !auditL && !( psHaloRelease > 0. ) && PSCpuProfile::earlyWindowReject();
-        bool const flipNearL = NO_DIM == 3 && psExact && PSCpuProfile::flipNear();
+        bool const earlyRejectL = windowModeL && !auditL && !( psHaloRelease > 0. );
+        bool const flipNearL = NO_DIM == 3 && psExact;
         std::vector<int> &flipPieces = TH.flipPieces;
         std::vector<int> &flipZ = TH.flipZ;
         // the fixed-point mass grid (null: the float density) and how this thread adds to it: atomically when
@@ -739,9 +737,8 @@ void interpolateGrid_phaseSpace(DT &dt,
         PSFxSink fxSinkL[PS_FX_CPU_N];
         for (int g = 0; g < PS_FX_CPU_N; ++g) { fxSinkL[g] = fxg[g].sink( th ); fxWL[g] = fxSinkL[g].w; }
         bool const dwOffL = massFxOn;
-        // DTFE_SHARE_PREFETCH (default 1): the exact deposit's pieces prefetch their grid words (addPiece)
-        bool const sharePrefetchL = Env::integer( "DTFE_SHARE_PREFETCH", 1 ) != 0;
-        // DTFE_EXACT_PROJ (default 1): the exact deposit's cell volumes and moments from the faces in projection (exact_proj.h)
+        // the exact deposit's cell volumes and moments from the faces in projection (exact_proj.h; DTFE_TEST_EXACT_R3D=1:
+        // r3d's clipping, the tests' reference)
         bool const projVolL = NO_DIM == 3 && PSCpuProfile::projVolumes();
         int64_t const *const massPfL = ( fDenL && massFxL ) ? massSinkL.w : nullptr;
         int64_t const *const svPfL = fxSinkL[PS_FX_SV].w;
@@ -833,7 +830,7 @@ void interpolateGrid_phaseSpace(DT &dt,
             }
             if ( profL ) ++profL->n[PSCpuProfile::KEPT];
             profG.mark( PSCpuProfile::MASS );
-            // a folded tet's flipped cells (GPU-deferred tets: the host loop marked them). DTFE_FLIP_NEAR: one the exact
+            // a folded tet's flipped cells (GPU-deferred tets: the host loop marked them). One the exact
             // deposit clips tests only the cells near its pieces, after the clip (psMarkFlippedNear); any tet that leaves
             // before (no piece, released, outside the window or grid) still walks its whole hull, at its end (flipPending)
             bool const flipLater = !metalDeposited && flipNearL && geo.cellDet < 0.;
@@ -1167,15 +1164,12 @@ void interpolateGrid_phaseSpace(DT &dt,
                 // a hit cell's moments and its mass weight: the exact volume
                 auto addPiece = [&](size_t const flatIdx, double const *mom)
                 {
-                    // the words PASS 2 adds this piece to, fetched while the sweep clips on (DTFE_SHARE_PREFETCH=0: not):
-                    // a window's grids are far beyond the caches, and an atomic add that misses stalls its thread
-                    if ( sharePrefetchL )
-                    {
-                        if ( massPfL ) __builtin_prefetch( massPfL + flatIdx, 1, 3 );
-                        if ( svPfL ) __builtin_prefetch( svPfL + flatIdx, 1, 3 );
-                        __builtin_prefetch( streamCount.data() + flatIdx, 1, 3 );
-                        if ( psCausticsL ) __builtin_prefetch( orientBits.data() + flatIdx, 1, 3 );
-                    }
+                    // the words PASS 2 adds this piece to, fetched while the sweep clips on: a window's grids are far
+                    // beyond the caches, and an atomic add that misses stalls its thread
+                    if ( massPfL ) __builtin_prefetch( massPfL + flatIdx, 1, 3 );
+                    if ( svPfL ) __builtin_prefetch( svPfL + flatIdx, 1, 3 );
+                    __builtin_prefetch( streamCount.data() + flatIdx, 1, 3 );
+                    if ( psCausticsL ) __builtin_prefetch( orientBits.data() + flatIdx, 1, 3 );
                     insideFlat.push_back(flatIdx);
                     exMom.insert( exMom.end(), mom, mom + nMomL );
                     double w = mom[0];
@@ -1204,12 +1198,12 @@ void interpolateGrid_phaseSpace(DT &dt,
                 // a cell's lower plane in the vertex-0 frame at its RAW index (cell raw spans [plane(raw), plane(raw + 1)])
                 auto const cellPlane = [&](int const d, int const raw) -> double
                 { return double(boxL[2*d]) + raw * double(dxL[d]) - double(eulerPos[0][d]); };
-                // a folded tet's piece for psMarkFlippedNear (flipPending): its raw cell, and under DTFE_FLIP_TABLE whether
-                // it is solid (flipSolidVolL)
+                // a folded tet's piece for psMarkFlippedNear (flipPending): its raw cell and whether it is solid
+                // (flipSolidVolL)
                 auto const flipPush = [&](int const *rawIdx, double const vol)
                 {
                     flipPieces.push_back( rawIdx[0] ); flipPieces.push_back( rawIdx[1] ); flipPieces.push_back( rawIdx[2] );
-                    if ( flipTableL ) flipPieces.push_back( vol > flipSolidVolL ? 1 : 0 );
+                    flipPieces.push_back( vol > flipSolidVolL ? 1 : 0 );
                 };
                 if ( projVolL )
                 {
@@ -1292,7 +1286,7 @@ void interpolateGrid_phaseSpace(DT &dt,
     #if NO_DIM==3
                 profG.mark( PSCpuProfile::FLIP );
                 if ( flipPending.on && !flipPieces.empty()
-                     && psMarkFlippedNear( passCtx, geo, flippedFlag, slabLoL, slabHiL, countAtomicL, flipPieces, flipTableL ? 4 : 3, flipZ ) )
+                     && psMarkFlippedNear( passCtx, geo, flippedFlag, slabLoL, slabHiL, countAtomicL, flipPieces, flipZ ) )
                     flipPending.on = false;
     #endif
                 profG.mark( PSCpuProfile::SHARES );

@@ -407,9 +407,9 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
             }
             nReleased += nRel;
         }
-        // DTFE_DEBUG_WALK=1: self-check of a walk on more than one thread: the walk again on one thread (into fresh block
+        // DTFE_TEST_WALK=1: self-check of a walk on more than one thread: the walk again on one thread (into fresh block
         // sums; the flags and degrees are already set and stay as they are), compared byte for byte with the threaded one
-        if ( walkThreads > 1 && Env::flag( "DTFE_DEBUG_WALK" ) )
+        if ( walkThreads > 1 && Env::flag( "DTFE_TEST_WALK" ) )
         {
             std::vector<PSFixedBounds> const threadedBounds = gpuBoundPart;
             for (PSFixedBounds &b : gpuBoundPart) b = PSFixedBounds();
@@ -429,7 +429,7 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
             int const bad = int( !same( o.verts, tetVerts ) ) + int( !same( o.vels, tetVels ) ) + int( !same( o.scal, tetScal ) )
                           + int( !same( o.masses, tetMasses ) ) + int( !same( o.dens, tetDens ) ) + int( !same( o.ord, tetOrd ) )
                           + int( !releasedSame ) + int( !boundsSame );
-            std::fprintf( stderr, "DTFE_DEBUG_WALK: %d threads, %zu tets, %zu released: %d of 8 record sets differ from one thread's\n",
+            std::fprintf( stderr, "DTFE_TEST_WALK: %d threads, %zu tets, %zu released: %d of 8 record sets differ from one thread's\n",
                           walkThreads, tetMasses.size(), releasedTets.size(), bad );
         }
         lap( PS_PH_EXTRACT );
