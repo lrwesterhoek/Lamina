@@ -200,21 +200,24 @@ inline void sweep( double const (&p)[4][3], int const cLo[3], int const cHi[3], 
 // and w = z - c, all linear on a face: products of linear functions, integrated exactly over each triangle of a fan
 // (the integral of f g h over a triangle of area A is A/60 (FGH + (fg)H + (gh)F + (fh)G + 2 fgh), sums over its corners).
 // The column's polygons sit in a frame at (the cell's x and y corner, the column's lowest z): a piece's moments are formed
-// there, as differences of two such integrals, and moved to the tetrahedron's frame at the end.
+// there, as differences of two such integrals, and moved to the tetrahedron's frame at the end. The piece's volume is
+// sweep()'s (below() on the same polygons, before the shift), so it, and whether the piece is dropped, does not depend on
+// the moment order the fields ask for.
 
-// adds the moments of the parts below cz of one polygon (x, y, z in the column frame) to M (NM = 4 or 10)
+// adds the moments of the parts below cz of one polygon to M (NM = 4 or 10): x, y as sweep()'s, z less zmn (the column
+// frame, cz in it)
 template <int NM>
-inline void momentsBelow( ColPoly const &q, double const cz, double *M )
+inline void momentsBelow( ColPoly const &q, double const zmn, double const cz, double *M )
 {
     double px[10], py[10], pw[10];
     int k = 0;
-    if ( q.zhi <= cz )
-        for (int i = 0; i < q.n; ++i) { px[k] = q.x[i]; py[k] = q.y[i]; pw[k] = q.z[i] - cz; ++k; }
+    if ( q.zhi - zmn <= cz )
+        for (int i = 0; i < q.n; ++i) { px[k] = q.x[i]; py[k] = q.y[i]; pw[k] = ( q.z[i] - zmn ) - cz; ++k; }
     else
         for (int i = 0; i < q.n; ++i)
         {
             int const j = i + 1 < q.n ? i + 1 : 0;
-            double const za = q.z[i], zb = q.z[j];
+            double const za = q.z[i] - zmn, zb = q.z[j] - zmn;
             bool const ia = za <= cz, ib = zb <= cz;
             if ( ia ) { px[k] = q.x[i]; py[k] = q.y[i]; pw[k] = za - cz; ++k; }
             if ( ia != ib )
@@ -344,12 +347,13 @@ inline void sweepMoments( double const (&p)[4][3], int const cLo[3], int const c
                 ++nc;
             }
             if ( nc == 0 ) continue;
-            // the column frame's z from the column's lowest point (a rule of the column: a window run's is the same)
-            for (int s = 0; s < nc; ++s)
-            {
-                for (int i = 0; i < col[s].n; ++i) col[s].z[i] -= zmn;
-                col[s].zlo -= zmn; col[s].zhi -= zmn;
-            }
+            // the volume as sweep() forms it, from the same polygons (its vAt)
+            double totalV = 0.;
+            for (int s = 0; s < nc; ++s) totalV += col[s].S - zmx * col[s].A;
+            auto vAt = [&](double const c) -> double
+            { return c >= zmx ? totalV : c <= zmn ? 0. : below( col, nc, c ); };
+            // the column frame's z from the column's lowest point (a rule of the column: a window run's is the same),
+            // taken in momentsBelow so the polygons stay sweep()'s
             double const top = zmx - zmn;
             double total[10];
             bool haveTotal = false;
@@ -363,7 +367,7 @@ inline void sweepMoments( double const (&p)[4][3], int const cLo[3], int const c
                     if ( !haveTotal )
                     {
                         for (int m = 0; m < NM; ++m) total[m] = 0.;
-                        for (int s = 0; s < nc; ++s) momentsBelow<NM>( col[s], top, total );
+                        for (int s = 0; s < nc; ++s) momentsBelow<NM>( col[s], zmn, top, total );
                         haveTotal = true;
                     }
                     for (int m = 0; m < NM; ++m) M[m] = total[m];
@@ -371,9 +375,10 @@ inline void sweepMoments( double const (&p)[4][3], int const cLo[3], int const c
                 }
                 double const cz = c - zmn;
                 for (int s = 0; s < nc; ++s)
-                    if ( col[s].zlo < cz ) momentsBelow<NM>( col[s], cz, M );
+                    if ( col[s].zlo - zmn < cz ) momentsBelow<NM>( col[s], zmn, cz, M );
             };
             int nextIdx = cLo[2] - 1;
+            double vPrev = 0.;
             double mPrev[10], mLo[10], mHi[10], mom[10];
             for (idx[2] = cLo[2]; idx[2] < cHi[2]; ++idx[2])
             {
@@ -381,15 +386,18 @@ inline void sweepMoments( double const (&p)[4][3], int const cLo[3], int const c
                 if ( beyondLo( zmn, zmx, zl ) ) break;
                 if ( beyondHi( zmn, zmx, zh ) ) continue;
                 if ( (loc[2] = local( 2, idx[2] )) < 0 ) continue;
+                double const vLo = nextIdx == idx[2] ? vPrev : vAt( zl );
+                double const vHi = vAt( zh );
+                vPrev = vHi;
                 if ( nextIdx == idx[2] ) for (int m = 0; m < NM; ++m) mLo[m] = mPrev[m];
                 else mAt( zl, mLo );
                 mAt( zh, mHi );
                 double l[10];
                 for (int m = 0; m < NM; ++m) { l[m] = mHi[m] - mLo[m]; mPrev[m] = mHi[m]; }
                 nextIdx = idx[2] + 1;
-                // to p's frame: the column frame's origin is (xl, yl, zmn)
+                // to p's frame: the column frame's origin is (xl, yl, zmn); the volume is sweep()'s (vAt)
                 double const V = l[0], ox = xl, oy = yl, oz = zmn;
-                mom[0] = V;
+                mom[0] = vHi - vLo;
                 mom[1] = l[1] + ox * V;
                 mom[2] = l[2] + oy * V;
                 mom[3] = l[3] + oz * V;
