@@ -1,4 +1,4 @@
-/* The environment variables the binaries read (the README's table lists each one). Every read goes through these
+/* The environment variables the binaries read (docs/environment.md and docs/developing.md list them). Every read goes through these
    helpers, so one rule holds: an EMPTY value is an unset one; a flag is off for 0, false, no, off (any case), else on;
    a tristate (DTFE_FACE_GRADIENT, DTFE_EXACT_AVERAGE, DTFE_GPU) is -1 while unset or auto, else the flag (the
    command-line flags beat it); a number is read by std::atol / std::atof and range-checked by the caller.

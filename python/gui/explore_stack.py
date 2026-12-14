@@ -96,10 +96,6 @@ def axis_of(data) -> int:
     return PS.AXES[open_stack(data).axis]
 
 
-def slices_of(data) -> int:
-    return open_stack(data).slices
-
-
 def _span(st: PS.PointStack, a: int) -> tuple[float, float, int]:
     """(lo, hi, cells) of the stack along axis index a."""
     s = st.side

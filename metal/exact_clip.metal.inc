@@ -1,5 +1,5 @@
 //  The GPU exact tetrahedron-cell intersection (volume, first and second moments, float32). Shared by ps_deposit.metal
-//  and dtfe_deposit.metal; the Makefile PREPENDS it to both kernel sources (validate_deposit.cpp does the same).
+//  and dtfe_deposit.metal; the Makefile PREPENDS it to both kernel sources.
 //  Keep it self-contained: it is compiled before everything else in each kernel source.
 #include <metal_stdlib>
 using namespace metal;

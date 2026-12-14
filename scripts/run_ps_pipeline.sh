@@ -12,7 +12,7 @@
 # (not the device, run mode, GPU share, split or build); FORCE=1 recomputes everything. The plane file is made once
 # per simulation and remade, making every snapshot stale, when its geometry changes. The .pts_* files stay on disk:
 # they are the input of every figure.
-# Knobs (environment; the README's pipeline table): DTFE_DATA_ROOT and SIMS (both required), SNAPS, NU, AXIS, CENTER,
+# Knobs (environment; docs/tng.md's pipeline table): DTFE_DATA_ROOT and SIMS (both required), SNAPS, NU, AXIS, CENTER,
 # PLANES, THICKNESS, SUPERSAMPLE, PLANE_WINDOW, PTS_VEL_GRAD, FORCE, PYTHON; the others (GRID_SIZE, FIELDS, DTFE_GPU,
 # DTFE_EXACT_AVERAGE, DTFE_RUN_MODE, ...) go on to run_ps_dtfe.sh.
 

@@ -101,27 +101,3 @@ def sample_fields_at(sim: str, snap: int, pos_ckpc_h: np.ndarray,
                 grid = grid / m
         out[name] = sample_grid(grid, frac, "ngp" if name in LABEL_FIELDS else "trilinear")
     return out
-
-
-def branch_environment(sim: str, branch: dict, fields=("density", "tweb", "vweb"),
-                       method: str = "auto", averaged: bool = True, prefix: str | None = None,
-                       mean_field: bool = True) -> dict:
-    """Field environment along a SubLink branch (output of TreeSet.main_branch, which must include 'SubhaloPos').
-    One value per branch snapshot, NaN where no grids exist. Returns {field: (n,), "missing": [...], "method": {...}}.
-    prefix, mean_field: as sample_fields_at; it samples one position per call."""
-    snaps = branch["SnapNum"].astype(int)
-    pos = np.asarray(branch["SubhaloPos"], dtype=np.float64)
-    out = {name: np.full(snaps.size, np.nan) for name in fields}
-    out["missing"] = []
-    out["method"] = {}
-    for i, s in enumerate(snaps):
-        try:
-            smp = sample_fields_at(sim, int(s), pos[i:i + 1], fields, method, averaged, prefix, mean_field)
-        except (FileNotFoundError, ValueError):
-            out["missing"].append(int(s))
-            continue
-        out["method"][int(s)] = smp["_method"]
-        for name in fields:
-            vec = smp[name]
-            out[name][i] = float(vec[0]) if np.ndim(vec[0]) == 0 else np.nan
-    return out

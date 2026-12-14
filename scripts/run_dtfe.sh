@@ -7,7 +7,7 @@
 #   -m (--gpu: starts the program with DTFE_GPU=1), -e (--exact, the default) or --sampled, --run-mode MODE (gentle,
 #   balanced or performance; auto passes nothing), -h (--help), --version; then snapshot numbers (default 99).
 # Defaults: 512^3 cells, padding 15, the exact cell average, the density, the velocity and its divergence and shear,
-#   LAMBDA_TH 0.3. Every knob (environment) is in the README's knob table; DRY_RUN=1 prints the commands and runs
+#   LAMBDA_TH 0.3. Every knob (environment) is in docs/tng.md's knob table; DRY_RUN=1 prints the commands and runs
 #   nothing, AUTO_TUNE_REPORT=1 prints the auto-tuner's report per snapshot and computes nothing.
 # Outputs: <snapdir>/<OUTPUT_PREFIX>.* (default 'output'; a 'ps_*' prefix is refused) beside <prefix>.runlog. A rerun
 #   moves the earlier run's files it did not write to <prefix>.superseded/; a killed partitioned run resumes from its

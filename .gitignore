@@ -100,7 +100,6 @@ tests/tmp/
 #  Metal build artifacts
 metal/*.metallib
 metal/*.air
-metal/validate_deposit
 
 #  Generated analysis-figure directories (tracked PNGs at figures/ top level stay)
 figures/*/

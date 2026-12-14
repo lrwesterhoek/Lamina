@@ -299,7 +299,7 @@ static inline void psExportStreams(PSPassCtx const &passCtx, PSGridsCtx const &g
        fold thinner than the sub-sample spacing would set no negative-parity bit (a fraction depending on nSub), against the
        promise that a det < 0 tetrahedron OVERLAPS the cell. flippedFlag is exactly that (the tet-box SAT test, marked in both
        deposit paths and still RAW here), and OR-ing it in keeps the export partition-, thread- and backend-invariant.
-       Only bit 1 is geometric: bit 0 and the collapse/indicator bits 2..8 stay per sample (nSub-limited, as the README notes). */
+       Only bit 1 is geometric: bit 0 and the collapse/indicator bits 2..8 stay per sample (nSub-limited). */
     if ( psCaustics )
     {
         quantities->caustic_bits.resize(totalGrid);

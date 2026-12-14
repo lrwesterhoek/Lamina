@@ -6,7 +6,7 @@
 using namespace metal;
 
 // The parameter block (buffer 8): PSDepositParams (ps_kernel_params.h), the hosts' own struct, prepended to this source by
-// the Makefile (after exact_clip, fixed_words and before ps_common; validate_deposit.cpp does the same) so they cannot drift.
+// the Makefile (after exact_clip, fixed_words and before ps_common) so they cannot drift.
 // This kernel keeps the branches of removed switches on purpose: a kernel without them is slower.
 typedef PSDepositParams DepositParams;
 

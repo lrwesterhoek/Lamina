@@ -85,7 +85,7 @@ no_fallback() { ! grep -aqE "$FALLBACK" "$@"; }
 # the error texts and the not-applicable note
 E_MODE="Unknown value 'fast' for '--run-mode'; use 'gentle', 'balanced' (the default) or 'performance'."
 E_ENV="Unknown value 'fast' for DTFE_RUN_MODE; use gentle, balanced or performance (in any case), or leave it unset (or 'auto') for the default."
-e_share() { echo "Unknown value '$1' for '--gpu-share'; use a fraction from 0 to 1 (0.6: 60% of the partitions deposit on the GPU), 'auto' (the run mode's share) or 'mixed' (the GPU and the free cores in every run mode)."; }
+e_share() { echo "Unknown value '$1' for '--gpu-share'; use a fraction from 0 to 1 (0.6: 60% of the partitions deposit on the GPU), 'auto' (the run mode's share), 'mixed' (the GPU and the free cores in every run mode), 'live' (whichever is free takes the next partition) or 'list:I,J,...' (these partitions on the GPU)."; }
 note_of() { echo "note: '--gpu-share $1' does not apply to $2: every partition deposits on $3."; }
 # mixed_line <share> <source> <on the GPU> <to deposit>: the post-plan line of a mixed run
 mixed_line() { echo "PS-DTFE: GPU share $1 ($2): $3 of the $4 partitions to deposit do so on the GPU, the other $(($4 - $3)) on the CPU with r3d clipping (a mixed run's grids differ from an all-GPU run's at float rounding)."; }

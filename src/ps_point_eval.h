@@ -53,8 +53,7 @@ void psPointEvalInit(User_options &userOptions);
 // stream count. Call once, after ALL partitions have been processed.
 void psPointEvalFinalize(User_options const &userOptions);
 
-// Writes the finalized point outputs next to the grid outputs ('<root>.pts_*'). See the
-// README (PS-DTFE point evaluation) for the exact file layout.
+// Writes the finalized point outputs next to the grid outputs ('<root>.pts_*').
 void psPointEvalWriteOutputs(User_options const &userOptions);
 
 // '--resume' of a partitioned '--sample-points' run: the stream records belong to the one partition that owns their

@@ -162,8 +162,8 @@ stage_core() {
     step "size function on the raw density";    MPLBACKEND=Agg "$PY" tests/py_size_function_test.py
     step "void-in-cloud criteria";               MPLBACKEND=Agg "$PY" tests/py_vic_test.py
     step "python CLIs: each script's options parse, none guessed from an abbreviation; DTFE_SMOOTH_MPC"; MPLBACKEND=Agg "$PY" tests/py_cli_alias_test.py
-    # what the README tells a user to type exists in the code, and the drivers' knobs are documented
-    step "docs drift (README against the code)"; "$PY" tests/docs_drift_check.py
+    # what the README and docs/ tell a user to type exists in the code, and the drivers' knobs are documented
+    step "docs drift (README and docs/ against the code)"; "$PY" tests/docs_drift_check.py
     # the python analysis stack end to end on a synthetic two-snapshot set (pins its own temp folders)
     step "python selftest (synthetic pipeline + the core plot scripts)"; MPLBACKEND=Agg "$PY" python/selftest.py
 }

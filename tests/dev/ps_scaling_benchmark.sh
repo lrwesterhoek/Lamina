@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # PS-DTFE strong-scaling benchmark: times 1/2/4/8 threads and prints a speedup table; FAILS if the top-core speedup
 # drops below MIN_EFFICIENCY x cores (a serialized partition loop).
-# Usage: tests/ps_scaling_benchmark.sh [--no-build]   (N=64 GRID=128 for a bigger problem; needs numpy and h5py)
+# Usage: tests/dev/ps_scaling_benchmark.sh [--no-build]   (N=64 GRID=128 for a bigger problem; needs numpy and h5py)
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
+ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 cd "${ROOT}"
 
-source "${SCRIPT_DIR}/lib.sh"   # PY: the python with numpy and h5py
+source "${ROOT}/tests/lib.sh"   # PY: the python with numpy and h5py
 
 N="${N:-48}"; GRID="${GRID:-96}"; BOX="${BOX:-100.0}"; AMP="${AMP:-1.8}"
 PARTITION="${PARTITION:-2 2 2}"   # Lagrangian partition grid; parallelism is over these
@@ -40,7 +40,7 @@ fi
 [ -x "${BIN}" ] || { echo "FAIL: ${BIN} not built"; exit 1; }
 
 echo ">> generating test snapshot ..."
-"${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" \
+"${PY}" "${ROOT}/tests/generate_ps_test_data.py" \
     --out "${SNAP}" --n "${N}" --box "${BOX}" --amplitude-factor "${AMP}" >/dev/null
 
 now() { "${PY}" -c 'import time;print("%.4f"%time.time())'; }

@@ -1,6 +1,6 @@
 # Makefile for DTFE and PS-DTFE on macOS and Linux (x86_64, arm64). Targets: DTFE, PS-DTFE, library, clean, check.
 # Override paths and flags on the command line (GSL_PATH_OVERRIDE=, BOOST_PATH_OVERRIDE=, CC_OVERRIDE=,
-# EXTRA_FLAGS=, BUILD_MODE=debug); see README.md for the build options and dependencies.
+# EXTRA_FLAGS=, BUILD_MODE=debug); see docs/building.md for the build options and dependencies.
 
 # Detect operating system
 UNAME_S := $(shell uname -s)
@@ -151,10 +151,6 @@ OPTIONS_PS = $(OPTIONS_COMMON) -DPHASE_SPACE
 
 # ---- GPU backend (optional): METAL=1 on macOS/Apple Silicon only. It defines DTFE_GPU / PS_GPU and GPU_BACKEND_NAME,
 # links the Metal host object and frameworks; the binary is run with '--gpu'. Without it the build is CPU-only.
-# CUDA=1, HIP=1 and CUDAEMU=1 stop at once (that port is on the branch archive/cuda-hip-2026-11-08).
-ifneq ($(filter 1,$(CUDA) $(HIP) $(CUDAEMU)),)
-$(error CUDA=1, HIP=1 and CUDAEMU=1 are gone: this tree is Metal-only (METAL=1); the CUDA/HIP port is on the branch archive/cuda-hip-2026-11-08)
-endif
 GPU_MODE = off
 ifeq ($(METAL),1)
 GPU_MODE = metal
@@ -627,7 +623,7 @@ deps-check:
 		echo ">> missing dependencies -- install them with:"; \
 		echo "   macOS (Homebrew):  brew install$$missing_brew"; \
 		echo "   Ubuntu/Debian:     sudo apt-get install$$missing_apt"; \
-		echo "   Fedora/RHEL:       see the README 'Prerequisites' section"; \
+		echo "   Fedora/RHEL:       see docs/building.md"; \
 		exit 1; \
 	fi; \
 	echo ">> all build dependencies found"

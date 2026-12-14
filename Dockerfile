@@ -11,7 +11,7 @@
 FROM ubuntu:24.04 AS build
 ENV DEBIAN_FRONTEND=noninteractive
 
-# the documented dependency set (README "Prerequisites"): GSL, Boost, CGAL (+GMP/MPFR),
+# the documented dependency set (docs/building.md): GSL, Boost, CGAL (+GMP/MPFR),
 # HDF5, FFTW, libdeflate (optional, the cache's codec), plus python3 with numpy/h5py for the test battery
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \

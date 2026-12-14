@@ -15,7 +15,7 @@ build-backend = "setuptools.build_meta"
 name = "dtfelib"
 version = "1.0.0"
 description = "Python front end of the DTFE / PS-DTFE field estimators: loaders, analysis and the interactive Estimator"
-readme = { text = "See the repository README (sections 'Phase-Space DTFE' and 'Interactive point evaluation').", content-type = "text/plain" }
+readme = { text = "Lamina's Python package. See README.md and docs/ in the repository: https://github.com/lrwesterhoek/Lamina", content-type = "text/plain" }
 requires-python = ">=3.10"
 dependencies = ["numpy", "h5py", "scipy", "matplotlib"]
 

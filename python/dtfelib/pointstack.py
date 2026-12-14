@@ -270,14 +270,6 @@ class PointStack:
         return bool(ent) and ent.get("done") == self._done_key() and \
             (self.path / (FIELDS[base][0] + COLUMN_SUFFIX)).is_file()
 
-    def _column_map(self, name: str) -> np.memmap:
-        key = name + COLUMN_SUFFIX
-        if key not in self._maps:
-            fname, dt, comps = FIELDS[name][0], FIELDS[name][1], FIELDS[name][2]
-            self._maps[key] = np.memmap(self.path / (fname + COLUMN_SUFFIX), dtype=dt, mode="r",
-                                        shape=(self.nu, self.slices, self.nv) + ((comps,) if comps > 1 else ()))
-        return self._maps[key]
-
     def column(self, name: str, i: int) -> np.ndarray:
         """Column i (fixed u) of every slice: (slices, nv[, 3]), the plane through the stack along v. From the column
         copy when it is current (one contiguous read), else out of the slices (which reads the whole field file)."""

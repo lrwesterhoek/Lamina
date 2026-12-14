@@ -308,8 +308,3 @@ def _raw_radii_rc(products, cat, rows, say) -> dict:
     out["r_mpc"] = have["r_cells"] * float(cell)
     out["r0_mpc"] = np.asarray(base["r_cells"]) * float(cell)
     return out
-
-
-def raw_radius_mpc(products, cat, rows=None, say=print) -> np.ndarray:
-    """The 'delta08raw' radius in Mpc per catalogue row (raw_radii): NaN where undefined or not measured."""
-    return raw_radii(products, cat, rows, say)["r_mpc"]
