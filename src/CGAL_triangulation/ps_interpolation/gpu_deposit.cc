@@ -213,12 +213,18 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
                                    | PSCausticClass::classifyTet( geo.Ax, Lag ) )
                 : (PSCausticClass::CausticMask)0;
             if ( degreesLazy ) lazyDegrees( cell, star );   // --grid-window: this tet's vertices only
-            float tm = psVertexMass ? float( psVertexShareMass(cell) )
-                                    : float( userOptions.rhoBar()*absDetLag/factorial(NO_DIM) );
+            // the tet's mass in double for the bounds, as the bound walk takes it (psFxBoundWalk); the records hold it in float
+            double const tmD = psVertexMass ? psVertexShareMass(cell)
+                                            : userOptions.rhoBar()*absDetLag/factorial(NO_DIM);
+            float tm = float( tmD );
+            bool nanHooked = false;
             if ( fixedShareTestNanEvery() && fixedShareTestNan( double(cell->vertex(0)->point()[0]), double(cell->vertex(0)->point()[1]),
                                                                 double(cell->vertex(0)->point()[NO_DIM-1]) ) )
+            {
                 tm = std::numeric_limits<float>::quiet_NaN();   // DTFE_TEST_NAN_SHARE (ps_deposit_params.h)
-            if ( fxBoundsWanted ) fx.tetBound( cell, geo, double( tm > 0.f ? tm : 0.f ), gpuBoundPart[cellOrd / 256] );
+                nanHooked = true;
+            }
+            if ( fxBoundsWanted ) fx.tetBound( cell, geo, ( !nanHooked && tmD > 0. ) ? tmD : 0., gpuBoundPart[cellOrd / 256] );
             if (tm<=0.f) { if ( massAudit ) { audit.after += double(tm); ++audit.nAfter; } return; }
             if ( psHaloRelease > 0. && absDetLag > psHaloRelease * geo.cellAbsDet )
             {

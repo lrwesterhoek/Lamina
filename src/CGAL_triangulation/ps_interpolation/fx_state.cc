@@ -414,7 +414,7 @@ static void psFaceWalk(PSPassCtx const &passCtx, PSFxState &fx, bool const psVer
         subOriginL[d] = passCtx.subOrigin[d]; subDimsL[d] = passCtx.subDims[d];
     }
     bool const periodic = userOptions.periodic;
-    double const avgDensity = double( userOptions.averageDensity );
+    double const avgDensity = userOptions.rhoBar();   // rho_bar in double, as the deposit loop takes it (avgDensityL)
     size_t const BLK = 256;
     size_t const nBlocks = noTotalCells / BLK + 1;
     size_t const nT = size_t( std::max( 1, std::min( threads, int( std::min<size_t>( nBlocks, 1024 ) ) ) ) );

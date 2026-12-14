@@ -390,8 +390,9 @@ static inline void psDebugDegreesCheck(PSPassCtx const &passCtx, bool const degr
 }
 
 // Whether the bounds of the GPU extraction (fx.gpuBounds) stand in for the bound walk's after a GPU deposit: only where the two
-// are the same words. The extraction rounds the tet mass to float and the walk to Real, so a single build only; and under the
-// NaN test hook (DTFE_TEST_NAN_SHARE) the extraction's bound leaves the hooked tets' mass out while the walk keeps it.
+// are the same words. Both take the tet mass in double; the two are checked equal (DTFE_TEST_FX_BOUNDS) in a single build only,
+// so only there; and under the NaN test hook (DTFE_TEST_NAN_SHARE) the extraction's bound leaves the hooked tets' mass out
+// while the walk keeps it.
 static inline bool psFxBoundsFromGpu(bool const metalDeposited, PSFxState const &fx)
 {
     return metalDeposited && fx.gpuBoundsValid && std::is_same<Real, float>::value && fixedShareTestNanEvery() == 0;
