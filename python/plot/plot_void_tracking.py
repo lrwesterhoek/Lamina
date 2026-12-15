@@ -1,7 +1,12 @@
-"""Track VOIDS through cosmic time: size, BBKS shape (e, p) and orientation evolution."""
+"""Track VOIDS through cosmic time: size, BBKS shape (e, p) and orientation evolution. 'lamina track' follows the
+deepest voids of the reference snapshot (the distinct, deep, well-resolved voids with an R_v, the same for both
+links) back along merger-tree tracers (or by their member particles) and reads them
+from lamina's void catalogue of every snapshot; this script draws its table and keeps each track as an .npz."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
+import os
 import re
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -9,34 +14,12 @@ import matplotlib.pyplot as plt
 
 from dtfelib import config
 from dtfelib import pipeline
-from dtfelib import catalog as C
+from dtfelib import lamina
 from dtfelib.cli import make_parser, use_data_root, snapshot_ladder
 from dtfelib.cli import DEFAULT_SNAP
-from dtfelib.trees import TreeSet
-from dtfelib import environment as env
-from dtfelib import voids as V
-from dtfelib import groupcat as gc
-from dtfelib import lagrangian as L
-from dtfelib.fields import unit_cos
 from dtfelib.figures import plot_finite, save_figure   # plot_finite: a line through the finite samples only
 
 FIGURE_ROOT = Path(config.figures_path("void_tracking"))
-
-
-def catalog_at(snap, args):
-    """Pipeline void catalog, grid size and grids (method, prefix) for one snapshot; Nones if no fields on disk.
-    A ValueError -- the snapshot's frame is not config's (DTFE_SIM is not --sim), or a bad grid -- is raised to the
-    caller, which says it rather than reading it as 'no field grids'."""
-    prod = pipeline.products(snap, sim=args.sim, method=args.method, prefix=args.prefix, data_root=args.data_root)
-    try:
-        cat = prod.voids()
-        n = prod.fs.grid_n
-        grids = (prod.fs.method, prod.fs.prefix)
-    except FileNotFoundError:
-        return None, None, None
-    finally:
-        prod.release()
-    return cat, n, grids
 
 
 TRACK_KEYS = ("r_v", "r_eff", "e", "p", "ell", "prol", "delta_min", "axis_cos", "a", "b", "c", "match_dist_mpc")
@@ -45,7 +28,8 @@ TRACK_KEYS = ("r_v", "r_eff", "e", "p", "ell", "prol", "delta_min", "axis_cos", 
 def parse_args(argv=None):
     def extra(p):
         p.add_argument("--n-voids", type=int, default=5,
-                       help="number of (deepest, well-resolved) voids to track (default 5)")
+                       help="number of voids to track: the deepest distinct, deep, well-resolved voids with an R_v, "
+                            "the same for both links (default 5)")
         p.add_argument("--sel-factor", type=float, default=1.5,
                        help="tracer selection radius in units of the void's max semi-axis (default 1.5)")
         p.add_argument("--match-factor", type=float, default=0.75,
@@ -61,7 +45,7 @@ def parse_args(argv=None):
                             "the ellipsoid fit's (abc)^(1/3) (the matching always uses R_eff)")
         p.add_argument("--link", choices=("trees", "particles"), default="trees",
                        help="how a void is followed in time: trees (default), along the merger-tree tracers; or "
-                            "particles, by its member particles (dtfelib.lagrangian: the void at the earlier "
+                            "particles, by its member particles (lamina fate's links: the void at the earlier "
                             "snapshot that gave it most of them, the distinct well-resolved voids only; reads the "
                             "combined snapshots once, then the links are cached)")
         p.add_argument("--exclusive", action="store_true",
@@ -70,7 +54,7 @@ def parse_args(argv=None):
                             "z >= 1 the R_v spheres overlap, and a large progenitor sphere otherwise claims the matter "
                             "of its neighbours")
     parser = make_parser("Track void size / BBKS shape (e,p) / orientation along merger-tree tracers (or by their "
-                         "member particles), using the pipeline's own void catalogs at every snapshot.",
+                         "member particles), using lamina's void catalogue at every snapshot ('lamina track').",
                          snap_option="--start-snap",
                          snap_help="the snapshot whose voids are tracked, followed back from there (default 99)")
     extra(parser)
@@ -81,140 +65,55 @@ def parse_args(argv=None):
     return args
 
 
-def new_track(snaps, ztab):
-    """The empty per-snapshot record of one tracked void (snapshots descending)."""
-    t = {q: np.full(len(snaps), np.nan) for q in TRACK_KEYS}
-    t["snap"] = np.array(snaps)
-    t["redshift"] = np.array([ztab.get(s, np.nan) for s in snaps])
-    t["n_tracers"] = np.zeros(len(snaps))
-    t["tree_identity"] = np.zeros(len(snaps), dtype=bool)
-    t["well_resolved"] = np.zeros(len(snaps), dtype=bool)
-    return t
-
-
-def read_void(t, i, cat, n, j, ref_axis):
-    """Fill snapshot i of track t from catalogue row j (the void's size, shape, depth and orientation)."""
-    t["well_resolved"][i] = bool(cat["well_resolved"][j])
-    t["e"][i], t["p"][i] = cat["bbks_params"][j]
-    t["delta_min"][i] = cat["delta_values"][j]
-    t["r_v"][i] = C.r_v_mpc(cat)[j]
-    # sizes/orientation from the SAME fit formula as the catalog, but without the
-    # resolution gate (config.ELLIPSOID_CUT_RULES): shallow high-z proto-voids exceed its max axis
-    # and would otherwise vanish from the track; well_resolved records the gate.
-    fit = pipeline.ellipsoid_fit_one(cat["eigenvalues"][j], cat["eigenvectors"][j], config.BOX_SIZE / n)
-    if fit is not None:
-        a, b, c = fit["semi_axes"]
-        t["a"][i], t["b"][i], t["c"][i] = a, b, c
-        t["r_eff"][i] = float((a * b * c) ** (1.0 / 3.0))
-        t["ell"][i] = fit["ell"]
-        t["prol"][i] = fit["prol"]
-        t["axis_cos"][i] = unit_cos(fit["orientation"][:, 0], ref_axis)
-
-
-def track_voids_trees(cat0, n0, picked, catalogs, ts, pool_frac, pool_ids, box_ckpc_h, ztab, args):
-    """Follow the reference voids 'picked' (rows of cat0, snapshot args.snap) along merger-tree tracers and read
-    them from 'catalogs' ({snap: (cat, n)}) at every snapshot: [(k, track, r_eff0, extra npz fields)]. 'ts' is
-    anything with TreeSet.main_branch; split out of main so the tracker runs on synthetic trees."""
-    out = []
-    for k, i0 in enumerate(picked):
-        center0 = (cat0["coords"][i0] + 0.5) / n0
-        semi0 = cat0["semi_axes"][i0]
-        r_eff0 = float(np.prod(semi0) ** (1.0 / 3.0))
-        r_v0 = float(C.r_v_mpc(cat0)[i0])                 # NaN: no R_v (an older catalogue without it)
-        ref_axis = cat0["orientations"][i0][:, 0]
-        r_sel_frac = args.sel_factor * semi0.max() / config.BOX_SIZE
-        idx = V.select_tracers(pool_frac, center0, r_sel_frac, args.max_tracers)
-        print(f"\nvoid {k}: centre frac {np.round(center0,3)}  delta_min {cat0['delta_values'][i0]:.2f}  "
-              f"R_v {r_v0:.2f} Mpc  R_eff {r_eff0:.2f} Mpc  e {cat0['bbks_params'][i0,0]:.3f}  p {cat0['bbks_params'][i0,1]:+.3f}"
-              f"  -> {idx.size} tracers within {r_sel_frac*config.BOX_SIZE:.1f} Mpc")
-        if idx.size < args.min_tracers:
-            print("   too few tracers; skipping (raise --sel-factor or lower --min-mass)")
+def track_table(args, work):
+    """'lamina track' over the snapshots up to args.snap that hold the run's grid set (in time order; the reference
+    snapshot last): its table. SystemExit when the reference has no grids or lamina refuses."""
+    paths, est = [], []
+    for s in snapshot_ladder(args.sim):
+        if s > args.snap or not lamina.has_grids(args.sim, s, args.method, args.prefix, args.data_root):
             continue
-
-        branches = V.tracer_branches(ts, args.snap, pool_ids[idx], box_ckpc_h)
-        centers = V.track_center(branches, args.snap, center0, args.min_tracers)
-        earliest = min(centers)
-        n_tr = {s: sum(1 for b in branches.values() if s in b) for s in centers}
-        print(f"   {len(branches)} branches walked; tree-tracked centre over snaps "
-              f"{earliest}..{max(centers)}; frozen-identity fallback below snap {earliest}")
-
-        # ---- 3. read the void from the PIPELINE CATALOG at every field snapshot --------
-        snaps = sorted(set(catalogs) | set(centers), reverse=True)
-        t = new_track(snaps, ztab)
-        t["n_tracers"] = np.array([n_tr.get(s, 0) for s in snaps], dtype=float)
-        t["tree_identity"] = np.array([s >= earliest for s in snaps])
-        match_frac = args.match_factor * r_eff0 / config.BOX_SIZE
-        missed = []
-        for i, s in enumerate(snaps):
-            if s not in catalogs:
-                continue
-            cat, n = catalogs[s]
-            center = centers.get(s, centers[earliest])       # frozen identity before `earliest`
-            j, dist = V.match_catalog_void(cat, center, n, match_frac)
-            if j is None:
-                missed.append((s, dist))
-                continue
-            t["match_dist_mpc"][i] = dist * config.BOX_SIZE
-            read_void(t, i, cat, n, j, ref_axis)
-
-        got = np.isfinite(t["e"])
-        zs = t["redshift"][got]
-        print(f"   matched to catalog voids at {int(got.sum())}/{len(catalogs)} field snapshots "
-              f"(z = {np.nanmax(zs):.2f} .. {np.nanmin(zs):.2f})"
-              + (f"; no match within {args.match_factor}*R_eff at snaps {[s for s,_ in missed]}"
-                 if missed else ""))
-        out.append((k, t, r_eff0, {"center0_frac": center0, "catalog_index0": i0}))
-    return out
+        a = lamina.output_args(args.sim, s, args.method, args.prefix, args.data_root)
+        paths.append(a[0])
+        est = a[1:]
+    if not paths or not lamina.has_grids(args.sim, args.snap, args.method, args.prefix, args.data_root):
+        raise SystemExit(f"no {args.method} field grids at snapshot {args.snap} of {args.sim}")
+    path = Path(work) / "track.h5"
+    opts = ["--link", args.link, "--n-voids", args.n_voids]
+    if args.link == "trees":
+        opts += ["--sel-factor", repr(args.sel_factor), "--match-factor", repr(args.match_factor),
+                 "--min-mass", repr(args.min_mass), "--max-tracers", args.max_tracers, "--min-tracers", args.min_tracers]
+    else:
+        chunk = os.environ.get("DTFE_FATE_CHUNK")
+        opts += (["--exclusive"] if args.exclusive else []) + (["--chunk", int(chunk)] if chunk else [])
+    try:
+        lamina.run("track", *paths, *est, "-o", path, *opts, *lamina.catalogue_args(), say=print)
+    except RuntimeError as e:
+        raise SystemExit(f"snapshot {args.snap} of {args.sim}: {e}")
+    return lamina.read_table(path)
 
 
-def track_voids_particles(vsnaps, n_voids, ztab, links=None):
-    """Follow the deepest 'n_voids' distinct resolved voids of the LAST of 'vsnaps' (lagrangian.VoidSnapshot,
-    ascending in time) back by their matter: at each earlier snapshot the void is the one that gave its successor
-    the most member particles (lagrangian.main_progenitor)."""
-    ref = vsnaps[-1]
-    order = np.argsort(np.asarray(ref.cat["delta_values"], float)[ref.rows])[:n_voids]
-    if links is None:
-        links = []
-        tag = L.link_tag(vsnaps[-1].method, vsnaps[-1].prefix)    # the census's link files (plot_void_fate)
-        for a, b in zip(vsnaps[:-1], vsnaps[1:]):
-            # b's pool streamed, never held; its followed members kept for b -> next, but not at the end
-            links.append(L.cached_link(a, b, tag, keep_prog=b is not vsnaps[-1]))
-            a.drop_members()
-            b.drop_members(keep_prog=True)
-        vsnaps[-1].drop_members()
-    for lk, b in zip(links, vsnaps[1:]):
-        # the followed voids lead the pool: the tracker's sample indices address the link's descendants directly
-        assert lk.n_followed() >= b.rows.size, f"link to snap {b.snap}: its descendants are not b's pool"
-    back = [L.main_progenitor(lk) for lk in links]          # back[i]: vsnaps[i+1] -> vsnaps[i]
-    snaps = [v.snap for v in reversed(vsnaps)]
+def tracks_of(t):
+    """The tracks of a 'lamina track' table: [(k, track, r_eff0, extra)], each track a dict of per-snapshot arrays
+    (snapshots descending) as the figures and the .npz files take them."""
     out = []
-    for k, q0 in enumerate(order):
-        i0 = int(ref.rows[q0])
-        ref_axis = ref.cat["orientations"][i0][:, 0]
-        semi0 = ref.cat["semi_axes"][i0]
-        r_eff0 = float(np.prod(semi0) ** (1.0 / 3.0))
-        t = new_track(snaps, ztab)
-        t["link_frac"] = np.full(len(snaps), np.nan)
-        t["catalog_row"] = np.full(len(snaps), -1)
-        q = int(q0)
-        for i, v in enumerate(reversed(vsnaps)):            # i = 0 is the reference snapshot
-            if q < 0:
-                break
-            if i > 0:
-                prog, frac = back[len(vsnaps) - 1 - i]
-                q, share = int(prog[q]), float(frac[q])
-                if q < 0:
-                    break
-                t["link_frac"][i] = share
-            j = int(v.rows[q])
-            t["catalog_row"][i] = j
-            t["tree_identity"][i] = True                     # identity by matter: never frozen
-            read_void(t, i, v.cat, v.n, j, ref_axis)
-        reached = t["snap"][t["catalog_row"] >= 0]
-        print(f"void {k}: row {i0}, delta_min {ref.cat['delta_values'][i0]:.2f}, R_v {t['r_v'][0]:.2f} Mpc: "
-              f"followed by its particles back to snap {reached.min()}")
-        out.append((k, t, r_eff0, {"center0_frac": (ref.cat["coords"][i0] + 0.5) / ref.n, "catalog_index0": i0}))
+    keys = TRACK_KEYS + ("snap", "redshift", "n_tracers", "catalog_row")      # catalog_row: the void read (-1: none)
+    if t["@link"] == "particles":
+        keys += ("link_frac",)
+    for w in range(int(t["@n_tracks"])):
+        pre = f"track{w}_"
+        tr = {q: np.asarray(t[pre + q]) for q in keys}
+        tr["tree_identity"] = np.asarray(t[pre + "tree_identity"]).astype(bool)
+        tr["well_resolved"] = np.asarray(t[pre + "well_resolved"]).astype(bool)
+        extra = {"center0_frac": np.asarray(t[pre + "center0_frac"]), "catalog_index0": int(t[f"@{pre}catalog_index0"])}
+        out.append((int(t[f"@{pre}k"]), tr, float(t[f"@{pre}r_eff0"]), extra))
     return out
+
+
+def bands_of(t):
+    """{quantity: (snaps descending, 1+z, 16/50/84 percentiles (3, n))} of the table's bands over the voids (NaN where
+    fewer than half the voids, or fewer than 3, have it)."""
+    return {q: (np.asarray(t["band_snaps"]), np.asarray(t["band_x"]), np.asarray(t[f"band_{q}"]))
+            for q in ("r_v", "r_eff", "e", "p")}
 
 
 def main(argv=None):
@@ -222,78 +121,23 @@ def main(argv=None):
     # keep the pipeline's cache/param hash in charge of consistency: an explicit --smooth / --smooth-mpc changes
     # SMOOTHING_SIGMA_CELLS (and, in Mpc, the footprint) exactly the way a pipeline run with that value would
     pipeline.apply_smoothing_args(args, "void-tracking")
-
-    # ---- 1. reference-snapshot void catalog (the pipeline's own) ------------------------
-    try:
-        cat0, n0, grids0 = catalog_at(args.snap, args)
-    except ValueError as e:                    # the frame guard (or a bad grid): its own message, not 'no grids'
-        raise SystemExit(f"snapshot {args.snap} of {args.sim}: REFUSED: {e}")
-    if cat0 is None:
-        raise SystemExit(f"no {args.method} field grids at snapshot {args.snap} of {args.sim}")
-    use_data_root(args.data_root)      # --data-root for the trees, group catalogues and ladder too
-    ztab = gc.redshift_table(args.sim)
-    ladder = snapshot_ladder(args.sim)
+    use_data_root(args.data_root)      # --data-root for the snapshots and the trees
+    with tempfile.TemporaryDirectory(prefix="void-track-") as work:
+        t = track_table(args, work)
+    method = str(t["@method"])
+    prefix = str(t["@prefix"]) or {"ps": "ps_output", "dtfe": "output"}.get(method, "")    # '': the estimator's own
+    grids0 = (method, prefix.rstrip(".") + ".")
     outdir = FIGURE_ROOT / args.sim / pipeline.smoothing_tag()     # a non-default sigma: its own folder
     outdir.mkdir(parents=True, exist_ok=True)
     args.tag = _set_tag(args, grids0)
-
-    if args.link == "particles":
-        vsnaps = []
-        for s in ladder:
-            if s > args.snap:
-                continue
-            try:
-                vsnaps.append(L.VoidSnapshot(args.sim, s, args.method, args.prefix, args.data_root,
-                                             exclusive=args.exclusive))
-            except FileNotFoundError as e:
-                print(f"  snap {s:3d}: left out ({e})")
-            except ValueError as e:
-                print(f"  snap {s:3d}: REFUSED: {e}")
-        if not vsnaps or vsnaps[-1].snap != args.snap:
-            raise SystemExit(f"no combined snapshot or void catalogue at snapshot {args.snap} of {args.sim}")
-        print(f"{args.sim} snap {args.snap}: {vsnaps[-1].rows.size} distinct resolved voids; following the "
-              f"{min(args.n_voids, vsnaps[-1].rows.size)} deepest by their particles over snaps "
-              f"{[v.snap for v in vsnaps]}")
-        summary = track_voids_particles(vsnaps, args.n_voids, ztab)
-    else:
-        good = np.nonzero(cat0["well_resolved"] & cat0["deep"])[0]
-        if not good.size:
-            raise SystemExit("no deep, well-resolved voids in the pipeline catalog")
-        order = good[np.argsort(cat0["delta_values"][good])]
-        picked = order[:args.n_voids]
-        print(f"{args.sim} snap {args.snap} ({args.method}): pipeline catalog has {len(cat0['coords'])} voids, "
-              f"{good.size} deep+well-resolved; tracking the {picked.size} deepest")
-
-        # ---- 2. tracer pool from the merger trees ------------------------------------------
-        ts = TreeSet(args.sim)
-        box_ckpc_h = env.box_ckpc_h(args.sim, args.snap)   # SubLink positions are ckpc/h
-        pool = ts.positions_at(args.snap, min_mass=args.min_mass)
-        pool_frac = V.wrap_frac(pool["pos_ckpc_h"] / box_ckpc_h)
-        print(f"tracer pool: {pool_frac.shape[0]} tree subhalos at snap {args.snap}")
-
-        # per-snapshot pipeline catalogs (cached on disk by the pipeline itself)
-        catalogs = {}
-        for s in ladder:
-            if s > args.snap:
-                continue
-            try:
-                cat, n, _grids = catalog_at(s, args)
-            except ValueError as e:                # said, as plot_void_population does, not dropped silently
-                print(f"  snap {s:3d}: REFUSED: {e}")
-                continue
-            if cat is not None:
-                catalogs[s] = (cat, n)
-        print(f"pipeline void catalogs available at {len(catalogs)} snapshots: {sorted(catalogs)}")
-        summary = track_voids_trees(cat0, n0, picked, catalogs, ts, pool_frac, pool["subfind_id"], box_ckpc_h,
-                                    ztab, args)
-
-    for k, t, r_eff0, extra in summary:
-        plot_void(t, k, args, outdir, r_eff0)
-        np.savez_compressed(outdir / f"void{k}_track{args.tag}.npz", **t, **extra,
+    summary = tracks_of(t)
+    for k, tr, r_eff0, extra in summary:
+        plot_void(tr, k, args, outdir, r_eff0)
+        np.savez_compressed(outdir / f"void{k}_track{args.tag}.npz", **tr, **extra,
                             method=grids0[0], prefix=grids0[1], ref_snap=args.snap, link=args.link)
-    summary = [(k, t) for k, t, _r, _e in summary]
+    summary = [(k, tr) for k, tr, _r, _e in summary]
     if summary:
-        plot_summary(summary, args, outdir)
+        plot_summary(summary, args, outdir, bands_of(t))
     _remove_stale(outdir, args, {k for k, _t in summary})
     print("Done.")
 
@@ -387,7 +231,7 @@ def plot_void(t, k, args, outdir, r_eff0):
     ax1b.axhline(config.DEEP_VOID_THRESHOLD, color="tab:red", lw=0.7, ls=":", alpha=0.6)
     ax1.set_ylabel("size [Mpc]"); ax1b.set_ylabel(r"central $\delta$")
     ax1.set_title(f"{args.sim}  void {k} (snap {args.snap}, {args.method}) — size / shape / orientation\n"
-                  "pipeline-catalog measurements; open circles: frozen identity, "
+                  "void-catalogue measurements; open circles: frozen identity, "
                   "open diamonds: below the resolution cut")
     h1, l1 = ax1.get_legend_handles_labels(); h2, l2 = ax1b.get_legend_handles_labels()
     ax1.legend(h1 + h2, l1 + l2, fontsize=9, loc="upper left")
@@ -428,26 +272,7 @@ def plot_void(t, k, args, outdir, r_eff0):
 BAND_MIN_VOIDS = 6
 
 
-def summary_bands(summary, key):
-    """(snaps descending, 1+z, 16/50/84 percentiles (3, n)) of one tracked quantity over the voids, per snapshot
-    (NaN where fewer than half the voids, or fewer than 3, have it: a median of the few survivors is no median)."""
-    snaps = sorted({int(s) for _k, t in summary for s in t["snap"]}, reverse=True)
-    z = np.full(len(snaps), np.nan)
-    vals = np.full((len(summary), len(snaps)), np.nan)
-    for r, (_k, t) in enumerate(summary):
-        for i, s in enumerate(t["snap"]):
-            c = snaps.index(int(s))
-            vals[r, c] = t[key][i]
-            z[c] = t["redshift"][i]
-    pct = np.full((3, len(snaps)), np.nan)
-    for c in range(len(snaps)):
-        v = vals[:, c][np.isfinite(vals[:, c])]
-        if v.size >= max(3, len(summary) // 2):
-            pct[:, c] = np.percentile(v, (16, 50, 84))
-    return np.array(snaps), 1.0 + z, pct
-
-
-def plot_summary(summary, args, outdir):
+def plot_summary(summary, args, outdir, bands):
     fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 9), sharex=True)
     many = len(summary) >= BAND_MIN_VOIDS
     xlabel = "1 + z"
@@ -462,13 +287,13 @@ def plot_summary(summary, args, outdir):
     if many and xlabel == "1 + z":
         for ax, key, col, lab in ((ax1, args.radius, "tab:purple", "radius"), (ax2, "e", "tab:blue", "e"),
                                   (ax2, "p", "tab:orange", "p")):
-            _s, x, pct = summary_bands(summary, key)
+            _s, x, pct = bands[key]
             ok = np.isfinite(pct[1])
             ax.plot(x[ok], pct[1][ok], "o-", color=col, ms=4, label=f"median {lab} ({len(summary)} voids)")
             ax.fill_between(x[ok], pct[0][ok], pct[2][ok], color=col, alpha=0.2, label="16-84%")
     ax1.set_ylabel(r"$R_v$ (measured) [Mpc]" if args.radius == "r_v" else r"$R_{\rm eff}$ [Mpc]"); ax1.legend(fontsize=8)
     link = "particle links" if getattr(args, "link", "trees") == "particles" else "merger-tree tracers"
-    ax1.set_title(f"{args.sim} — tracked void evolution ({args.method}, pipeline catalogs, {link}); "
+    ax1.set_title(f"{args.sim} — tracked void evolution ({args.method}, void catalogues, {link}); "
                   + ("grey: single voids" if many else "solid=e, dashed=p below"))
     ax2.axhline(0, color="gray", lw=0.7, ls=":")
     ax2.set_ylabel("BBKS e, p" if many else "BBKS e (solid), p (dashed)")

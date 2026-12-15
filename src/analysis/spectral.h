@@ -16,8 +16,10 @@ using Cell = std::array<int64_t, 3>;
 // Threads FFTW may use; call once before the first transform.
 void fftw_threads(int n);
 
-// The real-to-complex transform of one grid, kept while quantities are derived from it. Memory: the spectrum and
-// one work copy, each about half the grid's cells as complex R (sizeof(R) bytes per cell each).
+// The real-to-complex transform of one grid, kept while quantities are derived from it. Memory: the spectrum, about
+// half the grid's cells as complex R (sizeof(R) bytes per cell), and from the first whole-grid inverse transform on
+// (second_derivative_at, first_derivative, filtered) one work copy of the same size. hessian_at and
+// filtered(factor, true) need no work copy.
 template <class R>
 class SpectrumT {
 public:
@@ -30,10 +32,24 @@ public:
     // d^2 f / dx_a dx_b at each of 'cells' (axes a, b < dim): the inverse transform of -(k_a k_b) F.
     std::vector<double> second_derivative_at(int a, int b, const std::vector<Cell>& cells);
 
+    // All six second derivatives of a 3D grid at each of 'cells' (00, 01, 02, 11, 12, 22; 6 per cell): what the
+    // inverse transforms of -(k_a k_b) F give there (FFTW's c2r: Re of the sum over the half spectrum, the last axis's
+    // modes other than 0 and n/2 counted twice), evaluated only at those cells: the inverse transform along the middle
+    // axis of F, k_1 F and k_1^2 F slab by slab, then per cell the sums over the first and last axes. About one inverse
+    // transform's work and no second grid-sized array, where the six full transforms take six; the same values to
+    // rounding (the sums are added in another order). Deterministic: no sum depends on the number of threads.
+    std::vector<double> hessian_at(const std::vector<Cell>& cells);
+
+    // d f / dx_a over the whole grid, rounded to float32: the inverse transform of (i k_a) F (pipeline's gradient:
+    // the product (0 + i k)(re + i im) = (-k im, k re), formed in R).
+    Grid<float> first_derivative(int a);
+
     // The inverse transform of factor(k0, k1, k2) F over the whole grid (k2 = 0 in 2D), rounded to float32; 'factor'
     // gives the multiplier of each mode in R, and (complex) F times it is formed in R (float32 as numpy does).
+    // last: transform the spectrum itself, in place, instead of a work copy (the same values; the spectrum is used
+    // up, and any later call throws std::logic_error).
     template <class Factor>
-    Grid<float> filtered(Factor factor);
+    Grid<float> filtered(Factor factor, bool last = false);
 
     // Measure the wave numbers in units of 'd' from now on (the spectrum itself is unchanged).
     void set_spacing(double d);
@@ -42,8 +58,14 @@ public:
 
 private:
     int64_t mode(int64_t i, int64_t j, int64_t l) const { return (i * nmid_ + j) * h_ + l; }
-    R real_at(int64_t i, int64_t j, int64_t l) const { return work_[size_t((i * nmid_ + j) * 2 * h_ + l)]; }
-    void inverse();                      // work_ := c2r(work_) / N, in place
+    R real_at(const std::vector<R>& a, int64_t i, int64_t j, int64_t l) const {
+        return a[size_t((i * nmid_ + j) * 2 * h_ + l)];
+    }
+    R real_at(int64_t i, int64_t j, int64_t l) const { return real_at(work_, i, j, l); }
+    void need_spectrum() const;          // throws once filtered(..., true) has used the spectrum up
+    void need_work();                    // allocates work_ and plans its c2r, the first time
+    R inverse();                         // work_ := c2r(work_), in place; returns the 1 / N it still needs
+    R inverse_spectrum();                // spec_ := c2r(spec_), in place (the spectrum is used up); the same 1 / N
     // (axis-0 index, middle index, last index) of a cell (the middle one is 0 in 2D)
     std::array<int64_t, 3> split(const Cell& c) const { return dim_ == 3 ? c : Cell{c[0], 0, c[1]}; }
 
@@ -52,7 +74,8 @@ private:
     int64_t ncells_;
     std::vector<R> spec_, work_;         // interleaved complex; work_ is also the padded real array of the c2r
     std::array<std::vector<R>, 3> kv_;   // per transformed axis (axis 0, middle, last)
-    void* plan_ = nullptr;               // the in-place c2r of work_
+    void* plan_ = nullptr;               // the in-place c2r of work_ (made with work_)
+    bool used_up_ = false;               // filtered(..., true) transformed the spectrum itself
 };
 
 using Spectrum = SpectrumT<float>;
@@ -61,30 +84,37 @@ using SpectrumD = SpectrumT<double>;
 // The potential of the density contrast 'delta' of a periodic box of side box_mpc: nabla^2 phi = 4 pi G rho_bar delta
 // with G = 1 and the k = 0 mode zero (pipeline.potential_from_delta).
 Grid<float> potential_from_delta(const Grid<float>& delta, double box_mpc, double rho_bar);
-// The same from a spectrum already taken of the contrast (its wave numbers are reset to per Mpc).
+// The same from a spectrum already taken of the contrast (its wave numbers are reset to per Mpc). last: the
+// spectrum's final use (filtered(..., true): no work copy).
 template <class R>
-Grid<float> potential(SpectrumT<R>& s, double cell_mpc, double rho_bar);
+Grid<float> potential(SpectrumT<R>& s, double cell_mpc, double rho_bar, bool last = false);
 
 template <class R>
 template <class Factor>
-Grid<float> SpectrumT<R>::filtered(Factor factor) {
+Grid<float> SpectrumT<R>::filtered(Factor factor, bool last) {
+    need_spectrum();
+    if (!last) need_work();
+    std::vector<R>& dst = last ? spec_ : work_;
+#pragma omp parallel for schedule(static)
     for (int64_t i = 0; i < n0_; i++)
         for (int64_t j = 0; j < nmid_; j++)
             for (int64_t l = 0; l < h_; l++) {
                 const R f = dim_ == 3 ? factor(kv_[0][size_t(i)], kv_[1][size_t(j)], kv_[2][size_t(l)])
                                       : factor(kv_[0][size_t(i)], kv_[2][size_t(l)], R(0));
                 const size_t m = size_t(mode(i, j, l));
-                work_[2 * m] = spec_[2 * m] * f;
-                work_[2 * m + 1] = spec_[2 * m + 1] * f;
+                dst[2 * m] = spec_[2 * m] * f;
+                dst[2 * m + 1] = spec_[2 * m + 1] * f;
             }
-    inverse();
+    const R scale = last ? inverse_spectrum() : inverse();
     Grid<float> out(dim_, n0_, dim_ == 3 ? nmid_ : nlast_, dim_ == 3 ? nlast_ : 1);
+#pragma omp parallel for schedule(static)
     for (int64_t i = 0; i < n0_; i++)
         for (int64_t j = 0; j < nmid_; j++)
             for (int64_t l = 0; l < nlast_; l++) {
-                if (dim_ == 3) out(i, j, l) = float(real_at(i, j, l));
-                else out(i, l, 0) = float(real_at(i, 0, l));
+                if (dim_ == 3) out(i, j, l) = float(real_at(dst, i, j, l) * scale);
+                else out(i, l, 0) = float(real_at(dst, i, 0, l) * scale);
             }
+    if (last) std::vector<R>().swap(spec_);
     return out;
 }
 

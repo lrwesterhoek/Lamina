@@ -19,6 +19,18 @@
 set -uo pipefail   # no -e: a failed simulation is said and the batch goes on (config.sh, 'Strictness')
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"   # python/ and the binaries live one level up
+# The batch runs through 'lamina run pipeline' (the rewrite's driver: the same options, knobs, output and logs) when
+# ./lamina is built (LAMINA_BIN names another); LAMINA_RUN=0 runs the bash steps below instead, which stay until the
+# launcher and the checks no longer read this file's text. LAMINA_RUN=1 insists on lamina.
+case "${LAMINA_RUN:-}" in
+    0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) ;;
+    *)  LAMINA_BIN="${LAMINA_BIN:-${REPO_ROOT}/lamina}"
+        if [ -x "${LAMINA_BIN}" ]; then
+            export LAMINA_REPO="${REPO_ROOT}"; exec "${LAMINA_BIN}" run pipeline --as "$0" -- "$@"
+        elif [ -n "${LAMINA_RUN:-}" ]; then
+            echo "Error: LAMINA_RUN=${LAMINA_RUN}, but there is no lamina at ${LAMINA_BIN} ('make lamina' builds it)" >&2; exit 2
+        fi ;;
+esac
 # -h / --help print this header and run nothing; --version the revision; anything else is an error (the knobs are
 # environment variables)
 case "${1:-}" in
@@ -50,7 +62,7 @@ case "${PS_MERGE:-}" in
     *) echo "Error: PS_MERGE must be 'index-order' or 'completion-order' (got '${PS_MERGE}')." >&2; exit 2 ;;
 esac
 
-# the plane's geometry, as make_image_plane.py takes it (shared by the generation and the --same-as check)
+# the plane's geometry, as './lamina plane' takes it (shared by the generation and the --same-as check)
 plane_args=(--axis "${AXIS}" --nu "${NU}" --planes "${PLANES}" --thickness "${THICKNESS}" --supersample "${SUPERSAMPLE}")
 [ -n "${CENTER}" ] && plane_args+=(--center "${CENTER}")
 if [ -n "${PLANE_WINDOW}" ]; then
@@ -65,6 +77,10 @@ fi
 _caller_exact="${DTFE_EXACT_AVERAGE:-}"
 average_resolve
 
+if [ ! -x "${REPO_ROOT}/lamina" ]; then
+    echo "Error: ./lamina is not built: it makes the image planes ('make lamina', or scripts/install.sh)." >&2
+    exit 2
+fi
 if [ -z "${SIMS:-}" ]; then
     echo "Error: no simulation given: set SIMS to the simulations to process (e.g. SIMS=\"TNG100-3-Dark\"), or SIMS=all" \
          "for every simulation under ${DATA_ROOT}." >&2
@@ -181,21 +197,21 @@ for sim in ${SIMS}; do
         # a stored geometry differing from the requested one must regenerate the plane (and so invalidate every slice).
         # Exit 3 = differs (or an unreadable sidecar); any other failure of the tool keeps the plane and skips the sim.
         same_rc=0
-        same_err="$("${PYTHON}" "${REPO_ROOT}/python/tools/make_image_plane.py" --same-as "${plane}.json" \
+        same_err="$("${REPO_ROOT}/lamina" plane --same-as "${plane}.json" \
                     "${plane_args[@]}" 2>&1 >/dev/null)" || same_rc=$?
         if [ "${same_rc}" = "3" ]; then
             echo "-- ${sim}: the existing plane's geometry (centre, planes, thickness, sub-samples or window) differs; regenerating"
             run rm -f "${plane}.bin" "${plane}.json"
             plane_new=1
         elif [ "${same_rc}" != "0" ]; then
-            echo "!! ${sim}: could not compare the plane's geometry (make_image_plane.py --same-as exited ${same_rc}); the plane is kept, the simulation skipped"
+            echo "!! ${sim}: could not compare the plane's geometry ('lamina plane --same-as' exited ${same_rc}); the plane is kept, the simulation skipped"
             [ -n "${same_err}" ] && echo "${same_err}" | sed 's/^/   /'
             overall_rc=1; continue
         fi
     fi
     if [ "${plane_new}" = "1" ] || [ ! -f "${plane}.bin" ] || [ ! -f "${plane}.json" ]; then
         first=$(printf "%03d" "${snaps[0]}")
-        run "${PYTHON}" "${REPO_ROOT}/python/tools/make_image_plane.py" \
+        run "${REPO_ROOT}/lamina" plane \
             --combined "${simdir}/snapdir_${first}/combined_${first}.hdf5" \
             "${plane_args[@]}" \
             -o "${plane}" || { echo "!! ${sim}: plane generation failed"; overall_rc=1; continue; }

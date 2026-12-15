@@ -140,6 +140,7 @@ User_options::User_options()
     scalarDataset = "";               // the reader's own scalar (gas temperature etc.), if any
     serveResident = 0;                // composite --serve: resident partitions chosen automatically
     psServeProgress = false;          // --serve-progress
+    psServeFlat = false;              // --flat-mesh
 #ifdef PHASE_SPACE
     psAvgSubsamples = 1;  // nSub for PS-DTFE's sampled '_a' deposit: one point per cell (an exact run without a count keeps kPsExactSliverSubsamples: resolveAverageMode)
     psUseMetal = false;   // the CPU; checkGpuOptions resolves the device, so a library caller that skips readOptions keeps the CPU
@@ -660,6 +661,12 @@ void User_options::addOptions(po::options_description &allOptions,
             ("serve-progress", po::bool_switch(&(this->psServeProgress)), "with '--serve': write a plain progress line to stderr for every partition the server builds or loads, "
                     "every partition a request visits and the end of every request, whatever '--verbose' says. The "
                     "launcher's progress bar reads them; stdout is unchanged.")
+            ("flat-mesh", po::bool_switch(&(this->psServeFlat)), "PS-DTFE, with '--serve --partition --tessellation-cache': answer every partition "
+                    "from its FLAT MESH, a file beside its cached tessellation ('<cache file>.flat') holding the tetrahedra it "
+                    "owns, their vertices and a cell index as plain arrays. The server maps the files instead of loading the "
+                    "tessellations, so no partition is reloaded between requests; the answers are bit-identical. A partition "
+                    "without a valid flat mesh is loaded (or built) once and its flat mesh written. The files take about as "
+                    "much disk as the cached tessellations.")
             ("serve-resident", po::value<int>(&(this->serveResident))->default_value(0), "with '--serve --partition --tessellation-cache': the most partition tessellations kept in memory; the "
                     "others are loaded again from the cache when a request needs them (least recently used out first). 0 "
                     "(the default) keeps as many as the memory budget holds, at least 1. Without '--tessellation-cache' "
@@ -1900,6 +1907,16 @@ void User_options::checkPointEvalOptions(po::variables_map &vm)
         throwError( "'--serve-resident' must be 0 (automatic) or a positive number of partitions." );
     if ( this->psServeProgress and not this->psServe )
         throwError( "'--serve-progress' only applies to '--serve'." );
+    if ( this->psServeFlat )
+    {
+#ifndef PHASE_SPACE
+        throwError( "'--flat-mesh' is for PS-DTFE's point values; the standard binary has no flat mesh." );
+#endif
+        if ( not this->psServe )
+            throwError( "'--flat-mesh' only applies to '--serve'." );
+        if ( this->tessellationCacheDir.empty() )
+            throwError( "'--flat-mesh' keeps the flat meshes beside the cached tessellations: give '--tessellation-cache DIR'." );
+    }
     if ( not vm["serve-resident"].defaulted() and not this->psServe )
         throwError( "'--serve-resident' only applies to '--serve'." );
     if ( not this->scalarDataset.empty() )

@@ -206,7 +206,7 @@ def t_r_v_cache_identity():
 
 def t_void_gate_and_export():
     from dtfelib import config
-    from dtfelib import catalog, pipeline
+    from dtfelib import pipeline
     fx = _FieldFixture()
     root = Path(tempfile.mkdtemp(prefix="void_core_gate_"))
     old = (config.CACHE_DIR, config.SMOOTHING_SIGMA_CELLS, config.VOID_GATE, config.ELLIPSOID_CUT_RULES)
@@ -235,8 +235,9 @@ def t_void_gate_and_export():
         assert pipeline.smoothing_tag() == "gatenone", pipeline.smoothing_tag()
         config.SMOOTHING_SIGMA_CELLS = 1.0
         # the export: the delta08 / ridge radius columns (cells x cell) and the R_v settings + gate in the provenance
-        out = catalog.export_voids(P("099", 0.0, sim="SYN"), root / "out")
-        for table, prov in (catalog.read_hdf5(out[1]), catalog.read_csv(out[0])):
+        import _export_ref as R             # the Python catalogue's export (catalog's before 'lamina export')
+        out = R.export_voids(P("099", 0.0, sim="SYN"), root / "out")
+        for table, prov in (R.read_hdf5(out[1]), R.read_csv(out[0])):
             for col, key in (("r_v_mpc", "r_v_cells"), ("r_v_delta08_mpc", "r_v_delta08_cells"),
                              ("r_v_ridge_mpc", "r_v_ridge_cells")):
                 assert np.allclose(table[col], np.asarray(ung[key]) * config.CELL_SIZE, rtol=1e-8, equal_nan=True), col

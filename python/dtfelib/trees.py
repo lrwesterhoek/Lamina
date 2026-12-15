@@ -31,7 +31,7 @@ class TreeSet:
     def __init__(self, sim: str):
         self.sim = sim
         self.dir = _tree_dir(sim)
-        # the merged file (merge_HDF5.py --trees) behaves as one big chunk: trees are wholly
+        # the merged file ('lamina merge --trees') behaves as one big chunk: trees are wholly
         # contained and stored contiguously, so the row arithmetic below is unaffected
         combined = self.dir / "combined_tree_extended.hdf5"
         if combined.exists():

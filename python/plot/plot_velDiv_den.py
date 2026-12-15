@@ -1,17 +1,18 @@
-"""Velocity divergence vs density contrast analysis across snapshots. Data access goes through dtfelib.FieldSet,
-so the script is method- (DTFE / PS-DTFE), simulation- and snapshot-agnostic. Snapshots without fields on disk
-are skipped."""
+"""Velocity divergence vs density contrast analysis across snapshots. The numbers (the slopes, the Pearson
+coefficient, the residual spread, linear theory's slope, the scatter sample and the middle planes) come from
+'lamina veldiv'; this script draws its table. The grids are named through dtfelib.FieldSet, so the script is
+method- (DTFE / PS-DTFE), simulation- and snapshot-agnostic. Snapshots without fields on disk are skipped."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
+import tempfile
 from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.colors as colors
-from scipy.stats import pearsonr
-from dtfelib import fields as dtfe
 from dtfelib.figures import save_figure
 from dtfelib import FieldSet
+from dtfelib import lamina
 from dtfelib.cli import make_parser, snapdir_path, add_ps_gradient_arg, mean_field_wanted
 from dtfelib.cli import snapshot_series, run_series, report_series
 from dtfelib import config
@@ -25,60 +26,33 @@ AXIS_UNITS = config.AXIS_UNITS
 VELOCITY_UNITS = config.VELOCITY_UNITS
 LINEAR_REGIME_RANGE = (-0.5, 1.0)
 
-H0 = config.COSMOLOGY['H0']
-OMEGA_M0 = config.COSMOLOGY['Omega_m']
-OMEGA_LAMBDA0 = config.COSMOLOGY['Omega_Lambda']
-
 SAMPLE_SIZE = 100000
 THRESHOLD = 1e-3
-RNG = np.random.default_rng(config.CORRELATION_SEED)
 
 SLICE_PLANES_TO_PLOT = [0, 1, 2]
-
-
 
 SLICE_PLANES = config.SLICE_PLANES
 
 
-def process_fields(density_field, velDiv_field, sigma=0):
-    # u-units -> peculiar km/s is applied centrally by FieldSet.load()
-    # (dtfelib.io._VELOCITY_SCALE_EXP) -- no sqrt(a) correction here.
-    mean_density = np.mean(density_field)
-    delta_field = (density_field - mean_density) / mean_density
-    delta_field = dtfe.smooth_field(delta_field, sigma=sigma)
-    velDiv_field = dtfe.smooth_field(velDiv_field, sigma=sigma)
-    return delta_field, velDiv_field
+def veldiv_table(fs, redshift, args, work):
+    """'lamina veldiv' for the grids fs names, with this script's settings (smoothing, threshold, linear regime,
+    linear theory at 'redshift' in the snapshot header's cosmology (Planck 2015 for what the header lacks), the scatter
+    sample of SAMPLE_SIZE drawn with the seed CORRELATION_SEED): its table,
+    the planes and the sample in the grids' own precision."""
+    out = Path(work) / "veldiv.h5"
+    lamina.run("veldiv", fs.snapdir, "-o", out, "--estimator", fs.method, "--prefix", fs.prefix.rstrip("."),
+               *(["--raw"] if not fs.averaged else []), "--ps-gradient", args.ps_gradient,
+               "--smooth", repr(float(args.smooth)), "--threshold", repr(float(THRESHOLD)),
+               "--linear-lo", repr(float(LINEAR_REGIME_RANGE[0])), "--linear-hi", repr(float(LINEAR_REGIME_RANGE[1])),
+               "--redshift", repr(float(redshift)), "--sample", str(int(SAMPLE_SIZE)),
+               "--seed", str(int(config.CORRELATION_SEED)))
+    t = lamina.read_table(out)
+    dtype = np.float32 if t["@grid_bytes"] == 4 else np.float64
+    for k, v in t.items():
+        if not k.startswith("@"):
+            t[k] = np.asarray(v, dtype=dtype)      # (exact: the table holds the grids' values)
+    return t, dtype
 
-def compute_regression(delta_field, velDiv_field, threshold=1e-3, delta_range=None):
-    delta_flat = delta_field.flatten()
-    velDiv_flat = velDiv_field.flatten()
-    
-    mask = np.abs(delta_flat) > threshold
-    
-    if delta_range is not None:
-        delta_min, delta_max = delta_range
-        range_mask = (delta_flat >= delta_min) & (delta_flat <= delta_max)
-        mask = mask & range_mask
-    
-    delta_reg = delta_flat[mask]
-    velDiv_reg = velDiv_flat[mask]
-    
-    slope_reg = np.sum(delta_reg * velDiv_reg) / np.sum(delta_reg**2)
-    return slope_reg, delta_reg, velDiv_reg
-
-def sample_scatter_data(delta_reg, velDiv_reg, sample_size=100000, delta_range=None):
-    if delta_range is not None:
-        delta_min, delta_max = delta_range
-        mask = (delta_reg >= delta_min) & (delta_reg <= delta_max)
-        delta_reg = delta_reg[mask]
-        velDiv_reg = velDiv_reg[mask]
-    
-    n_points = delta_reg.size
-    if n_points > sample_size:
-        idx = RNG.choice(n_points, size=sample_size, replace=False)
-        return delta_reg[idx], velDiv_reg[idx]
-
-    return delta_reg, velDiv_reg
 
 def setup_symmetric_normalizations(delta_slice, velDiv_slice, residual_slice):
     delta_norm = style.norm_signed_linear(data=delta_slice)
@@ -227,11 +201,13 @@ def process_snapshot(snapshot, redshift, args):
             print("  both PS and DTFE fields present; using --estimator dtfe")
             fs = FieldSet(snapdir, method='dtfe', averaged=not args.raw)
         print("Loading fields")
-        density_field = fs.density(units='mean')   # rho/rho_bar for BOTH methods
-        # the mean-field div<v> for BOTH methods by default: standard DTFE's stored grid, PS's stored one of a
-        # face-gradient run, else computed from its velocity grid (module docstring); '--ps-gradient stored' reads the
-        # PS grid as stored (the stream average of a run without the face gradient)
-        velDiv_field = fs.load('divergence', mean_field=mean_field_wanted(args))
+        # the density (rho/rho_bar for BOTH methods) and the mean-field div<v> for BOTH methods by default: standard
+        # DTFE's stored grid, PS's stored one of a face-gradient run, else computed from its velocity grid;
+        # '--ps-gradient stored' reads the PS grid as stored (the stream average of a run without the face gradient)
+        for name, mean_field in (('density', False), ('divergence', mean_field_wanted(args))):
+            if not fs.has(name, mean_field=mean_field):
+                source = 'velocity' if mean_field and fs.method == 'ps' and not fs.face_gradient else name
+                raise FileNotFoundError(f"{fs._field_path(source)} (field {source!r}, method {fs.method!r})")
         if fs.method == 'ps':
             print(f"  PS divergence: {_ps_divergence_source(args, fs)}")
     except FileNotFoundError as e:
@@ -245,40 +221,26 @@ def process_snapshot(snapshot, redshift, args):
 
     try:
         print("Computing cosmological parameters")
-        cosmo_params = dtfe.get_cosmology_params(redshift, H0, OMEGA_M0, OMEGA_LAMBDA0)
-        a_scale = cosmo_params['a']
-        H_z = cosmo_params['H_z']
-        f_growth = cosmo_params['f_growth']
-        slope_theory = cosmo_params['slope_theory']
-
-        delta_field, velDiv_field = process_fields(density_field, velDiv_field, args.smooth)
-        
         print("Computing regression slopes")
-        full_slope_reg, full_delta_reg, full_velDiv_reg = compute_regression(
-            delta_field, velDiv_field, THRESHOLD
-        )
-        
-        slope_reg, delta_reg, velDiv_reg = compute_regression(
-            delta_field, velDiv_field, THRESHOLD, delta_range=LINEAR_REGIME_RANGE
-        )
-        
-        if len(delta_reg) > 2:
-            pearson_r, _ = pearsonr(delta_reg, velDiv_reg)
-            residual_rms = float(np.std(velDiv_reg - slope_reg * delta_reg))
-        else:
-            pearson_r, residual_rms = np.nan, np.nan
+        with tempfile.TemporaryDirectory(prefix="veldiv_") as work:
+            t, dtype = veldiv_table(fs, redshift, args, work)
+        a_scale = t['@a']
+        H_z = t['@H_z']
+        f_growth = t['@f_growth']
+        slope_theory = t['@slope_theory']
+        # the slopes in the grids' precision, as numpy's sums gave them
+        full_slope_reg = dtype(t['@slope_full'])
+        slope_reg = dtype(t['@slope'])
+        pearson_r = t['@pearson_r']
+        residual_rms = t['@residual_rms']
 
         print(f"  Theoretical slope: {slope_theory:.2f} km/s/Mpc")
         print(f"  Measured slope: {slope_reg:.2f} km/s/Mpc")
         print(f"  Difference: {(slope_reg - slope_theory) / slope_theory * 100:.1f}%")
         print(f"  Linear-regime Pearson r: {pearson_r:.4f}, "
               f"residual RMS: {residual_rms:.1f} km/s/Mpc")
-        
-        delta_sample, velDiv_sample = sample_scatter_data(
-            delta_reg, velDiv_reg, SAMPLE_SIZE, delta_range=LINEAR_REGIME_RANGE
-        )
 
-        residual_field = velDiv_field - slope_reg * delta_field
+        delta_sample, velDiv_sample = t['sample_delta'], t['sample_divergence']
 
         print("Creating plots for all planes")
         for slice_dim in SLICE_PLANES_TO_PLOT:
@@ -287,9 +249,9 @@ def process_snapshot(snapshot, redshift, args):
 
             print(f"  Creating {plane_name} visualizations...")
 
-            delta_slice = dtfe.extract_2d_slice(delta_field, slice_dim)
-            velDiv_slice = dtfe.extract_2d_slice(velDiv_field, slice_dim)
-            residual_slice = dtfe.extract_2d_slice(residual_field, slice_dim)
+            delta_slice = t[f'delta_slice{slice_dim}']
+            velDiv_slice = t[f'divergence_slice{slice_dim}']
+            residual_slice = t[f'residual_slice{slice_dim}']
 
             delta_norm, velDiv_norm, residual_norm = setup_symmetric_normalizations(
                 delta_slice, velDiv_slice, residual_slice
@@ -302,9 +264,9 @@ def process_snapshot(snapshot, redshift, args):
         create_linear_fit_plot(delta_sample, velDiv_sample, slope_reg, slope_theory,
                              LINEAR_REGIME_RANGE, redshift, output_path)
 
-        delta_slice_stats = dtfe.extract_2d_slice(delta_field, 0)
-        velDiv_slice_stats = dtfe.extract_2d_slice(velDiv_field, 0)
-        residual_slice_stats = dtfe.extract_2d_slice(residual_field, 0)
+        delta_slice_stats = t['delta_slice0']
+        velDiv_slice_stats = t['divergence_slice0']
+        residual_slice_stats = t['residual_slice0']
 
         summary_file = output_path / f'analysis_summary_z{redshift:.2f}.txt'
         with open(summary_file, 'w') as f:

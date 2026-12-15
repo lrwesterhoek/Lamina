@@ -4,7 +4,7 @@ synthetic lognormal field:
   * --python rebuilds the Python catalogue: minima, contrast, flags, the three R_v, the raw-density radii, distinct and
     the potential maxima identical; eigenvalues to float32-FFT rounding;
   * the default rules: the same gate on underdense minima only, half-depth semi-axes, the first ridge past R_v, the
-    Hessian in double precision;
+    Hessian in double precision (also on an odd grid);
   * the catalogue file is reused, --json carries the Explore keys, --cache-dir writes nothing beside the data,
     2D grids and regions with edges build.
 Usage:  python3 tests/py_lamina_voids_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
@@ -177,17 +177,48 @@ def t_default_rules():
     assert (ridge[m] >= cat["r_v_cells"][m] - step).all(), "a ridge inside R_v"
     assert attrs["size_rule"] == "half_depth" and attrs["gate_rule"] == "curvature" and attrs["ridge_rule"] == "first_after_crossing"
     # the Hessian in double: the eigenvalues as numpy's float64 transform of the same float32 contrast gives them
+    true = _double_eigenvalues(ds, co)
+    rel = np.max(np.abs(cat["eigenvalues"] - true) / np.abs(true))
+    assert attrs["hessian"] == "double" and rel < 1e-9, f"the eigenvalues are not double precision ({rel:.1e})"
+
+
+def _double_eigenvalues(ds, co):
+    """The Hessian's eigenvalues at cells co of ds, from numpy's float64 transform (every second derivative over the
+    whole grid)."""
+    n = ds.shape
     F = np.fft.rfftn(ds.astype(np.float64))
-    kf, kr = 2 * np.pi * np.fft.fftfreq(N), 2 * np.pi * np.fft.rfftfreq(N)
-    kk = (kf[:, None, None], kf[None, :, None], kr[None, None, :])
+    kk = (2 * np.pi * np.fft.fftfreq(n[0])[:, None, None], 2 * np.pi * np.fft.fftfreq(n[1])[None, :, None],
+          2 * np.pi * np.fft.rfftfreq(n[2])[None, None, :])
     H = np.zeros((len(co), 3, 3))
     for a in range(3):
         for b in range(a, 3):
             d2 = np.fft.irfftn(-(kk[a] * kk[b]) * F, s=ds.shape, axes=(0, 1, 2))
             H[:, a, b] = H[:, b, a] = d2[co[:, 0], co[:, 1], co[:, 2]]
-    true = np.linalg.eigvalsh(H)
+    return np.linalg.eigvalsh(H)
+
+
+def t_odd_grid():
+    """An odd number of cells per side (no Nyquist plane): the Hessian at the minima (evaluated there only, not by
+    whole-grid transforms) is still numpy's float64 one."""
+    n = 45
+    rho = _field(n, 3, 11)
+    g = TMP / "odd" / "output.a_den"
+    g.parent.mkdir()
+    rho.tofile(g)
+    if not LAMINA.is_file():
+        raise Skip(f"{LAMINA} is not built (make lamina)")
+    p = subprocess.run([str(LAMINA), "voids", str(g), "--box-mpc", str(float(n)), "--smooth-cells", str(SIGMA),
+                        "--footprint", str(FOOTPRINT), "-o", str(TMP / "odd.h5")], capture_output=True, text=True,
+                       timeout=300)
+    assert p.returncode == 0, p.stderr[-300:]
+    cat, _, attrs = read_h5(TMP / "odd.h5")
+    from dtfelib import fields as dtfe
+    ds = dtfe.smooth_field(dtfe.calculate_density_contrast(rho), sigma=SIGMA)
+    co = cat["coords"]
+    assert len(co) > 5, f"only {len(co)} minima on the odd grid"
+    true = _double_eigenvalues(ds, co)
     rel = np.max(np.abs(cat["eigenvalues"] - true) / np.abs(true))
-    assert attrs["hessian"] == "double" and rel < 1e-9, f"the eigenvalues are not double precision ({rel:.1e})"
+    assert attrs["hessian"] == "double" and rel < 1e-9, f"the eigenvalues differ from float64 ones ({rel:.1e})"
 
 
 def t_reuse_and_json():
@@ -224,6 +255,37 @@ def t_cache_dir():
     assert not list(cache.glob("*.h5")), "built again in the cache folder"
 
 
+def t_status():
+    """--status (the Runs tab's Voids column): builds nothing; absent, then cached after a build, stale once the grid
+    is rewritten, in the cache folder as the launcher keeps it; an unreadable output is an 'error' line."""
+    cache = TMP / "status cache"
+    for f in GRID.parent.glob("*.voids*.h5"):
+        f.unlink()
+
+    def state(*extra, grid=GRID):
+        p = subprocess.run([str(LAMINA), "voids", str(grid), "--box-mpc", str(BOX), "--smooth-cells", str(SIGMA),
+                            "--footprint", str(FOOTPRINT), "--cache-dir", str(cache), "--status", *extra],
+                           capture_output=True, text=True, timeout=120)
+        assert p.returncode == 0, f"--status failed ({p.returncode}): {p.stderr[-300:]}"
+        return json.loads(p.stdout)
+    s = state()
+    assert s["state"] == "absent" and s["why"] == "no catalogue yet", s
+    assert not cache.exists() and not list(GRID.parent.glob("*.voids*.h5")), "--status wrote something"
+    lamina("--cache-dir", str(cache))
+    s = state()
+    assert s["state"] == "cached" and Path(s["file"]).parent == cache, s
+    before = GRID.read_bytes()
+    try:
+        GRID.write_bytes(before[::-1])          # the grid rewritten: another version
+        s = state()
+        assert s["state"] == "stale" and "another version of the grid" in s["why"], s
+    finally:
+        GRID.write_bytes(before)
+    bad = TMP / "nothing" / "output.a_den"
+    s = state(grid=bad)
+    assert s["state"] == "error" and s["why"], s
+
+
 def t_two_d_and_region():
     g2 = TMP / "plane" / "output.a_den"
     g2.parent.mkdir()
@@ -246,8 +308,10 @@ def t_two_d_and_region():
 if __name__ == "__main__":
     for name, fn in (("--python rebuilds the Python catalogue", t_python_rules),
                      ("default rules: underdense gate, half-depth axes, first ridge, double Hessian", t_default_rules),
+                     ("an odd grid: the Hessian at the minima is still the float64 one", t_odd_grid),
                      ("catalogue reused, --json for Explore", t_reuse_and_json),
                      ("--cache-dir keeps the catalogue off the data, reads a matching one there", t_cache_dir),
+                     ("--status: absent, cached, stale after a rewrite, error; builds nothing", t_status),
                      ("2D grids and regions with edges", t_two_d_and_region)):
         check(name, fn, required=True)
     sys.exit(summary())

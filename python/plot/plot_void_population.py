@@ -1,8 +1,12 @@
-"""POPULATION-level void statistics across cosmic time: counts, sizes, shapes, depths."""
+"""POPULATION-level void statistics across cosmic time: counts, sizes, shapes, depths, and the void size function
+against linear theory. 'lamina population' measures each snapshot (one HDF5 table each: the samples, counts,
+percentiles, abundances and the model); --size-fixed-r compares its fixed-R samples across smoothings with
+'lamina population --fixed-r-combine'. This script runs it and draws the tables."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 import contextlib
 import math
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +14,7 @@ import matplotlib.pyplot as plt
 from matplotlib.ticker import FormatStrFormatter
 
 from dtfelib import config
-from dtfelib import pipeline, catalog, theory, raw_radius
+from dtfelib import pipeline, catalog, theory, raw_radius, lamina
 from dtfelib.cli import make_parser, use_data_root, snapshot_ladder
 from dtfelib import figures as style
 from dtfelib import groupcat as gc
@@ -52,116 +56,49 @@ FIXED_R_MIN_COUNT = 5                    # ... and ends where the scarcest smoot
 FIXED_R_MIN_WIDTH = 1.15                 # ... and spans at least this factor in R, else it is empty (TNG300 z = 2 gave
                                          # 6.49-6.59 Mpc with 2 and 5 voids: a 'range' that tests nothing; TNG100
                                          # z = 0.5, 6.49-7.85 Mpc with 10-24 voids, still tests)
-FIXED_R_BINS = 6                         # ln R bins across the common range
 FIXED_R_NSUB = 3                         # bootstrap: the box cut into NSUB^3 sub-cubes, resampled with replacement
 FIXED_R_NBOOT = 500                      # (sample variance of a clustered population, beside Poisson's sqrt N)
-FIXED_R_SEED = 20261011
 FIXED_R_CONSISTENT = 2.0                 # 'consistent with Vdn': |ratio - 1| within this many errors at every smoothing
 
 
-def r_v_definition(cat, definition="crossing"):
-    """(R_v in Mpc per catalogue row, the definition used): catalog.r_v_mpc under 'definition'. A catalogue without
-    that key, or a catalog module without the definitions, gives 'crossing' (the standard R_v) instead; the
-    caller says so."""
-    key = getattr(catalog, "R_V_KEYS", {}).get(definition)
-    if definition != "crossing" and key is not None and key in cat:
-        try:
-            return np.asarray(catalog.r_v_mpc(cat, definition=definition), dtype=np.float64), definition
-        except TypeError:                          # a catalog.r_v_mpc from before the definitions
-            pass
-    return catalog.r_v_mpc(cat), "crossing"
+# ---------------------------------------------------------------- lamina's tables
+
+def stats_of(t) -> dict:
+    """One snapshot's statistics as the figures read them, from its 'lamina population' table."""
+    st = {k: int(t[f"@{k}"]) for k in ("n_total", "n_bbks", "n_resolved", "n_deep", "n_counted", "n_no_rv",
+                                       "n_overlapping", "n_rv_all", "n_sf", "n_sf_never_below", "n_sf_capped")}
+    st.update({k: np.asarray(t[k], dtype=float) for k in ("r_eff_pct", "r_v_pct", "e_pct", "p_pct", "delta_pct")})
+    st.update({f"_{k}": np.asarray(t[k], dtype=float) for k in ("r_eff", "delta_resolved", "r_v", "delta_counted", "e",
+                                                                "p", "delta_valid", "r_v_sf", "delta")})
+    st.update(frac_sf_defined=float(t["@frac_sf_defined"]), rv_sf_definition=str(t["@rv_sf_definition"]),
+              max_axis_mpc=float(t["@max_axis_mpc"]), sigma_mpc=float(t["@sigma_mpc"]),
+              sigma_cells=float(t["@sigma_cells"]), box_mpc=float(t["@box_mpc"]), redshift=float(t["@redshift"]),
+              grf={"e": np.asarray(t["grf_e_pct"]), "p": np.asarray(t["grf_p_pct"])}, table=t)
+    return st
 
 
-def ratio_at(r_v, box_mpc, r0, z, half=RATIO_HALF_WIDTH, model=SIZE_FUNCTION_MODEL):
-    """The theory is averaged over the same window (it falls by decades across a wide bin)."""
-    r = np.asarray(r_v, dtype=np.float64)
-    r = r[np.isfinite(r)]
-    if not (np.isfinite(r0) and r0 > 0 and np.isfinite(z)):
-        return np.nan, np.nan, 0
-    n = int(((r >= r0 * math.exp(-half)) & (r < r0 * math.exp(half))).sum())
-    grid = r0 * np.exp(np.linspace(-half, half, 41))
-    th = np.float64(np.mean(theory.void_size_function(grid, z, model)))    # 0 at high z: an inf ratio, not a raise
-    meas = n / (float(box_mpc) ** 3 * 2.0 * half)
-    return meas / th, math.sqrt(max(n, 1)) / (float(box_mpc) ** 3 * 2.0 * half) / th, n
+def population_table(sim, snap, method, prefix, work, args, extra=(), tag="") -> dict:
+    """'lamina population' of one snapshot under this process's catalogue settings (smoothing, gate); its table."""
+    out = Path(work) / f"population_{int(snap):03d}{tag}.h5"
+    lamina.run("population", *lamina.output_args(sim, snap, method, prefix), "-o", out, "--size-rv", args.size_rv,
+               *(["--keep-overlaps"] if args.keep_overlaps else []), "--model", SIZE_FUNCTION_MODEL,
+               *lamina.catalogue_args(), *extra, say=None)
+    return lamina.read_table(out)
 
 
-def bbks_valid(cat):
-    """The correlation scripts' validity mask (plot_marked_correlation_BBKS.void_sample)."""
-    e, p = cat["bbks_params"][:, 0], cat["bbks_params"][:, 1]
-    return np.isfinite(e) & np.isfinite(p) & (e >= 0) & (np.abs(p) <= e)
-
-
-def snapshot_stats(cat, n_grid=None, keep_overlaps=False, size_rv=SIZE_FUNCTION_RV, raw=None):
-    """Per-snapshot population statistics from one pipeline void catalog. The size function's sample: the same with
-    R_v under 'size_rv' (r_v_definition; '_r_v_sf', its definition in 'rv_sf_definition')."""
-    valid = bbks_valid(cat)
-    resolved = cat["well_resolved"].astype(bool)
-    deep = resolved & (cat["delta_values"] < config.DEEP_VOID_THRESHOLD)
-
-    e, p = cat["bbks_params"][:, 0], cat["bbks_params"][:, 1]
-    r_eff = catalog.r_eff_mpc(cat)          # (a b c)^(1/3) where well resolved, NaN elsewhere: the one definition
-    r_v = catalog.r_v_mpc(cat)
-    with_rv = resolved & np.isfinite(r_v)
-    counted = with_rv if keep_overlaps else catalog.distinct_mask(cat, with_rv, int(n_grid or config.FIELD_RESOLUTION))
-    # said, not silent: the resolved voids without R_v (no crossing within 15 sigma: the larger,
-    # deeper ones -- the large-R end of n(>R_v) is low by them) and those inside a deeper void's region
-    if size_rv == "crossing" or (size_rv == RAW_RV and raw is None):
-        r_sf, sf_def, sf_sel = r_v, "crossing", counted
-    elif size_rv == RAW_RV:
-        r_sf, sf_def = np.asarray(raw["r_mpc"], dtype=np.float64), RAW_RV
-        with_sf = resolved & np.isfinite(r_sf)
-        sf_sel = with_sf if keep_overlaps else catalog.distinct_mask(cat, with_sf, int(n_grid or config.FIELD_RESOLUTION))
-    else:
-        r_sf, sf_def = r_v_definition(cat, size_rv)
-        with_sf = resolved & np.isfinite(r_sf)
-        sf_sel = with_sf if keep_overlaps else catalog.distinct_mask(cat, with_sf, int(n_grid or config.FIELD_RESOLUTION))
-
-    def pct(x, sel):
-        x = np.asarray(x, dtype=float)[sel]
-        x = x[np.isfinite(x)]
-        return np.percentile(x, PCT) if x.size else np.full(3, np.nan)
-
-    return {
-        "n_total": int(len(cat["coords"])),
-        "n_bbks": int(valid.sum()),
-        "n_resolved": int(resolved.sum()),
-        "n_deep": int(deep.sum()),
-        "n_counted": int(counted.sum()),
-        "n_no_rv": int((resolved & ~np.isfinite(r_v)).sum()),
-        "n_overlapping": int(with_rv.sum() - counted.sum()),
-        "n_rv_all": int(np.isfinite(r_v).sum()),
-        "n_sf": int(sf_sel.sum()),
-        # the fraction of the distinct (crossing R_v) voids whose size_rv radius exists: delta08 is NaN
-        # where no sphere about the minimum is as empty as -0.8
-        "frac_sf_defined": float(np.isfinite(r_sf[counted]).mean()) if counted.any() else float("nan"),
-        "rv_sf_definition": sf_def,
-        # delta08raw only: of the distinct (crossing R_v) voids, those whose raw enclosed contrast never
-        # went below -0.8 within reach (a wisp on the centre) and those still below at the reach (no crossing)
-        "n_sf_never_below": int(np.asarray(raw["never_below"])[counted].sum()) if sf_def == RAW_RV else 0,
-        "n_sf_capped": int(np.asarray(raw["capped"])[counted].sum()) if sf_def == RAW_RV else 0,
-        "r_eff_pct": pct(r_eff, resolved),
-        "r_v_pct": pct(r_v, counted),
-        "e_pct": pct(e, valid),
-        "p_pct": pct(p, valid),
-        "delta_pct": pct(cat["delta_values"], np.ones(len(e), bool)),
-        # raw samples for the distribution and abundance figures
-        "_r_eff": r_eff[resolved & np.isfinite(r_eff)],
-        "_delta_resolved": np.asarray(cat["delta_values"], dtype=float)[resolved & np.isfinite(r_eff)],
-        "_r_v": r_v[counted],
-        "_delta_counted": np.asarray(cat["delta_values"], dtype=float)[counted],
-        "_e": e[valid], "_p": p[valid],
-        "_delta_valid": np.asarray(cat["delta_values"], dtype=float)[valid],
-        "_r_v_sf": r_sf[sf_sel],
-        "_delta": np.asarray(cat["delta_values"], dtype=float),
-    }
+def used_of(t) -> tuple:
+    """(method, prefix) of a table's grids, the prefix as io names it ('ps_output.' for PS-DTFE's own)."""
+    m = str(t["@method"])
+    return m, (f"{t['@prefix']}." if t["@prefix"] else catalog.DEFAULT_PREFIX.get(m, ""))
 
 
 def size_function_figure(stats, panel, ztab, box, args, methods, path) -> dict:
     """The arrays for population_stats.npz."""
-    sig = pipeline.smoothing_length_mpc()
-    edges = np.geomspace(0.3 * sig, 30.0 * sig, 16)
+    tabs = {s: stats[s]["table"] for s in panel}
+    sig = float(stats[panel[0]]["sigma_mpc"]) if panel else pipeline.smoothing_length_mpc()
+    edges = tabs[panel[0]]["edges_mpc"] if panel else np.geomspace(0.3 * sig, 30.0 * sig, 16)
     mid = np.sqrt(edges[1:] * edges[:-1])
-    radii = np.geomspace(0.3 * sig, 30.0 * sig, 40)
+    radii = tabs[panel[0]]["radii_mpc"] if panel else np.geomspace(0.3 * sig, 30.0 * sig, 40)
     fine = np.geomspace(0.3 * sig, 30.0 * sig, 200)
     defs = sorted({stats[s]["rv_sf_definition"] for s in panel})
     if args.size_rv not in defs:                   # said, not silent, until the catalogues carry it
@@ -172,35 +109,30 @@ def size_function_figure(stats, panel, ztab, box, args, methods, path) -> dict:
     out = {"size_function_rv": "/".join(defs) or args.size_rv, "size_function_model": SIZE_FUNCTION_MODEL,
            "size_function_edges_mpc": edges, "size_function_radii_mpc": radii, "size_function_theory_r_mpc": fine}
     for c_, s in zip(colors, panel):
-        st, z = stats[s], float(ztab.get(s, np.nan))
+        st, t, z = stats[s], tabs[s], float(ztab.get(s, np.nan))
         rv = st["_r_v_sf"]
-        n_cum, err, cnt = catalog.void_abundance(rv, box[s], radii)
-        dn, derr, dcnt = catalog.void_dn_dlnr(rv, box[s], edges)
+        n_cum, err, cnt = t["sf_n_cum"], t["sf_n_cum_err"], t["sf_count_cum"]
+        dn, derr, dcnt = t["sf_dn_dlnr"], t["sf_dn_dlnr_err"], t["sf_count_bin"]
         lab = f"z={z:.2f} (n={rv.size})"
         ok, okd = cnt > 0, dcnt > 0
         axes[0].errorbar(radii[ok], n_cum[ok], yerr=err[ok], fmt="o", ms=3, color=c_, capsize=2, label=lab)
         axes[1].errorbar(mid[okd], dn[okd], yerr=derr[okd], fmt="o", ms=3, color=c_, capsize=2, label=lab)
-        med = float(np.median(rv)) if rv.size else np.nan
+        med = float(t["@sf_median_rv_mpc"])
+        ratio, rerr, rn = float(t["@sf_ratio_at_median"]), float(t["@sf_ratio_at_median_err"]), int(t["@sf_ratio_count"])
         out[f"size_function_{s}_frac_defined"] = float(st.get("frac_sf_defined", np.nan))
-        with np.errstate(over="ignore", divide="ignore", invalid="ignore"):
-            ratio, rerr, rn = ratio_at(rv, box[s], med, z)
         out.update({f"size_function_{s}_dn_dlnr": dn, f"size_function_{s}_dn_dlnr_err": derr,
                     f"size_function_{s}_n_cum": n_cum, f"size_function_{s}_n_cum_err": err,
                     f"size_function_{s}_median_rv_mpc": med, f"size_function_{s}_ratio_at_median": ratio,
                     f"size_function_{s}_ratio_at_median_err": rerr})
-        if not np.isfinite(z):
+        if not np.isfinite(z) or "sf_theory_dn_dlnr" not in t:
             continue                               # no redshift: no theory to draw
-        th = theory.void_size_function(fine, z, SIZE_FUNCTION_MODEL)
-        th_cum = theory.void_cumulative(radii, z, model=SIZE_FUNCTION_MODEL)
+        th, th_cum = t["sf_theory_dn_dlnr"], t["sf_theory_n_cum"]
         out[f"size_function_{s}_theory_dn_dlnr"] = th
         # at high z the model's voids are exp-rare (sigma << |delta_v|: no region has shell-crossed), so its curve
         # falls through any axis: drawn only where it is within the axes' 1e-12 Mpc^-3 floor
         axes[0].plot(radii, np.where(th_cum > 1e-12, th_cum, np.nan), color=c_, lw=1.2)
-        axes[1].plot(fine, np.where(th > 1e-12, th, np.nan), color=c_, lw=1.2)
-        th_mid = np.array([np.mean(theory.void_size_function(np.geomspace(lo, hi, 21), z, SIZE_FUNCTION_MODEL))
-                           for lo, hi in zip(edges[:-1], edges[1:])])
-        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-            rr, re_ = dn / th_mid, derr / th_mid
+        axes[1].plot(t["sf_theory_r_mpc"], np.where(th > 1e-12, th, np.nan), color=c_, lw=1.2)
+        rr, re_ = t["sf_ratio_bin"], t["sf_ratio_bin_err"]
         okr = okd & np.isfinite(rr) & (rr > RATIO_SHOWN[0]) & (rr < RATIO_SHOWN[1])
         if okr.any():
             axes[2].errorbar(mid[okr], rr[okr], yerr=re_[okr], fmt="o-", ms=3, lw=1.0, color=c_, capsize=2,
@@ -214,12 +146,13 @@ def size_function_figure(stats, panel, ztab, box, args, methods, path) -> dict:
               f"({out['size_function_rv']}, defined for {st.get('frac_sf_defined', np.nan):.1%} of the distinct voids; "
               f"sigma {sig:.3g} Mpc); measured/{SIZE_FUNCTION_MODEL} there {ratio:.3g} +- {rerr:.2g} ({rn} voids "
               f"within exp(+-{RATIO_HALF_WIDTH}))")
-    cut = pipeline.ellipsoid_cuts_mpc()["max_axis_mpc"]
+    cut = min((stats[s]["max_axis_mpc"] for s in panel), default=np.inf)
     for ax in axes:
         ax.set_xscale("log")
         ax.set_xlabel(r"$R_v$ [Mpc]")
         ax.grid(alpha=0.3, which="both")
-        ax.axvline(cut, color="0.4", lw=0.8, ls=":")
+        if np.isfinite(cut):
+            ax.axvline(cut, color="0.4", lw=0.8, ls=":")
     axes[0].set_yscale("log"); axes[1].set_yscale("log"); axes[2].set_yscale("log")
     axes[2].set_ylim(*RATIO_SHOWN)
     for ax in axes[:2]:
@@ -235,7 +168,8 @@ def size_function_figure(stats, panel, ztab, box, args, methods, path) -> dict:
     # where the sample is cut, said on the figure: the ellipsoid gate's max semi-axis (dotted) bounds R_eff ~ 1.75 R_v,
     # and the resolved voids without an R_v (the larger, deeper ones) are missing from the large-R end
     no_rv = sum(stats[s]["n_no_rv"] for s in panel)
-    axes[1].text(0.02, 0.03, f"catalogue smoothed at sigma = {config.SMOOTHING_SIGMA_CELLS:g} cells = {sig:.3g} Mpc\n"
+    sig_cells = stats[panel[0]]["sigma_cells"] if panel else config.SMOOTHING_SIGMA_CELLS
+    axes[1].text(0.02, 0.03, f"catalogue smoothed at sigma = {sig_cells:g} cells = {sig:.3g} Mpc\n"
                  f"dotted: max semi-axis cut {cut:.3g} Mpc; {no_rv} resolved voids without R_v not counted"
                  + (f"\nR_v: {out['size_function_rv']} ({args.size_rv} not in the catalogue)"
                     if args.size_rv not in defs else f"\nR_v: {out['size_function_rv']}")
@@ -284,32 +218,6 @@ def size_smooth_tag(size_smooth) -> str:
     return "" if math.isclose(ss, SIZE_SMOOTH_CELLS) else f"_ss{ss:g}"
 
 
-def raw_for(prod, cat, size_rv):
-    """raw_radius.raw_radii of the catalogue's well-resolved rows when the size function asks for 'delta08raw',
-    else None; called while 'prod' still holds its grids."""
-    return raw_radius.raw_radii(prod, cat) if size_rv == RAW_RV else None
-
-
-def size_function_stats(args, snaps, keep_overlaps=False) -> dict:
-    """A snapshot that cannot be read is said and left out."""
-    out = {}
-    for s in snaps:
-        prod = pipeline.products(s, sim=args.sim, method=args.method, prefix=args.prefix, data_root=args.data_root)
-        try:
-            _cell, _box, n_, _src = catalog.frame_of(prod)
-            cat = prod.voids()
-            raw = raw_for(prod, cat, args.size_rv)
-        except (OSError, ValueError) as e:
-            print(f"  size function: snap {s:3d} at {config.SMOOTHING_SIGMA_CELLS:g} cells left out: {e}")
-            continue
-        finally:
-            prod.release()
-        out[s] = snapshot_stats(cat, n_, keep_overlaps, args.size_rv, raw)
-    return out
-
-
-# ---------------------------------------------------------------- the size function at fixed R (--size-fixed-r)
-
 def fixed_r_smoothings(cells=None, mpc=None) -> list:
     """The fixed-R figure's smoothings as [(kind, value, sigma_mpc)], kind 'cells' or 'mpc', in this simulation's
     frame. Neither list given: FIXED_R_SMOOTH_CELLS; either given: only those."""
@@ -338,249 +246,116 @@ def fixed_r_label(kind, value, sig) -> str:
             else f"{sig:.4g} Mpc = {sig / float(config.CELL_SIZE):.3g} cells")
 
 
-def _drop_same_centre(sel, centres, depth) -> tuple:
-    """(sel without the rows whose re-centred cell another selected row already holds -- the deeper by 'depth' kept
-    --, how many were dropped)."""
-    sel = np.asarray(sel, dtype=bool).copy()
-    rows = np.nonzero(sel)[0]
-    rows = rows[np.argsort(np.asarray(depth, dtype=np.float64)[rows], kind="stable")]
-    seen, ndup = set(), 0
-    for i in rows:
-        key = tuple(int(v) for v in centres[i])
-        if key in seen:
-            sel[i] = False
-            ndup += 1
-        else:
-            seen.add(key)
-    return sel, ndup
+def fixed_r_tag(smooths, r_range=None) -> str:
+    """The png/npz name tag of a fixed-R run: '' for the default smoothings, else '_c10-5-3' (cells) / '_m2.1625'
+    (Mpc), and '_R<lo>-<hi>' for a given range -- runs with other smoothings never overwrite each other."""
+    cells = [v for k, v, _ in smooths if k == "cells"]
+    mpc = [v for k, v, _ in smooths if k == "mpc"]
+    tag = "" if (not mpc and tuple(cells) == tuple(FIXED_R_SMOOTH_CELLS)) else \
+        (("_c" + "-".join(f"{v:g}" for v in cells)) if cells else "") + \
+        (("_m" + "-".join(f"{v:g}" for v in mpc)) if mpc else "")
+    if r_range is not None:
+        tag += f"_R{float(r_range[0]):g}-{float(r_range[1]):g}"
+    return tag
 
 
-def raw_sphere_distinct(centres, r_cells, sample, n_grid) -> np.ndarray:
-    """The distinct voids by their RAW -0.8 spheres (--fixed-r-distinct raw): among the 'sample' rows with a radius,
-    the largest sphere first, none that OVERLAPS a sphere already kept (centre distance below the sum of the
-    radii, periodic)."""
-    r_cells = np.asarray(r_cells, dtype=np.float64)
-    centres = np.asarray(centres, dtype=np.float64).reshape(-1, 3)
-    rows = np.nonzero(np.asarray(sample, dtype=bool) & np.isfinite(r_cells))[0]
-    rows = rows[np.argsort(-r_cells[rows], kind="stable")]
-    out = np.zeros(r_cells.size, dtype=bool)
-    kc, kr, nk = np.empty((rows.size, 3)), np.empty(rows.size), 0
-    for i in rows:
-        if nk:
-            d = centres[i] - kc[:nk]
-            d -= n_grid * np.rint(d / n_grid)
-            if ((d * d).sum(axis=1) < (kr[:nk] + r_cells[i]) ** 2).any():
-                continue
-        out[i] = True
-        kc[nk], kr[nk] = centres[i], r_cells[i]
-        nk += 1
+def size_function_stats(args, snaps, work) -> dict:
+    """The size function's own catalogue (--size-smooth) of each snapshot: statistics_of its table; a snapshot that
+    cannot be measured is said and left out."""
+    out = {}
+    for s in snaps:
+        try:
+            t = population_table(args.sim, s, args.method, args.prefix, work, args, tag=f"_ss{config.SMOOTHING_SIGMA_CELLS:g}")
+        except RuntimeError as e:
+            print(f"  size function: snap {s:3d} at {config.SMOOTHING_SIGMA_CELLS:g} cells left out: {e}")
+            continue
+        out[s] = stats_of(t)
     return out
 
 
-def fixed_r_samples(args, snaps, smooths, recentre=None, distinct=None) -> tuple:
-    """Returns (entries, box per snapshot, (method, prefix) per snapshot); each entry {'kind', 'value', 'sigma_mpc',
-    'label', 'namespace', 'r': {snap: Mpc}, 'pos': {snap: (n, 3) Mpc}, 'n_resolved', 'n_never_below', 'n_capped',
-    'n_dup': {snap: int}, 'rc': {snap: offsets and radii}}."""
+# ---------------------------------------------------------------- the size function at fixed R (--size-fixed-r)
+
+def fixed_r_samples(args, snaps, smooths, work, recentre=None, distinct=None) -> tuple:
+    """'lamina population --fixed-r' of each snapshot at each smoothing (ungated). Returns (entries, box per snapshot,
+    (method, prefix) per snapshot); each entry {'kind', 'value', 'sigma_mpc', 'label', 'tables': {snap: path},
+    'catalogues': {snap: path}, 'rc': {snap: offsets and radii}, 'n_dup': {snap: int}}."""
     recentre = FIXED_R_RECENTRE if recentre is None else bool(recentre)
     distinct = FIXED_R_DISTINCT if distinct is None else str(distinct)
     entries, box, used = [], {}, {}
-    for kind, value, _sig in smooths:
+    for k, (kind, value, _sig) in enumerate(smooths):
         with smoothing_cells(**{kind: value}):
             sig = pipeline.smoothing_length_mpc()
             ent = {"kind": kind, "value": float(value), "sigma_mpc": float(sig), "label": fixed_r_label(kind, value, sig),
-                   "namespace": pipeline._param_hash(), "r": {}, "pos": {}, "n_resolved": {}, "n_never_below": {},
-                   "n_capped": {}, "n_dup": {}, "rc": {}}
-            print(f"  size function at fixed R: catalogues at {ent['label']} (cache namespace {ent['namespace']})")
+                   "tables": {}, "catalogues": {}, "rc": {}, "n_dup": {}}
+            print(f"  size function at fixed R: catalogues at {ent['label']}")
             for s in snaps:
-                prod = pipeline.products(s, sim=args.sim, method=args.method, prefix=args.prefix,
-                                         data_root=args.data_root)
+                extra = ["--fixed-r", "--distinct", distinct] + (["--recentre"] if recentre else [])
                 try:
-                    cell, box_s, n_, _src = catalog.frame_of(prod)
-                    cat = prod.voids()
-                    raw = raw_radius.raw_radii(prod, cat, recentre=recentre)
-                    used[s] = (prod.fs.method, prod.fs.prefix)
-                except (OSError, ValueError) as e:
+                    t = population_table(args.sim, s, args.method, args.prefix, work, args, extra, tag=f"_fixed{k}")
+                except RuntimeError as e:
                     print(f"  size function at fixed R: snap {s:3d} at {ent['label']} left out: {e}")
                     continue
-                finally:
-                    prod.release()
-                box[s] = float(box_s)
-                resolved = np.asarray(cat["well_resolved"]).astype(bool)
-                r = np.asarray(raw["r_mpc"], dtype=np.float64)
-                centres = np.asarray(raw["coords_rc"] if recentre else cat["coords"], dtype=np.int64)
-                if distinct == "raw":
-                    sel = raw_sphere_distinct(centres, r / float(cell), resolved, int(n_))
-                else:
-                    sel = catalog.distinct_mask(cat, resolved & np.isfinite(r), int(n_))
-                if recentre and distinct != "raw":           # 'raw' already keeps one of a shared centre
-                    # two minima of one void can re-centre onto the same raw minimum: counted once, the
-                    # deeper catalogue row kept; the number dropped is said and saved
-                    sel, ent["n_dup"][s] = _drop_same_centre(sel, centres, np.asarray(cat["delta_values"]))
-                    r0 = np.asarray(raw["r0_mpc"], dtype=np.float64)[sel]
-                    off = np.asarray(raw["offset_cells"], dtype=np.float64)[sel]
-                    ent["rc"][s] = {"offset_cells": off, "offset_sigma": off * float(cell) / float(sig),
-                                    "r0_mpc": r0, "r_mpc": r[sel]}
-                    grown = np.isfinite(r0) & (r[sel] > r0 * (1 + 1e-9))
-                    print(f"    snap {s:3d}: re-centred {int(sel.sum())} distinct voids: median offset "
-                          f"{np.median(off):.2f} cells = {np.median(off) * float(cell) / float(sig):.2f} sigma, "
-                          f"median R/R0 {np.nanmedian(r[sel] / r0):.3f}, radius grew for {grown.mean():.0%}, "
-                          f"{ent['n_dup'][s]} duplicate centres dropped, {int((~np.isfinite(r0)).sum())} had no R0")
-                ent["r"][s] = r[sel]
-                ent["pos"][s] = (centres[sel].astype(np.float64) + 0.5) * float(cell)
-                ent["n_resolved"][s] = int(resolved.sum())
-                ent["n_never_below"][s] = int(np.asarray(raw["never_below"])[resolved].sum())
-                ent["n_capped"][s] = int(np.asarray(raw["capped"])[resolved].sum())
+                used[s] = used_of(t)
+                box[s] = float(t["@box_mpc"])
+                ent["tables"][s] = Path(work) / f"population_{int(s):03d}_fixed{k}.h5"
+                ent["catalogues"][s] = str(t["@catalogue"])
+                if recentre:
+                    r = np.asarray(t["fixed_r_r_mpc"])
+                    r0 = np.asarray(t["fixed_r_rc_r0_mpc"])
+                    off = np.asarray(t["fixed_r_rc_offset_cells"])
+                    ent["rc"][s] = {"offset_cells": off, "offset_sigma": np.asarray(t["fixed_r_rc_offset_sigma"]),
+                                    "r0_mpc": r0, "r_mpc": r}
+                    ent["n_dup"][s] = int(t.get("@fixed_r_n_dup", 0))
+                    grown = np.isfinite(r0) & (r > r0 * (1 + 1e-9))
+                    with np.errstate(invalid="ignore", divide="ignore"):
+                        print(f"    snap {s:3d}: re-centred {r.size} distinct voids: median offset "
+                              f"{np.median(off):.2f} cells = {np.median(off) * float(t['@cell_mpc']) / float(sig):.2f} "
+                              f"sigma, median R/R0 {np.nanmedian(r / r0):.3f}, radius grew for {grown.mean():.0%}, "
+                              f"{ent['n_dup'][s]} duplicate centres dropped, {int((~np.isfinite(r0)).sum())} had no R0")
         entries.append(ent)
     return entries, box, used
 
 
-def fixed_r_range(samples, sigmas, box_mpc, r_range=None) -> tuple:
-    """The common complete range (r_lo, r_hi) in Mpc of the radius samples (one per smoothing) found at 'sigmas':
-    r_lo = FIXED_R_MIN_SIGMA x the LARGEST sigma, r_hi = the smallest over the smoothings of the radius with
-    FIXED_R_MIN_COUNT voids at or above it, at most the raw reach (raw_radius.RAW_REACH_FRAC L)."""
-    if r_range is not None:
-        lo, hi = float(r_range[0]), float(r_range[1])
-    else:
-        lo = FIXED_R_MIN_SIGMA * float(max(sigmas))
-        tops = []
-        for r in samples:
-            r = np.sort(np.asarray(r, dtype=np.float64)[np.isfinite(r)])
-            tops.append(r[-FIXED_R_MIN_COUNT] if r.size >= FIXED_R_MIN_COUNT else -np.inf)
-        hi = min(min(tops), raw_radius.RAW_REACH_FRAC * float(box_mpc))
-        if hi < FIXED_R_MIN_WIDTH * lo:
-            return np.nan, np.nan
-    return (lo, hi) if np.isfinite(lo) and np.isfinite(hi) and hi > lo else (np.nan, np.nan)
-
-
-def bootstrap_counts(r, pos, box_mpc, edges, radii, nsub=None, nboot=None, seed=None) -> dict:
-    """Sub-cube bootstrap of the counts of radii 'r' (centres 'pos', Mpc) in the bins 'edges', above each of 'radii'
-    and in [edges[0], edges[-1]): the box cut into nsub^3 cubes, nsub^3 of them drawn with replacement per draw
-    (the sample variance of a clustered population, which Poisson's sqrt N leaves out). {'hist'."""
-    nsub = int(nsub or FIXED_R_NSUB)
-    nboot = int(nboot or FIXED_R_NBOOT)
-    r = np.asarray(r, dtype=np.float64)
-    pos = np.asarray(pos, dtype=np.float64).reshape(-1, 3)
-    edges, radii = np.asarray(edges, dtype=np.float64), np.asarray(radii, dtype=np.float64)
-    ncube = nsub ** 3
-    ijk = np.clip(np.floor(np.mod(pos, float(box_mpc)) / float(box_mpc) * nsub).astype(np.int64), 0, nsub - 1)
-    cube = (ijk[:, 0] * nsub + ijk[:, 1]) * nsub + ijk[:, 2]
-    hist = np.zeros((ncube, edges.size - 1))
-    cum = np.zeros((ncube, radii.size))
-    tot = np.zeros(ncube)
-    for c in range(ncube):
-        rc = r[cube == c]
-        hist[c] = np.histogram(rc[rc < edges[-1]], bins=edges)[0]
-        cum[c] = (rc[:, None] > radii[None, :]).sum(axis=0)
-        tot[c] = ((rc >= edges[0]) & (rc < edges[-1])).sum()
-    rng = np.random.default_rng(FIXED_R_SEED if seed is None else seed)
-    draws = rng.integers(0, ncube, size=(nboot, ncube))
-    mult = np.stack([np.bincount(d, minlength=ncube) for d in draws]).astype(np.float64)    # (nboot, ncube)
-    return {"hist": mult @ hist, "cum": mult @ cum, "tot": mult @ tot}
-
-
-def fixed_r_statistics(entries, box, ztab, snaps, r_range=None, model=SIZE_FUNCTION_MODEL) -> dict:
-    """The fixed-R comparison per snapshot: the common range (fixed_r_range), per smoothing n(>R) and dn/dlnR with
-    Poisson and sub-cube bootstrap errors, the bin-averaged model (theory.void_dn_dlnr_binned), the ratio per bin
-    and ONE ratio per smoothing over the whole range."""
+def fixed_r_statistics(entries, ztab, snaps, work, r_range=None, model=SIZE_FUNCTION_MODEL) -> dict:
+    """The fixed-R comparison per snapshot ('lamina population --fixed-r-combine' of its catalogues at every
+    smoothing): the common range, per smoothing n(>R) and dn/dlnR with Poisson and sub-cube bootstrap errors, the
+    model, the ratio per bin and ONE ratio per smoothing over the whole range, the tests."""
     out = {}
     for s in snaps:
-        have = [e for e in entries if s in e["r"]]
-        z = float(ztab.get(s, np.nan))
-        if not have or s not in box:
+        have = [e for e in entries if s in e["tables"]]
+        if not have:
             continue
-        b = float(box[s])
-        vol = b ** 3
-        lo, hi = fixed_r_range([e["r"][s] for e in have], [e["sigma_mpc"] for e in have], b, r_range)
-        lo0 = FIXED_R_MIN_SIGMA * max(e["sigma_mpc"] for e in have) if r_range is None else float(r_range[0])
-        st = {"z": z, "box_mpc": b, "r_lo": lo, "r_hi": hi, "labels": [e["label"] for e in have],
-              "sigma_mpc": np.array([e["sigma_mpc"] for e in have]), "empty": not np.isfinite(lo), "per": [],
-              # the voids above the range's lower end per smoothing: said when the range is empty (why no test)
-              "n_above_lo": np.array([int((np.asarray(e["r"][s]) >= lo0).sum()) for e in have]), "lo0": lo0}
+        path = Path(work) / f"fixed_r_{int(s):03d}.h5"
+        lamina.run("population", "--fixed-r-combine", *[e["tables"][s] for e in have], "-o", path, "--model", model,
+                   "--nsub", FIXED_R_NSUB, "--n-boot", FIXED_R_NBOOT,
+                   *(["--range", repr(float(r_range[0])), repr(float(r_range[1]))] if r_range is not None else []),
+                   say=None)
+        t = lamina.read_table(path)
+        z = float(ztab.get(s, t["@redshift"]))
+        st = {"z": z, "box_mpc": float(t["@box_mpc"]), "r_lo": float(t["@r_lo"]), "r_hi": float(t["@r_hi"]),
+              "labels": [e["label"] for e in have], "sigma_mpc": np.asarray(t["sigma_mpc"]), "empty": bool(t["@empty"]),
+              "per": [], "n_above_lo": np.asarray(t["n_above_lo"]), "lo0": float(t["@lo0"])}
         out[s] = st
-        if st["empty"] or not np.isfinite(z):
-            st["empty"] = True
+        if st["empty"]:
             continue
-        edges = np.geomspace(lo, hi, FIXED_R_BINS + 1)
-        mid = np.sqrt(edges[1:] * edges[:-1])
-        radii = np.geomspace(lo, hi, 24)
-        dln = np.log(edges[1:] / edges[:-1])
-        th_bin = theory.void_dn_dlnr_binned(edges, z, model=model)
-        th_cum = theory.void_cumulative(radii, z, model=model)
-        th_tot = theory.void_number_between(lo, hi, z, model=model)
-        st.update(edges=edges, mid=mid, radii=radii, theory_dn_dlnr=th_bin, theory_n_cum=th_cum, theory_total=th_tot)
-        boot_ratio = []
-        for e in have:
-            r = e["r"][s]
-            n_cum, err, cnt = catalog.void_abundance(r, b, radii)
-            # half-open [lo, hi) like n_total, the bootstrap and Vdn's number: hi is a sample radius
-            # (the scarcest smoothing's 5th largest) that np.histogram's closed last bin would count, one void too many
-            dn, derr, dcnt = catalog.void_dn_dlnr(r[r < hi], b, edges)
-            bs = bootstrap_counts(r, e["pos"][s], b, edges, radii)
-            n_tot = int(((r >= lo) & (r < hi)).sum())
-            with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
-                ratio_bin = dn / th_bin
-                p = {"label": e["label"], "sigma_mpc": e["sigma_mpc"], "n_cum": n_cum, "n_cum_err": err,
-                     "n_cum_boot": bs["cum"].std(axis=0) / vol, "count_cum": cnt,
-                     "dn_dlnr": dn, "dn_dlnr_err": derr, "dn_dlnr_boot": bs["hist"].std(axis=0) / (vol * dln),
-                     "count_bin": dcnt, "ratio_bin": ratio_bin, "ratio_bin_err": derr / th_bin,
-                     "ratio_bin_boot": bs["hist"].std(axis=0) / (vol * dln) / th_bin, "n_total": n_tot,
-                     "n_distinct": int(r.size), "n_resolved": int(e["n_resolved"].get(s, 0)),
-                     "n_never_below": int(e["n_never_below"].get(s, 0)), "n_capped": int(e["n_capped"].get(s, 0)),
-                     "n_expected": vol * th_tot, "ratio": n_tot / (vol * th_tot), "ratio_err": math.sqrt(max(n_tot, 1)) / (vol * th_tot),
-                     "ratio_boot": float(bs["tot"].std()) / (vol * th_tot)}
+        st.update(edges=t["edges_mpc"], mid=t["mid_mpc"], radii=t["radii_mpc"], theory_dn_dlnr=t["theory_dn_dlnr"],
+                  theory_n_cum=t["theory_n_cum"], theory_total=float(t["@theory_total"]))
+        for k, e in enumerate(have):
+            p = {"label": e["label"], "sigma_mpc": e["sigma_mpc"]}
+            for key in ("n_cum", "n_cum_err", "n_cum_boot", "count_cum", "dn_dlnr", "dn_dlnr_err", "dn_dlnr_boot",
+                        "count_bin", "ratio_bin", "ratio_bin_err", "ratio_bin_boot"):
+                p[key] = np.asarray(t[key][k])
+            for key in ("n_total", "n_distinct", "n_resolved", "n_never_below", "n_capped"):
+                p[key] = int(t[key][k])
+            for key in ("n_expected", "ratio", "ratio_err", "ratio_boot"):
+                p[key] = float(t[key][k])
             st["per"].append(p)
-            boot_ratio.append(bs["tot"] / (vol * th_tot))        # this smoothing's whole-range ratio per draw
-        rat = np.array([p["ratio"] for p in st["per"]])
-        errs = np.array([max(p["ratio_err"], p["ratio_boot"]) for p in st["per"]])
-        st["ratio_mean"] = float(np.mean(rat))
-        st["ratio_scatter"] = float(np.std(rat)) if rat.size > 1 else 0.0       # across the smoothings
-        st["ratio_err_typical"] = float(np.median(errs))
-        st["consistent"] = bool(np.all(np.abs(rat - 1.0) <= FIXED_R_CONSISTENT * errs))
-        # 'converged' = no significant difference: the ratios differ by no more than the PAIRED sub-cube bootstrap
-        # allows: they are catalogues of one density field that largely count the same voids, and the sample variance
-        # in 'errs' is common to all of them and cancels in their differences. A chi^2 on independent 'errs' therefore
-        # overstates the spread of the differences and is biased toward 'agree'. bootstrap_counts draws the same
-        # sub-cubes for every smoothing, so the differences per draw carry only what the catalogues do NOT share.
-        st["chi2"] = float(np.sum((rat - rat.mean()) ** 2 / np.maximum(errs, 1e-300) ** 2))
-        st["chi2_95"] = float(_chi2_95(rat.size - 1)) if rat.size > 1 else np.inf
-        st["paired_chi2"], st["paired_max_sigma"] = paired_difference_test(rat, np.array(boot_ratio))
-        st["converged"] = bool(st["paired_chi2"] <= st["chi2_95"])
-        # a forced range (--fixed-r-range) can hold almost no voids: 0 of an expected 0.04 is 'consistent' and says
-        # nothing, so the verdict is withheld below FIXED_R_MIN_COUNT voids in any smoothing
-        st["too_few"] = bool(min(p["n_total"] for p in st["per"]) < FIXED_R_MIN_COUNT)
+        for key in ("ratio_mean", "ratio_scatter", "ratio_err_typical", "chi2", "chi2_95", "paired_chi2",
+                    "paired_max_sigma"):
+            st[key] = float(t[f"@{key}"])
+        for key in ("consistent", "converged", "too_few"):
+            st[key] = bool(t[f"@{key}"])
     return out
-
-
-def paired_difference_test(rat, boot) -> tuple:
-    """(chi^2 for n - 1 dof, the largest pairwise difference in sigma) of the ratios 'rat' (n smoothings) against
-    their PAIRED bootstrap draws 'boot' (n, nboot) -- the same resamples for every smoothing: the contrasts rat[k]
-    - rat[0] with the covariance of their draws."""
-    rat = np.asarray(rat, dtype=np.float64)
-    boot = np.asarray(boot, dtype=np.float64).reshape(rat.size, -1)
-    if rat.size < 2:
-        return 0.0, 0.0
-    tol = 1e-9 * max(float(np.max(np.abs(rat))), 1e-300)
-
-    def _sig(d, var):
-        return 0.0 if abs(d) <= tol else (abs(d) / math.sqrt(var) if var > tol ** 2 else np.inf)
-
-    d = rat[1:] - rat[0]
-    db = boot[1:] - boot[0]
-    cov = np.atleast_2d(np.cov(db))
-    lam, vec = np.linalg.eigh(cov)
-    proj = vec.T @ d
-    chi2 = 0.0
-    for lm, pr in zip(lam, proj):
-        s_ = _sig(pr, lm)
-        chi2 = np.inf if not np.isfinite(s_) else chi2 + s_ * s_
-    pair = max(_sig(rat[k] - rat[j], float(np.var(boot[k] - boot[j], ddof=1)))
-               for k in range(rat.size) for j in range(k))
-    return float(chi2), float(pair)
-
-
-def _chi2_95(dof: int) -> float:
-    from scipy.stats import chi2
-    return chi2.ppf(0.95, dof)
 
 
 def fixed_r_verdict(st) -> str:
@@ -700,19 +475,6 @@ def fixed_r_figure(fstats, snaps, sim, methods, path, model=SIZE_FUNCTION_MODEL,
     return out
 
 
-def fixed_r_tag(smooths, r_range=None) -> str:
-    """The png/npz name tag of a fixed-R run: '' for the default smoothings, else '_c10-5-3' (cells) / '_m2.1625'
-    (Mpc), and '_R<lo>-<hi>' for a given range -- runs with other smoothings never overwrite each other."""
-    cells = [v for k, v, _ in smooths if k == "cells"]
-    mpc = [v for k, v, _ in smooths if k == "mpc"]
-    tag = "" if (not mpc and tuple(cells) == tuple(FIXED_R_SMOOTH_CELLS)) else \
-        (("_c" + "-".join(f"{v:g}" for v in cells)) if cells else "") + \
-        (("_m" + "-".join(f"{v:g}" for v in mpc)) if mpc else "")
-    if r_range is not None:
-        tag += f"_R{float(r_range[0]):g}-{float(r_range[1]):g}"
-    return tag
-
-
 def fixed_r_main(args, ztab) -> Path:
     """--size-fixed-r: only the fixed-R size function figure and its npz. Refuses unless
     DTFE_VOID_GATE=none: gated, the ellipsoid gate truncates the large voids differently at each smoothing (TNG100
@@ -724,10 +486,11 @@ def fixed_r_main(args, ztab) -> Path:
     snaps = [int(s) for s in (args.panel_snaps or FIXED_R_SNAPS)]
     recentre = FIXED_R_RECENTRE if getattr(args, "fixed_r_recentre", None) is None else bool(args.fixed_r_recentre)
     distinct = getattr(args, "fixed_r_distinct", None) or FIXED_R_DISTINCT
-    entries, box, used = fixed_r_samples(args, snaps, smooths, recentre, distinct)
-    if not used:
-        raise SystemExit(f"no {args.method} field grids for {args.sim} at snapshots {snaps} -- nothing to analyse")
-    fstats = fixed_r_statistics(entries, box, ztab, snaps, args.fixed_r_range)
+    with tempfile.TemporaryDirectory(prefix="void_population_") as work:
+        entries, box, used = fixed_r_samples(args, snaps, smooths, work, recentre, distinct)
+        if not used:
+            raise SystemExit(f"no {args.method} field grids for {args.sim} at snapshots {snaps} -- nothing to analyse")
+        fstats = fixed_r_statistics(entries, ztab, snaps, work, args.fixed_r_range)
     methods = sorted({m for m, _p in used.values()})
     name_tag = catalog.output_tag(used.values())
     with smoothing_cells(cells=config.PRODUCTION_SMOOTHING[0]):
@@ -750,8 +513,6 @@ def fixed_r_main(args, ztab) -> Path:
             arrs[f"fixed_r_rc_{s_}_{k}_n_dup"] = int(v)
     arrs["fixed_r_recentre"] = bool(recentre)
     arrs["fixed_r_distinct"] = np.str_(distinct)
-    if recentre:
-        arrs["fixed_r_rc_settings"] = raw_radius.settings_rc()
     if fstats and all(st["empty"] for st in fstats.values()):     # TNG300 at 10 / 5 / 3 cells: 3 sigma = 17.7 Mpc
         print("  size function at fixed R: no z has a common range -- the largest smoothing sets the lower end; try "
               f"smaller ones, e.g. fixed-r-smooth-mpc {config.CROSSBOX_SMOOTHING_MPC:g} with fixed-r-smooth 3 2")
@@ -759,7 +520,7 @@ def fixed_r_main(args, ztab) -> Path:
                         fixed_r_smoothing_kind=np.array([k for k, _v, _s in smooths]),
                         fixed_r_smoothing_value=np.array([v for _k, v, _s in smooths]),
                         fixed_r_smoothing_mpc=np.array([e["sigma_mpc"] for e in entries]),
-                        fixed_r_namespaces=np.array([e["namespace"] for e in entries]),
+                        fixed_r_catalogues=np.array([";".join(e["catalogues"].get(s, "") for s in snaps) for e in entries]),
                         box_mpc=np.array([box.get(s, np.nan) for s in snaps]), **arrs)
     print(f"-> {path} (+ .npz)")
     return path
@@ -781,8 +542,7 @@ def build_parser():
     parser.add_argument("--size-rv-definition", dest="size_rv", choices=SIZE_RV_CHOICES, default=SIZE_FUNCTION_RV,
                         help="the R_v definition of the size function figure (default delta08: where the enclosed "
                              "contrast of the smoothed field reaches -0.8, the theory's radius; crossing while a "
-                             "catalogue lacks it; delta08raw: the same on the raw density about the same centres, "
-                             "measured and cached on first use)")
+                             "catalogue lacks it; delta08raw: the same on the raw density about the same centres)")
     parser.add_argument("--size-smooth", type=float, default=SIZE_SMOOTH_CELLS, metavar="CELLS",
                         help=f"the size function's own catalogue smoothing in cells (default {SIZE_SMOOTH_CELLS:g}: at "
                              "the production 10 cells the delta08 radius is below sigma and mostly undefined); 0 = "
@@ -819,42 +579,31 @@ def build_parser():
     return parser
 
 
-def population_statistics(args, ladder):
-    """snapshot_stats of every snapshot of the ladder with grids (the other estimator's at the panel snapshots with
-    --other-estimator), each snapshot's method, prefix and box, and the refused ones; an unreadable snapshot is left
-    out with a note. Returns (stats, method_used, prefix_used, box, other, refused)."""
+def population_statistics(args, ladder, work):
+    """'lamina population' of every snapshot of the ladder with grids (the other estimator's at the panel snapshots
+    with --other-estimator), each snapshot's method, prefix and box, and the ones left out; a snapshot lamina cannot
+    measure is left out with its reason. Returns (stats, method_used, prefix_used, box, other, refused)."""
     stats, method_used, prefix_used, box, other, refused = {}, {}, {}, {}, {}, []
     panel_want = [int(s) for s in (args.panel_snaps or config.PANEL_SNAPSHOTS)]
     for s in ladder:
-        prod = pipeline.products(s, sim=args.sim, method=args.method, prefix=args.prefix, data_root=args.data_root)
+        if not lamina.has_grids(args.sim, s, args.method, args.prefix):
+            continue                                   # no grids: no output there (silent, as before)
         try:
-            cell_, box[s], _n, _src = catalog.frame_of(prod)    # the header's frame must be config's (DTFE_SIM): else refused
-            cat = prod.voids()
-            method_used[s], prefix_used[s] = prod.fs.method, prod.fs.prefix
-            # the raw radii only where the size function is drawn from THIS catalogue (the panel, no --size-smooth):
-            # each is a raw density grid read
-            raw = (raw_for(prod, cat, args.size_rv)
-                   if s in panel_want and not size_smooth_active(args.size_smooth) else None)
-        except OSError as e:                           # no grids (FileNotFoundError: silent) or an unreadable file
-            if not isinstance(e, FileNotFoundError):
-                print(f"  snap {s:3d}: unreadable, left out: {e}")
-            continue
-        except ValueError as e:                        # the frame (or a bad grid): say so, the snapshot is left out
-            print(f"  snap {s:3d}: REFUSED: {e}")
+            t = population_table(args.sim, s, args.method, args.prefix, work, args)
+        except RuntimeError as e:
+            print(f"  snap {s:3d}: left out: {e}")
             refused.append(s)
             continue
-        finally:
-            prod.release()
-        stats[s] = snapshot_stats(cat, _n, args.keep_overlaps, args.size_rv, raw)
+        method_used[s], prefix_used[s] = used_of(t)
+        stats[s] = stats_of(t)
+        box[s] = stats[s]["box_mpc"]
         if args.other_estimator and s in panel_want:   # only the panel snapshots are drawn: no catalogue for the rest
-            oth = pipeline.products(s, sim=args.sim, method="dtfe" if method_used[s] == "ps" else "ps",
-                                    data_root=args.data_root)
-            try:
-                other[s] = snapshot_stats(oth.voids(), _n, args.keep_overlaps, args.size_rv)
-            except (FileNotFoundError, ValueError):
-                pass
-            finally:
-                oth.release()
+            oth = "dtfe" if method_used[s] == "ps" else "ps"
+            if lamina.has_grids(args.sim, s, oth):
+                try:
+                    other[s] = stats_of(population_table(args.sim, s, oth, None, work, args, tag="_other"))
+                except RuntimeError as e:
+                    print(f"  snap {s:3d}: the other estimator ({oth}) left out: {e}")
     return stats, method_used, prefix_used, box, other, refused
 
 
@@ -876,7 +625,7 @@ def evolution_figure(args, stats, snaps, z, methods, outdir, name_tag):
     # the caveat: the well-resolved count rises and falls with the max-axis cut (10 sigma)
     # turning on as voids grow, while the minima stay nearly flat -- not voids forming at z > 5 and dying since
     ax.text(0.02, 0.97, "well-resolved counts follow the ellipsoid gate (max semi-axis "
-            f"{pipeline.ellipsoid_cuts_mpc()['max_axis_mpc']:.3g} Mpc), not void formation",
+            f"{stats[snaps[-1]]['max_axis_mpc']:.3g} Mpc), not void formation",
             transform=ax.transAxes, fontsize=7, color="0.3", va="top")
     style.set_title(ax, f"{args.sim}: void population evolution ({'/'.join(methods)}, "
                         f"$\\sigma$={config.SMOOTHING_SIGMA_CELLS:g} cells)")
@@ -898,7 +647,7 @@ def evolution_figure(args, stats, snaps, z, methods, outdir, name_tag):
     axes[2].plot(z, med, "s--", ms=4, color="tab:orange", label="median p")
     axes[2].fill_between(z, lo, hi, color="tab:orange", alpha=0.15)
     axes[2].axhline(0, color="gray", lw=0.7, ls=":")
-    grf = theory.minima_shape_percentiles(None)      # all minima of a Gaussian field: the same for every spectrum
+    grf = stats[snaps[-1]]["grf"]                    # all minima of a Gaussian field: the same for every spectrum
     axes[2].axhline(grf["e"][1], color="tab:blue", lw=0.9, ls="-.", alpha=0.7, label="Gaussian field, all minima: median e")
     axes[2].axhline(grf["p"][1], color="tab:orange", lw=0.9, ls="-.", alpha=0.7, label="Gaussian field: median p")
     axes[2].legend(fontsize=8)
@@ -939,9 +688,8 @@ def distribution_figure(args, stats, ztab, methods, outdir, name_tag):
 def abundance_figure(args, stats, other, box, panel, snaps, ztab, methods, outdir, name_tag):
     """population_abundance<tag>.png: n(>R_v), dn/dlnR_v (the other estimator's dashed) and R_v against the
     central delta at the latest panel snapshot. Returns (radii, edges, abund) for the table."""
-    sig = pipeline.smoothing_length_mpc()          # sigma = 0 counts as one cell
-    radii = np.geomspace(0.3 * sig, 30.0 * sig, 40)
-    edges = np.geomspace(0.3 * sig, 30.0 * sig, 16)
+    t0 = stats[snaps[-1]]["table"]
+    radii, edges = t0["radii_mpc"], t0["edges_mpc"]          # 0.3 to 30 sigma (sigma = 0 counts as one cell)
     fig, axes = plt.subplots(1, 3, figsize=(15, 4.6))
     colors = plt.cm.viridis(np.linspace(0.1, 0.9, max(len(panel), 1)))
     abund = {}
@@ -950,8 +698,9 @@ def abundance_figure(args, stats, other, box, panel, snaps, ztab, methods, outdi
         for st_, ls, tag in ((stats[s], "-", ""), (other.get(s), "--", " (other estimator)")):
             if st_ is None:
                 continue
-            n_cum, err, cnt = catalog.void_abundance(st_["_r_v"], box[s], radii)
-            dn, derr, dcnt = catalog.void_dn_dlnr(st_["_r_v"], box[s], edges)
+            t = st_["table"]
+            n_cum, err, cnt = t["abundance_n_cum"], t["abundance_n_cum_err"], t["abundance_count_cum"]
+            dn, derr, dcnt = t["abundance_dn_dlnr"], t["abundance_dn_dlnr_err"], t["abundance_count_bin"]
             abund[f"{s}{'_other' if tag else ''}"] = (n_cum, err, dn, derr)
             ok = cnt > 0
             axes[0].errorbar(radii[ok], n_cum[ok], yerr=err[ok], color=c_, ls=ls, lw=1.4, capsize=2,
@@ -982,7 +731,7 @@ def abundance_figure(args, stats, other, box, panel, snaps, ztab, methods, outdi
 
 
 def size_function_and_table(args, stats, panel, ztab, box, snaps, z, methods, method_used, prefix_used, radii,
-                            edges, abund, outdir, name_tag):
+                            edges, abund, outdir, name_tag, work):
     """The size function figure (on its own catalogue under --size-smooth) and population_stats<tag>.npz with every
     figure's numbers."""
     sf_tag = "" if args.size_rv == SIZE_FUNCTION_RV else f"_{args.size_rv}"     # a non-default R_v: its own npz
@@ -999,8 +748,8 @@ def size_function_and_table(args, stats, panel, ztab, box, snaps, z, methods, me
         # the size function on its own, less smoothed catalogue; its axes, cut and labels in that sigma
         with smoothing_cells(args.size_smooth):
             print(f"  size function: catalogue at {config.SMOOTHING_SIGMA_CELLS:g} cells = "
-                  f"{pipeline.smoothing_length_mpc():.3g} Mpc (cache namespace {pipeline._param_hash()})")
-            sf_stats = size_function_stats(args, panel, args.keep_overlaps)
+                  f"{pipeline.smoothing_length_mpc():.3g} Mpc")
+            sf_stats = size_function_stats(args, panel, work)
             sf = size_function_figure(sf_stats, [s for s in panel if s in sf_stats], ztab, box, args, methods, sf_path)
             sf["size_function_smooth_cells"] = float(config.SMOOTHING_SIGMA_CELLS)
             sf["size_function_smooth_mpc"] = float(pipeline.smoothing_length_mpc())
@@ -1039,34 +788,35 @@ def main():
         return
     ladder = snapshot_ladder(args.sim)
 
-    stats, method_used, prefix_used, box, other, refused = population_statistics(args, ladder)
+    with tempfile.TemporaryDirectory(prefix="void_population_") as work:
+        stats, method_used, prefix_used, box, other, refused = population_statistics(args, ladder, work)
 
-    if not stats:
-        raise SystemExit(f"no {args.method} field grids for {args.sim} -- nothing to analyse"
-                         + (f" ({len(refused)} snapshot(s) refused, see above)" if refused else ""))
-    snaps = sorted(stats)
-    z = np.array([ztab.get(s, np.nan) for s in snaps])
-    methods = sorted(set(method_used.values()))
-    print(f"{args.sim} ({'/'.join(methods)}): population statistics at {len(snaps)} snapshots, "
-          f"z = {np.nanmax(z):.2f} .. {np.nanmin(z):.2f}")
-    for s in snaps:
-        st = stats[s]
-        print(f"  snap {s:3d} (z={ztab.get(s, float('nan')):6.2f}): total={st['n_total']:5d} "
-              f"bbks={st['n_bbks']:5d} resolved={st['n_resolved']:4d} deep={st['n_deep']:4d}  "
-              f"R_eff={st['r_eff_pct'][1]:5.2f} Mpc  e={st['e_pct'][1]:.3f}  "
-              f"p={st['p_pct'][1]:+.3f}  delta={st['delta_pct'][1]:+.3f}")
+        if not stats:
+            raise SystemExit(f"no {args.method} field grids for {args.sim} -- nothing to analyse"
+                             + (f" ({len(refused)} snapshot(s) left out, see above)" if refused else ""))
+        snaps = sorted(stats)
+        z = np.array([ztab.get(s, stats[s]["redshift"]) for s in snaps])
+        methods = sorted(set(method_used.values()))
+        print(f"{args.sim} ({'/'.join(methods)}): population statistics at {len(snaps)} snapshots, "
+              f"z = {np.nanmax(z):.2f} .. {np.nanmin(z):.2f}")
+        for s in snaps:
+            st = stats[s]
+            print(f"  snap {s:3d} (z={ztab.get(s, float('nan')):6.2f}): total={st['n_total']:5d} "
+                  f"bbks={st['n_bbks']:5d} resolved={st['n_resolved']:4d} deep={st['n_deep']:4d}  "
+                  f"R_eff={st['r_eff_pct'][1]:5.2f} Mpc  e={st['e_pct'][1]:.3f}  "
+                  f"p={st['p_pct'][1]:+.3f}  delta={st['delta_pct'][1]:+.3f}")
 
-    outdir = FIGURE_ROOT / args.sim / pipeline.smoothing_tag()     # a non-default sigma: its own folder
-    outdir.mkdir(parents=True, exist_ok=True)
-    # the names say what they hold: untagged for PS-DTFE's default grids; another
-    # estimator, a --prefix or --keep-overlaps is tagged so it never overwrites those (as the pk / profile files are)
-    name_tag = catalog.output_tag(((m, prefix_used[s]) for s, m in method_used.items()), args.keep_overlaps)
+        outdir = FIGURE_ROOT / args.sim / pipeline.smoothing_tag()     # a non-default sigma: its own folder
+        outdir.mkdir(parents=True, exist_ok=True)
+        # the names say what they hold: untagged for PS-DTFE's default grids; another
+        # estimator, a --prefix or --keep-overlaps is tagged so it never overwrites those (as the pk / profile files are)
+        name_tag = catalog.output_tag(((m, prefix_used[s]) for s, m in method_used.items()), args.keep_overlaps)
 
-    evolution_figure(args, stats, snaps, z, methods, outdir, name_tag)
-    panel = distribution_figure(args, stats, ztab, methods, outdir, name_tag)
-    radii, edges, abund = abundance_figure(args, stats, other, box, panel, snaps, ztab, methods, outdir, name_tag)
-    size_function_and_table(args, stats, panel, ztab, box, snaps, z, methods, method_used, prefix_used, radii, edges,
-                            abund, outdir, name_tag)
+        evolution_figure(args, stats, snaps, z, methods, outdir, name_tag)
+        panel = distribution_figure(args, stats, ztab, methods, outdir, name_tag)
+        radii, edges, abund = abundance_figure(args, stats, other, box, panel, snaps, ztab, methods, outdir, name_tag)
+        size_function_and_table(args, stats, panel, ztab, box, snaps, z, methods, method_used, prefix_used, radii,
+                                edges, abund, outdir, name_tag, work)
 
 
 if __name__ == "__main__":

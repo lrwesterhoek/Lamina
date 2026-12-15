@@ -12,6 +12,7 @@ from dtfelib.cli import run_series, report_series
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import pipeline
+from dtfelib import lamina
 
 style.apply()
 warnings.filterwarnings('ignore')
@@ -246,18 +247,16 @@ def process_snapshot(snapshot, redshift, args):
     try:
         p = pipeline.products(snapshot, redshift, sim=args.sim, method=args.method, prefix=args.prefix,
                               data_root=args.data_root)
-        cp = p.critical_points()
+        fl = lamina.fields_of(p)
         box_size = p.fs.meta.box_mpc
         grid_n = p.fs.grid_n
         p.release()
 
-        mean, std = cp['field_mean'], cp['field_std']
-        nu_values = {
-            'minima': (cp['minima']['values'] - mean) / std,
-            'maxima': (cp['maxima']['values'] - mean) / std,
-            '1saddle': (cp['saddle1']['values'] - mean) / std,
-            '2saddle': (cp['saddle2']['values'] - mean) / std,
-        }
+        # the smoothed contrast's float32 values (the table holds them exactly as float64), in units of its spread
+        mean, std = fl['@field_mean'], fl['@field_std']
+        nu_values = {name: (np.asarray(fl[f'{t}_values'], dtype=np.float32) - mean) / std
+                     for name, t in (('minima', 'minima'), ('maxima', 'maxima'),
+                                     ('1saddle', 'saddle1'), ('2saddle', 'saddle2'))}
 
         print("  Creating visualizations")
         
@@ -296,9 +295,9 @@ def process_snapshot(snapshot, redshift, args):
             f.write("Parameters:\n")
             f.write(f"  Box size: {box_size:g} Mpc\n")
             f.write(f"  Grid resolution: {grid_n}³\n")
-            f.write(f"  Smoothing sigma: {config.SMOOTHING_SIGMA_CELLS}\n")
-            f.write(f"  Gradient threshold (saddles): {config.GRADIENT_THRESHOLD}\n")
-            f.write(f"  Footprint / dedup distance: {config.FOOTPRINT_SIZE}\n")
+            f.write(f"  Smoothing sigma: {fl['@sigma_cells']:g} cells ({fl['@sigma_mpc']:.4g} Mpc)\n")
+            f.write(f"  Gradient threshold (saddles): {fl['@gradient_threshold']:g}\n")
+            f.write(f"  Footprint / dedup distance: {fl['@footprint']}\n")
             f.write("  Detection: unified pipeline catalog (extrema via footprint filters,\n")
             f.write("             saddles via gradient candidates + eigenvalue signature)\n\n")
             f.write("Critical Point Counts:\n")

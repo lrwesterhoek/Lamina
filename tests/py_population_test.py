@@ -112,45 +112,50 @@ def _cat(n=40, seed=3, with_delta08=False):
 
 
 def t_size_rv_fallback():
-    """r_v_definition: 'delta08' falls back to 'crossing' for a catalogue (or a catalog module) without it, and is
-    used when there; snapshot_stats' size-function sample and n_rv_all follow."""
-    import plot_void_population as pop
+    """r_v_definition (the reference lamina population is checked against, tests/_population_ref.py): 'delta08'
+    falls back to 'crossing' for a catalogue (or a catalog module) without it, and is used when there;
+    snapshot_stats' size-function sample and n_rv_all follow."""
+    import _population_ref as R
     from dtfelib import catalog
     cat = _cat()
-    r, d = pop.r_v_definition(cat, "delta08")
+    r, d = R.r_v_definition(cat, "delta08")
     assert d == "crossing" and np.allclose(r, catalog.r_v_mpc(cat)), d
-    st = pop.snapshot_stats(cat, 512, keep_overlaps=True, size_rv="delta08")
+    st = R.snapshot_stats(cat, 512, keep_overlaps=True, size_rv="delta08")
     assert st["rv_sf_definition"] == "crossing" and st["n_rv_all"] == 40 and st["_r_v_sf"].size == 40, st["n_sf"]
     assert st["_delta_valid"].size == st["n_bbks"]
     if "delta08" in getattr(catalog, "R_V_DEFINITIONS", ()):        # the definition exists: the key is read
         cat8 = _cat(with_delta08=True)
-        r8, d8 = pop.r_v_definition(cat8, "delta08")
+        r8, d8 = R.r_v_definition(cat8, "delta08")
         assert d8 == "delta08" and np.allclose(r8[np.isfinite(r8)], 0.4), (d8, r8[:3])
 
 
 def t_ratio_at():
-    """ratio_at: the counts within exp(+-0.25) of R0 over V dlnR, divided by the theory averaged over that window."""
-    import plot_void_population as pop
+    """ratio_at (the reference): the counts within exp(+-0.25) of R0 over V dlnR, divided by the theory averaged over
+    that window."""
+    import _population_ref as R
     from dtfelib import theory
     r = np.r_[np.full(30, 5.0), np.full(70, 50.0)]
-    ratio, err, n = pop.ratio_at(r, 100.0, 5.0, 0.0)
+    ratio, err, n = R.ratio_at(r, 100.0, 5.0, 0.0)
     th = np.mean(theory.void_size_function(5.0 * np.exp(np.linspace(-0.25, 0.25, 41)), 0.0))
     assert n == 30 and abs(ratio - 30 / (1e6 * 0.5) / th) < 1e-12 and abs(err / ratio - 1 / math.sqrt(30)) < 1e-12
-    assert np.isnan(pop.ratio_at(r, 100.0, 5.0, np.nan)[0])            # no redshift: no theory
+    assert np.isnan(R.ratio_at(r, 100.0, 5.0, np.nan)[0])            # no redshift: no theory
 
 
 def t_size_function_figure():
-    """size_function_figure on hand-made statistics at two snapshots: the PNG, the npz arrays (theory per snapshot,
-    the ratio at the median), and the note when the asked R_v definition is missing."""
+    """size_function_figure on hand-made statistics at two snapshots (lamina population tables built by the
+    reference): the PNG, the npz arrays (theory per snapshot, the ratio at the median), and the note when the asked
+    R_v definition is missing."""
+    import _population_ref as R
     import plot_void_population as pop
+    from dtfelib import pipeline
     out = Path(_FIGS_TMP) / "sf"
     out.mkdir(parents=True, exist_ok=True)
     rng = np.random.default_rng(5)
     stats = {}
-    for s in (50, 99):
-        st = pop.snapshot_stats(_cat(200, seed=s), 512, keep_overlaps=True)
+    for s, z in ((50, 1.0), (99, 0.0)):
+        st = R.snapshot_stats(_cat(200, seed=s), 512, keep_overlaps=True)
         st["_r_v_sf"] = rng.lognormal(math.log(4.0), 0.3, 300)
-        stats[s] = st
+        stats[s] = pop.stats_of(R.table_of(st, 100.0, z, pipeline.smoothing_length_mpc(), max_axis_mpc=12.0))
     args = Namespace(size_rv="delta08", sim="SYN")
     buf = io.StringIO()
     with redirect_stdout(buf):
@@ -190,7 +195,8 @@ def t_size_smooth():
     assert not pop.size_smooth_active(0) and not pop.size_smooth_active(config.SMOOTHING_SIGMA_CELLS)
     cat = _cat(with_delta08=True)
     cat["r_v_delta08_cells"][::4] = np.nan                    # a quarter without an enclosed -0.8 sphere
-    st = pop.snapshot_stats(cat, 512, keep_overlaps=True, size_rv="delta08")
+    import _population_ref as R
+    st = R.snapshot_stats(cat, 512, keep_overlaps=True, size_rv="delta08")
     if st["rv_sf_definition"] == "delta08":
         assert abs(st["frac_sf_defined"] - 0.75) < 1e-12, st["frac_sf_defined"]
     pr = subprocess.run([sys.executable, str(REPO / "python" / "plot" / "plot_void_population.py"), "--help"],
@@ -299,8 +305,9 @@ def t_analyze_gate_refusal():
 
 # ---------------------------------------------------------------- data-backed
 def t_tng100_size_function():
-    """TNG100-3-Dark's z = 0 (snapshot 99) catalogue from the production cache: the size function's sample is
-    the distinct voids, and measured / Vdn at its median R_v is finite and positive."""
+    """TNG100-3-Dark's z = 0 (snapshot 99) table from lamina population (the catalogue beside the grids, built if
+    missing): the size function's sample is the distinct voids, and measured / Vdn at its median R_v is finite and
+    positive."""
     from dtfelib import cli
     sim = "TNG100-3-Dark"
     if not (cli.sim_dir(sim, data_root()) / "snapdir_099").is_dir():
@@ -308,28 +315,24 @@ def t_tng100_size_function():
     if os.environ.get("DTFE_SIM") != sim:
         raise Skip("the TNG100 frame needs DTFE_SIM=TNG100-3-Dark (run the data tier with it set)")
     import plot_void_population as pop
-    from dtfelib import pipeline, catalog
-    prod = pipeline.products(99, sim=sim, method="ps")
+    work = Path(tempfile.mkdtemp(prefix="pop_tng100_"))
     try:
-        if prod._cached("voids") is None:
-            raise Skip("no fresh cached catalogue (build it with plot_void_population.py first)")
-        cell, box, n, _src = catalog.frame_of(prod)
-        cat = prod.voids()
+        st = pop.stats_of(pop.population_table(sim, 99, "ps", None, work, Namespace(size_rv="delta08",
+                                                                                   keep_overlaps=False)))
     finally:
-        prod.release()
-    st = pop.snapshot_stats(cat, n)
-    rv = st["_r_v_sf"]
+        shutil.rmtree(work, ignore_errors=True)
+    rv, t = st["_r_v_sf"], st["table"]
     assert rv.size >= 10, rv.size                  # delta08 at z = 0: 25 distinct voids
-    ratio, err, cnt = pop.ratio_at(rv, box, float(np.median(rv)), 0.0)
+    ratio, err, cnt = t["@sf_ratio_at_median"], t["@sf_ratio_at_median_err"], t["@sf_ratio_count"]
     assert np.isfinite(ratio) and ratio > 0 and cnt > 0, (ratio, cnt)
     print(f"        TNG100 z=0: {rv.size} distinct voids ({st['rv_sf_definition']}), median R_v "
           f"{np.median(rv):.3g} Mpc, measured/Vdn {ratio:.3f} +- {err:.3f}")
 
 
 def t_tng100_size_smooth():
-    """The --size-smooth catalogue of TNG100-3-Dark at z = 0 and 1 (snapshots 99, 50; 5 cells, from the cache that
-    plot_void_population.py builds): the delta08 radius exists for more of the distinct voids than at the production
-    cell count, and measured / Vdn at its median is finite."""
+    """The --size-smooth tables of TNG100-3-Dark at z = 0 and 1 (snapshots 99, 50; 5 cells, from lamina
+    population): the delta08 radius exists for more of the distinct voids than at the production cell count, and
+    measured / Vdn at its median is finite."""
     from dtfelib import cli
     sim = "TNG100-3-Dark"
     if not (cli.sim_dir(sim, data_root()) / "snapdir_099").is_dir():
@@ -337,27 +340,23 @@ def t_tng100_size_smooth():
     if os.environ.get("DTFE_SIM") != sim:
         raise Skip("the TNG100 frame needs DTFE_SIM=TNG100-3-Dark (run the data tier with it set)")
     import plot_void_population as pop
-    from dtfelib import pipeline, catalog
-    for snap, z in ((99, 0.0), (50, 1.0)):
-        with pop.smoothing_cells(pop.SIZE_SMOOTH_CELLS):
-            prod = pipeline.products(snap, sim=sim, method="ps")
-            try:
-                if prod._cached("voids") is None:
-                    raise Skip("no cached 5-cell catalogue (plot_void_population.py builds it)")
-                cell, box, n, _src = catalog.frame_of(prod)
-                cat = prod.voids()
-            finally:
-                prod.release()
-            st = pop.snapshot_stats(cat, n)
-        rv = st["_r_v_sf"]
-        assert st["rv_sf_definition"] == "delta08" and rv.size >= 10, (st["rv_sf_definition"], rv.size)
-        if snap == 99:
-            assert st["frac_sf_defined"] > 0.312, st["frac_sf_defined"]
-        ratio, err, cnt = pop.ratio_at(rv, box, float(np.median(rv)), z)
-        assert np.isfinite(ratio) and ratio > 0 and cnt > 0, (ratio, cnt)
-        print(f"        TNG100 z={z:g} at {pop.SIZE_SMOOTH_CELLS:g} cells: delta08 defined for "
-              f"{st['frac_sf_defined']:.1%} of {st['n_counted']} distinct, {rv.size} in the sample, median "
-              f"{np.median(rv):.3g} Mpc, measured/Vdn {ratio:.3f} +- {err:.3f}")
+    work = Path(tempfile.mkdtemp(prefix="pop_tng100_ss_"))
+    try:
+        for snap, z in ((99, 0.0), (50, 1.0)):
+            with pop.smoothing_cells(pop.SIZE_SMOOTH_CELLS):
+                st = pop.stats_of(pop.population_table(sim, snap, "ps", None, work,
+                                                       Namespace(size_rv="delta08", keep_overlaps=False)))
+            rv, t = st["_r_v_sf"], st["table"]
+            assert st["rv_sf_definition"] == "delta08" and rv.size >= 10, (st["rv_sf_definition"], rv.size)
+            if snap == 99:
+                assert st["frac_sf_defined"] > 0.312, st["frac_sf_defined"]
+            ratio, err, cnt = t["@sf_ratio_at_median"], t["@sf_ratio_at_median_err"], t["@sf_ratio_count"]
+            assert np.isfinite(ratio) and ratio > 0 and cnt > 0, (ratio, cnt)
+            print(f"        TNG100 z={z:g} at {pop.SIZE_SMOOTH_CELLS:g} cells: delta08 defined for "
+                  f"{st['frac_sf_defined']:.1%} of {st['n_counted']} distinct, {rv.size} in the sample, median "
+                  f"{np.median(rv):.3g} Mpc, measured/Vdn {ratio:.3f} +- {err:.3f}")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
 
 
 def t_output_tag():

@@ -9,6 +9,7 @@ from dtfelib.figures import save_figure
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import pipeline
+from dtfelib import lamina
 from dtfelib.cli import make_parser
 from dtfelib.cli import snapshot_series, run_series, report_series
 
@@ -68,7 +69,9 @@ def process_snapshot(snapshot, redshift, sim, method, prefix=None, data_root=Non
     try:
         p = pipeline.products(snapshot, redshift, sim=sim, method=method, prefix=prefix, data_root=data_root)
         box_size = p.fs.meta.box_mpc
-        eig_slices = p.eigen_slices()
+        fl = lamina.fields_of(p)
+        eig_slices = {d: {k: np.asarray(fl[f'eig{d}_{k}'], dtype=np.float32)
+                          for k in ('lambda1', 'lambda2', 'lambda3', 'trace', 'det')} for d in (0, 1, 2)}
         p.release()
 
         stats_row = {'snapshot': snapshot, 'z': redshift}

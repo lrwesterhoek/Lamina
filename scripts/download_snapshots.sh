@@ -11,12 +11,12 @@
 #   initial conds  (-i, --ics) : ics.hdf5 -> <DATA_DIR>/ (single file, whole simulation). The TNG
 #                         API only serves ICs under the BARYONIC run's name, so for a
 #                         '-Dark' simulation the '-Dark' suffix is stripped for the API call
-#                         (same ICs). Feed the file to python/tools/convert_ic_units.py to produce
+#                         (same ICs). Feed the file to './lamina ics' to produce
 #                         the h-free combined_ics.hdf5 that run_ps_dtfe.sh expects.
 #
 # Usage:
 #   ./download_snapshots.sh [-k API_KEY] [-c|-t|-i] [-d SIM_DIR] [-s SIMULATION] [snapshot ...]
-# Long forms: --api-key, --groupcats, --trees, --ics, --sim-dir, --sim (the names merge_HDF5.py and the drivers use).
+# Long forms: --api-key, --groupcats, --trees, --ics, --sim-dir, --sim (the names 'lamina merge' and the drivers use).
 # DTFE_DATA_ROOT, the folder that holds the simulations, is required unless -d names the simulation's folder, and so
 # is the simulation (-s or DTFE_SIM); the files land in the simulation's folder under it (config.sh sim_dir) or in -d.
 #
@@ -59,7 +59,7 @@ finish() {
 
 # A chunk left half-written by a stopped download is skipped by wget -nc for ever, and a merge of it would miss
 # particles: before fetching, drop the files of this product that HDF5 calls truncated or signature-less, or that
-# are < 4 KB (the SAME two rules as merge_HDF5.py's _is_incomplete -- keep them in step), only when nothing wrote
+# are < 4 KB (the SAME two rules as 'lamina merge' (tool_merge.cc is_incomplete) -- keep them in step), only when nothing wrote
 # them in the last minute. A chunk kept although it does not open is an ERROR of this run.
 # Needs a python with h5py (PYTHON, as the merge step; else the check is skipped with a note).
 prune_incomplete() {        # <dir> <glob>  -> 0, or 1 when a chunk that does not open is still there
@@ -174,7 +174,7 @@ echo ""
 # Initial conditions: one whole-simulation ics.hdf5, direct file endpoint (no chunk listing).
 # The API serves ICs only under the baryonic run's name, so strip a '-Dark' suffix.
 if [ "${MODE}" = "ics" ]; then
-    # already converted? the raw ics.hdf5 is usually deleted after convert_ic_units.py
+    # already converted? the raw ics.hdf5 is usually deleted after 'lamina ics'
     if [ -f "${DATA_DIR}/combined_ics.hdf5" ]; then
         echo "Skipping ICs: ${DATA_DIR}/combined_ics.hdf5 already exists (delete it to re-download)."
         echo ""
@@ -191,7 +191,7 @@ if [ "${MODE}" = "ics" ]; then
             -P "${DATA_DIR}" \
             "https://www.tng-project.org/api/${ICS_SIM}/files/ics.hdf5"; then
         echo "  ics.hdf5 downloaded successfully"
-        echo "  next: python3 python/tools/convert_ic_units.py '${DATA_DIR}/ics.hdf5' '${DATA_DIR}/combined_ics.hdf5'"
+        echo "  next: ./lamina ics '${DATA_DIR}/ics.hdf5' '${DATA_DIR}/combined_ics.hdf5'"
     else
         echo "  Error downloading ics.hdf5"
         errors=$((errors + 1))
@@ -202,7 +202,7 @@ fi
 # SubLink merger trees are whole-simulation files (tree_extended.X.hdf5), not per-snapshot.
 if [ "${MODE}" = "tree" ]; then
     dest_dir="${DATA_DIR}/Merger Trees"       # where dtfelib.trees.TreeSet looks
-    # already merged? merge_HDF5.py --trees replaces the chunks
+    # already merged? 'lamina merge --trees' replaces the chunks
     if [ -f "${dest_dir}/combined_tree_extended.hdf5" ]; then
         echo "Skipping trees: ${dest_dir}/combined_tree_extended.hdf5 already exists (delete it to re-download)."
         echo ""
@@ -232,7 +232,7 @@ for i in "${SNAPSHOTS[@]}"; do
     if [ "${MODE}" = "groupcat" ]; then
         dest_dir="${DATA_DIR}/groups_${n_str}"      # fof_subhalo_tab_NNN.X.hdf5 chunks
         endpoint="groupcat-${i}"
-        # already merged? merge_HDF5.py --groupcats replaces the chunks
+        # already merged? 'lamina merge --groupcats' replaces the chunks
         if [ -f "${dest_dir}/combined_fof_subhalo_tab_${n_str}.hdf5" ]; then
             echo "Skipping ${endpoint}: ${dest_dir}/combined_fof_subhalo_tab_${n_str}.hdf5 already exists (delete it to re-download)."
             echo ""
@@ -241,7 +241,7 @@ for i in "${SNAPSHOTS[@]}"; do
     else
         dest_dir="${DATA_DIR}/${INPUT_SUBDIR}_${n_str}"
         endpoint="snapshot-${i}"
-        # already merged? merge_HDF5.py's raw chunks are usually deleted after the merge,
+        # already merged? the raw chunks are usually deleted after 'lamina merge',
         # so wget -nc has nothing to skip on and would re-download the whole snapshot
         if [ -f "${dest_dir}/combined_${n_str}.hdf5" ]; then
             echo "Skipping ${endpoint}: ${dest_dir}/combined_${n_str}.hdf5 already exists (delete it to re-download)."

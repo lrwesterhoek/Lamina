@@ -229,7 +229,7 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     // DTFE_CACHED_PARTITION_GB=X: a --grid-window run whose every partition comes from the tessellation cache (the
     // snapshot not read) books at most X GB per partition in flight in the memory gate and the staged merge, instead of
     // the tuner's lane, which is a BUILD's. On TNG100-3-Dark 2048^3 32-slice windows the gate booked 24.3 GB a partition
-    // and so ran one at a time, while three in flight took 30 GB of footprint in all (pointeval_stack.py sets it for its
+    // and so ran one at a time, while three in flight took 30 GB of footprint in all (lamina stack sets it for its
     // exact stacks). A run that builds or reads anything keeps the tuner's booking, and so does one it books lower.
     if ( state.options.psParticlesDeferred and state.options.psPartitionBytes > 0. )
         if ( double const gb = Env::real( "DTFE_CACHED_PARTITION_GB", 0. ); gb > 0. and gb * 1.e9 < state.options.psPartitionBytes )

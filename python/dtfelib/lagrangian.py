@@ -90,7 +90,7 @@ def fate_workers(exclusive: bool = False, chunk: int = None) -> int:
 
 
 def combined_path(sim: str, snap: int, root=None) -> Path:
-    """The merged snapshot (python/tools/merge_HDF5.py) of 'sim' at 'snap'; FileNotFoundError when absent."""
+    """The merged snapshot ('lamina merge') of 'sim' at 'snap'; FileNotFoundError when absent."""
     p = snapdir_path(sim, int(snap), root) / f"combined_{int(snap):03d}.hdf5"
     if not p.is_file():
         raise FileNotFoundError(f"no combined snapshot {p}")
@@ -695,7 +695,7 @@ def link_cache_path(a: VoidSnapshot, b: VoidSnapshot, tag: str = "") -> Path:
 def r_v_record(cat) -> np.ndarray:
     """The R_v settings a catalogue's radii were measured with (its 'r_v_settings' record; the current ones,
     pipeline.r_v_settings, for a catalogue without one -- SnapshotProducts.voids() re-measures such a catalogue
-    before serving it, as catalog.provenance assumes). Part of a link cache's key."""
+    before serving it). Part of a link cache's key."""
     if "r_v_settings" in cat:
         return np.asarray(cat["r_v_settings"], dtype=np.float64).reshape(-1)
     from . import pipeline

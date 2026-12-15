@@ -1,0 +1,1240 @@
+// Explore's flow lines: python/gui/flow.py in C++, in the same order of arithmetic (see explore_flow.h).
+#include "explore_flow.h"
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <list>
+#include <map>
+#include <mutex>
+#include <set>
+#include <sstream>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "explore_slice.h"
+#include "numpy_ops.h"
+#include "pointstack.h"
+#include "util.h"
+
+namespace lamina::explore::flow {
+
+namespace fs = std::filesystem;
+
+Settings& settings() {
+    static Settings s;
+    return s;
+}
+
+namespace {
+
+void check(Progress* p) {
+    if (p && p->cancel.load()) throw Cancelled();
+}
+void say(Progress* p, const std::string& t) {
+    if (p && p->say) p->say(t);
+}
+
+// np.linspace(start, stop, num): i * step + start, the last one 'stop' exactly
+std::vector<double> linspace(double start, double stop, int64_t num) {
+    std::vector<double> y(std::max<int64_t>(num, 0));
+    const int64_t div = num - 1;
+    const double delta = stop - start;
+    if (div > 0) {
+        const double step = delta / double(div);
+        if (step == 0) {
+            for (int64_t i = 0; i < num; i++) y[i] = double(i) / double(div) * delta + start;
+        } else {
+            for (int64_t i = 0; i < num; i++) y[i] = double(i) * step + start;
+        }
+        y[num - 1] = stop;
+    } else if (num == 1) {
+        y[0] = 0.0 * delta + start;
+    }
+    return y;
+}
+
+std::vector<double> unique_sorted(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end()), v.end());
+    return v;
+}
+
+// np.searchsorted(a, v, side='right')
+int64_t search_right(const std::vector<double>& a, double v) {
+    return int64_t(std::upper_bound(a.begin(), a.end(), v) - a.begin());
+}
+
+int64_t mtime_ns(const struct stat& st) {
+#ifdef __APPLE__
+    return int64_t(st.st_mtimespec.tv_sec) * 1000000000LL + st.st_mtimespec.tv_nsec;
+#else
+    return int64_t(st.st_mtim.tv_sec) * 1000000000LL + st.st_mtim.tv_nsec;
+#endif
+}
+
+std::string base_name(const std::string& p) { return fs::path(p).filename().string(); }
+
+// ---- .npy (numpy format 1.0, '<f4', C order): the flow grids kept in the user cache, shared with Python
+bool load_npy_f4(const std::string& path, const std::vector<int64_t>& shape, std::vector<float>& out) {
+    std::ifstream f(path, std::ios::binary);
+    if (!f) return false;
+    char magic[8];
+    if (!f.read(magic, 8) || std::memcmp(magic, "\x93NUMPY", 6) != 0) return false;
+    uint32_t hlen = 0;
+    if (magic[6] == 1) {
+        unsigned char b[2];
+        if (!f.read(reinterpret_cast<char*>(b), 2)) return false;
+        hlen = b[0] | (b[1] << 8);
+    } else {
+        unsigned char b[4];
+        if (!f.read(reinterpret_cast<char*>(b), 4)) return false;
+        hlen = b[0] | (b[1] << 8) | (b[2] << 16) | (uint32_t(b[3]) << 24);
+    }
+    std::string h(hlen, '\0');
+    if (!f.read(h.data(), hlen)) return false;
+    if (h.find("'descr': '<f4'") == std::string::npos || h.find("'fortran_order': False") == std::string::npos)
+        return false;
+    const auto s = h.find("'shape': (");
+    if (s == std::string::npos) return false;
+    const auto e = h.find(')', s);
+    std::vector<int64_t> got;
+    std::stringstream ss(h.substr(s + 10, e - s - 10));
+    std::string tok;
+    while (std::getline(ss, tok, ',')) {
+        tok.erase(std::remove(tok.begin(), tok.end(), ' '), tok.end());
+        if (!tok.empty()) got.push_back(std::stoll(tok));
+    }
+    if (got != shape) return false;
+    int64_t count = 1;
+    for (int64_t k : shape) count *= k;
+    out.resize(count);
+    return bool(f.read(reinterpret_cast<char*>(out.data()), count * 4));
+}
+
+void save_npy_f4(std::ostream& f, const std::vector<int64_t>& shape, const std::vector<float>& v) {
+    std::string h = "{'descr': '<f4', 'fortran_order': False, 'shape': (";
+    for (size_t i = 0; i < shape.size(); i++) h += std::to_string(shape[i]) + (shape.size() == 1 || i + 1 < shape.size() ? ", " : "");
+    if (shape.size() > 1) h.resize(h.size());
+    h += "), }";
+    const size_t total = 10 + h.size() + 1;
+    h += std::string((64 - total % 64) % 64, ' ') + "\n";
+    f.write("\x93NUMPY\x01\x00", 8);
+    const uint16_t n = uint16_t(h.size());
+    const char b[2] = {char(n & 0xff), char(n >> 8)};
+    f.write(b, 2);
+    f.write(h.data(), std::streamsize(h.size()));
+    f.write(reinterpret_cast<const char*>(v.data()), std::streamsize(v.size() * 4));
+}
+
+// The values of a raw grid file as doubles: 'count' values from value 'first' (dtype float32 or float64)
+void read_values(std::ifstream& fh, int bytes, int64_t first, int64_t count, std::vector<double>& out,
+                 const std::string& name) {
+    out.resize(count);
+    std::vector<char> buf(size_t(count * bytes));
+    fh.seekg(first * bytes);
+    if (!fh.read(buf.data(), std::streamsize(buf.size())))
+        throw std::runtime_error(name + ": the file ended early");
+    if (bytes == 4) {
+        const float* p = reinterpret_cast<const float*>(buf.data());
+        for (int64_t i = 0; i < count; i++) out[i] = p[i];
+    } else {
+        const double* p = reinterpret_cast<const double*>(buf.data());
+        for (int64_t i = 0; i < count; i++) out[i] = p[i];
+    }
+}
+
+// _read_blocks: the velocity grid of 'src' block-averaged by f along every axis, (m,)*d + (d,) float32. With a
+// density grid 'den' (same cells), also the blocks' mean density, and with 'mass' the velocity is the blocks' matter
+// velocity sum(rho v) / sum(rho) instead of the plain (volume) mean.
+struct Blocks {
+    std::vector<float> v, rho;
+};
+Blocks read_blocks(const OutputSet& src, int64_t f, Progress* prog, const FieldFile* den, bool mass) {
+    const FieldFile* ff = src.file("velocity");
+    const int64_t n = src.n;
+    const int d = src.dim, item = src.bytes;
+    const std::string name = base_name(ff->path);
+    std::ifstream fh(ff->path, std::ios::binary);
+    if (!fh) throw std::runtime_error(name + ": cannot be read");
+    fh.seekg(0, std::ios::end);
+    const int64_t size = int64_t(fh.tellg());
+    std::ifstream dh;
+    if (den) {
+        dh.open(den->path, std::ios::binary);
+        dh.seekg(0, std::ios::end);
+        int64_t want = item;
+        for (int k = 0; k < d; k++) want *= n;
+        if (!dh || int64_t(dh.tellg()) != want) den = nullptr;     // not this grid's density: volume means
+    }
+    if (!den) mass = false;
+    int64_t layer = d;                          // values per x-layer
+    for (int k = 0; k < d - 1; k++) layer *= n;
+    const int64_t dlayer = layer / d;
+    std::vector<double> vals, rvals;
+    Blocks out;
+    if (f == 1) {
+        const int64_t count = layer * n;
+        if (size != count * item) {
+            std::string shape;
+            for (int k = 0; k < d; k++) shape += std::to_string(n) + " x ";
+            throw std::runtime_error(name + ": " + std::to_string(size) + " bytes is not a " + shape +
+                                     std::to_string(d) + " " + (item == 4 ? "float32" : "float64") + " grid");
+        }
+        out.v.resize(static_cast<size_t>(count));
+        if (den) out.rho.resize(static_cast<size_t>(count / d));
+        const int64_t chunk = std::max<int64_t>(1, ((64 << 20) / item) / layer) * layer;
+        for (int64_t i0 = 0; i0 < count; i0 += chunk) {
+            check(prog);
+            const int64_t c = std::min(chunk, count - i0);
+            read_values(fh, item, i0, c, vals, name);
+            for (int64_t i = 0; i < c; i++) out.v[i0 + i] = float(vals[i]);
+            if (den) {
+                read_values(dh, item, i0 / d, c / d, rvals, base_name(den->path));
+                for (int64_t i = 0; i < c / d; i++) out.rho[i0 / d + i] = float(rvals[i]);
+            }
+        }
+        return out;
+    }
+    const int64_t m = n / f;
+    if (size != n * layer * item)
+        throw std::runtime_error(name + ": " + std::to_string(size) + " bytes is not a " + std::to_string(n) + "^" +
+                                 std::to_string(d) + " velocity grid");
+    const int64_t k = std::max<int64_t>(1, settings().slab_bytes / (f * layer * item));
+    int64_t cells = 1;
+    for (int q = 0; q < d; q++) cells *= m;
+    out.v.resize(static_cast<size_t>(cells * d));
+    if (den) out.rho.resize(static_cast<size_t>(cells));
+    double per = 1;
+    for (int q = 0; q < d; q++) per *= double(f);
+    const int64_t mm = d == 3 ? m * m : m;      // output cells per output x-layer
+    for (int64_t b0 = 0; b0 < m; b0 += k) {
+        check(prog);
+        const int64_t b1 = std::min(m, b0 + k);
+        read_values(fh, item, b0 * f * layer, (b1 - b0) * f * layer, vals, name);
+        if (den) read_values(dh, item, b0 * f * dlayer, (b1 - b0) * f * dlayer, rvals, base_name(den->path));
+        std::vector<double> acc(static_cast<size_t>((b1 - b0) * mm * d), 0.0), wacc(static_cast<size_t>((b1 - b0) * mm * d), 0.0),
+            racc(static_cast<size_t>((b1 - b0) * mm), 0.0);
+        // every input cell (i, j[, l]) of the slab adds to its block (i/f, j/f[, l/f])
+        for (int64_t i = 0; i < (b1 - b0) * f; i++) {
+            const int64_t bi = i / f;
+            const int64_t inner = d == 3 ? n * n : n;
+            for (int64_t jl = 0; jl < inner; jl++) {
+                const int64_t j = d == 3 ? jl / n : jl, l = d == 3 ? jl % n : 0;
+                const int64_t cell = i * inner + jl;
+                const int64_t blk = d == 3 ? (bi * m + j / f) * m + l / f : bi * m + j / f;
+                const double* sv = vals.data() + cell * d;
+                double* a = acc.data() + blk * d;
+                for (int q = 0; q < d; q++) a[q] += sv[q];
+                if (den) {
+                    const double r = rvals[size_t(cell)];
+                    racc[size_t(blk)] += r;
+                    if (mass) {
+                        double* w = wacc.data() + blk * d;
+                        for (int q = 0; q < d; q++) w[q] += r * sv[q];
+                    }
+                }
+            }
+        }
+        const size_t base = size_t(b0 * mm);
+        for (size_t c = 0; c < racc.size(); c++) {
+            const bool weighted = mass && racc[c] > 0;
+            for (int q = 0; q < d; q++)
+                out.v[(base + c) * d + q] = float(weighted ? wacc[c * d + q] / racc[c] : acc[c * d + q] / per);
+            if (den) out.rho[base + c] = float(racc[c] / per);
+        }
+    }
+    return out;
+}
+
+struct MemoKey {
+    std::string path;
+    int64_t size, mtime, m;
+    std::optional<double> z;
+    bool mass;
+    bool operator==(const MemoKey& o) const {
+        return path == o.path && size == o.size && mtime == o.mtime && m == o.m && z == o.z && mass == o.mass;
+    }
+};
+std::mutex memo_mu;
+std::list<std::pair<MemoKey, std::shared_ptr<const FlowGrid>>> memo;   // oldest first
+
+bool allclose(const std::vector<double>& a, const std::vector<double>& b) {
+    for (size_t i = 0; i < a.size() && i < b.size(); i++)
+        if (!(std::fabs(a[i] - b[i]) <= 1e-8 + 1e-5 * std::fabs(b[i]))) return false;
+    return a.size() == b.size();
+}
+
+std::string fixed2(double v) {
+    char b[64];
+    std::snprintf(b, sizeof b, "%.2f", v);
+    return b;
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------- the cosmology
+Cosmology cosmology(const OutputSet& o) {
+    const auto src = o.snapshot_file();
+    if (src) {
+        const std::string& s = *src;
+        auto ends = [&](const char* e) { return s.size() >= std::strlen(e) && s.compare(s.size() - std::strlen(e), std::string::npos, e) == 0; };
+        if (ends(".hdf5") || ends(".h5")) {
+            const auto om = header_value(s, "Omega0"), h = header_value(s, "HubbleParam");
+            if (om && h) {
+                const auto ol = header_value(s, "OmegaLambda");
+                if (0.0 < *om && *om <= 1.5 && 0.1 < *h && *h < 2.0) return Cosmology{100.0 * *h, *om, ol ? *ol : 1.0 - *om};
+            }
+        }
+    }
+    return Cosmology{};
+}
+
+double hubble_rate(double a, const Cosmology& c) {
+    const double ok = 1.0 - c.Om - c.OL;
+    return c.H0 * std::sqrt(c.Om / std::pow(a, 3.0) + ok / (a * a) + c.OL);
+}
+
+// ---------------------------------------------------------------------- the flow grid
+FlowGrid::FlowGrid(std::vector<float> v_, int d_, int64_t m_, const std::vector<double>& lo_,
+                   const std::vector<double>& length_, double a_, bool periodic_, std::optional<double> z_,
+                   std::string source_, std::vector<float> rho_)
+    : v(std::move(v_)), rho(std::move(rho_)), d(d_), m(m_), a(a_), z(z_), periodic(periodic_), source(std::move(source_)) {
+    for (int k = 0; k < d; k++) {
+        lo[k] = lo_[k];
+        length[k] = length_[k];
+        h[k] = length[k] / double(m);
+    }
+    double best = -1;
+    const int64_t cells = int64_t(v.size()) / d;
+    for (int64_t i = 0; i < cells; i++) {
+        double s = 0;
+        for (int k = 0; k < d; k++) s += double(v[i * d + k]) * double(v[i * d + k]);
+        if (s > best || std::isnan(s)) best = std::isnan(best) ? best : s;
+        if (std::isnan(s)) best = s;
+    }
+    vmax = cells ? std::sqrt(best) : 0.0;
+}
+
+namespace {
+// trilinear between cell centres of an (m,)*d grid of 'nc' values per cell; a periodic box wraps, else edge cells
+std::vector<double> trilinear(const FlowGrid& g, const float* vals, int nc, const std::vector<double>& x) {
+    const int d = g.d;
+    const int64_t m = g.m;
+    const int64_t k = int64_t(x.size()) / d;
+    std::vector<double> out(static_cast<size_t>(k * nc), 0.0);
+    int64_t strides[3];
+    for (int q = 0; q < d; q++) {
+        strides[q] = 1;
+        for (int r = 0; r < d - 1 - q; r++) strides[q] *= m;
+    }
+    for (int64_t p = 0; p < k; p++) {
+        int64_t i0[3];
+        double f[3];
+        for (int q = 0; q < d; q++) {
+            const double u = (x[p * d + q] - g.lo[q]) / g.h[q] - 0.5;
+            const double fl = std::floor(u);
+            i0[q] = int64_t(fl);
+            f[q] = u - double(i0[q]);
+        }
+        for (int corner = 0; corner < (1 << d); corner++) {
+            double w = 1.0;
+            int64_t flat = 0;
+            for (int q = 0; q < d; q++) {
+                const int c = (corner >> (d - 1 - q)) & 1;          // itertools.product order: last axis fastest
+                int64_t idx = i0[q] + c;
+                if (g.periodic) {
+                    idx %= m;
+                    if (idx < 0) idx += m;
+                } else {
+                    idx = std::clamp<int64_t>(idx, 0, m - 1);
+                }
+                flat += idx * strides[q];
+                w *= c ? f[q] : 1.0 - f[q];
+            }
+            const float* vv = vals + flat * nc;
+            for (int q = 0; q < nc; q++) out[p * nc + q] += w * double(vv[q]);
+        }
+    }
+    return out;
+}
+}  // namespace
+
+std::vector<double> FlowGrid::sample(const std::vector<double>& x) const { return trilinear(*this, v.data(), d, x); }
+
+std::vector<double> FlowGrid::sample_rho(const std::vector<double>& x) const {
+    return rho.empty() ? std::vector<double>{} : trilinear(*this, rho.data(), 1, x);
+}
+
+int64_t flow_level(int64_t n) {
+    const int64_t N = settings().flow_n;
+    if (n <= N) return n;
+    int64_t f = (n + N - 1) / N;
+    while (n % f) f++;
+    return n / f;
+}
+
+Source flow_source(const std::shared_ptr<const OutputSet>& o) {
+    const int64_t m = flow_level(o->n);
+    if (o->dim == 3 && o->n > m) {
+        for (int level : {256, 512}) {                    // sorted(COARSE_LEVELS)
+            if (level < m || level % m) continue;
+            const auto c = coarse_output(o, level);
+            if (c && c->has("velocity")) return {c, level / m, "its coarse" + std::to_string(level) + " copy"};
+        }
+    }
+    return {o, o->n / m, "the " + std::to_string(o->n) + (o->dim == 3 ? "³" : "²") + " grid"};
+}
+
+std::string cache_dir() {
+    if (!settings().cache_dir.empty()) return settings().cache_dir;
+    const char* home = std::getenv("HOME");
+    const std::string base = std::string(home ? home : ".") +
+#ifdef __APPLE__
+                             "/Library/Caches";
+#else
+                             "/.cache";
+#endif
+    return base + "/DTFE/flow";
+}
+
+int64_t flow_memo_bytes() {
+    double ram = physical_memory_bytes();
+    if (!(ram > 0)) ram = double(int64_t(16) << 30);
+    return int64_t(std::min(4e9, std::max(1e9, ram / 8)));
+}
+
+void drop_flow_grids() {
+    std::lock_guard<std::mutex> lk(memo_mu);
+    memo.clear();
+}
+
+std::string flow_why(const OutputSet* o, bool across) {
+    if (!o) return "no map shown";
+    const FieldFile* ff = o->file("velocity");
+    if (!ff || ff->ncomp != o->dim) return "this output has no velocity grid";
+    if (!o->box) return "this output's box is not known (its positions are in cells, its velocity in km/s)";
+    if (across && !o->redshift) return "this output's redshift is not known";
+    return "";
+}
+
+std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>& o, Progress* prog) {
+    const std::string why = flow_why(o.get());
+    if (!why.empty()) throw std::invalid_argument(why);
+    const Source s = flow_source(o);
+    const std::string path = s.src->file("velocity")->path;
+    struct stat st{};
+    if (::stat(path.c_str(), &st) != 0) throw std::runtime_error(base_name(path) + ": cannot be read");
+    const int64_t m = s.src->n / s.f;
+    const std::optional<double> z = o->redshift;
+    const FieldFile* den = s.src->file("density");
+    if (den && den->ncomp != 1) den = nullptr;
+    const bool mass = settings().mass_weighted && den != nullptr && s.f > 1;
+    const MemoKey key{path, int64_t(st.st_size), mtime_ns(st), m, z, settings().mass_weighted};
+    {
+        std::lock_guard<std::mutex> lk(memo_mu);
+        for (auto it = memo.begin(); it != memo.end(); ++it)
+            if (it->first == key) {
+                auto hit = it->second;
+                memo.splice(memo.end(), memo, it);
+                return hit;
+            }
+    }
+    const int d = o->dim;
+    std::vector<int64_t> shape(size_t(d), m);
+    shape.push_back(d);
+    Blocks blk;
+    const bool keep = s.src == o && s.f > 1 && int64_t(st.st_size) >= settings().cache_min_bytes;
+    std::string cp, cp_rho;
+    if (keep) {
+        // the volume means share flow.py's cache files; the mass-weighted grid and the density keep their own
+        std::error_code ec;
+        const std::string resolved = fs::weakly_canonical(path, ec).string();
+        const std::string k = (ec ? path : resolved) + "|" + std::to_string(int64_t(st.st_size)) + "|" +
+                              std::to_string(mtime_ns(st)) + "|" + std::to_string(m) + (mass ? "|mass" : "");
+        const std::string stem = cache_dir() + "/" + base_name(path) + "." + std::to_string(m) + "." +
+                                 sha1_hex(k.data(), k.size()).substr(0, 16);
+        cp = stem + ".npy";
+        if (den) cp_rho = stem + ".rho.npy";
+        if (!load_npy_f4(cp, shape, blk.v)) blk.v.clear();
+        if (!cp_rho.empty() && !load_npy_f4(cp_rho, std::vector<int64_t>(shape.begin(), shape.end() - 1), blk.rho))
+            blk.v.clear();
+    }
+    if (blk.v.empty()) {
+        blk = read_blocks(*s.src, s.f, prog, den, mass);
+        auto save = [](const std::string& to, const std::vector<int64_t>& sh, const std::vector<float>& x) {
+            std::error_code ec;
+            fs::create_directories(fs::path(to).parent_path(), ec);
+            const std::string tmp = to + "." + std::to_string(::getpid()) + ".tmp";
+            {
+                std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+                if (f) save_npy_f4(f, sh, x);
+            }
+            fs::rename(tmp, to, ec);
+            if (ec) fs::remove(tmp, ec);
+        };
+        if (!cp.empty()) save(cp, shape, blk.v);
+        if (!cp_rho.empty() && !blk.rho.empty()) save(cp_rho, std::vector<int64_t>(shape.begin(), shape.end() - 1), blk.rho);
+    }
+    std::vector<float> v = std::move(blk.v);
+    const float fac = float(o->velocity_factor("velocity"));
+    for (float& x : v) x = x * fac;
+    bool periodic = true;
+    if (const auto sc = sidecar(o->root))
+        if (const json::value* p = sc->if_contains("periodic")) {
+            if (p->is_bool()) periodic = p->as_bool();
+            else if (p->is_int64()) periodic = p->as_int64() != 0;
+            else if (p->is_double()) periodic = p->as_double() != 0;
+            else if (p->is_null()) periodic = false;
+            else if (p->is_string()) periodic = !p->as_string().empty();
+        }
+    std::string words = s.words;
+    if (s.f > 1) {
+        const std::string f = std::to_string(s.f), ms = std::to_string(m);
+        words += d == 3 ? ", " + f + "³-averaged to " + ms + "³" : ", " + f + "²-averaged to " + ms + "²";
+        if (settings().mass_weighted) words += mass ? " by mass" : " by volume (no density grid)";
+    }
+    auto grid = std::make_shared<const FlowGrid>(std::move(v), d, m, o->lo(), o->length(),
+                                                 z ? 1.0 / (1.0 + *z) : 1.0, periodic, z, words, std::move(blk.rho));
+    std::lock_guard<std::mutex> lk(memo_mu);
+    memo.emplace_back(key, grid);
+    const int64_t budget = flow_memo_bytes();
+    auto total = [&] {
+        int64_t t = 0;
+        for (const auto& [k2, g] : memo) t += g->nbytes();
+        return t;
+    };
+    while (memo.size() > 1 && total() > budget) memo.pop_front();
+    return grid;
+}
+
+// ---------------------------------------------------------------------- the snapshots of one simulation
+Outputs series(const std::shared_ptr<const OutputSet>& o, const Outputs& outputs) {
+    if (!flow_why(o.get(), true).empty()) return {};
+    const std::string est = o->estimator_label();
+    using Score = std::tuple<bool, bool, bool, bool, std::string>;
+    std::map<double, std::pair<Score, std::shared_ptr<const OutputSet>>> best;
+    Outputs all{o};
+    for (const auto& b : outputs)
+        if (b != o) all.push_back(b);
+    const auto olo = o->lo(), olen = o->length();
+    for (const auto& b : all) {
+        if (!flow_why(b.get(), true).empty() || b->dim != o->dim || b->sim != o->sim || !allclose(b->lo(), olo) ||
+            !allclose(b->length(), olen))
+            continue;
+        const double zk = py_round(*b->redshift, 4);
+        const Score score{b->root != o->root, b->prefix != o->prefix, b->estimator_label() != est, b->n != o->n,
+                          b->root};
+        auto it = best.find(zk);
+        if (it == best.end() || score < it->second.first) best[zk] = {score, b};
+    }
+    Outputs out;
+    for (auto it = best.rbegin(); it != best.rend(); ++it) out.push_back(it->second.second);
+    return out;
+}
+
+std::string series_gap(const std::shared_ptr<const OutputSet>& o, const Outputs& outputs) {
+    const std::string why = flow_why(o.get(), true);
+    if (!why.empty()) return why;
+    if (series(o, outputs).size() > 1) return "";
+    const std::string sim = o->sim;
+    const std::string name = sim.empty() ? "the custom outputs" : sim;
+    Outputs others;
+    for (const auto& b : outputs)
+        if (b->root != o->root && b->sim == sim && (!b->redshift || std::fabs(*b->redshift - *o->redshift) > 1e-4))
+            others.push_back(b);
+    if (others.empty())
+        return name + " has grids at this redshift only: run the grids of another snapshot (PS-DTFE writes its "
+                      "velocity) and look for outputs again (↻)";
+    std::vector<std::pair<std::string, std::set<std::string>>> lacks;
+    for (const auto& b : others) {
+        std::string r;
+        const std::string w = flow_why(b.get(), true);
+        const std::string tail = "no velocity grid";
+        if (w.size() >= tail.size() && w.compare(w.size() - tail.size(), std::string::npos, tail) == 0) {
+            const auto fields = b->field_names();
+            if (!fields.empty()) {
+                r = "no velocity grid (";
+                for (size_t i = 0; i < fields.size() && i < 3; i++) r += (i ? ", " : "") + fields[i];
+                r += " only)";
+            } else {
+                r = "no velocity grid";
+            }
+        } else if (!b->redshift) {
+            r = "no redshift (no combined_NNN.hdf5 header beside it)";
+        } else if (!b->box) {
+            r = "no box (no combined_NNN.hdf5 header beside it)";
+        } else {
+            r = "another box";
+        }
+        const std::string where = b->redshift ? "z = " + fixed2(*b->redshift) : b->prefix;
+        auto it = std::find_if(lacks.begin(), lacks.end(), [&](const auto& p) { return p.first == r; });
+        if (it == lacks.end()) {
+            lacks.push_back({r, {}});
+            it = lacks.end() - 1;
+        }
+        it->second.insert(where);
+    }
+    std::string parts;
+    for (const auto& [r, ws] : lacks) {
+        std::vector<std::string> w(ws.begin(), ws.end());
+        std::sort(w.begin(), w.end(), [](const std::string& a, const std::string& b) {
+            return a.size() != b.size() ? a.size() < b.size() : a < b;
+        });
+        std::string joined;
+        for (size_t i = 0; i < w.size(); i++) joined += (i ? ", " : "") + w[i];
+        parts += (parts.empty() ? "" : "; ") + joined + ": " + r;
+    }
+    return "no other snapshot of " + name + " can be used (" + parts + ")";
+}
+
+Outputs between(const Outputs& chain, double z0, double z1) {
+    const double lo = std::min(z0, z1), hi = std::max(z0, z1);
+    Outputs out;
+    for (const auto& b : chain)
+        if (lo - 1e-6 <= *b->redshift && *b->redshift <= hi + 1e-6) out.push_back(b);
+    return out;
+}
+
+// ---------------------------------------------------------------------- the time-dependent flow
+Flow::Flow(std::vector<std::shared_ptr<const FlowGrid>> g, const Cosmology& c) : grids(std::move(g)) {
+    std::stable_sort(grids.begin(), grids.end(), [](const auto& x, const auto& y) { return x->a < y->a; });
+    for (const auto& gr : grids) {
+        a.push_back(gr->a);
+        k.push_back(1.0 / (gr->a * gr->a * hubble_rate(gr->a, c)));
+    }
+    d = grids[0]->d;
+    lo = grids[0]->lo;
+    length = grids[0]->length;
+    periodic = true;
+    hmin = std::numeric_limits<double>::infinity();
+    for (const auto& gr : grids) {
+        periodic = periodic && gr->periodic;
+        double hm = gr->h[0];
+        for (int q = 1; q < gr->d; q++) hm = std::min(hm, gr->h[q]);
+        hmin = std::min(hmin, hm);
+    }
+}
+
+std::vector<double> Flow::rate(const std::vector<double>& x, double at) const {
+    if (grids.size() == 1) {
+        auto s = grids[0]->sample(x);
+        for (double& v : s) v = k[0] * v;
+        return s;
+    }
+    const int64_t n = int64_t(grids.size());
+    const int64_t j = std::clamp<int64_t>(search_right(a, at) - 1, 0, n - 2);
+    const double w = std::clamp((at - a[j]) / (a[j + 1] - a[j]), 0.0, 1.0);
+    std::vector<double> out(x.size(), 0.0);
+    bool first = true;
+    if (w < 1.0) {
+        const auto s = grids[j]->sample(x);
+        const double c = (1.0 - w) * k[j];
+        for (size_t i = 0; i < s.size(); i++) out[i] = c * s[i];
+        first = false;
+    }
+    if (w > 0.0) {
+        const auto s = grids[j + 1]->sample(x);
+        const double c = w * k[j + 1];
+        for (size_t i = 0; i < s.size(); i++) out[i] = (first ? 0.0 : out[i]) + c * s[i];
+    }
+    return out;
+}
+
+std::vector<double> Flow::steps(double a0, double a1) const {
+    const double lo_a = std::min(a0, a1), hi_a = std::max(a0, a1);
+    std::vector<double> kn{lo_a, hi_a};
+    for (double x : a)
+        if (x > lo_a && x < hi_a) kn.push_back(x);
+    kn = unique_sorted(kn);
+    std::vector<std::pair<double, double>> parts;
+    std::vector<int64_t> counts;
+    const int64_t n = int64_t(grids.size());
+    for (size_t i = 0; i + 1 < kn.size(); i++) {
+        const double s = kn[i], e = kn[i + 1];
+        const int64_t j = std::clamp<int64_t>(search_right(a, 0.5 * (s + e)) - 1, 0, n - 1);
+        double fastest = k[j] * grids[j]->vmax;
+        if (j + 1 < n) {
+            const double f2 = k[j + 1] * grids[j + 1]->vmax;
+            if (f2 > fastest) fastest = f2;
+        }
+        counts.push_back(fastest > 0 ? std::max<int64_t>(1, int64_t(std::ceil((e - s) * fastest / (kCFL * hmin)))) : 1);
+        parts.push_back({s, e});
+    }
+    int64_t total = 0;
+    for (int64_t c : counts) total += c;
+    if (total > kMaxSteps)
+        for (auto& c : counts) c = std::max<int64_t>(1, int64_t(double(c * kMaxSteps) / double(total)));
+    std::vector<double> out{lo_a};
+    for (size_t i = 0; i < parts.size(); i++) {
+        const auto l = linspace(parts[i].first, parts[i].second, counts[i] + 1);
+        out.insert(out.end(), l.begin() + 1, l.end());
+    }
+    if (!(a1 >= a0)) std::reverse(out.begin(), out.end());
+    return out;
+}
+
+std::vector<double> Flow::advance(const std::vector<double>& x, double from, double to,
+                                  std::vector<char>* alive) const {
+    const double da = to - from;
+    const auto k1 = rate(x, from);
+    std::vector<double> mid(x.size());
+    const double h = 0.5 * da;
+    for (size_t i = 0; i < x.size(); i++) mid[i] = x[i] + h * k1[i];
+    const auto k2 = rate(mid, from + 0.5 * da);
+    std::vector<double> nx(x.size());
+    for (size_t i = 0; i < x.size(); i++) nx[i] = x[i] + da * k2[i];
+    if (!periodic) {
+        const int64_t kk = int64_t(x.size()) / d;
+        for (int64_t p = 0; p < kk; p++) {
+            bool out = false;
+            for (int q = 0; q < d; q++) {
+                const double v = nx[p * d + q];
+                out = out || v < lo[q] || v > lo[q] + length[q];
+            }
+            if (alive) {
+                out = out || !(*alive)[p];
+                (*alive)[p] = (*alive)[p] && !out;
+            }
+            if (out)
+                for (int q = 0; q < d; q++) nx[p * d + q] = x[p * d + q];
+        }
+    }
+    return nx;
+}
+
+Paths path_lines(const Flow& flow, const std::vector<double>& seeds, double a_seed, double a_other, int keep,
+                 Progress* prog) {
+    const auto st = flow.steps(a_seed, a_other);
+    const int64_t L = int64_t(st.size()), d = flow.d, k = int64_t(seeds.size()) / d;
+    std::set<int64_t> rec;
+    for (double v : linspace(0, double(L - 1), std::min<int64_t>(keep, L))) rec.insert(int64_t(std::nearbyint(v)));
+    std::vector<double> x = seeds;
+    std::vector<char> alive(size_t(k), 1);
+    std::vector<std::vector<double>> out{x};
+    for (int64_t s = 0; s + 1 < L; s++) {
+        if (s % 50 == 0) check(prog);
+        x = flow.advance(x, st[s], st[s + 1], &alive);
+        if (rec.count(s + 1)) out.push_back(x);
+    }
+    Paths p;
+    p.k = k;
+    p.p = int64_t(out.size());
+    p.d = int(d);
+    p.x.resize(size_t(k * p.p * d));
+    const bool fwd = a_other >= a_seed;
+    for (int64_t i = 0; i < k; i++)
+        for (int64_t t = 0; t < p.p; t++) {
+            const auto& src = out[fwd ? t : p.p - 1 - t];
+            for (int64_t q = 0; q < d; q++) p.x[(i * p.p + t) * d + q] = src[i * d + q];
+        }
+    return p;
+}
+
+Paths streak_lines(const Flow& flow, const std::vector<double>& seeds, double a_early, double a_late, int releases,
+                   Progress* prog) {
+    const auto rel = linspace(a_early, a_late, releases);
+    auto st = flow.steps(a_early, a_late);
+    st.insert(st.end(), rel.begin(), rel.end());
+    st = unique_sorted(st);
+    const int d = flow.d;
+    const int64_t k = int64_t(seeds.size()) / d, R = int64_t(rel.size());
+    std::vector<double> x(size_t(k * R * d));
+    std::vector<double> born(size_t(k * R));
+    for (int64_t i = 0; i < k; i++)
+        for (int64_t r = 0; r < R; r++) {
+            for (int q = 0; q < d; q++) x[(i * R + r) * d + q] = seeds[i * d + q];
+            born[i * R + r] = rel[r];
+        }
+    std::vector<char> alive(size_t(k * R), 1);
+    for (size_t s = 0; s + 1 < st.size(); s++) {
+        if (s % 50 == 0) check(prog);
+        std::vector<int64_t> idx;
+        for (int64_t i = 0; i < k * R; i++)
+            if (born[i] <= st[s] + 1e-12) idx.push_back(i);
+        if (idx.empty()) continue;
+        std::vector<double> xm(idx.size() * d);
+        std::vector<char> al(idx.size());
+        for (size_t j = 0; j < idx.size(); j++) {
+            for (int q = 0; q < d; q++) xm[j * d + q] = x[idx[j] * d + q];
+            al[j] = alive[idx[j]];
+        }
+        const auto nx = flow.advance(xm, st[s], st[s + 1], &al);
+        for (size_t j = 0; j < idx.size(); j++) {
+            for (int q = 0; q < d; q++) x[idx[j] * d + q] = nx[j * d + q];
+            alive[idx[j]] = al[j];
+        }
+    }
+    Paths p;
+    p.k = k;
+    p.p = R;
+    p.d = d;
+    p.x.resize(x.size());
+    for (int64_t i = 0; i < k; i++)
+        for (int64_t r = 0; r < R; r++)
+            for (int q = 0; q < d; q++) p.x[(i * R + r) * d + q] = x[(i * R + (R - 1 - r)) * d + q];
+    return p;
+}
+
+// ---------------------------------------------------------------------- the slice
+std::vector<double> lift(const std::vector<Pt>& seeds, int d, int axis, std::array<int, 2> rest, double position) {
+    std::vector<double> out(seeds.size() * d, 0.0);
+    for (size_t i = 0; i < seeds.size(); i++) {
+        out[i * d + rest[0]] = seeds[i][0];
+        out[i * d + rest[1]] = seeds[i][1];
+        if (d == 3) out[i * d + axis] = position;
+    }
+    return out;
+}
+
+namespace {
+
+// The flow on the slice, point by point: in-plane velocity, the velocity across, the speed
+struct SliceFlow {
+    const FlowGrid& g;
+    int axis;
+    double position;
+    std::array<int, 2> rest;
+    std::array<double, 4> at(Pt p) const {
+        const auto v = g.sample(lift({p}, g.d, axis, rest, position));
+        double s2 = 0;
+        for (int q = 0; q < g.d; q++) s2 += v[q] * v[q];
+        return {v[rest[0]], v[rest[1]], g.d == 3 ? v[axis] : 0.0, std::sqrt(s2)};
+    }
+};
+
+// Points of the lines in buckets of 'cell' Mpc: who is within r of a point
+class PointHash {
+public:
+    PointHash(Pt lo, Pt hi, double cell) : lo_(lo), cell_(cell) {
+        nx_ = std::max<int64_t>(1, int64_t(std::ceil((hi[0] - lo[0]) / cell)) + 1);
+        ny_ = std::max<int64_t>(1, int64_t(std::ceil((hi[1] - lo[1]) / cell)) + 1);
+        b_.resize(static_cast<size_t>(nx_ * ny_));
+    }
+    struct Entry {
+        Pt p;
+        int64_t line, t;
+    };
+    void add(const Entry& e) { b_[bucket(e.p)].push_back(e); }
+    void remove_line(int64_t line) {
+        for (auto& v : b_) v.erase(std::remove_if(v.begin(), v.end(), [&](const Entry& e) { return e.line == line; }), v.end());
+    }
+    // true when a point lies within r of p, other than the same line's points within 'lag' steps of t
+    bool near(Pt p, double r, int64_t line, int64_t t, int64_t lag) const {
+        const int64_t span = int64_t(std::ceil(r / cell_));
+        const int64_t cx = ix(p[0], 0), cy = ix(p[1], 1);
+        const double r2 = r * r;
+        for (int64_t x = std::max<int64_t>(0, cx - span); x <= std::min(nx_ - 1, cx + span); x++)
+            for (int64_t y = std::max<int64_t>(0, cy - span); y <= std::min(ny_ - 1, cy + span); y++)
+                for (const Entry& e : b_[size_t(x * ny_ + y)]) {
+                    if (e.line == line && std::llabs(e.t - t) <= lag) continue;
+                    const double dx = e.p[0] - p[0], dy = e.p[1] - p[1];
+                    if (dx * dx + dy * dy < r2) return true;
+                }
+        return false;
+    }
+private:
+    int64_t ix(double v, int k) const {
+        const int64_t i = int64_t(std::floor((v - lo_[k]) / cell_));
+        return std::clamp<int64_t>(i, 0, (k ? ny_ : nx_) - 1);
+    }
+    size_t bucket(Pt p) const { return size_t(ix(p[0], 0) * ny_ + ix(p[1], 1)); }
+    Pt lo_;
+    double cell_;
+    int64_t nx_, ny_;
+    std::vector<std::vector<Entry>> b_;
+};
+
+}  // namespace
+
+Streamlines even_streamlines(const FlowGrid& g, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi,
+                             int count) {
+    Streamlines out;
+    const SliceFlow fl{g, axis, position, rest};
+    const double W = hi[0] - lo[0], H = hi[1] - lo[1];
+    if (!(W > 0 && H > 0) || count < 1) return out;
+    const double dsep = W / count, dtest = 0.5 * dsep;
+    const double h = std::min(dsep / 10.0, 0.5 * std::min(g.h[rest[0]], g.h[rest[1]]));
+    const int64_t lag = int64_t(std::ceil(2.0 * dsep / h));
+    const int64_t max_steps = std::min<int64_t>(50000, int64_t(4.0 * (W + H) / h) + 10);
+    // the speed that counts as stalled: a thousandth of the window's typical in-plane speed
+    std::vector<double> speeds;
+    for (int i = 0; i < 32; i++)
+        for (int j = 0; j < 32; j++) {
+            const auto v = fl.at({lo[0] + (i + 0.5) * W / 32, lo[1] + (j + 0.5) * H / 32});
+            speeds.push_back(std::hypot(v[0], v[1]));
+        }
+    std::sort(speeds.begin(), speeds.end());
+    const double vref = speeds[speeds.size() * 95 / 100];
+    if (!(vref > 0)) return out;
+    const double stall = 1e-3 * vref;
+    auto inside = [&](Pt p) { return p[0] >= lo[0] && p[0] <= hi[0] && p[1] >= lo[1] && p[1] <= hi[1]; };
+    auto dir = [&](Pt p, bool& ok) -> Pt {
+        const auto v = fl.at(p);
+        const double s = std::hypot(v[0], v[1]);
+        ok = std::isfinite(s) && s > stall;
+        return ok ? Pt{v[0] / s, v[1] / s} : Pt{0, 0};
+    };
+    PointHash hash(lo, hi, dtest);
+    std::vector<Line> lines;
+    int64_t next_id = 0;
+    // one line from a seed, or none (too short); its points go into the hash
+    auto grow = [&](Pt seed) -> bool {
+        const int64_t id = next_id++;
+        Line fwd{seed}, bwd;
+        hash.add({seed, id, 0});
+        double length = 0;
+        for (int sgn : {1, -1}) {
+            Line& part = sgn > 0 ? fwd : bwd;
+            Pt p = seed;
+            const double hs = sgn * h;
+            for (int64_t t = 1; t <= max_steps; t++) {
+                bool o1, o2, o3, o4;
+                const Pt k1 = dir(p, o1);
+                const Pt k2 = dir({p[0] + 0.5 * hs * k1[0], p[1] + 0.5 * hs * k1[1]}, o2);
+                const Pt k3 = dir({p[0] + 0.5 * hs * k2[0], p[1] + 0.5 * hs * k2[1]}, o3);
+                const Pt k4 = dir({p[0] + hs * k3[0], p[1] + hs * k3[1]}, o4);
+                if (!(o1 && o2 && o3 && o4)) break;
+                const Pt q{p[0] + hs / 6.0 * (k1[0] + 2 * k2[0] + 2 * k3[0] + k4[0]),
+                           p[1] + hs / 6.0 * (k1[1] + 2 * k2[1] + 2 * k3[1] + k4[1])};
+                if (!inside(q) || hash.near(q, dtest, id, sgn * t, lag)) break;
+                part.push_back(q);
+                hash.add({q, id, sgn * t});
+                length += std::hypot(q[0] - p[0], q[1] - p[1]);
+                p = q;
+            }
+        }
+        if (length < dsep) {
+            hash.remove_line(id);
+            return false;
+        }
+        Line ln(bwd.rbegin(), bwd.rend());
+        ln.insert(ln.end(), fwd.begin(), fwd.end());
+        lines.push_back(std::move(ln));
+        return true;
+    };
+    auto seed_ok = [&](Pt p) {
+        bool ok;
+        dir(p, ok);
+        return ok && inside(p) && !hash.near(p, dsep, -1, 0, 0);
+    };
+    // seeds d_sep to either side of each line, line after line; then a lattice for what they cannot reach
+    size_t done = 0;
+    auto spread = [&] {
+        while (done < lines.size()) {
+            const Line ln = lines[done++];
+            const int64_t stride = std::max<int64_t>(1, int64_t(0.5 * dsep / h));
+            for (size_t i = 0; i + 1 < ln.size(); i += size_t(stride)) {
+                const double tx = ln[i + 1][0] - ln[i][0], ty = ln[i + 1][1] - ln[i][1];
+                const double tl = std::hypot(tx, ty);
+                if (!(tl > 0)) continue;
+                for (int side : {1, -1}) {
+                    const Pt c{ln[i][0] - side * dsep * ty / tl, ln[i][1] + side * dsep * tx / tl};
+                    if (seed_ok(c)) grow(c);
+                }
+            }
+        }
+    };
+    const Pt centre{lo[0] + 0.5 * W, lo[1] + 0.5 * H};
+    if (seed_ok(centre)) grow(centre);
+    spread();
+    const int n = std::max(2, count);
+    for (int i = 0; i < n; i++)
+        for (int j = 0; j < n; j++) {
+            const Pt c{lo[0] + (i + 0.5) * W / n, lo[1] + (j + 0.5) * H / n};
+            if (seed_ok(c) && grow(c)) spread();
+        }
+    for (auto& ln : lines) {
+        std::vector<double> ac, sp;
+        for (const Pt& p : ln) {
+            const auto v = fl.at(p);
+            ac.push_back(v[2]);
+            sp.push_back(v[3]);
+        }
+        out.across.push_back(std::move(ac));
+        out.speed.push_back(std::move(sp));
+    }
+    out.lines = std::move(lines);
+    return out;
+}
+
+std::vector<Pt> mass_seed_points(const FlowGrid& g, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi,
+                                 int count, uint64_t rng_seed) {
+    if (g.rho.empty() || count < 1) return seed_points(lo, hi, count, rng_seed);
+    const int64_t L = 4 * int64_t(count);
+    const double cw = (hi[0] - lo[0]) / double(L), ch = (hi[1] - lo[1]) / double(L);
+    std::vector<Pt> cells;
+    for (int64_t i = 0; i < L; i++)
+        for (int64_t j = 0; j < L; j++) cells.push_back({lo[0] + (i + 0.5) * cw, lo[1] + (j + 0.5) * ch});
+    const auto rho = g.sample_rho(lift(cells, g.d, axis, rest, position));
+    std::vector<double> cdf(cells.size());
+    double acc = 0;
+    for (size_t i = 0; i < cells.size(); i++) cdf[i] = (acc += std::isfinite(rho[i]) ? std::max(rho[i], 0.0) : 0.0);
+    if (!(acc > 0)) return seed_points(lo, hi, count, rng_seed);
+    Pcg64 rng(rng_seed);
+    const int64_t N = int64_t(count) * count;
+    std::vector<Pt> out;
+    for (int64_t k = 0; k < N; k++) {
+        const double u = (double(k) + rng.next_double()) / double(N) * acc;
+        const size_t c = std::min(cells.size() - 1, size_t(std::upper_bound(cdf.begin(), cdf.end(), u) - cdf.begin()));
+        const double jx = rng.next_double() - 0.5, jy = rng.next_double() - 0.5;
+        out.push_back({cells[c][0] + jx * cw, cells[c][1] + jy * ch});
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------- numpy's default_rng
+namespace {
+constexpr uint32_t kInitA = 0x43b0d7e5, kMultA = 0x931e8875, kInitB = 0x8b51f9dd, kMultB = 0x58f38ded;
+constexpr uint32_t kMixL = 0xca01f9dd, kMixR = 0x4973f715;
+}  // namespace
+
+Pcg64::Pcg64(uint64_t seed) {
+    // SeedSequence(seed).generate_state(4, uint64)
+    std::vector<uint32_t> ent;
+    if (seed == 0) ent.push_back(0);
+    for (uint64_t n = seed; n > 0; n >>= 32) ent.push_back(uint32_t(n & 0xffffffffu));
+    uint32_t pool[4], hc = kInitA;
+    auto hashmix = [&](uint32_t v) {
+        v ^= hc;
+        hc *= kMultA;
+        v *= hc;
+        v ^= v >> 16;
+        return v;
+    };
+    auto mix = [](uint32_t x, uint32_t y) {
+        uint32_t r = kMixL * x - kMixR * y;
+        r ^= r >> 16;
+        return r;
+    };
+    for (size_t i = 0; i < 4; i++) pool[i] = hashmix(i < ent.size() ? ent[i] : 0);
+    for (int s = 0; s < 4; s++)
+        for (int d = 0; d < 4; d++)
+            if (s != d) pool[d] = mix(pool[d], hashmix(pool[s]));
+    for (size_t s = 4; s < ent.size(); s++)
+        for (int d = 0; d < 4; d++) pool[d] = mix(pool[d], hashmix(ent[s]));
+    uint32_t hb = kInitB, w[8];
+    for (int i = 0; i < 8; i++) {
+        uint32_t v = pool[i % 4];
+        v ^= hb;
+        hb *= kMultB;
+        v *= hb;
+        v ^= v >> 16;
+        w[i] = v;
+    }
+    uint64_t u64[4];
+    for (int i = 0; i < 4; i++) u64[i] = uint64_t(w[2 * i]) | (uint64_t(w[2 * i + 1]) << 32);
+    const unsigned __int128 s = (static_cast<unsigned __int128>(u64[0]) << 64) | u64[1];
+    const unsigned __int128 inc = (static_cast<unsigned __int128>(u64[2]) << 64) | u64[3];
+    const unsigned __int128 mult = (static_cast<unsigned __int128>(2549297995355413924ULL) << 64) | 4865540595714422341ULL;
+    state_ = 0;
+    inc_ = (inc << 1) | 1;
+    state_ = state_ * mult + inc_;
+    state_ += s;
+    state_ = state_ * mult + inc_;
+}
+
+uint64_t Pcg64::next64() {
+    const unsigned __int128 mult = (static_cast<unsigned __int128>(2549297995355413924ULL) << 64) | 4865540595714422341ULL;
+    state_ = state_ * mult + inc_;
+    const uint64_t x = uint64_t(state_ >> 64) ^ uint64_t(state_);
+    const unsigned r = unsigned(state_ >> 122);
+    return (x >> r) | (x << ((64 - r) & 63));
+}
+
+std::vector<Pt> seed_points(Pt lo, Pt hi, int count, uint64_t rng_seed) {
+    Pcg64 rng(rng_seed);
+    const int64_t c = count;
+    std::vector<double> jit(size_t(2 * c * c));
+    for (auto& j : jit) j = rng.uniform(-0.25, 0.25) / double(c);
+    std::vector<double> t(static_cast<size_t>(c));
+    for (int64_t i = 0; i < c; i++) t[i] = (double(i) + 0.5) / double(c);
+    std::vector<Pt> out(size_t(c * c));
+    for (int64_t i = 0; i < c; i++)
+        for (int64_t j = 0; j < c; j++) {
+            out[i * c + j] = {lo[0] + (t[i] + jit[i * c + j]) * (hi[0] - lo[0]),
+                              lo[1] + (t[j] + jit[c * c + i * c + j]) * (hi[1] - lo[1])};
+        }
+    return out;
+}
+
+Head head(const Line& line) {
+    std::vector<double> len(line.size() - 1);
+    int64_t last = -1;
+    for (size_t i = 0; i + 1 < line.size(); i++) {
+        len[i] = std::hypot(line[i + 1][0] - line[i][0], line[i + 1][1] - line[i][1]);
+        if (len[i] > 0) last = int64_t(i);
+    }
+    double dx = 0, dy = 0;
+    if (last >= 0) {
+        dx = line[last + 1][0] - line[last][0];
+        dy = line[last + 1][1] - line[last][1];
+    }
+    return {line.back()[0], line.back()[1], dx, dy, pairwise_sum<double>(len.data(), int64_t(len.size()))};
+}
+
+namespace {
+
+double median(std::vector<double> v) {
+    if (v.empty()) return std::numeric_limits<double>::quiet_NaN();
+    for (double x : v)
+        if (std::isnan(x)) return x;
+    std::sort(v.begin(), v.end());
+    const size_t n = v.size();
+    return n % 2 ? v[n / 2] : (v[n / 2 - 1] + v[n / 2]) / 2.0;
+}
+
+// The projected lines and heads of (k, P, d) positions
+void project(const Paths& p, int axis, std::array<int, 2> rest, std::vector<Line>& lines, std::vector<Head>& heads) {
+    (void)axis;
+    for (int64_t i = 0; i < p.k; i++) {
+        Line ln(size_t(p.p));
+        for (int64_t t = 0; t < p.p; t++) {
+            const double* x = p.x.data() + (i * p.p + t) * p.d;
+            ln[t] = p.d == 3 ? Pt{x[rest[0]], x[rest[1]]} : Pt{x[0], x[1]};
+        }
+        lines.push_back(ln);
+    }
+    for (const auto& ln : lines)
+        if (ln.size() >= 2) heads.push_back(head(ln));
+}
+
+}  // namespace
+
+Result compute(const Request& req) {
+    const auto t0 = std::chrono::steady_clock::now();
+    Result res;
+    res.mode = req.mode;
+    Progress* prog = req.progress;
+    const auto& o = req.output;
+    if (req.mode == "stream") {
+        say(prog, "reading the velocity");
+        const auto g = flow_grid(o, prog);
+        check(prog);
+        Streamlines sl = even_streamlines(*g, req.axis, req.position, req.rest, req.lo, req.hi, req.count);
+        res.lines = std::move(sl.lines);
+        res.across = std::move(sl.across);
+        res.speed = std::move(sl.speed);
+        for (const auto& ln : res.lines) {
+            std::vector<double> s{0.0};
+            for (size_t i = 0; i + 1 < ln.size(); i++)
+                s.push_back(s.back() + std::hypot(ln[i + 1][0] - ln[i][0], ln[i + 1][1] - ln[i][1]));
+            if (s.back() <= 0) continue;
+            const int64_t at = int64_t(std::lower_bound(s.begin(), s.end(), s.back() / 2.0) - s.begin());
+            const int64_t j = std::clamp<int64_t>(at, 1, int64_t(ln.size()) - 1);
+            res.heads.push_back({ln[j][0], ln[j][1], ln[j][0] - ln[j - 1][0], ln[j][1] - ln[j - 1][1], s.back()});
+        }
+        res.grids = {g->source};
+        res.snapshots = 1;
+        res.z = {o->redshift};
+    } else {
+        if (!req.other || !o->redshift || !req.other->redshift)
+            throw std::invalid_argument("no other snapshot of this simulation to run the lines to");
+        const double z_now = *o->redshift, z_other = *req.other->redshift;
+        const Outputs run = between(req.chain, z_now, z_other);
+        if (run.size() < 2) throw std::invalid_argument("no other snapshot of this simulation to run the lines to");
+        std::vector<std::shared_ptr<const FlowGrid>> grids;
+        for (size_t i = 0; i < run.size(); i++) {
+            say(prog, "reading the velocity at z = " + fixed2(*run[i]->redshift) + " (" + std::to_string(i + 1) +
+                          " of " + std::to_string(run.size()) + ")");
+            grids.push_back(flow_grid(run[i], prog));
+            check(prog);
+        }
+        say(prog, "carrying the matter through " + std::to_string(run.size()) + " snapshots");
+        const Flow flow(grids, cosmology(*o));
+        const double a_now = 1.0 / (1.0 + z_now), a_other = 1.0 / (1.0 + z_other);
+        Paths ends;
+        // the snapshot the seeds sit in: the one shown
+        std::shared_ptr<const FlowGrid> seed_grid = grids[0];
+        for (const auto& g : grids)
+            if (std::fabs(g->a - a_now) < std::fabs(seed_grid->a - a_now)) seed_grid = g;
+        if (req.mode == "path") {
+            const auto seeds2 = req.seeding == "area"
+                                    ? seed_points(req.lo, req.hi, req.count)
+                                    : mass_seed_points(*seed_grid, req.axis, req.position, req.rest, req.lo, req.hi,
+                                                       req.count);
+            ends = path_lines(flow, lift(seeds2, flow.d, req.axis, req.rest, req.position), a_now, a_other,
+                              kPathPoints, prog);
+        } else {
+            const auto seeds2 = seed_points(req.lo, req.hi, std::max(3, (req.count + 1) / 2), 1);
+            ends = streak_lines(flow, lift(seeds2, flow.d, req.axis, req.rest, req.position),
+                                std::min(a_now, a_other), std::max(a_now, a_other), kReleases, prog);
+            res.dots = seeds2;
+        }
+        project(ends, req.axis, req.rest, res.lines, res.heads);
+        if (ends.d == 3)
+            for (int64_t i = 0; i < ends.k; i++) {
+                std::vector<double> off(static_cast<size_t>(ends.p));
+                for (int64_t t = 0; t < ends.p; t++) off[t] = ends.x[(i * ends.p + t) * 3 + req.axis] - req.position;
+                res.across.push_back(std::move(off));
+            }
+        for (const auto& g : grids) res.grids.push_back(g->source);
+        res.snapshots = int(run.size());
+        res.z = {std::max(z_now, z_other), std::min(z_now, z_other)};
+        res.z_other = z_other;
+        std::vector<double> moved, out;
+        for (int64_t i = 0; i < ends.k; i++) {
+            const double* first = ends.x.data() + (i * ends.p) * ends.d;
+            const double* last = ends.x.data() + (i * ends.p + ends.p - 1) * ends.d;
+            double disp[3] = {0, 0, 0};
+            for (int q = 0; q < ends.d; q++) disp[q] = last[q] - first[q];
+            const double a0 = ends.d == 3 ? disp[req.rest[0]] : disp[0], a1 = ends.d == 3 ? disp[req.rest[1]] : disp[1];
+            moved.push_back(std::sqrt(a0 * a0 + a1 * a1));
+            if (ends.d == 3) out.push_back(std::fabs(disp[req.axis]));
+        }
+        res.moved = median(moved);
+        res.out_of_plane = ends.d == 3 ? median(out) : 0.0;
+    }
+    res.seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    return res;
+}
+
+// ---------------------------------------------------------------------- for the canvas
+std::vector<Pt> to_fractions(const Line& pts, Pt lo, Pt hi) {
+    std::vector<Pt> out(pts.size());
+    for (size_t i = 0; i < pts.size(); i++)
+        out[i] = {(pts[i][0] - lo[0]) / (hi[0] - lo[0]), 1.0 - (pts[i][1] - lo[1]) / (hi[1] - lo[1])};
+    return out;
+}
+
+std::vector<Band> bands(const std::vector<Line>& lines, const std::string& mode, Pt lo, Pt hi, int n) {
+    double a0 = 0.85, a1 = 0.85;
+    if (mode == "path") {
+        a0 = 0.2;
+        a1 = 1.0;
+    } else if (mode == "streak") {
+        a0 = 1.0;
+        a1 = 0.3;
+    }
+    std::vector<std::vector<std::array<Pt, 2>>> per(static_cast<size_t>(n));
+    for (const auto& ln : lines) {
+        if (ln.size() < 2) continue;
+        const auto f = to_fractions(ln, lo, hi);
+        const int64_t ns = int64_t(f.size()) - 1;
+        for (int64_t i = 0; i < ns; i++) {
+            const int64_t b = std::min<int64_t>(n - 1, (i * n) / ns);
+            per[b].push_back({f[i], f[i + 1]});
+        }
+    }
+    std::vector<Band> out;
+    for (int i = 0; i < n; i++)
+        if (!per[i].empty()) out.push_back({a0 + (a1 - a0) * (i + 0.5) / n, std::move(per[i])});
+    return out;
+}
+
+std::vector<Head> head_fractions(const std::vector<Head>& heads, Pt lo, Pt hi) {
+    const double s0 = hi[0] - lo[0], s1 = hi[1] - lo[1];
+    std::vector<Head> out;
+    for (const auto& [x, y, dx, dy, len] : heads) {
+        if (dx == 0 && dy == 0) continue;
+        out.push_back({(x - lo[0]) / s0, 1.0 - (y - lo[1]) / s1, dx / s0, -dy / s1, len / s0});
+    }
+    return out;
+}
+
+}  // namespace lamina::explore::flow

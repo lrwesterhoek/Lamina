@@ -1,8 +1,10 @@
 """Void-in-void versus void-in-cloud across cosmic time: which voids sit in an overdense region and are expected to
-shrink, and how their sizes, depths and shapes differ from the voids that keep expanding."""
+shrink, and how their sizes, depths and shapes differ from the voids that keep expanding. 'lamina environment'
+measures and summarises each snapshot (and types the tracked voids, --centres); this script draws its tables."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 import re
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -11,11 +13,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from dtfelib import config
-from dtfelib import pipeline, catalog, classify
+from dtfelib import pipeline, catalog, classify, lamina
 from dtfelib.catalog import output_tag
 from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, add_snaps_arg, add_rv_definition_arg
 from dtfelib import groupcat as gc
-from dtfelib import voids as V
 from dtfelib import figures as style
 from dtfelib import cli
 
@@ -60,30 +61,54 @@ def agree_key(a, b):
     return f"agree_{a}__{b}"
 
 
-def snapshot_summary(envd, n_boot=1000, seed=0):
-    """Counts, the void-in-cloud fraction with its bootstrap band, and per type the 16/50/84% of every quantity."""
-    vic = np.asarray(envd["vic"], dtype=bool)
-    f, lo, hi = classify.vic_fraction(vic, n_boot=n_boot, seed=seed)
-    out = {"n": int(vic.size), "n_S": int(vic.sum()), "n_R": int((~vic).sum()), "f_vic": f, "f_vic_lo": lo,
-           "f_vic_hi": hi, "dropped": int(envd["dropped"])}
-    measured = tuple(envd.get("measured", (envd.get("criterion", "density_raw"),)))
-    for c in classify.CRITERIA:
-        m = np.asarray(envd.get(DECIDING[c], np.full(vic.size, np.nan)), dtype=float)
-        ok = np.isfinite(m) if c in measured else np.zeros(vic.size, dtype=bool)
-        v_c = np.asarray(envd.get(f"vic_{c}", np.zeros(vic.size, dtype=bool)), dtype=bool)
-        out[f"f_vic_{c}"] = float(v_c[ok].mean()) if ok.any() else float("nan")
-        out[f"n_{c}"] = int(ok.sum())
-    pairs = classify.agreement(envd) if "measured" in envd else {}
-    for i, a in enumerate(classify.CRITERIA):
-        for b in classify.CRITERIA[i + 1:]:
-            frac, nb = pairs.get((a, b), (float("nan"), 0))
-            out[agree_key(a, b)], out[agree_key(a, b) + "_n"] = frac, nb
+def summary_of(t):
+    """A snapshot's summary as lamina environment wrote it: counts, the void-in-cloud fraction with its bootstrap band
+    (1000 resamples, seed 0), every criterion's fraction and their agreement, per type the 16/50/84% of every
+    quantity."""
+    keys = ["n", "n_S", "n_R", "f_vic", "f_vic_lo", "f_vic_hi", "dropped"]
+    keys += [f"{p}_{c}" for c in classify.CRITERIA for p in ("f_vic", "n")]
+    keys += [agree_key(a, b) + sfx for i, a in enumerate(classify.CRITERIA) for b in classify.CRITERIA[i + 1:]
+             for sfx in ("", "_n")]
+    out = {k: t[f"@{k}"] for k in keys}
     for key, _lab, _rng in QUANTITIES:
-        for t, sel in (("R", ~vic), ("S", vic)):
-            x = np.asarray(envd[key], dtype=float)[sel]
-            x = x[np.isfinite(x)]
-            out[f"{key}_{t}_pct"] = np.percentile(x, PCT) if x.size else np.full(3, np.nan)
+        for typ in ("R", "S"):
+            out[f"{key}_{typ}_pct"] = np.asarray(t[f"{key}_{typ}_pct"], dtype=float)
     return out
+
+
+def _read(path):
+    """A lamina environment table, its per-criterion flags as booleans."""
+    t = lamina.read_table(path)
+    for k in list(t):
+        if k == "vic" or k.startswith("vic_"):
+            t[k] = np.asarray(t[k], dtype=bool)
+    return t
+
+
+def _common(args, criterion=None):
+    return ["--criterion", (criterion or args.criterion).replace("_", "-"), "--factor", repr(float(args.factor)),
+            *lamina.catalogue_args()]
+
+
+def environment_table(sim, snap, args, work):
+    """'lamina environment' for one snapshot (args: --method/--prefix's grids, --criterion, --factor,
+    --rv-definition, --keep-overlaps): its table. RuntimeError with lamina's reason when it refuses."""
+    cmd = [*lamina.output_args(sim, snap, args.method, args.prefix), "-o", work, *_common(args),
+           "--definition", args.r_v_definition] + (["--keep-overlaps"] if args.keep_overlaps else [])
+    lamina.run("environment", *cmd)
+    return _read(work)
+
+
+def centres_table(sim, snap, method, prefix, rows, args, work):
+    """'lamina environment --centres' for the tracked voids of one reference snapshot: rows of (centre as box
+    fractions, R_v in Mpc or NaN, the match distance in Mpc or None: 5% of the box)."""
+    txt = Path(f"{work}.txt")
+    txt.write_text("".join(" ".join(repr(float(x)) for x in (*c, r)) + ("" if m is None else f" {float(m)!r}") + "\n"
+                           for c, r, m in rows))
+    cmd = [*lamina.output_args(sim, snap, method, prefix), "-o", work, "--centres", txt, "--match-frac", "0.05",
+           *_common(args)]
+    lamina.run("environment", *cmd)
+    return _read(work)
 
 
 def name_tag(method_used, prefix_used, keep_overlaps, factor, definition="crossing",
@@ -168,7 +193,7 @@ def plot_snapshot(envd, summ, z, sim, factor, path, criterion=classify.DEFAULT_C
         if sel.any():
             prof = np.asarray(envd["profile"])[sel]
             ax.plot(bins, np.nanmean(prof, axis=0), color=TYPE_COLORS[t], lw=1.6, label=f"{classify.TYPE_NAMES[t]}: rho")
-            ax.plot(bins, np.nanmean(classify.enclosed_contrast(bins, prof), axis=0) + 1.0, color=TYPE_COLORS[t],
+            ax.plot(bins, np.nanmean(np.asarray(envd["profile_enclosed"])[sel], axis=0) + 1.0, color=TYPE_COLORS[t],
                     lw=1.2, ls="--", label=r"$1 + \Delta(<r)$")
     ax.axhline(1, color="0.6", lw=0.7, ls=":")
     ax.set_xlabel(r"$r / R_v$"); ax.set_ylabel(r"raw $\rho/\bar\rho$ (mean over voids)"); ax.legend(fontsize=7)
@@ -230,10 +255,12 @@ def tracking_files(tdir, tag=""):
     return dict(sorted(out.items()))
 
 
-def classify_tracks(files, sim, method, prefix, data_root, factor, criterion=classify.DEFAULT_CRITERION):
-    """Each tracked void's type at its reference snapshot under 'criterion' (its measure around the void's centre
+def classify_tracks(files, sim, method, prefix, args, work_dir):
+    """Each tracked void's type at its reference snapshot under --criterion (its measure around the void's centre
     there: the 2-3 R_v shell's v_r, the smoothed Delta(<3 R_v) or the raw Delta(<factor R_v)), with R_v from the
-    track (its reference row) or, when that is NaN."""
+    track (its reference row) or, when that is NaN, the R_v of the catalogue's void nearest the centre (within the
+    track's largest R_eff, else 5% of the box)."""
+    criterion = args.criterion
     by_ref, tracks = {}, {}
     for k, f in files.items():
         with np.load(f, allow_pickle=False) as z:
@@ -246,42 +273,31 @@ def classify_tracks(files, sim, method, prefix, data_root, factor, criterion=cla
         meth = str(tracks[ks[0]].get("method", method))
         pref = tracks[ks[0]].get("prefix")
         pref = None if pref is None or str(pref) in ("ps_output.", "output.") else str(pref)
-        prod = pipeline.products(ref, sim=sim, method=meth if pref is None else "ps", prefix=pref or prefix,
-                                 data_root=data_root)
+        rows = []
+        for k in ks:
+            t = tracks[k]
+            row = np.nonzero(np.asarray(t["snap"]) == ref)[0]
+            r_v = float(t["r_v"][row[0]]) if row.size else float("nan")
+            r_eff = np.asarray(t["r_eff"], dtype=float)
+            rows.append((np.asarray(t["center0_frac"], dtype=float), r_v,
+                         float(np.nanmax(r_eff)) if np.isfinite(r_eff).any() else None))
         try:
-            cell, _box, n, _src = catalog.frame_of(prod)
-            cat = prod.voids()
-            dens = prod.density_raw
-            grids = {}
-            if criterion == "velocity":
-                if not getattr(prod.fs, "has", lambda name: False)("velocity"):
-                    raise ValueError("no velocity grid for the velocity criterion")
-                grids = {"velocity": prod.fs.load("velocity", mode="ram"), "redshift": float(prod.redshift)}
-            elif criterion == "density_smoothed":
-                grids = {"density_smoothed": prod.delta_smoothed + 1.0}
-            for k in ks:
-                t = tracks[k]
-                row = np.nonzero(np.asarray(t["snap"]) == ref)[0]
-                r_v = float(t["r_v"][row[0]]) if row.size else float("nan")
-                c0 = np.asarray(t["center0_frac"], dtype=float)
-                if not np.isfinite(r_v):
-                    j, _d = V.match_catalog_void(cat, c0, n, float(np.nanmax(t["r_eff"])) / (cell * n)
-                                                 if np.isfinite(t["r_eff"]).any() else 0.05)
-                    r_v = float(catalog.r_v_mpc(cat)[j]) if j is not None else float("nan")
-                if not np.isfinite(r_v):
-                    print(f"  tracked void {k}: no R_v at snapshot {ref}, not typed")
-                    continue
-                g = classify.measure_grid(dens, c0[None, :], [r_v], cell, factor=factor, criterion=criterion,
-                                          **grids)
-                if not g["kept"][0]:
-                    print(f"  tracked void {k}: {g['shell'][1]:g} R_v reaches beyond half the box, not typed")
-                    continue
-                out[k] = dict(t, type=str(g["type"][0]), delta_enclosed=float(g["delta_enclosed"][0]), ref_snap=ref,
-                              r_v_ref=r_v, measure=float(g[DECIDING[criterion]][0]))
-        except (OSError, ValueError) as e:
+            g = centres_table(sim, ref, meth if pref is None else "ps", pref or prefix, rows, args,
+                              Path(work_dir) / f"tracks_{ref:03d}.h5")
+        except (RuntimeError, OSError) as e:
             print(f"  tracking: reference snapshot {ref} unusable: {e}")
-        finally:
-            prod.release()
+            continue
+        given, kept = np.asarray(g["given_r_v_mpc"], dtype=float), [int(i) for i in g["index"]]
+        for i, k in enumerate(ks):
+            if not np.isfinite(given[i]):
+                print(f"  tracked void {k}: no R_v at snapshot {ref}, not typed")
+                continue
+            if i not in kept:
+                print(f"  tracked void {k}: {float(g['shell'][1]):g} R_v reaches beyond half the box, not typed")
+                continue
+            j = kept.index(i)
+            out[k] = dict(tracks[k], type="S" if g["vic"][j] else "R", delta_enclosed=float(g["delta_enclosed"][j]),
+                          ref_snap=ref, r_v_ref=float(given[i]), measure=float(g[DECIDING[criterion]][j]))
     return out
 
 
@@ -350,25 +366,21 @@ def main(argv=None):
     if args.snaps:
         ladder = [s for s in ladder if s in set(args.snaps)]
 
+    work_dir = tempfile.TemporaryDirectory(prefix="void_environment_")
     envs, summ, method_used, prefix_used, zs, refused = {}, {}, {}, {}, {}, []
     for s in ladder:
-        prod = pipeline.products(s, sim=args.sim, method=args.method, prefix=args.prefix, data_root=args.data_root)
+        if not lamina.has_grids(args.sim, s, args.method, args.prefix):
+            continue                                # no grids: silent
         try:
-            e = classify.classify_voids(prod, factor=args.factor, distinct=not args.keep_overlaps,
-                                        definition=args.r_v_definition, criterion=args.criterion)
-            method_used[s], prefix_used[s] = prod.fs.method, prod.fs.prefix
-            zs[s] = float(ztab.get(s, prod.redshift))
-        except OSError as err:                      # no grids: silent (FileNotFoundError), unreadable: said
-            if not isinstance(err, FileNotFoundError):
-                print(f"  snap {s:3d}: unreadable, left out: {err}")
-            continue
-        except ValueError as err:                   # the frame (DTFE_SIM) or a bad grid
-            print(f"  snap {s:3d}: REFUSED: {err}")
+            e = environment_table(args.sim, s, args, Path(work_dir.name) / f"snap_{s:03d}.h5")
+        except (RuntimeError, OSError) as err:      # an unreadable snapshot, a bad grid, a refused catalogue
+            print(f"  snap {s:3d}: left out: {err}")
             refused.append(s)
             continue
-        finally:
-            prod.release()
-        envs[s], summ[s] = e, snapshot_summary(e)
+        method_used[s] = str(e["@method"])
+        prefix_used[s] = f"{e['@prefix']}." if e["@prefix"] else catalog.DEFAULT_PREFIX.get(method_used[s], "")
+        zs[s] = float(ztab.get(s, e["@redshift"]))
+        envs[s], summ[s] = e, summary_of(e)
         st = summ[s]
         print(f"  snap {s:3d} (z={zs[s]:6.2f}): {st['n']:4d} voids, {st['n_S']:4d} void-in-cloud, {st['n_R']:4d} "
               f"void-in-void: f_vic = {st['f_vic']:.3f} [{st['f_vic_lo']:.3f}, {st['f_vic_hi']:.3f}]"
@@ -379,7 +391,7 @@ def main(argv=None):
                                        for b in classify.CRITERIA[i + 1:]))
     if not envs:
         raise SystemExit(f"no {args.method} field grids for {args.sim} -- nothing to classify"
-                         + (f" ({len(refused)} snapshot(s) refused, see above)" if refused else ""))
+                         + (f" ({len(refused)} snapshot(s) left out, see above)" if refused else ""))
     snaps = sorted(envs, key=lambda s: -zs[s])            # high z first
     methods = sorted(set(method_used.values()))
     tag = name_tag(method_used, prefix_used, args.keep_overlaps, args.factor, args.r_v_definition, args.criterion)
@@ -396,7 +408,7 @@ def main(argv=None):
     files = tracking_files(tdir, args.tracking_tag)
     typed = {}
     if files:
-        typed = classify_tracks(files, args.sim, args.method, args.prefix, args.data_root, args.factor, args.criterion)
+        typed = classify_tracks(files, args.sim, args.method, args.prefix, args, work_dir.name)
         if typed:
             plot_tracking(typed, args.sim, args.factor, outdir / f"environment_tracking{tag}.png", args.criterion)
             print(f"  tracked voids typed by {criterion_text(args.criterion, args.factor)}: "
@@ -411,7 +423,8 @@ def main(argv=None):
               "method": np.array([method_used[s] for s in snaps]), "prefix": np.array([prefix_used[s] for s in snaps]),
               "factor": np.float64(args.factor), "vic_threshold": np.float64(classify.VIC_THRESHOLD),
               "distinct": not args.keep_overlaps, "criterion": np.str_(args.criterion),
-              "criterion_shell": np.asarray(envs[snaps[0]]["shell"], dtype=np.float64)}
+              "criterion_shell": np.asarray(envs[snaps[0]]["shell"], dtype=np.float64),
+              "sigma_mpc": np.float64(envs[snaps[0]]["@sigma_mpc"])}
     pair_keys = [agree_key(a, b) + sfx for i, a in enumerate(classify.CRITERIA) for b in classify.CRITERIA[i + 1:]
                  for sfx in ("", "_n")]
     for key in ("n", "n_S", "n_R", "f_vic", "f_vic_lo", "f_vic_hi", "dropped",
@@ -430,6 +443,7 @@ def main(argv=None):
         arrays["tracked_delta_enclosed"] = np.array([typed[k]["delta_enclosed"] for k in sorted(typed)])
         arrays["tracked_measure"] = np.array([typed[k]["measure"] for k in sorted(typed)])
     np.savez_compressed(outdir / f"environment_stats{tag}.npz", **arrays)
+    work_dir.cleanup()
     print(f"-> {outdir}/environment_evolution{tag}.png, environment_z<z>{tag}.png, "
           + (f"environment_tracking{tag}.png, " if typed else "") + f"environment_stats{tag}.npz")
 

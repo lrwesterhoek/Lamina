@@ -1,15 +1,19 @@
-"""Stream multiplicity (and caustic class, when the run wrote one) by cosmic-web environment."""
+"""Stream multiplicity (and caustic class, when the run wrote one) by cosmic-web environment. 'lamina webstreams' sums
+each class's cells and density per stream and collapse bin (the mean-field V-web derived there from the velocity grid);
+this script turns the sums into the tables (dtfelib.webstreams) and draws them."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from dtfelib import config
 from pathlib import Path
+
+import tempfile
 
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from dtfelib import FieldSet
+from dtfelib import FieldSet, lamina
 from dtfelib.cli import make_parser, snapdir_path, snapshot_ladder, add_ps_gradient_arg, mean_field_wanted
 from dtfelib.cli import add_snaps_arg, add_out_arg
 from dtfelib import figures as style
@@ -91,12 +95,10 @@ def process(fs, sim, snap, webs, series, problems, out_dir, mean_field=True):
         print(f"  snapshot {snap:03d}: no streams grid (method '{fs.method}', prefix {fs.prefix}); skipped")
         problems.append((snap, "streams", "no streams grid"))
         return done
-    streams = fs.load("streams", mode="memmap")
-    hidden = fs.load("hidden_streams", mode="memmap") if fs.has("hidden_streams") else None
-    density = fs.load("density", mode="memmap") if fs.has("density") else None
-    caustic = fs.load("caustic_class", mode="memmap") if fs.has("caustic_class") else None
-    print(f"  snapshot {snap:03d} (z={z:.2f}): {fs.grid_n}^3 cells, hidden streams {'yes' if hidden is not None else 'no'}, "
-          f"caustic class {'yes' if caustic is not None else 'no'}")
+    print(f"  snapshot {snap:03d} (z={z:.2f}): {fs.grid_n}^3 cells, hidden streams "
+          f"{'yes' if fs.has('hidden_streams') else 'no'}, caustic class {'yes' if fs.has('caustic_class') else 'no'}")
+    grids = [str(fs.snapdir), "--estimator", fs.method, "--prefix", fs.prefix.rstrip("."),
+             "--ps-gradient", "mean-field" if mean_field else "stored"] + ([] if fs.averaged else ["--raw"])
     for key in webs:
         label, field = WEBS[key]
         mf = mean_field and key == "vweb"                    # the V-web of the mean flow, derived from the velocity grid
@@ -106,8 +108,10 @@ def process(fs, sim, snap, webs, series, problems, out_dir, mean_field=True):
             problems.append((snap, label, "no grid"))
             continue
         try:
-            web = fs.load(field, mode="memmap", mean_field=mf)
-            table = ws.environment_table(web, streams, hidden=hidden, density=density, caustic_class=caustic)
+            with tempfile.TemporaryDirectory(prefix="lamina_ws_") as work:
+                path = Path(work) / f"{key}.h5"
+                lamina.run("webstreams", *grids, "--web", key, "-o", path, say=None)
+                table = ws.table_from_sums(lamina.read_table(path))
             table["sim"], table["snapshot"], table["redshift"], table["web"] = sim, int(snap), float(z), label
             table["prefix"], table["averaged"] = fs.prefix, fs.averaged
             if key == "vweb":
@@ -117,7 +121,7 @@ def process(fs, sim, snap, webs, series, problems, out_dir, mean_field=True):
             base = out_dir / f"web_streams_{key}{grid_tag(fs)}{web_tag(key, mean_field)}_z{z:.2f}"     # '.png' etc. APPENDED: with_suffix would eat '.50'
             ws.save_table(table, base, title)
             plot_table(table, title, Path(f"{base}.png"))
-        except (OSError, ValueError, MemoryError) as e:      # a truncated or unreadable grid (OSError incl. missing): this web only
+        except (OSError, ValueError, RuntimeError) as e:     # a truncated or unreadable grid (lamina's reason): this web only
             print(f"    {label}: FAILED: {e}")
             problems.append((snap, label, f"failed: {e}"))
             continue
@@ -134,6 +138,7 @@ def main():
     add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
     add_ps_gradient_arg(parser)
     args = parser.parse_args()
+    lamina.binary()                                 # FileNotFoundError at once when ./lamina is not built
     style.apply()
     out_dir = Path(args.out).expanduser() if args.out else OUTPUT_DIR / args.sim
     snaps = args.snaps if args.snaps else [args.snap]

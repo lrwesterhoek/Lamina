@@ -111,6 +111,8 @@ class Estimator:
     partition          int or (nx, ny, nz): serve a COMPOSITE of partition tessellations ('--partition') for
                        boxes too large for one; with tessellation_cache at most 'resident' ('--serve-resident')
                        are held in memory. Answers are bit-identical to an unpartitioned server.
+    flat_mesh          PS-DTFE composite with tessellation_cache: answer every partition from its flat mesh beside
+                       the cache ('--flat-mesh'; written on first use), so no partition is reloaded between requests.
     max_concurrent     partitions triangulated at once while the composite starts ('--max-concurrent').
     run_mode           '--run-mode': 'gentle', 'balanced' or 'performance'; None keeps the binary's default.
     peculiar           convert velocities to peculiar km/s with the snapshot's scale factor (FieldSet
@@ -137,6 +139,7 @@ class Estimator:
                  scalars: bool = False, scalar_dataset: str | None = None,
                  lagrangian_positions: bool = False,
                  tessellation_cache=None, partition=None, resident: int | None = None,
+                 flat_mesh: bool = False,
                  max_concurrent: int | None = None, run_mode: str | None = None, peculiar: bool = True,
                  padding: float | None = None,
                  options=(),
@@ -196,6 +199,8 @@ class Estimator:
             cmd += ["--partition"] + [str(v) for v in parts]
         if resident is not None:
             cmd += ["--serve-resident", str(int(resident))]
+        if flat_mesh:
+            cmd.append("--flat-mesh")
         if max_concurrent is not None:
             cmd += ["--max-concurrent", str(int(max_concurrent))]
         if progress:

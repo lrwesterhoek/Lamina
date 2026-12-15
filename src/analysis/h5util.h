@@ -1,0 +1,104 @@
+// A thin layer over the HDF5 C API for the lamina tools that copy and rewrite HDF5 files (merge, ics): ids that close
+// themselves, the error stack in words, attributes read, written and copied with their own types, rows of a dataset
+// read and written as a block.
+#pragma once
+#include <cstdint>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+#include <hdf5.h>
+
+namespace lamina::h5 {
+
+// The words of the HDF5 error stack: "<what the call failed to do> (<the innermost reason>)"; the stack is cleared.
+std::string error_text();
+// Stop HDF5 from printing its error stack (the tools say what failed in their own words).
+void quiet();
+
+// An HDF5 id of any kind, closed when it goes.
+class Id {
+public:
+    Id() = default;
+    explicit Id(hid_t id) : id_(id) {}
+    Id(Id&& o) noexcept : id_(o.id_) { o.id_ = -1; }
+    Id& operator=(Id&& o) noexcept {
+        if (this != &o) {
+            reset();
+            id_ = o.id_;
+            o.id_ = -1;
+        }
+        return *this;
+    }
+    Id(const Id&) = delete;
+    Id& operator=(const Id&) = delete;
+    ~Id() { reset(); }
+    void reset();
+    // Close now and say whether that worked (a file's close writes what is left: a full disk shows here).
+    bool close();
+    hid_t get() const { return id_; }
+    operator hid_t() const { return id_; }
+    bool ok() const { return id_ >= 0; }
+
+private:
+    hid_t id_ = -1;
+};
+
+// Thrown by the helpers below with error_text() appended.
+struct Error : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
+Id open_file(const std::string& path, unsigned flags = H5F_ACC_RDONLY);     // throws Error
+Id create_file(const std::string& path, bool exclusive = false);           // H5F_ACC_TRUNC / H5F_ACC_EXCL
+bool exists(hid_t loc, const std::string& path);                           // a link 'path' (a/b) under loc
+bool is_dataset(hid_t loc, const std::string& name);
+bool is_group(hid_t loc, const std::string& name);
+Id open_group(hid_t loc, const std::string& name);
+Id open_dataset(hid_t loc, const std::string& name);
+Id create_group(hid_t loc, const std::string& name);
+Id require_group(hid_t loc, const std::string& name);
+// The members of a group in name order (what h5py iterates), and only the datasets / only the rest.
+std::vector<std::string> members(hid_t group);
+// H5Ocopy of 'name' under src to 'dst_name' under dst (h5py's Group.copy).
+void copy_object(hid_t src, const std::string& name, hid_t dst, const std::string& dst_name);
+
+// A dataset's shape and type.
+struct Shape {
+    std::vector<hsize_t> dims;
+    hsize_t rows() const { return dims.empty() ? 0 : dims[0]; }
+    hsize_t row_elems() const;                     // product of the dims after the first (1 for a 1D dataset)
+    bool scalar() const { return dims.empty(); }
+    std::vector<hsize_t> tail() const { return dims.empty() ? dims : std::vector<hsize_t>(dims.begin() + 1, dims.end()); }
+};
+Shape shape_of(hid_t dset);
+Id type_of(hid_t dset);                            // the file type (a copy)
+bool same_type(hid_t a, hid_t b);
+bool is_float(hid_t type);
+bool is_integer(hid_t type);
+size_t type_size(hid_t type);
+// A dataset at its full size, in one piece (contiguous), of the given file type.
+Id create_dataset(hid_t loc, const std::string& name, hid_t type, const std::vector<hsize_t>& dims);
+
+// Rows lo .. lo+n of a dataset (all its other dims), as 'memtype' into buf / from buf; a scalar dataset reads whole.
+void read_rows(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, void* buf);
+void write_rows(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, const void* buf);
+
+// Attributes.
+bool has_attr(hid_t obj, const std::string& name);
+std::vector<std::string> attr_names(hid_t obj);                       // name order
+std::vector<double> attr_doubles(hid_t obj, const std::string& name); // every value, as double; throws when absent
+std::vector<int64_t> attr_ints(hid_t obj, const std::string& name);
+std::vector<hsize_t> attr_dims(hid_t obj, const std::string& name);   // empty for a scalar
+bool attr_is_float(hid_t obj, const std::string& name);
+// Write (replacing one of that name) a float64 / int64 / uint32 attribute: scalar when dims is empty.
+void set_attr_f64(hid_t obj, const std::string& name, const std::vector<double>& v, const std::vector<hsize_t>& dims);
+void set_attr_f64(hid_t obj, const std::string& name, double v);
+void set_attr_i64(hid_t obj, const std::string& name, const std::vector<int64_t>& v, const std::vector<hsize_t>& dims);
+void set_attr_i64(hid_t obj, const std::string& name, int64_t v);
+void set_attr_u32(hid_t obj, const std::string& name, const std::vector<uint32_t>& v, const std::vector<hsize_t>& dims);
+// Copy attribute 'name' of src to dst with its own type and shape (replacing one of that name there).
+void copy_attr(hid_t src, const std::string& name, hid_t dst);
+void copy_attrs(hid_t src, hid_t dst);
+
+}  // namespace lamina::h5

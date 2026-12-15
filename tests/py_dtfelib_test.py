@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from _harness import check as _check, setup, summary
+from _harness import Skip, check as _check, setup, summary
 
 # the figure root is inherited by the scripts run in fresh interpreters
 setup("dtfelib_figs_", paths=("python",), mpl_agg=False)
@@ -948,118 +948,11 @@ def t_map_limits():
     assert vmin == 2.0 and vmax > vmin
 
 
-def t_webstreams():
-    """Stream bins and caustic class by web class on a synthetic grid with known fractions."""
-    from dtfelib import webstreams as ws
-    from dtfelib.io import CAUSTIC_PARITY_POS, CAUSTIC_PARITY_NEG, CAUSTIC_COLLAPSE
-    n = 8
-    web = np.zeros((n, n, n), dtype=np.float32)
-    web[2:4] = 1.0; web[4:6] = 2.0; web[6:] = 3.0           # two planes per class along axis 0
-    web[0, 0, 0] = 7.0                                      # a label outside 0..3 -> 'other'
-    streams = np.ones((n, n, n), dtype=np.float32)
-    streams[0, :, :2] = 0.0                                 # empty cells in the void planes (16 cells)
-    streams[1, 0, 0] = 1.0004                               # within the tolerance: single
-    streams[2, :, 0] = 1.5                                  # a fractional averaged value: 1 < s <= 3 (8 cells)
-    streams[4, 0, :] = 3.0                                  # 3.0 is in 1 < s <= 3 (8 cells)
-    streams[4, 1, :] = 4.2                                  # 3 < s <= 5 (8 cells)
-    streams[6, 0, :] = 9.0                                  # s > 5 (8 cells)
-    hidden = np.zeros((n, n, n), dtype=np.float32)
-    hidden[1, 1, 1] = 1.0                                   # bit 1 on a single cell: 'hidden multi'
-    hidden[1, 1, 2] = 2.0                                   # bit 2 only: still single
-    density = np.ones((n, n, n), dtype=np.float32)
-    density[:2] = 0.5                                       # voids lighter: mass differs from volume
-    density[6:] = 4.0
-    density[2, 0, 0] = 3.0                                  # the wall's fold cell (s = 1.5) heavier: mass != volume WITHIN a class
-    density[6, 0, 0] = 8.0                                  # the node's k=3 cell (s = 9) too
-    cc = np.zeros((n, n, n), dtype=np.int32)
-    cc[2, 0, 0] = CAUSTIC_PARITY_POS | CAUSTIC_PARITY_NEG | CAUSTIC_COLLAPSE[1]    # a fold, k = 1
-    cc[2, 0, 1] = CAUSTIC_PARITY_POS | CAUSTIC_COLLAPSE[0]                         # one parity: no fold, k = 0
-    cc[6, 0, 0] = CAUSTIC_COLLAPSE[3] | CAUSTIC_COLLAPSE[1]                        # k = 3 (the highest bit wins)
-    t = ws.environment_table(web, streams, hidden=hidden, density=density, caustic_class=cc, thickness=3)
-    c = t["classes"]
-    assert list(c) == ["void", "wall", "filament", "node", "other"], list(c)
-    assert c["other"]["cells"] == 1 and c["void"]["cells"] == 2 * 64 - 1 and c["wall"]["cells"] == 128, (c["void"]["cells"], c["other"]["cells"])
-    assert abs(sum(e["volume_fraction"] for e in c.values()) - 1.0) < 1e-12
-    assert abs(sum(e["mass_fraction"] for e in c.values()) - 1.0) < 1e-12
-    # void: 127 cells ([0,0,0] is 'other'): 15 empty, 1 hidden multi, 111 single
-    v = c["void"]["stream_bins"]
-    assert abs(v["empty"]["volume"] - 15 / 127) < 1e-12 and abs(v["single"]["volume"] - 111 / 127) < 1e-12, (v["empty"], v["single"])
-    assert abs(v["hidden multi"]["volume"] - 1 / 127) < 1e-12 and v["s > 5"]["volume"] == 0.0
-    assert c["other"]["stream_bins"]["empty"]["volume"] == 1.0
-    w = c["wall"]["stream_bins"]
-    assert abs(w["1 < s <= 3"]["volume"] - 8 / 128) < 1e-12 and abs(w["single"]["volume"] - 120 / 128) < 1e-12
-    f = c["filament"]["stream_bins"]
-    assert abs(f["1 < s <= 3"]["volume"] - 8 / 128) < 1e-12 and abs(f["3 < s <= 5"]["volume"] - 8 / 128) < 1e-12
-    assert abs(c["node"]["stream_bins"]["s > 5"]["volume"] - 8 / 128) < 1e-12
-    # mass weights, against boolean indexing of the same arrays (another code path than the bincounts)
-    wcls = ws.web_classes(web)
-    # the expectations in float64: a float32 sum ratio rounds at ~5e-9, and under numpy 1.x (CI's Ubuntu 1.26)
-    # 'python float - float32 scalar' is float64 (numpy 2's NEP 50 keeps it float32)
-    d64 = density.astype(np.float64)
-    total_m = float(d64.sum())
-    for name, lab in (("void", 0), ("wall", 1), ("node", 3)):
-        assert abs(c[name]["mass_fraction"] - d64[wcls == lab].sum() / total_m) < 1e-9, name
-    assert abs(c["void"]["stream_bins"]["single"]["mass"] - 111 / 127) < 1e-12      # uniform density within the void
-    wall, node = wcls == 1, wcls == 3
-    assert abs(c["wall"]["stream_bins"]["1 < s <= 3"]["mass"] - d64[wall & (streams == 1.5)].sum() / d64[wall].sum()) < 1e-9
-    assert abs(c["node"]["stream_bins"]["s > 5"]["mass"] - d64[node & (streams == 9.0)].sum() / d64[node].sum()) < 1e-9
-    assert abs(c["node"]["mean_streams"] - (8 * 9.0 + 120) / 128) < 1e-9
-    assert abs(c["node"]["mean_streams_mass"] - (d64[node] * streams[node]).sum() / d64[node].sum()) < 1e-9
-    assert c["node"]["mean_streams_mass"] > c["node"]["mean_streams"]                   # the heavy cell has 9 streams
-    # caustic class: the wall plane 2 holds one fold (k=1) and one k=0 cell; the node plane 6 one k=3 -- in both weightings
-    # the fold is THE geometric one (io.caustic_is_fold with streams and hidden): the mask's fold bits OR
-    # streams > 1 + tol OR hidden bit 1 -- the wall's eight s = 1.5 cells (one of them the mask's fold cell, density 3)
-    # and the void's hidden-bit cell, which the mask's bits alone (1 wall cell, no void cell) undercount
-    from dtfelib.io import caustic_is_fold
-    gfold = caustic_is_fold(cc, streams=streams, hidden=hidden)
-    void = wcls == 0
-    assert abs(c["wall"]["fold_fraction"]["volume"] - 8 / 128) < 1e-12 and abs(c["void"]["fold_fraction"]["volume"] - 1 / 127) < 1e-12
-    assert abs(c["wall"]["fold_fraction"]["mass"] - 10.0 / 130.0) < 1e-12 and abs(c["void"]["fold_fraction"]["mass"] - 1 / 127) < 1e-12
-    assert abs(c["wall"]["fold_fraction"]["mass"] - d64[wall & gfold].sum() / d64[wall].sum()) < 1e-12
-    assert abs(c["void"]["fold_fraction"]["mass"] - d64[void & gfold].sum() / d64[void].sum()) < 1e-12
-    cb = c["wall"]["collapse"]
-    assert abs(cb["k=1"]["volume"] - 1 / 128) < 1e-12 and abs(cb["k=0"]["volume"] - 1 / 128) < 1e-12 and abs(cb["none"]["volume"] - 126 / 128) < 1e-12
-    assert abs(cb["k=1"]["mass"] - 3.0 / d64[wall].sum()) < 1e-12 and abs(cb["k=0"]["mass"] - 1.0 / d64[wall].sum()) < 1e-12
-    assert abs(cb["none"]["mass"] - (d64[wall].sum() - 4.0) / d64[wall].sum()) < 1e-12
-    assert abs(c["node"]["collapse"]["k=3"]["volume"] - 1 / 128) < 1e-12 and abs(c["node"]["collapse"]["k=3"]["mass"] - 8.0 / d64[node].sum()) < 1e-12
-    # the bins' edges and the hidden bit, cell by cell (tol = STREAM_TOL = 1e-3)
-    from dtfelib.io import STREAM_TOL
-    s_ = np.array([1.0, 1.5, 0.0, 1.0 - 4e-4, np.nextafter(np.float32(1), np.float32(0)), 0.5, 2 / 3, 3.0005, 3.002, 5.0, 5.0005, 5.002, 1.0], np.float32)
-    h_ = np.array([3.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 2.0], np.float32)
-    assert list(ws.stream_bins(s_, h_, STREAM_TOL)) == [2, 3, 0, 1, 1, 0, 0, 3, 4, 4, 4, 5, 1], list(ws.stream_bins(s_, h_))
-    assert list(ws.stream_bins(s_[:3], None)) == [1, 3, 0]
-    assert list(ws.web_classes(np.array([2.6, 2.4, -0.6, 3.6, 0.0], np.float32))) == [3, 2, 4, 4, 0]
-    # chunked == unchunked (an odd thickness that does not divide n), and memmaps are fine
-    t2 = ws.environment_table(web, streams, hidden=hidden, density=density, caustic_class=cc, thickness=8)
-    assert t2 == t, "chunking changed the table"
-    # without the caustic grid and without weights: those entries are None, nothing else changes
-    t3 = ws.environment_table(web, streams, hidden=hidden)
-    assert t3["classes"]["wall"]["fold_fraction"] is None and t3["classes"]["wall"]["collapse"] is None
-    assert t3["classes"]["wall"]["mass_fraction"] is None and t3["classes"]["wall"]["stream_bins"]["single"]["mass"] is None
-    assert t3["classes"]["wall"]["stream_bins"]["single"]["volume"] == c["wall"]["stream_bins"]["single"]["volume"]
-    # without the hidden grid the hidden cell is single
-    t4 = ws.environment_table(web, streams, thickness=5)
-    assert abs(t4["classes"]["void"]["stream_bins"]["single"]["volume"] - 112 / 127) < 1e-12
-    txt = ws.table_text(t, "synthetic")
-    assert "void" in txt and "hidden multi" in txt and "k=3" in txt and "caustic class: yes" in txt
-    ssf = ws.single_stream_fraction(t)
-    assert abs(ssf["void"] - 111 / 127) < 1e-12 and abs(ssf["wall"] - 120 / 128) < 1e-12
-    # save_table appends its suffixes: 'x_z0.50' and 'x_z0.00' are two files, not one
-    import json, shutil, tempfile
-    d = Path(tempfile.mkdtemp(prefix="dtfe_ws_"))
-    try:
-        ws.save_table(t, d / "x_z0.50", "a"); ws.save_table(t3, d / "x_z0.00", "b")
-        assert sorted(q.name for q in d.iterdir()) == ["x_z0.00.json", "x_z0.00.txt", "x_z0.50.json", "x_z0.50.txt"], sorted(q.name for q in d.iterdir())
-        assert json.loads((d / "x_z0.50.json").read_text())["classes"]["wall"]["fold_fraction"]["volume"] == c["wall"]["fold_fraction"]["volume"]
-        assert (d / "x_z0.00.txt").read_text().startswith("b\n=\n")
-    finally:
-        shutil.rmtree(d, ignore_errors=True)
-
-
 def t_void_catalog_export():
-    """The void catalogue as CSV + HDF5 with units and provenance, from a catalogue the real pipeline built on a
-    synthetic field: every column against its source in the dict, the eigenvalues in the Mpc^-2 they are labelled
-    with, the units read back from both files, every provenance value, a stdlib csv parse, the frame guard."""
+    """The Python catalogue's export (tests/_export_ref.py, as dtfelib.catalog wrote it before 'lamina export') as
+    CSV + HDF5 with units and provenance, from a catalogue the real pipeline built on a synthetic field: every column
+    against its source in the dict, the eigenvalues in the Mpc^-2 they are labelled with, the units read back from both
+    files, every provenance value, a stdlib csv parse, the frame guard."""
     import shutil, tempfile, types
     from dtfelib import config
     from dtfelib import pipeline, catalog
@@ -1115,12 +1008,13 @@ def t_void_catalog_export():
 
 def _t_void_catalog_export_body(d, cat, n_voids, n, _Prod, catalog, pipeline, config):
     import csv, re
+    import _export_ref as R
     from datetime import datetime, timezone
     import h5py
-    paths = catalog.export_voids(_Prod(config.CELL_SIZE * n), d)
+    paths = R.export_voids(_Prod(config.CELL_SIZE * n), d)
     assert [q.name for q in paths] == ["voids_SYN_dtfe_050_z0.50.csv", "voids_SYN_dtfe_050_z0.50.h5"], [q.name for q in paths]
-    names = [c[0] for c in catalog.COLUMNS]
-    unit = {c[0]: c[1] for c in catalog.COLUMNS}
+    names = [c[0] for c in R.COLUMNS]
+    unit = {c[0]: c[1] for c in R.COLUMNS}
     # the labels the per-Mpc^2 pin below holds the values to: eigenvalues per Mpc^2, lengths in Mpc
     assert unit["lambda1"] == unit["lambda2"] == unit["lambda3"] == "Mpc^-2" and unit["a_mpc"] == unit["x_mpc"] == "Mpc", unit
     # the units and descriptions as the files carry them: every voids/<name> attribute and every '# name [unit]: desc'
@@ -1128,14 +1022,14 @@ def _t_void_catalog_export_body(d, cat, n_voids, n, _Prod, catalog, pipeline, co
     with h5py.File(paths[1], "r") as f:
         assert sorted(f["voids"].keys()) == sorted(names), sorted(f["voids"].keys())
         got = [(nm, str(f["voids"][nm].attrs["unit"]), str(f["voids"][nm].attrs["description"])) for nm in names]
-    assert got == list(catalog.COLUMNS), [g for g, c in zip(got, catalog.COLUMNS) if g != c][:2]
+    assert got == list(R.COLUMNS), [g for g, c in zip(got, R.COLUMNS) if g != c][:2]
     lines = paths[0].read_text().splitlines()
     comments = [ln for ln in lines if ln.startswith("#")]
     pat = re.compile(r"# (\S+)(?: \[([^\]]*)\])?: (.*)")
     described = [pat.fullmatch(ln) for ln in comments[-len(names):]]
     assert all(described), [ln for ln, m in zip(comments[-len(names):], described) if not m][:2]
     described = [(m.group(1), m.group(2) or "", m.group(3)) for m in described]
-    assert described == list(catalog.COLUMNS), [g for g, c in zip(described, catalog.COLUMNS) if g != c][:2]
+    assert described == list(R.COLUMNS), [g for g, c in zip(described, R.COLUMNS) if g != c][:2]
     # a plain stdlib csv parse BEFORE the module's own reader (which a ragged row or a bad header crashes first):
     # the header is COLUMNS' names, unique, one row per void, every row as wide; no '#' in a data line (pandas'
     # comment='#' cuts a line at ANY '#'), every field a number
@@ -1155,8 +1049,8 @@ def _t_void_catalog_export_body(d, cat, n_voids, n, _Prod, catalog, pipeline, co
         assert list(df.columns) == names and len(df) == n_voids
     except ImportError:
         print("    (pandas is not installed here: the pandas read_csv(comment='#') check skipped; the stdlib csv parse ran)")
-    th, ph = catalog.read_hdf5(paths[1])
-    tc, pc = catalog.read_csv(paths[0])
+    th, ph = R.read_hdf5(paths[1])
+    tc, pc = R.read_csv(paths[0])
     assert list(ph["columns"]) == names and th["well_resolved"].dtype == bool
     # every column against its SOURCE in the catalogue dict, one map (so a swapped pair, a row taken for a column
     # or a constant flag cannot pass): the fit columns NaN where unresolved, the eigenvalues the cache's cell^-2
@@ -1188,7 +1082,7 @@ def _t_void_catalog_export_body(d, cat, n_voids, n, _Prod, catalog, pipeline, co
     assert list(src) == names, "the source map covers every column, in COLUMNS order"
     for name in names:
         for tag, t, rtol in (("hdf5", th, 0.0), ("csv", tc, 1e-8)):         # hdf5 exact, csv 9 digits
-            if name in catalog._BOOL or name in catalog._INT:
+            if name in R._BOOL or name in R._INT:
                 assert np.array_equal(t[name], np.asarray(src[name]).astype(t[name].dtype)), (tag, name, t[name], src[name])
             else:
                 assert np.allclose(t[name], src[name], rtol=rtol, atol=0.0, equal_nan=True), (tag, name, t[name][:3], src[name][:3])
@@ -1207,7 +1101,7 @@ def _t_void_catalog_export_body(d, cat, n_voids, n, _Prod, catalog, pipeline, co
     # x 0.47, its 'cell_mpc' saying so) still gives axis^2 |lambda| = 4; an empty one without a record is 0 rows
     other = dict(cat, cell_mpc=np.float64(0.47 * config.CELL_SIZE), positions_mpc=cat["positions_mpc"] * np.float32(0.47),
                  semi_axes=cat["semi_axes"] * np.float32(0.47))
-    to = catalog.void_table(other)
+    to = R.void_table(other)
     lam = np.sort(np.abs(np.stack([to["lambda1"], to["lambda2"], to["lambda3"]], 1)), axis=1)[res]
     ax = np.stack([to["a_mpc"], to["b_mpc"], to["c_mpc"]], 1)[res]
     assert np.allclose(ax ** 2 * lam, 4.0, rtol=1e-5), ("void_table in the dict's own cell", ax[:2] ** 2 * lam[:2])
@@ -1215,7 +1109,7 @@ def _t_void_catalog_export_body(d, cat, n_voids, n, _Prod, catalog, pipeline, co
                 "semi_axes", "orientations", "fit_ellipticity", "fit_prolateness", "positions_mpc", "r_v_cells",
                 "r_v_delta08_cells", "r_v_ridge_cells")
     empty = {k: (np.asarray(v)[:0] if k in per_void else v) for k, v in cat.items() if k != "cell_mpc"}
-    assert all(len(v) == 0 for v in catalog.void_table(empty).values())
+    assert all(len(v) == 0 for v in R.void_table(empty).values())
     # the major axis IS the eigenvector of the smallest |lambda| (the longest semi-axis), the minor that of the largest
     vecs, ev_abs = f64(cat["eigenvectors"])[res], np.abs(f64(cat["eigenvalues"]))[res]
     for k, pick in (("major", np.argmin), ("minor", np.argmax)):
@@ -1278,7 +1172,7 @@ def _t_void_catalog_export_body(d, cat, n_voids, n, _Prod, catalog, pipeline, co
         except ValueError as e:
             assert must in str(e) and "run with DTFE_SIM=" not in str(e), str(e)
     try:
-        catalog.export_voids(_Prod(config.BOX_SIZE, 2 * config.FIELD_RESOLUTION), d / "grid", formats=("csv",))
+        R.export_voids(_Prod(config.BOX_SIZE, 2 * config.FIELD_RESOLUTION), d / "grid", formats=("csv",))
         raise AssertionError("the export of a grid not config's must refuse")
     except ValueError:
         pass
@@ -1287,7 +1181,7 @@ def _t_void_catalog_export_body(d, cat, n_voids, n, _Prod, catalog, pipeline, co
     # header for its units, so the frame and the export raise (no fallback to config's box)
     nohdr = _synthetic_snapdir(d / "data", "SYN", 50, 0.5, grids=("den",))
     next(nohdr.glob("combined_*.hdf5")).unlink()
-    for what, fn in (("frame_of", catalog.frame_of), ("export_voids", lambda p: catalog.export_voids(p, d / "nohdr"))):
+    for what, fn in (("frame_of", catalog.frame_of), ("export_voids", lambda p: R.export_voids(p, d / "nohdr"))):
         try:
             fn(pipeline.SnapshotProducts(50, sim="SYN", data_root=d / "data"))
             raise AssertionError(f"{what} without a header must raise")
@@ -1313,16 +1207,16 @@ def _t_void_catalog_export_body(d, cat, n_voids, n, _Prod, catalog, pipeline, co
         def voids(self):
             return stale
     try:
-        catalog.export_voids(_Stale(config.CELL_SIZE * n), d, formats=("csv",), stem="stale")
+        R.export_voids(_Stale(config.CELL_SIZE * n), d, formats=("csv",), stem="stale")
         raise AssertionError("a stale-frame catalogue must refuse")
     except ValueError as e:
         assert "another DTFE_SIM" in str(e), str(e)
     assert not (d / "stale.csv").exists()
     # a second redshift is a second file (the suffix is appended, never with_suffix), unknown formats refuse
-    p2 = catalog.export_voids(_Prod(config.CELL_SIZE * n), d, formats=("csv",), stem="voids_z0.00")
+    p2 = R.export_voids(_Prod(config.CELL_SIZE * n), d, formats=("csv",), stem="voids_z0.00")
     assert p2[0].name == "voids_z0.00.csv" and (d / "voids_SYN_dtfe_050_z0.50.csv").is_file()
     try:
-        catalog.export_voids(_Prod(config.CELL_SIZE * n), d, formats=("xlsx",))
+        R.export_voids(_Prod(config.CELL_SIZE * n), d, formats=("xlsx",))
         raise AssertionError("an unknown format must refuse")
     except ValueError:
         pass
@@ -1341,7 +1235,8 @@ def t_void_cache_frame():
     import io as _io, shutil, tempfile, types
     from contextlib import redirect_stdout
     from dtfelib import config
-    from dtfelib import pipeline, catalog
+    from dtfelib import pipeline
+    import _export_ref as R              # the Python catalogue's export (catalog's before lamina export)
     from dtfelib import fields as dtfe
     n = 16
     rng = np.random.default_rng(2)
@@ -1459,9 +1354,9 @@ def t_void_cache_frame():
             _, said = load(0)
             assert said == "", said
             mark = len(saves)
-            out = catalog.export_voids(p, root / "out")
+            out = R.export_voids(p, root / "out")
             assert saves[mark:] == [], ("the export of a fresh catalogue rewrote the cache", saves[mark:])
-            for t, prov in (catalog.read_hdf5(out[1]), catalog.read_csv(out[0])):
+            for t, prov in (R.read_hdf5(out[1]), R.read_csv(out[0])):
                 assert float(prov["deep_void_threshold"]) == thr, prov["deep_void_threshold"]
                 assert np.array_equal(t["deep"], t["delta_c"] < float(prov["deep_void_threshold"])) and t["deep"].any() and not t["deep"].all(), t["deep"]
         finally:
@@ -1484,57 +1379,67 @@ def t_void_cache_frame():
 
 
 def t_export_driver():
-    """analyze.py export with pipeline.products stubbed: an id given as '0' is config's '000."""
+    """analyze.py export with pipeline.products stubbed over synthetic snapshot folders (its numbers: 'lamina export',
+    tests/py_lamina_export_test.py): an id given as '0' is config's '000', each exit clause alone, the summary line,
+    --format, a void-less catalogue, the default folder."""
     import io as _io, shutil, sys as _sys, tempfile, types
     from contextlib import redirect_stdout
+    import h5py
     from dtfelib import config
     from dtfelib import pipeline, catalog
-    from dtfelib import fields as dtfe
+    from dtfelib import lamina as _lam
+    try:
+        _lam.binary()
+    except FileNotFoundError as e:
+        raise Skip(str(e))
     import analyze
     n = 32
-    rng = np.random.default_rng(7)
-    delta = 0.02 * rng.normal(size=(n, n, n)).astype(np.float32)
-    idx = np.indices((n, n, n))
-    for c, w, dd in (((8, 8, 8), 2.0, 0.9), ((20, 10, 24), 3.5, 0.8)):
-        r2 = sum((((idx[k] - c[k] + n // 2) % n) - n // 2) ** 2 for k in range(3))
-        delta -= (dd * np.exp(-0.5 * r2 / w ** 2)).astype(np.float32)
-    delta_s = dtfe.smooth_field(delta, sigma=1.0)
-    cat = pipeline.build_void_catalog(delta_s, pipeline.hessian_from_field(delta_s))
-    assert len(cat["coords"]) >= 2, len(cat["coords"])
-    per_void = ("coords", "eigenvalues", "eigenvectors", "axis_ratios", "bbks_params", "delta_values", "deep", "well_resolved",
-                "semi_axes", "orientations", "fit_ellipticity", "fit_prolateness", "positions_mpc", "r_v_cells",
-                "r_v_delta08_cells", "r_v_ridge_cells")
-    none = {k: (np.asarray(v)[:0] if k in per_void else v) for k, v in cat.items()}     # a snapshot without a void
     k0, k1, k2, k3 = list(config.SNAPSHOT_TO_REDSHIFT)[:4]
-    good = config.CELL_SIZE * n
-    plan = {k0: dict(box=good, voids=cat), k1: dict(box=good * 1.3, voids=cat),          # k1: the frame guard refuses
-            k2: dict(box=good, voids=cat, missing=True), k3: dict(box=good, voids=none)}
+    root = Path(tempfile.mkdtemp(prefix="dtfe_export_"))
+    data = root / "data"
+    box = 3.0 * config.CELL_SIZE * n                                # cells 3x config's: the smoothing is ~3 of them
+
+    def snapdir(snap, rho):
+        d = data / "SYN" / f"snapdir_{snap}"
+        d.mkdir(parents=True)
+        with h5py.File(d / f"combined_{snap}.hdf5", "w") as f:
+            h = f.create_group("Header").attrs
+            h["BoxSize"], h["Redshift"], h["HubbleParam"], h["HFreeUnits"] = box * 1000.0, float(config.get_redshift(snap)), 0.6774, 1
+            h["NumPart_ThisFile"], h["MassTable"] = np.array([0, n ** 3, 0, 0, 0, 0]), np.array([0, 1.0, 0, 0, 0, 0])
+        np.asarray(rho, dtype=np.float32).tofile(d / "ps_output.a_den")
+
+    idx = np.indices((n, n, n))
+    rho = 1.0 + 0.02 * np.random.default_rng(7).normal(size=(n, n, n))
+    for c, w, dd in (((8, 8, 8), 4.0, 0.9), ((20, 10, 24), 5.0, 0.8)):
+        r2 = sum((((idx[k] - c[k] + n // 2) % n) - n // 2) ** 2 for k in range(3))
+        rho -= dd * np.exp(-0.5 * r2 / w ** 2)
+    snapdir(k0, rho)
+    snapdir(k1, rho.ravel()[:-5])                                    # k1: a density file of no square or cube: refused
+    snapdir(k3, np.ones((n, n, n)))                                  # k3: a flat field, no minimum kept: 0 voids
     released = []
 
     class _Stub:
-        sim, prefix = "SYN", None
-        def __init__(self, snap, z, box, voids, missing=False):
-            self.snapshot, self.redshift, self._cat, self._missing = snap, z, voids, missing
-            self.fs = types.SimpleNamespace(grid_n=n, method="dtfe", prefix="output.",
-                                            meta=types.SimpleNamespace(box_mpc=box, redshift=z))
+        sim, prefix, coarsen = "SYN", None, 1
+        def __init__(self, snap, z, missing=False):
+            self.snapshot, self.redshift, self._missing, self.data_root = snap, z, missing, data
+            self.fs = types.SimpleNamespace(method="ps")
         @property
         def data_dir(self):
             if self._missing:
                 raise FileNotFoundError(f"snapshot directory not found: snapdir_{self.snapshot}")
-            return Path("snapdir_" + self.snapshot)
-        def voids(self):
-            return self._cat
+            return data / "SYN" / f"snapdir_{self.snapshot}"
         def release(self):
             released.append(self.snapshot)
 
     def stem(k):
-        return f"voids_SYN_dtfe_{k}_z{config.get_redshift(k):.2f}"
+        return f"voids_SYN_ps_{k}_z{config.get_redshift(k):.2f}"
 
-    root = Path(tempfile.mkdtemp(prefix="dtfe_export_"))
     old_products, old_cache, old_figs, old_argv = pipeline.products, config.CACHE_DIR, config.LOCAL_FIGURES_ROOT, list(_sys.argv)
-    pipeline.products = lambda snapshot, redshift=None, **kw: _Stub(snapshot, redshift, **plan[snapshot])
-    config.CACHE_DIR = root / "cache"                                # export prints cache_dir(), which creates it
+    old_lcache = os.environ.get("LAMINA_CACHE_DIR")
+    pipeline.products = lambda snapshot, redshift=None, **kw: _Stub(snapshot, redshift, missing=(snapshot == k2))
+    config.CACHE_DIR = root / "cache"
     config.LOCAL_FIGURES_ROOT = str(root / "figures")
+    os.environ["LAMINA_CACHE_DIR"] = str(root / "lcache")
 
     def run(snaps, out, formats=("csv", "hdf5"), argv=None, look=None):
         buf = _io.StringIO()
@@ -1553,16 +1458,19 @@ def t_export_driver():
         return code, buf.getvalue(), files
     try:
         both = [stem(k0) + ".csv", stem(k0) + ".h5"]
-        said_k0 = f"snapshot {k0} (z={config.get_redshift(k0):.2f}): {len(cat['coords'])} voids -> {both[0]}, {both[1]}"   # the summary line
         code, text, files = run([str(int(k0)), "999", k1, k2], root / "a")
-        assert code == 1 and files == both and said_k0 in text, (code, files, text[-600:])
-        assert "Unknown snapshot ids: 999" in text and f"Failed snapshots: {k1}, {k2}" in text, text[-600:]
-        assert "run with DTFE_SIM=SYN" in text and "data missing or unreadable" in text, text[-800:]
-        assert {k0, k1} <= set(released), released                   # every product that loaded data is released
+        assert code == 1 and files == both, (code, files, text[-600:])
         th, ph = catalog.read_hdf5(root / "a" / both[1])
-        assert int(ph["n_voids"]) == len(cat["coords"]) and str(ph["snapshot"]) == k0 and len(th["id"]) == len(cat["coords"])
-        # each exit clause on its own (the good snapshot written every time): unknown id, frame refusal, missing data,
-        # nothing written (formats=() is the only way to write nothing without another clause firing)
+        nv = len(th["id"])
+        assert nv >= 2 and int(ph["n_voids"]) == nv and str(ph["snapshot"]) == k0 and str(ph["sim"]) == "SYN", (nv, ph)
+        said_k0 = f"snapshot {k0} (z={config.get_redshift(k0):.2f}): {nv} voids -> {both[0]}, {both[1]}"   # the summary line
+        assert said_k0 in text and "Unknown snapshot ids: 999" in text and f"Failed snapshots: {k1}, {k2}" in text, text[-800:]
+        assert f"snapshot {k1}: FAILED: lamina export:" in text and "data missing or unreadable" in text, text[-800:]
+        assert {k0, k1} <= set(released), released                   # every product that loaded data is released
+        # the catalogue lamina builds next to the grids (and reuses), under its default rules; the table names it
+        assert Path(ph["catalogue_file"]).parent == data / "SYN" / f"snapdir_{k0}" and str(ph["rules"]) == "default", ph
+        # each exit clause on its own (the good snapshot written every time): unknown id, lamina's refusal, missing
+        # data, nothing written (formats=() is the only way to write nothing without another clause firing)
         for i, (snaps, formats, say) in enumerate((([k0, "999"], ("csv", "hdf5"), "Unknown snapshot ids: 999"),
                                                    ([k0, k1], ("csv", "hdf5"), f"Failed snapshots: {k1}"),
                                                    ([k0, k2], ("csv", "hdf5"), f"Failed snapshots: {k2}"),
@@ -1588,6 +1496,10 @@ def t_export_driver():
     finally:
         pipeline.products, config.CACHE_DIR, config.LOCAL_FIGURES_ROOT = old_products, old_cache, old_figs
         _sys.argv = old_argv
+        if old_lcache is None:
+            os.environ.pop("LAMINA_CACHE_DIR", None)
+        else:
+            os.environ["LAMINA_CACHE_DIR"] = old_lcache
         shutil.rmtree(root, ignore_errors=True)
 
 
@@ -1835,7 +1747,7 @@ def t_void_scripts():
     import h5py
     import matplotlib
     from dtfelib import config
-    from dtfelib import pipeline, catalog, cli
+    from dtfelib import catalog, cli
     from dtfelib import groupcat as gc
     n, box = 64, 64.0
     plot_dir = str(Path(__file__).resolve().parent.parent / "python" / "plot")
@@ -1847,7 +1759,7 @@ def t_void_scripts():
         _sys.path.remove(plot_dir)
     root = Path(tempfile.mkdtemp(prefix="dtfe_voidrun_"))
     saved = {}
-    old_argv, old_root, old_voids = list(_sys.argv), cli._data_root_override, pipeline.SnapshotProducts.voids
+    old_argv, old_root = list(_sys.argv), cli._data_root_override
     old_out, old_fig = pvp.OUTPUT_DIR, pop.FIGURE_ROOT
     old_rc = dict(matplotlib.rcParams.copy())               # style.apply() restyles the process
     data = root / "data"
@@ -1881,133 +1793,110 @@ def t_void_scripts():
         with np.load(path) as z:
             return {k: z[k] for k in z.files}
 
-    def cached(snap, method="ps"):
-        # the figures' catalogue (--smooth 1.5); the size function keeps its own in another namespace
-        hits = [h for h in (root / "cache").rglob(f"SYN_{method}_{snap:03d}_voids.npz") if "_s1.5_" in h.parent.name]
-        assert len(hits) == 1, hits
-        return hits[0]
-
     try:
         _void_pin_config(root, saved, n, box)
         pvp.OUTPUT_DIR, pop.FIGURE_ROOT = root / "figures" / "void_profiles", root / "figures" / "void_population"
         _void_ladder_snapdir(data, 50, 0.5, 1, ("ps_output", "output"))
         _void_ladder_snapdir(data, 99, 0.0, 2, ("ps_output", "output", "ps_mw"))
-        # ---- plot_void_profiles: two redshifts, two .npz + .png pairs, the keys that say what defines R_eff and the stack
+        # ---- plot_void_profiles: lamina profiles writes the tables, the script draws them; two redshifts, two
+        # .h5 + .png pairs, the attributes that say what defines the stack (the numbers: py_lamina_analysis_test)
+        from dtfelib import lamina as _lam
+        try:
+            _lam.binary()
+        except FileNotFoundError as e:
+            raise Skip(str(e))
         out = pvp.OUTPUT_DIR / "SYN"
         code, text = run(pvp, ["--snaps", "99", "50", "--edges", "0", "10", "20", "--n-boot", "37"])
         names = sorted(q.name for q in out.iterdir()) if out.is_dir() else []
         # a non-default --edges tags the names: '_edges0-10-20', the default stack's names stay free
-        assert code == 0 and names == [f"void_profiles_ps_resolved_edges0-10-20_z{z}.{e}" for z in ("0.00", "0.50") for e in ("npz", "png")], (code, names, text[-600:])
+        assert code == 0 and names == [f"void_profiles_ps_resolved_edges0-10-20_z{z}.{e}" for z in ("0.00", "0.50") for e in ("h5", "png")], (code, names, text[-600:])
         assert not (Path(saved["LOCAL_FIGURES_ROOT"]) / "void_profiles" / "SYN").exists()
-        f = npz(out / "void_profiles_ps_resolved_edges0-10-20_z0.00.npz")
-        need = {"bins", "edges", "count", "r_eff_mpc", "index", "delta_c", "redshift", "sample", "method", "dropped", "points",
-                "prefix", "sigma_cells", "cell_mpc", "box_mpc", "n_grid", "n_boot", "min_count", "cuts_mpc"}
-        need |= {f"{k}_{q}" for k in ("density", "v_r", "single") for q in ("mean", "lo", "hi")}
+        f = _lam.read_table(out / "void_profiles_ps_resolved_edges0-10-20_z0.00.h5")
+        need = {"bins", "edges", "default_edges", "count", "r_mpc", "r_v_mpc", "r_eff_mpc", "index", "delta_c"}
+        need |= {f"{k}_{q}" for k in ("density", "v_r", "single") for q in ("mean", "lo", "hi")} | {"v_r_linear", "hsw_params"}
         assert need <= set(f), sorted(need - set(f))
-        assert str(f["prefix"]) == "" and float(f["sigma_cells"]) == 1.5 and float(f["cell_mpc"]) == 1.0 and float(f["box_mpc"]) == 64.0, f
-        assert int(f["n_grid"]) == 64 and int(f["n_boot"]) == 37 and int(f["min_count"]) == 5 and str(f["method"]) == "ps" and str(f["sample"]) == "resolved", f
-        assert float(f["redshift"]) == 0.0 and float(npz(out / "void_profiles_ps_resolved_edges0-10-20_z0.50.npz")["redshift"]) == 0.5
-        cat99 = npz(cached(99))
-        assert np.array_equal(f["r_eff_mpc"], catalog.r_eff_mpc(cat99)[f["index"]]) and np.allclose(f["delta_c"], cat99["delta_values"][f["index"]])
+        assert f["@prefix"] == "" and f["@sigma_cells"] == 1.5 and f["@cell_mpc"] == 1.0 and f["@box_mpc"] == 64.0, f
+        assert f["@n_grid"] == 64 and f["@n_boot"] == 37 and f["@min_count"] == 5 and f["@method"] == "ps" and f["@sample"] == "resolved", f
+        assert f["@redshift"] == 0.0 and _lam.read_table(out / "void_profiles_ps_resolved_edges0-10-20_z0.50.h5")["@redshift"] == 0.5
+        # the catalogue lamina built beside the grids at the figures' smoothing (1.5 Mpc, footprint 11)
+        with h5py.File(data / "SYN" / "snapdir_099" / "ps_output.voids_s1.5Mpc.h5", "r") as h:
+            cat99 = {k: h["voids"][k][()] for k in h["voids"]}
+        assert np.array_equal(f["r_eff_mpc"], cat99["r_eff_mpc"][f["index"]].astype(float)) and np.array_equal(f["delta_c"], cat99["delta_values"][f["index"]].astype(float))
         # the default: the DISTINCT resolved voids with a measured R_v, the shells in r / R_v
-        rv99 = catalog.r_v_mpc(cat99)
-        dist99 = catalog.distinct_mask(cat99, cat99["well_resolved"].astype(bool) & np.isfinite(rv99), 64)
-        want = np.nonzero(dist99 & (3.0 * rv99 <= 32.0))[0]                # and the wrap rule: 3 R_v <= L/2 = 32 cells
-        assert str(f["radius"]) == "r_v" and bool(f["distinct"]) and list(f["index"]) == list(want), (list(f["index"]), list(want))
-        assert np.allclose(f["r_mpc"], rv99[f["index"]]) and list(f["count"]) == [len(want), 0] and 0 < len(want) <= 6, f["count"]
+        rv99 = cat99["r_v_cells"] * 1.0
+        want = np.nonzero(cat99["distinct"].astype(bool) & (3.0 * rv99 <= 32.0))[0]     # and the wrap rule: 3 R_v <= L/2
+        assert f["@radius"] == "r_v" and f["@distinct"] == 1 and list(f["index"]) == list(want), (list(f["index"]), list(want))
+        assert np.array_equal(f["r_mpc"], rv99[f["index"]]) and list(f["count"]) == [len(want), 0] and 0 < len(want) <= 6, f["count"]
         assert np.isfinite(f["density_mean"][0]).all() and np.isnan(f["density_mean"][1]).all()
         # --radius r_eff --keep-overlaps: every resolved void, in r / R_eff, its own file
         code, text = run(pvp, ["--snaps", "99", "--edges", "0", "10", "20", "--radius", "r_eff", "--keep-overlaps"])
-        g = npz(out / "void_profiles_ps_resolved_reff_overlaps_edges0-10-20_z0.00.npz")
-        assert code == 0 and list(g["count"]) == [6, 0] and str(g["radius"]) == "r_eff" and np.array_equal(g["r_mpc"], g["r_eff_mpc"]), (code, text[-300:])
+        g = _lam.read_table(out / "void_profiles_ps_resolved_reff_overlaps_edges0-10-20_z0.00.h5")
+        assert code == 0 and list(g["count"]) == [6, 0] and g["@radius"] == "r_eff" and np.array_equal(g["r_mpc"], g["r_eff_mpc"]), (code, text[-300:])
         # --prefix: the file is named by the set it holds, the primary set's file untouched
-        before = (out / "void_profiles_ps_resolved_edges0-10-20_z0.00.npz").read_bytes()
+        before = (out / "void_profiles_ps_resolved_edges0-10-20_z0.00.h5").read_bytes()
         code, text = run(pvp, ["--snaps", "99", "--prefix", "ps_mw"])
-        assert code == 0 and (out / "void_profiles_ps_mw_resolved_z0.00.npz").is_file() and (out / "void_profiles_ps_mw_resolved_z0.00.png").is_file(), (code, sorted(q.name for q in out.iterdir()), text[-400:])
-        assert str(npz(out / "void_profiles_ps_mw_resolved_z0.00.npz")["prefix"]) == "ps_mw"
-        assert (out / "void_profiles_ps_resolved_edges0-10-20_z0.00.npz").read_bytes() == before
+        assert code == 0 and (out / "void_profiles_ps_mw_resolved_z0.00.h5").is_file() and (out / "void_profiles_ps_mw_resolved_z0.00.png").is_file(), (code, sorted(q.name for q in out.iterdir()), text[-400:])
+        assert _lam.read_table(out / "void_profiles_ps_mw_resolved_z0.00.h5")["@prefix"] == "ps_mw"
+        assert (out / "void_profiles_ps_resolved_edges0-10-20_z0.00.h5").read_bytes() == before
         # --out: the user's folder and nothing into the default one; without --edges the bins are in smoothing lengths
-        from dtfelib import profiles as _prof
         own, default_files = root / "own_out", sorted(out.rglob("*"))
         code, text = run(pvp, ["--snaps", "99", "--out", str(own)])
         assert code == 0 and (own / "void_profiles_ps_resolved_z0.00.png").is_file() and sorted(out.rglob("*")) == default_files, (code, text[-400:])
-        assert np.allclose(npz(own / "void_profiles_ps_resolved_z0.00.npz")["edges"], _prof.default_edges_mpc(1.5 * 1.0, 64.0))
+        dflt_edges = [0.0, 3.75, 5.25, 7.5, 64.0 / 6.0]           # 0, 2.5, 3.5, 5 sigma (1.5 Mpc) and L/6
+        assert np.allclose(_lam.read_table(own / "void_profiles_ps_resolved_z0.00.h5")["edges"], dflt_edges)
         # the default bins spelled out by hand are the default (no tag, the same file); other bins never touch it
-        dflt = [f"{e:.4g}" for e in _prof.default_edges_mpc(1.5 * 1.0, 64.0)]
+        dflt = [f"{e:.4g}" for e in dflt_edges]
         code, text = run(pvp, ["--snaps", "99", "--out", str(own), "--edges", *dflt, "--n-boot", "200"])
-        assert code == 0 and sorted(q.name for q in own.iterdir()) == ["void_profiles_ps_resolved_z0.00.npz", "void_profiles_ps_resolved_z0.00.png"], (code, sorted(q.name for q in own.iterdir()))
+        assert code == 0 and sorted(q.name for q in own.iterdir()) == ["void_profiles_ps_resolved_z0.00.h5", "void_profiles_ps_resolved_z0.00.png"], (code, sorted(q.name for q in own.iterdir()))
         code, text = run(pvp, ["--snaps", "99", "--out", str(own), "--edges", "0", "7.5", "20"])
-        assert code == 0 and (own / "void_profiles_ps_resolved_edges0-7.5-20_z0.00.npz").is_file(), sorted(q.name for q in own.iterdir())
+        assert code == 0 and (own / "void_profiles_ps_resolved_edges0-7.5-20_z0.00.h5").is_file(), sorted(q.name for q in own.iterdir())
         assert pvp.edges_tag([0.0, 7.5, 20.0], [0.0, 3.75, 5.25]) == "_edges0-7.5-20" and pvp.edges_tag([0, 3.75, 10.67], [0.0, 3.750001, 32.0 / 3.0]) == ""
-        # an unreadable snapshot file FIRST: counted failed, the next snapshot still profiled, exit 1; a missing one too
+        # an unreadable snapshot FIRST: counted failed, the next snapshot still profiled, exit 1; a missing one too
         d98 = garbage(98)
         shutil.rmtree(out)
         code, text = run(pvp, ["--snaps", "98", "50"])
         names = sorted(q.name for q in out.iterdir()) if out.is_dir() else []
         assert code == 1 and "snapshot 098:" in text and "failed: [98]" in text, (code, text[-600:])
-        assert names == ["void_profiles_ps_resolved_z0.50.npz", "void_profiles_ps_resolved_z0.50.png"], names
+        assert names == ["void_profiles_ps_resolved_z0.50.h5", "void_profiles_ps_resolved_z0.50.png"], names
         code, text = run(pvp, ["--snaps", "67"])
         assert code == 1 and "failed: [67]" in text, (code, text[-300:])
         shutil.rmtree(d98)
-        # ---- plot_void_population: the abundance at the panel snapshot, the other estimator's catalogue ONLY there
-        calls = []
-
-        def counting(self):
-            calls.append((int(self.snapshot), self.fs.method, float(config.SMOOTHING_SIGMA_CELLS)))
-            return old_voids(self)
-        pipeline.SnapshotProducts.voids = counting
-        try:
-            code, text = run(pop, ["--panel-snaps", "99", "--other-estimator"])
-        finally:
-            pipeline.SnapshotProducts.voids = old_voids
+        # ---- plot_void_population: 'lamina population' per snapshot, the other estimator's ONLY at the panel snapshot,
+        # the size function's own catalogue (--size-smooth 5 cells) at the panel only (the numbers: py_lamina_population_test)
+        code, text = run(pop, ["--panel-snaps", "99", "--other-estimator"])
         popdir = pop.FIGURE_ROOT / "SYN"
         files = {q.name for q in popdir.iterdir()} if popdir.is_dir() else set()
         assert code == 0 and {"population_evolution.png", "population_distributions.png", "population_abundance.png", "population_stats.npz"} <= files, (code, files, text[-600:])
-        # at the figures' smoothing: each snapshot once, the other estimator at the panel only; the size function's own
-        # catalogue (plot_void_population --size-smooth) is a second smoothing, of the panel snapshot only
-        assert sorted(c[:2] for c in calls if c[2] == 1.5) == [(50, "ps"), (99, "dtfe"), (99, "ps")], calls
-        assert all(c[:2] == (99, "ps") for c in calls if c[2] != 1.5), calls
+        cats = sorted(q.relative_to(data / "SYN").as_posix() for q in (data / "SYN").rglob("*.voids*.h5"))
+        assert cats == ["snapdir_050/ps_output.voids_s1.5Mpc.h5", "snapdir_099/output.voids_s1.5Mpc.h5",
+                        "snapdir_099/ps_mw.voids_s1.5Mpc.h5", "snapdir_099/ps_output.voids_s1.5Mpc.h5",
+                        "snapdir_099/ps_output.voids_s5Mpc.h5"], cats
         st = npz(popdir / "population_stats.npz")
         parts = ("n_cum", "n_cum_err", "dn_dlnr", "dn_dlnr_err")
         assert {"snaps", "redshift", "box_mpc", "abundance_radii_mpc", "abundance_edges_mpc"} <= set(st), sorted(st)
         for part in parts:
             assert f"abundance_99_{part}" in st and f"abundance_99_other_{part}" in st and f"abundance_50_{part}" not in st, (part, sorted(st))
-        assert list(st["snaps"]) == [50, 99] and np.array_equal(st["box_mpc"], [box, box]) and list(st["n_resolved"]) == [6, 6], (st["snaps"], st["box_mpc"], st["n_resolved"])
-        # the abundance from each estimator's OWN cached catalogue and the header's box (config's frame): the PS set
-        # has six resolved voids, the standard-DTFE set (one dip fewer) five; counted in R_v, the
-        # distinct ones (catalog.distinct_mask)
-        cat99 = npz(cached(99))
-        r = catalog.r_eff_mpc(cat99)
-        rd = catalog.r_eff_mpc(npz(cached(99, "dtfe")))
-        assert np.isfinite(r).sum() == 6 and np.isfinite(rd).sum() == 5, (r, rd)
+        assert list(st["snaps"]) == [50, 99] and np.array_equal(st["box_mpc"], [box, box]), (st["snaps"], st["box_mpc"])
+        assert float(st["size_function_smooth_cells"]) == 5.0 and "size_function_99_ratio_at_median" in st, sorted(st)
+
+        def lamcat(snap, prefix="ps_output", tag="_s1.5Mpc"):
+            with h5py.File(data / "SYN" / f"snapdir_{snap:03d}" / f"{prefix}.voids{tag}.h5", "r") as h:
+                c = {k: h["voids"][k][()] for k in h["voids"]}
+            c["cell_mpc"] = 1.0
+            return c
 
         def counted(c):
             rv_ = catalog.r_v_mpc(c)
             return rv_[catalog.distinct_mask(c, c["well_resolved"].astype(bool) & np.isfinite(rv_), 64)]
-        assert counted(cat99).size and np.array_equal(pop.snapshot_stats(cat99, 64)["_r_v"], counted(cat99))
-        for tag, rr in (("", counted(cat99)), ("_other", counted(npz(cached(99, "dtfe"))))):
+        cat99 = lamcat(99)
+        assert list(st["n_resolved"]) == [int(lamcat(50)["well_resolved"].sum()), int(cat99["well_resolved"].sum())]
+        assert 0 < int(cat99["well_resolved"].sum()) <= 6, cat99["well_resolved"].sum()
+        # the abundance from each estimator's own catalogue and the header's box: counted in R_v, the distinct ones
+        for tag, rr in (("", counted(cat99)), ("_other", counted(lamcat(99, "output")))):
+            assert rr.size, tag
             want = catalog.void_abundance(rr, box, st["abundance_radii_mpc"])[:2] + catalog.void_dn_dlnr(rr, box, st["abundance_edges_mpc"])[:2]
             for part, w in zip(parts, want):
                 assert np.array_equal(st[f"abundance_99{tag}_{part}"], w), (tag, part, st[f"abundance_99{tag}_{part}"][:4], w[:4])
-        assert np.array_equal(pop.snapshot_stats(cat99)["_r_eff"], r[np.isfinite(r)]), (pop.snapshot_stats(cat99)["_r_eff"], r[np.isfinite(r)])
-        # snapshot_stats on a doctored copy: a resolved void that is not BBKS-valid is still resolved (its R_eff
-        # kept), and 'deep' is the LIVE threshold's, not the catalogue's frozen flag (here: no void deep)
-        e, p = cat99["bbks_params"][:, 0], cat99["bbks_params"][:, 1]
-        valid = np.isfinite(e) & np.isfinite(p) & (e >= 0) & (np.abs(p) <= e)
-        res = cat99["well_resolved"].astype(bool)
-        bb = np.array(cat99["bbks_params"], copy=True)
-        bb[np.nonzero(res & valid)[0][0], 0] = -1.0         # e < 0: out of the BBKS sample
-        doc = dict(cat99, bbks_params=bb, deep=np.zeros(len(res), bool))
-        s1 = pop.snapshot_stats(doc)
-        assert s1["n_resolved"] == 6 and s1["n_bbks"] == valid.sum() - 1 and s1["_r_eff"].size == 6, (s1["n_resolved"], s1["n_bbks"], valid.sum())
-        dres = np.sort(cat99["delta_values"][res])
-        n_deep = int((res & (cat99["delta_values"] < -0.1)).sum())
-        assert n_deep > 0 and s1["n_deep"] == n_deep, (s1["n_deep"], n_deep, dres)
-        config.DEEP_VOID_THRESHOLD = float(0.5 * (dres[2] + dres[3]))   # retuned between the 3rd and 4th deepest
-        try:
-            assert pop.snapshot_stats(doc)["n_deep"] == 3, (pop.snapshot_stats(doc)["n_deep"], dres)
-        finally:
-            config.DEEP_VOID_THRESHOLD = -0.1
         # the names: the run above read PS-DTFE's default grids, so its four files are untagged and its npz
         # says which grids per snapshot; --keep-overlaps and another estimator write their own four, the untagged untouched
         assert list(st["method"]) == ["ps", "ps"] and list(st["prefix"]) == ["ps_output.", "ps_output."], (st["method"], st["prefix"])
@@ -2020,25 +1909,17 @@ def t_void_scripts():
         so, sd = npz(popdir / "population_stats_overlaps.npz"), npz(popdir / "population_stats_dtfe.npz")
         assert not bool(so["abundance_distinct"]) and bool(st["abundance_distinct"]) and list(so["method"]) == ["ps", "ps"], so["abundance_distinct"]
         assert list(sd["method"]) == ["dtfe", "dtfe"] and list(sd["prefix"]) == ["output.", "output."], (sd["method"], sd["prefix"])
-        # a header box 1.3x config's: REFUSED before its cache is touched -- a cache voids() WOULD re-derive and
-        # rewrite (no deep_threshold record) stays byte-identical; the other snapshot carries on (exit 0)
-        p50 = cached(50)
-        stale = {k: v for k, v in npz(p50).items() if k != "deep_threshold"}
-        np.savez_compressed(p50, **stale)
-        before = p50.read_bytes()
+        # the frame is the header's (lamina): a header box 1.3x config's is measured in its own box, not refused
         set_box(50, 1.3 * box)
         code, text = run(pop, [])
-        assert code == 0 and "snap  50: REFUSED" in text and "run with DTFE_SIM=SYN" in text, (code, text[-600:])
-        assert list(npz(popdir / "population_stats.npz")["snaps"]) == [99] and p50.read_bytes() == before, "the refused snapshot's cache was rewritten"
-        set_box(99, 1.3 * box)                              # every snapshot refused: nothing to analyse, said so, exit 1
-        code, text = run(pop, [])
-        assert code == 1 and "2 snapshot(s) refused" in text, (code, text[-400:])
+        st = npz(popdir / "population_stats.npz")
+        assert code == 0 and list(st["snaps"]) == [50, 99] and np.allclose(st["box_mpc"], [1.3 * box, box]), (code, st["box_mpc"], text[-600:])
+        set_box(50, box)
     finally:
         for k, v in saved.items():
             setattr(config, k, v)
         _sys.argv = old_argv
         cli.use_data_root(old_root)
-        pipeline.SnapshotProducts.voids = old_voids
         pvp.OUTPUT_DIR, pop.FIGURE_ROOT = old_out, old_fig
         dict.update(matplotlib.rcParams, old_rc)
         gc.redshift_table.cache_clear()
@@ -2052,14 +1933,13 @@ def t_void_crossbox_outlines():
     from contextlib import redirect_stdout
     import matplotlib
     from dtfelib import config
-    from dtfelib import pipeline, catalog, cli, profiles
+    from dtfelib import pipeline, catalog, cli
     from dtfelib import groupcat as gc
     n, box = 64, 64.0
     here = Path(__file__).resolve().parent.parent / "python"
     dirs = [str(here / "plot"), str(here / "tools")]
     _sys.path[:0] = dirs
     try:
-        import plot_void_population as pop
         import plot_void_crossbox as xb
         import void_outlines as vo
     finally:
@@ -2081,21 +1961,30 @@ def t_void_crossbox_outlines():
             res = xb.measure("SYN", "ps", None, data, zs=(0.0, 0.5, 3.0), rv_range_sigma=(0.0, 100.0), points=60,
                              n_boot=20)
         assert list(res["snaps"]) == [50, 99] and np.allclose(res["redshift"], [0.5, 0.0]), (res["snaps"], res["redshift"])
-        prods = {s: pipeline.products(s, sim="SYN", method="ps", data_root=data) for s in (50, 99)}
+        # the counts and radii: lamina's catalogue beside the grids under the reference's rules
+        # (tests/_population_ref.py, the old Python snapshot_stats)
+        import h5py
+        import _population_ref as R
         for j, s in enumerate((50, 99)):
-            st = pop.snapshot_stats(prods[s].voids(), n)
+            found = sorted((data / "SYN" / f"snapdir_{s:03d}").glob("ps_output.voids*.h5"))
+            assert len(found) == 1, found
+            with h5py.File(found[0], "r") as h:
+                c = {k: h["voids"][k][()] for k in h["voids"]}
+            c["cell_mpc"] = box / n
+            st = R.snapshot_stats(c, n)
             for k in ("n_total", "n_resolved", "n_counted", "n_no_rv", "n_overlapping"):
                 assert res[k][j] == st[k], (s, k, res[k][j], st[k])
             assert np.array_equal(xb.r_v_at(res, s), st["_r_v"]), s
         assert list(res["pz_snap"]) == [99, 50, -1] and res["pz_count"][0] > 0, (res["pz_snap"], res["pz_count"])
         assert list(res["pz_count"][:2]) == list(res["pz_profiled"][:2]), "every profiled void lies in a 0-150 Mpc range"
         assert np.isnan(res["pz_density_mean"][2]).all(), "no snapshot near z = 3: its stack stays empty"
-        prof = profiles.void_profiles(prods[99], m=60, sample="resolved", radius="r_v", distinct=True)
-        want = profiles.stack(prof, edges_mpc=[0.0, 100.0 * sig], n_boot=20)
-        assert np.allclose(res["pz_density_mean"][0], want["density"]["mean"][0], equal_nan=True)
-        assert np.allclose(res["pz_v_r_lo"][0], want["v_r"]["lo"][0], equal_nan=True)
-        for p_ in prods.values():
-            p_.release()
+        assert np.isfinite(res["pz_density_mean"][0]).all() and np.isfinite(res["pz_v_r_lo"][0]).all()
+        # the launcher's void outlines below read the Python pipeline's cached catalogue (tools/void_outlines.py is
+        # not on lamina yet): built here, as the worker did before
+        for s in (50, 99):
+            pr_ = pipeline.products(s, sim="SYN", method="ps", data_root=data)
+            pr_.voids()
+            pr_.release()
         # ---- the figure from the saved .npz files: two 'boxes', a third one missing
         out.mkdir()
         np.savez_compressed(xb.worker_path(out, "SYN", "ps", sig), **res)
@@ -2211,7 +2100,7 @@ def t_void_population_unreadable():
                 raise AssertionError(f"plot_void_population aborted on an unreadable combined_098.hdf5 (raised in {where[-1]}): {e}")
         text = buf.getvalue()
         st = pop.FIGURE_ROOT / "SYN" / "population_stats.npz"
-        assert code == 0 and "snap  98: unreadable, left out" in text and st.is_file(), (code, text[-600:])
+        assert code == 0 and "snap  98: left out" in text and "not a readable HDF5 file" in text and st.is_file(), (code, text[-600:])
         with np.load(st) as z:
             assert list(z["snaps"]) == [99], list(z["snaps"])
     finally:
@@ -2225,45 +2114,11 @@ def t_void_population_unreadable():
         shutil.rmtree(root, ignore_errors=True)
 
 
-def t_power_spectrum():
-    """The P(k) estimator on a field built with a KNOWN spectrum (a flat one comes back exactly, a power law within
-    the bin average), Parseval over every mode, the Hermitian mode count -- for an even AND an odd N (the k_z = N/2
-    plane is self-conjugate for even N only); the linear spectrum."""
+def t_linear_theory():
+    """The linear P(k): sigma_8, D(z), f, k_eq, T(k) pinned against Eisenstein's own code, the D^2 scaling, the
+    primordial slope (the grid's P(k) estimator: 'lamina spectrum', tests/py_lamina_spectrum_test.py)."""
     from dtfelib import config
     from dtfelib import spectra
-    box = 100.0
-    for n in (33, 64):                  # 33: the last rfft plane is NOT self-conjugate; 64 last, the power law below uses it
-        rng = np.random.default_rng(3)
-        white = np.fft.rfftn(rng.normal(size=(n, n, n)))                 # Hermitian-consistent random phases
-        kx = 2 * np.pi * np.fft.fftfreq(n, d=box / n)
-        kz = 2 * np.pi * np.fft.rfftfreq(n, d=box / n)
-        kmag = np.sqrt(kx[:, None, None] ** 2 + kx[None, :, None] ** 2 + kz[None, None, :] ** 2)
-
-        def field_with(p_of_k):
-            amp = np.sqrt(p_of_k(np.where(kmag > 0, kmag, 1.0)) * n ** 6 / box ** 3)
-            amp[0, 0, 0] = 0.0
-            dk = white / np.abs(white) * amp                               # the magnitude fixed, the phases kept
-            return np.fft.irfftn(dk, s=(n, n, n), axes=(0, 1, 2))
-        flat = field_with(lambda k: np.full(k.shape, 500.0))
-        ps = spectra.power_spectrum(flat, box)
-        ok = ps["modes"] > 0
-        assert np.allclose(ps["P"][ok], 500.0, rtol=1e-5), (n, ps["P"][ok][:5])   # a flat spectrum: every bin exact
-        assert abs(ps["k_f"] - 2 * np.pi / box) < 1e-12 and abs(ps["k_nyquist"] - np.pi * n / box) < 1e-12
-        assert ps["k"][ok][0] > 0 and (np.diff(ps["k"][ok]) > 0).all() and ps["modes"][ok][0] == 18, (n, ps["modes"][ok][:3])   # 6 fundamental + 12 sqrt(2) modes
-        everything = spectra.power_spectrum(flat, box, kmax=2.0 * ps["k_nyquist"])
-        assert everything["modes"].sum() == n ** 3 - 1, (n, everything["modes"].sum())   # every mode but k = 0, once each
-        parseval = np.nansum(everything["P"] * everything["modes"]) / box ** 3
-        assert abs(parseval - flat.var()) < 1e-6 * flat.var(), (n, parseval, flat.var())   # Parseval
-    law = field_with(lambda k: 500.0 * (k / 0.1) ** -1.5)              # n = 64, the loop's last
-    pl = spectra.power_spectrum(law, box, nbins=20)
-    okl = pl["modes"] > 0
-    ratio = pl["P"][okl] / (500.0 * (pl["k"][okl] / 0.1) ** -1.5)
-    assert np.abs(ratio - 1.0).max() < 0.15, ratio                                  # the bin average of a power law
-    try:
-        spectra.power_spectrum(np.zeros((8, 8, 4)), box)
-        raise AssertionError("a non-cubic grid must refuse")
-    except ValueError:
-        pass
     # linear theory
     h = config.HUBBLE_H
     assert abs(spectra.sigma_r(lambda k: spectra.linear_pk(k, 0.0), 8.0 / h) - config.COSMOLOGY["sigma8"]) < 1e-4 * config.COSMOLOGY["sigma8"]
@@ -2296,11 +2151,17 @@ def t_power_spectrum():
 def t_pk_script():
     """plot_pk_compare.py in process on a synthetic snapshot: the file is named by what it holds (both estimators,
     one --estimator, a --prefix), a lone estimator gets a note, and plot_pk draws each
-    estimator's own Nyquist pair when the grids differ in size (one grey pair when they agree)."""
+    estimator's own Nyquist pair when the grids differ in size (one grey pair when they agree). The spectra are
+    'lamina spectrum''s tables (the numbers: tests/py_lamina_spectrum_test.py)."""
     import io as _io, shutil, sys as _sys, tempfile
     from contextlib import redirect_stdout
     import matplotlib.pyplot as plt
     from dtfelib import spectra
+    from dtfelib import lamina as _lam
+    try:
+        _lam.binary()
+    except FileNotFoundError as e:
+        raise Skip(str(e))
     root = Path(tempfile.mkdtemp(prefix="dtfe_pkrun_"))
     old_argv = list(_sys.argv)
     _sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "python" / "plot"))
@@ -2347,12 +2208,17 @@ def t_pk_script():
         assert code == 0 and not [q for q in names if q.startswith("pk_ps_") and "_z0.00" in q and q not in (
             "pk_ps_z0.00.npz", "pk_ps_z0.00.png", "pk_ps_ref50_z0.00.npz", "pk_ps_ref50_z0.00.png", "pk_ps_nb0_noref_z0.00.npz",
             "pk_ps_nb0_noref_z0.00.png", "pk_ps_nb12_z0.00.npz", "pk_ps_nb12_z0.00.png")], names
-        lo, hi = ppk.chi2_interval(np.array([1.0]), np.array([6]))      # M = 6: the truth 0.65-2.19x the measurement
-        assert 0.6 < lo[0] < 0.7 and 2.1 < hi[0] < 2.3, (lo, hi)
-        # mixed grid sizes: each estimator's own k_Ny and k_Ny/2 lines; the same size: one grey pair
+        # mixed grid sizes: each estimator's own k_Ny and k_Ny/2 lines; the same size: one grey pair (the spectra:
+        # lamina's tables of noise grids at z = 0)
         rng = np.random.default_rng(1)
-        p32 = spectra.power_spectrum(rng.normal(size=(32, 32, 32)), 100.0)
-        p64 = spectra.power_spectrum(rng.normal(size=(64, 64, 64)), 100.0)
+
+        def noise_spectrum(n, snap, nbins=40):
+            d = _synthetic_snapdir(root / "noise", "SYN", snap, 0.0, n=n, grids=())
+            (1.0 + 0.1 * rng.normal(size=(n, n, n))).astype(np.float32).tofile(str(d / "ps_output.a_den"))
+            return ppk.spectra_of(d, ["ps"], "", nbins)[0]["ps"]
+        p32 = noise_spectrum(32, 1)
+        p64 = noise_spectrum(64, 2)
+        assert p32["P_lo68"].shape == p32["P"].shape and abs(p32["growth"] - 1.0) < 1e-12
         ppk.plot_pk({"dtfe": p32, "ps": p64}, 0.0, 100.0, "t", root / "mixed.png")
         ppk.plot_pk({"dtfe": p32, "ps": p32}, 0.0, 100.0, "t", root / "same.png")
         assert (root / "mixed.png").is_file() and (root / "same.png").is_file()
@@ -2376,7 +2242,8 @@ def t_pk_script():
             # the same-realisation panel: an early spectrum grown linearly divides out (exactly 1 here), and the band
             held.clear()
             g = (float(spectra.growth_factor(0.0)) / float(spectra.growth_factor(20.0))) ** 2
-            ppk.plot_pk({"ps": p32}, 0.0, 100.0, "t", root / "ref.png", ref=({"ps": dict(p32, P=p32["P"] / g)}, 20.0))
+            early = dict(p32, P=p32["P"] / g, growth=float(spectra.growth_factor(20.0)))
+            ppk.plot_pk({"ps": p32}, 0.0, 100.0, "t", root / "ref.png", ref=({"ps": early}, 20.0))
             axes = held["fig"].axes
             assert len(axes) == 3 and np.allclose(axes[2].lines[0].get_ydata(), 1.0), len(axes)
             assert len(axes[1].collections) >= 1                         # the 95% Gaussian band where Delta^2_lin < 1
@@ -2384,8 +2251,8 @@ def t_pk_script():
             ppk.plot_pk({"ps": p32}, 0.0, 100.0, "t", root / "noref.png", ref=({"ps": p32}, 0.0))   # same z: no panel
             assert len(held["fig"].axes) == 2
             held.clear()
-            p16 = spectra.power_spectrum(rng.normal(size=(16, 16, 16)), 100.0, nbins=None)   # other bins: no crash, no panel
-            ppk.plot_pk({"ps": spectra.power_spectrum(rng.normal(size=(32, 32, 32)), 100.0, nbins=None)}, 0.0, 100.0, "t",
+            p16 = dict(noise_spectrum(16, 3, nbins=0), growth=float(spectra.growth_factor(20.0)))   # other bins: no
+            ppk.plot_pk({"ps": noise_spectrum(32, 4, nbins=0)}, 0.0, 100.0, "t",                     # crash, no panel
                         root / "otherbins.png", ref=({"ps": p16}, 20.0))
             assert len(held["fig"].axes) == 2 and not ppk.same_edges(p16["edges"], p32["edges"])
         finally:
@@ -2722,7 +2589,7 @@ def t_caustic_skeleton_script():
         if plot_dir not in _sys.path:
             _sys.path.insert(0, plot_dir)
         import plot_caustic_skeleton as pcs                 # BEFORE config is patched: OUTPUT_DIR is set at import
-        saved = (pcs.OUTPUT_DIR, pcs.pipeline, pcs.style)
+        saved = (pcs.OUTPUT_DIR, pcs.pipeline, pcs.style, pcs.lamina)
         config.LOCAL_FIGURES_ROOT, config.CACHE_DIR = str(root / "local"), root / "cache"
         pcs.OUTPUT_DIR = root / "default_out"               # never the repo's figures/ (a run without --out lands here)
         with matplotlib.rc_context():                       # main() calls style.apply(): rcParams back afterwards
@@ -2847,6 +2714,7 @@ def t_caustic_skeleton_script():
             pcs.pipeline = types.SimpleNamespace(products=lambda *a, **kw: _Prod(), add_smoothing_mpc_arg=real.add_smoothing_mpc_arg,
                                                  apply_smoothing_args=real.apply_smoothing_args,
                                                  smoothing_length_mpc=real.smoothing_length_mpc, smoothing_tag=real.smoothing_tag)
+            pcs.lamina = types.SimpleNamespace(voids_of=lambda prod, **kw: prod.voids())   # the stub's catalogue, as lamina's
 
             class _TitleSpy:                    # dtfelib.figures as the script sees it, every set_title text recorded
                 def __init__(self, real_style):
@@ -2891,7 +2759,7 @@ def t_caustic_skeleton_script():
                 assert code == 0 and len(said) == 1 and ("distinct" in said[0]) == distinct, (args, said, text[-300:])
     finally:
         if saved is not None:
-            pcs.OUTPUT_DIR, pcs.pipeline, pcs.style = saved
+            pcs.OUTPUT_DIR, pcs.pipeline, pcs.style, pcs.lamina = saved
         config.LOCAL_FIGURES_ROOT, config.CACHE_DIR = old_cfg
         _sys.argv = old_argv
         _sys.path[:] = old_path
@@ -2927,8 +2795,14 @@ def _synthetic_snapdir(root, sim, snap, z, n=8, grids=("tweb", "velVweb", "strea
 
 def t_webstreams_script():
     """plot_web_streams.py end to end (in-process, its outputs pointed at temp dirs): two redshifts give two sets of
-    files (z0.50 and z0.00); the tables sum to 1; a truncated V-web grid at one snapshot keeps that snapshot."""
+    files (z0.50 and z0.00); the tables sum to 1; a truncated V-web grid at one snapshot keeps that snapshot. The sums
+    are 'lamina webstreams''s (the numbers: tests/py_lamina_webstreams_test.py)."""
     import io as _io, shutil, sys as _sys, tempfile
+    from dtfelib import lamina as _lam
+    try:
+        _lam.binary()
+    except FileNotFoundError as e:
+        raise Skip(str(e))
     from contextlib import redirect_stdout
     import json
     import matplotlib as mpl
@@ -3303,7 +3177,7 @@ def t_slice_maps():
             zeros, empty = np.zeros((n, n, n), np.float32), root / "out" / "empty"
             buf = _io.StringIO()
             with redirect_stdout(buf):
-                plot_DTFE.plot_shear(np.zeros((n, n, n, 5), np.float32), 2, 100.0, z, empty / "shear.png")
+                plot_DTFE.plot_shear(np.zeros((n, n), np.float32), 2, 100.0, z, empty / "shear.png")   # a slice (lamina slices)
                 plot_PS_DTFE.plot_density(zeros, 2, 100.0, z, empty / "ps_density.png")
                 plot_PS_DTFE.plot_streams(zeros, 2, 100.0, z, empty / "ps_streams.png")
                 plot_PS_DTFE.plot_density_comparison(np.ones((n, n, n), np.float32), zeros, 2, 100.0, z, empty / "cmp.png")
@@ -3319,7 +3193,7 @@ def t_slice_maps():
             # norm_log_range never returns None, so a skip on None would be dead and the slice DRAWN flat)
             buf = _io.StringIO()
             with redirect_stdout(buf):
-                plot_DTFE.plot_density(zeros, 2, 100.0, z, empty / "density.png")
+                plot_DTFE.plot_density(zeros[:, :, n // 2], 2, 100.0, z, empty / "density.png")
             assert "density: no positive value in this slice, map skipped" in buf.getvalue() and not (empty / "density.png").exists(), \
                 ("plot_DTFE drew an all-zero density slice", buf.getvalue(), sorted(q.name for q in empty.iterdir()))
     finally:
@@ -3481,43 +3355,20 @@ def t_pointeval_supersample_and_estimator():
 
 
 def t_halo_tracking_grid_set():
-    """plot_halo_tracking.py samples the environment from the grid set asked for (--prefix, --raw), as
-    every other script does -- not the default ps_output '_a' grids whatever the launcher chose -- and its
-    --data-root reaches the trees, catalogues and grids."""
+    """plot_halo_tracking.py's --data-root reaches the trees, catalogues and grids ('lamina halos' is given it, not
+    DTFE_DATA_ROOT's). Which grid set the environment comes from (--prefix, --raw, --estimator, --ps-gradient):
+    tests/py_lamina_halos_test.py, against the script's own add_environment."""
     import shutil, tempfile
+    from dtfelib import lamina as _lam
+    try:
+        _lam.binary()
+    except FileNotFoundError as e:
+        raise Skip(str(e))
     root = Path(tempfile.mkdtemp(prefix="dtfe_halotrack_"))
     plot = Path(__file__).resolve().parent.parent / "python" / "plot"
     try:
         data = root / "data"
-        n = 8
-        d = _synthetic_snapdir(data, "SYN", 50, 0.5, n=n, grids=())
-        ix, iy, iz = np.indices((n, n, n)).astype(np.float32) + 1.0            # 1..8 along each axis, mean 4.5
-        ix.tofile(str(d / "ps_output.a_den"))                                   # each set a ramp along its own axis
-        iy.tofile(str(d / "ps_caustic.a_den"))
-        iz.tofile(str(d / "ps_caustic.den"))
-        drv = r"""
-import sys, json
-import numpy as np
-sys.path[:0] = [sys.argv[1], sys.argv[2]]
-from dtfelib.cli import use_data_root
-use_data_root(sys.argv[3])
-import plot_halo_tracking as pht
-box = 100000.0 * 0.6774                                    # the synthetic header: h-free ckpc -> ckpc/h
-pos = np.array([[6.5, 1.5, 3.5]]) / 8 * box                # the centre of cell (6, 1, 3)
-out = {}
-for name, kw in (("default", {}), ("caustic", dict(prefix="ps_caustic")), ("raw", dict(prefix="ps_caustic", averaged=False))):
-    t = {0: {"snap": np.array([50]), "pos_ckpc_h": pos.copy()}}
-    pht.add_environment(t, "SYN", "auto", **kw)
-    out[name] = float(t[0]["env_density"][0])
-print("RESULT " + json.dumps(out))
-"""
-        rc, log = _run_py(["-c", drv, Path(plot).parent, plot, data])
-        line = [l for l in log.splitlines() if l.startswith("RESULT ")]
-        assert rc == 0 and line, log[-1500:]
-        import json
-        got = json.loads(line[0][7:])
-        want = {"default": 7 / 4.5, "caustic": 2 / 4.5, "raw": 4 / 4.5}
-        assert all(abs(got[k] - v) < 1e-6 for k, v in want.items()), got
+        _synthetic_snapdir(data, "SYN", 50, 0.5, n=8, grids=("den",))
         other = root / "other root"
         other.mkdir()
         rc, log = _run_py([plot / "plot_halo_tracking.py", "--data-root", data, "--sim", "SYN", "--start-snap", "50"],
@@ -3778,15 +3629,10 @@ def t_void_radius_and_physical_smoothing():
 def t_distinct_claims():
     """catalog.distinct_mask takes its claims from EVERY well-resolved void, each the sphere of min(R_v, R_eff) (its
     R_eff when it has no R_v), then narrows to the caller's sample."""
-    import sys as _sys, types
+    import types
     from dtfelib import config
     from dtfelib import catalog, pipeline, profiles
-    plot_dir = str(Path(__file__).resolve().parent.parent / "python" / "plot")
-    _sys.path.insert(0, plot_dir)
-    try:
-        import plot_void_population as pop
-    finally:
-        _sys.path.remove(plot_dir)
+    import _population_ref as R                 # the old snapshot_stats, the reference lamina population matches
     n, cs = 64, config.CELL_SIZE
 
     def cat_of(rows):                   # rows of (cell, delta, R_v cells, R_eff cells, resolved, deep)
@@ -3809,7 +3655,7 @@ def t_distinct_claims():
                    ((31, 10, 10), -0.4, 2.0, 3.0, True, False)])
     assert catalog.distinct_mask(five, np.ones(5, bool), n).tolist() == [True, False, True, False, True]
     # snapshot_stats: A no R_v, B overlapping (inside A's R_eff), C and E counted -- 1 + 1 + 2 = the 4 resolved
-    st = pop.snapshot_stats(five, n)
+    st = R.snapshot_stats(five, n)
     assert (st["n_resolved"], st["n_no_rv"], st["n_overlapping"], st["n_counted"]) == (4, 1, 1, 2), st
     assert st["n_no_rv"] + st["n_overlapping"] + st["n_counted"] == st["n_resolved"]
     assert np.allclose(st["_r_v"], [4.0 * cs, 2.0 * cs]) and not np.isclose(st["_r_v"], 3.0 * cs).any(), st["_r_v"]   # not B's
@@ -4032,12 +3878,11 @@ def t_void_outlines_sim():
 
 
 def t_void_tracking_script():
-    """plot_void_tracking.py: catalog_at lets the frame guard's ValueError through (not read as 'no field grids'),
-    gives Nones for a snapshot without grids and releases the products every time; main() turns a refused reference
-    snapshot into a 'REFUSED' exit before any tree is read; the set's name tag (_set_tag)"""
+    """plot_void_tracking.py: main() refuses a reference snapshot without the run's grids before lamina runs; the set's
+    name tag (_set_tag); _remove_stale removes only this set's void<K> files that this run did not write"""
     import io as _io, shutil, sys as _sys, tempfile, types
     from contextlib import redirect_stdout
-    from dtfelib import pipeline
+    from dtfelib import cli
     plot_dir = str(Path(__file__).resolve().parent.parent / "python" / "plot")
     _sys.path.insert(0, plot_dir)
     try:
@@ -4046,44 +3891,17 @@ def t_void_tracking_script():
         _sys.path.remove(plot_dir)
     ns = types.SimpleNamespace
     tmp = Path(tempfile.mkdtemp(prefix="dtfe_vtrack_"))
-    old_products, old_argv = pipeline.products, list(_sys.argv)
-    released = []
-
-    class _Prod:
-        fs = ns(grid_n=8, method="dtfe", prefix="output.")
-        def __init__(self, exc):
-            self.exc = exc
-        def voids(self):
-            if self.exc is not None:
-                raise self.exc
-            return {"coords": np.zeros((0, 3), int)}
-        def release(self):
-            released.append(1)
+    old_root = cli._data_root_override             # main() makes --data-root this process's root: put it back after
     try:
-        args = ns(sim="SYN", method="auto", prefix=None, data_root=None, snap=99)
-        refusal = ValueError("the snapshot's cell is 0.4 Mpc: run with DTFE_SIM=SYN")
-        pipeline.products = lambda *a, **k: _Prod(refusal)
-        try:
-            pvt.catalog_at(99, args)
-            raise AssertionError("catalog_at swallowed the frame refusal")
-        except ValueError as e:
-            assert "DTFE_SIM=SYN" in str(e), str(e)
-        pipeline.products = lambda *a, **k: _Prod(FileNotFoundError("snapshot directory not found"))
-        assert pvt.catalog_at(99, args) == (None, None, None)
-        pipeline.products = lambda *a, **k: _Prod(None)
-        cat, n, grids = pvt.catalog_at(99, args)
-        assert n == 8 and grids == ("dtfe", "output.") and len(released) == 3, (n, grids, released)
-        # main(): the reference snapshot refused -> SystemExit naming it, before TreeSet (no trees on disk here)
-        pipeline.products = lambda *a, **k: _Prod(refusal)
-        _sys.argv = ["plot_void_tracking.py", "--sim", "SYN", "--start-snap", "99", "--data-root", str(tmp)]
+        (tmp / "SYN" / "snapdir_099").mkdir(parents=True)
         buf = _io.StringIO()
         with redirect_stdout(buf):
             try:
-                pvt.main()
+                pvt.main(["--sim", "SYN", "--start-snap", "99", "--data-root", str(tmp)])
                 code = 0
             except SystemExit as e:
                 code = e.code
-        assert isinstance(code, str) and code.startswith("snapshot 99 of SYN: REFUSED: ") and "DTFE_SIM=SYN" in code, code
+        assert isinstance(code, str) and code.startswith("no ") and "field grids at snapshot 99 of SYN" in code, code
         # the set's tag: '' for PS-DTFE's default grids from snapshot 99, else the grids and the reference snapshot
         assert pvt._set_tag(ns(snap=99), ("ps", "ps_output.")) == ""
         assert pvt._set_tag(ns(snap=67), ("dtfe", "output.")) == "_dtfe_snap67"
@@ -4107,8 +3925,7 @@ def t_void_tracking_script():
             pvt._remove_stale(out, ns(tag="", radius="r_v"), set())
         assert "no void tracked" in buf.getvalue() and len(list(out.iterdir())) == len(made) - 6, buf.getvalue()
     finally:
-        pipeline.products = old_products
-        _sys.argv = old_argv
+        cli._data_root_override = old_root
         shutil.rmtree(tmp, ignore_errors=True)
 
 
@@ -4355,17 +4172,16 @@ def main():
     check("tools/void_outlines.py and gui/void_cache.py build: --sim names config's simulation (DTFE_SIM unset or another), a config imported for another one refused, an unknown one a one-line exit (fresh interpreters)", t_void_outlines_sim)
     check("cross-epoch limits store: a subset run keeps the series' maxima (synthetic)", t_limits_store)
     check("map ranges: symmetric about 0, log range of an empty slice (synthetic)", t_map_limits)
-    check("webstreams: stream bins + caustic class by web class, chunked == whole (synthetic)", t_webstreams)
-    check("void catalogue export: every column against its source, units read back, CSV parse, provenance key by key, the frame guard's hint by cause, no header = FileNotFoundError (synthetic)", t_void_catalog_export)
+    check("the Python catalogue's export (tests/_export_ref.py, the reference lamina export is held to): every column against its source, units read back, CSV parse, provenance key by key, the frame guard's hint by cause, no header = FileNotFoundError (synthetic)", t_void_catalog_export)
     check("void cache frame: a header not config's refused before the cache is touched; frame-only, cuts-only and record-less caches re-derived without the field; 'deep' follows its threshold (synthetic)", t_void_cache_frame)
-    check("analyze.py export: each exit clause alone, the summary, --format, a void-less catalogue, the default folder (synthetic)", t_export_driver)
+    check("analyze.py export through lamina export: each exit clause alone, the summary, --format, a void-less catalogue, the default folder (synthetic)", t_export_driver)
     check("void profiles: exact step + outflow, periodic wrap, bulk cancels, the catalogue rows, the hidden bit, the cell-centre convention, the 16/84 band, min_count, linear v_r at z = 0 and 1 (synthetic)", t_void_profiles)
-    check("plot_void_profiles.py + plot_void_population.py end to end: npz keys + the --prefix tag, an unreadable snapshot counted failed and the next still done, abundance from each estimator's own catalogue, the one R_eff, 'deep' at the live threshold, --other-estimator at the panel only, the population's _overlaps / _dtfe names, the profiles' _edges tag, a 1.3x header REFUSED before its cache (synthetic)", t_void_scripts)
+    check("plot_void_profiles.py + plot_void_population.py end to end: npz keys + the --prefix tag, an unreadable snapshot counted failed and the next still done, abundance from each estimator's own catalogue, the one R_eff, 'deep' at the live threshold, --other-estimator at the panel only, the population's _overlaps / _dtfe names, the profiles' _edges tag, a 1.3x header measured in its own box (synthetic)", t_void_scripts)
     check("plot_void_population.py: an unreadable snapshot file is left out and the rest analysed (synthetic)", t_void_population_unreadable)
-    check("plot_void_tracking.py: catalog_at lets a frame refusal through, main() exits REFUSED, the set's name tag, only this set's stale void<K> files removed (synthetic)", t_void_tracking_script)
+    check("plot_void_tracking.py: main() refuses a reference snapshot without grids, the set's name tag, only this set's stale void<K> files removed (synthetic)", t_void_tracking_script)
     check("plot_void_crossbox.py worker + --replot figure, tools/void_outlines.py, pipeline.adopt_snapshot_grid (synthetic)", t_void_crossbox_outlines)
-    check("power spectrum: a known spectrum recovered for an even and an odd N, Parseval, mode count; linear P(k): sigma_8, D(z), f, k_eq, T(k) pinned (synthetic)", t_power_spectrum)
-    check("plot_pk_compare.py end to end: names by estimator/prefix, the _nb<N> / _ref<S> / _noref tags of non-default options, a lone estimator's note, the Nyquist pairs (synthetic)", t_pk_script)
+    check("linear P(k): sigma_8, D(z), f, k_eq, T(k) pinned (synthetic)", t_linear_theory)
+    check("plot_pk_compare.py end to end (lamina spectrum's tables): names by estimator/prefix, the _nb<N> / _ref<S> / _noref tags of non-default options, a lone estimator's note, the Nyquist pairs (synthetic)", t_pk_script)
     check("analyze.py voids registers plot_void_convergence.py after the fate census, run with --sim (synthetic)", t_void_scripts_convergence)
     check("analyze.py cache --prune lists the '_v1' and unreachable-smoothing namespaces, old fate links and dead temp files (dry run by default), --yes deletes exactly those, --keep-mpc (synthetic)", t_cache_prune)
     check("caustic skeleton: classes, periodic merge across a face/edge/corner, 6/18/26-connectivity, components, cusp vs swallowtail bits and 'not computed', the parity-only refusal, json_safe, per-void shells + the wall distance (synthetic)", t_caustic_skeleton)
@@ -4378,7 +4194,7 @@ def main():
     check("point-eval maps: one look and one path from plot_PS_DTFE (--pointeval-only and full) and plot_pointeval.py, fresh interpreters (synthetic)", t_pointeval_style)
     check("point-eval maps: slab / smooth / fixed-range renders get their own names, not 'up to date' against the plane render (synthetic)", t_pointeval_name_tags)
     check("plot_pointeval_panels.py reads a K > 1 plane (KxK blocks: density averaged, streams the largest); plot_pointeval.py renders a standard-DTFE slice beside PS-DTFE grids (--estimator dtfe, and auto following the slice) (synthetic)", t_pointeval_supersample_and_estimator)
-    check("plot_halo_tracking.py samples the environment from --prefix / --raw's grids, and --data-root reaches the trees (synthetic)", t_halo_tracking_grid_set)
+    check("plot_halo_tracking.py: --data-root reaches the trees (synthetic; the numbers: py_lamina_halos_test)", t_halo_tracking_grid_set)
     check("plot_velDiv_den.py / plot_PDF_CDF.py evolution summaries from this run's snapshots only, each summary naming its simulation and estimator (synthetic)", t_evolution_summaries_this_run)
     check("sample_grid conventions", t_sample_grid)
     check("periodic helpers", t_periodic_helpers)

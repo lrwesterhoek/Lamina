@@ -442,15 +442,21 @@ def reads(data: Path):
         np.save(cached[0], np.full((32, 32, 32, 3), 9.0, np.float32))       # the cache answers the next time
         check("... and read from it the next time", np.allclose(F.flow_grid(o).v, 9.0 * np.sqrt(0.5)))
         cached[0].unlink()
-        # a coarse copy of the velocity (tools/coarse_grids.py at level 32) is read as it is
-        r = subprocess.run([sys.executable, str(ROOT / "python" / "tools" / "coarse_grids.py"), str(o.root),
-                            "--levels", "32"], capture_output=True, text=True)
+        # a coarse copy of the velocity ('lamina coarse' at level 32) is read as it is: each block's momentum over
+        # its mass (the copy's rule beside a density grid)
+        r = subprocess.run([str(ROOT / "lamina"), "coarse", str(o.root), "--levels", "32"], capture_output=True,
+                           text=True)
         F.COARSE_LEVELS = (32,)
         F.drop_flow_grids()
         g = F.flow_grid(o)
-        check("an output with a coarse copy of its velocity: the copy, no pass over the grid, nothing cached",
-              r.returncode == 0 and g.source.startswith("its coarse32 copy") and np.allclose(g.v, want, rtol=1e-4,
-                                                                                         atol=1e-3)
+        rho = np.clip(np.fromfile(o.files["density"].path, np.float32).astype(np.float64), 0, None)
+        rho = rho.reshape(32, 2, 32, 2, 32, 2, 1)
+        mom = (rho * raw.reshape(32, 2, 32, 2, 32, 2, 3)).sum(axis=(1, 3, 5))
+        want_mass = mom / rho.sum(axis=(1, 3, 5)) * np.sqrt(0.5)
+        check("an output with a coarse copy of its velocity: the copy (mass-weighted), no pass over the grid, "
+              "nothing cached",
+              r.returncode == 0 and g.source.startswith("its coarse32 copy") and np.allclose(g.v, want_mass,
+                                                                                         rtol=1e-4, atol=1e-3)
               and not list(Path(F.CACHE_DIR).glob("*.npy")), f"{r.stderr[-300:]} {g.source}")
     finally:
         F.FLOW_N, F.CACHE_MIN_BYTES, F.SLAB_BYTES = old

@@ -1,8 +1,11 @@
-"""The void profiles across cosmic time on ONE figure, and the universal-profile fits per R_v bin and redshift."""
+"""The void profiles across cosmic time on ONE figure, and the universal-profile fits per R_v bin and redshift.
+'lamina profiles' measures each snapshot (its table, kept under per_snapshot/, holds the per-void profiles) and
+re-derives the overlay stack and the fits from those tables (--restack); this script draws them."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 import json
 import re
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -11,11 +14,10 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from dtfelib import config
-from dtfelib import pipeline, profiles, catalog
+from dtfelib import pipeline, profiles, catalog, lamina
 from dtfelib.cli import make_parser, use_data_root, require_data_root, snapshot_ladder
 from dtfelib.cli import add_snaps_arg, add_out_arg, add_rv_definition_arg, add_list_arg
 from dtfelib import figures as style
-from dtfelib import fields as dtfe
 
 FOLDER = "void_profile_evolution"
 OUTPUT_DIR = Path(config.figures_path(FOLDER))
@@ -37,104 +39,58 @@ def options_tag(args) -> str:
         + ("" if args.rv_definition == "crossing" else f"_rv{args.rv_definition}")
 
 
-def save_snapshot(path: Path, snap: int, z: float, prof: dict, extra: dict) -> None:
-    """One snapshot's per-void profiles (what --replot needs), written whole or not at all (temp + rename)."""
-    arrays = {k: np.asarray(prof[k]) for k in _PER_VOID if prof.get(k) is not None}
-    arrays.update(bins=np.asarray(prof["bins"]), interior_x=np.asarray(prof["interior_x"]), snap=int(snap),
-                  redshift=float(z), method=prof["method"], definition=prof["definition"], sample=prof["sample"],
-                  distinct=bool(prof["distinct"]), cell_mpc=prof["cell_mpc"], box_mpc=prof["box_mpc"],
-                  n_grid=prof["n_grid"], points=prof["m"], dropped=prof["dropped"], n_no_radius=prof["n_no_radius"],
-                  n_overlapping=prof["n_overlapping"],
-                  single_box=np.nan if prof.get("single_box") is None else prof["single_box"], **extra)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + ".tmp.npz")
-    np.savez_compressed(tmp, **arrays)
-    tmp.replace(path)
-
-
-def load_snapshot(path: Path) -> dict:
-    with np.load(path) as f:
-        d = {k: f[k] for k in f.files}
-    for k in ("snap", "n_grid", "points", "dropped"):
-        d[k] = int(d[k])
-    for k in ("redshift", "cell_mpc", "box_mpc", "single_box", "sigma_mpc"):
-        if k in d:
-            d[k] = float(d[k])
-    for k in ("method", "definition", "sample", "prefix"):
-        if k in d:
-            d[k] = str(d[k])
-    return d
-
-
 def find_snapshots(folder: Path, tag: str) -> dict:
-    """{snap: path} of the per-snapshot caches with exactly this tag (profiles_099.npz is not profiles_099_deep.npz)."""
-    rx = re.compile(r"profiles_(\d{3})" + re.escape(tag) + r"\.npz$")
+    """{snap: path} of the per-snapshot tables with exactly this tag (profiles_099.h5 is not profiles_099_deep.h5)."""
+    rx = re.compile(r"profiles_(\d{3})" + re.escape(tag) + r"\.h5$")
     out = {}
-    for p in sorted(folder.glob("profiles_*.npz")) if folder.is_dir() else []:
+    for p in sorted(folder.glob("profiles_*.h5")) if folder.is_dir() else []:
         m = rx.match(p.name)
         if m:
             out[int(m.group(1))] = p
     return out
 
 
-def hubble_units(z: float) -> tuple[float, float, float]:
-    """(a, H(z) km/s/Mpc, f(z)) of the TNG cosmology (fields.get_cosmology_params: Planck 2015)."""
-    c = dtfe.get_cosmology_params(z)
-    return c["a"], c["H_z"], c["f_growth"]
+def restack(path: Path, work: Path, rv_mpc: tuple, edges, n_boot: int, min_count: int) -> dict:
+    """One snapshot's table re-derived with this run's overlay bin, fit edges, bootstrap and minimum count."""
+    lamina.run("profiles", "--restack", path, "-o", work, "--overlay", repr(float(rv_mpc[0])), repr(float(rv_mpc[1])),
+               "--n-boot", n_boot, "--min-count", min_count, *(["--edges", *map(repr, map(float, edges))] if edges else []),
+               say=None)
+    return lamina.read_table(work)
 
 
-def _boot_mean(values: np.ndarray, n_boot: int, rng) -> tuple[float, float, float]:
-    """Mean and the 16/84% of 'n_boot' bootstrap means of a 1-D sample (NaN-free); NaN band with fewer than two."""
-    v = np.asarray(values, dtype=np.float64)
-    v = v[np.isfinite(v)]
-    if not v.size:
-        return np.nan, np.nan, np.nan
-    if v.size < 2:
-        return float(v.mean()), np.nan, np.nan
-    means = v[rng.integers(0, v.size, size=(n_boot, v.size))].mean(axis=1)
-    return float(v.mean()), float(np.percentile(means, 16)), float(np.percentile(means, 84))
+def evolution_entry(t: dict, min_count: int) -> dict:
+    """Panels (a)-(d) of one snapshot from its table's overlay: the stack (v_r in each void's a H R_v), linear theory,
+    v_r / v_lin at RATIO_X and the interior single-stream fractions, each with its band."""
+    e = {"z": float(t["@redshift"]), "count": int(t["@overlay_count"]), "bins": np.asarray(t["bins"]),
+         "single_box": float(t["@single_box"])}
+    st = {}
+    for k in ("density", "v_r", "single"):
+        if f"overlay_{k}_mean" in t:
+            st[k] = {q: np.asarray(t[f"overlay_{k}_{q}"])[None, :] for q in ("mean", "lo", "hi")}
+    e["stack"] = st
+    if e["count"] >= min_count:
+        if "overlay_v_lin" in t:
+            e["v_lin"] = np.asarray(t["overlay_v_lin"])
+            e["ratio"] = {float(xv): tuple(float(v) for v in row) for xv, row in zip(t["overlay_ratio_x"], t["overlay_ratio"])}
+        if "overlay_interior" in t:
+            e["interior"] = {float(xv): tuple(float(v) for v in row) for xv, row in zip(t["interior_x"], t["overlay_interior"])}
+    return e
 
 
-def evolution(per: dict, rv_mpc: tuple, n_boot: int, min_count: int) -> dict:
-    """Panels (a)-(d) for each snapshot: the stack of the voids with R_v in rv_mpc = (lo, hi) Mpc. {snap: {...}}."""
-    out = {}
-    for s, d in sorted(per.items()):
-        z = d["redshift"]
-        a, h, _f = hubble_units(z)
-        r = np.asarray(d["r_mpc"], dtype=np.float64)
-        prof = {"bins": d["bins"], "r_mpc": r, "density": d["density"]}
-        if "v_r" in d:
-            prof["v_r"] = d["v_r"] / (a * h * r[:, None])           # per void, in its own Hubble flow at R_v
-        if "single" in d:
-            prof["single"] = d["single"]
-        st = profiles.stack(prof, edges_mpc=rv_mpc, n_boot=n_boot, min_count=min_count)
-        e = {"z": z, "count": int(st["count"][0]), "bins": st["bins"], "stack": st}
-        if st["count"][0] >= min_count:
-            dens = st["density"]["mean"][0]
-            e["v_lin"] = profiles.linear_v_r(st["bins"], dens, 1.0, z) / (a * h)   # -(1/3) f x Delta(<x)
-            if "v_r" in st:
-                e["ratio"] = {}
-                for xv in RATIO_X:
-                    vl = float(np.interp(xv, st["bins"], e["v_lin"]))
-                    e["ratio"][xv] = tuple(float(np.interp(xv, st["bins"], st["v_r"][k][0])) / vl
-                                           for k in ("mean", "lo", "hi"))
-        sel = (r >= rv_mpc[0]) & (r < rv_mpc[1])
-        if "single_interior" in d and sel.sum() >= min_count:
-            rng = np.random.default_rng(0)
-            e["interior"] = {float(xv): _boot_mean(d["single_interior"][sel, j], n_boot, rng)
-                             for j, xv in enumerate(d["interior_x"])}
-        e["single_box"] = d.get("single_box", np.nan)
-        out[s] = e
-    return out
-
-
-def all_fits(per: dict, edges: list, min_count: int) -> list:
+def fit_rows(t: dict, snap: int) -> list:
+    """The HSW fit of each R_v bin of one snapshot's table, as rows of the fits table."""
+    names = list(t["hsw_param_names"])
+    edges = np.asarray(t["edges"], dtype=float)
     rows = []
-    for s, d in sorted(per.items()):
-        prof = {"bins": d["bins"], "r_mpc": d["r_mpc"], "density": d["density"]}
-        for i, f in enumerate(profiles.fit_stack(prof, edges, min_count=min_count)):
-            f.update(snap=int(s), z=float(d["redshift"]), bin=i)
-            rows.append(f)
+    for i in range(len(edges) - 1):
+        rows.append({"params": dict(zip(names, map(float, t["hsw_params"][i]))),
+                     "errors": dict(zip(names, map(float, t["hsw_errors"][i]))),
+                     "chi2_dof": float(t["hsw_chi2_dof"][i]), "n_shells": int(t["hsw_n_shells"][i]),
+                     "ok": bool(t["hsw_ok"][i]), "constrained": bool(t["hsw_constrained"][i]),
+                     "at_bound": [k for k, b in zip(names, t["hsw_at_bound"][i]) if b],
+                     "edges": [float(edges[i]), float(edges[i + 1])], "count": int(t["count"][i]),
+                     "mean_r_mpc": float(t["hsw_mean_r_mpc"][i]), "snap": int(snap), "z": float(t["@redshift"]),
+                     "bin": i})
     return rows
 
 
@@ -347,11 +303,11 @@ def main(argv=None):
     sigma = pipeline.smoothing_length_mpc()
     rv_sig = _floats(args.rv_range, "--rv-range")[:2]
     rv_mpc = (rv_sig[0] * sigma, rv_sig[1] * sigma)
-    edges = _floats(args.edges, "--edges") if args.edges else \
-        list(profiles.default_edges_mpc(sigma, config.BOX_SIZE, "r_v"))
+    edges = _floats(args.edges, "--edges") if args.edges else None     # None: lamina's default bins
     out_dir = Path(args.out).expanduser() if args.out else OUTPUT_DIR / args.sim / pipeline.smoothing_tag()
     cache_dir = out_dir / "per_snapshot"
     tag = grids_tag(args.method, args.prefix) + options_tag(args)
+    work = tempfile.TemporaryDirectory(prefix="void_profile_evolution_")
 
     failed = []
     if not args.replot:
@@ -359,38 +315,35 @@ def main(argv=None):
         snaps = args.snaps if args.snaps else ladder
         if not snaps:
             raise SystemExit(f"no snapdir_* of {args.sim} under {require_data_root(args.data_root)}")
+        cache_dir.mkdir(parents=True, exist_ok=True)
         for snap in snaps:
-            p = pipeline.products(snap, sim=args.sim, method=args.method, prefix=args.prefix, data_root=args.data_root)
+            tmp = cache_dir / f".profiles_{snap:03d}.h5"
+            cmd = [*lamina.output_args(args.sim, snap, args.method, args.prefix), "-o", tmp, "--sample", args.sample,
+                   "--radius", "r_v", "--definition", args.rv_definition, "--points", args.points, "--n-boot",
+                   args.n_boot, "--min-count", args.min_count, "--overlay", repr(rv_mpc[0]), repr(rv_mpc[1]),
+                   *(["--edges", *map(repr, edges)] if args.edges else []), *lamina.catalogue_args()]
+            if args.keep_overlaps:
+                cmd.append("--keep-overlaps")
             try:
-                p.data_dir
-                prof = profiles.void_profiles(p, m=args.points, sample=args.sample, radius="r_v",
-                                              distinct=not args.keep_overlaps, definition=args.rv_definition)
-                z = float(p.redshift)
-                method, prefix = p.fs.method, p.fs.prefix
-            except (FileNotFoundError, ValueError, MemoryError, OSError) as e:
+                lamina.run("profiles", *cmd, say=None)
+                t = lamina.read_table(tmp)
+            except (FileNotFoundError, RuntimeError, OSError) as e:
                 print(f"  snapshot {snap:03d}: {e}")
                 failed.append(snap)
+                tmp.unlink(missing_ok=True)
                 continue
-            finally:
-                p.release()
-            if prof["definition"] != args.rv_definition:   # the catalogue predates the definitions: never mixed in
-                print(f"  snapshot {snap:03d}: its void catalogue has no {args.rv_definition} R_v (a cache from before "
-                      f"the R_v definitions; rebuilding it adds them); left out")
-                failed.append(snap)
-                continue
+            method, prefix = str(t["@method"]), (t["@prefix"] or None)
             stag = grids_tag(method, args.prefix) + options_tag(args)
             if stag != tag and args.method == "auto":       # auto found standard DTFE grids only: named by them
                 tag = stag
-            n_in = int(((prof["r_mpc"] >= rv_mpc[0]) & (prof["r_mpc"] < rv_mpc[1])).sum())
-            fss = "" if prof.get("single_interior") is None or not len(prof["single_interior"]) else \
-                (f", f_ss(<0.5 R_v) {np.nanmean(prof['single_interior'][:, 0]):.3f}, f_ss(<R_v) "
-                 f"{np.nanmean(prof['single_interior'][:, 1]):.3f} (box {prof['single_box']:.3f})")
-            print(f"  snapshot {snap:03d} (z={z:.2f}, {method}): {len(prof['index'])} voids profiled "
-                  f"({prof['n_no_radius']} without R_v, {prof['n_overlapping']} overlapping, {prof['dropped']} dropped "
-                  f"by the wrap rule), {n_in} in the overlay bin{fss}")
-            save_snapshot(cache_dir / f"profiles_{snap:03d}{stag}.npz", snap, z, prof,
-                          {"prefix": str(prefix or ""), "sigma_mpc": sigma, "sigma_cells": config.SMOOTHING_SIGMA_CELLS,
-                           "footprint_cells": config.FOOTPRINT_SIZE})
+            tmp.replace(cache_dir / f"profiles_{snap:03d}{stag}.h5")
+            si = t.get("single_interior")
+            fss = "" if si is None or not len(si) else \
+                (f", f_ss(<0.5 R_v) {np.nanmean(si[:, 0]):.3f}, f_ss(<R_v) {np.nanmean(si[:, 1]):.3f} "
+                 f"(box {float(t['@single_box']):.3f})")
+            print(f"  snapshot {snap:03d} (z={float(t['@redshift']):.2f}, {method}): {len(t['index'])} voids profiled "
+                  f"({t['@n_no_radius']} without R_v, {t['@n_overlapping']} overlapping, {t['@dropped']} dropped "
+                  f"by the wrap rule), {t['@overlay_count']} in the overlay bin{fss}")
     found = find_snapshots(cache_dir, tag)
     if not found and args.replot and args.method == "auto" and not args.prefix:
         dtfe_found = find_snapshots(cache_dir, "_dtfe" + options_tag(args))      # auto that found standard DTFE only
@@ -401,28 +354,34 @@ def main(argv=None):
     if not found:
         raise SystemExit(f"no per-snapshot profiles under {cache_dir} (tag '{tag}')"
                          + ("; run without --replot first" if args.replot else ""))
-    per = {s: load_snapshot(q) for s, q in found.items()}
-    stale = sorted(s for s, d in per.items() if abs(d.get("sigma_mpc", sigma) - sigma) > 1e-6 * sigma)
+    per = {}
+    for s, q in found.items():
+        try:
+            per[s] = restack(q, Path(work.name) / q.name, rv_mpc, edges, args.n_boot, args.min_count)
+        except (RuntimeError, OSError) as e:
+            raise SystemExit(f"{q}: {e}; rerun without --replot")
+    edges = [float(e) for e in next(iter(per.values()))["edges"]]
+    stale = sorted(s for s, d in per.items() if abs(float(d["@sigma_mpc"]) - sigma) > 1e-6 * sigma)
     if stale:
         raise SystemExit(f"snapshot(s) {stale} were profiled at another smoothing; rerun without --replot")
-    method = next(iter(per.values()))["method"]
+    method = str(next(iter(per.values()))["@method"])
     what = ("" if args.keep_overlaps else "distinct ") + args.sample
     rv_label = f"$R_v$ {rv_sig[0]:g}-{rv_sig[1]:g}$\\sigma$ ({rv_mpc[0]:.3g}-{rv_mpc[1]:.3g} Mpc)"
-    ev = evolution(per, rv_mpc, args.n_boot, args.min_count)
-    rows = all_fits(per, edges, args.min_count)
+    ev = {s: evolution_entry(t, args.min_count) for s, t in sorted(per.items())}
+    rows = [r for s, t in sorted(per.items()) for r in fit_rows(t, s)]
     out_dir.mkdir(parents=True, exist_ok=True)
     plot_evolution(ev, f"{args.sim}  {method}  {what} voids, r / R_v across z", out_dir / f"profile_evolution{tag}.png",
                    rv_label, args.min_count)
     plot_fits(rows, edges, sigma, f"{args.sim}  {method}  HSW 2014 fits per R_v bin", out_dir / f"profile_fits{tag}.png")
     meta = {"sim": args.sim, "method": method, "what": what, "sample": args.sample, "distinct": not args.keep_overlaps,
-            "definition": str(next(iter(per.values()))["definition"]), "sigma_mpc": sigma,
+            "definition": str(next(iter(per.values()))["@definition"]), "sigma_mpc": sigma,
             "edges_mpc": edges, "rv_range_sigma": rv_sig, "rv_range_mpc": list(rv_mpc), "rv_label": rv_label,
             "rv_text": f"R_v {rv_sig[0]:g}-{rv_sig[1]:g} sigma ({rv_mpc[0]:.3g}-{rv_mpc[1]:.3g} Mpc)",
             "n_boot": args.n_boot, "min_count": args.min_count, "model": "Hamaus, Sutter & Wandelt (2014): "
             "delta(r) = delta_c (1 - (r/r_s)^alpha) / (1 + (r/R_v)^beta), r_s in units of R_v",
             "snaps": sorted(per)}
     write_tables(out_dir / f"profile_fits{tag}", meta, rows, ev)
-    arrays = {"snaps": np.array(sorted(per)), "redshift": np.array([per[s]["redshift"] for s in sorted(per)]),
+    arrays = {"snaps": np.array(sorted(per)), "redshift": np.array([ev[s]["z"] for s in sorted(per)]),
               "bins": next(iter(per.values()))["bins"], "rv_range_mpc": np.array(rv_mpc), "edges_mpc": np.array(edges),
               "count": np.array([ev[s]["count"] for s in sorted(per)])}
     for s in sorted(per):
@@ -434,6 +393,7 @@ def main(argv=None):
         if "v_lin" in ev[s]:
             arrays[f"v_lin_{s:03d}"] = ev[s]["v_lin"]
     np.savez_compressed(out_dir / f"profile_evolution{tag}.npz", **arrays)
+    work.cleanup()
     ok, good = sum(r["ok"] for r in rows), sum(r["constrained"] for r in rows)
     print(f"\n{len(per)} snapshot(s), {ok}/{len(rows)} fits converged, {good} constrained -> {out_dir}/profile_evolution{tag}.png, "
           f"profile_fits{tag}.png/.json/.txt" + (f"; failed: {failed}" if failed else ""))

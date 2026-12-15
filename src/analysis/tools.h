@@ -1,0 +1,38 @@
+// The lamina subcommands besides 'voids' (lamina_main.cc dispatches to them). Each takes the arguments after its name
+// (argv[0] is the subcommand) and returns the program's exit status.
+#pragma once
+
+namespace lamina {
+
+int run_coarse(int argc, char** argv);      // coarse copies of a 3D output's grids
+int run_meanfield(int argc, char** argv);   // mean-field divergence and shear grids
+int run_plane(int argc, char** argv);       // an image plane's sample points
+int run_compare(int argc, char** argv);     // A/B two grid sets of one snapshot
+int run_ics(int argc, char** argv);         // h-free initial conditions
+int run_merge(int argc, char** argv);       // TNG chunks -> combined files
+int run_columns(int argc, char** argv);     // a stack's column copies
+int run_stack(int argc, char** argv);       // slice stacks, point or exact
+int run_profiles(int argc, char** argv);    // void-centred stacked profiles
+int run_environment(int argc, char** argv); // void-in-void / void-in-cloud
+int run_population(int argc, char** argv);  // void counts, shapes, abundance and the size function
+int run_convergence(int argc, char** argv); // the voids against block-averaged grids / another estimator
+int run_fate(int argc, char** argv);        // void fates between snapshots by member particles
+int run_fields(int argc, char** argv);      // critical points, Hessian and potential slices of the smoothed contrast
+int run_critical(int argc, char** argv);    // one field's minima, saddles and maxima (critical.h)
+int run_correlation(int argc, char** argv); // the voids' marked shape and orientation correlations with separation
+int run_phi_voids(int argc, char** argv);   // the potential's maxima among the voids (match, separations, profile)
+int run_veldiv(int argc, char** argv);      // the velocity divergence against the density contrast
+int run_spectrum(int argc, char** argv);    // the density power spectrum against linear theory
+int run_webstreams(int argc, char** argv);  // stream multiplicity and caustic class by web class
+int run_shear(int argc, char** argv);       // the shear's magnitude and triaxiality on the middle slices
+int run_track(int argc, char** argv);       // voids followed back in time (merger-tree tracers or member particles)
+int run_halos(int argc, char** argv);       // subhalos followed back along their merger-tree branch
+int run_void_halos(int argc, char** argv);  // halos in and around the voids: profiles, bias, census, mass function
+int run_slices(int argc, char** argv);      // the density, velocity, divergence and shear maps of the middle slices
+int run_export(int argc, char** argv);      // the void catalogue as CSV + HDF5 with units and settings
+int run_run(int argc, char** argv);         // the batch drivers (run_ps_dtfe.sh, run_dtfe.sh): their dry run
+int run_runs(int argc, char** argv);        // earlier runs read back from their run logs (the Runs browser)
+int run_job(int argc, char** argv);
+int run_explore(int argc, char** argv);     // the Explore tab's data side: runs with grids, what their grids are         // the launcher's run jobs worked out (settings, checks, commands, steps)
+
+}  // namespace lamina

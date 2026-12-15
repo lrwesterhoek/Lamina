@@ -569,7 +569,7 @@ library-build: set_directories set_directories_2 copy_headers $(LIBRARY_OBJS) $(
 # C++20, separate from the DTFE objects. -ffp-contract=off with every compiler: the smoothing and the sums keep
 # numpy/scipy's own rounding, so 'lamina voids --python' rebuilds the Python pipeline's catalogues.
 LAMINA_OBJ_DIR = ./o_lamina
-LAMINA_NAMES = lamina_main voids extrema spectral catalogue_io grid_input json_impl
+LAMINA_NAMES = lamina_main voids extrema spectral catalogue_io grid_input json_impl util fieldset pointstack tool_coarse tool_columns tool_plane h5util tool_merge tool_meanfield tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_convergence tool_fate tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_webstreams tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos tool_slices tool_export tool_run runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_job critical tool_critical jobrun jobqueue launcher_text jobs_find jobs_setup explore_data explore_view explore_slice explore_voids explore_contours explore_flow tool_explore
 LAMINA_OBJS = $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(LAMINA_NAMES)))
 LAMINA_OPENMP = $(if $(filter macos,$(PLATFORM)),-fopenmp=libomp,-fopenmp)
 LAMINA_FLAGS = $(if $(filter debug,$(BUILD_MODE)),-O0 -g3,-O3 -DNDEBUG) -std=c++20 $(LAMINA_OPENMP) -ffp-contract=off \
@@ -588,8 +588,37 @@ $(LAMINA_OBJ_DIR):
 
 -include $(wildcard $(LAMINA_OBJ_DIR)/*.d)
 
+############################# lamina-app: the desktop app (Qt 6 Widgets, C++; src/app) ################################
+# Built on lamina's library objects. Qt comes from pkg-config (Homebrew: brew install qt; Debian/Ubuntu:
+# qt6-base-dev). No moc: the app's classes use lambdas and plain callbacks, not Qt's signal macros.
+APP_OBJ_DIR = ./o_app
+APP_NAMES = app_main runs_tab running_tab run_panel widgets widget_dump job_tabs job_tabs_build job_tabs_specs job_tabs_advanced job_tabs_check figures_tab setup_dialog explore_canvas explore_tab
+APP_LAMINA = runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot jobrun jobqueue launcher_text jobs_find jobs_setup h5util util proc json_impl explore_data explore_view explore_slice explore_contours explore_voids explore_flow fieldset npstats pointstack
+APP_OBJS = $(addprefix $(APP_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(APP_NAMES)))
+QT_PKG = Qt6Widgets
+QT_PKG_CONFIG = pkg-config
+ifeq ($(PLATFORM),macos)
+    # Homebrew's Qt, whichever pkg-config comes first on PATH (MacPorts' searches only /opt/local)
+    QT_PKG_CONFIG = PKG_CONFIG_PATH="$(BREW_PREFIX)/opt/qt/lib/pkgconfig:$(BREW_PREFIX)/lib/pkgconfig:$$PKG_CONFIG_PATH" pkg-config
+endif
+QT_CFLAGS = $(shell $(QT_PKG_CONFIG) --cflags $(QT_PKG) 2>/dev/null)
+QT_LIBS = $(shell $(QT_PKG_CONFIG) --libs $(QT_PKG) 2>/dev/null)
+
+lamina-app$(EXE_EXT): $(APP_OBJS) $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(APP_LAMINA)))
+	@[ -n "$(QT_LIBS)" ] || { echo ">> lamina-app needs Qt 6 (pkg-config $(QT_PKG)): brew install qt / apt install qt6-base-dev"; exit 1; }
+	$(CC) $(LAMINA_FLAGS) $^ $(QT_LIBS) $(LAMINA_LIBS) -o $@
+
+$(APP_OBJ_DIR)/%$(OBJ_EXT): $(SRC)/app/%.cc Makefile | $(APP_OBJ_DIR)
+	@[ -n "$(QT_CFLAGS)" ] || { echo ">> lamina-app needs Qt 6 (pkg-config $(QT_PKG)): brew install qt / apt install qt6-base-dev"; exit 1; }
+	$(CC) $(LAMINA_FLAGS) -fPIC $(QT_CFLAGS) $(INCLUDES) -c $< -o $@
+
+$(APP_OBJ_DIR):
+	@mkdir -p $@
+
+-include $(wildcard $(APP_OBJ_DIR)/*.d)
+
 clean:
-	$(RM_RF) $(BIN_DIR)/DTFE$(EXE_EXT) $(BIN_DIR)/PS-DTFE$(EXE_EXT) $(BIN_DIR)/DTFE-double$(EXE_EXT) $(BIN_DIR)/PS-DTFE-double$(EXE_EXT) $(BIN_DIR)/DTFE-2d*$(EXE_EXT) $(BIN_DIR)/PS-DTFE-2d*$(EXE_EXT) ./o_2d*/*$(OBJ_EXT) ./o_ps_2d*/*$(OBJ_EXT) ./o_2d*/*.d ./o_ps_2d*/*.d ./o/*$(OBJ_EXT) ./o_ps/*$(OBJ_EXT) ./o/*.d ./o_ps/*.d ./o_d/*$(OBJ_EXT) ./o_ps_d/*$(OBJ_EXT) ./o_d/*.d ./o_ps_d/*.d $(LIB_DIR)/*DTFE$(SHARED_EXT) $(BIN_DIR)/lamina$(EXE_EXT) $(LAMINA_OBJ_DIR)/*$(OBJ_EXT) $(LAMINA_OBJ_DIR)/*.d
+	$(RM_RF) $(BIN_DIR)/DTFE$(EXE_EXT) $(BIN_DIR)/PS-DTFE$(EXE_EXT) $(BIN_DIR)/DTFE-double$(EXE_EXT) $(BIN_DIR)/PS-DTFE-double$(EXE_EXT) $(BIN_DIR)/DTFE-2d*$(EXE_EXT) $(BIN_DIR)/PS-DTFE-2d*$(EXE_EXT) ./o_2d*/*$(OBJ_EXT) ./o_ps_2d*/*$(OBJ_EXT) ./o_2d*/*.d ./o_ps_2d*/*.d ./o/*$(OBJ_EXT) ./o_ps/*$(OBJ_EXT) ./o/*.d ./o_ps/*.d ./o_d/*$(OBJ_EXT) ./o_ps_d/*$(OBJ_EXT) ./o_d/*.d ./o_ps_d/*.d $(LIB_DIR)/*DTFE$(SHARED_EXT) $(BIN_DIR)/lamina$(EXE_EXT) $(LAMINA_OBJ_DIR)/*$(OBJ_EXT) $(LAMINA_OBJ_DIR)/*.d $(BIN_DIR)/lamina-app$(EXE_EXT) $(APP_OBJ_DIR)/*$(OBJ_EXT) $(APP_OBJ_DIR)/*.d
 
 # ---- make check: a quick test of the built 3D pair, ./DTFE and ./PS-DTFE, with no simulation data. It builds nothing
 # (a plain 'make DTFE' could change the build mode and wipe a METAL=1 build). Runs tests/run_tests.py,

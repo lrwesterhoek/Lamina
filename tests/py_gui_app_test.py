@@ -91,7 +91,7 @@ done
 """
 
 def make_raw_chunks(folder: Path, n: int, chunks: int, per_chunk: int = 2048, h: float = 0.6774):
-    """TNG-like raw snapshot chunks (h-units, float64 coordinates) for merge_HDF5.py."""
+    """TNG-like raw snapshot chunks (h-units, float64 coordinates) for lamina merge."""
     import h5py
     import numpy as np
     folder.mkdir(parents=True)
@@ -357,7 +357,7 @@ def _slice_stack(qa, w, tmp, sim):
     cmd = w.cmd_view.toPlainText()
     check("the command is the stack tool's, one per ticked snapshot (exact, the grid, the stack's fields); the estimate "
           "gives the stack's size and the free disk",
-          cmd.count("python/tools/pointeval_stack.py") == 2 and "--snap 50" in cmd and "--snap 99" in cmd
+          cmd.count("/lamina stack ") == 2 and "--snap 50" in cmd and "--snap 99" in cmd
           and "--method exact --grid 16 --fields density streams caustic" in cmd
           and w.estimate.text().startswith("slice stack 16³") and "free" in w.estimate.text()
           and w.run_btn.isEnabled(), cmd + " | " + w.estimate.text())
@@ -390,8 +390,8 @@ def _slice_stack(qa, w, tmp, sim):
     w.stack_checks["velocity"].setChecked(False)
     w.stack_cols.setChecked(True)
     qa.processEvents()
-    check("the column copy: a step after the stack (stack_columns.py on its folder), counted in the estimate",
-          "python/tools/stack_columns.py" in w.cmd_view.toPlainText() and "column copy" in w.estimate.text()
+    check("the column copy: a step after the stack ('lamina columns' on its folder), counted in the estimate",
+          "/lamina columns " in w.cmd_view.toPlainText() and "column copy" in w.estimate.text()
           and [st.after for st in w.spec.steps()] == ["", "exact stack GUITEST-1-Dark 099"], w.cmd_view.toPlainText())
     w.run_btn.click()
     dt = wait_idle(w, 300)
@@ -401,6 +401,22 @@ def _slice_stack(qa, w, tmp, sim):
           and all((folder / f).is_file() for f in ("density.f32.cols", "streams.u16.cols", "caustic.u8.cols")),
           w.status.text() + " " + log[-400:])
     w.stack_cols.setChecked(False)
+    # Point values: the group's other choice (the words of Explore's zoom), a stack of its own folder
+    w.stack_method.set_value("point")
+    qa.processEvents()
+    pfolder = sim / "snapdir_099" / "pointeval_stack_z16x16"
+    check("Point values in the stack group: the grey line names pointeval_stack_z16x16, the command '--method point'",
+          w.spec.stack_method == "point" and "pointeval_stack_z16x16" in w.output_note.text()
+          and "--method point --grid 16 --fields density streams caustic" in w.cmd_view.toPlainText()
+          and w.run_btn.isEnabled(), w.output_note.text() + " | " + w.cmd_view.toPlainText())
+    w.run_btn.click()
+    dt = wait_idle(w, 300)
+    pdone = (pfolder / "done.u8").read_bytes() if (pfolder / "done.u8").is_file() else b""
+    check(f"... a real point stack from the Run button finishes ({dt:.0f} s): every slice marked done, the exact "
+          "stack beside it untouched", w.status.text() == "Finished" and pdone == b"\x01" * 16
+          and (folder / "done.u8").read_bytes() == b"\x01" * 16, w.status.text() + " " + w.log.toPlainText()[-400:])
+    w.stack_method.set_value("exact")
+    shutil.rmtree(pfolder, ignore_errors=True)
     w.tess_edit.setText("")
     w.tess_edit.editingFinished.emit()
     w.output_pair.set_value("grids")
@@ -1089,6 +1105,15 @@ def region_mean(x, r0, c0, r1, c1):
     rows = sorted((c0, c1))
     cols = sorted((n1 - 1 - r1, n1 - 1 - r0))
     return float(np.nanmean(plane[rows[0]:rows[1] + 1, cols[0]:cols[1] + 1]))
+
+
+def zoom_command(x, *args):
+    """x.exact_zoom_command, its temporary output folder (tempfile.mkdtemp(prefix=rs.ZOOM_DIR_PREFIX)) removed: these
+    checks only read the command, and a folder left behind piles up in $TMPDIR at every run."""
+    cmd, root, grid, edges = x.exact_zoom_command(*args)
+    if cmd is not None and Path(root).parent.name.startswith(rs.ZOOM_DIR_PREFIX):
+        shutil.rmtree(Path(root).parent, ignore_errors=True)
+    return cmd, root, grid, edges
 
 
 def wait_for(cond, limit):
@@ -1869,8 +1894,12 @@ def _explore(qa, w, tmp, sim, root):
     qa.processEvents()
     ok = wait_for(lambda: w.explore._plane is not None and not w.explore._busy, 30)
     x = w.explore
-    check("a custom snapshot has no void outlines, and says why", not w.explore.voids.isEnabled()
-          and "simulation snapshot" in w.explore.voids.toolTip(), w.explore.voids.toolTip())
+    if E.LAMINA_BIN.is_file():          # './lamina voids' takes any 3D output with a density, a custom snapshot's too
+        check("a custom snapshot's 3D output has void outlines too (./lamina voids)", w.explore.voids.isEnabled()
+              and w.explore.voids_applicable(w.explore.current) == "", w.explore.voids.toolTip())
+    else:                               # the Python helper: a simulation snapshot's grids only
+        check("a custom snapshot has no void outlines, and says why", not w.explore.voids.isEnabled()
+              and "simulation snapshot" in w.explore.voids.toolTip(), w.explore.voids.toolTip())
     check("Explore opens the demo output and draws a slice",
           ok and w.tabs.currentIndex() == A.EXPLORE and x.current is not None and str(x.current.root) == str(root)
           and w.right.currentWidget() is w.explore_view and w.explore_view.canvas._img is not None)
@@ -1905,10 +1934,14 @@ def _explore(qa, w, tmp, sim, root):
     x.voids.setChecked(True)
     ok = wait_for(lambda: x._void_proc is None and bool(x._void_cache), 180)
     res = next(iter(x._void_cache.values()), {})
-    check("... ticked: a helper process finds the snapshot's voids (the pipeline's catalogue, cached in the folder "
-          "given) while the window keeps running", ok and "error" not in res and res.get("n_grid") == 32
-          and res.get("snap") == 50 and any((tmp / "void cache").rglob("*_voids.npz")),
-          str(res.get("error", sorted(res)))[:300])
+    if E.LAMINA_BIN.is_file():      # lamina voids: the run's own catalogue beside the grids (VOIDS=1), else the cache's
+        stored = any((sim / "snapdir_050").glob("*.voids*.h5")) or any((tmp / "void cache").rglob("*.h5"))
+    else:                           # the pipeline's catalogue, in the cache folder given
+        stored = any((tmp / "void cache").rglob("*_voids.npz"))
+    check("... ticked: a helper process finds the snapshot's voids (its catalogue beside the grids or in the cache "
+          "folder given) while the window keeps running", ok and "error" not in res and res.get("n_grid") == 32
+          and res.get("snap") == 50 and stored,
+          str(res.get("error", sorted(res)))[:300] + f" {sorted(p.name for p in (sim / 'snapdir_050').glob('*voids*'))}")
     c = w.explore_view.canvas
     # something must be found AND drawn: 'the canvas holds what _void_circles gives' alone would pass with no void at
     # all ([] == []). The fixture (24^3 pancake, seed 42, 32^3 grid) has 38 distinct voids, and 14 or more of
@@ -1978,9 +2011,10 @@ def _explore(qa, w, tmp, sim, root):
           and str(x.current.root) == str(root) and x.sim_combo.currentData() == E.GROUP_CUSTOM)
     check("on Explore (no run panel) the Run menu offers no Run, Add to Queue or memory check",
           not w.run_action.isEnabled() and not w.queue_action.isEnabled() and not w.mem_action.isEnabled())
-    check("... while the Explore menu offers Save Image… and Start Query Server, like the buttons",
+    check("... while the Explore menu offers Save Image… and Build Tessellation, like the Source group's button",
           w.save_image_action.isEnabled() and w.server_action.isEnabled()
-          and w.server_action.text() == "Start Query Server" and x.server_btn.isEnabled())
+          and w.server_action.text() == "Build Tessellation" and x.server_btn.isEnabled()
+          and x.server_btn.text() == "Build tessellation", f"{w.server_action.text()!r} {x.server_btn.text()!r}")
     from PySide6.QtTest import QTest
     w.activateWindow()
     x.field.setFocus()
@@ -2049,13 +2083,15 @@ def _explore(qa, w, tmp, sim, root):
     check("a scalar field offers no vectors", not x.vectors.isEnabled() and w.explore_view.canvas.arrows is None)
     x.cache_edit.setText(str(tmp / "tess"))
     x._cache_user_set = True
-    w.server_action.trigger()                         # Explore > Start Query Server
-    check("... which starts it (the menu item then cancels the start)",
-          x._server_starting and w.server_action.text() == "Cancel Server Start")
+    w.server_action.trigger()                         # Explore > Build Tessellation
+    check("... which starts it (the menu item then cancels the load)",
+          x._server_starting and w.server_action.text() == "Cancel Tessellation Load")
     wait_for(lambda: not x._server_starting, 120)
-    check("the query server starts on the output's own snapshot", x._server_running, x.server_state.text())
-    check("... and the menu item now stops it", w.server_action.text() == "Stop Query Server"
-          and w.server_action.isEnabled())
+    check("the tessellation loads from the output's own snapshot; the Source line says so (never 'server')",
+          x._server_running and x.server_state.text().startswith("Tessellation: loaded (")
+          and "server" not in x.server_state.text().lower(), x.server_state.text())
+    check("... and the menu item now unloads it", w.server_action.text() == "Unload Tessellation"
+          and w.server_action.isEnabled() and x.server_btn.text() == "Unload")
     img = w.explore_view.canvas._img
     x._click(img.height() // 2, img.width() // 3)
     wait_for(lambda: w.explore_view.streams.rowCount() > 0 or "⚠" in w.explore_view.answer_title.text(), 30)
@@ -2069,12 +2105,27 @@ def _explore(qa, w, tmp, sim, root):
     w.explore_view.streams.setRowCount(0)
     w.explore_view.answer_title.setText("")
     x._click(img.height() // 2, img.width() // 3)
-    wait_for(lambda: "asking" not in w.explore_view.answer_title.text()
-             and (w.explore_view.streams.rowCount() > 0 or "⚠" in w.explore_view.answer_title.text()
-                  or "Start the query server" in w.explore_view.answer_title.text()), 30)
-    check("looking for outputs again keeps the slice and the running server's answers",
+    wait_for(lambda: "asking" not in w.explore_view.answer_title.text() and "Loading" not in
+             w.explore_view.answer_title.text() and (w.explore_view.streams.rowCount() > 0
+                                                      or "⚠" in w.explore_view.answer_title.text()
+                                                      or "Build tessellation" in w.explore_view.answer_title.text()), 60)
+    check("looking for outputs again keeps the slice and the loaded tessellation's answers",
           ok and x.index.value() == i_before and x._server_running and w.explore_view.streams.rowCount() >= 1
-          and "Start the query server" not in w.explore_view.answer_title.text(), w.explore_view.answer_title.text())
+          and "Build tessellation" not in w.explore_view.answer_title.text(), w.explore_view.answer_title.text())
+    # Unload: the memory back; the tessellation stays on disk (the folder set above), so the Source line says it is
+    # ready and a plain click loads it again by itself, then answers
+    w.server_action.trigger()
+    ok = wait_for(lambda: x.server_phase() == "stopped", 30)
+    check("Unload frees it; the Source line then says the tessellation is ready on disk and the button loads it",
+          ok and x.server_state.text().startswith("Tessellation: ready, ") and x.server_btn.text() == "Load"
+          and w.server_action.text() == "Load Tessellation", f"{x.server_state.text()!r} {x.server_btn.text()!r}")
+    w.explore_view.streams.setRowCount(0)
+    x._click(img.height() // 2, img.width() // 3)
+    loading = "Loading the tessellation" in w.explore_view.answer_title.text() and x._server_starting
+    ok = wait_for(lambda: w.explore_view.streams.rowCount() > 0 or "⚠" in w.explore_view.answer_title.text(), 120)
+    check("a click with nothing loaded loads the tessellation by itself, then lists the streams at that point",
+          loading and ok and x._server_running and w.explore_view.streams.rowCount() >= 1
+          and "stream" in w.explore_view.answer_title.text(), w.explore_view.answer_title.text())
     return x, s99, QTest
 
 
@@ -2941,9 +2992,9 @@ def _zoom_progress(w, tmp, x, img):
     finally:
         G.server_settings = real
     x._refresh_server_button()
-    check("a phase-space server without its ICs is held: the state line names the missing file and ICs…; once they "
-          "are there again the button comes back with 'not running'",
-          ps_out and held and x.server_btn.isEnabled() and x.server_state.text() == "not running",
+    check("a phase-space output without its ICs is held: the Source line names the missing file and ICs…; once they "
+          "are there again the button comes back with the tessellation's state",
+          ps_out and held and x.server_btn.isEnabled() and x.server_state.text().startswith("Tessellation: "),
           f"{why_held} {x.server_state.text()}")
     hand = tmp / "hand_ics.hdf5"
     hand.write_bytes(b"ics")
@@ -3031,7 +3082,7 @@ def _exact_zoom(w, tmp, x, img):
         shutil.rmtree(ez.parent)
     x.zoom_kind.set_value("exact")
     geo = x._geometry()
-    cmd, _r, grid_, edges = x.exact_zoom_command(x.current, geo[0], geo[1], geo[2], (geo[3][0], geo[4][0]), (geo[3][1], geo[4][1]), 64)
+    cmd, _r, grid_, edges = zoom_command(x, x.current, geo[0], geo[1], geo[2], (geo[3][0], geo[4][0]), (geo[3][1], geo[4][1]), 64)
     gi = cmd.index("--grid") if cmd and "--grid" in cmd else -1
     check("the exact zoom's command for a PERIODIC phase-space run: PS-DTFE on the whole periodic box, deposited "
           "into a window of a virtual grid (the run's cells along the slice axis), the exact deposit, no region cut",
@@ -3205,9 +3256,9 @@ def _exact_zoom_partitioned(qa, w, tmp, demo, root, cmd, x, sq):
         w.server_action.trigger()
         wait_for(lambda: x.server_phase() == "stopped", 30)
     w.server_action.trigger()
-    check("Explore > Start Query Server on a standard-DTFE output starts a build", x._server_starting, x.server_state.text())
+    check("Explore > Build Tessellation on a standard-DTFE output starts a build", x._server_starting, x.server_state.text())
     wait_for(lambda: not x._server_starting, 120)
-    check("the query server starts on a standard-DTFE output (no per-stream request to the standard binary)",
+    check("the tessellation loads on a standard-DTFE output (no per-stream request to the standard binary)",
           x._server_running, x.server_state.text())
     img = w.explore_view.canvas._img
     x.zoom_res.setValue(64)
@@ -3222,7 +3273,7 @@ def _exact_zoom_partitioned(qa, w, tmp, demo, root, cmd, x, sq):
     wait_for(lambda: not x._busy and x._req["field"] == "density", 30)
     x.zoom_kind.set_value("exact")
     geo = x._geometry()
-    cmd, root_, grid_, _e = x.exact_zoom_command(x.current, geo[0], geo[1], geo[2], (geo[3][0], geo[4][0]), (geo[3][1], geo[4][1]), 48)
+    cmd, root_, grid_, _e = zoom_command(x, x.current, geo[0], geo[1], geo[2], (geo[3][0], geo[4][0]), (geo[3][1], geo[4][1]), 48)
     check("the exact zoom's command: the standard binary on the region, one slice cell thick, the exact average, "
           "padded by the query server's 15 spacings, named (the standard binary's own default too; an older binary's 5 "
           "is too thin at the region's faces)",
@@ -3266,7 +3317,7 @@ def _exact_zoom_partitioned(qa, w, tmp, demo, root, cmd, x, sq):
     ok = wait_for(lambda: w.explore._plane is not None and not w.explore._busy and x.current is not None
                   and str(x.current.root) == str(nroot), 30)
     geo = x._geometry()
-    cmd, _r, _g, _e = x.exact_zoom_command(x.current, geo[0], geo[1], geo[2], (geo[3][0], geo[4][0]), (geo[3][1], geo[4][1]), 64)
+    cmd, _r, _g, _e = zoom_command(x, x.current, geo[0], geo[1], geo[2], (geo[3][0], geo[4][0]), (geo[3][1], geo[4][1]), 64)
     check("the exact zoom's command for a non-periodic phase-space run: PS-DTFE on the whole cloud, a window, the exact deposit",
           ok and cmd is not None and cmd[0].endswith("PS-DTFE") and "--grid-window" in cmd and "--exact" in cmd
           and "--periodic" not in cmd and "--box" not in cmd, str(cmd))
@@ -3295,12 +3346,13 @@ def _exact_zoom_partitioned(qa, w, tmp, demo, root, cmd, x, sq):
     wait_for(lambda: not x._busy and x.current is not None and str(x.current.root) == str(root), 30)
     w.tabs.setCurrentIndex(A.GRIDS)
     qa.processEvents()
-    check("off the Explore tab: no Save Image, but the running server can still be stopped",
+    check("off the Explore tab: no Save Image, but the loaded tessellation can still be unloaded",
           not w.save_image_action.isEnabled() and w.server_action.isEnabled())
-    w.server_action.trigger()                         # Explore > Stop Query Server, from the Grids tab
+    w.server_action.trigger()                         # Explore > Unload Tessellation, from the Grids tab
     qa.processEvents()
-    check("... which stops it", not x._server_running and w.server_action.text() == "Start Query Server"
-          and not w.server_action.isEnabled())
+    check("... which unloads it", not x._server_running
+          and w.server_action.text() in ("Build Tessellation", "Load Tessellation") and not w.server_action.isEnabled(),
+          w.server_action.text())
     opened = []
     x._open_other = lambda: opened.append(w.tabs.currentIndex())    # (not the real, modal file dialog)
     w.open_output_action.trigger()
@@ -3677,7 +3729,7 @@ def two_d_gui(qa, w, tmp):
     wait_for(lambda: not x.is_zoomed() and not x._busy, 30)
     x.zoom_kind.set_value("exact")
     geo = x._geometry()
-    cmd, _r, grid_, _e = x.exact_zoom_command(o, geo[0], geo[1], geo[2], (geo[3][0], geo[4][0]),
+    cmd, _r, grid_, _e = zoom_command(x, o, geo[0], geo[1], geo[2], (geo[3][0], geo[4][0]),
                                              (geo[3][1], geo[4][1]), 64)
     wi = cmd.index("--grid-window") if cmd and "--grid-window" in cmd else -1
     gi = cmd.index("--grid") if cmd and "--grid" in cmd else -1
@@ -3711,7 +3763,7 @@ def two_d_gui(qa, w, tmp):
     check("a standard DTFE-2d run opens in Explore as a 48² plane", ok and x.current.dim == 2
           and x._plane.shape == (48, 48), w.status.text())
     geo = x._geometry()
-    cmd, _r, grid_, _e = x.exact_zoom_command(x.current, geo[0], geo[1], geo[2], (geo[3][0], geo[4][0]),
+    cmd, _r, grid_, _e = zoom_command(x, x.current, geo[0], geo[1], geo[2], (geo[3][0], geo[4][0]),
                                              (geo[3][1], geo[4][1]), 64)
     ri = cmd.index("--region-mpc") if cmd and "--region-mpc" in cmd else -1
     check("... its exact zoom: DTFE-2d on a 4-number region, a 64 x 64 grid, the exact average",

@@ -4,6 +4,7 @@
 #pragma once
 #include <algorithm>
 #include <cmath>
+#include <type_traits>
 #include <vector>
 
 #include "grid.h"
@@ -32,10 +33,16 @@ inline std::vector<double> gaussian_weights(double sigma, double truncate = 4.0)
     return w;
 }
 
-// Whether scipy's symmetric correlation loop was compiled with a fused multiply-add on this platform (macOS arm64
-// wheels: see tests); set once before smoothing.
+// Whether scipy's symmetric correlation loop was compiled with a fused multiply-add on this platform: the macOS arm64
+// wheels are (clang contracts acc + pair * w there; measured with scipy 1.17 on an M1: the fused steps match its
+// float64 smoothing in every value, the plain ones differ by up to 3 ulp), the x86-64 Linux ones are not. Set once
+// before smoothing to change it.
 inline bool& scipy_fma() {
+#if defined(__APPLE__) && (defined(__aarch64__) || defined(__arm64__))
+    static bool f = true;
+#else
     static bool f = false;
+#endif
     return f;
 }
 
@@ -53,8 +60,47 @@ inline double corr_sym(const double* x, int64_t stride, const double* w, int64_t
     return acc;
 }
 
-// Filter every line of 'g' along 'axis' in place. The lines are taken in bundles along the fastest axis, so a strided
-// pass reads whole rows; each output value is the same arithmetic as scipy's.
+// corr_sym for 'len' outputs at once, each a row of 'lane' values ('lane' 1: the outputs of one line): y[i] from the
+// rows x[i - s1 .. i + s1] (row stride 'lane'). Every value takes corr_sym's steps in corr_sym's order; the loops only
+// run over many values side by side, so the sums are the same to the last bit.
+template <bool FMA>
+inline void corr_sym_rows(const double* x, int64_t lane, int64_t len, const double* w, int64_t s1, double* y) {
+    const double w0 = w[s1];
+    if (lane == 1) {
+        for (int64_t i = 0; i < len; i++) y[i] = x[i] * w0;
+        for (int64_t j = s1; j >= 1; j--) {
+            const double wj = w[s1 - j];
+            const double* lo = x - j;
+            const double* hi = x + j;
+            for (int64_t i = 0; i < len; i++) {
+                const double pair = lo[i] + hi[i];
+                if constexpr (FMA) y[i] = std::fma(pair, wj, y[i]);
+                else y[i] = y[i] + pair * wj;
+            }
+        }
+        return;
+    }
+    for (int64_t i = 0; i < len; i++) {
+        const double* c = x + i * lane;
+        double* out = y + i * lane;
+        for (int64_t k = 0; k < lane; k++) out[k] = c[k] * w0;
+        for (int64_t j = s1; j >= 1; j--) {
+            const double wj = w[s1 - j];
+            const double* lo = c - j * lane;
+            const double* hi = c + j * lane;
+            for (int64_t k = 0; k < lane; k++) {
+                const double pair = lo[k] + hi[k];
+                if constexpr (FMA) out[k] = std::fma(pair, wj, out[k]);
+                else out[k] = out[k] + pair * wj;
+            }
+        }
+    }
+}
+
+// Filter every line of 'g' along 'axis' in place. op(x, lane, len, y) fills y[i * lane + k] (i < len, k < lane) from
+// x, where x[i * lane + k] is position i of line k and positions -ext_lo .. len + ext_hi - 1 are readable (the edge
+// extension). Along the fastest axis each line is its own bundle (lane 1); along a slower axis a bundle is all the
+// lines through one row of the fastest axis, so a pass reads whole rows.
 template <class T, class Op>
 void along_axis(Grid<T>& g, int axis, int64_t ext_lo, int64_t ext_hi, Edge edge, Op op) {
     const int64_t n0 = g.n0, n1 = g.n1, n2 = g.n2;
@@ -68,7 +114,7 @@ void along_axis(Grid<T>& g, int axis, int64_t ext_lo, int64_t ext_hi, Edge edge,
             for (int64_t r = 0; r < n0 * n1; r++) {
                 T* line = &g.v[size_t(r * n2)];
                 for (int64_t i = -ext_lo; i < len + ext_hi; i++) buf[size_t(i + ext_lo)] = double(line[extend_index(i, len, edge)]);
-                op(buf.data() + ext_lo, 1, len, out.data(), 1);
+                op(buf.data() + ext_lo, int64_t(1), len, out.data());
                 for (int64_t i = 0; i < len; i++) line[i] = T(out[size_t(i)]);
             }
         }
@@ -91,7 +137,7 @@ void along_axis(Grid<T>& g, int axis, int64_t ext_lo, int64_t ext_hi, Edge edge,
                 double* b = &buf[size_t((i + ext_lo) * lane)];
                 for (int64_t k = 0; k < lane; k++) b[k] = double(row[k]);
             }
-            for (int64_t k = 0; k < lane; k++) op(buf.data() + ext_lo * lane + k, lane, len, out.data() + k, lane);
+            op(buf.data() + ext_lo * lane, lane, len, out.data());
             for (int64_t i = 0; i < len; i++) {
                 T* row = at(i);
                 const double* b = &out[size_t(i * lane)];
@@ -112,43 +158,65 @@ void gaussian_filter(Grid<T>& g, double sigma, Edge edge) {
     const bool fma = scipy_fma();
     for (int axis = 0; axis < g.dim; axis++) {
         if (g.extent(axis) < 1) continue;
-        detail::along_axis(g, axis, s1, s1, edge,
-                           [&](const double* x, int64_t sx, int64_t len, double* y, int64_t sy) {
-                               if (fma)
-                                   for (int64_t i = 0; i < len; i++) y[i * sy] = detail::corr_sym<true>(x + i * sx, sx, w.data(), s1);
-                               else
-                                   for (int64_t i = 0; i < len; i++) y[i * sy] = detail::corr_sym<false>(x + i * sx, sx, w.data(), s1);
-                           });
+        detail::along_axis(g, axis, s1, s1, edge, [&](const double* x, int64_t lane, int64_t len, double* y) {
+            if (fma) detail::corr_sym_rows<true>(x, lane, len, w.data(), s1, y);
+            else detail::corr_sym_rows<false>(x, lane, len, w.data(), s1, y);
+        });
     }
 }
 
-// The minimum (or maximum) over a box of 'size' cells a side, in place: separable 1D passes (van Herk / Gil-Werman).
+// The minimum (or maximum) over a box of 'size' cells a side, in place: separable 1D passes (van Herk / Gil-Werman),
+// the lines of a bundle side by side.
 template <class T>
 void box_extremum_filter(Grid<T>& g, int size, Edge edge, bool maximum = false) {
     if (size <= 1) return;
     const int64_t lo = size / 2, hi = size - 1 - lo;
-    for (int axis = 0; axis < g.dim; axis++) {
-        detail::along_axis(g, axis, lo, hi, edge, [&](const double* x, int64_t sx, int64_t len, double* y, int64_t sy) {
-            // window of output i: x[i - lo .. i + hi]
-            const int64_t total = len + lo + hi;
-            thread_local std::vector<double> pre, suf;
-            pre.resize(static_cast<size_t>(total));
-            suf.resize(static_cast<size_t>(total));
-            const double* base = x - lo * sx;
-            auto better = [maximum](double a, double b) { return maximum ? (a > b ? a : b) : (a < b ? a : b); };
-            for (int64_t s = 0; s < total; s += size) {
-                int64_t e = std::min(total, s + size);
-                pre[size_t(s)] = base[s * sx];
-                for (int64_t t = s + 1; t < e; t++) pre[size_t(t)] = better(pre[size_t(t - 1)], base[t * sx]);
-                suf[size_t(e - 1)] = base[(e - 1) * sx];
-                for (int64_t t = e - 2; t >= s; t--) suf[size_t(t)] = better(suf[size_t(t + 1)], base[t * sx]);
-            }
-            for (int64_t i = 0; i < len; i++) {
-                int64_t a = i, b = i + size - 1;   // window in 'base' indices
-                y[i * sy] = (b < total) ? better(suf[size_t(a)], pre[size_t(b)]) : suf[size_t(a)];
-            }
-        });
-    }
+    auto pass = [&](auto max_tag) {
+        constexpr bool kMax = decltype(max_tag)::value;
+        auto better = [](double a, double b) { return kMax ? (a > b ? a : b) : (a < b ? a : b); };
+        for (int axis = 0; axis < g.dim; axis++) {
+            detail::along_axis(g, axis, lo, hi, edge, [&](const double* x, int64_t lane, int64_t len, double* y) {
+                // window of output i: x[i - lo .. i + hi]; prefix and suffix extrema over blocks of 'size'
+                const int64_t total = len + lo + hi;
+                thread_local std::vector<double> pre, suf;
+                pre.resize(static_cast<size_t>(total * lane));
+                suf.resize(static_cast<size_t>(total * lane));
+                const double* base = x - lo * lane;
+                for (int64_t s = 0; s < total; s += size) {
+                    const int64_t e = std::min(total, s + size);
+                    double* p = &pre[size_t(s * lane)];
+                    for (int64_t k = 0; k < lane; k++) p[k] = base[s * lane + k];
+                    for (int64_t t = s + 1; t < e; t++) {
+                        const double* prev = &pre[size_t((t - 1) * lane)];
+                        const double* b = base + t * lane;
+                        double* cur = &pre[size_t(t * lane)];
+                        for (int64_t k = 0; k < lane; k++) cur[k] = better(prev[k], b[k]);
+                    }
+                    double* q = &suf[size_t((e - 1) * lane)];
+                    for (int64_t k = 0; k < lane; k++) q[k] = base[(e - 1) * lane + k];
+                    for (int64_t t = e - 2; t >= s; t--) {
+                        const double* next = &suf[size_t((t + 1) * lane)];
+                        const double* b = base + t * lane;
+                        double* cur = &suf[size_t(t * lane)];
+                        for (int64_t k = 0; k < lane; k++) cur[k] = better(next[k], b[k]);
+                    }
+                }
+                for (int64_t i = 0; i < len; i++) {
+                    const int64_t a = i, b = i + size - 1;   // window in 'base' indices
+                    const double* sa = &suf[size_t(a * lane)];
+                    double* out = y + i * lane;
+                    if (b < total) {
+                        const double* pb = &pre[size_t(b * lane)];
+                        for (int64_t k = 0; k < lane; k++) out[k] = better(sa[k], pb[k]);
+                    } else {
+                        for (int64_t k = 0; k < lane; k++) out[k] = sa[k];
+                    }
+                }
+            });
+        }
+    };
+    if (maximum) pass(std::true_type{});
+    else pass(std::false_type{});
 }
 
 }  // namespace lamina

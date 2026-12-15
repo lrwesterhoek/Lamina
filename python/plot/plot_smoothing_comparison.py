@@ -6,13 +6,13 @@ from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 
-from dtfelib import fields as dtfe
 from dtfelib.figures import save_figure
+from dtfelib import theory
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import pipeline
-from dtfelib import FieldSet
-from dtfelib.cli import make_parser, snapdir_path
+from dtfelib import lamina
+from dtfelib.cli import make_parser
 
 style.apply()
 
@@ -41,7 +41,8 @@ def catalog_statistics(cat):
         'mean_ca': float(np.mean(ax[valid_ax, 1])) if valid_ax.any() else np.nan,
         'mean_e': float(np.mean(e)) if e.size else np.nan,
         'mean_p': float(np.mean(p)) if p.size else np.nan,
-        'prolate_frac': float(100 * np.sum(p > 0.05) / len(p)) if p.size else np.nan,
+        'prolate_frac': theory.shape_fractions(p)[0],
+        'prolate_frac_T': theory.triaxiality_fractions(ax[valid_ax, 0], ax[valid_ax, 1])[0],
     }
 
 
@@ -50,15 +51,10 @@ def catalog_for(snapshot, sigma, args):
     if sigma == config.SMOOTHING_SIGMA_CELLS:
         prod = pipeline.products(snapshot, sim=args.sim, method=args.method, prefix=args.prefix,
                                  data_root=args.data_root)
-        return prod.voids(), prod.fs
-
-    fs = FieldSet(snapdir_path(args.sim, snapshot, args.data_root),   # flat or per-family layout
-                  method=args.method, prefix=args.prefix)
-    density = fs.density(units='mean')
-    delta_s = dtfe.smooth_field(dtfe.calculate_density_contrast(density),
-                                sigma=sigma)
-    hessian = pipeline.hessian_from_field(delta_s)
-    return pipeline.build_void_catalog(delta_s, hessian), fs
+        return lamina.voids_of(prod), prod.fs
+    prod = pipeline.products(snapshot, sim=args.sim, method=args.method, prefix=args.prefix,
+                             data_root=args.data_root)
+    return lamina.voids_of(prod, sigma_cells=sigma), prod.fs
 
 
 def plot_statistic(rows, redshifts, snapshots, cell_mpc, key, ylabel, fname):
@@ -137,12 +133,14 @@ def main():
     plot_statistic(rows, redshifts, snapshots, cell_mpc, 'mean_p',
                    r'Mean prolateness $\langle p \rangle$', 'smoothing_mean_p.png')
     plot_statistic(rows, redshifts, snapshots, cell_mpc, 'prolate_frac',
-                   'Prolate fraction ($p > 0.05$) [%]', 'smoothing_prolate_fraction.png')
+                   f'Prolate fraction ($p < -{theory.PROLATE_CUT}$) [%]', 'smoothing_prolate_fraction.png')
+    plot_statistic(rows, redshifts, snapshots, cell_mpc, 'prolate_frac_T',
+                   'Prolate fraction (axes $T > 2/3$) [%]', 'smoothing_prolate_fraction_T.png')
     plot_statistic(rows, redshifts, snapshots, cell_mpc, 'mean_ca',
                    r'Mean axis ratio $\langle c/a \rangle$', 'smoothing_mean_ca.png')
 
     lines = [f"{'z':>7} {'snap':>5} {'sigma':>6} {'N_voids':>8} "
-             f"{'<c/a>':>7} {'<e>':>7} {'<p>':>7} {'prolate%':>9}"]
+             f"{'<c/a>':>7} {'<e>':>7} {'<p>':>7} {'prolate%':>9} {'T-prol%':>8}"]
     lines.append('-' * len(lines[0]))
     for snap in snapshots:
         z = redshifts.get(snap)
@@ -152,7 +150,7 @@ def main():
                 continue
             lines.append(f"{z:7.2f} {snap:>5} {sigma:6g} {r['n_voids']:8d} "
                          f"{r['mean_ca']:7.3f} {r['mean_e']:7.3f} "
-                         f"{r['mean_p']:7.3f} {r['prolate_frac']:9.1f}")
+                         f"{r['mean_p']:7.3f} {r['prolate_frac']:9.1f} {r['prolate_frac_T']:8.1f}")
     table = Path(OUTPUT_DIR) / 'smoothing_comparison.txt'
     table.write_text('\n'.join(lines) + '\n')
     print(f"\nTable written: {table}")

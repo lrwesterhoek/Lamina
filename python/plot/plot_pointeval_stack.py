@@ -1,4 +1,4 @@
-"""Render a STACK (python/tools/pointeval_stack.py, point or exact): one slice, the plane through the stack across the
+"""Render a STACK ('lamina stack', point or exact): one slice, the plane through the stack across the
 slices, a thick-slab mean of a range of slices, or a movie that flies through every slice. Styled like the
 '--sample-points' maps (dtfelib.pointeval: the same colour maps and ranges), at the stack's native resolution.
 

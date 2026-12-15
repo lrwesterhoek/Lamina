@@ -297,6 +297,27 @@ def delta_contour_levels(field_slice: _np.ndarray, norm, num_contours: int = 20)
     return _np.unique(_np.asarray(levels))
 
 
+def sample_hdr_levels(density_at_samples, fractions) -> _np.ndarray:
+    """The levels of a density estimate (a KDE) whose contours enclose 'fractions' of the samples it was built from:
+    level f is the value that a fraction f of the samples lies above (a highest-density region; independent of the
+    plotted window). density_at_samples: the estimate at each sample. In the order given: fractions largest first
+    give increasing levels, as contour wants them."""
+    v = _np.asarray(density_at_samples, dtype=_np.float64)
+    v = v[_np.isfinite(v)]
+    return _np.array([_np.quantile(v, 1.0 - float(f)) for f in fractions]) if v.size else _np.full(len(fractions), _np.nan)
+
+
+def grid_hdr_levels(pdf, fractions) -> _np.ndarray:
+    """The levels of a pdf on a regular grid whose upper sets hold 'fractions' of its mass (highest-density
+    regions), in the order given (fractions largest first: increasing levels)."""
+    z = _np.sort(_np.ravel(_np.asarray(pdf, dtype=_np.float64)))[::-1]
+    z = z[_np.isfinite(z)]
+    if not z.size or not z.sum() > 0:
+        return _np.full(len(fractions), _np.nan)
+    mass = _np.cumsum(z) / z.sum()
+    return _np.array([z[min(int(_np.searchsorted(mass, float(f))), z.size - 1)] for f in fractions])
+
+
 def save_figure(fig, path: str | Path, dpi: float | None = None, **kwargs) -> None:
     """Save a figure to 'path' (its folder made first) at 'dpi' -- None: config.DPI, read at call time -- with every
     other keyword passed on to fig.savefig. Every figure script saves through here."""

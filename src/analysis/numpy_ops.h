@@ -2,6 +2,7 @@
 // Python pipeline's: numpy's pairwise sum, Python's round(x, ndigits), numpy's float modulo.
 #pragma once
 #include <cmath>
+#include <string>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -33,9 +34,14 @@ S pairwise_sum(const T* a, int64_t n, int64_t stride = 1) {
 
 // Python's round(x, ndigits): the correctly rounded decimal, ties to even (as printf rounds the exact binary value).
 inline double py_round(double x, int ndigits) {
-    char buf[64];
-    std::snprintf(buf, sizeof buf, "%.*f", ndigits, x);
-    return std::strtod(buf, nullptr);
+    if (!std::isfinite(x)) return x;
+    if (ndigits > 340) return x;                       // finer than any double: unchanged (as Python's round)
+    char small[64];
+    const int need = std::snprintf(small, sizeof small, "%.*f", ndigits, x);
+    if (need < int(sizeof small)) return std::strtod(small, nullptr);
+    std::string big(size_t(need) + 1, '\0');         // a tiny value at many digits, or a huge one
+    std::snprintf(big.data(), big.size(), "%.*f", ndigits, x);
+    return std::strtod(big.c_str(), nullptr);
 }
 
 // Python's round(x) to an integer: ties to even.

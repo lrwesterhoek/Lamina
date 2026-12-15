@@ -757,7 +757,7 @@ class OutputSet:
         return "mean" if gradient == "mean-field" and not self.mean_field_reason() else "stream"
 
     def mean_field_file(self, name: str) -> FieldFile | None:
-        """The mean-field grid of 'name' written for this whole output (python/tools/mean_field_grids.py), which a map
+        """The mean-field grid of 'name' written for this whole output ('lamina meanfield'), which a map
         of the mean field computed from the velocity reads instead of computing its planes: while its stamp vouches
         for it (dtfelib.io.mean_field_files: the velocity grid as it is now, this box) and its size is this grid's."""
         vel = self.files.get("velocity")
@@ -929,7 +929,7 @@ class OutputSet:
 
 
 # ---------------------------------------------------------------------- the coarse copies
-# A 3D output's grids block-averaged to 512^3 and 256^3 (python/tools/coarse_grids.py; dtfelib.io.coarse_files vouches
+# A 3D output's grids block-averaged to 512^3 and 256^3 ('lamina coarse'; dtfelib.io.coarse_files vouches
 # for each copy while its full grid is unchanged): Explore draws a z-plane from one at once while the full plane's read
 # -- a pass over the whole file -- is still going (preview_output), and the 3D view averages one instead of the whole
 # grid where that gives the same cells (volume3d.average_window).
@@ -2394,6 +2394,86 @@ def cached_partition_sets(cache_dir, snapshot, lagrangian=None, periodic: bool |
     return sets
 
 
+_FLAT_MAGIC = b"DTFEFLAT"
+_FLAT_FORMAT = 1            # ps_flat_mesh.h FORMAT
+
+
+def _read_flat_descriptor(f) -> str | None:
+    """A flat mesh's descriptor (ps_flat_mesh.h: MAGIC, uint32 FORMAT, uint32 length, the cache descriptor), or None."""
+    import struct
+    if f.read(8) != _FLAT_MAGIC:
+        return None
+    raw = f.read(8)
+    if len(raw) != 8:
+        return None
+    fmt, n = struct.unpack("<II", raw)
+    if fmt != _FLAT_FORMAT or not 0 < n < (1 << 20):
+        return None
+    return f.read(n).decode("utf-8", errors="replace")
+
+
+def tessellation_state(cache_dir, snapshot, lagrangian=None, periodic: bool | None = None,
+                       phase_space: bool = True) -> dict:
+    """What a cache folder holds of this snapshot's tessellation, read without the binary: {'split': the partition
+    triple (a pair in 2D), or None for one whole tessellation; 'parts': the partitions of that split (0: nothing of it
+    there); 'built': partitions with a cached tessellation or a flat mesh; 'flat': partitions with a flat mesh;
+    'bytes': the disk all of it takes; 'complete': every partition built; 'ready': loads without building anything
+    (every partition of a phase-space split has its flat mesh; a standard split, which has none, every tessellation;
+    or one whole tessellation is cached)}. Of several splits, the most complete one (the binary's
+    tuner reuses a cached split too). A flat mesh is '<partition's tessellation>.flat' and carries the same descriptor,
+    so it counts even when its tessellation was removed."""
+    none = {"split": None, "parts": 0, "built": 0, "flat": 0, "bytes": 0, "complete": False, "ready": False}
+    d = Path(cache_dir).expanduser() if cache_dir else None
+    if d is None or not d.is_dir() or not snapshot:
+        return none
+    want_input = f"{_canonical(snapshot)} {_file_stamp(snapshot)}"
+    by_split: dict = {}         # split (or None) -> {descriptor: {'tess': bytes, 'flat': bytes}}
+    for path in sorted(d.glob("tess_*.tess")) + sorted(d.glob("tess_*.tess.flat")):
+        flat = path.suffix == ".flat"
+        try:
+            with open(path, "rb") as f:
+                if flat:
+                    desc = _read_flat_descriptor(f)
+                else:
+                    desc = _read_descriptor(f, _TESS_MAGIC)
+                    if desc and f.read(8) != b"DTFECHK1":
+                        desc = None
+            size = path.stat().st_size
+        except OSError:
+            continue
+        if not desc:
+            continue
+        fl = _descriptor_fields(desc)
+        if fl.get("format") != _TESS_FORMAT or fl.get("input") != want_input:
+            continue
+        if lagrangian and not fl.get("lagrange", "").startswith(f"{_canonical(lagrangian)} "):
+            continue
+        if periodic is not None and (fl.get("periodic", "1").strip() == "1") != bool(periodic):
+            continue
+        try:
+            on, triple = fl.get("partition", "0 ").split(" ", 1)
+            nums = tuple(int(v) for v in triple.split(" ")[0].strip(",").split(",") if v)
+        except ValueError:
+            continue
+        key = nums if on == "1" and len(nums) in (2, 3) else None
+        if on == "1" and key is None:
+            continue
+        rec = by_split.setdefault(key, {}).setdefault(desc, {"tess": 0, "flat": 0})
+        rec["flat" if flat else "tess"] += size
+    best = None
+    for split, parts in by_split.items():
+        n = int(np.prod(split)) if split else 1
+        built = min(n, len(parts))
+        flat = min(n, sum(1 for r in parts.values() if r["flat"]))
+        st = {"split": split, "parts": n, "built": built, "flat": flat,
+              "bytes": sum(r["tess"] + r["flat"] for r in parts.values()), "complete": built == n,
+              "ready": built == n and (split is None or not phase_space or flat == n)}
+        rank = (st["ready"], st["complete"], built / n, split is not None)
+        if best is None or rank > best[0]:
+            best = (rank, st)
+    return best[1] if best else none
+
+
 def globals_recorded(cache_dir, snapshot, lagrangian=None) -> bool:
     """Is this snapshot's particle-derived globals record (ps_globals_record.h) in the cache? A window
     run whose needed partitions are all cached then never reads the snapshot. Matched on the record's
@@ -2451,8 +2531,8 @@ def occupancy_touches(occ_bits, region, periodic: bool, window) -> bool:
 
 
 def find_pts_planes(o) -> list[tuple[str, Path]]:
-    """The point-evaluated hi-res slices of an output: '<root>.pts_den' and every plane sidecar (tools/
-    make_image_plane.py, in the simulation's folder or beside the output) whose geometry matches the
+    """The point-evaluated hi-res slices of an output: '<root>.pts_den' and every plane sidecar ('lamina
+    plane', in the simulation's folder or beside the output) whose geometry matches the
     file's size -- (label, sidecar)."""
     den = Path(str(o.root) + ".pts_den")
     if not den.is_file():

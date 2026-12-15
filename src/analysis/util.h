@@ -1,0 +1,97 @@
+// Small pieces every lamina subcommand shares: file stamps, sidecars written as Python's json module writes them,
+// flushing a file to the disk itself before a marker says it is there, sizes and durations in words, the snapshot
+// header, and the memory and disk that are free.
+#pragma once
+#include <cstdint>
+#include <cstdio>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <string_view>
+
+#include <boost/json.hpp>
+
+namespace lamina {
+
+namespace json = boost::json;
+
+// (size, mtime in ns) of a file; size -1 when it cannot be read.
+struct FileStamp {
+    int64_t size = -1, mtime_ns = 0;
+    bool ok() const { return size >= 0; }
+    bool operator==(const FileStamp& o) const { return size == o.size && mtime_ns == o.mtime_ns; }
+};
+FileStamp file_stamp(const std::string& path);
+// The C++ fileStamp of the programs' caches: '<size>:<mtime seconds>', 'missing' when there is no file.
+std::string cache_file_stamp(const std::string& path);
+// realpath, as the programs' canonical_path.h; the path as given when it cannot be resolved.
+std::string canonical_path(const std::string& path);
+// Set a file's access and modification times (ns).
+bool set_file_times(const std::string& path, int64_t atime_ns, int64_t mtime_ns);
+int64_t file_atime_ns(const std::string& path);
+
+// JSON as Python's json.dumps writes it (ensure_ascii, repr floats, 'indent' spaces; indent < 0: one line with
+// ', ' and ': ' separators), and a reader that gives nullopt for a file that is missing or not JSON.
+std::string py_float_repr(double v);
+std::string py_json_dumps(const json::value& v, int indent = -1);
+std::optional<json::value> read_json_file(const std::string& path);
+// boost::json::parse as Python's json.loads reads: every number to the nearest double (boost's default parser may
+// land an ulp off) and NaN / Infinity accepted
+json::parse_options py_json_options();
+json::value parse_json(std::string_view text);                           // throws as json::parse
+json::value parse_json(std::string_view text, boost::system::error_code& ec);
+// Write 'text' to 'path' through '<path>.<tmp_suffix>' and a rename (the old file stays until the new one is whole).
+void write_text_atomic(const std::string& path, const std::string& text, const std::string& tmp_suffix = "partial");
+void write_text(const std::string& path, const std::string& text);
+std::string read_text(const std::string& path);           // '' when it cannot be read
+// A number of a JSON value (int or double); throws when it is neither.
+double json_num(const json::value& v);
+int64_t json_int(const json::value& v);
+std::string json_str(const json::value& v);
+
+// The bytes written so far on the disk itself (F_FULLFSYNC on macOS, else fsync).
+void full_flush(int fd);
+void full_flush(FILE* f);
+void full_flush_path(const std::string& path);           // a file or a folder, opened read-only
+
+// 12.3 GB, 1 h 05 min / 3 min 07 s / 12 s
+std::string gb_text(double bytes);
+std::string duration_text(double seconds);
+std::string fmt_g(double v, int digits = 6);             // printf %.<digits>g
+std::string now_text();                                  // 2026-12-15 01:02:03 (local)
+
+double available_memory_bytes();                         // what the other programs leave free now (0: unknown)
+double physical_memory_bytes();
+double disk_free_bytes(const std::string& path);         // free bytes of the file system holding 'path'
+
+// HDF5: an attribute of a group of a file (all its values as double; nullopt when absent or unreadable), without
+// HDF5's error printing.
+std::optional<std::vector<double>> h5_attr(const std::string& file, const std::string& group, const std::string& name);
+bool h5_attr_exists(const std::string& file, const std::string& group, const std::string& name);
+// Silence HDF5's automatic error stack printing for the life of the object.
+struct H5Quiet {
+    H5Quiet();
+    ~H5Quiet();
+    void* fn_ = nullptr;
+    void* data_ = nullptr;
+};
+
+// A path as Python's str(pathlib.Path(p)) writes it: repeated '/' and '.' parts dropped, no trailing '/', '.' for ''.
+std::string py_path(const std::string& p);
+
+bool ends_with(const std::string& s, const std::string& tail);
+bool starts_with(const std::string& s, const std::string& head);
+
+// LAMINA_TIMING=1: each mark() prints the seconds since the last mark to stderr ("timing <what> <s>")
+class StageClock {
+public:
+    StageClock();
+    void mark(const char* what);
+
+private:
+    bool on_;
+    double last_;
+};
+
+}  // namespace lamina

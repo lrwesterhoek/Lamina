@@ -211,10 +211,12 @@ def t_script_synthetic():
         names = sorted(q.name for q in out.iterdir())
         assert names == ["per_snapshot", "profile_evolution.npz", "profile_evolution.png", "profile_fits.json",
                          "profile_fits.png", "profile_fits.txt"], names
-        assert sorted(q.name for q in (out / "per_snapshot").iterdir()) == ["profiles_050.npz", "profiles_099.npz"]
-        with np.load(out / "per_snapshot" / "profiles_099.npz") as f:
-            c = {k: f[k] for k in f.files}
-        assert c["density"].shape[0] == len(c["r_mpc"]) >= 4 and c["single_interior"].shape == (len(c["r_mpc"]), 2), \
+        assert sorted(q.name for q in (out / "per_snapshot").iterdir()) == ["profiles_050.h5", "profiles_099.h5"], \
+            sorted(q.name for q in (out / "per_snapshot").iterdir())
+        from dtfelib import lamina as _lam
+        c = _lam.read_table(out / "per_snapshot" / "profiles_099.h5")
+        c["single_box"] = c["@single_box"]
+        assert c["profile_density"].shape[0] == len(c["r_mpc"]) >= 4 and c["single_interior"].shape == (len(c["r_mpc"]), 2), \
             {k: np.shape(v) for k, v in c.items()}
         # the box fraction: everything but the multi-stream sphere and the hidden-bit shell
         n = 64
@@ -262,15 +264,16 @@ def t_script_synthetic():
                         assert not e.code, e.code
         finally:
             sys.argv = argv0
-        with np.load(root / "pvp" / "void_profiles_ps_resolved_edges0-4-30_z0.00.npz") as f:    # --edges: tagged
-            assert f["hsw_params"].shape == (2, 4) and f["hsw_errors"].shape == (2, 4), f["hsw_params"].shape
-            assert len(f["hsw_ok"]) == 2 and len(f["hsw_constrained"]) == 2 and len(f["hsw_chi2_dof"]) == 2
-            assert list(f["hsw_param_names"]) == list(profiles.HSW_PARAMS), f["hsw_param_names"]
-            # a bin is fitted exactly when it holds min_count voids (here the six voids sit in one of the two bins)
-            assert [bool(o) for o in f["hsw_ok"]] == [int(c) >= int(f["min_count"]) for c in f["count"]] \
-                and f["hsw_ok"].any(), (f["hsw_ok"], f["count"])
-        with np.load(root / "pvp" / "void_profiles_ps_resolved_reff_edges0-4-30_z0.00.npz") as f:
-            assert "hsw_params" not in f.files, f.files
+        from dtfelib import lamina as _lam
+        f = _lam.read_table(root / "pvp" / "void_profiles_ps_resolved_edges0-4-30_z0.00.h5")     # --edges: tagged
+        assert f["hsw_params"].shape == (2, 4) and f["hsw_errors"].shape == (2, 4), f["hsw_params"].shape
+        assert len(f["hsw_ok"]) == 2 and len(f["hsw_constrained"]) == 2 and len(f["hsw_chi2_dof"]) == 2
+        assert list(f["hsw_param_names"]) == list(profiles.HSW_PARAMS), f["hsw_param_names"]
+        # a bin is fitted exactly when it holds min_count voids (here the six voids sit in one of the two bins)
+        assert [bool(o) for o in f["hsw_ok"]] == [int(c) >= int(f["@min_count"]) for c in f["count"]] \
+            and f["hsw_ok"].any(), (f["hsw_ok"], f["count"])
+        g = _lam.read_table(root / "pvp" / "void_profiles_ps_resolved_reff_edges0-4-30_z0.00.h5")
+        assert "hsw_params" not in g, sorted(g)
         # --replot: no grid read (the snapdirs gone), the same tables
         shutil.rmtree(data)
         before = (out / "profile_fits.json").read_text()

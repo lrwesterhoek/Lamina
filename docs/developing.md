@@ -8,7 +8,8 @@
 | `metal/` | The Metal GPU kernels (Apple Silicon) |
 | `python/dtfelib/` | The Python package: loaders, the point server client, analysis |
 | `python/gui/` | The PySide6 launcher; Explore is `explore*.py` |
-| `python/plot/`, `python/tools/` | Figure scripts and command-line tools |
+| `src/analysis/` | `./lamina` (C++20): voids and extrema, slice stacks, coarse copies, image planes, merges |
+| `python/plot/`, `python/tools/` | Figure scripts, and the void outlines Explore draws without `./lamina` |
 | `scripts/` | Install scripts and the IllustrisTNG batch drivers |
 | `tests/` | The test suites; `tests/dev/` holds the local tools CI does not run |
 | `third_party/` | r3d (exact polyhedron clipping) and metal-cpp |
@@ -77,6 +78,8 @@ Tuning and diagnostic variables of the programs, for comparisons and profiling; 
 | `DTFE_WINDOW_LOAD_PROFILE` | `1`: the stage times of a `--grid-window` run's cache load | off |
 | `DTFE_MASS_AUDIT` | `1`: PS-DTFE prints its deposit's mass bookkeeping per pass and per run (stderr; changes no output) | off |
 | `DTFE_FACE_CHECK` | `1`: standard DTFE compares the face gradient with the per-tetrahedron one, one `FACE-CHECK` line per sub-domain | off |
+| `LAMINA_FLAT_MESH` | `0`: Explore's point values reload the partitions' cached tessellations instead of mapping their flat meshes (`--flat-mesh`; the same answers) | 1 |
+| `LAMINA_TIMING` | `1`: `./lamina voids` (and the tools that build catalogues) prints the seconds of each stage, `timing <stage> <s>` on stderr (changes no output) | off |
 
 Test hooks, set only by the suites: `DTFE_TEST_EXACT_R3D=1` (the exact deposit clips with r3d instead of the projection),
 `DTFE_TEST_NO_WINDOW_CROP=1` (each partition keeps the whole `--grid-window`), `DTFE_TEST_CHECK_WINDOW_CROP`,

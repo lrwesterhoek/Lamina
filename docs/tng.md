@@ -11,7 +11,7 @@ after a run, the outputs `ps_output.*` (PS-DTFE) or `output.*` (standard DTFE) b
 `scripts/download_snapshots.sh` fetches the raw chunks with a TNG API key (`-k KEY`,
 `TNG_API_KEY` or a file `~/.tng_api_key`); without snapshot numbers it fetches a ladder of 19 snapshots, and `-c`
 (`--groupcats`), `-t` (`--trees`) and `-i` (`--ics`) fetch the group catalogues, the merger trees and the initial
-conditions. `python/tools/merge_HDF5.py` merges the chunks into one h-free file per snapshot (`--ics` writes
+conditions. `./lamina merge` merges the chunks into one h-free file per snapshot (`--ics` writes
 `combined_ics.hdf5`, the initial positions PS-DTFE reads; `--add-fields` adds the per-particle datasets to an older
 file; `--verify` compares a file with its chunks; `--delete-chunks` removes chunks only after they verify).
 
@@ -20,7 +20,7 @@ DTFE_SIM=TNG100-3-Dark scripts/download_snapshots.sh 50 99
 ```
 
 ```bash
-python3 python/tools/merge_HDF5.py --sim-dir /path/to/data/TNG100/TNG100-3-Dark --snaps 50 99
+./lamina merge --sim-dir /path/to/data/TNG100/TNG100-3-Dark --snaps 50 99
 ```
 
 ## Run an estimator
@@ -83,7 +83,7 @@ The drivers read these environment variables; the command-line options win where
 | `PS_VERTEX_MASS`, `PS_CAUSTICS` | PS-DTFE: `--ps-vertex-mass`; `--ps-caustics` | 1, 1 |
 | `PS_CAUSTIC_CUSPS` | PS-DTFE: `--ps-caustic-cusps`, with `PS_CAUSTICS` (the deposit then runs on the CPU) | 0 |
 | `PS_STREAM_AVERAGE`, `PS_MASS_FLUX` | PS-DTFE: `0` passes `--ps-no-stream-average`; `0` passes `--ps-no-mass-flux` | 1, 1 |
-| `COARSE_GRIDS` | PS-DTFE: after a run of 512³ or more, write the grids' 512³ and 256³ coarse copies (`python/tools/coarse_grids.py`, `<snapdir>/coarse512/`, `coarse256/`) that Explore previews from; `0` = not | 1 |
+| `COARSE_GRIDS` | PS-DTFE: after a run of 512³ or more, write the grids' 512³ and 256³ coarse copies (`./lamina coarse`, `<snapdir>/coarse512/`, `coarse256/`) that Explore previews from; `0` = not | 1 |
 | `VOIDS` | after a run that wrote the density, its void catalogue beside the grids (`./lamina voids`, when built: `<prefix>.voids.h5`, the density's minima and the other fields' extrema, which Explore reads); `0` = not | 1 |
 | `PS_MERGE` | PS-DTFE: `--ps-merge`, `index-order` or `completion-order`, always passed | `index-order` |
 | `PS_LAGRANGIAN_INPUT` | PS-DTFE: the initial-positions file, passed when it exists | `combined_ics.hdf5` of the sim |
@@ -94,6 +94,7 @@ The drivers read these environment variables; the command-line options win where
 | `AUTO_TUNE_REPORT` | `1`: only the auto-tuner's report per snapshot | 0 |
 | `DRY_RUN` | `1`: print the commands, run nothing | 0 |
 | `SPACE_CHECK` | `0` skips the free-space check | 1 |
+| `LAMINA_RUN`, `LAMINA_BIN` | the batch runs through `./lamina run ps`, `run dtfe` or `run pipeline` (the rewrite's drivers: the same options, knobs and logs) when `./lamina` is built; `0` runs the scripts' bash steps instead, `1` refuses to run without lamina; `LAMINA_BIN` names another `lamina` | unset, `./lamina` |
 | `PYTHON` | the python with numpy and h5py that the scripts run | the first `python3` that imports both |
 
 The pipeline adds its own knobs and hands the others on to `run_ps_dtfe.sh`:
@@ -112,13 +113,15 @@ The pipeline adds its own knobs and hands the others on to `run_ps_dtfe.sh`:
 
 ## Slice stacks
 
-`python/tools/pointeval_stack.py` evaluates the pipeline's image plane at many positions along an axis: `--slices` planes of `--nu` pixels across the box (or a `--range` and `--window` of it), one request per
-slice to the query server (the composite server with its tessellation cache, the TNG runs' `--ps-vertex-mass`, initial
-positions and `--padding 50`). It writes float32 stacks (`density`, `streams`, `caustic` by default; `velocity`,
+`./lamina stack` evaluates the pipeline's image plane at many positions along an axis: `--slices` planes of `--nu` pixels across the box (or a `--range` and `--window` of it), one request per
+slice to the query server (the composite server with its tessellation cache and flat meshes, the TNG runs'
+`--ps-vertex-mass`, initial positions and `--padding 50`). It writes float32 stacks (`density`, `streams`, `caustic` by default; `velocity`,
 `dispTrace`, `velDiv` on request) to `<snapdir>/pointeval_stack_<axis><nu>x<slices>/` and marks each slice in `done.u8`
 once it is on the disk, so a stopped run continues where it was. `--estimate` prints the points, disk and memory first;
 `--max-slices 3` times a few slices and prints the ETA. `dtfelib.pointstack.PointStack` reads a stack (slices, the plane
-across them, thick-slab means) and `python/plot/plot_pointeval_stack.py` draws them or a fly-through movie.
+across them, thick-slab means) and `python/plot/plot_pointeval_stack.py` draws them or a fly-through movie. A finished
+stack with a density gets its void catalogue at the end (`voids.h5` in the stack folder, `./lamina voids`; `--no-voids`
+skips it).
 
 `--method exact` stores each pixel's exact cell average instead (the Exact deposit of the `_a` grids over a virtual
 `nu x nv x slices` grid, so the slabs tile the volume): PS-DTFE runs `--slices-per-run` slices at a time with
@@ -128,13 +131,13 @@ across them, thick-slab means) and `python/plot/plot_pointeval_stack.py` draws t
 default) keeps every partition on the CPU, the field exact to the output's rounding, and is the quicker one on the TNG
 boxes; `--favor speed` deposits part of the partitions on the GPU of a GPU build (`--gpu-share 0.4`), which moves the
 field by about 3e-5 rms. Explore shows a stack like a grid, along any axis. A plane across the stack's own axis reads
-one value of every row of every slice; `python/tools/stack_columns.py <stack folder>` writes each field's column copy
+one value of every row of every slice; `./lamina columns <stack folder>` writes each field's column copy
 once (`<file>.cols`, as big as the field) so those planes are one contiguous read.
 
 ```bash
-DTFE_SIM=TNG100-3-Dark python3 python/tools/pointeval_stack.py --snap 99 --nu 4096 --slices 512
-DTFE_SIM=TNG100-3-Dark python3 python/tools/pointeval_stack.py --snap 99 --method exact --nu 4096 --slices 1024
-DTFE_SIM=TNG100-3-Dark python3 python/tools/pointeval_stack.py --snap 99 --method exact --grid 2048 --favor speed
+DTFE_SIM=TNG100-3-Dark ./lamina stack --snap 99 --nu 4096 --slices 512
+DTFE_SIM=TNG100-3-Dark ./lamina stack --snap 99 --method exact --nu 4096 --slices 1024
+DTFE_SIM=TNG100-3-Dark ./lamina stack --snap 99 --method exact --grid 2048 --favor speed
 python3 python/plot/plot_pointeval_stack.py '<data root>/TNG100/TNG100-3-Dark/snapdir_099/pointeval_stack_z4096x512' --slice 255
-python3 python/tools/stack_columns.py '<data root>/TNG100/TNG100-3-Dark/snapdir_099/exact_stack_z4096x1024'
+./lamina columns '<data root>/TNG100/TNG100-3-Dark/snapdir_099/exact_stack_z4096x1024'
 ```

@@ -52,7 +52,7 @@ def _box_size_mpc(sim):
     raise KeyError(
         f"unknown simulation {sim!r}: not in config.SIMULATION_BOX_MPC and no "
         f"combined_*.hdf5 under {root} to read the box size from. Add a table entry "
-        f"(box in h-free Mpc) or merge the snapshots first (python/tools/merge_HDF5.py).")
+        f"(box in h-free Mpc) or merge the snapshots first (./lamina merge).")
 
 
 FIELD_RESOLUTION = 512     # grid of the C++ field outputs; FieldSet.grid_n reads the true value per file
@@ -143,7 +143,11 @@ CORRELATION_SEED = 42
 # profile plots. Off by default; the null statistics are reported regardless.
 SHOW_NULL_BANDS = False
 
-EXTREMA_MATCH_DISTANCE_CELLS = 11.0
+# plot_phi_delta: a potential maximum counts as in a void when within EXTREMA_MATCH_RV times that void's own radius R_v
+# of its centre (lamina phi-voids --match-rv). EXTREMA_MATCH_DISTANCE_CELLS, when set, brings back the old rule: the
+# nearest void centre within that many grid cells (11 was used; a different distance in Mpc at each grid size).
+EXTREMA_MATCH_RV = 1.0
+EXTREMA_MATCH_DISTANCE_CELLS = None
 EXTREMA_NULL_DRAWS = 1000
 
 PHI_PROFILE_RMAX_MPC = 20.0

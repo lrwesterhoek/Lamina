@@ -37,9 +37,9 @@ inline std::vector<double> shell_directions(int m, int dim) {
 
 // The grid sampled at the fractional position f (each in units of the box, any value: taken periodically), cell
 // centre aligned: trilinear in 3D (bilinear in 2D) between the eight (four) nearest centres, summed in sample_grid's
-// order in double.
-template <class T>
-inline double sample_periodic(const Grid<T>& g, const double* f) {
+// order in double. G: a Grid<T>, or any view with dim, extent(axis) and (i, j, k).
+template <class G>
+inline double sample_periodic(const G& g, const double* f) {
     const int dim = g.dim;
     int64_t i0[3], i1[3];
     double w[3];

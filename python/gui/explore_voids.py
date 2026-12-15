@@ -648,6 +648,10 @@ class VoidsMixin:
         c.marks = ov.get("marks") or None
         c.mark_clips = None
         c.extrema = ov.get("extrema") or None
+        if hasattr(self, "crit"):                   # the critical points follow every map drawn (explore_critical)
+            self._crit_sync()
+            c.crit = None if getattr(self, "_grid_shown", False) else self._crit_overlay()
+            self._crit_dist_refresh()
 
     def _voids_redraw(self):
         if self._3d_shown:

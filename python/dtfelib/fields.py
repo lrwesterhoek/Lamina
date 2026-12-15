@@ -343,7 +343,7 @@ def _mf_check(velocity, names) -> tuple:
 def mean_field_components(velocity, box_mpc: float, names=("divergence",), *, workers: int | None = None):
     """mean_field_derivatives' inverse FFTs one at a time: (name, component index or None for a one-component
     result, (N,N,N) grid) in _mf_jobs' order -- the V-web's g + g^T as 'vweb_tensor' -- each grid a new array the
-    caller keeps or drops, so a writer never holds more than one (tools/mean_field_grids.py)."""
+    caller keeps or drops, so a writer never holds more than one (as 'lamina meanfield' does)."""
     from scipy import fft as sfft
 
     names, n = _mf_check(velocity, names)

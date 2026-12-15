@@ -12,6 +12,8 @@ from dtfelib.figures import save_figure
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import pipeline
+from dtfelib import lamina
+from dtfelib import theory
 from dtfelib.cli import make_parser
 from dtfelib.cli import snapshot_series, run_series, report_series
 
@@ -157,7 +159,7 @@ def process_snapshot(snapshot, redshift, sim=None, method=None, prefix=None, dat
 
     try:
         p = pipeline.products(snapshot, redshift, sim=sim, method=method, prefix=prefix, data_root=data_root)
-        cat = p.voids()
+        cat = lamina.voids_of(p)
         grid_n = p.fs.grid_n
         p.release()
 
@@ -181,9 +183,11 @@ def process_snapshot(snapshot, redshift, sim=None, method=None, prefix=None, dat
             print(f"  Mean ellipticity: {np.mean(bbks_v[:, 0]):.3f} ± {np.std(bbks_v[:, 0]):.3f}")
             print(f"  Mean prolateness: {np.mean(bbks_v[:, 1]):.3f} ± {np.std(bbks_v[:, 1]):.3f}")
 
-            prolate_pct = 100 * np.sum(bbks_v[:, 1] > 0.05) / len(bbks_v)
-            oblate_pct = 100 * np.sum(bbks_v[:, 1] < -0.05) / len(bbks_v)
-            print(f"  Prolate: {prolate_pct:.1f}%, Oblate: {oblate_pct:.1f}%")
+            prolate_pct, oblate_pct = theory.shape_fractions(bbks_v[:, 1])
+            print(f"  BBKS p: prolate {prolate_pct:.1f}%, oblate {oblate_pct:.1f}%")
+            t_pro, t_obl = theory.triaxiality_fractions(ax_v[:, 0], ax_v[:, 1])
+            print(f"  Triaxiality T: prolate {t_pro:.1f}%, oblate {t_obl:.1f}% "
+                  f"(mean T {np.nanmean(theory.triaxiality(ax_v[:, 0], ax_v[:, 1])):.3f})")
         
         print("Creating visualizations")
         plot_axis_ratios(axis_ratios, density_values, redshift=redshift, sim=sim,
@@ -216,10 +220,10 @@ def process_snapshot(snapshot, redshift, sim=None, method=None, prefix=None, dat
                 f.write("  BBKS parameters:\n")
                 f.write(f"    Mean ellipticity (e): {np.mean(bbks_v[:, 0]):.3f} ± {np.std(bbks_v[:, 0]):.3f}\n")
                 f.write(f"    Mean prolateness (p): {np.mean(bbks_v[:, 1]):.3f} ± {np.std(bbks_v[:, 1]):.3f}\n")
-                prolate_pct = 100 * np.sum(bbks_v[:, 1] > 0.05) / len(bbks_v)
-                oblate_pct = 100 * np.sum(bbks_v[:, 1] < -0.05) / len(bbks_v)
-                f.write(f"    Prolate shapes (p > 0.05): {prolate_pct:.1f}%\n")
-                f.write(f"    Oblate shapes (p < -0.05): {oblate_pct:.1f}%\n")
+                prolate_pct, oblate_pct = theory.shape_fractions(bbks_v[:, 1])
+                f.write(f"    Prolate shapes (p < -{theory.PROLATE_CUT}): {prolate_pct:.1f}%\n")
+                f.write(f"    Oblate shapes (p > {theory.PROLATE_CUT}): {oblate_pct:.1f}%\n")
+                f.write(_triaxiality_lines(ax_v))
                 f.write("  Density statistics:\n")
                 f.write(f"    Mean density at voids: {np.mean(density_values):.3f}\n")
                 f.write(f"    Std density at voids: {np.std(density_values):.3f}\n")
@@ -234,6 +238,16 @@ def process_snapshot(snapshot, redshift, sim=None, method=None, prefix=None, dat
         print(f"Error processing snapshot {snapshot}: {str(e)}")
         import traceback
         traceback.print_exc()
+
+
+def _triaxiality_lines(ax):
+    """The summary's triaxiality block for valid axis ratios ax[:, (b/a, c/a)]."""
+    t = theory.triaxiality(ax[:, 0], ax[:, 1])
+    pro, obl = theory.triaxiality_fractions(ax[:, 0], ax[:, 1])
+    return ("  Triaxiality T = (1 - (b/a)^2) / (1 - (c/a)^2):\n"
+            f"    Mean T: {np.nanmean(t):.3f} ± {np.nanstd(t):.3f}\n"
+            f"    Prolate shapes (T > 2/3): {pro:.1f}%\n"
+            f"    Oblate shapes (T < 1/3): {obl:.1f}%\n")
 
 
 def main():

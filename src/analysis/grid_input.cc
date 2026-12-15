@@ -14,11 +14,6 @@
 #include <boost/json.hpp>
 #include <hdf5.h>
 
-#ifdef __APPLE__
-#include <mach/mach.h>
-#include <sys/sysctl.h>
-#endif
-
 #include "numpy_ops.h"
 
 namespace fs = std::filesystem;
@@ -47,7 +42,7 @@ std::optional<json::value> read_json(const fs::path& p) {
     std::stringstream ss;
     ss << f.rdbuf();
     boost::system::error_code ec;
-    json::value v = json::parse(ss.str(), ec);
+    json::value v = parse_json(ss.str(), ec);
     if (ec) return std::nullopt;
     return v;
 }
@@ -88,6 +83,17 @@ std::optional<double> header_attr(const std::string& file, const char* name, int
     }
     H5Eset_auto2(H5E_DEFAULT, fn, data);
     return out;
+}
+
+bool hdf5_readable(const std::string& file) {
+    H5E_auto2_t fn;
+    void* data;
+    H5Eget_auto2(H5E_DEFAULT, &fn, &data);
+    H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
+    const hid_t f = H5Fopen(file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    if (f >= 0) H5Fclose(f);
+    H5Eset_auto2(H5E_DEFAULT, fn, data);
+    return f >= 0;
 }
 
 bool header_has(const std::string& file, const char* name) {
@@ -227,6 +233,10 @@ std::string OutputInput::field_path(const std::string& field) const {
     if (field == "divergence") return existing(root, {"a_velDiv", "velDiv"});
     if (field == "streams") return existing(root, {"a_streams", "streams"});
     if (field == "hidden_streams") return existing(root, {"a_hidden_streams", "hidden_streams"});
+    if (field == "velocity") return existing(root, {"a_vel", "vel"});
+    if (field == "dispersion") return existing(root, {"a_velDisp", "velDisp"});
+    if (field == "mass_flux_divergence") return existing(root, {"a_massFluxDiv", "massFluxDiv"});
+    if (field == "scalar") return existing(root, {"a_scalar", "scalar"});
     return "";
 }
 
@@ -291,6 +301,8 @@ OutputInput find_output(const std::string& path_in, const InputOverrides& ov) {
             in.snap = snapdir.filename().string().substr(8);
             in.sim = snapdir.parent_path().filename().string();
         }
+        if (const std::string c = first_combined(snapdir); !c.empty())
+            if (const auto z = header_attr(c, "Redshift")) in.redshift = *z;
         in.method = s.contains("method") ? json::value_to<std::string>(s.at("method")) : "point";
         in.prefix = fs::path(in.root).filename().string();
         return in;
@@ -359,14 +371,18 @@ OutputInput find_output(const std::string& path_in, const InputOverrides& ov) {
                 for (int a = 0; a < in.dim; a++) lohi.insert(lohi.end(), {0.0, *b / unit});
         }
         if (so->contains("input_file") && so->at("input_file").is_string()) {
-            const auto b = header_attr(json::value_to<std::string>(so->at("input_file")), "BoxSize");
+            const std::string input = json::value_to<std::string>(so->at("input_file"));
+            const auto b = header_attr(input, "BoxSize");
             if (b && *b > 0) header_box = *b / unit;
+            if (const auto z = header_attr(input, "Redshift")) in.redshift = *z;
         }
         if (so->contains("periodic") && so->at("periodic").is_bool()) periodic = so->at("periodic").as_bool();
         if (so->contains("window") && !nums(so->if_contains("window")).empty())
             fail("a --grid-window output: its voids are not supported yet");
     }
     const std::string combined = first_combined(dir);
+    if (!combined.empty() && !hdf5_readable(combined))
+        fail(combined + ": the snapshot header file is not a readable HDF5 file");
     if (lohi.size() != size_t(2 * in.dim) && !combined.empty()) {
         const auto b = header_attr(combined, "BoxSize");
         if (b && *b > 0)
@@ -377,6 +393,8 @@ OutputInput find_output(const std::string& path_in, const InputOverrides& ov) {
         if (b && *b > 0) header_box = *b / 1000.0;
     }
     if (!combined.empty()) {
+        if (std::isnan(in.redshift))
+            if (const auto z = header_attr(combined, "Redshift")) in.redshift = *z;
         // rho_bar = n m / V, h-free (FieldSet._read_meta)
         const auto box = header_attr(combined, "BoxSize");
         const auto np = header_attr(combined, "NumPart_ThisFile", 1);
@@ -546,26 +564,87 @@ Grid<float> read_field(const OutputInput& in, const std::string& field, int k) {
     return g;
 }
 
-double available_memory_bytes() {
-    if (const char* e = std::getenv("DTFE_FREE_GB")) return std::atof(e) * 1e9;
-#ifdef __APPLE__
-    vm_statistics64_data_t vs;
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    if (host_statistics64(mach_host_self(), HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&vs), &count) == KERN_SUCCESS) {
-        vm_size_t page = 0;
-        host_page_size(mach_host_self(), &page);
-        return double(page) * double(uint64_t(vs.free_count) + vs.inactive_count + vs.speculative_count + vs.purgeable_count);
+VecGrid read_velocity(const OutputInput& in, int k) {
+    VecGrid out;
+    const std::string path = in.kind == "stack" ? std::string() : in.field_path("velocity");
+    if (path.empty() || in.dim != 3) return out;
+    if (k < 1 || in.n % k) fail("the grid (" + std::to_string(in.n) + " cells) does not divide into blocks of " + std::to_string(k));
+    if (!std::isfinite(in.redshift)) fail(path + ": no redshift in the snapshot header for its km/s");
+    const uintmax_t size = fs::file_size(path);
+    const int bytes = side_of(size, 3, 3, 4) == in.n ? 4 : side_of(size, 3, 3, 8) == in.n ? 8 : 0;
+    if (!bytes) fail(path + " does not match the density grid's size");
+    // FieldSet.scale_factor32: float32(a^0.5); a float32 grid is scaled in float32, a float64 one in double
+    const float fac = float(std::pow(1.0 / (1.0 + in.redshift), 0.5));
+    const int64_t n = in.n, m = n / k;
+    out.n = m;
+    out.v.assign(size_t(m * m * m * 3), 0.0f);
+    PlaneFile f(path, bytes, uint64_t(n * n * 3));
+    std::vector<double> buf, acc(size_t(m * m * 3));
+    const double inv = 1.0 / double(k * k * k);
+    for (int64_t p = 0; p < m; p++) {
+        std::fill(acc.begin(), acc.end(), 0.0);
+        for (int64_t q = 0; q < k; q++) {
+            f.read(p * k + q, buf);
+            for (int64_t r = 0; r < n; r++)
+                for (int64_t c = 0; c < n; c++)
+                    for (int a = 0; a < 3; a++) {
+                        const double raw = buf[size_t((r * n + c) * 3 + a)];
+                        const double v = bytes == 4 ? double(float(raw) * fac) : raw * double(fac);
+                        acc[size_t(((r / k) * m + c / k) * 3 + a)] += v;
+                    }
+        }
+        for (size_t i = 0; i < acc.size(); i++) out.v[size_t(p * m * m * 3) + i] = float(k == 1 ? acc[i] : acc[i] * inv);
     }
-    return 0.0;
-#else
-    std::ifstream f("/proc/meminfo");
-    std::string key;
-    double kb;
-    std::string unit;
-    while (f >> key >> kb >> unit)
-        if (key == "MemAvailable:") return kb * 1024.0;
-    return 0.0;
-#endif
+    return out;
+}
+
+Grid<float> read_single_fraction(const OutputInput& in, int k) {
+    const std::string path = in.field_path("streams");
+    if (path.empty()) return {};
+    const int dim = in.dim;
+    const int64_t m = in.n / k;
+    const Cell dims{m, m, dim == 3 ? m : 1};
+    // 1 for a single-stream cell, 0 otherwise; a block's mean is its single-stream fraction
+    auto single = [](double s, const double* hidden) {
+        bool one = std::fabs(float(s) - 1.0f) <= 1e-3f;
+        if (hidden) one = one && ((int(std::nearbyint(float(*hidden))) & 1) == 0);
+        return one ? 1.0 : 0.0;
+    };
+    if (in.kind == "stack") {
+        PlaneFile f(path, 2, uint64_t(in.nv * in.nu));
+        const int w = axis_index(in.stack_axis), u = (w + 1) % 3, v = (w + 2) % 3;
+        return reduce_blocks(3, in.slices, in.nv, in.nu, k, Reduce::mean,
+                             [&](int64_t s, std::vector<double>& out) {
+                                 f.read(s, out);
+                                 for (auto& x : out) x = single(x, nullptr);
+                             },
+                             [&](int64_t s, int64_t j, int64_t i) {
+                                 Cell c{0, 0, 0};
+                                 c[size_t(w)] = s, c[size_t(v)] = j, c[size_t(u)] = i;
+                                 return c;
+                             },
+                             dims);
+    }
+    const uintmax_t size = fs::file_size(path);
+    const int bytes = side_of(size, dim, 1, 4) == in.n ? 4 : side_of(size, dim, 1, 8) == in.n ? 8 : 0;
+    if (!bytes) fail(path + " does not match the density grid's size");
+    const uint64_t plane = dim == 3 ? uint64_t(in.n * in.n) : uint64_t(in.n);
+    PlaneFile f(path, bytes, plane);
+    std::unique_ptr<PlaneFile> hidden;
+    if (const std::string hp = in.field_path("hidden_streams"); !hp.empty()) {
+        const uintmax_t hs = fs::file_size(hp);
+        const int hb = side_of(hs, dim, 1, 4) == in.n ? 4 : side_of(hs, dim, 1, 8) == in.n ? 8 : 0;
+        if (hb) hidden = std::make_unique<PlaneFile>(hp, hb, plane);
+    }
+    std::vector<double> hbuf;
+    return reduce_blocks(dim, in.n, dim == 3 ? in.n : 1, in.n, k, Reduce::mean,
+                         [&](int64_t pl, std::vector<double>& out) {
+                             f.read(pl, out);
+                             if (hidden) hidden->read(pl, hbuf);
+                             for (size_t i = 0; i < out.size(); i++) out[i] = single(out[i], hidden ? &hbuf[i] : nullptr);
+                         },
+                         [&](int64_t pl, int64_t r, int64_t c) { return dim == 3 ? Cell{pl, r, c} : Cell{pl, c, 0}; },
+                         dims);
 }
 
 }  // namespace lamina

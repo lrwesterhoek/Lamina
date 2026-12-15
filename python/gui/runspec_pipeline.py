@@ -103,7 +103,7 @@ class PipelineSpec:
 
     def plane_points(self, nu: int | None = None) -> int:
         """Sample points of the plane file the pipeline makes: planes x nu x nv x K^2, nv following the
-        window's aspect as make_image_plane.py sizes it (square pixels). A malformed window reads as the
+        window's aspect as 'lamina plane' sizes it (square pixels). A malformed window reads as the
         whole box here; problems() reports it."""
         nu = nu or self.nu
         try:

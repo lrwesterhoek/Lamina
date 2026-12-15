@@ -1,0 +1,67 @@
+// The critical points of a smoothed scalar field: minima, 1-saddles, 2-saddles and maxima (the number of negative
+// eigenvalues of the Hessian there: 0, 1, 2, 3), each with its position, value and the Hessian's eigenvalues.
+//   morse:  one rule for all four, from piecewise-linear Morse theory on the grid's Freudenthal triangulation (each
+//           point joined to 14 neighbours): a point with no lower neighbour is a minimum, with no higher one a maximum;
+//           otherwise its lower neighbours' components on its link, less one, are 1-saddles and its upper ones', less
+//           one, 2-saddles. Ties are broken by the index, so every point is decided and on a periodic box
+//           N_min - N_1s + N_2s - N_max = 0 holds exactly (the Euler characteristic of the 3-torus). The position is
+//           then polished by one Newton step on the gradient (finite differences), the value carried there.
+//   thesis: the thesis's rule (dtfelib.critical.find_critical_points): minima and maxima are the cells equal to their
+//           footprint box's extremum; saddles are cells whose |gradient| (spectral) is below a fraction of the largest
+//           and smallest in their footprint box, typed by the spectral Hessian's negative eigenvalues there.
+// Persistence (morse): the grid's cells taken in order of value and joined into basins (6 neighbours, union-find, the
+// elder rule): a basin born at a minimum dies at the cell where it first touches an older (deeper) one, its persistence
+// the difference; the same from the top for maxima. Births are exactly the minima (maxima) and merges exactly the
+// 1-saddles (2-saddles) of the rule above, so the pairs are exact. 1-saddles paired with 2-saddles (loops) stay NaN.
+#pragma once
+#include <array>
+#include <cstdint>
+#include <limits>
+#include <string>
+#include <vector>
+
+#include "grid.h"
+#include "voids.h"
+
+namespace lamina::critical {
+
+constexpr const char* kKindNames[4] = {"minima", "saddle1", "saddle2", "maxima"};
+
+struct Point {
+    std::array<double, 3> pos{};      // grid index units (cell centres at integers), wrapped into [0, n) when periodic
+    Cell cell{};                      // the grid point nearest pos
+    double value = 0;                 // the field there
+    std::array<double, 3> eig{};      // the Hessian's eigenvalues, ascending, per cell^2
+    bool box_extremum = false;        // minima / maxima: also the extremum of its footprint box (the void rule)
+    // morse with persistence: how far (in the field's units) this point's basin (minima) or peak (maxima) reaches before
+    // it merges into an older one over a saddle; for a saddle, the persistence of the pair it closes. +inf: the
+    // global minimum / maximum; NaN: not paired (or not computed). merge_value: the field at the saddle it merges over.
+    double persistence = std::numeric_limits<double>::quiet_NaN();
+    double merge_value = std::numeric_limits<double>::quiet_NaN();
+};
+
+struct Options {
+    std::string method = "morse";     // "morse" | "thesis"
+    int footprint = 11;               // thesis: the box; morse: the box of the box_extremum flag
+    double gradient_threshold = 0.1;  // thesis: a saddle's |gradient| as a fraction of the largest
+    bool periodic = true;
+    bool python_precision = false;    // thesis: float32 spectral derivatives (as numpy), else double
+    bool persistence = true;          // morse: rank minima/1-saddles and maxima/2-saddles by persistence (4 B/cell)
+};
+
+struct Result {
+    std::array<std::vector<Point>, 4> points;   // by kind (kKindNames)
+    double mean = 0, std = 0;                     // of the field over the grid (np.mean / np.std of float32)
+    int64_t euler() const {
+        return int64_t(points[0].size()) - int64_t(points[1].size()) + int64_t(points[2].size()) -
+               int64_t(points[3].size());
+    }
+};
+
+// The critical points of the (already smoothed) 3D grid 'f'.
+Result find(const Grid<float>& f, const Options& o);
+
+// np.mean / np.std of a float32 grid (float32 pairwise sums, as numpy).
+void mean_std(const Grid<float>& g, double& mean, double& std_dev);
+
+}  // namespace lamina::critical

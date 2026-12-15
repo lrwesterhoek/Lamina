@@ -1,39 +1,43 @@
-"""Potential maxima <-> void minima correspondence (full-box slices + stacked profiles)."""
+"""Potential maxima <-> void minima correspondence (full-box slices + stacked profiles).
+
+The numbers come from 'lamina phi-voids' (the match of the potential's maxima to the catalogue's voids: a maximum
+within MATCH_RV times a void's radius R_v of its centre is in that void, or with MATCH_DIST_CELLS set the old rule, the
+nearest void centre within that many cells; its random-position band, the contrast at the maxima, the stacked shell profile and its band, the planes through the
+maxima); this script draws its table."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
+import tempfile
 from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
-import scipy.fft as sfft
-from scipy.spatial import cKDTree
-from scipy.stats import spearmanr
 
 from dtfelib.figures import save_figure
 from dtfelib.cli import make_parser
 from dtfelib import config
 from dtfelib import figures as style
-from dtfelib import pipeline
+from dtfelib import lamina
 
 style.apply()
 
 OUTPUT_DIR = config.figures_path('extrema')
 
-# Grid geometry defaults (refreshed per snapshot from the FieldSet metadata).
+# Grid geometry defaults (refreshed per snapshot from the lamina table's grid).
 FIELD_RESOLUTION = config.FIELD_RESOLUTION
 BOX_SIZE = config.BOX_SIZE
 CELL_SIZE = config.CELL_SIZE
 AXIS_UNITS = config.AXIS_UNITS
 
 
-def _set_geometry(fs):
-    """Take grid size / box size from the loaded fields instead of config constants."""
+def _set_geometry(t):
+    """Take grid size / box size from the table's grid instead of config constants."""
     global FIELD_RESOLUTION, BOX_SIZE, CELL_SIZE
-    FIELD_RESOLUTION = fs.grid_n
-    BOX_SIZE = fs.meta.box_mpc
-    CELL_SIZE = BOX_SIZE / FIELD_RESOLUTION
+    FIELD_RESOLUTION = int(t['@n_grid'])
+    BOX_SIZE = float(t['@box_mpc'])
+    CELL_SIZE = float(t['@cell_mpc'])
 
-MATCH_DIST_CELLS = config.EXTREMA_MATCH_DISTANCE_CELLS
+MATCH_RV = config.EXTREMA_MATCH_RV
+MATCH_DIST_CELLS = config.EXTREMA_MATCH_DISTANCE_CELLS   # None: match by R_v
 NULL_DRAWS = config.EXTREMA_NULL_DRAWS
 PROFILE_RMAX_MPC = config.PHI_PROFILE_RMAX_MPC
 PROFILE_NBINS = config.PHI_PROFILE_NBINS
@@ -41,96 +45,33 @@ PROFILE_NBINS = config.PHI_PROFILE_NBINS
 SLICE_TOLERANCE_CELLS = config.FOOTPRINT_SIZE // 2
 
 
-def match_statistics(phi_coords, void_tree, n_voids):
-    dist_cells, idx = void_tree.query(phi_coords, k=1)
-    matched = dist_cells <= MATCH_DIST_CELLS
-    return {
-        'distances_cells': dist_cells,
-        'void_index': idx,
-        'matched': matched,
-        'match_fraction': float(np.mean(matched)) if len(matched) else 0.0,
-        'completeness': float(len(np.unique(idx[matched])) / n_voids)
-        if n_voids else 0.0,
-        'median_sep_mpc': float(np.median(dist_cells) * CELL_SIZE)
-        if len(dist_cells) else np.nan,
-    }
+def match_args():
+    """lamina phi-voids' match rule: --match-rv MATCH_RV, or --match-cells when MATCH_DIST_CELLS is set."""
+    if MATCH_DIST_CELLS is not None:
+        return ["--match-cells", repr(float(MATCH_DIST_CELLS))]
+    return ["--match-rv", repr(float(MATCH_RV))]
 
 
-def null_statistics(n_phi, void_tree, rng):
-    pts = rng.uniform(0, FIELD_RESOLUTION, size=(NULL_DRAWS * n_phi, 3))
-    d, _ = void_tree.query(pts, k=1)
-    d = d.reshape(NULL_DRAWS, n_phi)
-    fractions = np.mean(d <= MATCH_DIST_CELLS, axis=1)
-    medians_mpc = np.median(d, axis=1) * CELL_SIZE
-    lo_f, hi_f = np.percentile(fractions, [2.5, 97.5])
-    lo_m, hi_m = np.percentile(medians_mpc, [2.5, 97.5])
-    return {'frac_lo': lo_f, 'frac_hi': hi_f, 'med_lo': lo_m, 'med_hi': hi_m}
+def match_text(cell_mpc=None):
+    """The match rule in words, for the log and the stats table."""
+    if MATCH_DIST_CELLS is not None:
+        mpc = f" = {MATCH_DIST_CELLS * cell_mpc:.2f} Mpc" if cell_mpc else ""
+        return f"nearest void centre within {MATCH_DIST_CELLS:g} cells{mpc}"
+    return f"within {MATCH_RV:g} R_v of a void centre"
 
 
-def _tophat_window(k_times_r):
-    x = k_times_r
-    out = np.ones_like(x)
-    nz = x > 1e-6
-    xs = x[nz]
-    out[nz] = 3.0 * (np.sin(xs) - xs * np.cos(xs)) / xs ** 3
-    return out
-
-
-def stacked_profiles(delta, phi_coords, rng):
-    n = delta.shape[0]
-    radii_mpc = np.linspace(PROFILE_RMAX_MPC / PROFILE_NBINS,
-                            PROFILE_RMAX_MPC, PROFILE_NBINS)
-    radii_cells = radii_mpc / CELL_SIZE
-
-    kx = (2 * np.pi * np.fft.fftfreq(n)).astype(np.float32)[:, None, None]
-    ky = (2 * np.pi * np.fft.fftfreq(n)).astype(np.float32)[None, :, None]
-    kz = (2 * np.pi * np.fft.rfftfreq(n)).astype(np.float32)[None, None, :]
-    kmag = np.sqrt(kx * kx + ky * ky + kz * kz)
-    fk = sfft.rfftn(delta.astype(np.float32, copy=False), workers=-1)
-
-    n_phi = len(phi_coords)
-    pc = np.asarray(phi_coords, dtype=int) % n
-    null_idx = rng.integers(0, n, size=(NULL_DRAWS, n_phi, 3))
-
-    sphere_data = np.empty(PROFILE_NBINS)
-    sphere_null = np.empty((PROFILE_NBINS, NULL_DRAWS))
-    for j, R in enumerate(radii_cells):
-        field = sfft.irfftn(fk * _tophat_window(kmag * R), s=delta.shape,
-                            workers=-1)
-        sphere_data[j] = float(np.mean(
-            field[pc[:, 0], pc[:, 1], pc[:, 2]]))
-        sphere_null[j] = field[null_idx[..., 0], null_idx[..., 1],
-                               null_idx[..., 2]].mean(axis=1)
-        del field
-
-    vol = radii_cells ** 3
-    def to_shells(spheres):
-        shells = np.empty_like(spheres)
-        shells[0] = spheres[0]
-        dv = vol[1:] - vol[:-1]
-        if spheres.ndim == 2:
-            shells[1:] = (vol[1:, None] * spheres[1:]
-                          - vol[:-1, None] * spheres[:-1]) / dv[:, None]
-        else:
-            shells[1:] = (vol[1:] * spheres[1:]
-                          - vol[:-1] * spheres[:-1]) / dv
-        return shells
-
-    shell_data = to_shells(sphere_data)
-    shell_null = to_shells(sphere_null)
-    lo = np.percentile(shell_null, 2.5, axis=1)
-    hi = np.percentile(shell_null, 97.5, axis=1)
-    return radii_mpc, shell_data, lo, hi
-
-
-def significant_radius(radii_mpc, profile, lo):
-    below = profile < lo
-    if not below[0]:
-        return np.nan
-    k = 0
-    while k + 1 < len(below) and below[k + 1]:
-        k += 1
-    return float(radii_mpc[k])
+def phi_voids_table(snapshot, sim, method, prefix, data_root, work):
+    """'lamina phi-voids' for one snapshot (the potential's maxima and the catalogue of its grids with this process's
+    smoothing and gate, the seed CORRELATION_SEED + snapshot, the planes through the maxima): its table.
+    FileNotFoundError when the snapshot has no grids."""
+    if not lamina.has_grids(sim, snapshot, method, prefix, data_root):
+        raise FileNotFoundError(f"no {method} density grid in snapshot {snapshot} of {sim}")
+    lamina.run("phi-voids", *lamina.output_args(sim, snapshot, method, prefix, data_root), "-o", work,
+               "--seed", str(config.CORRELATION_SEED + int(snapshot)),
+               *match_args(), "--null-draws", str(int(NULL_DRAWS)),
+               "--rmax-mpc", repr(float(PROFILE_RMAX_MPC)), "--shells", str(int(PROFILE_NBINS)), "--slices",
+               *lamina.catalogue_args())
+    return lamina.read_table(work)
 
 
 def plot_profile(radii, profile, lo, hi, redshift, output_path):
@@ -158,10 +99,14 @@ def _phi_contour_levels(phi_slice, num=12):
     return np.linspace(lo, hi, num)
 
 
-def plot_max_slices(delta, phi, phi_coords, phi_values, void_coords,
-                    snapshot, redshift, output_dir):
-    n = delta.shape[0]
-    phi_coords = np.asarray(phi_coords, dtype=int) % n
+def plot_max_slices(t, snapshot, redshift, output_dir):
+    """One figure per potential maximum: the contrast and the potential on its z plane (the table's planes), the
+    voids within the footprint's half-width of the plane."""
+    n = FIELD_RESOLUTION
+    phi_coords = np.asarray(t['phi_maxima_coords'], dtype=int) % n
+    phi_values = np.asarray(t['phi_maxima_values'], dtype=float)
+    void_coords = t['void_coords']
+    plane = {int(z): k for k, z in enumerate(t['slice_z'])}
     void_coords = np.asarray(void_coords, dtype=int)
     if len(phi_coords) == 0:
         return
@@ -176,8 +121,8 @@ def plot_max_slices(delta, phi, phi_coords, phi_values, void_coords,
                    edgecolors='black', linewidths=1.4, zorder=6)
 
     for i, c in enumerate(phi_coords):
-        dsl = delta[:, :, c[2]]
-        psl = phi[:, :, c[2]]
+        dsl = t['delta_slices'][plane[int(c[2])]]
+        psl = t['phi_slices'][plane[int(c[2])]]
         dnorm = style.field_norm('delta', dsl)
         pnorm = style.field_norm('potential', psl)
 
@@ -290,60 +235,45 @@ def analyze_snapshot(snapshot, redshift, output_root, sim, method, prefix=None, 
     output_dir = output_root / f"snapshot_{snapshot}_z{redshift:.2f}"
     output_dir.mkdir(parents=True, exist_ok=True)
     try:
-        p = pipeline.products(snapshot, redshift, sim=sim, method=method, prefix=prefix, data_root=data_root)
-        _set_geometry(p.fs)
-        cat = p.voids()
-        maxima = p.phi_maxima()
-        phi_coords = np.asarray(maxima['coords'], dtype=int)
-        phi_values = np.asarray(maxima['values'], dtype=float)
-        void_coords = np.asarray(cat['coords'], dtype=int)
-        n_phi, n_voids = len(phi_coords), len(void_coords)
+        with tempfile.TemporaryDirectory(prefix="phi_voids_") as work:
+            t = phi_voids_table(snapshot, sim, method, prefix, data_root, Path(work) / "phi_voids.h5")
+        _set_geometry(t)
+        n_phi, n_voids = int(t['@n_phi']), int(t['@n_voids'])
         print(f"  phi maxima: {n_phi}, voids: {n_voids}")
         if n_phi == 0 or n_voids == 0:
             print("  Empty population; skipping")
             return None
 
-        delta = p.delta_smoothed
-        rng = np.random.default_rng(config.CORRELATION_SEED + int(snapshot))
-
-        void_tree = cKDTree(void_coords.astype(float),
-                            boxsize=FIELD_RESOLUTION)
-        stats = match_statistics(phi_coords.astype(float), void_tree, n_voids)
-        null = null_statistics(n_phi, void_tree, rng)
-        print(f"  match fraction (r < {MATCH_DIST_CELLS * CELL_SIZE:.1f} "
-              f"Mpc): {stats['match_fraction']:.3f} "
-              f"(null {null['frac_lo']:.3f}-{null['frac_hi']:.3f})")
+        stats = {k: t[f'@{k}'] for k in ('match_fraction', 'completeness', 'median_sep_mpc')}
+        null = {k: t[f'@{k}'] for k in ('frac_lo', 'frac_hi', 'med_lo', 'med_hi')}
+        print(f"  match fraction ({match_text(CELL_SIZE)}): {stats['match_fraction']:.3f} "
+              f"(null {null['frac_lo']:.3f}-{null['frac_hi']:.3f}); "
+              f"voids holding a maximum: {stats['completeness']:.3f}")
         print(f"  median separation: {stats['median_sep_mpc']:.2f} Mpc "
               f"(null {null['med_lo']:.2f}-{null['med_hi']:.2f})")
 
-        pc = phi_coords % FIELD_RESOLUTION
-        delta_at_max = delta[pc[:, 0], pc[:, 1], pc[:, 2]]
-        frac_neg = float(np.mean(delta_at_max < 0))
-        if n_phi >= 3:
-            spear_r, spear_p = spearmanr(phi_values, delta_at_max)
-        else:
-            spear_r, spear_p = np.nan, np.nan
-        print(f"  <delta> at maxima: {np.mean(delta_at_max):+.3f} "
+        delta_at_max = float(t['@delta_at_max_mean'])
+        frac_neg = float(t['@frac_neg'])
+        spear_r, spear_p = float(t['@spear_r']), float(t['@spear_p'])
+        print(f"  <delta> at maxima: {delta_at_max:+.3f} "
               f"(fraction underdense: {frac_neg:.2f}; "
               f"Spearman r = {spear_r:+.2f})")
 
         print(f"  Stacked profiles ({PROFILE_NBINS} shells to "
               f"{PROFILE_RMAX_MPC:.0f} Mpc, {NULL_DRAWS} null stacks)")
-        radii, profile, lo, hi = stacked_profiles(delta, phi_coords, rng)
-        r_sig = significant_radius(radii, profile, lo)
+        radii, profile, lo, hi = t['radii_mpc'], t['profile'], t['profile_lo'], t['profile_hi']
+        r_sig = float(t['@r_sig'])
         print(f"  profile significant out to r = {r_sig:.1f} Mpc"
               if np.isfinite(r_sig) else "  profile not significant at r->0")
         plot_profile(radii, profile, lo, hi, redshift,
                      output_dir / f'phi_profile_snap{snapshot}'
                                   f'_z{redshift:.2f}.png')
 
-        plot_max_slices(delta, p.phi, phi_coords, phi_values, void_coords,
-                        snapshot, redshift, output_dir)
-        p.release()
+        plot_max_slices(t, snapshot, redshift, output_dir)
 
         return {'snapshot': snapshot, 'z': redshift, 'n_phi': n_phi,
                 'n_voids': n_voids, 'stats': stats, 'null': null,
-                'delta_at_max': float(np.mean(delta_at_max)),
+                'delta_at_max': delta_at_max,
                 'frac_neg': frac_neg, 'radii': radii, 'profile': profile,
                 'lo': lo, 'hi': hi, 'r_sig': r_sig,
                 'spear_r': spear_r, 'spear_p': spear_p}
@@ -365,9 +295,7 @@ def main():
 
     print("Potential maxima <-> void minima (full-box slices + profiles)")
     print(f"  sim: {args.sim}; method: {args.method}")
-    print(f"  match radius: {MATCH_DIST_CELLS:g} cells "
-          f"({MATCH_DIST_CELLS * CELL_SIZE:.2f} Mpc); "
-          f"null draws: {NULL_DRAWS}")
+    print(f"  match: {match_text()}; null draws: {NULL_DRAWS}")
     output_root = Path(OUTPUT_DIR)
     output_root.mkdir(parents=True, exist_ok=True)
 
@@ -406,8 +334,8 @@ def main():
               f"{'null95%':>15} {'med_sep':>8} {'null95%':>15} "
               f"{'<d@max>':>8} {'f(d<0)':>7} {'r_sig':>6} "
               f"{'spear_r':>8} {'p':>9}")
-    lines = [f"phi-void correspondence v3 "
-             f"(match radius {MATCH_DIST_CELLS * CELL_SIZE:.2f} Mpc, "
+    lines = [f"phi-void correspondence v4 "
+             f"(match: {match_text(CELL_SIZE)}, "
              f"{NULL_DRAWS} null draws; r_sig = radius out to which the "
              f"stacked profile stays below its null band; spear_r = "
              f"Spearman rank corr. of phi height vs delta at the maxima, "

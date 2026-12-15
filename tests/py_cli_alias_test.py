@@ -91,13 +91,8 @@ CURRENT = {
                                         "panels": ["density", "sheet"], "project": "slab"})],
     "tools/void_outlines.py": [(["--sim", SIM, "--snap", "99", "--estimator", "ps", "--smooth-mpc", "2"],
                                 {"snap": 99, "method": "ps", "smooth_mpc": 2.0})],
-    "tools/compare_deposits.py": [(["--sim", SIM, "--snap", "99", "--prefix-a", "x", "--prefix-b", "y"],
-                                   {"snap": 99, "prefix_a": "x", "prefix_b": "y"})],
     "gui/void_cache.py": [(["build", "--sim", SIM, "--snap", "99", "--estimator", "dtfe"],
                            {"mode": "build", "sim": SIM, "snap": 99, "method": "dtfe"})],
-    "tools/merge_HDF5.py": [(["--sim-dir", "/d", "--snaps", "8", "17"], {"data_dir": "/d", "snaps": [8, 17]})],
-    "tools/make_image_plane.py": [(["--same-as", "x.json", "--plane-window", "0", "50", "0", "25", "--out", "s"],
-                                   {"same_as": "x.json", "plane_window": [0.0, 50.0, 0.0, 25.0], "out": "s"})],
     "analyze.py": [(["export", "--snaps", "099", "050", "--out", "/o", "--sim", SIM],
                     {"mode": "export", "snaps": ["099", "050"], "out": "/o", "sim": SIM})],
 }
@@ -113,16 +108,18 @@ def t_current(script):
 
 
 def t_plane_window_spread():
-    """make_image_plane.py --plane-window U0 U1 V0 V1 is the plane's u0, u1, v0, v1: --same-as finds a sidecar with
-    that window the same (exit 0) and one with the two ranges swapped different (exit 3)."""
-    tool = PY / "tools" / "make_image_plane.py"
+    """'lamina plane --plane-window U0 U1 V0 V1' is the plane's u0, u1, v0, v1: --same-as finds a sidecar with that
+    window the same (exit 0) and one with the two ranges swapped different (exit 3)."""
+    tool = PY.parent / "lamina"
+    if not tool.is_file():
+        raise AssertionError("./lamina is not built (make lamina)")
     with tempfile.TemporaryDirectory() as tmp:
         codes = []
         for u1, v1 in ((50.0, 25.0), (25.0, 50.0)):
             side = os.path.join(tmp, f"side_{u1:g}.json")
             with open(side, "w") as f:
                 json.dump({"box": 100.0, "planes": 1, "u0": 0.0, "u1": u1, "v0": 0.0, "v1": v1}, f)
-            r = subprocess.run([sys.executable, str(tool), "--same-as", side, "--plane-window", "0", "50", "0", "25"],
+            r = subprocess.run([str(tool), "plane", "--same-as", side, "--plane-window", "0", "50", "0", "25"],
                                capture_output=True, text=True, cwd=str(PY), timeout=120)
             codes.append((r.returncode, r.stdout.strip()))
     assert codes == [(0, "same"), (3, "differs")], codes
@@ -133,12 +130,16 @@ def t_no_abbreviation():
     cases = {"plot/plot_pk_compare.py": ["--sim", SIM, "--n-bin", "3"],
              "plot/plot_pointeval.py": ["--sims", "A", "--smooth-p", "1"],
              "plot/plot_halo_tracking.py": ["--sim", SIM, "--start", "50"],
-             "tools/merge_HDF5.py": ["-d", "/d", "--sim"],          # a prefix of --sim-dir
-             "tools/make_image_plane.py": ["--plane-win", "0", "1", "0", "1"],
              "analyze.py": ["check", "--sna", "099"]}
     for script, argv in cases.items():
         r = parse(script, argv)[0]
         assert r["code"] == 2 and "unrecognized arguments" in r["stderr"], (script, r)
+    lamina = PY.parent / "lamina"          # ./lamina: no prefix of an option either (cli.h kCliStyle)
+    if lamina.is_file():
+        for argv in (["merge", "-d", "/d", "--sim"], ["plane", "--plane-win", "0", "1", "0", "1"],
+                     ["stack", "--sna", "99"]):
+            r = subprocess.run([str(lamina), *argv], capture_output=True, text=True, timeout=60)
+            assert r.returncode == 2 and "unrecognised option" in r.stderr, (argv, r.returncode, r.stderr)
 
 
 def t_smooth_mpc_env():
@@ -162,9 +163,9 @@ def main():
     for script in CURRENT:
         names = " ".join(dict.fromkeys(a for argv, _ in CURRENT[script] for a in argv if a.startswith("--")))
         check(f"{script}: {names} parse to the values given", lambda s=script: t_current(s))
-    check("make_image_plane.py: --plane-window U0 U1 V0 V1 is the plane's u0, u1, v0, v1 (--same-as)",
+    check("lamina plane: --plane-window U0 U1 V0 V1 is the plane's u0, u1, v0, v1 (--same-as)",
           t_plane_window_spread)
-    check("no abbreviation is guessed (allow_abbrev=False)", t_no_abbreviation)
+    check("no abbreviation is guessed (allow_abbrev=False; ./lamina too)", t_no_abbreviation)
     check("DTFE_SMOOTH_MPC fixes the void smoothing in Mpc", t_smooth_mpc_env)
     return summary(blank_line=True, show_zero_skips=False)
 

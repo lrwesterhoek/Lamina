@@ -338,29 +338,22 @@ def t_cli():
 
 # ---------------------------------------------------------------- data-backed
 def t_tng100_grid():
-    """TNG100-3-Dark z = 0 (snapshot 99): the 256^3 block-mean catalogue at the production sigma keeps the distinct
-    voids (median R_v ratio within 3% of 1, >= 85% of the native voids matched)."""
-    from dtfelib import cli
+    """TNG100-3-Dark z = 0 (snapshot 99): 'lamina convergence' at the production sigma: the 256^3 block-mean
+    catalogue keeps the distinct voids (median R_v ratio within 3% of 1, >= 85% of the native voids matched).
+    Catalogues go to a scratch --cache-dir: nothing is written beside the data."""
+    from dtfelib import cli, lamina
+    import plot_void_convergence as pc
     sim = "TNG100-3-Dark"
     if not (cli.sim_dir(sim, data_root()) / "snapdir_099").is_dir():
         raise Skip(f"no {sim} snapdir_099 under {data_root()}")
-    if os.environ.get("DTFE_SIM") != sim:
-        raise Skip("the TNG100 frame needs DTFE_SIM=TNG100-3-Dark (run the data tier with it set)")
-    from dtfelib import pipeline, catalog, convergence as cv
-    prod = pipeline.products(99, sim=sim, method="ps")
-    try:
-        if prod._cached("voids") is None:
-            raise Skip("no fresh cached catalogue (plot_void_population.py builds it)")
-        cell, box, n, _src = catalog.frame_of(prod)
-        sigma = pipeline.smoothing_length_mpc()
-        if not cv.coarse_cache_path(prod, 2, box, sigma, n).exists():
-            raise Skip("no cached 256^3 block-mean catalogue (plot_void_convergence.py builds it)")
-        ref = prod.voids()
-        test = cv.coarse_catalog(prod, 2, sigma)
-    finally:
-        prod.release()
-    ra, rb = cv.distinct_rows(ref, n), cv.distinct_rows(test, n // 2)
-    s = cv.match_summary(cv.match(ref, ra, n, test, rb, n // 2, box, sigma), sigma)
+    if not lamina.has_grids(sim, 99, "ps", None, data_root()):
+        raise Skip(f"no {sim} PS-DTFE grids at snapshot 99")
+    with tempfile.TemporaryDirectory(prefix="convergence_tng_") as work:
+        path = Path(work) / "c.h5"
+        lamina.run("convergence", *lamina.output_args(sim, 99, "ps", None, data_root()), "-o", path, "--factors", 2,
+                   "--no-velocity", "--points", 50, "--n-boot", 10, "--cache-dir", work, say=lambda s: None)
+        grid = pc.grid_of(lamina.read_table(path))
+    s = grid["levels"][1]["summary"]
     assert abs(s["ratio_pct"][1] - 1.0) < 0.03 and s["n_matched"] >= 0.85 * s["n_ref"], s
     print(f"        TNG100 z=0: {s['n_matched']}/{s['n_ref']} matched, R_v ratio {s['ratio_pct'][1]:.3f}")
 

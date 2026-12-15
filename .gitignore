@@ -19,6 +19,8 @@
 /PS-DTFE-2d-double
 /lamina
 /o_lamina
+/lamina-app
+/o_app
 output/
 # header-copy artifact of 'make library' (copy_headers)
 /DTFE_include/

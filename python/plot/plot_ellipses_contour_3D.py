@@ -10,6 +10,7 @@ from dtfelib.figures import save_figure
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import pipeline
+from dtfelib import lamina
 from dtfelib.cli import make_parser, sim_dir
 from dtfelib.cli import run_series, report_series
 
@@ -306,8 +307,9 @@ def process_single_snapshot(snapshot, redshift, args):
         grid_n = p.fs.grid_n
         box_size = p.fs.meta.box_mpc
         redshift = p.redshift
-        cat = p.voids()
-        delta_slices = p.delta_slices()
+        cat = lamina.voids_of(p)
+        fl = lamina.fields_of(p)
+        delta_slices = {d: np.asarray(fl[f'delta_slice{d}'], dtype=np.float32) for d in (0, 1, 2)}
         p.release()
 
         deep = np.asarray(cat['deep'], dtype=bool)

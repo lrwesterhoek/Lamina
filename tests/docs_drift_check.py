@@ -123,7 +123,7 @@ def shell_arms(code):
 
 def declared_flags(texts):
     """Every option name the code DECLARES: an entry of the binaries' option table (src/user_options.cc and
-    src/analysis/lamina_main.cc, a line
+    ./lamina's: src/analysis/lamina_main.cc and its tool_*.cc, a line
     '("grid,g", ...)': the names have no dashes there), a script's case arm (shell_arms), a python parser's names
     (the literal names before the first keyword of an add_argument / add_list_arg / add_*_arg call, make_parser's
     snap_option) and a python test of its own command line ('"--smoke" in sys.argv'). A comment, a help text, a log
@@ -132,7 +132,7 @@ def declared_flags(texts):
     flags = set()
     for name, text in texts:
         code = code_lines(name, text)
-        if name.endswith(("user_options.cc", "analysis/lamina_main.cc")):
+        if name.endswith(("user_options.cc", "analysis/lamina_main.cc")) or re.search(r"analysis/tool_\w+\.cc$", name):
             flags.update("--" + m for m in re.findall(r'^\s*\(\s*"([A-Za-z][\w-]*)(?:,\w)?"\s*,', code, re.M))
         elif name.endswith(".sh"):
             flags |= shell_arms(code)

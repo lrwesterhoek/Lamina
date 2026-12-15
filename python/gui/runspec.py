@@ -26,8 +26,8 @@ from dtfelib import config  # noqa: E402  (python/dtfelib/config.py: only dtfeli
 PS_SCRIPT = REPO_ROOT / "scripts" / "run_ps_dtfe.sh"
 DTFE_SCRIPT = REPO_ROOT / "scripts" / "run_dtfe.sh"
 PIPELINE_SCRIPT = REPO_ROOT / "scripts" / "run_ps_pipeline.sh"
-STACK_SCRIPT = REPO_ROOT / "python" / "tools" / "pointeval_stack.py"      # a Grids job's slice stacks (OUTPUTS)
-COLUMNS_SCRIPT = REPO_ROOT / "python" / "tools" / "stack_columns.py"     # ... and their column copies
+LAMINA = REPO_ROOT / "lamina"         # the analysis program: 'lamina stack' (a Grids job's slice stacks, OUTPUTS),
+                                      # 'lamina columns' (their column copies), 'lamina merge' (the Data tab's merges)
 PLOT_DIR = REPO_ROOT / "python" / "plot"
 # FIGURES_ROOT (dtfelib.cli, = config.LOCAL_FIGURES_ROOT): DTFE_FIGURES_ROOT, else python/figures
 LEGACY_FIGURES_ROOT = REPO_ROOT / "python" / "figures"     # an earlier default, saved verbatim in specs
@@ -188,32 +188,39 @@ FAVOR_TEXT = {"speed": "The CPU and the GPU share the deposit: cells within ~3e-
 FAVOR_GPU_SHARE = "0.4"              # Speed's --gpu-share: the fastest split on the 2048^3 TNG windows and the 1024^3 box
 # What a Grids job writes (its Output row, OUTPUTS): the run scripts' grid files (the whole grid in memory at once), or a
 # SLICE STACK: PS-DTFE's exact cell averages of the same N^3 grid, written a few slices at a time by
-# python/tools/pointeval_stack.py ('--method exact --grid N') into <snapdir>/exact_stack_z<N>x<N>/ (stack_dir), so a
+# 'lamina stack' ('--method exact --grid N') into <snapdir>/exact_stack_z<N>x<N>/ (stack_dir), so a
 # 4096^3 field needs a few GB of memory; a stopped stack continues at its first unfinished slice, and Explore's Hi-res
 # slice menu opens it. A stack stores its own fields (STACK_FIELDS, the bytes per cell of dtfelib.pointstack.FIELDS;
-# the stack tool's three by default) and, ticked, its column copy after it (stack_columns.py: x- and y-planes read
+# the stack tool's three by default) and, ticked, its column copy after it ('lamina columns': x- and y-planes read
 # fast; as big again).
 OUTPUTS = ("grids", "stack")
 OUTPUT_NAME = {"grids": "Grid files", "stack": "Slice stack"}
 OUTPUT_TIP = {"grids": "The run scripts' grid files: the whole grid in memory at once (the default)",
-              "stack": "PS-DTFE's exact cell averages written slice by slice into a stack folder:\n"
+              "stack": "PS-DTFE's fields written slice by slice into a stack folder:\n"
                        "4096³ fits in memory, a stopped stack continues, Explore's Hi-res slice opens it"}
+# what a stack's pixels hold (the Stack fields group's choice; the words Explore's zoom uses): 'lamina stack --method'
+STACK_METHODS = (("exact", "Exact cell averages"), ("point", "Point values"))
+STACK_METHOD_TIP = {"exact": "Every pixel the exact average over its cell (mass conserved): PS-DTFE runs on a few "
+                             "slices at a time",
+                    "point": "The fields AT every pixel's centre, from the snapshot's tessellation: built once (as "
+                             "long as a grid run), then each slice is a request"}
 STACK_FIELDS = [("density", "density ρ/ρ̄", 4), ("streams", "stream count", 2), ("caustic", "caustics", 1),
                 ("velocity", "velocity", 12), ("dispTrace", "velocity dispersion σ", 4), ("velDiv", "divergence", 4)]
 STACK_BYTES = {name: b for name, _, b in STACK_FIELDS}
 STACK_FILES = {"density": "density.f32", "streams": "streams.u16", "caustic": "caustic.u8",
                "velocity": "velocity.f32", "dispTrace": "dispTrace.f32", "velDiv": "velDiv.f32"}
-STACK_DEFAULT_FIELDS = ["density", "streams", "caustic"]     # pointeval_stack.py's (dtfelib.pointstack.DEFAULT_FIELDS)
+STACK_DEFAULT_FIELDS = ["density", "streams", "caustic"]     # 'lamina stack''s (dtfelib.pointstack.DEFAULT_FIELDS)
 STACK_AXIS = "z"                     # the stack tool's default axis: x-y slices, as the pipeline's image plane
-# pointeval_stack.py's own numbers that the launcher's disk check repeats (tests/py_gui_runspec_test.py holds them
-# equal): the free disk it keeps beyond a new stack, the window's memory per cell for each stored field and the share of
-# the memory a run's window takes (its slices per run, at most STACK_MAX_SLICES_PER_RUN), and the grids each run writes
-# into the stack folder before they are copied in (4-byte words per cell: 6, + 3 velocity, 7 dispersion, 9 gradient)
+# 'lamina stack''s own numbers (src/analysis/tool_stack.cc) that the launcher's disk check repeats
+# (tests/py_gui_runspec_test.py holds them equal): the free disk it keeps beyond a new stack, the window's memory per
+# cell for each stored field and the share of the memory a run's window takes (its slices per run, at most
+# STACK_MAX_SLICES_PER_RUN), and the grids each run writes into the stack folder before they are copied in (4-byte
+# words per cell: 6, + 3 velocity, 7 dispersion, 9 gradient)
 STACK_MARGIN_GB = 2.0
 STACK_CELL_BYTES = {"density": 86, "streams": 0, "caustic": 27, "velocity": 108, "dispTrace": 282, "velDiv": 710}
 STACK_MEMORY_SHARE = 0.30
 STACK_MAX_SLICES_PER_RUN = 64
-STACK_COLUMNS_MARGIN_GB = 5.0        # stack_columns.py keeps this much free
+STACK_COLUMNS_MARGIN_GB = 5.0        # 'lamina columns' keeps this much free
 # the Advanced overrides a slice stack does not take (_refusal: the checks list says so); its partitions, concurrent
 # partitions, memory budget and device it does (stack_command)
 STACK_REFUSED = {"nsub": "a slice stack holds exact cell averages",
@@ -734,7 +741,8 @@ class RunSpec:
                                      # other settings, an incomplete checkpoint -- which fails every time)
     output: str = "grids"            # "grids" | "stack" (OUTPUTS): the grid files, or a slice stack per snapshot
     stack_fields: list[str] = field(default_factory=lambda: list(STACK_DEFAULT_FIELDS))   # a stack's (STACK_FIELDS)
-    stack_columns: bool = False      # a stack's column copy too, after it (stack_columns.py: as big as the stack)
+    stack_columns: bool = False      # a stack's column copy too, after it ('lamina columns': as big as the stack)
+    stack_method: str = "exact"      # what a stack's pixels hold (STACK_METHODS): exact cell averages or point values
     advanced: dict = field(default_factory=dict)   # the Advanced overrides (ADVANCED_KEYS -> value; absent =
                                      # Automatic); saved only when not empty (_with_advanced). The last field
 
@@ -744,6 +752,8 @@ class RunSpec:
         self.favor = job_favor(self)
         if self.output not in OUTPUTS:              # (a hand-edited setting: the grid files, the default)
             self.output = "grids"
+        if self.stack_method not in dict(STACK_METHODS):
+            self.stack_method = "exact"
         names = self.stack_fields if isinstance(self.stack_fields, (list, tuple)) else STACK_DEFAULT_FIELDS
         self.stack_fields = [n for n, _, _ in STACK_FIELDS if n in names]     # known ones, in the stack tool's order
         self.advanced = clean_advanced(self.advanced, type(self))
@@ -920,8 +930,10 @@ class RunSpec:
 
     # ------------------------------------------------------------------ slice stacks (Output: Slice stack)
     def stack_dir(self, snap: int) -> Path:
-        """Where pointeval_stack.py writes snapshot 'snap''s stack of this grid (its default folder for '--grid N')."""
-        return self.sim_path() / f"snapdir_{int(snap):03d}" / f"exact_stack_{STACK_AXIS}{self.grid}x{self.grid}"
+        """Where 'lamina stack' writes snapshot 'snap''s stack of this grid (its default folder for '--grid N':
+        exact_stack_... or pointeval_stack_..., by the method)."""
+        kind = "exact_stack" if self.stack_method == "exact" else "pointeval_stack"
+        return self.sim_path() / f"snapdir_{int(snap):03d}" / f"{kind}_{STACK_AXIS}{self.grid}x{self.grid}"
 
     def stack_bytes(self) -> int:
         """One snapshot's stack on the disk: the grid's cells times the stored fields' bytes (the column copy as much
@@ -929,14 +941,17 @@ class RunSpec:
         return self.grid ** 3 * sum(STACK_BYTES[n] for n in self.stack_fields)
 
     def stack_slices_per_run(self) -> int:
-        """The slices each PS-DTFE run of the stack takes (pointeval_stack.py exact_slices_per_run, from the memory)."""
+        """The slices each PS-DTFE run of the stack takes ('lamina stack' exact_slices_per_run, from the memory)."""
         per_slice = self.grid ** 2 * (STACK_CELL_BYTES["density"]
                                       + sum(STACK_CELL_BYTES[n] for n in self.stack_fields if n != "density")) * 1.25
         ram = machine_ram_gb() * 1e9 or 16e9
         return max(1, min(STACK_MAX_SLICES_PER_RUN, self.grid, int(STACK_MEMORY_SHARE * ram // per_slice)))
 
     def stack_run_bytes(self) -> int:
-        """The grids a run writes into the stack folder before they are copied in (gone after each run)."""
+        """The grids a run writes into the stack folder before they are copied in (gone after each run); point values
+        are written straight into the stack."""
+        if self.stack_method != "exact":
+            return 0
         words = (6 + 3 * ("velocity" in self.stack_fields) + 7 * ("dispTrace" in self.stack_fields)
                  + 9 * ("velDiv" in self.stack_fields))
         return self.stack_slices_per_run() * self.grid ** 2 * 4 * words
@@ -953,7 +968,7 @@ class RunSpec:
                 row.update(status="new", left=total)
             elif "error" in st:
                 row["status"] = "unreadable"
-            elif (st["method"] != "exact" or (st["slices"], st["nu"], st["nv"]) != (self.grid,) * 3
+            elif (st["method"] != self.stack_method or (st["slices"], st["nu"], st["nv"]) != (self.grid,) * 3
                   or set(st["fields"]) != set(self.stack_fields)):
                 row["status"] = "other"
             else:
@@ -975,17 +990,27 @@ class RunSpec:
         return list(self.stack_fields)
 
     def stack_command(self, snap: int) -> tuple[list[str], dict[str, str]]:
-        """pointeval_stack.py's call for one snapshot's stack: the exact cell averages of this grid, along z, with the
-        job's fields, machine use, device (the Exact deposit row, or a passed Advanced Device), partitions, concurrent
-        partitions and tessellation cache (none: the stack tool's, '.dtfe-tessellation-cache' beside the data)."""
+        """'lamina stack''s call for one snapshot's stack: this grid's exact cell averages or point values (its pixel
+        centres), along z, with the job's fields, machine use, partitions and tessellation cache (none: the stack
+        tool's, '.dtfe-tessellation-cache' beside the data); exact cell averages also the device (the Exact deposit
+        row, or a passed Advanced Device) and the concurrent partitions. Point values come from the snapshot's
+        tessellation (flat meshes: built at the first start, then mapped), the device the program's pick."""
         m = self.mode()
+        exact = self.stack_method == "exact"
         env = {"DTFE_DATA_ROOT": str(self.data_root)}
-        env.update(gpu_pin_env(m.gpu))
+        env.update(gpu_pin_env(m.gpu if exact else None))
         budget = job_memory_budget(self)
         if budget > 0:
             env["DTFE_MEM_BUDGET_GB"] = f"{budget:g}"
-        argv = [PYTHON, str(STACK_SCRIPT), "--sim", self.sim, "--snap", str(int(snap)), "--method", "exact",
+        argv = [str(LAMINA), "stack", "--sim", self.sim, "--snap", str(int(snap)), "--method", self.stack_method,
                 "--grid", str(self.grid), "--fields", *self.stack_fields_of(snap), "--run-mode", self.run_mode]
+        if not exact:
+            part = job_partition(self)
+            if part > 0:
+                argv += ["--partition", str(part)]
+            if self.tess_cache:
+                argv += ["--cache", str(Path(self.tess_cache).expanduser())]
+            return argv, env
         if m.favor == "speed" or m.gpu:     # Speed, or the Advanced Device: the GPU (alone: '--gpu-share 1') or both
             argv += ["--favor", "speed"] + (["--gpu-share", "1"] if m.gpu and m.gpu_share == "1" else [])
         elif m.gpu is False:                # Accuracy, or the Advanced Device CPU
@@ -1004,11 +1029,11 @@ class RunSpec:
         out = []
         for n in sorted(set(self.snapshots)):
             argv, env = self.stack_command(n)
-            label = f"exact stack {self.sim} {int(n):03d}"
+            label = f"{'exact' if self.stack_method == 'exact' else 'point'} stack {self.sim} {int(n):03d}"
             out.append(Step(label, argv, env))
             if self.stack_columns:
                 out.append(Step(f"column copy {self.sim} {int(n):03d}",
-                                [PYTHON, str(COLUMNS_SCRIPT), str(self.stack_dir(n))], {}, after=label))
+                                [str(LAMINA), "columns", str(self.stack_dir(n))], {}, after=label))
         return out
 
     def stack_problems(self) -> list[tuple[str, str]]:
@@ -1018,8 +1043,8 @@ class RunSpec:
         out = _run_option_problems(self) + advanced_problems(self)
         if self.estimator != "ps":
             out.append(("error", "a slice stack is PS-DTFE's: choose PS-DTFE"))
-        if self.quality == "fast":
-            out.append(("error", "a slice stack holds exact cell averages: choose Exact"))
+        if self.quality == "fast" and self.stack_method == "exact":
+            out.append(("error", "a stack of exact cell averages needs Exact: choose Exact, or Point values"))
         if not self.stack_fields:
             out.append(("error", "no stack fields ticked"))
         if not binary_built("ps"):
@@ -1035,7 +1060,8 @@ class RunSpec:
         writers = stack_writers()
         for r in plan:
             st, where = r["state"], f"snapshot {r['snap']:03d}: {r['dir'].name}"
-            busy = [pid for pid, args in writers if writes_stack(args, self.sim, r["snap"], self.grid, r["dir"])]
+            busy = [pid for pid, args in writers
+                    if writes_stack(args, self.sim, r["snap"], self.grid, r["dir"], self.stack_method)]
             if busy:            # (two runs of one stack: the same slices twice, and twice the memory)
                 out.append(("error", f"{where} is being written now by another run (pid {busy[0]}, started outside "
                                      "this window): wait for it to finish, or stop it first"))
@@ -1043,7 +1069,7 @@ class RunSpec:
             if r["status"] == "unreadable":
                 out.append(("error", f"{where}: its stack.json cannot be read ({st['error']}); move the folder away"))
             elif r["status"] == "other":
-                same = st["method"] == "exact" and (st["slices"], st["nu"], st["nv"]) == (self.grid,) * 3
+                same = st["method"] == self.stack_method and (st["slices"], st["nu"], st["nv"]) == (self.grid,) * 3
                 out.append(("error", f"{where} holds " + (f"other fields ({', '.join(st['fields'])}): tick those to "
                                                          "continue it" if same else "another stack")
                                      + ", or move the folder away (it is never overwritten)"))
@@ -1077,7 +1103,8 @@ class RunSpec:
         n = len(set(self.snapshots))
         text = (f"slice stack {self.grid}³, {_size_gb(self.stack_bytes())} per snapshot"
                 + (" (+ its column copy)" if self.stack_columns else "")
-                + f", {self.stack_slices_per_run()} slices per run")
+                + (f", {self.stack_slices_per_run()} slices per run" if self.stack_method == "exact"
+                   else ", point values"))
         if plan:
             need = sum(r["left"] + r["columns"] for r in plan)
             try:
@@ -1306,9 +1333,9 @@ def _busy_problems() -> list[tuple[str, str]]:
                                                                 for pid, name, gb in procs["runs"])
                                + "; two production runs do not fit in memory together"))
     if procs["servers"]:
-        out.append(("info", "query server in memory: " + ", ".join(f"{name} (pid {pid}{_gb_text(gb)})"
-                                                                     for pid, name, gb in procs["servers"])
-                            + "; a large run has to fit beside it (stop the server first if it does not)"))
+        out.append(("info", "a tessellation loaded in Explore: " + ", ".join(f"{name} (pid {pid}{_gb_text(gb)})"
+                                                                         for pid, name, gb in procs["servers"])
+                            + "; a large run has to fit beside it (Unload it on Explore's Zoom tab if it does not)"))
     return out
 
 
@@ -1379,7 +1406,7 @@ ADAPTIVE_MIN_NU = 1024          # the adaptive plane size never goes below this
 POINTEVAL_DERIVATIVE_SMOOTH = 10.0   # == dtfelib.pointeval.DERIVATIVE_SMOOTH (not imported: it pulls in matplotlib)
 POINTEVAL_FIELDS = ("density", "streams", "speed", "dispTrace", "dispMag", "velDiv", "velShear", "velVort",
                     "denGradMag")    # == the keys of dtfelib.pointeval.STYLES (plot_pointeval.py --maps)
-PLANE_GHOSTING_MIN = 16              # make_image_plane.py: fewer planes across a slab ghost every inclined structure
+PLANE_GHOSTING_MIN = 16              # lamina plane: fewer planes across a slab ghost every inclined structure
 # the options that only change the figures: they do not enter the memory key
 PIPELINE_RENDER_KEYS = ("render", "render_fields", "render_project", "render_smooth", "render_smooth_derivatives",
                         "render_fixed_range", "render_force")
@@ -1595,6 +1622,49 @@ _OVERLAPS = Opt("keep_overlaps", "keep overlapping voids", "bool", False,
 
 CROSSBOX_SIMS = "TNG50-3-Dark TNG100-3-Dark TNG300-3-Dark"     # the boxes the launcher's cross-box figure compares
 
+# halo tracking's PS velocity-gradient family (dtfelib.cli PS_GRADIENT_CHOICES)
+_PS_GRADIENT = Opt("ps_gradient", "PS velocity gradient", "choice", "mean-field", ("mean-field", "stored"),
+                   help="PS grids only: mean-field, the derivatives of the mean velocity (as standard DTFE stores "
+                        "them); stored, the PS program's own gradient grids")
+# plot_void_halos.py's options (its DEFAULTS; only a changed value reaches the command)
+HALO_ROW, CUT_ROW, SHELL_ROW, BIAS_ROW, CENSUS_ROW, STATS_ROW = (
+    "Halos", "Halo cut", "Shells", "Bias", "Census", "Statistics")
+VOID_HALO_OPTS = (
+    Opt("halos", "kind", "choice", "groups", ("groups", "centrals", "subhalos"),
+        help="groups: FoF groups; centrals: each group's central subhalo; subhalos: every subhalo", row=HALO_ROW),
+    Opt("mass", "mass", "choice", "default", ("default", "m200c", "m200m", "fof", "subhalo"),
+        help="default: M200c for groups, the subhalo mass otherwise; subhalos have only their own mass",
+        row=HALO_ROW),
+    Opt("halo_source", "from", "choice", "auto", ("auto", "catalogue", "trees"),
+        help="auto: the snapshot's group catalogue when it has one, else the merger trees", row=HALO_ROW),
+    Opt("min_particles", "min particles", "int", 100, help="halos with fewer particles are left out", row=CUT_ROW),
+    Opt("mass_edges", "mass bins (Msun)", "text", "",
+        help="lower edges, space-separated, the last bin open; empty: 1, 10 and 100 times the smallest halo",
+        row=CUT_ROW),
+    Opt("x_max", "out to R", "float", 3.0, help="the outermost shell, in void radii", limits=(0.5, 20.0, 2),
+        row=SHELL_ROW),
+    Opt("x_bins", "shells", "int", 30, row=SHELL_ROW),
+    Opt("hmf_x", "mass function within R", "float", 1.0,
+        help="the void mass function counts the halos within this many void radii", limits=(0.1, 10.0, 2),
+        row=SHELL_ROW),
+    Opt("fit_x", "fit to R", "float", 0.0, help="the linear bias fit uses the shells out to here; 0: all",
+        limits=(0.0, 20.0, 2), row=BIAS_ROW),
+    Opt("bias_min_delta", "min |delta_m|", "float", 0.1,
+        help="the per-shell bias only where the matter contrast is at least this far from 0", limits=(0.0, 1.0, 3),
+        row=BIAS_ROW),
+    Opt("census", "radii (R)", "text", "0.5 1 2", help="the census counts the halos within these radii",
+        row=CENSUS_ROW),
+    Opt("randoms", "randoms", "int", 10, help="random spheres per void for the census; 0: none", row=CENSUS_ROW),
+    Opt("massive", "massive (Msun)", "text", "1e13 1e14",
+        help="each void records how far the nearest halo above each of these masses lies", row=CENSUS_ROW),
+    Opt("sample", "Voids", "choice", "resolved", ("resolved", "deep"),
+        help="deep: only the voids whose centre is below the deep-void threshold"),
+    _RADIUS, _OVERLAPS, _SMOOTH_MPC,
+    Opt("n_boot", "bootstrap", "int", 200, help="bootstrap resamples over the voids", row=STATS_ROW),
+    Opt("min_count", "min voids", "int", 5, help="voids a size bin needs to be stacked", row=STATS_ROW),
+    Opt("seed", "seed", "int", 0, help="seed of the bootstrap and the random spheres", row=STATS_ROW),
+)
+
 # the void scripts' own options, their defaults the scripts' (the runspec test compares them): only a
 # changed value adds its flag, so the exported command shows exactly what runs
 RV_DEFINITIONS = ("crossing", "delta08", "ridge")      # dtfelib.catalog.R_V_DEFINITIONS (not imported: launch time)
@@ -1796,13 +1866,21 @@ FIGURE_SETS: tuple[FigureSet, ...] = (
                     Opt("subhalos", "Subhalo IDs", "text", "",
                         help="SubfindIDs at the reference snapshot, space-separated (replaces the top N)"),
                     Opt("environment", "Field environment", "bool", True),
-                    Opt("min_ratio", "Merger ratio to mark", "float", 0.1))),
+                    Opt("min_ratio", "Merger ratio to mark", "float", 0.1),
+                    Opt("max_particles", "Shape particles (at most)", "int", 2_000_000,
+                        help="a halo with more particles is measured from every k-th one"),
+                    _RAW, _PS_GRADIENT)),
     FigureSet("voidprof", "Void profiles", "plot/plot_void_profiles.py", "series",
               "Stacked density, radial velocity and single-stream fraction around the voids, in units of each "
               "void's radius, per size bin, at the selected snapshots.", "void_profiles/<sim>",
               opts=(_RADIUS, Opt("sample", "Voids", "choice", "resolved", ("resolved", "deep"),
                                  help="deep: only the voids whose centre is below the deep-void threshold"),
                     _OVERLAPS, _SMOOTH_MPC)),
+    FigureSet("voidhalos", "Halos around voids", "plot/plot_void_halos.py", "series",
+              "Halo number profiles and halo bias around the voids per halo-mass bin beside the matter profile, the "
+              "halo mass function inside the voids against the box, and a census of the halos near each void "
+              "against random spheres. Needs the group catalogue of each snapshot, or the merger trees.",
+              "void_halos/<sim>", opts=VOID_HALO_OPTS),
     FigureSet("webstreams", "Streams by web environment", "plot/plot_web_streams.py", "series",
               "Volume and mass fractions of every T-web and V-web class by stream multiplicity, per snapshot "
               "and across redshift.", "web_streams/<sim>",
@@ -1832,7 +1910,6 @@ FIGURE_SET = {fs.key: fs for fs in FIGURE_SETS}
 
 # ---------------------------------------------------------------------- download and merge
 DOWNLOAD_SCRIPT = REPO_ROOT / "scripts" / "download_snapshots.sh"
-MERGE_TOOL = REPO_ROOT / "python" / "tools" / "merge_HDF5.py"
 API_KEY_FILE = Path.home() / ".tng_api_key"     # download_snapshots.sh reads it (or TNG_API_KEY)
 
 # DM particles per side of every TNG run (the -Dark twin has the same DM count).
@@ -2050,7 +2127,7 @@ def _redshift(path: Path) -> float | None:
 
 
 def planes(sim_path: Path) -> list[Path]:
-    """--sample-points files next to the snapshots (make_image_plane.py output)."""
+    """--sample-points files next to the snapshots ('lamina plane' output)."""
     return sorted(p for p in Path(sim_path).glob("*plane*.bin") if p.is_file())
 
 
@@ -2193,8 +2270,9 @@ _STACK_RUNS: tuple[float, list] = (-1e9, [])
 
 
 def stack_writers(max_age: float = 2.0) -> list[tuple[int, str]]:
-    """(pid, command line) of the slice-stack runs (pointeval_stack.py) alive on this machine that this launcher did
-    not start itself (a Terminal's, another launcher's): one ps call, kept for max_age seconds."""
+    """(pid, command line) of the slice-stack runs ('lamina stack', or an older pointeval_stack.py) alive on this
+    machine that this launcher did not start itself (a Terminal's, another launcher's): one ps call, kept for max_age
+    seconds."""
     global _STACK_RUNS
     now = time.monotonic()
     if now - _STACK_RUNS[0] > max_age:
@@ -2208,7 +2286,7 @@ def stack_writers(max_age: float = 2.0) -> list[tuple[int, str]]:
 
 
 def stack_writer_lines(text: str, me: int) -> list[tuple[int, str]]:
-    """The pointeval_stack.py processes in ps output ('pid ppid args' lines), but this launcher's own children."""
+    """The slice-stack processes in ps output ('pid ppid args' lines), but this launcher's own children."""
     out = []
     for line in text.splitlines():
         parts = line.split(None, 2)
@@ -2218,19 +2296,22 @@ def stack_writer_lines(text: str, me: int) -> list[tuple[int, str]]:
     return out
 
 
-# a Python running the stack tool: the interpreter (any path; macOS's framework 'Python'), its flags, the script (a path
-# that may hold spaces)
-_STACK_PROCESS = re.compile(r"(?i)^\S*python[\d.]*\s+(?:-\S+\s+)*.*?pointeval_stack\.py(?:\s|$)")
+# the stack tool: 'lamina stack' (the program by any path, which may hold spaces), or a Python running the stack script
+# of a checkout from before the C++ port (the interpreter, any path; macOS's framework 'Python'; its flags; the script)
+_STACK_PROCESS = re.compile(r"(?i)^(?:.*?(?:^|/)lamina\s+stack(?:\s|$)"
+                            r"|\S*python[\d.]*\s+(?:-\S+\s+)*.*?pointeval_stack\.py(?:\s|$))")
 
 
-def writes_stack(args: str, sim: str, snap: int, grid: int, folder) -> bool:
-    """Is this pointeval_stack.py command line writing snapshot 'snap''s exact stack of an N^3 grid of 'sim' (its
-    default folder), or the folder 'folder' (an explicit -o)?"""
+def writes_stack(args: str, sim: str, snap: int, grid: int, folder, method: str = "exact") -> bool:
+    """Is this stack command line writing snapshot 'snap''s stack of an N^3 grid of 'sim' by 'method' (its default
+    folder), or the folder 'folder' (an explicit -o)? (A command without --method is a point stack: the tool's
+    default.)"""
     if str(folder) in args:
         return True
     word = lambda flag, v: re.search(rf"(?:^|\s){flag}(?:\s+|=){v}(?:\s|$)", args)      # noqa: E731
     return bool(word("--sim", re.escape(sim)) and word("--snap", f"0*{int(snap)}") and word("--grid", str(grid))
-                and word("--method", "exact") and not re.search(r"--axis(?:\s+|=)[xy]\b", args)
+                and (word("--method", method) if method == "exact" or re.search(r"--method(?:\s|=)", args) else True)
+                and not re.search(r"--axis(?:\s+|=)[xy]\b", args)
                 and not re.search(r"(?:^|\s)(?:-o|--out)(?:\s|=)", args)
                 and not re.search(r"--(?:window|range|nu|slices)(?:\s|=)", args))
 
@@ -2247,14 +2328,22 @@ def _gb_text(gb) -> str:
 
 # ---------------------------------------------------------------------- keep-awake
 # the run scripts hold their own power assertion ('caffeinate -i -m -w $$'); run_ps_pipeline.sh runs
-# run_ps_dtfe.sh, so it is covered too; pointeval_stack.py (a slice stack) holds its own ('caffeinate -i -w <pid>')
-SELF_CAFFEINATED = ("run_ps_dtfe.sh", "run_dtfe.sh", "run_ps_pipeline.sh", "pointeval_stack.py")
+# run_ps_dtfe.sh, so it is covered too; 'lamina stack' (a slice stack) holds its own ('caffeinate -i -w <pid>')
+SELF_CAFFEINATED = ("run_ps_dtfe.sh", "run_dtfe.sh", "run_ps_pipeline.sh")
+
+
+def self_caffeinated(step_argv) -> bool:
+    """Does this step hold its own power assertion: a run script, or 'lamina stack'?"""
+    argv = [str(a) for a in step_argv]
+    if any(Path(a).name in SELF_CAFFEINATED for a in argv):
+        return True
+    return len(argv) > 1 and Path(argv[0]).name == "lamina" and argv[1] == "stack"
 
 
 def keep_awake_argv(step_argv, pid: int) -> list[str] | None:
     """The command that keeps the Mac awake while process 'pid' (a step the launcher started) lives, or None
     (not macOS, no caffeinate, or a run script that holds its own assertion)."""
-    if sys.platform != "darwin" or not pid or any(Path(str(a)).name in SELF_CAFFEINATED for a in step_argv):
+    if sys.platform != "darwin" or not pid or self_caffeinated(step_argv):
         return None
     exe = shutil.which("caffeinate")
     return [exe, "-i", "-m", "-w", str(int(pid))] if exe else None
@@ -2317,7 +2406,7 @@ def memory_text(mem: dict, procs: dict | None = None) -> str:
     if mem.get("swap_used_gb") is not None:
         tot = mem.get("swap_total_gb")
         bits.append(f"swap {mem['swap_used_gb']:.1f}" + (f" of {tot:.1f} GB" if tot else " GB"))
-    for key, what in (("runs", ""), ("servers", " server")):
+    for key, what in (("runs", ""), ("servers", " tessellation")):
         for pid, name, gb in (procs or {}).get(key, []):
             bits.append(f"{name}{what} pid {pid}{_gb_text(gb)}")
     return " · ".join(bits) or "memory: unknown"
@@ -2418,7 +2507,7 @@ _PARTS = re.compile(r"\[partitions (\d+)/(\d+) \| (\d+)%\]\s+elapsed ([^,]+),\s*
                     r"(?:ETA ~?(\d+h(?: \d+m)?(?: \d+s)?|\d+m(?: \d+s)?|\d+s)|done)")
 # wget -nv: one line per file fetched ('... URL:<url> [<bytes>/<bytes>] -> "<path>" [1]')
 _WGET = re.compile(r'URL:\S+ \[(\d+)(?:/\d+)?\] -> "([^"]+\.hdf5)"')
-_CHUNK = re.compile(r"^\s*\[(\d+)/(\d+)\] ")                  # merge_HDF5.py: '  [k/N] ...'
+_CHUNK = re.compile(r"^\s*\[(\d+)/(\d+)\] ")                  # lamina merge: '  [k/N] ...'
 # lines that mean something went wrong although the tool exits 0 (download/merge report, not fail)
 PROBLEM = re.compile(r"MISMATCH|Problem: Can't find|Error downloading|Error: |FAILED|NOT deleting")
 PROGRESS = re.compile(r"\s*\[partitions \d+/\d+ \| \d+%\][^\n\[]*")   # the fragment to hide in logs
@@ -2427,7 +2516,7 @@ _SNAP = re.compile(r"Processing snapshot (\d+)")
 # reaches run_ps_dtfe.sh in the environment; the pattern takes a ' -m' before the snapshots too)
 _PLAN = re.compile(r"^\+ .*run_ps_dtfe\.sh -s (\S+) -g \d+(?: -m)?((?: \d+)+)\s*$")
 _SIM = re.compile(r"^== (\S+): snapshots")
-# pointeval_stack.py, each slice written: '... | 368/4096 written, ETA 20 h 41 min (about 16:52)' (no ETA at the last)
+# lamina stack, each slice written: '... | 368/4096 written, ETA 20 h 41 min (about 16:52)' (no ETA at the last)
 _STACK = re.compile(r"\| (\d+)/(\d+) written(?:, ETA ([^(]+?) \(about (\d{1,2}:\d{2})\))?\s*$")
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 

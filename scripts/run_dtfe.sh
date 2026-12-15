@@ -17,6 +17,18 @@ set -uo pipefail   # no -e: a batch goes on after a failed snapshot (config.sh, 
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"   # the binaries and Makefile live one level up
+# The batch runs through 'lamina run dtfe' (the rewrite's driver: the same options, knobs, output and logs) when
+# ./lamina is built (LAMINA_BIN names another); LAMINA_RUN=0 runs the bash steps below instead, which stay until the
+# launcher and the checks no longer read this file's text. LAMINA_RUN=1 insists on lamina.
+case "${LAMINA_RUN:-}" in
+    0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) ;;
+    *)  LAMINA_BIN="${LAMINA_BIN:-${REPO_ROOT}/lamina}"
+        if [ -x "${LAMINA_BIN}" ]; then
+            export LAMINA_REPO="${REPO_ROOT}"; exec "${LAMINA_BIN}" run dtfe --as "$0" -- "$@"
+        elif [ -n "${LAMINA_RUN:-}" ]; then
+            echo "Error: LAMINA_RUN=${LAMINA_RUN}, but there is no lamina at ${LAMINA_BIN} ('make lamina' builds it)" >&2; exit 2
+        fi ;;
+esac
 # Padding of each partition and of each thread's sub-box: standard DTFE's default is 15, not config.sh's 50
 # (the PS-DTFE scripts' value). 15 is complete (no '*.badGridPoints*' file) on the z = 0 snapshots of
 # TNG50/100/300-3-Dark. A PADDING from the caller wins: config.sh keeps it in CALLER_PADDING.

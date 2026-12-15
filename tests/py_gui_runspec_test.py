@@ -317,7 +317,7 @@ def _pipeline(tmp, sim):
     pipe.plan_only = False
     check("stale(): no slices yet -> every snapshot", pipe.stale("TNG100-3-Dark") == ([4, 99], 2))
     (sim / "hires_plane_z64.bin").touch()
-    # a sidecar as make_image_plane.py writes it (an unreadable one counts as 'differs')
+    # a sidecar as 'lamina plane' writes it (an unreadable one counts as 'differs')
     (sim / "hires_plane_z64.json").write_text('{"box": 100.0, "center": 50.0, "planes": 1, "thickness": 2.0, '
                                                '"nu": 64, "nv": 64, "u0": 0.0, "u1": 100.0, "v0": 0.0, "v1": 100.0}')
     for n in (4, 99):
@@ -466,7 +466,7 @@ def _download_merge(tmp):
         d = rs.DataSpec(data_root=str(tmp), sim="TNG50-4-Dark", snapshots=[99, 50], download_groupcats=True,
                         download_trees=True, download_ics=True, merge_groupcats=True, merge_trees=True,
                         convert_ics=True, delete_chunks=True)
-        got = [(st.label, st.argv[1:] if st.argv[0] != rs.PYTHON else st.argv[2:]) for st in d.steps()]
+        got = [(st.label, st.argv[1:] if st.argv[0] != str(rs.LAMINA) else st.argv[2:]) for st in d.steps()]
         check("downloads (snapshots, groups, trees, ICs) first, then merges, into the family folder",
               [lbl for lbl, _ in got] == ["download snapshots 50 99", "download group catalogues 50 99",
                                           "download merger trees", "download initial conditions",
@@ -3250,17 +3250,20 @@ def point_window(tmp: Path):
 _HELP_OPTIONS: dict = {}
 
 
-def help_options(script: Path) -> set:
-    """The option names a python script's --help lists, as whole words: '--size' in the text of '--size-smooth' is
-    no match (a substring test would pass any prefix of a listed option). Cached per script."""
+def help_options(script: Path, command: str = "") -> set:
+    """The option names a python script's --help lists (or './lamina <command> --help'), as whole words: '--size' in
+    the text of '--size-smooth' is no match (a substring test would pass any prefix of a listed option). Cached per
+    script."""
     import re
     import subprocess as _sp
-    if script not in _HELP_OPTIONS:
-        out = _sp.run([rs.PYTHON, str(script), "--help"], capture_output=True, text=True,
+    key = (script, command)
+    if key not in _HELP_OPTIONS:
+        argv = [str(script), command, "--help"] if command else [rs.PYTHON, str(script), "--help"]
+        out = _sp.run(argv, capture_output=True, text=True,
                       cwd=Path(__file__).resolve().parents[1] / "python",
                       env=dict(os.environ, MPLBACKEND="Agg", DTFE_SIM=os.environ.get("DTFE_SIM", "TNG100-3-Dark")))
-        _HELP_OPTIONS[script] = set(re.findall(r"(?<![\w-])(--?[A-Za-z][\w-]*)", out.stdout))
-    return _HELP_OPTIONS[script]
+        _HELP_OPTIONS[key] = set(re.findall(r"(?<![\w-])(--?[A-Za-z][\w-]*)", out.stdout))
+    return _HELP_OPTIONS[key]
 
 
 def launcher_python_flags(tmp: Path):
@@ -3279,11 +3282,18 @@ def launcher_python_flags(tmp: Path):
             "voidevol": {"rv_definition": "ridge"}, "pk": {"nbins": 0, "ref": False},
             "skeleton": {"voids": True, "null_draws": 0, "all_caustic": True},
             "crossbox": {"smooth_mpc": 3.0, "z": "0 2", "n_boot": 10, "replot": True},
-            "halotrack": {"subhalos": "0, 17", "environment": False, "min_ratio": 0.2},
+            "halotrack": {"subhalos": "0, 17", "environment": False, "min_ratio": 0.2, "max_particles": 1000},
+            "voidhalos": {"halos": "centrals", "mass": "m200m", "halo_source": "trees", "min_particles": 50,
+                          "mass_edges": "1e12, 1e13", "x_max": 4.0, "x_bins": 20, "hmf_x": 2.0, "fit_x": 2.0,
+                          "bias_min_delta": 0.2, "census": "1 3", "randoms": 0, "massive": "1e14", "sample": "deep",
+                          "radius": "r_eff", "keep_overlaps": True, "smooth_mpc": 2.1625, "n_boot": 50,
+                          "min_count": 3, "seed": 7},
             "core": {"mode": "export"}}
     spec = rs.PlotSpec(sets=[fs.key for fs in rs.FIGURE_SETS], method="ps", prefix="ps_x", options=opts,
                        figures_root=str(tmp / "figs"), **base)
     steps = spec.steps() + [rs.PlotSpec(sets=["halotrack"], **base).steps()[0]]
+    steps += rs.PlotSpec(sets=["halotrack"], options={"halotrack": {"raw": True, "ps_gradient": "stored"}},
+                         **base).steps()
     steps += [st for st in rs.PipelineSpec(data_root=str(tmp), sims=["TNG100-3-Dark"], render_fields="density velDiv",
                                            render_smooth=1.0, render_smooth_derivatives=0.0, planes=4,
                                            render_project="slab", output_prefix="ps_y").steps()[1:]]
@@ -3291,6 +3301,14 @@ def launcher_python_flags(tmp: Path):
                          merge_groupcats=True).steps()
     bad, seen = [], set()
     for st in steps:
+        if Path(st.argv[0]).name == "lamina" and len(st.argv) > 1:      # './lamina <command>': its --help
+            if rs.LAMINA.is_file():
+                name = f"lamina {st.argv[1]}"
+                seen.add(name)
+                known = help_options(rs.LAMINA, st.argv[1])
+                bad += [f"{name} {f}" for f in st.argv[2:] if f.startswith("-") and not f.lstrip("-")[:1].isdigit()
+                        and f not in known]
+            continue
         if len(st.argv) < 2 or not st.argv[1].endswith(".py"):
             continue
         script = Path(st.argv[1])
@@ -3300,7 +3318,8 @@ def launcher_python_flags(tmp: Path):
                 and f not in known]
     check("every python flag the launcher emits is one its script's --help lists (whole words)",
           not bad and {"plot_pointeval.py", "plot_pointeval_panels.py", "plot_void_crossbox.py", "void_cache.py",
-                       "analyze.py", "plot_halo_tracking.py", "merge_HDF5.py"} <= seen, f"{bad} {sorted(seen)}")
+                       "analyze.py", "plot_halo_tracking.py"} <= seen
+          and ("lamina merge" in seen or not rs.LAMINA.is_file()), f"{bad} {sorted(seen)}")
 
 
 def plot_options(tmp: Path):
@@ -3354,6 +3373,18 @@ def plot_void_sets(tmp: Path):
           and not any(f in flat for f in ("--radius", "--keep-overlaps", "--smooth-mpc", "--web", "--n-bins", "--ref-snap",
                                           "--sample"))
           and "--per-void" in plain["plot_caustic_skeleton.py"] and rs.FIGURE_SETS[-1].key == "core", flat)
+    vh = rs.PlotSpec(sets=["voidhalos"], **base).steps()
+    vh_set = rs.PlotSpec(sets=["voidhalos"], options={"voidhalos": {"halos": "subhalos", "mass": "subhalo",
+                                                                    "census": "1, 2", "x_max": 2.5, "seed": 4,
+                                                                    "keep_overlaps": True}}, **base).steps()
+    a = vh_set[0].argv
+    check("halos around voids: one call over the selected snapshots, the defaults adding no option, each changed "
+          "option its flag (lists as separate words)",
+          len(vh) == 1 and vh[0].argv[2:] == ["--sim", "TNG100-3-Dark", "--snaps", "50", "99"]
+          and a[a.index("--halos") + 1] == "subhalos" and a[a.index("--mass") + 1] == "subhalo"
+          and a[a.index("--census") + 1:a.index("--census") + 3] == ["1", "2"] and a[a.index("--x-max") + 1] == "2.5"
+          and a[a.index("--seed") + 1] == "4" and "--keep-overlaps" in a and "--randoms" not in a,
+          f"{vh[0].argv} | {a}")
     opts = {"voidpop": {"keep_overlaps": True, "smooth_mpc": 2.1625},
             "voidprof": {"radius": "r_eff", "sample": "deep", "keep_overlaps": True, "smooth_mpc": 2.1625},
             "webstreams": {"web": "tweb"}, "pk": {"nbins": 0, "ref": False},
@@ -3936,7 +3967,7 @@ def pipeline_options(tmp: Path, sim: Path):
     check("the memory key follows the compute options, not the render ones (nor the thickness)",
           len({keys["plain"], keys["caustics"], keys["super"]}) == 3 and keys["render"] == keys["plain"])
 
-    side = sim / "hires_plane_z64.json"         # an old plane's sidecar, as make_image_plane.py wrote them
+    side = sim / "hires_plane_z64.json"         # an old plane's sidecar, as the Python tool wrote them
     side.write_text(json.dumps({"box": 110.7, "center": 55.35, "planes": 1, "thickness": 2.0, "nu": 64, "nv": 64,
                                 "u0": 0.0, "u1": 110.7, "v0": 0.0, "v1": 110.7}))
     p = rs.PipelineSpec(**base)
@@ -3957,43 +3988,44 @@ def pipeline_options(tmp: Path, sim: Path):
           "SAMPLE_POINTS" in p.check_step("TNG100-3-Dark", [99], 64).env
           and rs.PipelineSpec(**base, planes=4).check_step("TNG100-3-Dark", [99], 64).env.get("DTFE_AUTO_PTS_N")
           == str(4 * 64 * 64))
-    tool = str(rs.REPO_ROOT / "python" / "tools" / "make_image_plane.py")
-    before = {f.name: (f.stat().st_mtime_ns, f.stat().st_size) for f in sim.iterdir()}
-    same = subprocess.run([sys.executable, tool, "--same-as", str(side), "--nu", "64"], capture_output=True, text=True)
-    diff = subprocess.run([sys.executable, tool, "--same-as", str(side), "--nu", "64", "--planes", "4"],
-                          capture_output=True, text=True)
-    bad = subprocess.run([sys.executable, tool, "--same-as", str(side), "--nu", "64", "--plane-window", "50", "10", "0",
-                          "10"],
-                         capture_output=True, text=True)
-    gone = subprocess.run([sys.executable, tool, "--same-as", str(sim / "no_such_plane.json"), "--nu", "64"],
-                          capture_output=True, text=True)
-    check("make_image_plane.py --same-as (the script's check): exit 0 and 'same' for this geometry, 3 and 'differs' "
-          "for another or an unreadable sidecar, 1 for invalid input (not read as 'differs'); nothing written",
-          same.returncode == 0 and same.stdout.strip() == "same" and diff.returncode == 3
-          and diff.stdout.strip() == "differs" and gone.returncode == 3 and bad.returncode == 1
-          and {f.name: (f.stat().st_mtime_ns, f.stat().st_size) for f in sim.iterdir()} == before,
-          f"{same.returncode} {same.stdout!r} {same.stderr[-200:]} | {diff.returncode} {diff.stdout!r} | "
-          f"{bad.returncode} {bad.stderr[-120:]!r} | {gone.returncode}")
-    # the simulation it reads (require_sim's rule): --sim or --combined, else DTFE_SIM; an explicit --combined wins
-    # over an exported DTFE_SIM (the pipeline exports it); with none of the three a usage error naming both ways
-    bare = {k: v for k, v in os.environ.items() if k != "DTFE_SIM"}
-    bare["DTFE_DATA_ROOT"] = str(tmp)
+    tool = [str(rs.LAMINA), "plane"]
+    if rs.LAMINA.is_file():         # make lamina builds it (ci_suite does before this test)
+        before = {f.name: (f.stat().st_mtime_ns, f.stat().st_size) for f in sim.iterdir()}
+        same = subprocess.run([*tool, "--same-as", str(side), "--nu", "64"], capture_output=True, text=True)
+        diff = subprocess.run([*tool, "--same-as", str(side), "--nu", "64", "--planes", "4"],
+                              capture_output=True, text=True)
+        bad = subprocess.run([*tool, "--same-as", str(side), "--nu", "64", "--plane-window", "50", "10", "0",
+                              "10"],
+                             capture_output=True, text=True)
+        gone = subprocess.run([*tool, "--same-as", str(sim / "no_such_plane.json"), "--nu", "64"],
+                              capture_output=True, text=True)
+        check("lamina plane --same-as (the tool's check): exit 0 and 'same' for this geometry, 3 and 'differs' "
+              "for another or an unreadable sidecar, 1 for invalid input (not read as 'differs'); nothing written",
+              same.returncode == 0 and same.stdout.strip() == "same" and diff.returncode == 3
+              and diff.stdout.strip() == "differs" and gone.returncode == 3 and bad.returncode == 1
+              and {f.name: (f.stat().st_mtime_ns, f.stat().st_size) for f in sim.iterdir()} == before,
+              f"{same.returncode} {same.stdout!r} {same.stderr[-200:]} | {diff.returncode} {diff.stdout!r} | "
+              f"{bad.returncode} {bad.stderr[-120:]!r} | {gone.returncode}")
+        # the simulation it reads (require_sim's rule): --sim or --combined, else DTFE_SIM; an explicit --combined wins
+        # over an exported DTFE_SIM (the pipeline exports it); with none of the three a usage error naming both ways
+        bare = {k: v for k, v in os.environ.items() if k != "DTFE_SIM"}
+        bare["DTFE_DATA_ROOT"] = str(tmp)
 
-    def plane(*args, **env):
-        return subprocess.run([sys.executable, tool, *args, "-o", str(tmp / "plane_none")], capture_output=True,
-                              text=True, env=dict(bare, **env))
-    none_, by_env = plane(), plane("--snap", "99", DTFE_SIM="NoSuchSim")
-    explicit = plane("--combined", str(tmp / "no_such.hdf5"), DTFE_SIM="NoSuchSim")
-    usage = [ln for ln in none_.stderr.splitlines() if ": error: " in ln]
-    check("make_image_plane.py: neither --sim nor --combined nor DTFE_SIM is exit 2 naming both ways (no nested "
-          "parentheses); DTFE_SIM alone names the simulation; an explicit --combined is read, not DTFE_SIM's snapshot",
-          none_.returncode == 2 and len(usage) == 1 and "one of --sim / --combined is required; no simulation given: "
-          "pass --sim NAME or set DTFE_SIM=NAME" in usage[0] and "required (" not in usage[0] and "))" not in usage[0]
-          and by_env.returncode == 1 and str(Path("NoSuchSim") / "snapdir_099" / "combined_099.hdf5") in by_env.stderr
-          and explicit.returncode == 1 and f"snapshot not found: {tmp / 'no_such.hdf5'}" in explicit.stderr
-          and "NoSuchSim" not in explicit.stderr and not (tmp / "plane_none.bin").exists(),
-          f"{none_.returncode} {none_.stderr[-200:]!r} | {by_env.returncode} {by_env.stderr[-200:]!r} | "
-          f"{explicit.returncode} {explicit.stderr[-200:]!r}")
+        def plane(*args, **env):
+            return subprocess.run([*tool, *args, "-o", str(tmp / "plane_none")], capture_output=True,
+                                  text=True, env=dict(bare, **env))
+        none_, by_env = plane(), plane("--snap", "99", DTFE_SIM="NoSuchSim")
+        explicit = plane("--combined", str(tmp / "no_such.hdf5"), DTFE_SIM="NoSuchSim")
+        usage = [ln for ln in none_.stderr.splitlines() if ": error: " in ln]
+        check("lamina plane: neither --sim nor --combined nor DTFE_SIM is exit 2 naming both ways (no nested "
+              "parentheses); DTFE_SIM alone names the simulation; an explicit --combined is read, not DTFE_SIM's snapshot",
+              none_.returncode == 2 and len(usage) == 1 and "one of --sim / --combined is required; no simulation given: "
+              "pass --sim NAME or set DTFE_SIM=NAME" in usage[0] and "required (" not in usage[0] and "))" not in usage[0]
+              and by_env.returncode == 1 and str(Path("NoSuchSim") / "snapdir_099" / "combined_099.hdf5") in by_env.stderr
+              and explicit.returncode == 1 and f"snapshot not found: {tmp / 'no_such.hdf5'}" in explicit.stderr
+              and "NoSuchSim" not in explicit.stderr and not (tmp / "plane_none.bin").exists(),
+              f"{none_.returncode} {none_.stderr[-200:]!r} | {by_env.returncode} {by_env.stderr[-200:]!r} | "
+              f"{explicit.returncode} {explicit.stderr[-200:]!r}")
     # the launcher's reading of a broken or missing sidecar agrees with the script's (regenerate = all stale)
     good = side.read_text()
     side.write_text("{ not json")
@@ -4009,7 +4041,7 @@ def pipeline_options(tmp: Path, sim: Path):
     # the numbers the script receives read back exactly (':g' kept six digits)
     fine = rs.PipelineSpec(**base, window="12.3456789 50 0 50", planes=2, thickness=0.123456789)
     env = fine.command()[1]
-    u0, u1, v0, v1 = (float(v) for v in env["PLANE_WINDOW"].split())    # as make_image_plane.py stores what it got
+    u0, u1, v0, v1 = (float(v) for v in env["PLANE_WINDOW"].split())    # as lamina plane stores what it got
     side2 = dict(json.loads(good), u0=u0, u1=u1, v0=v0, v1=v1, planes=2, thickness=float(env["THICKNESS"]))
     side.write_text(json.dumps(side2))
     check("PLANE_WINDOW/THICKNESS reach the script at full precision, so the sidecar they produce matches the job",
@@ -4846,16 +4878,21 @@ def older_version_logs():
 
 
 def slice_stacks(tmp: Path, sim: Path):
-    """The Grids tab's Output: Slice stack (rs.OUTPUTS): pointeval_stack.py's exact stack of the job's N^3 grid per
+    """The Grids tab's Output: Slice stack (rs.OUTPUTS): 'lamina stack''s exact stack of the job's N^3 grid per
     snapshot, with the job's fields, machine use, device, partitions and cache; the column copy after it; the numbers
     the launcher repeats from the stack tool; the checks (PS-DTFE's Exact, merged snapshots, a stack folder that holds
     another stack, the free disk); the estimate, the progress line, the queue summary, the export."""
     print("launcher: slice stacks:")
     import json
     import numpy as np
-    sys.path.insert(0, str(ROOT / "python" / "tools"))
-    import pointeval_stack as PES
+    import re
     from dtfelib import pointstack as PS
+    # 'lamina stack''s own numbers, from its source
+    src = (ROOT / "src" / "analysis" / "tool_stack.cc").read_text()
+    tool_cells = {k: int(v) for k, v in re.findall(r'\{"(\w+)", (\d+)\}',
+                                                   re.search(r"kExactCellBytes\{(.*?)\};", src, re.S).group(1))}
+    tool_share = float(re.search(r"kExactMemoryShare = ([\d.]+);", src).group(1))
+    tool_most = int(re.search(r"kExactMaxSlicesPerRun = (\d+);", src).group(1))
     root = str(tmp)
     run = lambda adv=None, **k: rs.RunSpec(**{"data_root": root, "sim": "TNG100-3-Dark", "snapshots": [99],  # noqa
                                               "grid": 64, "output": "stack", "advanced": adv or {}, **k})
@@ -4872,30 +4909,36 @@ def slice_stacks(tmp: Path, sim: Path):
     check("the launcher's copies of the stack tool's numbers are the tool's: the fields, their files and bytes per "
           "cell, the window's memory per cell, its share of the memory, the most slices per run",
           [n for n, _, _ in rs.STACK_FIELDS] == list(PS.FIELDS) and rs.STACK_FILES == files and rs.STACK_BYTES == nbytes
-          and rs.STACK_CELL_BYTES == PES.EXACT_CELL_BYTES and rs.STACK_MEMORY_SHARE == PES.EXACT_MEMORY_SHARE
-          and rs.STACK_MAX_SLICES_PER_RUN == PES.EXACT_MAX_SLICES_PER_RUN and rs.STACK_AXIS == "z",
+          and rs.STACK_CELL_BYTES == tool_cells and rs.STACK_MEMORY_SHARE == tool_share
+          and rs.STACK_MAX_SLICES_PER_RUN == tool_most and rs.STACK_AXIS == "z",
           f"{rs.STACK_FILES} {rs.STACK_BYTES}")
 
     def after(a, flag):
         return a[a.index(flag) + 1] if flag in a else None
     st = run(run_mode="performance").steps()
     argv, env = st[0].argv, st[0].env
-    parsed = PES.parse_args(argv[2:])
+    # the tool's own parser takes the call: '--estimate' gets past the options (exit 2 is a refused option)
+    if rs.LAMINA.is_file():
+        est = subprocess.run(argv + ["--estimate"], env=dict(os.environ, **env), capture_output=True, text=True,
+                             timeout=60)
+        parsed = est.returncode != 2 and "error:" not in est.stderr
+    else:
+        parsed = True                       # (not built here: the argv's shape is checked alone)
     check("a stack step runs the stack tool for each snapshot: exact cell averages of the job's grid along z with the "
           "stack's fields and the machine use, the data root in its environment; the tool's own parser takes it",
-          len(st) == 1 and argv[:2] == [rs.PYTHON, str(rs.STACK_SCRIPT)] and after(argv, "--method") == "exact"
+          len(st) == 1 and argv[:2] == [str(rs.LAMINA), "stack"] and after(argv, "--method") == "exact"
           and after(argv, "--grid") == "64" and after(argv, "--snap") == "99" and after(argv, "--sim") == "TNG100-3-Dark"
           and argv[argv.index("--fields") + 1:argv.index("--run-mode")] == ["density", "streams", "caustic"]
           and after(argv, "--run-mode") == "performance" and env.get("DTFE_DATA_ROOT") == root
-          and parsed.method == "exact" and parsed.grid == 64 and parsed.fields == ["density", "streams", "caustic"]
+          and parsed
           and "--cache" not in argv and "--partition" not in argv and st[0].label == "exact stack TNG100-3-Dark 099",
           rs.shell(argv, env))
     two = run(snapshots=[99, 4], stack_columns=True).steps()
-    check("two snapshots: a stack each, in snapshot order, each followed by its column copy (stack_columns.py on that "
+    check("two snapshots: a stack each, in snapshot order, each followed by its column copy ('lamina columns' on that "
           "stack's folder, only after the stack ran)",
           [x.label for x in two] == ["exact stack TNG100-3-Dark 004", "column copy TNG100-3-Dark 004",
                                      "exact stack TNG100-3-Dark 099", "column copy TNG100-3-Dark 099"]
-          and two[1].argv == [rs.PYTHON, str(rs.COLUMNS_SCRIPT), str(sim / "snapdir_004" / "exact_stack_z64x64")]
+          and two[1].argv == [str(rs.LAMINA), "columns", str(sim / "snapdir_004" / "exact_stack_z64x64")]
           and two[1].after == two[0].label and two[3].after == two[2].label, str([x.label for x in two]))
     with fake_build("gpu"):
         acc, speed = run().stack_command(99), run(favor="speed").stack_command(99)
@@ -5001,13 +5044,68 @@ def slice_stacks(tmp: Path, sim: Path):
     check("the machine use: an info line unless Performance (a stack runs for hours)",
           any("Machine use balanced" in m for m in msgs(run(), "info"))
           and not any("Machine use" in m for m in msgs(run(run_mode="performance"), "info")))
+    # point values: the Stack fields group's other choice (the words of Explore's zoom): the fields AT the pixel
+    # centres of the same grid, from the snapshot's tessellation (flat meshes), into the tool's pointeval_stack folder
+    pt = run(stack_method="point", run_mode="performance")
+    pst = pt.steps()
+    pargv, penv = pst[0].argv, pst[0].env
+    if rs.LAMINA.is_file():
+        pest = subprocess.run(pargv + ["--estimate"], env=dict(os.environ, **penv), capture_output=True, text=True,
+                              timeout=60)
+        pparsed = pest.returncode != 2 and "error:" not in pest.stderr
+    else:
+        pparsed = True
+    with fake_build("gpu"):
+        pknobs = run({"partition": 4, "max_concurrent": 2, "gpu": True}, stack_method="point", favor="speed",
+                     tess_cache=str(tmp / "tc")).stack_command(99)
+    check("Point values: the stack tool's '--method point' on the same grid into pointeval_stack_z64x64; the choice "
+          "is saved, an unknown one reads as exact cell averages (the default); the tool's own parser takes it",
+          [m for m, _ in rs.STACK_METHODS] == ["exact", "point"] and run().stack_method == "exact"
+          and after(pargv, "--method") == "point" and after(pargv, "--grid") == "64" and pparsed
+          and pst[0].label == "point stack TNG100-3-Dark 099"
+          and pt.stack_dir(99) == sim / "snapdir_099" / "pointeval_stack_z64x64"
+          and rs.RunSpec.from_dict(pt.to_dict()).stack_method == "point"
+          and rs.RunSpec.from_dict(dict(pt.to_dict(), stack_method="bogus")).stack_method == "exact",
+          rs.shell(pargv, penv))
+    check("... no device, favor or concurrent partitions (the evaluator picks its device); the Advanced partitions and "
+          "the tessellation folder are passed",
+          "--favor" not in pknobs[0] and "--gpu-share" not in pknobs[0] and "--max-concurrent" not in pknobs[0]
+          and after(pknobs[0], "--partition") == "4" and after(pknobs[0], "--cache") == str(tmp / "tc")
+          and pknobs[1].get("DTFE_GPU") == "auto", str(pknobs))
+    pest_line = run(stack_method="point").stack_estimate()
+    check("... Fast is no error for point values (nothing is deposited); no run writes grids beside the stack; the "
+          "estimate says point values, not slices per run",
+          not any("choose Exact" in m for m in msgs(run(quality="fast", stack_method="point")))
+          and any("choose Exact, or Point values" in m for m in msgs(run(quality="fast")))
+          and run(stack_method="point").stack_run_bytes() == 0
+          and "point values" in pest_line and "slices per run" not in pest_line, pest_line)
+    pfolder = sim / "snapdir_099" / "pointeval_stack_z64x64"
+    try:
+        pfolder.mkdir(parents=True, exist_ok=True)
+        (pfolder / "stack.json").write_text(json.dumps({"method": "point", "fields": ["density", "streams", "caustic"],
+                                                        "slices": 64, "nu": 64, "nv": 64}))
+        (pfolder / "done.u8").write_bytes(bytes([1] * 10 + [0] * 54))
+        p_plan = run(stack_method="point").stack_plan()
+        (pfolder / "stack.json").write_text(json.dumps({"method": "exact", "fields": ["density", "streams", "caustic"],
+                                                        "slices": 64, "nu": 64, "nv": 64}))
+        p_other = msgs(run(stack_method="point"))
+    finally:
+        shutil.rmtree(pfolder, ignore_errors=True)
+    check("... a point stack half written there is continued; the same folder holding exact cell averages is another "
+          "stack (never overwritten)",
+          p_plan[0]["status"] == "continue" and any("holds another stack" in m for m in p_other), f"{p_plan} {p_other}")
     ps_out = ("  101     1 /Users/l/.venvs/dtfe-gui/bin/python python/tools/pointeval_stack.py --sim TNG100-3-Dark "
               "--snap 99 --method exact --grid 64 --partition 4 --slices-per-run 8\n"
               "  102   101 caffeinate -i -w 101\n"
               "  103     1 /bin/bash -c python3 python/tools/pointeval_stack.py --sim TNG100-3-Dark --snap 99\n"
               "  104     1 /opt/x/Python.app/Contents/MacOS/Python /Users/l/Fate of Cosmic Voids/DTFE/python/tools/"
               "pointeval_stack.py --sim=TNG100-3-Dark --snap=099 --method=exact --grid=64\n"
-              "  105   777 python3 python/tools/pointeval_stack.py --sim TNG100-3-Dark --snap 99 --method exact --grid 64\n")
+              "  105   777 python3 python/tools/pointeval_stack.py --sim TNG100-3-Dark --snap 99 --method exact --grid 64\n"
+              "  106     1 /Users/l/Fate of Cosmic Voids/Rewrite/lamina stack --sim TNG100-3-Dark --snap 99 --method exact "
+              "--grid 64 --partition 4\n"
+              "  107   106 /Users/l/Fate of Cosmic Voids/Rewrite/lamina voids /d/snapdir_099/exact_stack_z64x64\n"
+              "  108     1 ./lamina columns /d/snapdir_099/exact_stack_z64x64\n"
+              "  109   777 /Users/l/x/lamina stack --sim TNG100-3-Dark --snap 99 --method exact --grid 64\n")
     found = rs.stack_writer_lines(ps_out, 777)
     folder = sim / "snapdir_099" / "exact_stack_z64x64"
     hits = {pid: rs.writes_stack(a, "TNG100-3-Dark", 99, 64, folder) for pid, a in found}
@@ -5023,9 +5121,11 @@ def slice_stacks(tmp: Path, sim: Path):
         free99 = msgs(run(snapshots=[4]))
     finally:
         rs.stack_writers = orig
-    check("a stack another run is writing now (a Terminal's: a Python running the stack tool, not this launcher's child, "
-          "not its caffeinate or a shell) is an error: the same slices twice, twice the memory",
-          [pid for pid, _ in found] == [101, 104] and hits == {101: True, 104: True} and others == [False] * 4 + [True]
+    check("a stack another run is writing now (a Terminal's: 'lamina stack', or a Python running the stack script of "
+          "an older checkout; not this launcher's child, not its caffeinate, a shell, its void catalogue or a column "
+          "copy) is an error: the same slices twice, twice the memory",
+          [pid for pid, _ in found] == [101, 104, 106] and hits == {101: True, 104: True, 106: True}
+          and others == [False] * 4 + [True]
           and any("is being written now by another run (pid 101" in m for m in busy)
           and not any("being written" in m for m in free99), f"{found} {hits} {others} {busy}")
     line = ("slice 368/4096 (z = 0.0899): 19.4 s (its run's share), mean density 0.998, max streams 412 | 368/4096 "
@@ -5040,7 +5140,8 @@ def slice_stacks(tmp: Path, sim: Path):
           "performance",
           "PS-DTFE slice stack 64³" in rs.job_summary("grids", run())
           and "slice stack" not in rs.job_summary("grids", plain)
-          and "pointeval_stack.py" in rs.SELF_CAFFEINATED
+          and rs.self_caffeinated([str(rs.LAMINA), "stack", "--sim", "X"])
+          and not rs.self_caffeinated([str(rs.LAMINA), "columns", "x"])
           and "--run-mode performance" in rs.export_script(run().steps(), "t", slurm={}),
           rs.job_summary("grids", run()))
 

@@ -77,6 +77,28 @@ class PlotSpec:
             a += ["--smooth-mpc", f"{float(self.opt(key, 'smooth_mpc')):g}"]
         return a
 
+    def _halo_args(self, key) -> list[str]:
+        """plot_void_halos.py's own options: a flag only for a value other than its default (VOID_HALO_OPTS)."""
+        a = []
+        for o in _rs.VOID_HALO_OPTS:
+            if o.key in ("radius", "keep_overlaps", "smooth_mpc"):          # _void_args
+                continue
+            v = self.opt(key, o.key)
+            flag = "--" + o.key.replace("_", "-")
+            if o.kind in ("text",):
+                words = _rs.words(v)
+                if words != _rs.words(o.default):
+                    a += [flag, *words]
+            elif o.kind == "float":
+                if float(v) != float(o.default):
+                    a += [flag, f"{float(v):g}"]
+            elif o.kind == "int":
+                if int(v) != int(o.default):
+                    a += [flag, str(int(v))]
+            elif str(v) != str(o.default):
+                a += [flag, str(v)]
+        return a
+
     @staticmethod
     def _numbers(text, kind=float) -> list | None:
         """'2, 4 8' -> [2, 4, 8]; None when a word is no number of that kind."""
@@ -282,7 +304,18 @@ class PlotSpec:
                     a.append("--no-environment")
                 if float(self.opt(key, "min_ratio")) != 0.1:
                     a += ["--min-ratio", f"{float(self.opt(key, 'min_ratio')):g}"]
+                if int(self.opt(key, "max_particles")) != 2_000_000:
+                    a += ["--max-particles", str(int(self.opt(key, "max_particles")))]
+                if self.opt(key, "environment"):
+                    if self.opt(key, "raw"):
+                        a.append("--raw")
+                    if self.opt(key, "ps_gradient") != "mean-field":
+                        a += ["--ps-gradient", str(self.opt(key, "ps_gradient"))]
                 out.append(_rs.Step(name, a, env))
+            elif key == "voidhalos":
+                a = base + ["--sim", self.sim, "--snaps", *map(str, snaps)] + self._common()
+                out.append(_rs.Step(f"{name} {len(snaps)} snapshots", a + self._void_args(key) + self._halo_args(key),
+                                    env))
             elif key == "core":
                 mode = str(self.opt(key, "mode"))
                 a = base + [mode]

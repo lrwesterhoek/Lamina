@@ -9,6 +9,7 @@ from dtfelib.cli import make_parser
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import pipeline
+from dtfelib import lamina
 
 style.apply()
 
@@ -41,10 +42,13 @@ def void_axes(cat):
     return major, minor
 
 
-def tidal_frame_at(coords, phi):
-    T = pipeline.hessian_from_field(phi)
-    t_evals, t_evecs = pipeline.eigh_at_coords(T, coords)
-    del T
+def tidal_frame_at(coords, fl):
+    """The tidal tensor's eigenvalues and its strongest-compression (e_t1) and stretching (e_t3) axes at the voids
+    'coords', from a 'lamina fields --tidal' table (lamina.fields_of; numpy.linalg.eigh order: ascending, one
+    eigenvector per column). The table's voids must be the catalogue's."""
+    if not np.array_equal(np.asarray(fl['tidal_coords']), np.asarray(coords)):
+        raise RuntimeError("the tidal frame was measured at other voids than the catalogue's")
+    t_evals, t_evecs = fl['tidal_eigenvalues'], fl['tidal_eigenvectors']
     e_t1 = t_evecs[:, :, 2]
     e_t3 = t_evecs[:, :, 0]
     return t_evals, e_t1, e_t3
@@ -122,7 +126,7 @@ def analyze_snapshot(snapshot, redshift, output_root, sim, method, prefix=None, 
     output_dir.mkdir(parents=True, exist_ok=True)
     try:
         p = pipeline.products(snapshot, redshift, sim=sim, method=method, prefix=prefix, data_root=data_root)
-        cat = p.voids()
+        cat = lamina.voids_of(p)
         coords = np.asarray(cat['coords'], dtype=int)
         n = len(coords)
         if n < 10:
@@ -130,8 +134,8 @@ def analyze_snapshot(snapshot, redshift, output_root, sim, method, prefix=None, 
             return None
 
         major, minor = void_axes(cat)
-        print(f"  Voids: {n}; computing tidal tensor from cached phi")
-        _, e_t1, e_t3 = tidal_frame_at(coords, p.phi)
+        print(f"  Voids: {n}; the tidal tensor at each from lamina")
+        _, e_t1, e_t3 = tidal_frame_at(coords, lamina.fields_of(p, tidal=True))
         p.release()
 
         rng = np.random.default_rng(config.CORRELATION_SEED + int(snapshot))

@@ -3,12 +3,14 @@
 // '<prefix>.gui.json'), or a slice stack folder (stack.json). Optionally averaged over k^3 blocks while it is read, so a
 // grid too large for memory (a 4096^3 stack) is never held whole.
 #pragma once
+#include <cmath>
 #include <cstdint>
 #include <optional>
 #include <string>
 #include <vector>
 
 #include "grid.h"
+#include "util.h"
 #include "voids.h"
 
 namespace lamina {
@@ -25,6 +27,7 @@ struct OutputInput {
     bool box_known = false;           // false: no box found, the frame is in cells (cell_mpc = 1)
     double full_box_mpc = 0.0;        // the simulation box the grid is part of (the grid's own box when not known)
     double rho_bar = 0.0;             // 1e10 Msun / Mpc^3 from the snapshot header (0: unknown)
+    double redshift = std::nan("");   // from the snapshot header (NaN: unknown)
     std::string sim, snap, method, prefix;   // the TNG layout's names, where the path follows it
     std::string field_path(const std::string& field) const;   // '' when the output has no such grid
     // stacks: the geometry
@@ -54,7 +57,12 @@ Grid<float> read_density(const OutputInput& in, int k);
 // grid (n0 = 0) when the output has none.
 Grid<float> read_field(const OutputInput& in, const std::string& field, int k);
 
-// Bytes of memory the other programs leave free now (0 when it cannot be read).
-double available_memory_bytes();
+// The velocity in peculiar km/s (FieldSet.load: a float32 grid times the float32 factor a^0.5 in float32), averaged
+// over k^3 blocks; n = 0 when the output has none. Needs the redshift.
+VecGrid read_velocity(const OutputInput& in, int k);
+
+// The single-stream fraction of each k^3 block (k = 1: 1 single-stream, 0 not; io.single_stream_mask: |streams - 1|
+// <= 1e-3 in float32 and bit 1 of hidden_streams clear). Empty grid when the output has no stream count.
+Grid<float> read_single_fraction(const OutputInput& in, int k);
 
 }  // namespace lamina

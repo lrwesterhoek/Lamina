@@ -2,11 +2,10 @@ import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from pathlib import Path
 #!/usr/bin/env python3
 
-import warnings
+import tempfile
 
 import numpy as np
 import matplotlib.pyplot as plt
-from scipy.ndimage import gaussian_filter1d
 
 from dtfelib.figures import save_figure
 from dtfelib.cli import make_parser
@@ -14,127 +13,41 @@ from dtfelib.cli import snapshot_series
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import pipeline
+from dtfelib import lamina
 
 style.apply()
 
 OUTPUT_DIR = config.figures_path('correlation')
 
-BOX_SIZE = config.BOX_SIZE
-
 N_EVAL = config.CORRELATION_N_EVAL
 MIN_PAIRS = config.CORRELATION_MIN_PAIRS
 N_PERM = config.CORRELATION_N_PERMUTATIONS
 BAND_LO, BAND_HI = config.CORRELATION_BAND_PERCENTILES
-PERM_BLOCK = 100
 SMOOTH_SIGMA_EVAL = 2.0
 
-
-def void_sample(cat):
-    bbks = np.asarray(cat['bbks_params'], dtype=float)
-    e, p = bbks[:, 0], bbks[:, 1]
-    valid = np.isfinite(e) & np.isfinite(p) & (e >= 0) & (np.abs(p) <= e)
-
-    pos = np.asarray(cat['positions_mpc'], dtype=float)[valid]
-    evals = np.asarray(cat['eigenvalues'], dtype=float)[valid]
-    evecs = np.asarray(cat['eigenvectors'], dtype=float)[valid]
-    e, p = e[valid], p[valid]
-
-    idx = np.argmin(np.abs(evals), axis=1)
-    major = evecs[np.arange(len(evecs)), :, idx]
-    major /= np.linalg.norm(major, axis=1, keepdims=True)
-
-    return pos, e, p, major
+# the four statistics of 'lamina correlation': table name, colour, label, y label, null level
+STATS = (
+    ('ellipticity_correlation', 'green', 'Ellipticity (BBKS $e$)', r'$\rho(r)$', 0.0),
+    ('prolateness_correlation', 'purple', 'Prolateness (BBKS $p$)', r'$\rho(r)$', 0.0),
+    ('marked_M_ellipticity', 'darkorange', 'Marked correlation (BBKS $e$)', r'$M(r)$', 1.0),
+    ('orientation_correlation', 'red', 'Orientation', r'$\xi_{\mathrm{orient}}(r)$', 0.0),
+)
 
 
-def pair_geometry(pos):
-    n = len(pos)
-    ii, jj = np.triu_indices(n, k=1)
-    d = pos[jj] - pos[ii]
-    d -= BOX_SIZE * np.round(d / BOX_SIZE)
-    return ii, jj, np.linalg.norm(d, axis=1)
-
-
-def build_windows(dist):
-    r_max = config.correlation_max_sep()
-    r_eval = np.linspace(0.0, r_max, N_EVAL)
-    w0 = r_max / 8.0
-    members, counts = [], []
-    for r in r_eval:
-        w = w0 * (1.0 + r / r_max)
-        sel = np.where((dist >= max(0.0, r - w / 2)) &
-                       (dist <= min(r_max, r + w / 2)))[0]
-        members.append(sel)
-        counts.append(len(sel))
-    return r_eval, members, np.array(counts)
-
-
-def pearson_curves(mark_rows, ii, jj, members):
-    B = mark_rows.shape[0]
-    out = np.full((B, len(members)), np.nan)
-    for k, idx in enumerate(members):
-        if len(idx) < MIN_PAIRS:
-            continue
-        mi = mark_rows[:, ii[idx]]
-        mj = mark_rows[:, jj[idx]]
-        mi = mi - mi.mean(axis=1, keepdims=True)
-        mj = mj - mj.mean(axis=1, keepdims=True)
-        si = mi.std(axis=1)
-        sj = mj.std(axis=1)
-        cov = (mi * mj).mean(axis=1)
-        ok = (si > 1e-10) & (sj > 1e-10)
-        out[ok, k] = np.clip(cov[ok] / (si[ok] * sj[ok]), -1.0, 1.0)
-    return out
-
-
-def mcf_curves(mark_rows, ii, jj, members):
-    B = mark_rows.shape[0]
-    out = np.full((B, len(members)), np.nan)
-    mbar2 = mark_rows.mean(axis=1) ** 2
-    for k, idx in enumerate(members):
-        if len(idx) < MIN_PAIRS:
-            continue
-        prod = (mark_rows[:, ii[idx]] * mark_rows[:, jj[idx]]).mean(axis=1)
-        out[:, k] = prod / mbar2
-    return out
-
-
-def alignment_curves(perm_rows, A, ii, jj, members):
-    B = perm_rows.shape[0]
-    out = np.full((B, len(members)), np.nan)
-    for k, idx in enumerate(members):
-        if len(idx) < MIN_PAIRS:
-            continue
-        a = A[perm_rows[:, ii[idx]], perm_rows[:, jj[idx]]]
-        out[:, k] = 2.0 * a.mean(axis=1) - 1.0
-    return out
-
-
-def smooth_rows(rows):
-    valid = np.isfinite(rows)
-    vals = np.where(valid, rows, 0.0)
-    num = gaussian_filter1d(vals, SMOOTH_SIGMA_EVAL, axis=1, mode='nearest')
-    den = gaussian_filter1d(valid.astype(float), SMOOTH_SIGMA_EVAL,
-                            axis=1, mode='nearest')
-    with np.errstate(invalid='ignore', divide='ignore'):
-        sm = num / den
-    sm[~valid] = np.nan
-    return sm
-
-
-def curve_with_band(estimator, data_rows, perm_source, ii, jj, members):
-    curve = smooth_rows(estimator(data_rows, ii, jj, members))[0]
-
-    perm_curves = []
-    for b0 in range(0, N_PERM, PERM_BLOCK):
-        block = perm_source(b0, min(b0 + PERM_BLOCK, N_PERM))
-        perm_curves.append(smooth_rows(estimator(block, ii, jj, members)))
-    perm_curves = np.vstack(perm_curves)
-
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore', RuntimeWarning)
-        lo = np.nanpercentile(perm_curves, BAND_LO, axis=0)
-        hi = np.nanpercentile(perm_curves, BAND_HI, axis=0)
-    return curve, lo, hi
+def correlation_table(snapshot, args, work):
+    """'lamina correlation' for one snapshot (the catalogue of args' grids, this process's smoothing and gate, the
+    seed CORRELATION_SEED + snapshot): its table. FileNotFoundError when the snapshot has no grids."""
+    method = args.method
+    if not lamina.has_grids(args.sim, snapshot, method, args.prefix, args.data_root):
+        raise FileNotFoundError(f"no {method} density grid in snapshot {snapshot} of {args.sim}")
+    cmd = [*lamina.output_args(args.sim, snapshot, method, args.prefix, args.data_root), "-o", work,
+           "--seed", str(config.CORRELATION_SEED + int(snapshot)), "--permutations", str(N_PERM),
+           "--n-eval", str(N_EVAL), "--min-pairs", str(MIN_PAIRS), "--band-lo", repr(float(BAND_LO)),
+           "--band-hi", repr(float(BAND_HI)), "--smooth", repr(SMOOTH_SIGMA_EVAL), *lamina.catalogue_args()]
+    if config.CORRELATION_MAX_SEP is not None:
+        cmd += ["--max-sep", repr(float(config.CORRELATION_MAX_SEP))]
+    lamina.run("correlation", *cmd)
+    return lamina.read_table(work)
 
 
 def significant_ranges(r, curve, lo, hi):
@@ -194,79 +107,48 @@ def process_snapshot(snapshot, redshift, args):
     output_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        cat = p.voids()
         p.release()
-
-        pos, e_marks, p_marks, major = void_sample(cat)
-        n = len(pos)
-        if n < 10:
-            print(f"  Warning: only {n} valid voids; skipping")
-            return False
+        with tempfile.TemporaryDirectory(prefix="correlation_") as work:
+            try:
+                t = correlation_table(snapshot, args, str(Path(work) / "correlation.h5"))
+            except RuntimeError as e:
+                if "valid shape marks" in str(e):
+                    print(f"  Warning: {e}; skipping")
+                    return False
+                raise
+        n, n_pairs, n_masked = t['@n_voids'], t['@n_pairs'], t['@n_masked']
+        r_eval, counts = t['r'], t['pairs']
         print(f"  Sample: {n} voids (full catalog, BBKS validity cuts)")
-
-        ii, jj, dist = pair_geometry(pos)
-        r_eval, members, counts = build_windows(dist)
-        n_masked = int(np.sum(counts < MIN_PAIRS))
-        print(f"  Pairs: {len(dist)}; windows: {N_EVAL} "
-              f"({n_masked} masked, < {MIN_PAIRS} pairs)")
-
-        rng = np.random.default_rng(config.CORRELATION_SEED + int(snapshot))
-        perm_rows = np.stack([rng.permutation(n) for _ in range(N_PERM)])
+        print(f"  Pairs: {n_pairs}; windows: {len(r_eval)} "
+              f"({n_masked} masked, < {t['@min_pairs']} pairs)")
 
         ylim_sym = (-config.CORRELATION_YLIM, config.CORRELATION_YLIM)
         ylim_m = (1.0 - config.CORRELATION_M_YLIM,
                   1.0 + config.CORRELATION_M_YLIM)
         results = {}
-
-        for marks, stem, color, label in (
-                (e_marks, 'ellipticity_correlation', 'green',
-                 'Ellipticity (BBKS $e$)'),
-                (p_marks, 'prolateness_correlation', 'purple',
-                 'Prolateness (BBKS $p$)')):
-            curve, lo, hi = curve_with_band(
-                pearson_curves, marks[None, :],
-                lambda a, b: marks[perm_rows[a:b]], ii, jj, members)
-            results[stem] = (curve, lo, hi, 0.0)
-            plot_panel(r_eval, curve, lo, hi, color, label, r'$\rho(r)$',
-                       0.0, ylim_sym,
+        for stem, color, label, ylabel, null_level in STATS:
+            curve, lo, hi = t[stem], t[stem + '_lo'], t[stem + '_hi']
+            results[stem] = (curve, lo, hi, null_level)
+            plot_panel(r_eval, curve, lo, hi, color, label, ylabel, null_level,
+                       ylim_m if stem == 'marked_M_ellipticity' else ylim_sym,
                        output_dir / f'{stem}_snap{snapshot}_z{redshift:.2f}.png')
-
-        curve, lo, hi = curve_with_band(
-            mcf_curves, e_marks[None, :],
-            lambda a, b: e_marks[perm_rows[a:b]], ii, jj, members)
-        results['marked_M_ellipticity'] = (curve, lo, hi, 1.0)
-        plot_panel(r_eval, curve, lo, hi, 'darkorange',
-                   'Marked correlation (BBKS $e$)', r'$M(r)$', 1.0, ylim_m,
-                   output_dir / f'marked_M_ellipticity_snap{snapshot}'
-                                f'_z{redshift:.2f}.png')
-
-        A = np.abs(major @ major.T)
-        identity = np.arange(n)[None, :]
-        curve, lo, hi = curve_with_band(
-            lambda rows, *a: alignment_curves(rows, A, ii, jj, members),
-            identity, lambda a, b: perm_rows[a:b], ii, jj, members)
-        results['orientation_correlation'] = (curve, lo, hi, 0.0)
-        plot_panel(r_eval, curve, lo, hi, 'red', 'Orientation',
-                   r'$\xi_{\mathrm{orient}}(r)$', 0.0, ylim_sym,
-                   output_dir / f'orientation_correlation_snap{snapshot}'
-                                f'_z{redshift:.2f}.png')
 
         lines = [
             "Marked correlation analysis summary",
             f"Snapshot {snapshot}, z = {redshift:.2f}",
             "=" * 60, "",
             "Population: full void catalog, BBKS validity cuts",
-            f"  Voids: {n}   Pairs: {len(dist)}",
-            f"  Mean ellipticity e: {np.mean(e_marks):.3f} "
-            f"+/- {np.std(e_marks):.3f}",
-            f"  Mean prolateness p: {np.mean(p_marks):.3f} "
-            f"+/- {np.std(p_marks):.3f}", "",
-            f"Windows: {N_EVAL} over 0 - "
-            f"{config.correlation_max_sep():.1f} Mpc",
+            f"  Voids: {n}   Pairs: {n_pairs}",
+            f"  Mean ellipticity e: {t['@e_mean']:.3f} "
+            f"+/- {t['@e_std']:.3f}",
+            f"  Mean prolateness p: {t['@p_mean']:.3f} "
+            f"+/- {t['@p_std']:.3f}", "",
+            f"Windows: {len(r_eval)} over 0 - "
+            f"{t['@max_sep']:.1f} Mpc",
             f"  Pairs per window: min {counts.min()}, "
             f"median {int(np.median(counts))}, max {counts.max()}",
-            f"  Masked windows (< {MIN_PAIRS} pairs): {n_masked}", "",
-            f"Null band: central 95% of {N_PERM} mark shuffles "
+            f"  Masked windows (< {t['@min_pairs']} pairs): {n_masked}", "",
+            f"Null band: central 95% of {t['@permutations']} mark shuffles "
             f"(seed {config.CORRELATION_SEED})", "",
             "Separations OUTSIDE the null band (significant):",
         ]

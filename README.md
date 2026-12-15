@@ -28,9 +28,9 @@ written for the IllustrisTNG dark-matter runs, the worked example throughout; se
 
 ## Install
 
-You need macOS or Linux, a C++17 compiler with OpenMP, and GSL, Boost, CGAL, MPFR, GMP, HDF5 and FFTW. One script
-installs what is missing, builds both programs (with the GPU path on Apple Silicon) and sets up `dtfelib` and the
-launcher:
+You need macOS or Linux, a C++20 compiler with OpenMP, and GSL, Boost, CGAL, MPFR, GMP, HDF5 and FFTW. One script
+installs what is missing, builds both programs (with the GPU path on Apple Silicon) and `./lamina` (voids, slice
+stacks and the other analysis tools), and sets up `dtfelib` and the launcher:
 
 ```bash
 ./scripts/install.sh
@@ -44,6 +44,7 @@ sudo apt-get install build-essential libgsl-dev libboost-all-dev libcgal-dev \
     libmpfr-dev libhdf5-dev libgmp-dev libfftw3-dev                            # Ubuntu, Debian
 
 make DTFE PS-DTFE -j8              # add METAL=1 on Apple Silicon for the GPU path
+make lamina -j8                    # voids, slice stacks, coarse copies, image planes, merges (C++20)
 python3 -m pip install -e python   # dtfelib (Python 3.10+, numpy, h5py, scipy, matplotlib)
 ```
 

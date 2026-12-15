@@ -68,13 +68,13 @@ def worker_path(out_dir: Path, sim: str, method: str, sigma_mpc: float) -> Path:
 
 def measure(sim, method="ps", prefix=None, data_root=None, zs=DEFAULT_Z, rv_range_sigma=DEFAULT_RV_RANGE,
             points=None, n_boot=200, log=print) -> dict:
-    """Every snapshot of 'sim' with grids: plot_void_population.snapshot_stats (counts, R_v of the distinct
-    resolved voids); at the snapshots nearest 'zs' (within Z_TOLERANCE) the profiles of the distinct resolved
-    voids in r/R_v, stacked over rv_range_sigma x sigma."""
-    from dtfelib import pipeline, catalog, profiles
+    """Every snapshot of 'sim' with grids: 'lamina population' (counts, R_v and shapes of the distinct resolved
+    voids); at the snapshots nearest 'zs' (within Z_TOLERANCE) 'lamina profiles' of the distinct resolved voids in
+    r/R_v, stacked over rv_range_sigma x sigma."""
+    import tempfile
+    from dtfelib import pipeline, lamina, profiles
     from dtfelib.cli import use_data_root, require_data_root, snapshot_ladder
     from dtfelib import groupcat as gc
-    import plot_void_population as pop
 
     use_data_root(data_root)                       # the trees' redshift table and the ladder read it too
     data_root = require_data_root(data_root)
@@ -82,95 +82,98 @@ def measure(sim, method="ps", prefix=None, data_root=None, zs=DEFAULT_Z, rv_rang
     ztab = gc.redshift_table(sim)
     ladder = snapshot_ladder(sim, data_root)
     rows, refused = [], []
-    for s in ladder:
-        prod = pipeline.products(s, sim=sim, method=method, prefix=prefix, data_root=data_root)
-        try:
-            cell, box, n, _src = catalog.frame_of(prod)
-            cat = prod.voids()
-            used = prod.fs.method
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError) as e:            # an unreadable file, or a frame not config's: said, left out
-            log(f"  {sim} snap {s:3d}: left out: {e}")
-            refused.append(s)
-            continue
-        finally:
-            prod.release()
-        st = pop.snapshot_stats(cat, n)
-        zs_ = float(ztab.get(s, np.nan))
-        grf_e, grf_p = grf_shapes(st["_delta_valid"], zs_, sigma)
-        rows.append({"snap": s, "z": zs_, "box": float(box), "cell": float(cell),
-                     "n": int(n), "method": used, **st, "e_med": median_ci(st["_e"], n_boot, s),
-                     "p_med": median_ci(st["_p"], n_boot, s + 1), "grf_e_pct": grf_e, "grf_p_pct": grf_p})
-    if not rows:
-        raise SystemExit(f"{sim}: no {method} void catalogue at any snapshot" + (f" ({len(refused)} refused)" if refused else ""))
+    with tempfile.TemporaryDirectory(prefix="crossbox_") as work:
+        work = Path(work)
+        for s in ladder:
+            if not lamina.has_grids(sim, s, method, prefix):
+                continue
+            path = work / f"population_{int(s):03d}.h5"
+            try:
+                lamina.run("population", *lamina.output_args(sim, s, method, prefix), "-o", path,
+                           *lamina.catalogue_args(), say=None)
+                t = lamina.read_table(path)
+            except RuntimeError as e:                 # an unreadable file, a frame lamina refuses: said, left out
+                log(f"  {sim} snap {s:3d}: left out: {e}")
+                refused.append(s)
+                continue
+            st = {k: int(t[f"@{k}"]) for k in ("n_total", "n_bbks", "n_resolved", "n_deep", "n_counted", "n_no_rv",
+                                               "n_overlapping", "n_rv_all")}
+            st.update({k: np.asarray(t[k], dtype=float) for k in ("r_v_pct", "e_pct", "p_pct")})
+            st.update({f"_{k}": np.asarray(t[k], dtype=float) for k in ("r_v", "e", "p", "delta_valid")})
+            zs_ = float(ztab.get(s, np.nan))
+            grf_e, grf_p = grf_shapes(st["_delta_valid"], zs_, sigma)
+            rows.append({"snap": s, "z": zs_, "box": float(t["@box_mpc"]), "cell": float(t["@cell_mpc"]),
+                         "n": int(t["@n_grid"]), "method": str(t["@method"]), **st,
+                         "e_med": median_ci(st["_e"], n_boot, s), "p_med": median_ci(st["_p"], n_boot, s + 1),
+                         "grf_e_pct": grf_e, "grf_p_pct": grf_p})
+        if not rows:
+            raise SystemExit(f"{sim}: no {method} void catalogue at any snapshot" + (f" ({len(refused)} refused)" if refused else ""))
 
-    out = {"sim": sim, "method": rows[-1]["method"], "sigma_mpc": float(sigma),
-           "sigma_cells": float(config.SMOOTHING_SIGMA_CELLS), "footprint": int(config.FOOTPRINT_SIZE),
-           "cache_namespace": pipeline._param_hash(), "box_mpc": rows[-1]["box"], "cell_mpc": rows[-1]["cell"],
-           "n_grid": rows[-1]["n"], "refused": np.array(refused, dtype=int),
-           "snaps": np.array([r["snap"] for r in rows]), "redshift": np.array([r["z"] for r in rows]),
-           "box_per_snap": np.array([r["box"] for r in rows]),
-           "r_v_pct": np.array([r["r_v_pct"] for r in rows]),
-           "r_v_concat": np.concatenate([r["_r_v"] for r in rows]).astype(np.float64),
-           "r_v_count": np.array([r["_r_v"].size for r in rows])}
-    for k in ("n_total", "n_resolved", "n_deep", "n_counted", "n_no_rv", "n_overlapping", "n_rv_all", "n_bbks"):
-        out[k] = np.array([r[k] for r in rows])
-    # the shapes: medians with their bootstrap interval, the percentiles, the Gaussian-field null at the
-    # sample's own heights and over all minima, and the raw e, p (ragged, as r_v) for the distributions
-    from dtfelib import theory
-    grf_all = theory.minima_shape_percentiles(None)
-    out.update({k: np.array([r[k] for r in rows]) for k in ("e_med", "p_med", "e_pct", "p_pct", "grf_e_pct", "grf_p_pct")})
-    out.update(grf_all_e_pct=grf_all["e"], grf_all_p_pct=grf_all["p"], grf_gamma=float(theory.bbks_gamma(sigma)[0]),
-               e_concat=np.concatenate([r["_e"] for r in rows]).astype(np.float64),
-               p_concat=np.concatenate([r["_p"] for r in rows]).astype(np.float64),
-               delta_valid_concat=np.concatenate([r["_delta_valid"] for r in rows]).astype(np.float64),
-               e_count=np.array([r["_e"].size for r in rows]))
+        out = {"sim": sim, "method": rows[-1]["method"], "sigma_mpc": float(sigma),
+               "sigma_cells": float(config.SMOOTHING_SIGMA_CELLS), "footprint": int(config.FOOTPRINT_SIZE),
+               "cache_namespace": pipeline._param_hash(), "box_mpc": rows[-1]["box"], "cell_mpc": rows[-1]["cell"],
+               "n_grid": rows[-1]["n"], "refused": np.array(refused, dtype=int),
+               "snaps": np.array([r["snap"] for r in rows]), "redshift": np.array([r["z"] for r in rows]),
+               "box_per_snap": np.array([r["box"] for r in rows]),
+               "r_v_pct": np.array([r["r_v_pct"] for r in rows]),
+               "r_v_concat": np.concatenate([r["_r_v"] for r in rows]).astype(np.float64),
+               "r_v_count": np.array([r["_r_v"].size for r in rows])}
+        for k in ("n_total", "n_resolved", "n_deep", "n_counted", "n_no_rv", "n_overlapping", "n_rv_all", "n_bbks"):
+            out[k] = np.array([r[k] for r in rows])
+        # the shapes: medians with their bootstrap interval, the percentiles, the Gaussian-field null at the
+        # sample's own heights and over all minima, and the raw e, p (ragged, as r_v) for the distributions
+        from dtfelib import theory
+        grf_all = theory.minima_shape_percentiles(None)
+        out.update({k: np.array([r[k] for r in rows]) for k in ("e_med", "p_med", "e_pct", "p_pct", "grf_e_pct", "grf_p_pct")})
+        out.update(grf_all_e_pct=grf_all["e"], grf_all_p_pct=grf_all["p"], grf_gamma=float(theory.bbks_gamma(sigma)[0]),
+                   e_concat=np.concatenate([r["_e"] for r in rows]).astype(np.float64),
+                   p_concat=np.concatenate([r["_p"] for r in rows]).astype(np.float64),
+                   delta_valid_concat=np.concatenate([r["_delta_valid"] for r in rows]).astype(np.float64),
+                   e_count=np.array([r["_e"].size for r in rows]))
 
-    # ---- the stacks at the target redshifts: one common R_v range in Mpc
-    lo, hi = (float(k) * sigma for k in rv_range_sigma)
-    zs = [float(z) for z in zs]
-    out.update(pz_target=np.array(zs), pz_rv_range_mpc=np.array([lo, hi]), pz_rv_range_sigma=np.array(rv_range_sigma, float))
-    snap_of = {}
-    for zt in zs:
-        near = min(rows, key=lambda r: abs(r["z"] - zt) if np.isfinite(r["z"]) else np.inf)
-        snap_of[zt] = near["snap"] if np.isfinite(near["z"]) and abs(near["z"] - zt) <= Z_TOLERANCE else -1
-    nb = len(profiles.DEFAULT_BINS)
+        # ---- the stacks at the target redshifts: one common R_v range in Mpc
+        lo, hi = (float(k) * sigma for k in rv_range_sigma)
+        zs = [float(z) for z in zs]
+        out.update(pz_target=np.array(zs), pz_rv_range_mpc=np.array([lo, hi]), pz_rv_range_sigma=np.array(rv_range_sigma, float))
+        snap_of = {}
+        for zt in zs:
+            near = min(rows, key=lambda r: abs(r["z"] - zt) if np.isfinite(r["z"]) else np.inf)
+            snap_of[zt] = near["snap"] if np.isfinite(near["z"]) and abs(near["z"] - zt) <= Z_TOLERANCE else -1
+        nb = len(profiles.DEFAULT_BINS)
 
-    def blank():
-        return np.full((len(zs), nb), np.nan)
-    out["pz_snap"] = np.array([snap_of[z] for z in zs])
-    out["pz_redshift"] = np.full(len(zs), np.nan)
-    out["pz_count"], out["pz_profiled"], out["pz_dropped"] = (np.zeros(len(zs), int) for _ in range(3))
-    out["pz_bins"] = np.asarray(profiles.DEFAULT_BINS, dtype=np.float64)
-    for k in ("density", "v_r", "single"):
-        for part in ("mean", "lo", "hi"):
-            out[f"pz_{k}_{part}"] = blank()
-    for i, zt in enumerate(zs):
-        s = snap_of[zt]
-        if s < 0:
-            log(f"  {sim}: no snapshot within {Z_TOLERANCE} of z = {zt:g}")
-            continue
-        prod = pipeline.products(s, sim=sim, method=method, prefix=prefix, data_root=data_root)
-        try:
-            prof = profiles.void_profiles(prod, m=points or profiles.DEFAULT_M, sample="resolved", radius="r_v",
-                                          distinct=True)
-            out["pz_redshift"][i] = prod.redshift
-        except (OSError, ValueError, MemoryError) as e:
-            log(f"  {sim} snap {s:3d}: no profiles: {e}")
-            continue
-        finally:
-            prod.release()
-        st = profiles.stack(prof, edges_mpc=[lo, hi], n_boot=n_boot)
-        out["pz_count"][i] = int(st["count"][0])
-        out["pz_profiled"][i] = len(prof["index"])
-        out["pz_dropped"][i] = int(prof["dropped"])
+        def blank():
+            return np.full((len(zs), nb), np.nan)
+        out["pz_snap"] = np.array([snap_of[z] for z in zs])
+        out["pz_redshift"] = np.full(len(zs), np.nan)
+        out["pz_count"], out["pz_profiled"], out["pz_dropped"] = (np.zeros(len(zs), int) for _ in range(3))
+        out["pz_bins"] = np.asarray(profiles.DEFAULT_BINS, dtype=np.float64)
         for k in ("density", "v_r", "single"):
-            if k in st:
-                for part in ("mean", "lo", "hi"):
-                    out[f"pz_{k}_{part}"][i] = st[k][part][0]
-        log(f"  {sim} snap {s:3d} (z={out['pz_redshift'][i]:.2f}): {out['pz_count'][i]} of {len(prof['index'])} "
-            f"profiled distinct voids with R_v in {lo:.3g}-{hi:.3g} Mpc ({prof['dropped']} dropped by the wrap rule)")
+            for part in ("mean", "lo", "hi"):
+                out[f"pz_{k}_{part}"] = blank()
+        for i, zt in enumerate(zs):
+            s = snap_of[zt]
+            if s < 0:
+                log(f"  {sim}: no snapshot within {Z_TOLERANCE} of z = {zt:g}")
+                continue
+            path = work / f"profiles_{int(s):03d}.h5"
+            try:
+                lamina.run("profiles", *lamina.output_args(sim, s, method, prefix), "-o", path, "--edges", repr(lo),
+                           repr(hi), "--n-boot", int(n_boot), "--points", int(points or profiles.DEFAULT_M),
+                           *lamina.catalogue_args(), say=None)
+                t = lamina.read_table(path)
+            except RuntimeError as e:
+                log(f"  {sim} snap {s:3d}: no profiles: {e}")
+                continue
+            out["pz_redshift"][i] = float(t["@redshift"])
+            out["pz_count"][i] = int(t["count"][0])
+            out["pz_profiled"][i] = len(t["index"])
+            out["pz_dropped"][i] = int(t["@dropped"])
+            for k in ("density", "v_r", "single"):
+                if f"{k}_mean" in t:
+                    for part in ("mean", "lo", "hi"):
+                        out[f"pz_{k}_{part}"][i] = t[f"{k}_{part}"][0]
+            log(f"  {sim} snap {s:3d} (z={out['pz_redshift'][i]:.2f}): {out['pz_count'][i]} of {out['pz_profiled'][i]} "
+                f"profiled distinct voids with R_v in {lo:.3g}-{hi:.3g} Mpc ({out['pz_dropped'][i]} dropped by the wrap rule)")
     return out
 
 

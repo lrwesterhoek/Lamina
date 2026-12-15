@@ -236,6 +236,65 @@ def minima_shape_pdf(nu=None, gamma: float = 0.5) -> dict:
     return {"e": e, "pdf_e": pe / (e[1] - e[0]), "p": p, "pdf_p": pp / (p[1] - p[0])}
 
 
+def minima_shape_joint_pdf(nu=None, gamma: float = 0.5, n: int = 121) -> dict:
+    """The joint pdf of (e, p) of the minima of a Gaussian random field (as minima_shape_pdf: all minima, or
+    conditioned on the heights nu with the spectrum's gamma): {'e', 'p', 'pdf'}, pdf[i, j] at (e[i], p[j]), a
+    density on the grid (integral 1); 0 outside BBKS's domain."""
+    e, p, w, da = _ep_grid(n)
+    E, P = np.meshgrid(e, p, indexing="ij")
+    q = 3.0 * E * E + P * P
+    wx = peak_curvature_pdf(nu, gamma)
+    pdf = np.zeros_like(w)
+    for x, c in zip(_X, wx):
+        if not c > 0:
+            continue
+        j = w * np.exp(-2.5 * x * x * q)
+        tot = j.sum()
+        if tot > 0:
+            pdf += c * j / tot
+    if not np.isfinite(wx).all():
+        pdf[:] = np.nan
+    return {"e": e, "p": p, "pdf": pdf / da}
+
+
+PROLATE_CUT = 0.05      # |p| beyond which a shape counts as prolate or oblate
+# Triaxiality T = (1 - b^2/a^2) / (1 - c^2/a^2) of the axis ratios (a >= b >= c, the axes of the contour around the
+# minimum, ~ lambda^-1/2): prolate (a cigar) for T > 2/3, oblate (a pancake) for T < 1/3. It and BBKS's p agree on the
+# limiting cases (p = -e: T = 1; p = +e: T = 0) but split the shapes in between at another place: p = 0 puts lambda_2
+# midway between lambda_1 and lambda_3, T = 1/2 puts b^2 midway between a^2 and c^2.
+TRIAX_PROLATE = 2.0 / 3.0
+TRIAX_OBLATE = 1.0 / 3.0
+
+
+def shape_fractions(p, cut: float = PROLATE_CUT) -> tuple[float, float]:
+    """The percentages of prolate and of oblate shapes among BBKS prolateness values p, in BBKS's convention (as
+    lamina's e = (l3 - l1) / 2 tr, p = (l1 - 2 l2 + l3) / 2 tr of the minimum's Hessian): p = -e is a prolate
+    spheroid (a cigar: one long axis), p = +e an oblate one (a pancake). Prolate: p < -cut; oblate: p > cut."""
+    p = np.asarray(p, dtype=np.float64)
+    p = p[np.isfinite(p)]
+    if not p.size:
+        return float("nan"), float("nan")
+    return float(100.0 * np.sum(p < -cut) / p.size), float(100.0 * np.sum(p > cut) / p.size)
+
+
+def triaxiality(ba, ca):
+    """T = (1 - (b/a)^2) / (1 - (c/a)^2) per void from its axis ratios; NaN for a sphere (c/a = 1) or a missing ratio."""
+    ba = np.asarray(ba, dtype=np.float64)
+    ca = np.asarray(ca, dtype=np.float64)
+    den = 1.0 - ca * ca
+    with np.errstate(invalid="ignore", divide="ignore"):
+        return np.where(den > 0, (1.0 - ba * ba) / np.where(den > 0, den, 1.0), np.nan)
+
+
+def triaxiality_fractions(ba, ca) -> tuple[float, float]:
+    """The percentages of prolate (T > 2/3) and of oblate (T < 1/3) shapes by the axis ratios' triaxiality."""
+    t = triaxiality(ba, ca)
+    t = t[np.isfinite(t)]
+    if not t.size:
+        return float("nan"), float("nan")
+    return float(100.0 * np.sum(t > TRIAX_PROLATE) / t.size), float(100.0 * np.sum(t < TRIAX_OBLATE) / t.size)
+
+
 def minima_shape_percentiles(nu=None, gamma: float = 0.5, pct=(16, 50, 84)) -> dict:
     """The percentiles 'pct' of the BBKS ellipticity e and prolateness p of the minima of a Gaussian random field:
     {'e': array, 'p': array, 'e_mean', 'p_mean'}. nu (= -delta_min / sigma_0 per minimum, an array) conditions on the

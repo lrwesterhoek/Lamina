@@ -12,6 +12,7 @@ import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
 
 from dtfelib import FieldSet, skeleton as sk, catalog, pipeline
+from dtfelib import lamina
 from dtfelib.cli import make_parser, snapdir_path, snapshot_ladder
 from dtfelib.cli import add_snaps_arg, add_out_arg
 from dtfelib import figures as style
@@ -266,7 +267,7 @@ def main():
             p = pipeline.products(snap, z, sim=args.sim, method=method, prefix=args.prefix, data_root=args.data_root)
             try:
                 cell_c, _box, n_grid, _src = catalog.frame_of(p)
-                cat = p.voids()
+                cat = lamina.voids_of(p)
                 cutout = args.cutout if args.cutout is not None else int(round(10 * pipeline.smoothing_length_mpc() / cell_c))
                 shells = [float(x) for x in args.shells.split(",") if x.strip()]
                 cm = sk.class_masks(cc, fold)

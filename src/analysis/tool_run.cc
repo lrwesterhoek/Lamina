@@ -1,0 +1,2437 @@
+// lamina run ps|dtfe: the batch drivers scripts/run_ps_dtfe.sh and scripts/run_dtfe.sh (and the scripts/config.sh
+// steps they share) in the program, rewrite phase R4. It reads the same options and knobs by the same rules, plans a
+// batch as the drivers' dry run does (DRY_RUN=1, or --dry-run: the same refusals, banner, per-snapshot lines and
+// expanded commands, the same exit status) and runs it as they do: the free-space preflight, the single-instance lock
+// '<prefix>.runlog.lock', the run log (.runlog.partial while it runs, then .runlog or .runlog.failed, de-ANSI'd),
+// superseding the earlier run's leftovers, the coarse copies, the void catalogue, the peak-memory line (through
+// /usr/bin/time, as the scripts, so the run logs stay the same), keeping the Mac awake, and a stop (INT, TERM, HUP)
+// that waits for the binary, files its log and exits 128 + the signal. tests/py_lamina_run_test.py compares the dry
+// runs with the bash drivers' over the options and knobs; tests/run_scripts_check.sh with LAMINA_RUN=1 runs the
+// drivers' whole contract through this (the scripts hand over to it when it is built; LAMINA_RUN=0 keeps bash).
+// lamina run pipeline is scripts/run_ps_pipeline.sh the same way: SIMS (or all) discovered, one image plane per
+// simulation ('lamina plane', remade when its geometry changes), and run_ps_dtfe.sh on the snapshots whose slice is
+// missing, stale, of another plane or made with other settings (its own dry run says what it would run); compared
+// with the script by tests/py_lamina_pipeline_test.py.
+//
+// The knobs are read as the scripts read them: an empty value is an unset one, a switch is off for 0, false, no or off
+// (any case) and on for anything else. Unquoted expansions (GRID_SIZE, PADDING, PARTITION, FIELDS, LAMBDA_TH) are
+// split into words at blanks as bash splits them; bash would also expand a word with * ? [ against the repository's
+// files, which this does not.
+#include <algorithm>
+#include <cerrno>
+#include <climits>
+#include <cmath>
+#include <csignal>
+#include <ctime>
+#include <clocale>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <cwchar>
+#include <cwctype>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <optional>
+#include <regex>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <dirent.h>
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char** environ;
+
+#include <hdf5.h>
+
+#include "proc.h"
+#include "tools.h"
+#include "util.h"
+
+namespace lamina {
+
+namespace {
+
+struct Stop {
+    int code;
+};
+
+void out(const std::string& s) { std::cout << s << '\n' << std::flush; }
+void err(const std::string& s) { std::cerr << s << '\n' << std::flush; }
+
+std::string env(const char* k) {
+    const char* v = std::getenv(k);
+    return v ? v : "";
+}
+std::string envd(const char* k, const std::string& d) {  // "${K:-d}"
+    const std::string v = env(k);
+    return v.empty() ? d : v;
+}
+
+bool is_dir(const std::string& p) {
+    struct stat st {};
+    return !p.empty() && stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+bool is_file(const std::string& p) {
+    struct stat st {};
+    return !p.empty() && stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+bool is_exec(const std::string& p) { return !p.empty() && access(p.c_str(), X_OK) == 0; }
+
+std::string lower(std::string s) {
+    for (auto& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return s;
+}
+
+// config.sh knob_on / knob_bool
+bool knob_on(const std::string& v) {
+    if (v.empty() || v == "0") return false;
+    const std::string l = lower(v);
+    return !(l == "false" || l == "no" || l == "off");
+}
+void knob_bool(std::string& v) {
+    if (!v.empty()) v = knob_on(v) ? "1" : "0";
+}
+
+// bash's word splitting of an unquoted expansion (the default IFS)
+std::vector<std::string> words(const std::string& s) {
+    std::vector<std::string> w;
+    std::string cur;
+    bool in = false;
+    for (char c : s) {
+        if (c == ' ' || c == '\t' || c == '\n') {
+            if (in) w.push_back(cur), cur.clear(), in = false;
+        } else {
+            cur += c;
+            in = true;
+        }
+    }
+    if (in) w.push_back(cur);
+    return w;
+}
+
+// bash 5's printf %q: '' for an empty word; $'...' when a character does not print in the locale; else backslashes
+// before the shell's special characters, a leading '#', and a '~' at the start or after ':' or '='
+std::string shell_q(const std::string& s) {
+    if (s.empty()) return "''";
+    std::mbstate_t st {};
+    bool ansic = false;
+    for (size_t i = 0; i < s.size() && !ansic;) {
+        const unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) {
+            if (!std::isprint(c)) ansic = true;
+            i++;
+            continue;
+        }
+        wchar_t wc;
+        const size_t n = std::mbrtowc(&wc, s.data() + i, s.size() - i, &st);
+        if (n == size_t(-1) || n == size_t(-2) || n == 0 || !std::iswprint(wint_t(wc))) {
+            ansic = true;
+            break;
+        }
+        i += n;
+    }
+    std::string r;
+    if (ansic) {
+        r = "$'";
+        st = {};
+        for (size_t i = 0; i < s.size();) {
+            const unsigned char c = static_cast<unsigned char>(s[i]);
+            if (c >= 0x80) {
+                wchar_t wc;
+                const size_t n = std::mbrtowc(&wc, s.data() + i, s.size() - i, &st);
+                if (n != size_t(-1) && n != size_t(-2) && n > 0 && std::iswprint(wint_t(wc))) {
+                    r.append(s, i, n);
+                    i += n;
+                    continue;
+                }
+                st = {};
+            }
+            switch (c) {
+                case 0x1b: r += "\\E"; break;
+                case '\a': r += "\\a"; break;
+                case '\b': r += "\\b"; break;
+                case '\f': r += "\\f"; break;
+                case '\n': r += "\\n"; break;
+                case '\r': r += "\\r"; break;
+                case '\t': r += "\\t"; break;
+                case '\v': r += "\\v"; break;
+                case '\\': r += "\\\\"; break;
+                case '\'': r += "\\'"; break;
+                default:
+                    if (c >= 0x80 || !std::isprint(c)) {
+                        char b[8];
+                        std::snprintf(b, sizeof b, "\\%03o", unsigned(c));
+                        r += b;
+                    } else {
+                        r += char(c);
+                    }
+            }
+            i++;
+        }
+        return r + "'";
+    }
+    static const std::string special = "\t\n !\"$&'()*,;<>?[\\]^`{|}";
+    for (size_t i = 0; i < s.size(); i++) {
+        const char c = s[i];
+        if (special.find(c) != std::string::npos) r += '\\';
+        else if (c == '#' && i == 0) r += '\\';
+        else if (c == '~' && (i == 0 || s[i - 1] == ':' || s[i - 1] == '=')) r += '\\';
+        r += c;
+    }
+    return r;
+}
+
+// the 'dirname' command
+std::string dir_name(std::string p) {
+    if (p.empty()) return ".";
+    size_t e = p.size();
+    while (e > 1 && p[e - 1] == '/') e--;
+    p.resize(e);
+    const size_t k = p.rfind('/');
+    if (k == std::string::npos) return ".";
+    size_t j = k;
+    while (j > 0 && p[j - 1] == '/') j--;
+    return j == 0 ? "/" : p.substr(0, j);
+}
+
+std::string after_last_slash(const std::string& p) {  // ${p##*/}
+    const size_t k = p.rfind('/');
+    return k == std::string::npos ? p : p.substr(k + 1);
+}
+
+// Does a snapshot carry its own Lagrangian positions? 'yes', 'no', or 'unknown' when the file cannot be read (as the
+// driver's h5py probe answers)
+std::string has_initial_coords(const std::string& file) {
+    H5Eset_auto2(H5E_DEFAULT, nullptr, nullptr);
+    const hid_t f = H5Fopen(file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    if (f < 0) return "unknown";
+    H5G_info_t gi;
+    std::string ans = "no";
+    if (H5Gget_info(f, &gi) < 0) ans = "unknown";
+    for (hsize_t i = 0; ans == "no" && i < gi.nlinks; i++) {
+        const ssize_t len = H5Lget_name_by_idx(f, ".", H5_INDEX_NAME, H5_ITER_INC, i, nullptr, 0, H5P_DEFAULT);
+        if (len < 0) continue;
+        std::string n(size_t(len) + 1, '\0');
+        H5Lget_name_by_idx(f, ".", H5_INDEX_NAME, H5_ITER_INC, i, n.data(), n.size(), H5P_DEFAULT);
+        n.resize(size_t(len));
+        if (n.rfind("PartType", 0) != 0) continue;
+        const hid_t o = H5Oopen(f, n.c_str(), H5P_DEFAULT);
+        const bool group = o >= 0 && H5Iget_type(o) == H5I_GROUP;
+        if (o >= 0) H5Oclose(o);
+        if (!group) continue;  // (h5py's 'in' iterates a dataset's values: never the name)
+        if (H5Lexists(f, (n + "/InitialCoordinates").c_str(), H5P_DEFAULT) > 0) ans = "yes";
+    }
+    H5Fclose(f);
+    return ans;
+}
+
+std::string cwd_physical() {
+    char b[PATH_MAX];
+    if (!getcwd(b, sizeof b)) return ".";
+    char r[PATH_MAX];
+    return realpath(b, r) ? std::string(r) : std::string(b);
+}
+
+// config.sh ps_checkpoint_dir (src/partition_checkpoint.h directoryFor)
+std::string checkpoint_dir(std::string out, std::string scratch) {
+    if (scratch.empty()) return out + ".runlog.checkpoint";
+    if (out.empty() || out[0] != '/') out = cwd_physical() + "/" + out;
+    uint64_t h = 14695981039346656037ull;
+    for (unsigned char c : out) h = (h ^ c) * 1099511628211ull;
+    while (scratch != "/" && !scratch.empty() && scratch.back() == '/') scratch.pop_back();
+    char hex[20];
+    std::snprintf(hex, sizeof hex, "%016llx", static_cast<unsigned long long>(h));
+    return scratch + "/" + after_last_slash(out) + "." + hex + ".runlog.checkpoint";
+}
+
+
+// ---------------------------------------------------------------- a real run's steps (config.sh)
+
+volatile std::sig_atomic_t g_stop = 0;  // the first SIGINT / SIGTERM / SIGHUP: handled once the binary has ended
+void on_signal(int s) {
+    if (!g_stop) g_stop = s;
+}
+
+// a child with its stdout into out_fd (-1: ours), its stderr into err_fd (-2: out_fd's, -1: ours) and its stdin from
+// in_fd (-1: ours), the default signal handling restored
+pid_t spawn(const std::vector<std::string>& argv, int out_fd, bool search = false, int in_fd = -1, int err_fd = -2) {
+    posix_spawn_file_actions_t fa;
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawnattr_init(&attr);
+    if (err_fd == -2) err_fd = out_fd;
+    if (in_fd >= 0) posix_spawn_file_actions_adddup2(&fa, in_fd, 0);
+    if (out_fd >= 0) posix_spawn_file_actions_adddup2(&fa, out_fd, 1);
+    if (err_fd >= 0) posix_spawn_file_actions_adddup2(&fa, err_fd, 2);
+    sigset_t def, none;
+    sigemptyset(&def);
+    for (int s : {SIGPIPE, SIGINT, SIGTERM, SIGHUP}) sigaddset(&def, s);
+    sigemptyset(&none);
+    posix_spawnattr_setsigdefault(&attr, &def);
+    posix_spawnattr_setsigmask(&attr, &none);
+    posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK);
+    std::vector<char*> av;
+    for (const auto& a : argv) av.push_back(const_cast<char*>(a.c_str()));
+    av.push_back(nullptr);
+    pid_t pid = -1;
+    const int rc = search ? posix_spawnp(&pid, av[0], &fa, &attr, av.data(), environ)
+                          : posix_spawn(&pid, av[0], &fa, &attr, av.data(), environ);
+    posix_spawn_file_actions_destroy(&fa);
+    posix_spawnattr_destroy(&attr);
+    if (rc != 0) {
+        err(argv[0] + ": " + std::strerror(rc));
+        return -1;
+    }
+    return pid;
+}
+
+// the shell's exit status of a child: its code, or 128 + the signal that ended it
+int wait_rc(pid_t pid) {
+    if (pid < 0) return 127;
+    int st = 0;
+    while (waitpid(pid, &st, 0) < 0)
+        if (errno != EINTR) return 127;
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}
+
+void write_all(int fd, const char* p, size_t n) {
+    while (n > 0) {
+        const ssize_t k = ::write(fd, p, n);
+        if (k < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        p += k;
+        n -= size_t(k);
+    }
+}
+
+// 'argv 2>&1 | tee log' (log '': none), or with 'indent' '| sed "s/^/<indent>/"'; the child's status. With a log
+// the tee is its own process, as in the scripts: a driver killed outright leaves the binary and its tee running, so
+// the binary is not cut off at its next line (SIGPIPE), its log keeps growing in the .partial, and the next driver
+// finds the tee naming the snapshot (Driver::lock_live_process) and keeps the lock.
+int run_piped(const std::vector<std::string>& argv, const std::string& log, const std::string& indent = "") {
+    int p[2];
+    if (pipe(p) != 0) return 127;
+    fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    if (!log.empty() && indent.empty()) {
+        const pid_t pid = spawn(argv, p[1]);
+        ::close(p[1]);
+        const pid_t tee = spawn({"tee", log}, -1, true, p[0]);
+        ::close(p[0]);
+        const int rc = wait_rc(pid);
+        wait_rc(tee);
+        return rc;
+    }
+    int logfd = -1;
+    if (!log.empty()) {
+        logfd = ::open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
+        if (logfd < 0) err("tee: " + log + ": " + std::strerror(errno));
+    }
+    const pid_t pid = spawn(argv, p[1]);
+    ::close(p[1]);
+    char buf[65536];
+    bool line_start = true;
+    for (;;) {
+        const ssize_t n = ::read(p[0], buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        if (indent.empty()) {
+            write_all(1, buf, size_t(n));
+        } else {
+            std::string o;
+            for (ssize_t i = 0; i < n; i++) {
+                if (line_start) o += indent;
+                o += buf[i];
+                line_start = buf[i] == '\n';
+            }
+            write_all(1, o.data(), o.size());
+        }
+        if (logfd >= 0) write_all(logfd, buf, size_t(n));
+    }
+    if (!indent.empty() && !line_start) write_all(1, "\n", 1);
+    ::close(p[0]);
+    if (logfd >= 0) ::close(logfd);
+    return wait_rc(pid);
+}
+
+int run_quiet(const std::vector<std::string>& argv) {
+    const int dn = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+    const int rc = wait_rc(spawn(argv, dn));
+    if (dn >= 0) ::close(dn);
+    return rc;
+}
+
+std::string read_file(const std::string& p) {
+    std::ifstream f(p, std::ios::binary);
+    std::ostringstream o;
+    o << f.rdbuf();
+    return o.str();
+}
+std::string chomp(std::string s) {  // $(...) drops the trailing newlines
+    while (!s.empty() && s.back() == '\n') s.pop_back();
+    return s;
+}
+std::string temp_file(const std::string& name) {  // mktemp "${TMPDIR:-/tmp}/<name>.XXXXXX"
+    std::string t = envd("TMPDIR", "/tmp") + "/" + name + ".XXXXXX";
+    std::vector<char> b(t.begin(), t.end());
+    b.push_back('\0');
+    const int fd = mkstemp(b.data());
+    if (fd < 0) return "";
+    ::close(fd);
+    return std::string(b.data());
+}
+bool copy_preserving(const std::string& from, const std::string& to) {  // cp -p
+    std::error_code ec;
+    std::filesystem::copy_file(from, to, std::filesystem::copy_options::overwrite_existing, ec);
+    if (ec) return false;
+    struct stat st {};
+    if (stat(from.c_str(), &st) == 0) {
+        chmod(to.c_str(), st.st_mode & 07777);
+#ifdef __APPLE__
+        const struct timespec ts[2] = {st.st_atimespec, st.st_mtimespec};
+#else
+        const struct timespec ts[2] = {st.st_atim, st.st_mtim};
+#endif
+        utimensat(AT_FDCWD, to.c_str(), ts, 0);
+    }
+    return true;
+}
+struct timespec mtime_of(const struct stat& st) {
+#ifdef __APPLE__
+    return st.st_mtimespec;
+#else
+    return st.st_mtim;
+#endif
+}
+
+// config.sh finish_runlog: the log without colour codes becomes '<prefix>.runlog' (exit 0, a stale .failed removed)
+// or '<prefix>.runlog.failed'
+void finish_runlog(const std::string& part, int rc) {
+    if (!is_file(part)) return;
+    const std::string final_ = part.substr(0, part.size() - std::string(".partial").size());
+    static const std::regex ansi("\x1b\\[[0-9;]*m");
+    {
+        const std::string text = std::regex_replace(read_file(part), ansi, "");
+        std::ofstream o(part + ".tmp", std::ios::binary | std::ios::trunc);
+        o << text;
+        o.close();
+        if (o) std::rename((part + ".tmp").c_str(), part.c_str());
+        else std::remove((part + ".tmp").c_str());
+    }
+    if (rc == 0) {
+        if (std::rename(part.c_str(), final_.c_str()) == 0) std::remove((final_ + ".failed").c_str());
+    } else {
+        std::rename(part.c_str(), (final_ + ".failed").c_str());
+    }
+}
+
+// config.sh expected_output_bytes
+int64_t expected_output_bytes(int64_t g, int64_t b, const std::vector<std::string>& fields) {
+    int64_t n = 2;
+    for (auto f : fields) {
+        if (f.size() >= 2 && f.compare(f.size() - 2, 2, "_a") == 0) f.resize(f.size() - 2);
+        if (f == "density" || f == "divergence") n += 1;
+        else if (f == "velocity" || f == "vorticity") n += 3;
+        else if (f == "gradient") n += 9;
+        else if (f == "shear") n += 5;
+        else if (f == "dispersion") n += 7;
+        else if (f == "tweb" || f == "vweb") n += 4;
+        else n += 1;
+    }
+    return g * g * g * b * n * 11 / 10;
+}
+
+std::string gb1(double bytes) {
+    char b[64];
+    std::snprintf(b, sizeof b, "%.1f", bytes);
+    return b;
+}
+
+// config.sh peak_memory_text: '<F> GB footprint, <R> GB resident' or '<R> GB resident' from the time wrapper's lines
+std::string peak_memory_text(const std::string& log) {
+    std::istringstream in(read_file(log));
+    std::string line, peak, fp;
+    bool have_peak = false, have_fp = false;
+    double peak_bytes = 0, fp_bytes = 0;
+    while (std::getline(in, line)) {
+        const std::string l = lower(line);
+        if (!have_peak && l.find("maximum resident set size") != std::string::npos) {
+            const auto w = words(line);
+            if (l.find("kbytes") != std::string::npos) {
+                std::string digits;
+                for (char c : w.back())
+                    if (c >= '0' && c <= '9') digits += c;
+                peak_bytes = std::strtod(digits.c_str(), nullptr) * 1024;
+            } else {
+                peak_bytes = std::strtod(w.empty() ? "" : w[0].c_str(), nullptr);
+            }
+            have_peak = true;
+        }
+        if (!have_fp && l.find("peak memory footprint") != std::string::npos) {
+            const auto w = words(line);
+            fp_bytes = std::strtod(w.empty() ? "" : w[0].c_str(), nullptr);
+            have_fp = true;
+        }
+    }
+    if (!have_peak) return "";
+    const std::string r = gb1(peak_bytes / 1073741824.0) + " GB resident";
+    return have_fp ? gb1(fp_bytes / 1073741824.0) + " GB footprint, " + r : r;
+}
+
+bool integer_ge(const std::string& v, long long bound) {  // [ "$v" -ge bound ] 2>/dev/null
+    size_t a = v.find_first_not_of(" \t\n"), b = v.find_last_not_of(" \t\n");
+    if (a == std::string::npos) return false;
+    std::string t = v.substr(a, b - a + 1);
+    size_t i = (t[0] == '-' || t[0] == '+') ? 1 : 0;
+    if (i >= t.size()) return false;
+    for (size_t k = i; k < t.size(); k++)
+        if (t[k] < '0' || t[k] > '9') return false;
+    return std::strtoll(t.c_str(), nullptr, 10) >= bound;
+}
+
+// The drivers' headers (line 2 to the first blank line, '# ' stripped), for --help without --as
+const char* kHeaderPs =
+    "Batch-run PS-DTFE over TNG snapshots: each particle needs its position and its initial (Lagrangian) position\n"
+    "(Gadget HDF5: the snapshot's own or combined_ics.hdf5). Needs DTFE_DATA_ROOT (or -d, one simulation's folder) and\n"
+    "the simulation (-s or DTFE_SIM); the knobs are run_ps_dtfe.sh's (docs/tng.md's knob table).\n";
+const char* kHeaderDtfe =
+    "Batch-run standard DTFE over TNG snapshots. Needs DTFE_DATA_ROOT (or -d, one simulation's folder) and the\n"
+    "simulation (-s or DTFE_SIM); the knobs are run_dtfe.sh's (docs/tng.md's knob table).\n";
+
+struct Driver {
+    bool ps = true;
+    std::string as;            // $0: the name the usage line and getopts' messages give
+    std::string repo;          // REPO_ROOT
+
+    // config.sh
+    std::string DATA_ROOT, SIMULATION, CALLER_PADDING, GRID_SIZE, PADDING;
+    std::vector<std::string> SNAPSHOTS{"99"};
+    // the drivers'
+    std::string PARTITION, MAX_CONCURRENT, SUBSAMPLES, THREADS, SCRATCH_DIR, SAMPLE_POINTS, PTS_VEL_GRAD, GPU_SHARE,
+        PS_MERGE, DTFE_RESUME, AUTO_TUNE_REPORT, PS_VERTEX_MASS, PS_CAUSTICS, PS_CAUSTIC_CUSPS, PS_MASS_FLUX,
+        PS_STREAM_AVERAGE, COARSE_GRIDS, VOIDS, TESSELLATION_CACHE, caller_exact, DTFE_EXACT_AVERAGE, FACE_GRADIENT,
+        DATA_DIR, PARALLEL_TRIANGULATION, PS_LAGRANGIAN_PADDING, OUTPUT_PREFIX, DRY_RUN, FIELDS, SCALAR_DATASET,
+        LAMBDA_TH, DTFE_PRECISION, PS_LAGRANGIAN_INPUT, BIN, DTFE_GPU, OMP;
+    std::string MPC_UNIT = "1000";
+    std::vector<std::string> scalar_args, run_mode_args;
+    std::string avg_flag, average_src;
+    bool gpu_flag = false, run_mode_given_set = false;
+    std::string SPACE_CHECK;
+    // a real run's state (config.sh runlog_contract_start)
+    std::vector<std::string> TIME_WRAP;
+    std::string live_log, live_rc, live_lock, sup_marker, sup_oldlog, sup_list, cur_n;
+    time_t seconds0 = 0;
+    std::string pid_text() const { return std::to_string(getpid()); }
+
+    void usage() const {
+        out("Usage: " + as + " [-d DATA_DIR] [-s SIMULATION] [-g GRID_SIZE] [-n SUBSAMPLES] [-m] [-e | --sampled] "
+            "[--run-mode MODE] [snapshot ...]");
+    }
+
+    // config.sh driver_help_version
+    void help_version(const std::string& first) const {
+        if (first == "-h" || first == "--help") {
+            std::string text;
+            const std::string script = read_text(as);
+            if (!script.empty()) {
+                // sed -n '2,/^$/p' | sed -e 's/^# \{0,1\}//'
+                size_t pos = script.find('\n');
+                while (pos != std::string::npos && pos + 1 <= script.size()) {
+                    const size_t e = script.find('\n', pos + 1);
+                    std::string line = script.substr(pos + 1, e == std::string::npos ? std::string::npos : e - pos - 1);
+                    if (e == std::string::npos && line.empty()) break;
+                    std::string shown = line;
+                    if (shown.rfind("# ", 0) == 0) shown = shown.substr(2);
+                    else if (shown.rfind("#", 0) == 0) shown = shown.substr(1);
+                    text += shown + "\n";
+                    if (line.empty()) break;
+                    pos = e;
+                }
+            } else {
+                text = std::string(ps ? kHeaderPs : kHeaderDtfe) + "\n";
+            }
+            std::cout << text << std::flush;
+            usage();
+            throw Stop{0};
+        }
+        if (first == "--version") {
+            const auto v = run_capture({"git", "-C", repo, "describe", "--always", "--dirty"}, 30.0);
+            std::cout << (v ? *v : std::string("unknown\n")) << std::flush;
+            throw Stop{0};
+        }
+    }
+
+    // config.sh driver_long_options: each long option spelled as its letter, token for token
+    std::vector<std::string> long_options(const std::string& spec, const std::vector<std::string>& a) const {
+        std::vector<std::string> r;
+        bool want = false, stop = false;
+        for (const auto& t : a) {
+            if (stop || want) {
+                r.push_back(t);
+                want = false;
+                continue;
+            }
+            if (t == "--") {
+                r.push_back(t);
+                stop = true;
+            } else if (t.rfind("--", 0) == 0) {
+                const size_t eq = t.find('=');
+                const std::string name = t.substr(0, eq);
+                const std::string val = eq == std::string::npos ? "" : t.substr(eq + 1);
+                std::string letter;
+                static const std::pair<const char*, const char*> table[] = {
+                    {"--sim", "s"}, {"--sim-dir", "d"}, {"--grid", "g"}, {"--gpu", "m"}, {"--exact", "e"},
+                    {"--sampled", "S"}, {"--subsamples", "n"}, {"--help", "h"}, {"--run-mode", "R"},
+                    {"--groupcats", "c"}, {"--trees", "t"}, {"--ics", "i"}, {"--api-key", "k"}};
+                for (const auto& [n, l] : table)
+                    if (name == n) letter = l;
+                if (spec.find(letter) == std::string::npos) letter.clear();
+                if (letter.empty()) {
+                    err("Error: unknown option '" + name + "'.");
+                    usage();
+                    throw Stop{1};
+                }
+                if (spec.find(letter + ":") != std::string::npos) {
+                    if (t == name) r.push_back("-" + letter), want = true;
+                    else if (!val.empty()) r.push_back("-" + letter + val);
+                    else {
+                        err("Error: option '" + name + "' needs a value.");
+                        usage();
+                        throw Stop{1};
+                    }
+                } else {
+                    if (t != name) {
+                        err("Error: option '" + name + "' takes no value.");
+                        usage();
+                        throw Stop{1};
+                    }
+                    r.push_back("-" + letter);
+                }
+            } else if (t.size() >= 2 && t[0] == '-') {
+                r.push_back(t);
+                for (size_t i = 1; i < t.size(); i++) {
+                    if (spec.find(std::string(1, t[i]) + ":") != std::string::npos) {
+                        if (i == t.size() - 1) want = true;
+                        break;
+                    }
+                }
+            } else {
+                r.push_back(t);
+                stop = true;
+            }
+        }
+        return r;
+    }
+
+    void average_option(char c) {
+        const std::string f = c == 'e' ? "-e" : "--sampled";
+        if (!avg_flag.empty() && avg_flag != f) {
+            avg_flag = "both";
+        } else {
+            avg_flag = f;
+            DTFE_EXACT_AVERAGE = c == 'e' ? "1" : "0";
+        }
+    }
+
+    // config.sh driver_options (bash getopts over the translated arguments); returns the index of the first operand
+    size_t options(const std::vector<std::string>& a) {
+        const std::string spec = "d:s:g:n:meSR:h";
+        const std::vector<std::string> t = long_options(spec, a);
+        size_t ind = 0, sp = 1;
+        while (ind < t.size()) {
+            const std::string& tok = t[ind];
+            if (sp == 1) {
+                if (tok.size() < 2 || tok[0] != '-') break;
+                if (tok == "--") {
+                    ind++;
+                    break;
+                }
+            }
+            const char c = tok[sp];
+            const size_t k = spec.find(c);
+            if (c == ':' || k == std::string::npos) {
+                err(as + ": illegal option -- " + std::string(1, c));
+                usage();
+                throw Stop{1};
+            }
+            std::string arg;
+            if (k + 1 < spec.size() && spec[k + 1] == ':') {
+                if (sp + 1 < tok.size()) {
+                    arg = tok.substr(sp + 1);
+                    ind++;
+                    sp = 1;
+                } else {
+                    ind++;
+                    sp = 1;
+                    if (ind >= t.size()) {
+                        err(as + ": option requires an argument -- " + std::string(1, c));
+                        usage();
+                        throw Stop{1};
+                    }
+                    arg = t[ind++];
+                }
+            } else if (++sp >= tok.size()) {
+                ind++;
+                sp = 1;
+            }
+            switch (c) {
+                case 'd': DATA_DIR = arg; break;
+                case 's': SIMULATION = arg; break;
+                case 'h': usage(); throw Stop{0};
+                case 'g': GRID_SIZE = arg; break;
+                case 'n': SUBSAMPLES = arg; break;
+                case 'm':
+                    gpu_flag = true;
+                    DTFE_GPU = "1";
+                    setenv("DTFE_GPU", "1", 1);
+                    break;
+                case 'e':
+                case 'S': average_option(c); break;
+                case 'R':
+                    if (arg == "auto") run_mode_args.clear();
+                    else run_mode_args = {"--run-mode", arg};
+                    break;
+            }
+        }
+        if (DATA_DIR.empty() && DATA_ROOT.empty()) {
+            err("Error: no data root: set DTFE_DATA_ROOT to the folder that holds the simulations (e.g. "
+                "DTFE_DATA_ROOT=~/IllustrisTNG).");
+            throw Stop{2};
+        }
+        if (SIMULATION.empty()) {
+            err("Error: no simulation given: pass -s SIMULATION (or set DTFE_SIM), e.g. -s TNG100-3-Dark.");
+            throw Stop{2};
+        }
+        return ind;
+    }
+
+    // config.sh average_resolve
+    void average_resolve(const std::string& what) {
+        if (lower(caller_exact) == "auto") caller_exact.clear();
+        if (avg_flag == "both") {
+            err("Error: '-e' ('--exact') and '--sampled' exclude each other: the '_a' cell averages are integrated "
+                "exactly or sampled.");
+            usage();
+            throw Stop{1};
+        } else if (!avg_flag.empty()) {
+            average_src = avg_flag;
+        } else if (!caller_exact.empty()) {
+            knob_bool(DTFE_EXACT_AVERAGE);
+            average_src = "DTFE_EXACT_AVERAGE=" + DTFE_EXACT_AVERAGE;
+        } else if (!SUBSAMPLES.empty()) {
+            DTFE_EXACT_AVERAGE = "0";
+            average_src = "SUBSAMPLES=" + SUBSAMPLES;
+        } else {
+            DTFE_EXACT_AVERAGE = "1";
+            average_src = "the default";
+        }
+        if (!what.empty() && DTFE_EXACT_AVERAGE == "1" && !SUBSAMPLES.empty())
+            out("Note: SUBSAMPLES=" + SUBSAMPLES + " is ignored: " + average_src + " asks for the exact " + what +
+                ", which the driver runs without a count (--sampled or DTFE_EXACT_AVERAGE=0 runs the sampled one with "
+                "it)");
+    }
+
+    // config.sh scalar_dataset_resolve
+    void scalar_dataset_resolve() {
+        bool has_den = false, has_scalar = false;
+        scalar_args.clear();
+        for (const auto& f : words(FIELDS)) {
+            if (!f.empty() && f[0] == '-') {
+                err("Error: FIELDS names fields, not options (got '" + f +
+                    "'); a particle value to grid is SCALAR_DATASET=NAME.");
+                throw Stop{2};
+            }
+            if (f == "density" || f == "density_a") has_den = true;
+            if (f == "scalar" || f == "scalar_a" || f == "scalarGradient" || f == "scalarGradient_a") has_scalar = true;
+        }
+        if (SCALAR_DATASET.empty()) {
+            if (has_scalar) {
+                err("Error: FIELDS names a scalar field but SCALAR_DATASET is not set: the program would read no");
+                err("       particle value and write zeros. Name the dataset, e.g. SCALAR_DATASET=Potential.");
+                throw Stop{2};
+            }
+            return;
+        }
+        if (SCALAR_DATASET.find('/') != std::string::npos || SCALAR_DATASET.find(' ') != std::string::npos ||
+            SCALAR_DATASET[0] == '-') {
+            err("Error: SCALAR_DATASET must be the NAME of a per-particle dataset, e.g. Potential (got '" +
+                SCALAR_DATASET + "').");
+            throw Stop{2};
+        }
+        const std::string padded = " " + FIELDS + " ";
+        if (padded.find(" scalar ") == std::string::npos && padded.find(" scalar_a ") == std::string::npos)
+            FIELDS += " scalar_a";
+        if (!has_den) FIELDS = "density_a " + FIELDS;
+        scalar_args = {"--scalar-dataset", SCALAR_DATASET};
+    }
+
+    // config.sh snapshot_args
+    void snapshot_args(const std::vector<std::string>& a) {
+        if (!a.empty()) SNAPSHOTS = a;
+        for (auto& s : SNAPSHOTS) {
+            bool num = !s.empty();
+            for (char c : s) num = num && c >= '0' && c <= '9';
+            if (!num) {
+                err("Error: snapshot '" + s + "' is not a number.");
+                throw Stop{2};
+            }
+            const size_t nz = s.find_first_not_of('0');
+            s = nz == std::string::npos ? "0" : s.substr(nz);
+        }
+    }
+
+    std::string sim_dir(const std::string& sim) const {
+        const std::string fam = sim.substr(0, sim.find('-'));
+        if (is_dir(DATA_ROOT + "/" + sim)) return DATA_ROOT + "/" + sim;
+        if (fam != sim && is_dir(DATA_ROOT + "/" + fam)) return DATA_ROOT + "/" + fam + "/" + sim;
+        return DATA_ROOT + "/" + sim;
+    }
+
+    void data_root_problem(const std::string& dir) const {
+        if (is_dir(dir)) return;
+        std::string root = DATA_ROOT;
+        if (!(dir == root || dir.rfind(root + "/", 0) == 0)) root = dir_name(dir);
+        if (is_dir(root)) return;
+        err("Error: the data folder '" + root + "' does not exist: is the data disk mounted?");
+        err("       Set DTFE_DATA_ROOT (or -d DATA_DIR) to where the snapshots are.");
+        throw Stop{2};
+    }
+
+    // config.sh driver_binary
+    void driver_binary(const std::string& name) {
+        if (DTFE_PRECISION == "single") BIN = "./" + name;
+        else if (DTFE_PRECISION == "double") BIN = "./" + name + "-double";
+        else {
+            err("Error: DTFE_PRECISION must be 'single' or 'double' (got '" + DTFE_PRECISION + "').");
+            throw Stop{1};
+        }
+        if (!is_exec(BIN)) {
+            if (DTFE_PRECISION == "double")
+                err("Error: " + BIN + " not found. Build the double-precision pair with 'make DTFE PS-DTFE DOUBLE=1' "
+                    "(add METAL=1 on Apple Silicon), or let the launcher's Setup do it.");
+            else
+                err("Error: " + BIN + " not found or not executable. Build it with 'make " + name + "'.");
+            throw Stop{1};
+        }
+    }
+
+    std::string device_given() const {
+        if (gpu_flag) return "the GPU (-m)";
+        if (!DTFE_GPU.empty()) return "DTFE_GPU=" + DTFE_GPU;
+        return "the program's pick";
+    }
+    std::string run_mode_given() const {
+        if (!run_mode_args.empty()) return run_mode_args[0] + " " + run_mode_args[1];
+        const std::string m = env("DTFE_RUN_MODE");
+        if (!m.empty()) return "DTFE_RUN_MODE=" + m;
+        return "the program's default";
+    }
+
+    std::vector<std::string> resume_args_for(const std::string& root) const {
+        const std::string ck = checkpoint_dir(root, SCRATCH_DIR);
+        if (AUTO_TUNE_REPORT != "1" && is_file(ck + "/checkpoint")) {
+            if (DTFE_RESUME == "0") {
+                out("  Note: a killed run's checkpoint is in " + ck +
+                    "; DTFE_RESUME=0, so this run starts over and replaces it.");
+            } else {
+                out("  Resuming: a killed run's checkpoint is in " + ck +
+                    "; passing --resume, only the missing partitions are computed (DTFE_RESUME=0 starts over).");
+                return {"--resume"};
+            }
+        }
+        return {};
+    }
+
+    static void dry_run_print(const std::string& input, const std::string& root, const std::string& log,
+                              const std::vector<std::string>& cmd) {
+        out("  DRY RUN -- would run:");
+        std::string line;
+        for (const auto& a : cmd) line += "    " + shell_q(a);
+        out(line);
+        out("  input:   " + input + " (exists)");
+        out("  outputs: " + root + ".* and the run log " + log);
+    }
+
+    int dry_run_exit(int planned, int skipped) const {
+        out("DRY RUN: " + std::to_string(planned) + " snapshot(s) planned, " + std::to_string(skipped) +
+            " skipped for missing inputs; nothing was run.");
+        if (planned > 0) return 0;
+        err("ERROR: nothing to run (looked under '" + DATA_DIR + "').");
+        return 1;
+    }
+
+    static std::string n_str_of(const std::string& s) {
+        if (s.size() >= 3) return s;
+        return std::string(3 - s.size(), '0') + s;
+    }
+
+    static void add(std::vector<std::string>& v, const std::vector<std::string>& w) { v.insert(v.end(), w.begin(), w.end()); }
+
+
+    // ---------------------------------------------------------------- a real run (config.sh)
+    void time_wrap_resolve() {
+        TIME_WRAP.clear();
+        if (!is_exec("/usr/bin/time")) return;
+        if (run_quiet({"/usr/bin/time", "-l", "true"}) == 0) TIME_WRAP = {"/usr/bin/time", "-l"};
+        else if (run_quiet({"/usr/bin/time", "-v", "true"}) == 0) TIME_WRAP = {"/usr/bin/time", "-v"};
+    }
+    void keep_awake() const {  // caffeinate follows this program's pid
+        if (DRY_RUN == "1" || which("caffeinate").empty()) return;
+        spawn({"caffeinate", "-i", "-m", "-w", pid_text()}, -1, true);
+    }
+    void contract_start() {
+        struct sigaction sa {};
+        sa.sa_handler = on_signal;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = 0;
+        for (int sg : {SIGINT, SIGTERM, SIGHUP}) sigaction(sg, &sa, nullptr);
+    }
+    void sup_clean() {
+        if (!sup_marker.empty()) std::remove(sup_marker.c_str());
+        if (!sup_oldlog.empty()) std::remove(sup_oldlog.c_str());
+        sup_marker.clear();
+        sup_oldlog.clear();
+    }
+    void lock_release(const std::string& lock) const {
+        if (lock.empty() || !is_dir(lock)) return;
+        if (chomp(read_file(lock + "/pid")) == pid_text()) {
+            std::error_code ec;
+            std::filesystem::remove_all(lock, ec);
+        }
+    }
+    // the EXIT trap
+    void at_exit() {
+        lock_release(live_lock);
+        sup_clean();
+    }
+    // on_stop: the attempt's log becomes '.runlog.failed', the lock and temp files go, the signal is raised again
+    [[noreturn]] void on_stop(int sg) {
+        const std::string rc = live_rc.empty() ? "1" : live_rc;
+        if (!live_log.empty() && is_file(live_log)) {
+            finish_runlog(live_log, std::atoi(rc.c_str()));
+            if (rc != "0")
+                out("  Stopped: snapshot " + cur_n + " did not finish; its log is " +
+                    live_log.substr(0, live_log.size() - 8) + ".failed");
+        }
+        lock_release(live_lock);
+        sup_clean();
+        std::signal(sg, SIG_DFL);
+        std::raise(sg);
+        std::_Exit(128 + sg);
+    }
+    void check_stop() {
+        if (g_stop) on_stop(g_stop);
+    }
+
+    // run_lock_live_process: 'pid args' of a live process naming the output root on its command line
+    std::string lock_live_process(const std::string& root) const {
+        if (root.empty()) return "";
+        const auto ps_out = run_capture({"ps", "-A", "-ww", "-o", "pid=,args="}, 30.0);
+        if (!ps_out) return "";
+        std::istringstream in(*ps_out);
+        std::string line;
+        while (std::getline(in, line)) {
+            const size_t a = line.find_first_not_of(" \t");
+            if (a == std::string::npos) continue;
+            line = line.substr(a);
+            const size_t sp = line.find(' ');
+            const std::string pid = line.substr(0, sp), args = sp == std::string::npos ? line : line.substr(sp + 1);
+            if (pid.empty() || pid.find_first_not_of("0123456789") != std::string::npos) continue;
+            if (pid == pid_text()) continue;
+            const std::string padded = " " + args + " ";
+            if (padded.find(" " + root + " ") != std::string::npos || padded.find(" " + root + ".") != std::string::npos)
+                return pid + " " + args;
+        }
+        return "";
+    }
+    // run_lock_take: the single-instance lock '<prefix>.runlog.lock', a folder holding the driver's pid
+    bool lock_take(const std::string& lock) const {
+        std::string root = lock;
+        if (ends_with(root, ".runlog.lock")) root.resize(root.size() - std::string(".runlog.lock").size());
+        for (int tries = 0; tries < 2; tries++) {
+            if (mkdir(lock.c_str(), 0777) == 0) {
+                std::ofstream(lock + "/pid") << pid_text() << "\n";
+                return true;
+            }
+            if (!is_dir(lock)) {
+                err("  Error: cannot create the lock '" + lock + "' (is the output folder writable?)");
+                return false;
+            }
+            std::string pid = chomp(read_file(lock + "/pid"));
+            if (pid.empty()) {
+                sleep(1);
+                pid = chomp(read_file(lock + "/pid"));
+            }
+            std::string cmd;
+            if (!pid.empty() && pid.find_first_not_of("0123456789") == std::string::npos &&
+                kill(pid_t(std::atoll(pid.c_str())), 0) == 0) {
+                const auto o = run_capture({"ps", "-o", "args=", "-p", pid}, 30.0);
+                cmd = o ? chomp(*o) : "";
+            }
+            if (cmd.find("run_dtfe.sh") != std::string::npos || cmd.find("run_ps_dtfe.sh") != std::string::npos ||
+                cmd.find("lamina run") != std::string::npos) {
+                err("  Error: another driver (pid " + pid + ") is running this snapshot into the same output:");
+                err("         " + lock);
+                err("         Two runs of one snapshot do not fit in memory together; wait for it, or stop it.");
+                return false;
+            }
+            if (root != lock) {
+                const std::string live = lock_live_process(root);
+                if (!live.empty()) {
+                    const size_t sp = live.find(' ');
+                    err("  Error: the driver that locked this snapshot (pid " + (pid.empty() ? "unknown" : pid) +
+                        ") is gone, but a process still");
+                    err("         works on it (pid " + live.substr(0, sp) + "): " + live.substr(sp + 1));
+                    err("         Two runs of one snapshot do not fit in memory together; wait for it, or stop it");
+                    err("         (kill " + live.substr(0, sp) + "). The lock stays: " + lock);
+                    return false;
+                }
+            }
+            out("  Note: removing a stale lock (pid " + (pid.empty() ? "unknown" : pid) + " is no longer running): " + lock);
+            std::error_code ec;
+            std::filesystem::remove_all(lock, ec);
+        }
+        err("  Error: could not take the lock '" + lock + "'");
+        return false;
+    }
+
+    // output_space_problem: false (with the reason) when the folder is not writable or too full for the grids
+    bool space_ok(const std::string& dir, int64_t need) const {
+        if (access(dir.c_str(), W_OK) != 0) {
+            err("  Error: the output folder '" + dir + "' is not writable");
+            return false;
+        }
+        if (SPACE_CHECK == "0") return true;
+        struct statvfs v {};
+        if (statvfs(dir.c_str(), &v) != 0) return true;
+        const long double avail_kb = (long double)v.f_bavail * (long double)v.f_frsize / 1024.0L;
+        const long long kb = (long long)avail_kb;
+        if ((long double)kb * 1024.0L < (long double)need) {
+            err("  Error: '" + dir + "' has " + gb1(double(kb) / 1048576.0) + " GB free; this run's grids need about " +
+                gb1(double(need) / 1073741824.0) + " GB (SPACE_CHECK=0 skips this check)");
+            return false;
+        }
+        return true;
+    }
+    // snapshot_preflight: room for the grids, then the lock (held in live_lock)
+    bool preflight(const std::string& input_dir, const std::string& run_log) {
+        const int64_t bpv = DTFE_PRECISION == "double" ? 8 : 4;
+        const std::string g0 = GRID_SIZE.substr(0, GRID_SIZE.find(' '));
+        const int64_t need = expected_output_bytes(std::strtoll(g0.c_str(), nullptr, 10), bpv, words(FIELDS));
+        if (!space_ok(input_dir, need)) {
+            out("  Error processing snapshot " + cur_n + ": no room for its grids (nothing was run)");
+            return false;
+        }
+        if (!lock_take(run_log + ".lock")) {
+            out("  Error processing snapshot " + cur_n + ": refused, another run holds it (nothing was run)");
+            return false;
+        }
+        live_lock = run_log + ".lock";
+        return true;
+    }
+
+    // supersede_snapshot: '<inode> <name>' of each file '<root>.*' an earlier run left (not its logs, its GUI state or
+    // a write in progress), in the shell's glob order
+    static std::string supersede_snapshot(const std::string& root) {
+        const size_t k = root.rfind('/');
+        const std::string dir = k == std::string::npos ? "." : (k == 0 ? "/" : root.substr(0, k));
+        const std::string base = k == std::string::npos ? root : root.substr(k + 1);
+        std::vector<std::string> names;
+        if (DIR* d = opendir(dir.c_str())) {
+            while (dirent* e = readdir(d)) {
+                const std::string n = e->d_name;
+                if (n.size() > base.size() && n.compare(0, base.size() + 1, base + ".") == 0 && !(n[0] == '.' && base[0] != '.'))
+                    names.push_back(n);
+            }
+            closedir(d);
+        }
+        std::sort(names.begin(), names.end(), [](const std::string& a, const std::string& b) {
+            return std::strcoll(a.c_str(), b.c_str()) < 0;
+        });
+        static const std::regex part_n(".*\\.part\\.[0-9].*");
+        std::string list;
+        for (const auto& n : names) {
+            const std::string f = (k == std::string::npos ? n : root.substr(0, k + 1) + n);
+            struct stat st {}, lst {};
+            if (stat(f.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            if (lstat(f.c_str(), &lst) == 0 && S_ISLNK(lst.st_mode)) continue;
+            const std::string suf = n.substr(base.size());
+            if (suf == ".runlog" || suf.rfind(".runlog.", 0) == 0 || suf == ".gui.json" || std::regex_match(suf, part_n))
+                continue;
+            list += std::to_string((unsigned long long)st.st_ino) + " " + n + "\n";
+        }
+        return list;
+    }
+    // sup_record: before a run, what an earlier one left, the start marker and a copy of the old run log
+    void sup_record(const std::string& root, const std::string& run_log) {
+        sup_clean();
+        sup_marker = temp_file("dtfe-run-start");
+        sup_list = supersede_snapshot(root);
+        if (!sup_list.empty() && is_file(run_log)) {
+            sup_oldlog = temp_file("dtfe-old-runlog");
+            if (!sup_oldlog.empty() && !copy_preserving(run_log, sup_oldlog)) sup_oldlog.clear();
+        }
+    }
+    // supersede_extras: after exit 0, the recorded files this run did not write move to '<root>.superseded/<stamp>/'
+    void supersede_extras(const std::string& root, const std::string& list, const std::string& marker,
+                          const std::string& oldlog) const {
+        if (list.empty()) return;
+        const size_t k = root.rfind('/');
+        const std::string dir = k == std::string::npos ? root : root.substr(0, k);
+        const std::string pfx = k == std::string::npos ? root : root.substr(k + 1);
+        struct stat mst {};
+        const bool have_marker = !marker.empty() && stat(marker.c_str(), &mst) == 0;
+        std::string dest;
+        int moved = 0;
+        std::istringstream in(list);
+        std::string line;
+        while (std::getline(in, line)) {
+            if (line.empty()) continue;
+            const size_t sp = line.find(' ');
+            const std::string ino = line.substr(0, sp), n = line.substr(sp + 1), f = dir + "/" + n;
+            struct stat st {};
+            if (stat(f.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
+            if (std::to_string((unsigned long long)st.st_ino) != ino) continue;
+            if (have_marker) {
+                const timespec a = mtime_of(st), b = mtime_of(mst);
+                if (a.tv_sec > b.tv_sec || (a.tv_sec == b.tv_sec && a.tv_nsec > b.tv_nsec)) continue;
+            }
+            if (dest.empty()) {
+                time_t t = have_marker ? mtime_of(mst).tv_sec : std::time(nullptr);
+                char stamp[64];
+                std::strftime(stamp, sizeof stamp, "%Y-%m-%d_%H%M%S", std::localtime(&t));
+                dest = root + ".superseded/" + stamp;
+                struct stat dst {};
+                if (stat(dest.c_str(), &dst) == 0) dest += "-" + pid_text();
+                std::error_code ec;
+                std::filesystem::create_directories(dest, ec);
+                if (!is_dir(dest)) {
+                    err("  Warning: cannot create '" + dest +
+                        "': the earlier run's files this run did not write stay beside the new grids");
+                    return;
+                }
+            }
+            const std::string to = dest + "/" + n;
+            struct stat tst {};
+            if (lstat(to.c_str(), &tst) == 0 || std::rename(f.c_str(), to.c_str()) != 0 || stat(f.c_str(), &tst) == 0) {
+                err("  Warning: could not move '" + n + "' into " + dest + " (left in place)");
+                continue;
+            }
+            out("  Superseded: " + n + " (an earlier run's; this run did not write it)");
+            moved++;
+        }
+        struct stat tst {};
+        if (moved > 0 && !oldlog.empty() && is_file(oldlog) && lstat((dest + "/" + pfx + ".runlog").c_str(), &tst) != 0)
+            copy_preserving(oldlog, dest + "/" + pfx + ".runlog");
+        if (moved > 0)
+            out("  " + std::to_string(moved) + " file(s) of an earlier run with this prefix moved to " + dest +
+                " (nothing deleted; its run log copied there)");
+        if (!dest.empty() && moved == 0) {
+            ::rmdir(dest.c_str());
+            ::rmdir((root + ".superseded").c_str());
+        }
+    }
+    // run_finish: the log's final name, the earlier run's leftovers moved aside on exit 0, the lock released
+    void run_finish(int rc, const std::string& root) {
+        finish_runlog(live_log, rc);
+        live_log.clear();
+        if (rc == 0) supersede_extras(root, sup_list, sup_marker, sup_oldlog);
+        sup_clean();
+        lock_release(live_lock);
+        live_lock.clear();
+    }
+    // auto_tune_report_line: the report's line from the temp log (removed); false when there is none
+    bool report_line(const std::string& log, int rc) const {
+        std::istringstream in(read_file(log));
+        std::remove(log.c_str());
+        std::string line, report;
+        while (std::getline(in, line))
+            if (line.rfind("AUTO-TUNE-REPORT", 0) == 0) {
+                report = line;
+                break;
+            }
+        if (rc == 0 && !report.empty()) {
+            const std::string rest = report.rfind("AUTO-TUNE-REPORT ", 0) == 0 ? report.substr(17) : report;
+            out("  AUTO-TUNE-REPORT snap=" + cur_n + " " + rest);
+            return true;
+        }
+        out("  Error: no auto-tune report for snapshot " + cur_n + " (exit " + std::to_string(rc) + ")");
+        return false;
+    }
+    std::string report_temp() const {  // mktemp -t dtfe-auto-tune-report.XXXXXX
+        return temp_file("dtfe-auto-tune-report");
+    }
+    // void_catalogue: './lamina voids <root>' after a run that wrote the density
+    void void_catalogue(const std::string& root) const {
+        if (VOIDS != "1" || !is_file(root + ".a_den")) return;
+        const std::string lam = repo + "/lamina";
+        if (!is_exec(lam)) {
+            out("  Note: no void catalogue: ./lamina is not built (make lamina; VOIDS=0 leaves this out)");
+            return;
+        }
+        out("  Void catalogue: ./lamina voids " + root);
+        if (run_piped({lam, "voids", root}, "", "    ") != 0)
+            out("  WARNING: no void catalogue was written ('./lamina voids " + root + "' retries)");
+    }
+    // snapshot_outcome: the wall time and the snapshot's line; true when it was processed
+    bool outcome(int rc, const std::string& log) const {
+        const long secs = long(std::time(nullptr) - seconds0);
+        out("  Wall time: " + std::to_string(secs / 60) + " min " + std::to_string(secs % 60) + " s");
+        if (rc == 0) {
+            out("  Snapshot " + cur_n + " processed successfully");
+            return true;
+        }
+        out("  Error processing snapshot " + cur_n + " (its log: " + log + ")");
+        if (rc == 3)
+            out("  The grids were computed and saved to the rescue folder: see the OUTPUT RESCUE line in " + log);
+        return false;
+    }
+    static std::vector<std::string> joined(const std::vector<std::string>& a, const std::vector<std::string>& b) {
+        std::vector<std::string> r = a;
+        r.insert(r.end(), b.begin(), b.end());
+        return r;
+    }
+
+    // ------------------------------------------------------------------ run_ps_dtfe.sh
+    int run_ps(const std::vector<std::string>& args) {
+        PARTITION = env("PARTITION");
+        MAX_CONCURRENT = env("MAX_CONCURRENT");
+        SUBSAMPLES = env("SUBSAMPLES");
+        THREADS = env("THREADS");
+        SCRATCH_DIR = env("SCRATCH_DIR");
+        SAMPLE_POINTS = env("SAMPLE_POINTS");
+        PTS_VEL_GRAD = envd("PTS_VEL_GRAD", "0");
+        GPU_SHARE = envd("GPU_SHARE", "auto");
+        PS_MERGE = envd("PS_MERGE", "index-order");
+        DTFE_RESUME = envd("DTFE_RESUME", "1");
+        AUTO_TUNE_REPORT = envd("AUTO_TUNE_REPORT", "0");
+        PS_VERTEX_MASS = envd("PS_VERTEX_MASS", "1");
+        PS_CAUSTICS = envd("PS_CAUSTICS", "1");
+        PS_CAUSTIC_CUSPS = envd("PS_CAUSTIC_CUSPS", "0");
+        PS_MASS_FLUX = envd("PS_MASS_FLUX", "1");
+        PS_STREAM_AVERAGE = envd("PS_STREAM_AVERAGE", "1");
+        COARSE_GRIDS = envd("COARSE_GRIDS", "1");
+        VOIDS = envd("VOIDS", "1");
+        TESSELLATION_CACHE = env("TESSELLATION_CACHE");
+        caller_exact = env("DTFE_EXACT_AVERAGE");
+        DTFE_EXACT_AVERAGE = envd("DTFE_EXACT_AVERAGE", "1");
+        FACE_GRADIENT = env("FACE_GRADIENT");
+        PARALLEL_TRIANGULATION = envd("PARALLEL_TRIANGULATION", "0");
+        PS_LAGRANGIAN_PADDING = env("PS_LAGRANGIAN_PADDING");
+        OUTPUT_PREFIX = envd("OUTPUT_PREFIX", "ps_output");
+
+        help_version(args.empty() ? "" : args[0]);
+
+        DRY_RUN = envd("DRY_RUN", "0");
+        for (std::string* k : {&DRY_RUN, &AUTO_TUNE_REPORT, &PTS_VEL_GRAD, &DTFE_RESUME, &PS_VERTEX_MASS, &PS_CAUSTICS,
+                               &PS_CAUSTIC_CUSPS, &PS_MASS_FLUX, &PS_STREAM_AVERAGE, &COARSE_GRIDS, &VOIDS,
+                               &DTFE_EXACT_AVERAGE, &FACE_GRADIENT, &PARALLEL_TRIANGULATION})
+            knob_bool(*k);
+        const size_t first = options(args);
+        average_resolve("deposit");
+        snapshot_args(std::vector<std::string>(args.begin() + long(first), args.end()));
+        if (PS_MERGE != "index-order" && PS_MERGE != "completion-order") {
+            err("Error: PS_MERGE must be 'index-order' or 'completion-order' (got '" + PS_MERGE + "').");
+            throw Stop{2};
+        }
+        if (DATA_DIR.empty()) DATA_DIR = sim_dir(SIMULATION);
+        data_root_problem(DATA_DIR);
+        const char* lag = std::getenv("PS_LAGRANGIAN_INPUT");  // ${VAR-default}: an empty one stays empty
+        PS_LAGRANGIAN_INPUT = lag ? std::string(lag) : DATA_DIR + "/combined_ics.hdf5";
+        LAMBDA_TH = envd("LAMBDA_TH", "0.3");
+        FIELDS = envd("FIELDS", "density_a velocity_a divergence_a shear_a");
+        SCALAR_DATASET = env("SCALAR_DATASET");
+        scalar_dataset_resolve();
+        if (chdir(repo.c_str()) != 0) throw Stop{1};
+        DTFE_PRECISION = envd("DTFE_PRECISION", "single");
+        driver_binary("PS-DTFE");
+        if (FACE_GRADIENT == "1" && DTFE_EXACT_AVERAGE != "1") {
+            err("Error: FACE_GRADIENT=1 needs the exact deposit (the default): " + average_src +
+                " asks for the sampled one.");
+            throw Stop{2};
+        }
+        time_wrap_resolve();
+        if (!THREADS.empty()) setenv("OMP_NUM_THREADS", THREADS.c_str(), 1);
+        OMP = env("OMP_NUM_THREADS");
+        keep_awake();
+        contract_start();
+
+        out("Starting PS-DTFE processing...");
+        out("Data directory: " + DATA_DIR);
+        out("Grid size: " + GRID_SIZE + "   Partition: [" + (PARTITION.empty() ? "auto" : PARTITION) +
+            "]   Fields: " + FIELDS);
+        if (!SCALAR_DATASET.empty())
+            out("Particle value gridded as the scalar: " + SCALAR_DATASET + " (--scalar-dataset)");
+        if (DTFE_EXACT_AVERAGE == "1")
+            out("Cell averages: exact deposit (--exact; " + average_src + ")");
+        else
+            out("Cell averages: sampled deposit, nSub^3 sub-points per cell (--sampled" +
+                (SUBSAMPLES.empty() ? "" : " --subsamples " + SUBSAMPLES) + "; " + average_src + ")");
+        out("Deposit: " + device_given() + "   caustics: " + PS_CAUSTICS + "   face gradient: " +
+            (FACE_GRADIENT.empty() ? "default" : FACE_GRADIENT) + "   prefix: " + OUTPUT_PREFIX);
+        out("Run mode: " + run_mode_given() +
+            (OMP.empty() ? "" : " (OMP_NUM_THREADS=" + OMP + " keeps its thread count)"));
+        out("");
+
+        int planned = 0, skipped = 0, ok = 0, failed = 0;
+        for (const auto& snap : SNAPSHOTS) {
+            check_stop();
+            const std::string n = n_str_of(snap);
+            cur_n = n;
+            const std::string input_dir = DATA_DIR + "/snapdir_" + n;
+            const std::string input_file = input_dir + "/combined_" + n + ".hdf5";
+            const std::string root = input_dir + "/" + OUTPUT_PREFIX;
+            out("Processing snapshot " + n + "...");
+            if (!is_file(input_file)) {
+                out("  Warning: Input file not found: " + input_file);
+                out("  Skipping snapshot " + n);
+                skipped++;
+                continue;
+            }
+            std::vector<std::string> caustic, tess, exact{"--exact"}, vmass, grad, ptri, sp, lagr, part, report;
+            if (PS_CAUSTICS == "1") caustic = {"--ps-caustics"};
+            if (PS_CAUSTICS == "1" && PS_CAUSTIC_CUSPS == "1") caustic.push_back("--ps-caustic-cusps");
+            if (!TESSELLATION_CACHE.empty()) {
+                if (DRY_RUN != "1") {  // (a dry run creates nothing)
+                    std::error_code ec;
+                    std::filesystem::create_directories(TESSELLATION_CACHE, ec);
+                }
+                tess = {"--tessellation-cache", TESSELLATION_CACHE};
+            }
+            if (DTFE_EXACT_AVERAGE != "1") {
+                exact = {"--sampled"};
+                if (!SUBSAMPLES.empty()) add(exact, {"--subsamples", SUBSAMPLES});
+            }
+            if (PS_VERTEX_MASS == "1") vmass = {"--ps-vertex-mass"};
+            if (FACE_GRADIENT == "1") grad.push_back("--face-gradient");
+            if (FACE_GRADIENT == "0") grad.push_back("--per-tet-gradient");
+            if (PS_MASS_FLUX == "0") grad.push_back("--ps-no-mass-flux");
+            if (PS_STREAM_AVERAGE == "0") grad.push_back("--ps-no-stream-average");
+            if (PARALLEL_TRIANGULATION == "1") ptri = {"--parallel-triangulation"};
+            if (!PS_LAGRANGIAN_PADDING.empty()) add(ptri, {"--ps-lagrangian-padding", PS_LAGRANGIAN_PADDING});
+            if (!SAMPLE_POINTS.empty()) sp = {"--sample-points", SAMPLE_POINTS};
+            if (!SAMPLE_POINTS.empty() && PTS_VEL_GRAD == "1") sp.push_back("--pts-vel-grad");
+            if (!PS_LAGRANGIAN_INPUT.empty() && is_file(PS_LAGRANGIAN_INPUT)) {
+                lagr = {"--ps-lagrangian-input", PS_LAGRANGIAN_INPUT};
+            } else {
+                const std::string has = has_initial_coords(input_file);
+                if (has == "yes") {
+                    out("  Lagrangian positions: the snapshot's own 'InitialCoordinates'");
+                    if (!PS_LAGRANGIAN_INPUT.empty())
+                        out("    (no " + after_last_slash(PS_LAGRANGIAN_INPUT) + " needed)");
+                } else if (has == "no") {
+                    out("  Warning: snapshot " + n + " has NO Lagrangian positions:");
+                    if (!PS_LAGRANGIAN_INPUT.empty()) out("           '" + PS_LAGRANGIAN_INPUT + "' does not exist, and");
+                    out("           the snapshot carries no 'InitialCoordinates' dataset either.");
+                    out("           Convert an IC snapshot with './lamina ics' (it must");
+                    out("           be in the snapshot's units: h-removed ckpc for combined_*.hdf5).");
+                    out("  Skipping snapshot " + n);
+                    skipped++;
+                    continue;
+                } else {
+                    out("  Note: cannot check for 'InitialCoordinates' (no usable h5py); running without");
+                    out("        --ps-lagrangian-input. PS-DTFE reports precisely if the dataset is missing.");
+                }
+            }
+            if (isatty(1)) setenv("CLICOLOR_FORCE", "1", 1);
+            out("  Running PS-DTFE on " + input_file + "...");
+            std::string run_log = input_dir + "/" + OUTPUT_PREFIX + ".runlog";
+            if (AUTO_TUNE_REPORT == "1" && DRY_RUN != "1") run_log = report_temp();  // a report writes nothing beside the data
+            seconds0 = std::time(nullptr);
+            if (AUTO_TUNE_REPORT == "1") report = {"--auto-tune-report"};
+            if (!PARTITION.empty()) {
+                part.push_back("--partition");
+                add(part, words(PARTITION));
+            }
+            if (!MAX_CONCURRENT.empty()) add(part, {"--max-concurrent", MAX_CONCURRENT});
+            if (!SCRATCH_DIR.empty()) add(part, {"--scratch-dir", SCRATCH_DIR});
+            add(part, {"--ps-merge", PS_MERGE});
+            add(part, run_mode_args);
+            if (GPU_SHARE != "auto") add(part, {"--gpu-share", GPU_SHARE});
+            const std::vector<std::string> resume = resume_args_for(root);
+
+            std::vector<std::string> cmd{BIN, input_file, root, "--grid"};
+            add(cmd, words(GRID_SIZE));
+            cmd.push_back("--padding");
+            add(cmd, words(PADDING));
+            cmd.push_back("--periodic");
+            add(cmd, part);
+            add(cmd, {"--input-format", "105", "--mpc-unit"});
+            add(cmd, words(MPC_UNIT));
+            cmd.push_back("--field");
+            add(cmd, words(FIELDS));
+            cmd.push_back("--lambda-th");
+            add(cmd, words(LAMBDA_TH));
+            for (const std::vector<std::string>* v : std::initializer_list<const std::vector<std::string>*>{&scalar_args, &exact, &vmass, &ptri, &grad, &sp, &caustic, &tess, &report, &resume, &lagr})
+                add(cmd, *v);
+            if (DRY_RUN == "1") {
+                dry_run_print(input_file, root, run_log, cmd);
+                planned++;
+                out("");
+                continue;
+            }
+            // a real run: room and the lock (a report takes neither), the run log, the earlier run's files recorded
+            if (AUTO_TUNE_REPORT != "1" && !preflight(input_dir, run_log)) {
+                failed++;
+                out("");
+                continue;
+            }
+            sup_list.clear();
+            std::string tee_log;
+            if (AUTO_TUNE_REPORT == "1") {
+                tee_log = run_log;
+            } else {
+                tee_log = run_log + ".partial";
+                live_log = tee_log;
+                live_rc.clear();
+                sup_record(root, run_log);
+            }
+            const int rc = run_piped(joined(TIME_WRAP, cmd), tee_log);
+            check_stop();
+            live_rc = std::to_string(rc);
+            if (AUTO_TUNE_REPORT == "1") {
+                if (report_line(run_log, rc)) ok++;
+                else failed++;
+                continue;
+            }
+            run_finish(rc, root);
+            const std::string log = rc == 0 ? run_log : run_log + ".failed";
+            if (rc == 0 && COARSE_GRIDS == "1" && integer_ge(GRID_SIZE, 512)) {  // the coarse copies Explore previews
+                const std::string lam = repo + "/lamina";
+                if (is_exec(lam)) {
+                    if (wait_rc(spawn({lam, "coarse", root}, -1)) != 0)
+                        out("  WARNING: the coarse copies were not written ('./lamina coarse " + root + "' retries)");
+                } else {
+                    out("  Note: no coarse copies: ./lamina is not built (make lamina; COARSE_GRIDS=0 leaves this out)");
+                }
+            }
+            if (rc == 0) void_catalogue(root);
+            std::string peak = peak_memory_text(log);
+            if (!peak.empty()) {
+                peak += ";";
+                std::string budget;
+                static const std::regex bre("^.*memory budget: ([0-9.]*) GB.*$");
+                std::istringstream in(read_file(log));
+                std::string line;
+                std::smatch m;
+                while (std::getline(in, line))
+                    if (std::regex_match(line, m, bre)) {
+                        budget = m[1];
+                        break;
+                    }
+                if (!budget.empty())
+                    out("  Peak memory: " + peak + " auto-tune budget " + budget +
+                        " GB (DTFE_MEM_BUDGET_GB or MAX_CONCURRENT=1 caps it further)");
+                else
+                    out("  Peak memory: " + peak + " partition and concurrency set by hand, so no auto-tune budget applied");
+            }
+            if (outcome(rc, log)) ok++;
+            else failed++;
+            out("");
+        }
+        check_stop();
+        if (DRY_RUN == "1") return dry_run_exit(planned, skipped);
+        out("PS-DTFE processing complete: " + std::to_string(ok) + " processed, " + std::to_string(skipped) +
+            " skipped, " + std::to_string(failed) + " failed.");
+        if (failed > 0) {
+            err("ERROR: " + std::to_string(failed) +
+                " snapshot(s) failed; see the messages above and their .runlog.failed files.");
+            return 1;
+        }
+        if (ok == 0) {
+            err("ERROR: no snapshot was processed. " + std::to_string(skipped) + " were skipped for missing inputs -- check");
+            err("       DATA_ROOT/SIMULATION (looked under '" + DATA_DIR + "'), and that each snapshot has");
+            err("       Lagrangian positions: either a combined_ics.hdf5 beside it or its own");
+            err("       'InitialCoordinates' dataset (the per-snapshot warnings above say which).");
+            return 1;
+        }
+        return 0;
+    }
+
+    // ------------------------------------------------------------------ run_dtfe.sh
+    int run_dtfe(const std::vector<std::string>& args) {
+        PADDING = CALLER_PADDING.empty() ? "15" : CALLER_PADDING;
+        PARTITION = env("PARTITION");
+        MAX_CONCURRENT = env("MAX_CONCURRENT");
+        caller_exact = env("DTFE_EXACT_AVERAGE");
+        DTFE_EXACT_AVERAGE = envd("DTFE_EXACT_AVERAGE", "1");
+        SUBSAMPLES = env("SUBSAMPLES");
+        THREADS = env("THREADS");
+        FACE_GRADIENT = env("FACE_GRADIENT");
+        DRY_RUN = envd("DRY_RUN", "0");
+        AUTO_TUNE_REPORT = envd("AUTO_TUNE_REPORT", "0");
+        DTFE_PRECISION = envd("DTFE_PRECISION", "single");
+        SCRATCH_DIR = env("SCRATCH_DIR");
+        SAMPLE_POINTS = env("SAMPLE_POINTS");
+        PTS_VEL_GRAD = envd("PTS_VEL_GRAD", "0");
+        TESSELLATION_CACHE = env("TESSELLATION_CACHE");
+        LAMBDA_TH = envd("LAMBDA_TH", "0.3");
+        DTFE_RESUME = envd("DTFE_RESUME", "1");
+        OUTPUT_PREFIX = envd("OUTPUT_PREFIX", "output");
+        FIELDS = envd("FIELDS", "density_a velocity_a divergence_a shear_a");
+        if ((" " + FIELDS + " ").find(" dispersion") != std::string::npos) {
+            out("Note: the velocity dispersion is a PS-DTFE field; standard DTFE leaves it out");
+            std::string kept;
+            for (const auto& w : words(FIELDS))
+                if (w.rfind("dispersion", 0) != 0) kept += w + " ";
+            FIELDS = kept;
+        }
+        std::string nospace;
+        for (char c : FIELDS)
+            if (c != ' ') nospace += c;
+        if (nospace.empty()) {
+            err("Error: no field standard DTFE computes in FIELDS (the velocity dispersion is a PS-DTFE field)");
+            throw Stop{2};
+        }
+        SCALAR_DATASET = env("SCALAR_DATASET");
+        VOIDS = envd("VOIDS", "1");
+        for (std::string* k : {&DTFE_EXACT_AVERAGE, &FACE_GRADIENT, &DRY_RUN, &AUTO_TUNE_REPORT, &PTS_VEL_GRAD,
+                               &DTFE_RESUME, &VOIDS})
+            knob_bool(*k);
+
+        help_version(args.empty() ? "" : args[0]);
+        scalar_dataset_resolve();
+        if (OUTPUT_PREFIX.empty() || OUTPUT_PREFIX.find('/') != std::string::npos ||
+            OUTPUT_PREFIX.find(' ') != std::string::npos || OUTPUT_PREFIX[0] == '.') {
+            err("Error: OUTPUT_PREFIX must be one word without '/' or spaces (got '" + OUTPUT_PREFIX + "').");
+            throw Stop{2};
+        }
+        if (OUTPUT_PREFIX.rfind("ps_", 0) == 0) {
+            err("Error: OUTPUT_PREFIX='" + OUTPUT_PREFIX +
+                "' is PS-DTFE's naming (an OUTPUT_PREFIX exported for run_ps_dtfe.sh?):");
+            err("       standard DTFE would write its grids over the phase-space ones. Use another prefix (default "
+                "'output').");
+            throw Stop{2};
+        }
+        const size_t first = options(args);
+        average_resolve("cell average");
+        snapshot_args(std::vector<std::string>(args.begin() + long(first), args.end()));
+        if (DATA_DIR.empty()) DATA_DIR = sim_dir(SIMULATION);
+        data_root_problem(DATA_DIR);
+        if (chdir(repo.c_str()) != 0) throw Stop{1};
+        driver_binary("DTFE");
+        time_wrap_resolve();
+        if (!THREADS.empty()) setenv("OMP_NUM_THREADS", THREADS.c_str(), 1);
+        OMP = env("OMP_NUM_THREADS");
+        keep_awake();
+        contract_start();
+
+        out("Starting DTFE processing...");
+        out("Data directory: " + DATA_DIR);
+        out("Grid size: " + GRID_SIZE + "   Fields: " + FIELDS + "   Output prefix: " + OUTPUT_PREFIX);
+        if (!SCALAR_DATASET.empty())
+            out("Particle value gridded as the scalar: " + SCALAR_DATASET + " (--scalar-dataset)");
+        if (DTFE_EXACT_AVERAGE == "1")
+            out("Cell averages: exact (--exact; " + average_src + ")");
+        else
+            out("Cell averages: sampled, Monte-Carlo sample means (--sampled" +
+                (SUBSAMPLES.empty() ? "" : " --subsamples " + SUBSAMPLES) + "; " + average_src + ")");
+        out("'_a' interpolation: " + device_given());
+        out("Run mode: " + run_mode_given() +
+            (OMP.empty() ? "" : " (OMP_NUM_THREADS=" + OMP + " keeps its thread count)"));
+        if (!SCRATCH_DIR.empty()) out("Scratch directory: " + SCRATCH_DIR + " (grids out of core)");
+        out("");
+
+        int planned = 0, skipped = 0, ok = 0, failed = 0;
+        for (const auto& snap : SNAPSHOTS) {
+            check_stop();
+            const std::string n = n_str_of(snap);
+            cur_n = n;
+            const std::string input_dir = DATA_DIR + "/snapdir_" + n;
+            const std::string input_file = input_dir + "/combined_" + n + ".hdf5";
+            const std::string root = input_dir + "/" + OUTPUT_PREFIX;
+            out("Processing snapshot " + n + "...");
+            if (!is_file(input_file)) {
+                out("  Warning: Input file not found: " + input_file);
+                out("  Skipping snapshot " + n);
+                skipped++;
+                continue;
+            }
+            std::vector<std::string> exact{"--exact"}, part, scratch, sp, tess, report;
+            if (DTFE_EXACT_AVERAGE != "1") {
+                exact = {"--sampled"};
+                if (!SUBSAMPLES.empty()) add(exact, {"--subsamples", SUBSAMPLES});
+            }
+            if (FACE_GRADIENT == "1") exact.push_back("--face-gradient");
+            if (FACE_GRADIENT == "0") exact.push_back("--per-tet-gradient");
+            if (!PARTITION.empty()) {
+                part.push_back("--partition");
+                add(part, words(PARTITION));
+            }
+            if (!MAX_CONCURRENT.empty()) add(part, {"--max-concurrent", MAX_CONCURRENT});
+            add(part, run_mode_args);
+            if (!SCRATCH_DIR.empty()) scratch = {"--scratch-dir", SCRATCH_DIR};
+            if (!SAMPLE_POINTS.empty()) sp = {"--sample-points", SAMPLE_POINTS};
+            if (!SAMPLE_POINTS.empty() && PTS_VEL_GRAD == "1") sp.push_back("--pts-vel-grad");
+            if (!TESSELLATION_CACHE.empty()) {
+                if (DRY_RUN != "1") {  // (a dry run creates nothing)
+                    std::error_code ec;
+                    std::filesystem::create_directories(TESSELLATION_CACHE, ec);
+                }
+                tess = {"--tessellation-cache", TESSELLATION_CACHE};
+            }
+            const std::vector<std::string> resume = resume_args_for(root);
+            if (isatty(1)) setenv("CLICOLOR_FORCE", "1", 1);
+            out("  Running DTFE on " + input_file + "...");
+            std::string run_log = root + ".runlog";
+            if (AUTO_TUNE_REPORT == "1" && DRY_RUN != "1") run_log = report_temp();  // a report writes nothing beside the data
+            if (AUTO_TUNE_REPORT == "1") report = {"--auto-tune-report"};
+            seconds0 = std::time(nullptr);
+            std::vector<std::string> cmd{BIN, input_file, root, "--grid"};
+            add(cmd, words(GRID_SIZE));
+            cmd.push_back("--padding");
+            add(cmd, words(PADDING));
+            cmd.push_back("--periodic");
+            add(cmd, part);
+            cmd.push_back("--field");
+            add(cmd, words(FIELDS));
+            cmd.push_back("--lambda-th");
+            add(cmd, words(LAMBDA_TH));
+            for (const std::vector<std::string>* v : std::initializer_list<const std::vector<std::string>*>{&scalar_args, &scratch, &tess, &sp, &exact, &report, &resume}) add(cmd, *v);
+            if (DRY_RUN == "1") {
+                dry_run_print(input_file, root, run_log, cmd);
+                planned++;
+                out("");
+                continue;
+            }
+            if (AUTO_TUNE_REPORT == "1") {  // the binary's one line, from a temp log: no lock, no run-log contract
+                const int rc = run_piped(cmd, run_log);
+                check_stop();
+                if (report_line(run_log, rc)) ok++;
+                else failed++;
+                out("");
+                continue;
+            }
+            if (!preflight(input_dir, run_log)) {
+                failed++;
+                out("");
+                continue;
+            }
+            sup_record(root, run_log);
+            live_log = run_log + ".partial";
+            live_rc.clear();
+            const int rc = run_piped(joined(TIME_WRAP, cmd), live_log);
+            check_stop();
+            live_rc = std::to_string(rc);
+            run_finish(rc, root);
+            const std::string log = rc == 0 ? run_log : run_log + ".failed";
+            if (rc == 0) void_catalogue(root);
+            const std::string peak = peak_memory_text(log);
+            if (!peak.empty()) out("  Peak memory: " + peak);
+            if (outcome(rc, log)) ok++;
+            else failed++;
+            out("");
+        }
+        check_stop();
+        if (DRY_RUN == "1") return dry_run_exit(planned, skipped);
+        out("DTFE processing complete: " + std::to_string(ok) + " processed, " + std::to_string(skipped) +
+            " skipped, " + std::to_string(failed) + " failed.");
+        if (failed > 0) {
+            err("ERROR: " + std::to_string(failed) +
+                " snapshot(s) failed; see the messages above and their .runlog.failed files.");
+            return 1;
+        }
+        if (ok == 0) {
+            err("ERROR: no snapshot was processed (" + std::to_string(skipped) +
+                " skipped for missing inputs) -- check DATA_ROOT/SIMULATION (looked under '" + DATA_DIR + "').");
+            return 1;
+        }
+        return 0;
+    }
+};
+
+// ---- lamina run pipeline: scripts/run_ps_pipeline.sh ------------------------------------------------------------
+
+const char* kHeaderPipeline =
+    "COMPUTE ONLY: for every snapshot of every simulation in SIMS, run run_ps_dtfe.sh and point-evaluate a full-box\n"
+    "image plane of the phase-space fields in the same run (one triangulation); the knobs are docs/tng.md's pipeline\n"
+    "table.\n";
+
+// bash's SIGINT rule for a script without a trap: while a child runs, wait for it and die of SIGINT only when it did
+// (it may have handled the signal, as the drivers do); with none running, die at once. TERM and HUP: the default.
+volatile sig_atomic_t g_child_running = 0;
+void pipeline_on_int(int) {
+    if (!g_child_running) {
+        signal(SIGINT, SIG_DFL);
+        raise(SIGINT);
+    }
+}
+int pipeline_wait(pid_t pid) {
+    int st = 0;
+    bool ok = pid > 0;
+    while (ok && waitpid(pid, &st, 0) < 0)
+        if (errno != EINTR) ok = false;
+    g_child_running = 0;
+    if (!ok) return 127;
+    if (WIFSIGNALED(st) && WTERMSIG(st) == SIGINT) {
+        signal(SIGINT, SIG_DFL);
+        raise(SIGINT);
+    }
+    return WIFEXITED(st) ? WEXITSTATUS(st) : 128 + WTERMSIG(st);
+}
+// a child with our stdout and stderr; its status
+int pipeline_run(const std::vector<std::string>& argv, bool search = false) {
+    std::cout << std::flush;
+    g_child_running = 1;
+    return pipeline_wait(spawn(argv, -1, search));
+}
+// $(argv) with the stream 'which' (1: stdout, the stderr to /dev/null; 2: stderr, the stdout to /dev/null); its text
+// with the trailing newlines dropped, the status in rc
+std::string pipeline_capture(const std::vector<std::string>& argv, int which, int& rc, bool search = false) {
+    std::cout << std::flush;
+    int p[2];
+    rc = 127;
+    if (pipe(p) != 0) return "";
+    fcntl(p[0], F_SETFD, FD_CLOEXEC);
+    fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    const int dn = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+    g_child_running = 1;
+    const pid_t pid = which == 1 ? spawn(argv, p[1], search, -1, dn) : spawn(argv, dn, search, -1, p[1]);
+    ::close(p[1]);
+    if (dn >= 0) ::close(dn);
+    std::string text;
+    char buf[65536];
+    for (;;) {
+        const ssize_t n = ::read(p[0], buf, sizeof buf);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        text.append(buf, size_t(n));
+    }
+    ::close(p[0]);
+    rc = pipeline_wait(pid);
+    return chomp(text);
+}
+
+std::vector<std::string> split_lines(const std::string& s) {  // printf '%s\n' "$s" | <a line tool>: its lines
+    std::vector<std::string> l;
+    size_t b = 0;
+    for (;;) {
+        const size_t e = s.find('\n', b);
+        if (e == std::string::npos) {
+            l.push_back(s.substr(b));
+            return l;
+        }
+        l.push_back(s.substr(b, e - b));
+        b = e + 1;
+    }
+}
+std::string join_lines(const std::vector<std::string>& l) {  // $(... | <lines>): joined, trailing newlines dropped
+    std::string s;
+    for (const auto& x : l) s += x + "\n";
+    return chomp(s);
+}
+std::string join_words(const std::vector<std::string>& w) {  // "$*"
+    std::string s;
+    for (size_t i = 0; i < w.size(); i++) s += (i ? " " : "") + w[i];
+    return s;
+}
+// sort / comm order: the locale's collation, bytes on a tie (sort's last-resort comparison)
+bool coll_less(const std::string& a, const std::string& b) {
+    const int c = strcoll(a.c_str(), b.c_str());
+    return c != 0 ? c < 0 : a < b;
+}
+
+// a directory's entries, '.' and '..' left out
+std::vector<std::string> dir_entries(const std::string& dir) {
+    std::vector<std::string> n;
+    DIR* d = opendir(dir.empty() ? "." : dir.c_str());
+    if (!d) return n;
+    while (const dirent* e = readdir(d)) {
+        const std::string s = e->d_name;
+        if (s != "." && s != "..") n.push_back(s);
+    }
+    closedir(d);
+    return n;
+}
+bool combined_name(const std::string& s) {  // combined_[0-9][0-9][0-9].hdf5
+    if (s.size() != 17 || s.compare(0, 9, "combined_") != 0 || s.compare(12, 5, ".hdf5") != 0) return false;
+    for (size_t i = 9; i < 12; i++)
+        if (s[i] < '0' || s[i] > '9') return false;
+    return true;
+}
+// "<dir>/snapdir_*/combined_[0-9][0-9][0-9].hdf5" as bash expands it: the matches, sorted
+std::vector<std::string> combined_files(const std::string& dir) {
+    std::vector<std::string> m;
+    for (const auto& s : dir_entries(dir)) {
+        if (s.rfind("snapdir_", 0) != 0) continue;
+        for (const auto& c : dir_entries(dir + "/" + s))
+            if (combined_name(c)) m.push_back(dir + "/" + s + "/" + c);
+    }
+    std::sort(m.begin(), m.end(), coll_less);
+    return m;
+}
+// "<root>/*/" and "<root>/*/*/" as bash expands them (folders, not hidden; links to folders too), each sorted
+std::vector<std::string> sub_dirs(const std::string& root, int depth) {
+    std::vector<std::string> m;
+    for (const auto& a : dir_entries(root)) {
+        if (a[0] == '.' || !is_dir(root + "/" + a)) continue;
+        if (depth == 1) {
+            m.push_back(root + "/" + a + "/");
+            continue;
+        }
+        for (const auto& b : dir_entries(root + "/" + a))
+            if (b[0] != '.' && is_dir(root + "/" + a + "/" + b)) m.push_back(root + "/" + a + "/" + b + "/");
+    }
+    std::sort(m.begin(), m.end(), coll_less);
+    return m;
+}
+std::string base_name(std::string p) {  // basename
+    while (p.size() > 1 && p.back() == '/') p.pop_back();
+    const size_t k = p.rfind('/');
+    return (k == std::string::npos || p == "/") ? p : p.substr(k + 1);
+}
+std::string pad3(long long n) {  // printf "%03d"
+    char b[32];
+    std::snprintf(b, sizeof b, "%03lld", n);
+    return b;
+}
+// [ t -nt p ]: modification times to the nanosecond (bash 5's test)
+bool newer_than(const std::string& t, const std::string& p) {
+    struct stat a {}, b {};
+    if (stat(t.c_str(), &a) != 0 || stat(p.c_str(), &b) != 0) return false;
+    const struct timespec x = mtime_of(a), y = mtime_of(b);
+    return x.tv_sec != y.tv_sec ? x.tv_sec > y.tv_sec : x.tv_nsec > y.tv_nsec;
+}
+bool path_exists(const std::string& p) {
+    struct stat st {};
+    return !p.empty() && stat(p.c_str(), &st) == 0;
+}
+int64_t file_bytes(const std::string& p) {  // wc -c <
+    struct stat st {};
+    return stat(p.c_str(), &st) == 0 ? int64_t(st.st_size) : 0;
+}
+
+// Python's int() of a JSON value; nullopt where it raises
+std::optional<long long> py_int(const json::value& v) {
+    if (v.is_int64()) return v.as_int64();
+    if (v.is_uint64()) return (long long)v.as_uint64();
+    if (v.is_bool()) return v.as_bool() ? 1 : 0;
+    if (v.is_double()) {
+        const double d = v.as_double();
+        if (!std::isfinite(d)) return std::nullopt;
+        return (long long)std::trunc(d);
+    }
+    if (v.is_string()) {
+        std::string t(v.as_string().c_str());
+        const size_t a = t.find_first_not_of(" \t\n\r\f\v"), b = t.find_last_not_of(" \t\n\r\f\v");
+        if (a == std::string::npos) return std::nullopt;
+        t = t.substr(a, b - a + 1);
+        size_t i = (t[0] == '+' || t[0] == '-') ? 1 : 0;
+        if (i >= t.size()) return std::nullopt;
+        for (size_t k = i; k < t.size(); k++)
+            if (t[k] < '0' || t[k] > '9') return std::nullopt;
+        return std::strtoll(t.c_str(), nullptr, 10);
+    }
+    return std::nullopt;
+}
+// the points a plane's slice holds, from its sidecar: planes x nv x nu x supersample^2 (the script's python one-liner)
+std::string plane_points(const std::string& sidecar) {
+    const auto j = read_json_file(sidecar);
+    if (!j || !j->is_object()) return "";
+    const auto& o = j->as_object();
+    auto key = [&](const char* k, long long dflt, bool need) -> std::optional<long long> {
+        const auto* v = o.if_contains(k);
+        if (!v) return need ? std::nullopt : std::optional<long long>(dflt);
+        return py_int(*v);
+    };
+    const auto planes = key("planes", 1, false), nv = key("nv", 0, true), nu = key("nu", 0, true),
+               k = key("supersample", 1, false);
+    if (!planes || !nv || !nu || !k) return "";
+    return std::to_string(*planes * *nv * *nu * *k * *k);
+}
+
+// run_ps_pipeline.sh run_settings: a command's grid-changing options, one per line, sorted
+std::string run_settings(const std::string& cmd) {
+    static const std::vector<std::string> val = {"--grid", "--padding", "--subsamples", "--field", "--lambda-th",
+                                                 "--scalar-dataset", "--ps-lagrangian-padding", "--ps-alpha-shape",
+                                                 "--ps-halo-release"};
+    static const std::vector<std::string> flag = {"--periodic", "--ps-vertex-mass", "--exact", "--ps-caustics",
+                                                  "--ps-caustic-cusps", "--pts-vel-grad", "--face-gradient",
+                                                  "--per-tet-gradient", "--ps-no-mass-flux",
+                                                  "--ps-no-stream-average"};
+    auto in = [](const std::vector<std::string>& v, const std::string& t) {
+        return std::find(v.begin(), v.end(), t) != v.end();
+    };
+    std::vector<std::string> o;
+    for (const auto& rec : split_lines(cmd)) {
+        const auto f = words(rec);  // awk's fields
+        size_t i = 0;
+        if (!f.empty() && f[0] == "RUNNING:") i = 1;
+        std::string bin = i < f.size() ? f[i] : "";
+        const size_t sl = bin.rfind('/');
+        if (sl != std::string::npos) bin = bin.substr(sl + 1);
+        o.push_back("binary " + bin);
+        std::string cur, line, subs;
+        bool exact = false;
+        auto out_line = [&](const std::string& l) {
+            if (l.rfind("--subsamples", 0) == 0 && (l.size() == 12 || l[12] == ' ')) subs = l;
+            else o.push_back(l);
+        };
+        for (size_t k = i + 1; k < f.size(); k++) {
+            const std::string& t = f[k];
+            if (t.rfind("--", 0) == 0) {
+                if (!line.empty()) out_line(line);
+                line.clear();
+                cur.clear();
+                if (in(val, t)) {
+                    cur = t;
+                    line = t;
+                } else if (in(flag, t)) {
+                    o.push_back(t);
+                    if (t == "--exact") exact = true;
+                }
+            } else if (!cur.empty()) {
+                line += " " + t;
+            }
+        }
+        if (!line.empty()) out_line(line);
+        if (!exact) o.push_back(subs.empty() ? "--subsamples 1" : subs);
+    }
+    std::sort(o.begin(), o.end(), coll_less);
+    return join_lines(o);
+}
+
+// run_ps_pipeline.sh same_settings
+bool same_settings(const std::string& have, const std::string& want) {
+    const auto hl = split_lines(have), wl = split_lines(want);
+    auto is_opt = [](const std::string& l) { return l == "--ps-no-mass-flux" || l == "--ps-no-stream-average"; };
+    auto is_skip = [](const std::string& l) {
+        return l.rfind("--field ", 0) == 0 || l.rfind("--scalar-dataset ", 0) == 0;
+    };
+    for (const auto& l : hl)
+        if (is_opt(l) && std::find(wl.begin(), wl.end(), l) == wl.end()) return false;
+    auto rest = [&](const std::vector<std::string>& v) {
+        std::vector<std::string> r;
+        for (const auto& l : v)
+            if (!is_opt(l) && !is_skip(l)) r.push_back(l);
+        return join_lines(r);
+    };
+    if (rest(hl) != rest(wl)) return false;
+    auto ds = [](const std::vector<std::string>& v) {
+        std::vector<std::string> r;
+        for (const auto& l : v)
+            if (l.rfind("--scalar-dataset ", 0) == 0) r.push_back(l);
+        return join_lines(r);
+    };
+    const std::string want_ds = ds(wl);
+    if (!want_ds.empty() && want_ds != ds(hl)) return false;
+    auto fields = [](const std::vector<std::string>& v) {
+        std::vector<std::string> r;
+        for (const auto& l : v)
+            if (l.rfind("--field ", 0) == 0) r.push_back(l.substr(8));
+        return join_lines(r);
+    };
+    const std::string have_f = " " + fields(hl) + " ";
+    for (const auto& f : words(fields(wl)))
+        if (have_f.find(" " + f + " ") == std::string::npos) return false;
+    return true;
+}
+
+// run_ps_pipeline.sh older_log: no header 'run mode' line (grep -E '^[[:blank:]]*run mode[[:blank:]]+:[[:blank:]]+
+// (gentle|balanced|performance)([^[:alnum:]_]|$)')
+bool older_log(const std::string& log) {
+    const std::string text = read_file(log);
+    auto blank = [](char c) { return c == ' ' || c == '\t'; };
+    for (const auto& l : split_lines(text)) {
+        size_t i = 0;
+        while (i < l.size() && blank(l[i])) i++;
+        if (l.compare(i, 8, "run mode") != 0) continue;
+        i += 8;
+        size_t j = i;
+        while (j < l.size() && blank(l[j])) j++;
+        if (j == i || j >= l.size() || l[j] != ':') continue;
+        size_t k = ++j;
+        while (k < l.size() && blank(l[k])) k++;
+        if (k == j) continue;
+        for (const char* m : {"gentle", "balanced", "performance"}) {
+            const size_t n = std::strlen(m);
+            if (l.compare(k, n, m) != 0) continue;
+            if (k + n == l.size()) return false;
+            const unsigned char c = static_cast<unsigned char>(l[k + n]);
+            if (!(std::isalnum(c) || c == '_')) return false;
+        }
+    }
+    return true;
+}
+
+// grep -a -m1 PATTERN: the first line starting with 'prefix'
+std::string first_line_starting(const std::string& text, const std::string& prefix) {
+    for (const auto& l : split_lines(text))
+        if (l.rfind(prefix, 0) == 0) return l;
+    return "";
+}
+// grep -a -m1 -o 'avg sub-samples (nSub) : [0-9]*' | sed 's/.*: /--subsamples /'
+std::string log_subsamples(const std::string& text) {
+    static const std::string pat = "avg sub-samples (nSub) : ";
+    for (const auto& l : split_lines(text)) {
+        if (l.find(pat) == std::string::npos) continue;
+        std::vector<std::string> m;
+        size_t p = 0;
+        while ((p = l.find(pat, p)) != std::string::npos) {
+            size_t e = p + pat.size();
+            while (e < l.size() && l[e] >= '0' && l[e] <= '9') e++;
+            m.push_back("--subsamples " + l.substr(p + pat.size(), e - p - pat.size()));
+            p = e;
+        }
+        return join_lines(m);
+    }
+    return "";
+}
+
+// comm -23 a b (which 1) or comm -13 a b (which 2) of sorted line lists
+std::vector<std::string> comm_only(const std::vector<std::string>& a, const std::vector<std::string>& b, int which) {
+    std::vector<std::string> r;
+    size_t i = 0, j = 0;
+    while (i < a.size() || j < b.size()) {
+        if (j >= b.size() || (i < a.size() && coll_less(a[i], b[j]))) {
+            if (which == 1) r.push_back(a[i]);
+            i++;
+        } else if (i >= a.size() || coll_less(b[j], a[i])) {
+            if (which == 2) r.push_back(b[j]);
+            j++;
+        } else {
+            i++;
+            j++;
+        }
+    }
+    return r;
+}
+
+// SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" for the script 'as' names: its folder, absolute and with
+// '.' and '..' taken out as text (cd's logical rule); the repository's scripts/ when 'as' is no path
+std::string script_dir_of(const std::string& as, const std::string& repo) {
+    if (as.find('/') == std::string::npos) return repo + "/scripts";
+    std::string dir = dir_name(as);
+    if (dir[0] != '/') {
+        std::string pwd = env("PWD");
+        struct stat a {}, b {};
+        if (pwd.empty() || pwd[0] != '/' || stat(pwd.c_str(), &a) != 0 || stat(".", &b) != 0 || a.st_dev != b.st_dev ||
+            a.st_ino != b.st_ino)
+            pwd = cwd_physical();
+        dir = pwd + "/" + dir;
+    }
+    std::vector<std::string> parts;
+    std::string cur;
+    for (size_t i = 0; i <= dir.size(); i++) {
+        if (i == dir.size() || dir[i] == '/') {
+            if (cur == "..") {
+                if (!parts.empty()) parts.pop_back();
+            } else if (!cur.empty() && cur != ".") {
+                parts.push_back(cur);
+            }
+            cur.clear();
+        } else {
+            cur += dir[i];
+        }
+    }
+    std::string r;
+    for (const auto& x : parts) r += "/" + x;
+    return r.empty() ? "/" : r;
+}
+
+struct Pipeline {
+    Driver d;  // config.sh's shared steps (average_resolve, device_given, run_mode_given, sim_dir)
+    std::string as, script_dir;
+
+    void say(const std::string& s) const { out(s); }
+    // run(): '+ <command>', then the command unless DRY_RUN=1; its status (0 for a dry run)
+    int run(const std::vector<std::string>& argv, bool search = false) const {
+        say("+ " + join_words(argv));
+        if (d.DRY_RUN == "1") return 0;
+        return pipeline_run(argv, search);
+    }
+
+    int main(const std::vector<std::string>& a) {
+        const std::string first = a.empty() ? "" : a[0];
+        if (first == "-h" || first == "--help") {
+            const std::string script = read_text(as);
+            std::string text;
+            if (!script.empty()) {
+                size_t pos = script.find('\n');
+                while (pos != std::string::npos) {
+                    const size_t e = script.find('\n', pos + 1);
+                    const std::string line =
+                        script.substr(pos + 1, e == std::string::npos ? std::string::npos : e - pos - 1);
+                    if (e == std::string::npos && line.empty()) break;
+                    std::string shown = line;
+                    if (shown.rfind("# ", 0) == 0) shown = shown.substr(2);
+                    else if (shown.rfind("#", 0) == 0) shown = shown.substr(1);
+                    text += shown + "\n";
+                    if (line.empty()) break;
+                    pos = e;
+                }
+            } else {
+                text = std::string(kHeaderPipeline) + "\n";
+            }
+            std::cout << text << std::flush;
+            return 0;
+        }
+        if (first == "--version") {
+            const auto v = run_capture({"git", "-C", d.repo, "describe", "--always", "--dirty"}, 30.0);
+            std::cout << (v ? *v : std::string("unknown\n")) << std::flush;
+            return 0;
+        }
+        if (!first.empty()) {
+            err("Error: run_ps_pipeline.sh takes no arguments (its knobs are environment variables; --help lists them)");
+            return 2;
+        }
+        // config.sh, then require_data_root
+        d.DATA_ROOT = env("DTFE_DATA_ROOT");
+        if (d.DATA_ROOT.empty()) {
+            err("Error: no data root: set DTFE_DATA_ROOT to the folder that holds the simulations (e.g. "
+                "DTFE_DATA_ROOT=~/IllustrisTNG).");
+            return 2;
+        }
+        const std::string NU = envd("NU", "8192"), AXIS = envd("AXIS", "z"), CENTER = env("CENTER");
+        const std::string GRID_SIZE = envd("GRID_SIZE", "512");
+        std::string PTS_VEL_GRAD = envd("PTS_VEL_GRAD", "1");
+        const std::string PLANES = envd("PLANES", "1"), THICKNESS = envd("THICKNESS", "2"),
+                          SUPERSAMPLE = envd("SUPERSAMPLE", "1"), PLANE_WINDOW = env("PLANE_WINDOW");
+        std::string FORCE = envd("FORCE", "0");
+        d.DRY_RUN = envd("DRY_RUN", "0");
+        const std::string PREFIX = envd("OUTPUT_PREFIX", "ps_output");
+        knob_bool(PTS_VEL_GRAD);
+        knob_bool(FORCE);
+        knob_bool(d.DRY_RUN);
+        const std::string merge = env("PS_MERGE");
+        if (!merge.empty() && merge != "index-order" && merge != "completion-order") {
+            err("Error: PS_MERGE must be 'index-order' or 'completion-order' (got '" + merge + "').");
+            return 2;
+        }
+        std::vector<std::string> plane_args = {"--axis",      AXIS,        "--nu",         NU, "--planes", PLANES,
+                                               "--thickness", THICKNESS,   "--supersample", SUPERSAMPLE};
+        if (!CENTER.empty()) plane_args.insert(plane_args.end(), {"--center", CENTER});
+        if (!PLANE_WINDOW.empty()) {
+            // read -r w_u0 w_u1 w_v0 w_v1 w_more <<< "${PLANE_WINDOW}": its first line, the fifth takes the rest
+            const std::string l = PLANE_WINDOW.substr(0, PLANE_WINDOW.find('\n'));
+            const auto w = words(l);
+            if (w.size() != 4) {
+                err("!! PLANE_WINDOW must be four numbers 'u0 u1 v0 v1' (Mpc), got '" + PLANE_WINDOW + "'");
+                return 2;
+            }
+            plane_args.insert(plane_args.end(), {"--plane-window", w[0], w[1], w[2], w[3]});
+        }
+        d.caller_exact = env("DTFE_EXACT_AVERAGE");
+        d.DTFE_EXACT_AVERAGE = env("DTFE_EXACT_AVERAGE");
+        d.SUBSAMPLES = env("SUBSAMPLES");
+        d.average_resolve("");
+        const std::string lamina_bin = d.repo + "/lamina";
+        if (!is_exec(lamina_bin)) {
+            err("Error: ./lamina is not built: it makes the image planes ('make lamina', or scripts/install.sh).");
+            return 2;
+        }
+        std::string SIMS = env("SIMS");
+        if (SIMS.empty()) {
+            err("Error: no simulation given: set SIMS to the simulations to process (e.g. SIMS=\"TNG100-3-Dark\"), "
+                "or SIMS=all for every simulation under " + d.DATA_ROOT + ".");
+            return 2;
+        }
+        if (SIMS == "all") {
+            SIMS.clear();
+            for (int depth : {1, 2}) {
+                for (const auto& dir : sub_dirs(d.DATA_ROOT, depth)) {
+                    bool any = false;
+                    for (const auto& s : dir_entries(dir))
+                        if (s.rfind("snapdir_", 0) == 0)
+                            for (const auto& c : dir_entries(dir + s))
+                                any = any || combined_name(c);
+                    if (!any) continue;
+                    const std::string b = base_name(dir);
+                    if ((" " + SIMS + " ").find(" " + b + " ") == std::string::npos) SIMS += " " + b;
+                }
+            }
+        }
+        say("Simulations:" + SIMS);
+        say("Slice: axis " + AXIS + ", " + NU + " px, centre " + (CENTER.empty() ? "box/2" : CENTER) + ", planes " +
+            PLANES + (PLANES != "1" ? chomp(" over " + THICKNESS + " Mpc") : "") + ", " + SUPERSAMPLE + "x" +
+            SUPERSAMPLE + " sub-samples" + (PLANE_WINDOW.empty() ? "" : ", window " + PLANE_WINDOW) + "   Grid: " +
+            GRID_SIZE + "^3   GPU: " + d.device_given() +
+            "   deposit: " + (d.DTFE_EXACT_AVERAGE == "1" ? "exact" : "sampled") + " (" + d.average_src +
+            ")   vel-grad: " + PTS_VEL_GRAD + "   force: " + FORCE);
+        say("Run mode: " + d.run_mode_given());
+
+        const std::string run_ps = script_dir + "/run_ps_dtfe.sh";
+        int overall_rc = 0;
+        long long n_found = 0;
+        for (const auto& sim : words(SIMS)) {
+            const std::string simdir = d.sim_dir(sim);
+            const std::string SNAPS = env("SNAPS");
+            std::vector<long long> snaps;
+            for (const auto& f : combined_files(simdir)) {
+                if (!path_exists(f)) continue;
+                const std::string name = base_name(f);
+                const long long n = std::strtoll(name.substr(9, 3).c_str(), nullptr, 10);
+                if (!SNAPS.empty()) {
+                    const std::string s = " " + SNAPS + " ";
+                    if (s.find(" " + std::to_string(n) + " ") == std::string::npos &&
+                        s.find(" " + pad3(n) + " ") == std::string::npos)
+                        continue;
+                }
+                snaps.push_back(n);
+            }
+            if (snaps.empty()) {
+                say("-- " + sim + ": no combined snapshots" + (SNAPS.empty() ? "" : " numbered " + SNAPS) +
+                    ", skipping");
+                continue;
+            }
+            n_found += (long long)snaps.size();
+            std::vector<std::string> snap_words;
+            for (long long n : snaps) snap_words.push_back(std::to_string(n));
+            say("");
+            say("== " + sim + ": snapshots " + join_words(snap_words));
+
+            // ---- one plane file per simulation
+            const std::string plane = simdir + "/hires_plane_" + AXIS + NU;
+            bool plane_new = false;
+            if (is_file(plane + ".json")) {
+                std::vector<std::string> same = {lamina_bin, "plane", "--same-as", plane + ".json"};
+                same.insert(same.end(), plane_args.begin(), plane_args.end());
+                int same_rc = 0;
+                const std::string same_err = pipeline_capture(same, 2, same_rc);
+                if (same_rc == 3) {
+                    say("-- " + sim + ": the existing plane's geometry (centre, planes, thickness, sub-samples or "
+                        "window) differs; regenerating");
+                    run({"rm", "-f", plane + ".bin", plane + ".json"}, true);
+                    plane_new = true;
+                } else if (same_rc != 0) {
+                    say("!! " + sim + ": could not compare the plane's geometry ('lamina plane --same-as' exited " +
+                        std::to_string(same_rc) + "); the plane is kept, the simulation skipped");
+                    if (!same_err.empty())
+                        for (const auto& l : split_lines(same_err)) say("   " + l);
+                    overall_rc = 1;
+                    continue;
+                }
+            }
+            if (plane_new || !is_file(plane + ".bin") || !is_file(plane + ".json")) {
+                const std::string f = pad3(snaps[0]);
+                std::vector<std::string> gen = {lamina_bin, "plane", "--combined",
+                                                simdir + "/snapdir_" + f + "/combined_" + f + ".hdf5"};
+                gen.insert(gen.end(), plane_args.begin(), plane_args.end());
+                gen.insert(gen.end(), {"-o", plane});
+                if (run(gen) != 0) {
+                    say("!! " + sim + ": plane generation failed");
+                    overall_rc = 1;
+                    continue;
+                }
+                plane_new = true;
+            } else {
+                say("-- reusing " + plane + ".bin");
+            }
+            std::string plane_pts;
+            if (!plane_new) {
+                plane_pts = plane_points(plane + ".json");
+                if (plane_pts.empty()) plane_pts = std::to_string(file_bytes(plane + ".bin") / 24);
+            }
+
+            // ---- grids + point evaluation, one triangulation per snapshot
+            std::vector<std::string> env_args = {"SAMPLE_POINTS=" + plane + ".bin", "PTS_VEL_GRAD=" + PTS_VEL_GRAD,
+                                                 "DTFE_EXACT_AVERAGE=" + d.DTFE_EXACT_AVERAGE};
+            if (!env("FIELDS").empty()) env_args.push_back("FIELDS=" + env("FIELDS"));
+            // the settings each snapshot would run with, from run_ps_dtfe.sh's own dry run
+            std::vector<std::pair<std::string, std::string>> planned;
+            if (FORCE != "1" && !plane_new) {
+                std::vector<std::string> plan = {"env"};
+                plan.insert(plan.end(), env_args.begin(), env_args.end());
+                plan.insert(plan.end(), {"DRY_RUN=1", run_ps, "-s", sim, "-g", GRID_SIZE});
+                plan.insert(plan.end(), snap_words.begin(), snap_words.end());
+                int prc = 0;
+                const std::string text = pipeline_capture(plan, 1, prc, true);
+                std::string s;
+                bool want = false;
+                for (auto l : split_lines(text)) {
+                    if (l.rfind("Processing snapshot ", 0) == 0) {
+                        const auto f = words(l);
+                        s = f.size() > 2 ? f[2] : "";
+                        while (!s.empty() && s.back() == '.') s.pop_back();
+                    }
+                    if (l.find("DRY RUN -- would run:") != std::string::npos) {
+                        want = true;
+                        continue;
+                    }
+                    if (want) {
+                        const size_t k = l.find_first_not_of(' ');
+                        l = k == std::string::npos ? "" : l.substr(k);
+                        planned.emplace_back(s, l.substr(0, l.find('\t')));
+                        want = false;
+                    }
+                }
+            }
+            auto planned_for = [&](const std::string& s) -> std::string {
+                auto digits = [](const std::string& x) {
+                    return !x.empty() && x.find_first_not_of("0123456789") == std::string::npos;
+                };
+                for (const auto& [k, v] : planned) {
+                    if (k == s || (digits(k) && digits(s) && std::strtoll(k.c_str(), nullptr, 10) ==
+                                                                 std::strtoll(s.c_str(), nullptr, 10)))
+                        return v;
+                }
+                return "";
+            };
+            std::vector<std::string> compute;
+            for (long long n : snaps) {
+                const std::string ns = std::to_string(n);
+                const std::string sd = simdir + "/snapdir_" + pad3(n);
+                const std::string cf = sd + "/combined_" + pad3(n) + ".hdf5";
+                const bool vg_ok = !(PTS_VEL_GRAD == "1" && !is_file(sd + "/" + PREFIX + ".pts_velGrad"));
+                const std::string den = sd + "/" + PREFIX + ".pts_den";
+                const bool fresh = path_exists(den) && path_exists(cf) && newer_than(den, cf) &&
+                                   path_exists(plane + ".bin") && newer_than(den, plane + ".bin");
+                if (!(FORCE != "1" && !plane_new && vg_ok && fresh)) {
+                    compute.push_back(ns);
+                    continue;
+                }
+                const std::string have_pts = std::to_string(file_bytes(den) / 8);
+                if (have_pts != plane_pts) {
+                    say("-- snap " + ns + ": " + PREFIX + ".pts_den holds " + have_pts + " points, the plane " +
+                        plane_pts + ": a slice of another plane, recomputing");
+                    compute.push_back(ns);
+                    continue;
+                }
+                const std::string rl = sd + "/" + PREFIX + ".runlog";
+                const std::string want = planned_for(pad3(n));
+                if (!is_file(rl)) {
+                    say("-- snap " + ns + ": " + PREFIX + ".pts_den up to date by file times (no " + PREFIX +
+                        ".runlog to compare the settings with), skipping compute");
+                } else if (older_log(rl)) {
+                    say("-- snap " + ns + ": " + PREFIX +
+                        ".runlog was written by an older version of the programs, recomputing");
+                    compute.push_back(ns);
+                } else if (want.empty()) {
+                    say("-- snap " + ns + ": " + PREFIX + ".pts_den up to date by file times (this run's settings "
+                        "could not be worked out: run_ps_dtfe.sh's dry run failed), skipping compute");
+                } else {
+                    const std::string log = read_file(rl);
+                    const std::string have_s =
+                        run_settings(first_line_starting(log, "RUNNING:") + " " + log_subsamples(log));
+                    const std::string want_s = run_settings(want);
+                    if (same_settings(have_s, want_s)) {
+                        say("-- snap " + ns + ": " + PREFIX + ".pts_den up to date (same settings), skipping compute");
+                    } else {
+                        say("-- snap " + ns + ": settings differ from its " + PREFIX + ".runlog, recomputing");
+                        const auto hl = split_lines(have_s), wl = split_lines(want_s);
+                        for (const auto& l : comm_only(hl, wl, 1)) say("     was: " + l);
+                        for (const auto& l : comm_only(hl, wl, 2)) say("     now: " + l);
+                        compute.push_back(ns);
+                    }
+                }
+            }
+            if (!compute.empty()) {
+                std::vector<std::string> cmd = {"env"};
+                cmd.insert(cmd.end(), env_args.begin(), env_args.end());
+                cmd.insert(cmd.end(), {run_ps, "-s", sim, "-g", GRID_SIZE});
+                cmd.insert(cmd.end(), compute.begin(), compute.end());
+                if (run(cmd, true) != 0) {
+                    say("!! " + sim + ": run_ps_dtfe.sh reported failure (continuing with the next simulation)");
+                    overall_rc = 1;
+                }
+            } else {
+                say("-- " + sim + ": all snapshots up to date");
+            }
+        }
+
+        say("");
+        if (n_found == 0) {
+            const std::string SNAPS = env("SNAPS");
+            std::string no_space;
+            for (char c : SIMS)
+                if (c != ' ') no_space += c;
+            say("!! nothing to compute: no combined snapshot" + (SNAPS.empty() ? "" : " numbered " + SNAPS) + " of " +
+                (!no_space.empty() ? join_words(words(SIMS)) : std::string("any simulation")) + " under '" +
+                d.DATA_ROOT + "'");
+            if (!is_dir(d.DATA_ROOT)) say("   That folder does not exist: is the data drive mounted?");
+            else say("   Check SIMS and SNAPS, and the data root (DTFE_DATA_ROOT).");
+            overall_rc = 1;
+        }
+        say(overall_rc == 0 ? "ALL DONE (compute). Render figures with: python3 python/plot/plot_pointeval.py"
+                            : "DONE WITH FAILURES (see !! lines above)");
+        return overall_rc;
+    }
+};
+
+}  // namespace
+
+int run_run(int argc, char** argv) {
+    std::setlocale(LC_CTYPE, "");
+    std::setlocale(LC_COLLATE, "");
+    const std::string help =
+        "lamina run ps|dtfe [--as NAME] [--dry-run] [--] [driver options] [snapshot ...]\n"
+        "lamina run pipeline [--as NAME] [--dry-run]\n\n"
+        "The batch drivers scripts/run_ps_dtfe.sh (ps) and scripts/run_dtfe.sh (dtfe), with their options and knobs\n"
+        "('lamina run ps --help' lists the options), and scripts/run_ps_pipeline.sh (pipeline; its knobs are\n"
+        "environment variables): runs a batch as they do, or plans it as their dry run does (DRY_RUN=1, or\n"
+        "--dry-run). The scripts hand over to this when it is built (LAMINA_RUN=0: their bash steps).\n\n"
+        "  --as NAME   the script this stands in for: the name its usage line and option errors give, its --help\n"
+        "  --dry-run   the same as DRY_RUN=1\n"
+        "  --          ends these options (the rest is the driver's)";
+    std::vector<std::string> a(argv + 1, argv + argc);
+    if (a.empty() || a[0] == "-h" || a[0] == "--help") {
+        (a.empty() ? std::cerr : std::cout) << help << std::endl;
+        return a.empty() ? 2 : 0;
+    }
+    Driver d;
+    const bool pipeline = a[0] == "pipeline";
+    if (a[0] == "ps") d.ps = true;
+    else if (a[0] == "dtfe") d.ps = false;
+    else if (!pipeline) {
+        std::cerr << "lamina run: unknown driver '" << a[0] << "' (ps, dtfe or pipeline)\n" << help << std::endl;
+        return 2;
+    }
+    size_t i = 1;
+    d.as = "lamina run " + a[0];
+    for (;;) {
+        if (i + 1 < a.size() && a[i] == "--as") {
+            d.as = a[i + 1];
+            i += 2;
+        } else if (i < a.size() && a[i] == "--dry-run") {
+            setenv("DRY_RUN", "1", 1);
+            i++;
+        } else if (i < a.size() && a[i] == "--") {
+            i++;
+            break;
+        } else {
+            break;
+        }
+    }
+    const std::string self = self_exe_path();
+    d.repo = env("LAMINA_REPO").empty() ? (self.empty() ? std::string(".") : dir_name(self)) : env("LAMINA_REPO");
+    d.DATA_ROOT = env("DTFE_DATA_ROOT");
+    d.SIMULATION = env("DTFE_SIM");
+    d.CALLER_PADDING = env("PADDING");
+    d.GRID_SIZE = envd("GRID_SIZE", "512");
+    d.PADDING = envd("PADDING", "50");
+    d.DTFE_GPU = env("DTFE_GPU");
+    d.SPACE_CHECK = envd("SPACE_CHECK", "1");
+    knob_bool(d.SPACE_CHECK);
+    const std::vector<std::string> rest(a.begin() + long(i), a.end());
+    if (pipeline) {
+        Pipeline p;
+        p.d = d;
+        p.as = d.as;
+        p.script_dir = script_dir_of(d.as, d.repo);
+        struct sigaction sa {};
+        sa.sa_handler = pipeline_on_int;
+        sigemptyset(&sa.sa_mask);
+        sigaction(SIGINT, &sa, nullptr);
+        return p.main(rest);
+    }
+    int rc;
+    try {
+        rc = d.ps ? d.run_ps(rest) : d.run_dtfe(rest);
+    } catch (const Stop& s) {
+        rc = s.code;
+    }
+    d.at_exit();
+    return rc;
+}
+
+}  // namespace lamina

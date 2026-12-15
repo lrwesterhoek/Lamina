@@ -250,12 +250,13 @@ def t_recentre_cache():
 
 def t_same_centre():
     """Two catalogue minima re-centred onto one raw minimum count once in the fixed-R sample (the deeper
-    row kept); rows outside the sample are never dropped or added. And the switch is offered."""
-    import plot_void_population as pop
+    row kept); rows outside the sample are never dropped or added (the reference lamina population's selection is
+    checked against in py_lamina_population_test). And the switch is offered."""
+    import _population_ref as R
     sel = np.array([True, True, True, False, True])
     centres = np.array([[1, 2, 3], [1, 2, 3], [4, 4, 4], [4, 4, 4], [1, 2, 3]])
     depth = np.array([-0.5, -0.9, -0.7, -0.99, -0.6])
-    out, ndup = pop._drop_same_centre(sel, centres, depth)
+    out, ndup = R._drop_same_centre(sel, centres, depth)
     assert out.tolist() == [False, True, True, False, False] and ndup == 2, (out, ndup)
     import subprocess
     h = subprocess.run([sys.executable, str(REPO / "python" / "plot" / "plot_void_population.py"), "--help"],
@@ -266,20 +267,20 @@ def t_same_centre():
 def t_raw_distinct():
     """--fixed-r-distinct raw: the largest raw sphere first, a sphere OVERLAPPING a kept one dropped
     (periodic), a row outside the sample or without a radius never kept -- where the catalogue rule keeps the
-    DEEPEST minimum and drops the large sphere beside it."""
-    import plot_void_population as pop
+    DEEPEST minimum and drops the large sphere beside it. On the reference lamina population is checked against."""
+    import _population_ref as R
     n = 64
     centres = np.array([[10, 10, 10], [14, 10, 10], [62, 10, 10], [40, 40, 40], [40, 44, 40], [30, 30, 30]])
     r = np.array([3.0, 6.0, 2.0, 5.0, np.nan, 4.0])
     sample = np.array([True, True, True, True, True, False])
-    out = pop.raw_sphere_distinct(centres, r, sample, n)
+    out = R.raw_sphere_distinct(centres, r, sample, n)
     # row 1 (R 6) kept first; row 0 (4 cells away, R 3) overlaps it; row 2 is 16 cells away across the edge (>= 6 + 2:
     # kept); row 3 kept; row 4 has no radius; row 5 is outside the sample
     assert out.tolist() == [False, True, True, True, False, False], out.tolist()
     # overlap, not centre-inside: a sphere 8 cells from the R 6 one with R 3 (centre outside, spheres overlap) drops
-    two = pop.raw_sphere_distinct(np.array([[14, 10, 10], [22, 10, 10]]), np.array([6.0, 3.0]), np.ones(2, bool), n)
+    two = R.raw_sphere_distinct(np.array([[14, 10, 10], [22, 10, 10]]), np.array([6.0, 3.0]), np.ones(2, bool), n)
     assert two.tolist() == [True, False], two.tolist()
-    two = pop.raw_sphere_distinct(np.array([[14, 10, 10], [24, 10, 10]]), np.array([6.0, 3.0]), np.ones(2, bool), n)
+    two = R.raw_sphere_distinct(np.array([[14, 10, 10], [24, 10, 10]]), np.array([6.0, 3.0]), np.ones(2, bool), n)
     assert two.tolist() == [True, True], two.tolist()
     # the catalogue's depth order on the same two keeps the deeper, SMALLER one (row 0) and drops the large sphere
     from dtfelib import pipeline
@@ -309,24 +310,30 @@ def _raw(n, r=3.0):
 def t_snapshot_stats():
     """snapshot_stats with size_rv 'delta08raw': the size function's sample takes the raw radii, the fraction
     defined and the never-below / capped counts are of the distinct voids; without the raw radii it is the
-    crossing sample (the figure says so)."""
+    crossing sample (the figure says so). On the reference lamina population is checked against."""
+    import _population_ref as R
     import plot_void_population as pop
     cat = _cat()
-    st = pop.snapshot_stats(cat, 512, keep_overlaps=True, size_rv="delta08raw", raw=_raw(40))
+    st = R.snapshot_stats(cat, 512, keep_overlaps=True, size_rv="delta08raw", raw=_raw(40))
     assert st["rv_sf_definition"] == "delta08raw" and abs(st["frac_sf_defined"] - 0.75) < 1e-12, st["frac_sf_defined"]
     assert st["n_sf_never_below"] == 5 and st["n_sf_capped"] == 5, (st["n_sf_never_below"], st["n_sf_capped"])
     assert st["_r_v_sf"].size == 30 and np.all(st["_r_v_sf"] == 3.0)
-    st0 = pop.snapshot_stats(cat, 512, keep_overlaps=True, size_rv="delta08raw")
+    st0 = R.snapshot_stats(cat, 512, keep_overlaps=True, size_rv="delta08raw")
     assert st0["rv_sf_definition"] == "crossing" and st0["n_sf_capped"] == 0
     assert "delta08raw" in pop.SIZE_RV_CHOICES and pop.SIZE_FUNCTION_RV in pop.SIZE_RV_CHOICES
 
 
 def t_figure():
     """size_function_figure on raw-radius statistics: the png, the definition recorded, the never-below / capped
-    counts in the arrays, the raw measurement and the figure's caveat said on it."""
+    counts in the arrays, the raw measurement and the figure's caveat said on it (lamina population tables built by
+    the reference)."""
+    import _population_ref as R
     import plot_void_population as pop
-    stats = {s: pop.snapshot_stats(_cat(200, seed=s), 512, keep_overlaps=True, size_rv="delta08raw", raw=_raw(200))
-             for s in (50, 99)}
+    from dtfelib import pipeline
+    stats = {s: pop.stats_of(R.table_of(R.snapshot_stats(_cat(200, seed=s), 512, keep_overlaps=True,
+                                                         size_rv="delta08raw", raw=_raw(200)),
+                                        100.0, z, pipeline.smoothing_length_mpc(), max_axis_mpc=12.0))
+             for s, z in ((50, 1.0), (99, 0.0))}
     out = Path(_FIGS_TMP) / "sf"
     out.mkdir(parents=True, exist_ok=True)
     texts = []
@@ -365,29 +372,25 @@ def t_help():
 
 
 def t_tng100_raw():
-    """TNG100-3-Dark z = 0 (DTFE_DATA_ROOT), production catalogue: the raw radius is defined for >= 90% of the
-    distinct voids (the smoothed delta08: 30%) and its median is 1.5-3 sigma (the smoothed delta08's 0.72 sigma follows the
-    smoothing). Reads the 512^3 density once (cached afterwards)."""
+    """TNG100-3-Dark z = 0 (DTFE_DATA_ROOT), lamina population with --size-rv delta08raw: the raw radius is defined
+    for >= 90% of the distinct voids (the smoothed delta08: 30%) and its median is 1.5-3 sigma (the smoothed
+    delta08's 0.72 sigma follows the smoothing)."""
     from dtfelib import config
     if config.SIMULATION != "TNG100-3-Dark":
         raise Skip("needs DTFE_SIM=TNG100-3-Dark")
-    data_root()                                     # a Skip without one
-    from dtfelib import pipeline, catalog, raw_radius as rr
+    from dtfelib import cli
+    if not (cli.sim_dir("TNG100-3-Dark", data_root()) / "snapdir_099").is_dir():
+        raise Skip("no TNG100-3-Dark z = 0 grids")
     import plot_void_population as pop
-    prod = pipeline.products(99, sim="TNG100-3-Dark")
+    work = Path(tempfile.mkdtemp(prefix="sf_tng100_raw_"))
     try:
-        cell, box, n, _ = catalog.frame_of(prod)
-        cat = prod.voids()
-        raw = rr.raw_radii(prod, cat)
-    except (OSError, ValueError) as e:
-        raise Skip(f"no TNG100-3-Dark z = 0 grids or catalogue ({type(e).__name__})")
+        st = pop.stats_of(pop.population_table("TNG100-3-Dark", 99, "ps", None, work,
+                                               Namespace(size_rv="delta08raw", keep_overlaps=False)))
     finally:
-        prod.release()
-    st = pop.snapshot_stats(cat, n, False, "delta08raw", raw)
-    sig = pipeline.smoothing_length_mpc()
+        shutil.rmtree(work, ignore_errors=True)
     med = float(np.median(st["_r_v_sf"]))
     assert st["frac_sf_defined"] >= 0.9, st["frac_sf_defined"]
-    assert 1.5 < med / sig < 3.0, (med, sig)
+    assert 1.5 < med / st["sigma_mpc"] < 3.0, (med, st["sigma_mpc"])
 
 
 def _vdn_sample(rng, box, lo, hi, z=0.0, scale=1.0):
@@ -402,12 +405,72 @@ def _vdn_sample(rng, box, lo, hi, z=0.0, scale=1.0):
     return r, rng.uniform(0, box, size=(n, 3))
 
 
+def _fixed_tables(entries, box, z, snap):
+    """'lamina population --fixed-r' tables holding these samples (what --fixed-r-combine reads of them), and the
+    script's entries that name them."""
+    import h5py
+    work = Path(tempfile.mkdtemp(prefix="fixedr_", dir=_FIGS_TMP))
+    out = []
+    for k, e in enumerate(entries):
+        if snap not in e["r"]:
+            continue
+        path = work / f"population_{int(snap):03d}_fixed{k}.h5"
+        with h5py.File(path, "w") as f:
+            f.attrs["format"] = "lamina-void-population-1"
+            f.attrs["sigma_mpc"] = float(e["sigma_mpc"])
+            f.attrs["box_mpc"] = float(box)
+            f.attrs["redshift"] = float(z)
+            for key in ("n_resolved", "n_never_below", "n_capped"):
+                f.attrs[f"fixed_r_{key}"] = np.int64(e[key][snap])
+            f["fixed_r_r_mpc"] = np.asarray(e["r"][snap], dtype=np.float64)
+            f["fixed_r_pos_mpc"] = np.asarray(e["pos"][snap], dtype=np.float64).reshape(-1, 3)
+        out.append({"label": e["label"], "sigma_mpc": e["sigma_mpc"], "tables": {snap: path}})
+    return out, work
+
+
+def _fixed_stats(entries, box, ztab, snaps, r_range=None) -> dict:
+    """plot_void_population.fixed_r_statistics ('lamina population --fixed-r-combine') of synthetic samples, each
+    snapshot's result checked against the reference (tests/_population_ref.py, the script's old Python)."""
+    import _population_ref as R
+    import plot_void_population as pop
+    out = {}
+    for s in snaps:
+        ents, work = _fixed_tables(entries, box[s], ztab[s], s)
+        got = pop.fixed_r_statistics(ents, ztab, [s], work, r_range)[s]
+        ref = R.fixed_r_statistics(entries, box, ztab, [s], r_range)[s]
+        assert got["empty"] == ref["empty"], (got["empty"], ref["empty"])
+        assert np.array_equal([got["r_lo"], got["r_hi"]], [ref["r_lo"], ref["r_hi"]], equal_nan=True), \
+            ((got["r_lo"], got["r_hi"]), (ref["r_lo"], ref["r_hi"]))
+        assert np.array_equal(got["n_above_lo"], ref["n_above_lo"]), (got["n_above_lo"], ref["n_above_lo"])
+        if not ref["empty"]:
+            for a, b in zip(got["per"], ref["per"]):
+                assert a["n_total"] == b["n_total"] and np.array_equal(a["count_bin"], b["count_bin"]), (a, b)
+                for k in ("ratio", "ratio_err", "ratio_boot"):
+                    assert np.isclose(a[k], b[k], rtol=1e-9, atol=0), (k, a[k], b[k])
+            for k in ("consistent", "converged", "too_few"):
+                assert got[k] == ref[k], (k, got[k], ref[k])
+            assert np.isclose(got["paired_chi2"], ref["paired_chi2"], rtol=1e-8, atol=1e-12), \
+                (got["paired_chi2"], ref["paired_chi2"])
+        out[s] = got
+    return out
+
+
+def _range_of(samples, sigmas, box, r_range=None) -> tuple:
+    """(r_lo, r_hi) of lamina's common complete range for these per-smoothing radius samples."""
+    ents = [{"label": f"s{i}", "sigma_mpc": float(sg), "r": {99: np.asarray(r, float)},
+             "pos": {99: np.zeros((len(r), 3))}, "n_resolved": {99: len(r)}, "n_never_below": {99: 0},
+             "n_capped": {99: 0}} for i, (r, sg) in enumerate(zip(samples, sigmas))]
+    st = _fixed_stats(ents, {99: box}, {99: 0.0}, [99], r_range)[99]
+    return st["r_lo"], st["r_hi"]
+
+
 def t_fixed_r():
     """--size-fixed-r: the theory's bin average and range integral; the smoothings (default, Mpc ones, a duplicate
     scale dropped); the common range (3 x the largest sigma .. the scarcest smoothing's 5th largest radius, empty
     when too few)"""
     from dtfelib import config
     from dtfelib import theory
+    import _population_ref as R
     import plot_void_population as pop
     # theory: the bin average is what a histogram measures, the range integral matches the cumulative's difference
     e = np.geomspace(5.0, 20.0, 4)
@@ -425,12 +488,12 @@ def t_fixed_r():
     assert len(sm2) == 1 and "counted once" in buf.getvalue(), sm2
     assert pop.fixed_r_tag(sm) == "" and pop.fixed_r_tag(pop.fixed_r_smoothings([3.0], [2.1625])) == "_c3_m2.1625"
     assert pop.fixed_r_tag(sm, (6.5, 12.0)) == "_R6.5-12"
-    # the common range
-    lo, hi = pop.fixed_r_range([np.arange(1.0, 21.0), np.arange(1.0, 31.0)], [1.0, 2.0], 300.0)
+    # the common range (lamina's, each checked against the reference)
+    lo, hi = _range_of([np.arange(1.0, 21.0), np.arange(1.0, 31.0)], [1.0, 2.0], 300.0)
     assert lo == 6.0 and hi == 16.0, (lo, hi)                                 # 3 x 2; the first's 5th largest is 16
-    assert np.isnan(pop.fixed_r_range([np.arange(1.0, 9.0)], [2.0], 300.0)[0])   # 8 is not above 6 by 5 voids
-    assert pop.fixed_r_range([np.arange(1.0, 9.0)], [2.0], 300.0, (2.0, 7.0)) == (2.0, 7.0)
-    assert np.isnan(pop.fixed_r_range([np.r_[np.arange(1.0, 6.0), [6.3] * 5]], [2.0], 300.0)[0])   # 6-6.3: too narrow
+    assert np.isnan(_range_of([np.arange(1.0, 9.0)], [2.0], 300.0)[0])        # 8 is not above 6 by 5 voids
+    assert _range_of([np.arange(1.0, 9.0)], [2.0], 300.0, (2.0, 7.0)) == (2.0, 7.0)
+    assert np.isnan(_range_of([np.r_[np.arange(1.0, 6.0), [6.3] * 5]], [2.0], 300.0)[0])   # 6-6.3: too narrow
     # statistics on Vdn-drawn and on depleted populations, three 'smoothings' each
     rng = np.random.default_rng(7)
     box = 400.0
@@ -447,27 +510,27 @@ def t_fixed_r():
             out.append({"label": f"s{i}", "sigma_mpc": s_, "r": {99: r_all[m]}, "pos": {99: pos_all[m]},
                         "n_resolved": {99: int(m.sum())}, "n_never_below": {99: 0}, "n_capped": {99: 0}})
         return out
-    good = pop.fixed_r_statistics(entries((1.0, 1.0, 1.0)), {99: box}, {99: 0.0}, [99])[99]
-    bad = pop.fixed_r_statistics(entries((0.4, 0.4, 0.4)), {99: box}, {99: 0.0}, [99])[99]
-    split = pop.fixed_r_statistics(entries((1.0, 1.0, 0.4)), {99: box}, {99: 0.0}, [99])[99]
+    good = _fixed_stats(entries((1.0, 1.0, 1.0)), {99: box}, {99: 0.0}, [99])[99]
+    bad = _fixed_stats(entries((0.4, 0.4, 0.4)), {99: box}, {99: 0.0}, [99])[99]
+    split = _fixed_stats(entries((1.0, 1.0, 0.4)), {99: box}, {99: 0.0}, [99])[99]
     assert not good["empty"] and good["r_lo"] == 6.0 and good["r_hi"] > good["r_lo"], good["r_hi"]
     for p in good["per"]:
         assert abs(p["ratio"] - 1.0) < 3.0 * p["ratio_err"] + 0.05, (p["ratio"], p["ratio_err"])
-        assert p["ratio_boot"] > 0 and p["dn_dlnr_boot"].shape == (pop.FIXED_R_BINS,) and p["n_total"] > 100, p
+        assert p["ratio_boot"] > 0 and p["dn_dlnr_boot"].shape == (R.FIXED_R_BINS,) and p["n_total"] > 100, p
         assert np.isclose(p["ratio"], p["n_total"] / (box ** 3 * good["theory_total"]))
     assert good["consistent"] and good["converged"], (good["ratio_mean"], good["ratio_scatter"])
     assert not bad["consistent"] and 0.3 < bad["ratio_mean"] < 0.5 and bad["converged"], bad["ratio_mean"]
     assert not split["converged"] and not split["consistent"], (split["chi2"], split["chi2_95"])
     assert "smoothings disagree" in pop.fixed_r_verdict(split) and "NOT consistent" in pop.fixed_r_verdict(split)
-    bs = pop.bootstrap_counts(np.array([7.0, 8.0, 9.0]), np.array([[1, 1, 1], [399, 1, 1], [200, 200, 399.9]]), box,
-                              np.array([6.0, 8.5, 10.0]), np.array([6.0, 8.5]), nboot=50)
+    bs = R.bootstrap_counts(np.array([7.0, 8.0, 9.0]), np.array([[1, 1, 1], [399, 1, 1], [200, 200, 399.9]]), box,
+                            np.array([6.0, 8.5, 10.0]), np.array([6.0, 8.5]), nboot=50)
     assert bs["hist"].shape == (50, 2) and bs["cum"].shape == (50, 2) and np.allclose(bs["hist"].sum(1), bs["tot"])
     # the figure: an empty row said, the verdicts and arrays returned
-    st_empty = pop.fixed_r_statistics([{"label": "x", "sigma_mpc": 2.0, "r": {33: np.array([1.0, 2.0])},
-                                        "pos": {33: np.zeros((2, 3))}, "n_resolved": {33: 2}, "n_never_below": {33: 0},
-                                        "n_capped": {33: 0}}], {33: box}, {33: 2.0}, [33])
+    st_empty = _fixed_stats([{"label": "x", "sigma_mpc": 2.0, "r": {33: np.array([1.0, 2.0])},
+                              "pos": {33: np.zeros((2, 3))}, "n_resolved": {33: 2}, "n_never_below": {33: 0},
+                              "n_capped": {33: 0}}], {33: box}, {33: 2.0}, [33])
     assert st_empty[33]["empty"] and "no common complete range" in pop.fixed_r_verdict(st_empty[33])
-    few = pop.fixed_r_statistics(entries((1.0, 1.0, 1.0)), {99: box}, {99: 0.0}, [99], r_range=(39.0, 40.0))[99]
+    few = _fixed_stats(entries((1.0, 1.0, 1.0)), {99: box}, {99: 0.0}, [99], r_range=(39.0, 40.0))[99]
     assert few["too_few"] and "too few voids" in pop.fixed_r_verdict(few), pop.fixed_r_verdict(few)
     path = Path(_FIGS_TMP) / "fixedr" / "population_size_function_fixedR.png"
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -508,18 +571,22 @@ def t_fixed_r_half_open():
     """Every fixed-R count is half-open [lo, hi): r_hi is an exact sample radius
     (the scarcest smoothing's 5th largest), and the closed last bin of np.histogram would count that void in dn/dlnR
     and in the bootstrap's bins while n_total, the bootstrap's 'tot' and Vdn's number leave it out."""
-    import plot_void_population as pop
-    # the probe: edges[-1] == 9.5 is a sample value
+    import _population_ref as R
+    # the probe: edges[-1] == 9.5 is a sample value (the reference's bootstrap, and lamina's counts on a range that
+    # ends there)
     r = np.array([6.6, 7.0, 7.5, 8.0, 9.0, 9.5, 10.0, 11.2, 12.0, 13.0])
     pos = np.random.default_rng(1).uniform(0, 400.0, size=(r.size, 3))
     edges = np.geomspace(6.49, 9.5, 7)
-    bs = pop.bootstrap_counts(r, pos, 400.0, edges, edges[:2], nboot=50)
+    bs = R.bootstrap_counts(r, pos, 400.0, edges, edges[:2], nboot=50)
     assert np.array_equal(bs["hist"].sum(1), bs["tot"]), (bs["hist"].sum(1)[:5], bs["tot"][:5])
+    probe = [{"label": "p", "sigma_mpc": 1.0, "r": {99: r}, "pos": {99: pos}, "n_resolved": {99: r.size},
+              "n_never_below": {99: 0}, "n_capped": {99: 0}}]
+    st = _fixed_stats(probe, {99: 400.0}, {99: 0.0}, [99], r_range=(6.49, 9.5))[99]
+    assert st["per"][0]["n_total"] == 5 == int(st["per"][0]["count_bin"].sum()), st["per"][0]["count_bin"]
     # through fixed_r_statistics: hi is the 5th largest radius of every (identical) smoothing
     rng = np.random.default_rng(7)
     r_all, pos_all = _vdn_sample(rng, 400.0, 3.0, 40.0, 0.0)
-    st = pop.fixed_r_statistics(_fixed_r_entries(r_all, pos_all, (1.0, 1.0), (2.0, 1.0), rng), {99: 400.0},
-                                {99: 0.0}, [99])[99]
+    st = _fixed_stats(_fixed_r_entries(r_all, pos_all, (1.0, 1.0), (2.0, 1.0), rng), {99: 400.0}, {99: 0.0}, [99])[99]
     assert st["r_hi"] in r_all, st["r_hi"]
     for p in st["per"]:
         assert int(p["count_bin"].sum()) == p["n_total"], (p["count_bin"].sum(), p["n_total"])
@@ -531,8 +598,7 @@ def t_fixed_r_paired():
     rng = np.random.default_rng(11)
     box = 200.0                                    # a few hundred voids: the independent errors (~5%) hide 10%
     r_all, pos_all = _vdn_sample(rng, box, 3.0, 40.0, 0.0)
-    st = pop.fixed_r_statistics(_fixed_r_entries(r_all, pos_all, (1.0, 0.9), (2.0, 1.0), rng), {99: box},
-                                {99: 0.0}, [99])[99]
+    st = _fixed_stats(_fixed_r_entries(r_all, pos_all, (1.0, 0.9), (2.0, 1.0), rng), {99: box}, {99: 0.0}, [99])[99]
     n = [p["n_total"] for p in st["per"]]
     assert 200 < n[0] < 1000 and n[1] < n[0], n
     assert st["chi2"] <= st["chi2_95"], (st["chi2"], st["chi2_95"])      # independent errors: no difference seen
@@ -540,8 +606,7 @@ def t_fixed_r_paired():
     assert st["paired_chi2"] > st["chi2_95"], (st["paired_chi2"], st["paired_max_sigma"])
     assert "smoothings disagree" in pop.fixed_r_verdict(st) and "paired" in pop.fixed_r_verdict(st)
     # identical catalogues: zero difference with zero paired spread is agreement (0/0 -> 0), not NaN
-    same = pop.fixed_r_statistics(_fixed_r_entries(r_all, pos_all, (1.0, 1.0), (2.0, 1.0), rng), {99: box},
-                                  {99: 0.0}, [99])[99]
+    same = _fixed_stats(_fixed_r_entries(r_all, pos_all, (1.0, 1.0), (2.0, 1.0), rng), {99: box}, {99: 0.0}, [99])[99]
     assert same["converged"] and same["paired_chi2"] == 0.0, same["paired_chi2"]
     assert "no significant difference" in pop.fixed_r_verdict(same), pop.fixed_r_verdict(same)
 

@@ -101,13 +101,16 @@ def t_classify_catalog():
 
 # ---------------------------------------------------------------- synthetic: the figure script
 def t_environment_script():
+    """The script's bookkeeping, names and text on a hand-made catalogue: 'lamina environment' (snapshots and
+    --centres) stood in for by dtfelib.classify, the Python it matches (tests/py_lamina_analysis_test.py)."""
     from dtfelib import config
     import plot_void_environment as pev
-    from dtfelib import classify, catalog
+    from dtfelib import classify
+    import _env_tables as ET
     n, cell = 64, 1.5
     root = Path(tempfile.mkdtemp(prefix="env_run_"))
     from dtfelib import cli
-    saved = (pev.pipeline, pev.catalog, pev.classify, cli._data_root_override)
+    saved = (pev.environment_table, pev.centres_table, pev.lamina, cli._data_root_override)
     try:
         data = root / "data" / "SYN"
         for s in (50, 99):
@@ -115,30 +118,15 @@ def t_environment_script():
         rho = _tophat_grid(n, [((16, 16, 16), 5, ((1.4) * 8 - 0.2) / 7), ((48, 48, 48), 5, None)])
         cat = _synthetic_catalog(cell)
 
-        class _FS:
-            method, prefix, snapdir = "ps", "ps_output.", data / "snapdir_099"
+        def environment_table(sim, snap, args, work):
+            e = classify.classify_catalog(cat, rho, cell, factor=args.factor, distinct=not args.keep_overlaps,
+                                          definition=args.r_v_definition)
+            return ET.env_table(e, redshift=0.0 if int(snap) == 99 else 1.0)
 
-        class _Prod:
-            def __init__(self, snap, *a, **kw):
-                self.snap, self.fs, self.density_raw = int(snap), _FS(), rho
-                self.redshift = 0.0 if int(snap) == 99 else 1.0
-            def voids(self):
-                return cat
-            def release(self):
-                pass
-        real_pl = pev.pipeline
-        pev.pipeline = types.SimpleNamespace(products=lambda s, *a, **kw: _Prod(s), add_smoothing_mpc_arg=real_pl.add_smoothing_mpc_arg,
-                                             apply_smoothing_args=real_pl.apply_smoothing_args, smoothing_tag=real_pl.smoothing_tag)
-        frame = lambda p: (cell, cell * n, n, "header")
-        pev.catalog = types.SimpleNamespace(frame_of=frame, r_v_mpc=catalog.r_v_mpc, R_V_DEFINITIONS=catalog.R_V_DEFINITIONS)
-
-        def classify_voids(prod, factor=2.0, distinct=True, definition="crossing", criterion="density_raw"):
-            out = classify.classify_catalog(prod.voids(), prod.density_raw, cell, factor=factor, distinct=distinct,
-                                            definition=definition)
-            out.update(method="ps", prefix="ps_output.")
-            return out
-        pev.classify = types.SimpleNamespace(**{k: getattr(classify, k) for k in dir(classify) if not k.startswith("__")})
-        pev.classify.classify_voids = classify_voids
+        def centres_table(sim, snap, method, prefix, rows, args, work):
+            return ET.centres_table(rows, rho, cell, n, args.criterion, args.factor, cat=cat)
+        pev.environment_table, pev.centres_table = environment_table, centres_table
+        pev.lamina = types.SimpleNamespace(has_grids=lambda *a, **kw: True)
         # a tracking set: void 0 at the void-in-cloud, void 1 at the void-in-void, void 2 without R_v anywhere
         tdir = root / "tracking"
         tdir.mkdir()
@@ -178,7 +166,7 @@ def t_environment_script():
         assert pev.name_tag({99: "ps"}, {99: "ps_caustic."}, False, 2.0, criterion="density_raw") == "_ps_caustic"
         assert pev.name_tag({99: "ps"}, {99: "ps_caustic."}, False, 2.0) == "_ps_caustic_velocity"
     finally:
-        pev.pipeline, pev.catalog, pev.classify, _root = saved
+        pev.environment_table, pev.centres_table, pev.lamina, _root = saved
         cli.use_data_root(_root)                    # main()'s --data-root is process-wide
         shutil.rmtree(root, ignore_errors=True)
 

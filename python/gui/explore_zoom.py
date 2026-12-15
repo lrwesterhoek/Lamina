@@ -1,4 +1,4 @@
-"""The Explore tab's zoom: a rectangle dragged on the map evaluated again, point by point through the query server,
+"""The Explore tab's zoom: a rectangle dragged on the map evaluated again, point by point from the output's tessellation,
 or by an exact run of the program itself on the region (ExactZoomWorker on its own thread, load_exact_planes for
 the grid it writes; explore.py re-exports them)."""
 
@@ -339,7 +339,7 @@ class ZoomMixin:
             self._grid_zoom_drag(r0, c0, r1, c1)     # next panel shows the square
             return
         if self._req is not None and self._req.get("pts") and self.zoom_kind.value() != "view":
-            self.status.emit("the hi-res slice is already at its own resolution: magnify it ('Magnify (instant)'), "
+            self.status.emit("the hi-res slice is already at its own resolution: magnify it ('Magnify'), "
                              "or zoom on the grid slice")
             return
         g = self._geometry()
@@ -360,16 +360,22 @@ class ZoomMixin:
             self._drop_kept_zoom()              # a window of the user's own replaces one carried from another output
             self._exact_zoom(o, axis, index, rest, a0, a1, res, depth)
             return
-        if not self._server_running or not self._same(self._server_output, o):
-            self.view.answer_title.setText("Start the query server (Zoom & streams tab) for point values: the region "
-                                           "is then evaluated again, point by point, at any resolution (or choose "
-                                           f"'{_ex.ZOOM_VIEW_TEXT}' or '{_ex.ZOOM_EXACT_TEXT}').")
-            return                              # (no zoom made: a window carried from another output stays kept)
-        self._drop_kept_zoom()
-        self._point_zoom(o, axis, index, rest, a0, a1, res, depth)
+        def zoom():
+            self._drop_kept_zoom()
+            self._point_zoom(o, axis, index, rest, a0, a1, res, depth)
+        if self._server_running and self._same(self._server_output, o):
+            zoom()
+        elif self.load_then(o, zoom):
+            self.zoom_state.setText("zoom: loading the tessellation first…")
+            self.changed.emit()
+        else:
+            self.view.answer_title.setText("Point values need the tessellation: Build tessellation (Zoom tab, "
+                                           "Source), once; the region is then evaluated again, point by point, at any "
+                                           f"resolution (or choose '{_ex.ZOOM_VIEW_TEXT}' or '{_ex.ZOOM_EXACT_TEXT}').")
+            # (no zoom made: a window carried from another output stays kept)
 
     def _point_zoom(self, o, axis, index, rest, a0, a1, res, depth):
-        """The region a0 x a1 (Mpc, or cells without a box) of slice 'index' through the running query server, on
+        """The region a0 x a1 (Mpc, or cells without a box) of slice 'index' from the loaded tessellation, on
         a res x res plane of points; from memory when it was evaluated a moment ago."""
         coords = [None, None, None]
         coords[axis] = np.array([o.lo[axis] + (index + 0.5) * o.length[axis] / o.n])
@@ -394,7 +400,7 @@ class ZoomMixin:
     def _carry_zoom(self, server_started: bool = False):
         """Never by an exact run: a switch neither starts one nor asks about one (an exact zoom is a drag with exact
         cell averages chosen). Otherwise the map stays the slice, the window stays kept for the next output (or
-        for the server, once started here: server_started), and the zoom line and the status line say why."""
+        for the tessellation, once loaded here: server_started), and the zoom line and the status line say why."""
         m, o = self._keep, self.current
         w = (m or {}).get("zoom")
         if not w or o is None or self._shut or self.is_zoomed():
@@ -426,8 +432,8 @@ class ZoomMixin:
                 return
             if server_started:
                 return
-            why = ("no zoom of it is in memory for this output and no query server runs on it (start one here and "
-                   "the window is evaluated)")
+            why = ("no zoom of it is in memory for this output and its tessellation is not loaded (load it on the Zoom "
+                   "tab and the window is evaluated)")
             if self.zoom_kind.value() == "exact":
                 why += "; choosing an output never starts an exact zoom: drag the window again for one"
         text = f"{_ex.KEPT_ZOOM_TEXT}{where} kept, not shown on this output: {why}"
@@ -444,14 +450,14 @@ class ZoomMixin:
         return p["cmd"], p["root"], p["grid"], p["edges"]
 
     def _server_partitions(self, o) -> int:
-        """The running query server's partition count when it serves output 'o', else 0 (exact_partition)."""
+        """The loaded tessellation's partition count when it is output 'o''s, else 0 (exact_partition)."""
         if self._server_running and self._same(self._server_output, o):
             return int(self._server.n_partitions)
         return 0
 
     def exact_zoom_plan(self, o, axis: int, index: int, rest, a0, a1, res: int) -> dict:
         """exact_zoom_plan (the module's) for output 'o' with this pane's choices: the snapshot chosen by hand, the
-        cache folder, the query server running now."""
+        tessellation folder, the tessellation loaded now."""
         return exact_zoom_plan(o, axis, index, rest, a0, a1, res, self._snapshots.get(str(o.root)),
                                self.cache_edit.text(), self._server_partitions(o), self._ics.get(self._ics_key(o)),
                                self.ic_roots())
@@ -521,7 +527,7 @@ class ZoomMixin:
         lines = [head, "",
                  f"Estimated time: about {_fmt_duration(est['seconds'])}{each}, if the program can work on "
                  f"{_ex.EST_CONCURRENCY} partitions at a time (it decides from the free memory: fewer while the "
-                 f"query server holds a large snapshot, so then it takes longer).", ""]
+                 f"a large snapshot's tessellation is loaded, so then it takes longer).", ""]
         if est["split"]:
             reach = est["n_total"] - est["n_skip"]
             lines.append(f"  {reach} of {est['n_total']} partitions reach the region; "
@@ -532,14 +538,14 @@ class ZoomMixin:
                                 if est.get("read_skipped") else "."))
             if est["n_build"]:
                 lines.append(f"  {est['n_build']} have to be built first, and are kept in the cache "
-                             f"(about {est['new_gb']:.0f} GB more) for later zooms and the query server.")
+                             f"(about {est['new_gb']:.0f} GB more) for later zooms and point values.")
         else:
             lines.append(f"  No tessellation of this snapshot is cached yet: the run builds it (about "
-                         f"{est['new_gb']:.0f} GB, kept in the cache for later zooms and the query server).")
+                         f"{est['new_gb']:.0f} GB, kept for later zooms and point values).")
         if est["n_build"]:
-            lines += ["", "Starting the query server first builds the cache once; after that an exact zoom "
+            lines += ["", "Build tessellation (Zoom tab, Source) builds it once; after that an exact zoom "
                           "only loads the partitions that reach the region."]
-        lines += ["", f"Cache folder: {est['cache_dir']}", "", "Continue?"]
+        lines += ["", f"Tessellation folder: {est['cache_dir']}", "", "Continue?"]
         text = "\n".join(lines)
         if self.confirm_exact is not None:
             return bool(self.confirm_exact(text))

@@ -93,6 +93,7 @@ class SpecsMixin:
         for name, cb in self.stack_checks.items():
             cb.setChecked(name in s.stack_fields)
         self.stack_cols.setChecked(s.stack_columns)
+        self.stack_method.set_value(s.stack_method)
         # Pipeline
         self.p_nu.setCurrentText(str(p.nu))
         self.p_adaptive.setChecked(p.adaptive)
@@ -213,6 +214,7 @@ class SpecsMixin:
         s.output = self.output_pair.value()
         s.stack_fields = [n for n, _, _ in rs.STACK_FIELDS if self.stack_checks[n].isChecked()]
         s.stack_columns = self.stack_cols.isChecked()
+        s.stack_method = self.stack_method.value()
         # Pipeline
         p.sims = _checked(self.p_sims)
         p.nu = _int(self.p_nu.currentText())

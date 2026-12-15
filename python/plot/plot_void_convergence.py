@@ -2,6 +2,7 @@
 and the stacked profiles properties of the voids, or of the grid, the particle mass, the field estimator?"""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -10,7 +11,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from dtfelib import config
-from dtfelib import pipeline, catalog, profiles, convergence as cv
+from dtfelib import pipeline, catalog, lamina
 from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, add_out_arg
 from dtfelib import figures as style
 from dtfelib import groupcat as gc
@@ -19,6 +20,9 @@ FIGURE_ROOT = Path(config.figures_path("void_convergence"))
 CROSSBOX_ROOT = Path(config.figures_path("void_crossbox"))
 DEFAULT_Z = (0.0, 1.0)
 DEFAULT_RV_RANGE = (2.5, 5.0)        # the stacks' R_v range in smoothing lengths (plot_void_crossbox's)
+DEFAULT_FACTORS = (2, 4)             # block-averaging factors: 512^3 -> 256^3, 128^3 (lamina convergence's)
+DEFAULT_MATCH_SIGMA = 1.0            # match radius in smoothing lengths (lamina convergence's)
+DEFAULT_POINTS = 400                 # points per profile shell (lamina profiles')
 CROSSBOX_SIGMA_MPC = config.CROSSBOX_SMOOTHING_MPC          # plot_void_crossbox.DEFAULT_SIGMA_MPC
 Z_TOLERANCE = 0.05
 PER_VOLUME = 1.0e6                   # densities per (100 Mpc)^3
@@ -40,79 +44,91 @@ def snap_near(ladder, ztab, z):
     return best if best is not None and abs(float(ztab.get(best, np.inf)) - z) <= Z_TOLERANCE else None
 
 
-def grid_rows(prod, args, factors, log=print) -> dict:
-    """(a) at one snapshot: the native catalogue and the block-averaged ones, matched; abundance and stacks."""
-    cell, box, n, _src = catalog.frame_of(prod)
-    sigma = pipeline.smoothing_length_mpc()
-    ref = prod.voids()
-    rho = prod.density_raw
-    vel = prod.fs.load("velocity", mode="ram") if (args.velocity and prod.fs.has("velocity")) else None
-    ref_rows = cv.distinct_rows(ref, n)
-    lo, hi = (k * sigma for k in args.rv_range)
-    # the coarse velocity the way the run deposited it: the production PS-DTFE grids are volume-weighted, and a
-    # mass-weighted block mean would make the coarse v_r stacks another quantity than the native one
-    weighting, why = cv.velocity_weighting(prod)
-    if vel is not None:
-        log(f"  velocity: {weighting}-weighted block means ({why})")
-    out = {"box": float(box), "n": int(n), "sigma": sigma, "levels": [],      # no velocity (--no-velocity): none said
-           "velocity_weighting": weighting if vel is not None else "", "velocity_weighting_why": why}
-    st = cv.stacked_profile(rho, ref, ref_rows, n, box, [lo, hi], velocity=vel, m=args.points, n_boot=args.n_boot)
-    out["levels"].append({"n_grid": n, "factor": 1, "r_v": catalog.r_v_mpc(ref)[ref_rows], "stack": st,
-                          "n_minima": len(ref["coords"]), "n_resolved": int(np.asarray(ref["well_resolved"]).sum()),
-                          "summary": None, "match": None})
-    for f in factors:
-        if n % f:
-            log(f"  factor {f}: {n} is not divisible by it, left out")
-            continue
-        test = cv.coarse_catalog(prod, f, sigma, density=rho, log=log)
-        nt = n // f
-        rows = cv.distinct_rows(test, nt)
-        m = cv.match(ref, ref_rows, n, test, rows, nt, box, args.match_sigma * sigma)
-        summ = cv.match_summary(m, sigma)
-        rho_c = cv.block_average(rho, f)
-        vel_c = cv.block_average_velocity(vel, rho, f, weighting) if vel is not None else None
-        st = cv.stacked_profile(rho_c, test, rows, nt, box, [lo, hi], velocity=vel_c, m=args.points, n_boot=args.n_boot)
-        out["levels"].append({"n_grid": nt, "factor": f, "r_v": catalog.r_v_mpc(test)[rows], "stack": st,
-                              "n_minima": len(test["coords"]), "n_resolved": int(np.asarray(test["well_resolved"]).sum()),
-                              "summary": summ, "match": m})
-        pc = summ["ratio_pct"]
-        log(f"  {nt}^3 (x{f}): {len(test['coords'])} minima, {rows.size} distinct (native {ref_rows.size}); matched "
-            f"{summ['n_matched']} ({summ['n_mutual']} mutual), native unmatched {summ['frac_ref_unmatched']:.1%}, coarse "
-            f"unmatched {summ['frac_test_unmatched']:.1%}; R_v ratio {pc[1]:.3f} ({pc[0]:.3f}-{pc[2]:.3f}), offset "
-            f"{summ['offset_med_mpc']:.3g} Mpc = {summ['offset_med_sigma']:.2f} sigma")
+def _match_of(t, pre) -> dict:
+    """convergence.match's dict from a 'lamina convergence' table's arrays under 'pre'."""
+    m = {k: np.asarray(t[f"{pre}{k}"]) for k in ("ref", "test", "test_rows", "dist_mpc", "r_v_ref", "r_v_test",
+                                                  "delta_ref", "delta_test")}
+    m["mutual"] = np.asarray(t[f"{pre}mutual"]).astype(bool)
+    m["test_matched"] = np.asarray(t[f"{pre}test_matched"]).astype(bool)
+    m["max_dist_mpc"] = float(t[f"@{pre}max_dist_mpc"])
+    return m
+
+
+def _summary_of(t, pre) -> dict:
+    """convergence.match_summary's dict from the table."""
+    s = {k: int(t[f"@{pre}{k}"]) for k in ("n_ref", "n_test", "n_matched", "n_mutual")}
+    s.update({k: float(t[f"@{pre}{k}"]) for k in ("frac_ref_unmatched", "frac_test_unmatched", "offset_med_mpc",
+                                                  "offset_med_sigma", "delta_diff_med")})
+    s["ratio_pct"] = np.asarray(t[f"{pre}ratio_pct"], dtype=float)
+    return s
+
+
+def grid_of(t) -> dict:
+    """(a) from a 'lamina convergence' table: per grid (the full one, then each block average) the distinct voids'
+    R_v, the stacked profile, the counts, and the match to the full grid."""
+    bins = np.asarray(t["bins"])
+    out = {"box": float(t["@box_mpc"]), "n": int(t["@n_grid"]), "sigma": float(t["@sigma_mpc"]), "levels": [],
+           "velocity_weighting": str(t["@velocity_weighting"]),
+           "velocity_weighting_why": str(t["@velocity_weighting_why"])}
+    for L in range(int(t["@n_levels"])):
+        pre = f"level{L}_"
+        st = {"bins": bins, "count": np.array([int(t[f"@{pre}stack_count"])]),
+              "profiled": int(t[f"@{pre}stack_profiled"]), "dropped": int(t[f"@{pre}stack_dropped"]),
+              "density": {part: np.asarray(t[f"{pre}stack_density_{part}"]) for part in ("mean", "lo", "hi")}}
+        if f"{pre}stack_v_r_mean" in t:
+            st["v_r"] = {part: np.asarray(t[f"{pre}stack_v_r_{part}"]) for part in ("mean", "lo", "hi")}
+        lev = {"n_grid": int(t[f"@{pre}n_grid"]), "factor": int(t[f"@{pre}factor"]), "r_v": np.asarray(t[f"{pre}r_v"]),
+               "stack": st, "n_minima": int(t[f"@{pre}n_minima"]), "n_resolved": int(t[f"@{pre}n_resolved"]),
+               "summary": None, "match": None}
+        if f"{pre}match_ref" in t:
+            lev["match"], lev["summary"] = _match_of(t, f"{pre}match_"), _summary_of(t, f"{pre}match_")
+        out["levels"].append(lev)
     return out
 
 
-def estimator_rows(s, args, log=print):
-    """(c) at one snapshot: PS-DTFE (reference) against DTFE, matched; None (said) without both grids. The side of
-    the run's --estimator reads the run's --prefix set (else a
-    --prefix run's row (a) and row (c) would come from different sets); 'sets' names the two."""
+def grid_rows(snap, args, factors, work, log=print) -> dict:
+    """(a) at one snapshot: 'lamina convergence' of its grids (the full grid and the block-averaged ones, matched;
+    abundance and stacks)."""
+    path = Path(work) / f"convergence_{int(snap):03d}.h5"
+    lamina.run("convergence", *lamina.output_args(args.sim, snap, args.method, args.prefix, args.data_root), "-o", path,
+               "--factors", *map(int, factors), "--match-sigma", repr(float(args.match_sigma)),
+               "--rv-range", *[repr(float(r)) for r in args.rv_range], "--points", int(args.points),
+               "--n-boot", int(args.n_boot), *([] if args.velocity else ["--no-velocity"]), *lamina.catalogue_args(),
+               say=log)
+    return grid_of(lamina.read_table(path))
+
+
+def estimator_rows(s, args, work=None, log=print):
+    """(c) at one snapshot: PS-DTFE (reference) against DTFE, matched ('lamina convergence --pair'); None (said)
+    without both grids. The side of the run's --estimator reads the run's --prefix set (else a --prefix run's row (a)
+    and row (c) would come from different sets); 'sets' names the two."""
     method, prefix = getattr(args, "method", "ps"), getattr(args, "prefix", None)
+    root = getattr(args, "data_root", None)
     pfx = {m: (prefix if m == method else None) for m in ("ps", "dtfe")}
-    ps = pipeline.products(s, sim=args.sim, method="ps", prefix=pfx["ps"], data_root=args.data_root)
-    dt = pipeline.products(s, sim=args.sim, method="dtfe", prefix=pfx["dtfe"], data_root=args.data_root)
     sets = {m: set_name(m, pfx[m]) for m in ("ps", "dtfe")}
     try:
+        have = all(lamina.has_grids(args.sim, s, m, pfx[m], root) for m in ("ps", "dtfe"))
+    except Exception as e:                             # no data root, no such simulation
+        log(f"  estimator: snapshot {s}: {e}: row (c) not drawn")
+        return None
+    if not have:
+        log(f"  estimator: snapshot {s} lacks one estimator's grids (sets {sets['ps']} and {sets['dtfe']}): row (c) not "
+            f"drawn")
+        return None
+    other = lamina.output_args(args.sim, s, "dtfe", pfx["dtfe"], root)[0]
+    with tempfile.TemporaryDirectory(prefix="convergence_") as tmp:
+        path = Path(work or tmp) / f"estimator_{int(s):03d}.h5"
         try:
-            cell, box, n, _ = catalog.frame_of(ps)
-            cell_d, box_d, n_d, _ = catalog.frame_of(dt)
-        except (FileNotFoundError, OSError, ValueError) as e:
-            log(f"  estimator: snapshot {s} lacks one estimator's grids ({type(e).__name__}; sets {sets['ps']} and "
-                f"{sets['dtfe']}): row (c) not drawn")
+            lamina.run("convergence", *lamina.output_args(args.sim, s, "ps", pfx["ps"], root), "--pair", other, "-o", path,
+                       "--match-sigma", repr(float(args.match_sigma)), *lamina.catalogue_args(), say=log)
+        except RuntimeError as e:
+            log(f"  estimator: {e}: row (c) not drawn")
             return None
-        if n != n_d:
-            log(f"  estimator: grids differ ({n}^3 PS-DTFE, {n_d}^3 DTFE): row (c) not drawn")
-            return None
-        sigma = pipeline.smoothing_length_mpc()
-        ref, test = ps.voids(), dt.voids()
-        ref_rows, rows = cv.distinct_rows(ref, n), cv.distinct_rows(test, n)
-        m = cv.match(ref, ref_rows, n, test, rows, n, box, args.match_sigma * sigma)
-        return {"box": float(box), "n": int(n), "match": m, "summary": cv.match_summary(m, sigma),
-                "r_v_ps": catalog.r_v_mpc(ref)[ref_rows], "r_v_dtfe": catalog.r_v_mpc(test)[rows],
-                "pos_ps": np.asarray(ref["coords"], float)[ref_rows] * cell, "snap": int(s), "sets": sets}
-    finally:
-        ps.release()
-        dt.release()
+        t = lamina.read_table(path)
+    m = _match_of(t, "")
+    return {"box": float(t["@box_mpc"]), "n": int(t["@n_grid"]), "match": m, "summary": _summary_of(t, ""),
+            "r_v_ps": m["r_v_ref"], "r_v_dtfe": np.asarray(t["r_v_pair"]), "pos_ps": np.asarray(t["pos_ref_mpc"]),
+            "snap": int(s), "sets": sets}
 
 
 def estimator_table(est, path):
@@ -349,13 +365,13 @@ def main(argv=None):
     p = make_parser("Resolution (grid, particle mass) and estimator convergence of the void statistics.")
     p.add_argument("--redshifts", dest="z", type=float, nargs="+", default=list(DEFAULT_Z), metavar="Z",
                    help="the redshifts (default 0 1)")
-    p.add_argument("--factors", type=int, nargs="+", default=list(cv.DEFAULT_FACTORS),
+    p.add_argument("--factors", type=int, nargs="+", default=list(DEFAULT_FACTORS),
                    help="block-averaging factors of the grid (default 2 4: 512 -> 256, 128 cells)")
-    p.add_argument("--match-sigma", type=float, default=cv.DEFAULT_MATCH_SIGMA,
-                   help=f"match radius in smoothing lengths (default {cv.DEFAULT_MATCH_SIGMA:g})")
+    p.add_argument("--match-sigma", type=float, default=DEFAULT_MATCH_SIGMA,
+                   help=f"match radius in smoothing lengths (default {DEFAULT_MATCH_SIGMA:g})")
     p.add_argument("--rv-range", type=float, nargs=2, default=list(DEFAULT_RV_RANGE), metavar=("LO", "HI"),
                    help="the stacks' R_v range in smoothing lengths (default 2.5 5)")
-    p.add_argument("--points", type=int, default=profiles.DEFAULT_M, help="points per profile shell")
+    p.add_argument("--points", type=int, default=DEFAULT_POINTS, help="points per profile shell")
     p.add_argument("--n-boot", type=int, default=200, help="bootstrap resamples of the stacks")
     p.add_argument("--no-velocity", dest="velocity", action="store_false",
                    help="skip the velocity grid (the stacks' v_r, in the txt and npz, is then left out; saves 1.6 GB "
@@ -387,16 +403,15 @@ def main(argv=None):
         grid = est = None
         print(f"\n== z = {z:g}: snapshot {snap}")
         if snap is not None:
-            prod = pipeline.products(snap, sim=args.sim, method=method, prefix=args.prefix, data_root=args.data_root)
-            try:
-                grid = grid_rows(prod, args, args.factors)
-            except FileNotFoundError as e:
-                print(f"  (a): no {method} grids at snapshot {snap} ({e})")
-            except ValueError as e:                    # the header's frame is not config's (DTFE_SIM): refused, said
-                print(f"  (a): snapshot {snap} REFUSED: {e}")
-            finally:
-                prod.release()
-            est = estimator_rows(snap, args)
+            with tempfile.TemporaryDirectory(prefix="convergence_") as work:
+                if not lamina.has_grids(args.sim, snap, method, args.prefix, args.data_root):
+                    print(f"  (a): no {method} grids at snapshot {snap}")
+                else:
+                    try:
+                        grid = grid_rows(snap, args, args.factors, work)
+                    except RuntimeError as e:          # lamina refused (the header's frame, a grid it can't read): said
+                        print(f"  (a): snapshot {snap} REFUSED: {e}")
+                est = estimator_rows(snap, args, work)
             if est is not None:
                 tab = out_dir / f"estimator_voids_{snap:03d}{tag}.txt"
                 estimator_table(est, tab)

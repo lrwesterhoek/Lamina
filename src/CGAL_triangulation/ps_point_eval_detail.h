@@ -12,6 +12,7 @@
 #include "triangulation_common.h"
 #include "ps_caustic_class.h"
 #include "ps_exact_inside.h"
+#include "ps_flat_mesh.h"
 
 // the triangulation's finite simplices: CGAL calls them faces in 2D, cells in 3D
 #if NO_DIM == 2
@@ -388,6 +389,9 @@ inline bool standardCell(Cell_handle &cell, OwnBox const &own, double rho[NO_DIM
 // The per-triangulation workers (ps_point_eval.cc), which the servers call per request and partition.
 #ifdef PHASE_SPACE
 void interpolatePoints_phaseSpace(DT &dt, User_options &userOptions);
+// the same from a partition's flat mesh: every kept cell, or only 'list' (cells of the mesh)
+void interpolatePoints_phaseSpaceFlat(psFlat::FlatMesh const &mesh, User_options &userOptions,
+                                      std::vector<uint32_t> const *list);
 #else
 void interpolatePoints_standard(DT &dt, User_options &userOptions);
 void interpolatePoints_standardOwn(DT &dt, User_options &userOptions, psPointEvalDetail::OwnBox const &own);

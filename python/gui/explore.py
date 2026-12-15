@@ -24,7 +24,7 @@ import contours as CT  # noqa: E402  (the contour lines: marching squares and th
 import figsave as FS  # noqa: E402  (the Save options: presets, units, full resolution)
 import grids as G  # noqa: E402
 import runspec as rs  # noqa: E402
-from app_widgets import ChoiceRadios, tip_auto  # noqa: E402  (tip_auto: a long tooltip, its What's This)
+from app_widgets import ChoiceRadios, ElidedLabel, tip_auto  # noqa: E402  (tip_auto: a long tooltip, its What's This)
 # its parts, one module each (ExploreControls' mixins; the classes and functions re-exported, explore.<name> as
 # before): explore_canvas the map widgets, explore_grid the figure grid, explore_save Save image, explore_server the
 # point-query server, explore_voids the void outlines, explore_zoom the zoom, explore_3d the 3D view, explore_flow the
@@ -41,6 +41,7 @@ import explore_voids as XV  # noqa: E402  (the void smoothing box, the search's 
 import explore_stack as XS  # noqa: E402  (slice stacks in the Hi-res slice menu)
 import explore_ahead as AH  # noqa: E402  (their neighbouring planes made ahead)
 from explore_voids import VoidsMixin  # noqa: E402
+from explore_critical import CriticalMixin  # noqa: E402
 from explore_zoom import ExactZoomWorker, ZoomMixin, load_exact_planes  # noqa: E402,F401
 
 VOID_TOOL = rs.REPO_ROOT / "python" / "tools" / "void_outlines.py"     # the voids of one snapshot, as JSON
@@ -71,7 +72,7 @@ PS_GRADIENT_ITEMS = (("mean field ∇⟨v⟩: from the mean velocity, as standar
 PS_GRADIENT_TIP = ("How a phase-space output's velocity divergence, shear, vorticity, gradient and V-web are "
                    "shown. Mean field (the default, as in the figure scripts): the derivatives of its mean "
                    "velocity grid, ∇⟨v⟩, the quantity standard DTFE stores, computed slice by slice from the "
-                   "velocity grid, or read whole where python/tools/mean_field_grids.py wrote the divergence and "
+                   "velocity grid, or read whole where 'lamina meanfield' wrote the divergence and "
                    "shear (the V-web at the run's own threshold). Stream average: the grids the program "
                    "stored, the average of each stream's own gradient ⟨∇v⟩, which differs in multi-stream cells "
                    "(its divergence does not average to zero over the box, its V-web finds few filaments): a Fast "
@@ -116,7 +117,7 @@ SMOOTH3D_TIP = ("Smooth the whole cube in 3D instead of this slice: the slice of
 CMAPS = ["viridis", "magma", "inferno", "cividis", "plasma", "RdBu_r", "coolwarm", "gray", "tab10", G.WEB_CMAP]
 AXES = ["x", "y", "z"]
 # the left pane's tabs under the always-shown Output and Map groups, in order
-PAGE_NAMES = ("Display", "Overlays", "Compare", "Zoom & streams", "3D")
+PAGE_NAMES = ("Display", "Overlays", "Compare", "Zoom", "3D")
 # the figure grid's layouts (rows, columns): a field at several redshifts side by side, or several fields of one
 # snapshot, composed as one figure
 GRID_LAYOUTS = [(1, 2), (2, 1), (2, 2), (1, 3), (3, 1), (2, 3), (3, 2), (3, 3)]
@@ -138,8 +139,8 @@ GRID_ZOOM_TIP = ("Nested zoom: the first panel shows the whole slice and every n
                  "the coarser it looks (or evaluate the squares again: below). Save figure… draws the squares and "
                  "lines too, each panel with its own axes.")
 GRID_ZOOM_KIND_TIP = ("What a zoomed panel shows of its square. Magnify: the panel's own grid (or hi-res slice) cells, "
-                      "instant. Point values: the query server evaluates the square again, point by point, at the "
-                      "resolution beside (start the server for that output on the Zoom & streams tab). Exact cell "
+                      "instant. Point values: the fields at every point of the square, at the resolution beside, from "
+                      "the output's tessellation (built once on the Zoom tab, then loaded when needed). Exact cell "
                       "averages: the program runs again on the square, one slice cell thick, every cell its exact "
                       "average. Each square is evaluated once per output, every field at once, one square after "
                       "the other; a panel shows its square magnified until its evaluation arrives. Evaluations are "
@@ -153,24 +154,30 @@ KEPT_ZOOM_TEXT = "zoom window "     # the zoom line's start when a window carrie
 # the points (cells) along each side of a zoom evaluated again, the map's and the nested zoom's squares: as fine as the
 # 4096² hi-res slices. A 4096² point zoom holds ~3 GB of fields in the GUI, an exact one ~1.5 GB
 ZOOM_RES_DEFAULT = 4096
-# what a drag on the map computes (the Zoom group's pair): the query server's point values, at once, or the program
-# run again on the region for its exact cell averages. Both are exact in their own way: the words are not Fast/Exact
-ZOOM_VIEW_TEXT = "Magnify (instant)"
-ZOOM_POINT_TEXT = "Point values (query server)"
-ZOOM_EXACT_TEXT = "Exact cell averages (recompute)"
+# what a drag on the map computes, here and on the figure grid's squares (and the Grids tab's slice stacks: the last
+# two): the picture magnified, the fields AT every point from the output's tessellation, or the program run again on
+# the region for its exact cell averages. Both evaluations are exact in their own way: the words are not Fast/Exact
+ZOOM_VIEW_TEXT = "Magnify"
+ZOOM_POINT_TEXT = "Point values"
+ZOOM_EXACT_TEXT = "Exact cell averages"
 ZOOM_VIEW_TIP = ("Magnifies the picture on screen: nothing is evaluated again, so it is instant, and it stays while you "
                  "step through slices, fields and redshifts. The scroll wheel or a pinch zooms too; a two-finger "
                  "scroll or a middle-button drag moves the magnified picture; Back and Zoom out return.")
-ZOOM_POINT_TIP = ("The query server evaluates the dragged region again, point by point, at the resolution below "
-                  "(no grid involved); every field of the list is shown from that one evaluation. Start the server "
-                  "first.")
+ZOOM_POINT_TIP = ("The fields AT every point of the dragged region, at the resolution below (no grid involved), from "
+                  "the output's tessellation; every field of the list comes from that one evaluation. The "
+                  "tessellation is built once (Source, above) and loaded when a drag or a click needs it.")
 ZOOM_EXACT_TIP = ("Runs DTFE / PS-DTFE again on the dragged region, one slice cell thick: every cell the exact "
                   "average over its volume (mass is conserved), on a grid of that many cells across. A whole run, so "
-                  "slower, and no server needed; the program picks its device. A phase-space run "
+                  "slower; the program picks its device. A phase-space run "
                   "tessellates the whole box as the original run did (periodic or not) and deposits only into the "
                   "region, so the zoom shows exactly what a full run at that resolution would show there. It reuses "
-                  "the query server's tessellations on disk and skips the partitions whose streams never reach the "
+                  "the tessellation on disk (Source, above) and skips the partitions whose streams never reach the "
                   "region; a zoom that would take more than a minute asks first, with an estimate.")
+# the Source group's state line (tessellation_text) and its button
+TESS_BUILD_TEXT = "Build tessellation"
+TESS_LOAD_TEXT = "Load"
+TESS_UNLOAD_TEXT = "Unload"
+TESS_CANCEL_TEXT = "Cancel"
 
 
 def _cache_room(d: Path) -> bool:
@@ -182,7 +189,7 @@ def _cache_room(d: Path) -> bool:
 
 
 def default_cache_dir(near: str, scratch=()) -> Path:
-    """Where the query server keeps its tessellations (~0.15 KB per tessellation vertex, tens of GB for a big
+    """Where an output's tessellation is kept (~0.15 KB per tessellation vertex, tens of GB for a big
     snapshot): on the runs' scratch disk when one is set and mounted ('scratch': the disk meant for big temporary
     files, so an external disk keeps them off the internal one), else beside the data they come from (a TNG output:
     the data root; your own file's output: its folder), unless that is iCloud Drive or read-only, else the user
@@ -447,7 +454,7 @@ _ANSI = re.compile(r"\x1b\[[0-9;]*m")
 
 # zooms kept in memory (the Back button and repeated drags reuse them without a new evaluation)
 ZOOM_MEMO_BYTES = 1.5e9
-_REQ_LINE = re.compile(r"\[request (\d+)/(\d+)\] partition \d+(?:: (in memory|loading from the cache|building its cell index)| done)")
+_REQ_LINE = re.compile(r"\[request (\d+)/(\d+)\] partition \d+(?:: (in memory|flat mesh|loading from the cache|building its cell index)| done)")
 _REQ_DONE = re.compile(r"\[request done\] (\d+) points, (\d+) of (\d+) partitions, (\d+) loaded from the cache in ([\d.]+) s")
 
 
@@ -560,7 +567,7 @@ class ExploreView(QWidget):
         self.loading.raise_()
 
 
-class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin, ZoomMixin, FlowMixin, QWidget):
+class ExploreControls(View3DMixin, VoidsMixin, CriticalMixin, SaveMixin, GridMixin, ServerMixin, ZoomMixin, FlowMixin, QWidget):
     """Left pane. Owns the workers; talks to an ExploreView."""
     status = Signal(str)
     changed = Signal()          # a map shown or gone, or the server's phase: the menu bar follows
@@ -674,8 +681,8 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self._build_overlays(self._page_cols["Overlays"])
         self._build_compare(self._page_cols["Compare"])
         self._build_grid(self._page_cols["Compare"])
-        self._build_zoom(self._page_cols["Zoom & streams"])
-        self._build_streams(self._page_cols["Zoom & streams"])
+        self._build_source(self._page_cols["Zoom"])
+        self._build_zoom(self._page_cols["Zoom"])
         self._build_3d(self._page_cols["3D"])  # the 3D view's group (explore_3d)
         for c in self._page_cols.values():
             c.addStretch(1)
@@ -698,7 +705,9 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         return v
 
     def show_page(self, name: str):
-        """Bring a tab of the left pane forward (by its name in PAGE_NAMES)."""
+        """Bring a tab of the left pane forward (by its name in PAGE_NAMES; a session saved before the Zoom tab's
+        rename names it 'Zoom & streams')."""
+        name = {"Zoom & streams": "Zoom"}.get(name, name)
         if name in PAGE_NAMES:
             self.pages.setCurrentIndex(PAGE_NAMES.index(name))
 
@@ -748,7 +757,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
 
     def _build_map(self, col):
         """The 'Map' group, always in sight: what the map shows -- the field and its component, the slice, the hi-res
-        slice in its place (the rest is in the tabs under it: Display, Overlays, Compare, Zoom & streams, 3D)."""
+        slice in its place (the rest is in the tabs under it: Display, Overlays, Compare, Zoom, 3D)."""
         g = QGroupBox("Map")
         f = QFormLayout(g)
         self._out_form_map = f
@@ -794,7 +803,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         tip_auto(self.pts_combo, "Show the point-evaluated hi-res slice of this output ('.pts_*', the Pipeline's "
                                   "image plane: the field at each pixel centre, no grid) in place of the grid slice. "
                                   "Planes of one size are listed with their axis: the files do not say which they are. "
-                                  "A slice stack of this snapshot (python/tools/pointeval_stack.py: point values, or "
+                                  "A slice stack of this snapshot ('lamina stack': point values, or "
                                   "exact cell averages) is listed too: the slice controls then step through its "
                                   "slices, along its own axis")
         self.pts_combo.currentIndexChanged.connect(self._pts_changed)
@@ -987,6 +996,8 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self.void_info.setStyleSheet("color: gray")
         f.addRow("", self.void_info)
         self._void_picked = None                # (cache key, catalogue row) of the void last clicked
+        # the shown field's critical points (explore_critical): minima, saddles, maxima, their distributions
+        self._build_critical(f)
 
     def _build_compare(self, col):
         """The Compare tab's first row: this map minus another output's (then the figure grid's group)."""
@@ -1106,7 +1117,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         erow = QHBoxLayout()
         erow.addWidget(QLabel("squares"))
         self.grid_zoom_kind = QComboBox()
-        for key, text in (("view", "Magnify (the grid's cells)"), ("point", ZOOM_POINT_TEXT),
+        for key, text in (("view", ZOOM_VIEW_TEXT), ("point", ZOOM_POINT_TEXT),
                           ("exact", ZOOM_EXACT_TEXT)):
             self.grid_zoom_kind.addItem(text, key)
         tip_auto(self.grid_zoom_kind, GRID_ZOOM_KIND_TIP)
@@ -1154,49 +1165,64 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         col.addWidget(g)
         self._grid_sync_rows()
 
-    def _build_streams(self, col):
-        """The 'Streams at a point' group: the query server and its cache folder (how many partitions it keeps in
-        memory is the binary's choice, from the free memory)."""
-        g = QGroupBox("Streams at a point")
-        v = QVBoxLayout(g)
-        v.addWidget(self._note("With the server running, click the map."))
-        tip_auto(g, "A query server on this output's snapshot: a click lists every stream at that point, with "
-                     "its density, velocity and the Lagrangian position its matter came from. A big "
-                     "snapshot is served as partitions kept on disk in the cache folder.")
-        cf = QFormLayout()
+    def _build_source(self, col):
+        """The 'Source' group at the top of the Zoom tab: what point values, the streams at a point and exact cell
+        averages are computed from. The output's snapshot and initial conditions (the launcher finds them; chosen
+        here when it cannot), the folder the tessellation is kept in, and one line on that tessellation with one
+        button: build it (once), load it, unload it (its memory back), cancel a build. A click on the map and point
+        values load a built tessellation by themselves (and a small snapshot's, which builds in memory)."""
+        g = QGroupBox("Source")
+        tip_auto(g, "Point values and the streams at a point come from the output's tessellation: every stream at a "
+                    "point, with its density, velocity and the Lagrangian position its matter came from. A big "
+                    "snapshot's tessellation is kept on disk as partitions, each with a compact copy that loads in "
+                    "moments; it is built once, about as long as a grid run of that snapshot.")
+        f = QFormLayout(g)
+        self._snapshots: dict[str, str] = {}    # output root -> a snapshot file chosen by hand
+        srow = QHBoxLayout()
+        self.snapshot_name = ElidedLabel("—")   # the file's name; its whole path the tooltip
+        srow.addWidget(self.snapshot_name, 1)
+        snap_btn = QToolButton(text="Snapshot…")
+        tip_auto(snap_btn, "The snapshot file this output was computed from, when the launcher cannot find it (the "
+                           "input moved, or an output opened by hand). Point values and exact cell averages read it.")
+        snap_btn.clicked.connect(self._choose_snapshot)
+        srow.addWidget(snap_btn)
+        f.addRow("Snapshot", srow)
+        self._ics: dict[str, str] = {}          # simulation folder (a custom run: output root) -> its ICs chosen by hand
+        self.ics_row = QWidget()
+        irow = QHBoxLayout(self.ics_row)
+        irow.setContentsMargins(0, 0, 0, 0)
+        self.ics_name = ElidedLabel("—")
+        irow.addWidget(self.ics_name, 1)
+        self.ics_btn = QToolButton(text="ICs…")
+        tip_auto(self.ics_btn, "The simulation's initial conditions (combined_ics.hdf5), when the launcher cannot "
+                               "find them. It looks beside the snapshot folder, on a run's scratch disk and on every "
+                               "mounted disk under a folder of the data root's name. Phase-space point values and "
+                               "exact cell averages take the Lagrangian positions from them.")
+        self.ics_btn.clicked.connect(self._choose_ics)
+        irow.addWidget(self.ics_btn)
+        f.addRow("Initial conditions", self.ics_row)
         self.cache_edit = QLineEdit()
+        tip_auto(self.cache_edit, "Where the tessellation is kept: a local disk with room, never iCloud Drive. About "
+                                  "0.15 KB per tessellation vertex, tens of GB for a big snapshot; empty, the runs' "
+                                  "scratch disk, else beside the data (the grey text).")
         # a folder typed or picked is kept (and remembered); emptied, the default comes back
         self.cache_edit.textEdited.connect(lambda t: setattr(self, "_cache_user_set", bool(t.strip())))
+        self.cache_edit.editingFinished.connect(self._refresh_server_button)
         self._cache_user_set = False
         crow = QHBoxLayout()
         crow.addWidget(self.cache_edit, 1)
         cb = QToolButton(text="…")
         cb.clicked.connect(self._browse_cache)
         crow.addWidget(cb)
-        cf.addRow("Cache folder", crow)
-        v.addLayout(cf)
-        self._snapshots: dict[str, str] = {}    # output root -> a snapshot file chosen by hand
+        f.addRow("Tessellation folder", crow)
         brow = QHBoxLayout()
-        self.server_btn = QPushButton("Start query server")
-        self.server_btn.clicked.connect(self._server_button)
-        brow.addWidget(self.server_btn)
-        snap_btn = QToolButton(text="Snapshot…")
-        snap_btn.setToolTip("The snapshot file this output was computed from, when the launcher cannot find it "
-                            "(the input moved, or an output opened by hand): the server and the exact zoom read it")
-        snap_btn.clicked.connect(self._choose_snapshot)
-        brow.addWidget(snap_btn)
-        self._ics: dict[str, str] = {}          # simulation folder (a custom run: output root) -> its ICs chosen by hand
-        self.ics_btn = QToolButton(text="ICs…")
-        tip_auto(self.ics_btn, "The simulation's initial conditions (combined_ics.hdf5), when the launcher cannot "
-                               "find them. It looks beside the snapshot folder, on a run's scratch disk and on every "
-                               "mounted disk under a folder of the data root's name. A phase-space server and the "
-                               "exact zoom take the Lagrangian positions from them.")
-        self.ics_btn.clicked.connect(self._choose_ics)
-        brow.addWidget(self.ics_btn)
-        self.server_state = QLabel("not running")
+        self.server_state = QLabel("")
         self.server_state.setWordWrap(True)
         brow.addWidget(self.server_state, 1)
-        v.addLayout(brow)
+        self.server_btn = QPushButton(TESS_BUILD_TEXT)
+        self.server_btn.clicked.connect(self._server_button)
+        brow.addWidget(self.server_btn, 0, Qt.AlignTop)
+        f.addRow(brow)
         col.addWidget(g)
 
     def _build_zoom(self, col):
@@ -1205,8 +1231,8 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         g = QGroupBox("Zoom")
         v = QVBoxLayout(g)
         v.addWidget(self._note("Drag a rectangle on the map (or scroll, or pinch). Magnify is instant; point values "
-                               "(the query server below) and exact cell averages evaluate the region again at the "
-                               "resolution below."))
+                               "and exact cell averages evaluate the region again at the resolution below. A click "
+                               "on the map lists the streams at that point."))
         self.zoom_kind = ChoiceRadios([("view", ZOOM_VIEW_TEXT, ""), ("point", ZOOM_POINT_TEXT, ""),
                                        ("exact", ZOOM_EXACT_TEXT, "")])
         tip_auto(self.zoom_kind.button("view"), ZOOM_VIEW_TIP)
@@ -1251,7 +1277,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         col.addWidget(g)
 
     def _build_workers(self):
-        """The slice worker, the query server and the exact zoom's worker, wired (their threads start on first use:
+        """The slice worker, the point evaluator (the output's tessellation, loaded) and the exact zoom's worker, wired (their threads start on first use:
         _threads), and the zoom's timing and memory."""
         # workers: their threads start on first use (a window that never opens Explore owns none)
         self._slice_thread = self._server_thread = None
@@ -1315,12 +1341,18 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         self._server.failed_detail.connect(self._server_failed_detail)
         self._server.answered.connect(self._answered)
         self._server.zoomed.connect(self._zoomed)
-        self._server.stopped.connect(lambda: self._set_server_state("stopped"))
+        self._server.stopped.connect(self._server_stopped)
         self._to_start.connect(self._server.start)
         self._to_query.connect(self._server.query)
         self._to_zoom.connect(self._server.zoom)
         self._to_stop.connect(self._server.stop)
         self._server_running = self._server_starting = False
+        self._tess_note = ""                    # the Source line's last outcome (a failure, a start held): until the next
+        self._tess_note_for = None              # ... action on that output (_refresh_server_button)
+        self._tess_memo: dict = {}              # (folder, its mtime, snapshot, ICs) -> grids.tessellation_state
+        self._after_load: list = []             # what waits for the tessellation loading now: (output, callable)
+        self._server_info = ""                  # the loaded tessellation: '<n> vertices, <k> partitions …'
+        self._build_ready = False               # the load going reads a built tessellation (else it builds)
         self._shut = False                      # shutdown() ran: nothing may start a thread again
         self._build_timer = QTimer(self, interval=1000)
         self._build_timer.timeout.connect(self._poll_build)
@@ -2109,12 +2141,12 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
         return QMessageBox.question(self, title, text) == QMessageBox.Yes
 
     def memory_status(self) -> str:
-        """One line for a status bar: free memory and the DTFE runs and servers alive (their resident GB)."""
+        """One line for a status bar: free memory and the DTFE runs and loaded tessellations alive (their resident GB)."""
         free = G.available_gb()
         d = rs.dtfe_processes()
         parts = [f"{free:.0f} GB free" if free is not None else "free memory unknown"]
         parts += [f"{name} pid {pid}{rs._gb_text(gb)}" for pid, name, gb in d["runs"]]
-        parts += [f"server pid {pid}{rs._gb_text(gb)}" for pid, _name, gb in d["servers"]]
+        parts += [f"tessellation pid {pid}{rs._gb_text(gb)}" for pid, _name, gb in d["servers"]]
         return " · ".join(parts)
 
     def _canvas_axes(self) -> dict | None:
@@ -2761,7 +2793,9 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
             both = f"   (A = {float(a[row, col]):.5g}, B = {float(b[row, col]):.5g})"
         k = self._void_pick(r, c)
         void = f"      {G.void_info(self._void_result(), k, short=True)}" if k is not None else ""
-        self.view.readout.setText(f"{xyz} {unit}      {where}      value = {value:.5g}{both}{void}")
+        crit = self.crit_pick(r, c)
+        crit = f"      {crit}" if crit else ""
+        self.view.readout.setText(f"{xyz} {unit}      {where}      value = {value:.5g}{both}{void}{crit}")
 
     def shutdown(self):
         """Stop the server and the threads (the window is closing). Idempotent."""
@@ -2783,6 +2817,7 @@ class ExploreControls(View3DMixin, VoidsMixin, SaveMixin, GridMixin, ServerMixin
                 pass
         self._zoom_tick.stop()
         self._voids_stop()
+        self._crit_stop()
         self._flow_shutdown()
         self._server.kill()                            # a build OR a running request: the thread must come back
         self._exact_worker.cancel()                    # a running exact zoom would hold the thread

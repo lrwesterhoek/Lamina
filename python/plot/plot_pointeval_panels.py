@@ -21,7 +21,7 @@ PANELS = ("density", "sheet", "streams")
 
 def load_planes(prefix: Path, side: dict):
     """(density, streams), each (planes, nv, nu). A plane made with --supersample K holds KxK sub-samples per pixel
-    (make_image_plane.py writes planes x nv*K x nu*K points): the density is averaged over each block, the pixel-area
+    ('lamina plane' writes planes x nv*K x nu*K points): the density is averaged over each block, the pixel-area
     mean dtfelib.io.PointPlane makes too; the stream count, a whole number, takes the block's largest."""
     k = int(side.get("supersample", 1))
     planes, nv, nu = int(side["planes"]), int(side["nv"]), int(side["nu"])
@@ -54,7 +54,7 @@ def main() -> None:
     p = new_parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--root", dest="prefix", required=True, type=Path,
                    help="output root passed to the binary (reads <root>.pts_den/.pts_streams)")
-    p.add_argument("--plane", required=True, type=Path, help="sidecar JSON from tools/make_image_plane.py")
+    p.add_argument("--plane", required=True, type=Path, help="sidecar JSON from 'lamina plane'")
     add_out_arg(p, help="image path (default <root>_pointeval_panels.png)", metavar="PNG")
     add_list_arg(p, "--panels", default=list(PANELS), metavar="PANEL",
                  help=f"space-separated, from {' '.join(PANELS)} (default all three)")

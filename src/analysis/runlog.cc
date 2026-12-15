@@ -1,0 +1,1760 @@
+// The run logs of earlier runs, read back (runlog.h). Each reader follows the regular expression results.py applies,
+// written out by hand: every one of them is deterministic (no choice a backtracking engine could undo), so a
+// left-to-right scan finds the match Python's re finds.
+#include "runlog.h"
+
+#include <dirent.h>
+#include <pwd.h>
+#include <signal.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <chrono>
+#include <climits>
+#include <cmath>
+#include <cstring>
+#include <ctime>
+#include <fstream>
+#include <locale>
+#include <map>
+#include <mutex>
+#include <poll.h>
+#include <set>
+#include <sstream>
+#include <unordered_map>
+
+#include "proc.h"
+#include "util.h"
+
+namespace lamina::runlog {
+
+// ===================================================================================================== Python text
+bool py_space(char c) {
+    const auto u = static_cast<unsigned char>(c);
+    return u == ' ' || (u >= '\t' && u <= '\r') || (u >= 0x1c && u <= 0x1f);
+}
+
+std::string py_strip(std::string_view s) {
+    size_t a = 0, b = s.size();
+    while (a < b && py_space(s[a])) a++;
+    while (b > a && py_space(s[b - 1])) b--;
+    return std::string(s.substr(a, b - a));
+}
+
+std::vector<std::string> py_split(std::string_view s) {
+    std::vector<std::string> out;
+    size_t i = 0;
+    while (i < s.size()) {
+        while (i < s.size() && py_space(s[i])) i++;
+        size_t j = i;
+        while (j < s.size() && !py_space(s[j])) j++;
+        if (j > i) out.emplace_back(s.substr(i, j - i));
+        i = j;
+    }
+    return out;
+}
+
+std::vector<std::string> py_splitlines(std::string_view s) {
+    std::vector<std::string> out;
+    size_t start = 0, i = 0;
+    while (i < s.size()) {
+        const auto u = static_cast<unsigned char>(s[i]);
+        size_t len = 0;   // the line boundary's length at i
+        if (u == '\n' || u == '\v' || u == '\f' || u == 0x1c || u == 0x1d || u == 0x1e) len = 1;
+        else if (u == '\r') len = (i + 1 < s.size() && s[i + 1] == '\n') ? 2 : 1;
+        else if (u == 0xC2 && i + 1 < s.size() && static_cast<unsigned char>(s[i + 1]) == 0x85) len = 2;   // U+0085
+        else if (u == 0xE2 && i + 2 < s.size() && static_cast<unsigned char>(s[i + 1]) == 0x80 &&
+                 (static_cast<unsigned char>(s[i + 2]) == 0xA8 || static_cast<unsigned char>(s[i + 2]) == 0xA9)) len = 3;
+        if (len) {
+            out.emplace_back(s.substr(start, i - start));
+            i += len;
+            start = i;
+        } else {
+            i++;
+        }
+    }
+    if (start < s.size()) out.emplace_back(s.substr(start));
+    return out;
+}
+
+// CPython's UTF-8 decoder with errors='replace': one U+FFFD for each maximal part of an ill-formed sequence.
+std::string utf8_replace(std::string_view b) {
+    static const char kRep[] = "\xEF\xBF\xBD";
+    std::string out;
+    out.reserve(b.size());
+    size_t i = 0;
+    const size_t n = b.size();
+    auto byte = [&](size_t k) { return static_cast<unsigned char>(b[k]); };
+    while (i < n) {
+        const unsigned char c = byte(i);
+        if (c < 0x80) {
+            out.push_back(char(c));
+            i++;
+            continue;
+        }
+        int need = 0;
+        unsigned char lo = 0x80, hi = 0xBF;   // the allowed range of the first continuation byte
+        if (c >= 0xC2 && c <= 0xDF) need = 1;
+        else if (c == 0xE0) need = 2, lo = 0xA0;
+        else if ((c >= 0xE1 && c <= 0xEC) || c == 0xEE || c == 0xEF) need = 2;
+        else if (c == 0xED) need = 2, hi = 0x9F;
+        else if (c == 0xF0) need = 3, lo = 0x90;
+        else if (c >= 0xF1 && c <= 0xF3) need = 3;
+        else if (c == 0xF4) need = 3, hi = 0x8F;
+        if (need == 0) {
+            out += kRep;
+            i++;
+            continue;
+        }
+        size_t k = 1;
+        for (; k <= size_t(need); k++) {
+            if (i + k >= n) break;
+            const unsigned char d = byte(i + k);
+            const unsigned char l = k == 1 ? lo : 0x80, h = k == 1 ? hi : 0xBF;
+            if (d < l || d > h) break;
+        }
+        if (k == size_t(need) + 1) {
+            out.append(b.substr(i, k));
+            i += k;
+        } else {
+            out += kRep;
+            i += k;
+        }
+    }
+    return out;
+}
+
+std::string universal_newlines(std::string_view t) {
+    std::string out;
+    out.reserve(t.size());
+    for (size_t i = 0; i < t.size(); i++) {
+        if (t[i] == '\r') {
+            out.push_back('\n');
+            if (i + 1 < t.size() && t[i + 1] == '\n') i++;
+        } else {
+            out.push_back(t[i]);
+        }
+    }
+    return out;
+}
+
+namespace {
+
+bool is_digit(char c) { return c >= '0' && c <= '9'; }
+
+// digitpart = digit (['_'] digit)*, from i; the end (i when none)
+size_t digitpart(std::string_view s, size_t i) {
+    if (i >= s.size() || !is_digit(s[i])) return i;
+    size_t j = i + 1;
+    while (j < s.size()) {
+        if (is_digit(s[j])) j++;
+        else if (s[j] == '_' && j + 1 < s.size() && is_digit(s[j + 1])) j += 2;
+        else break;
+    }
+    return j;
+}
+
+std::string lower_ascii(std::string_view s) {
+    std::string o(s);
+    for (auto& c : o) c = char(std::tolower(static_cast<unsigned char>(c)));
+    return o;
+}
+
+std::optional<double> float_text_(std::string_view raw) {
+    const std::string s = py_strip(raw);
+    size_t i = 0;
+    bool neg = false;
+    if (i < s.size() && (s[i] == '+' || s[i] == '-')) neg = s[i++] == '-';
+    const std::string rest = lower_ascii(std::string_view(s).substr(i));
+    if (rest == "inf" || rest == "infinity") return neg ? -HUGE_VAL : HUGE_VAL;
+    if (rest == "nan") return neg ? -std::nan("") : std::nan("");
+    size_t j = digitpart(s, i);
+    const bool int_digits = j > i;
+    bool frac_digits = false;
+    if (j < s.size() && s[j] == '.') {
+        const size_t k = digitpart(s, j + 1);
+        frac_digits = k > j + 1;
+        j = k;
+    }
+    if (!int_digits && !frac_digits) return std::nullopt;
+    if (j < s.size() && (s[j] == 'e' || s[j] == 'E')) {
+        size_t k = j + 1;
+        if (k < s.size() && (s[k] == '+' || s[k] == '-')) k++;
+        const size_t e = digitpart(s, k);
+        if (e == k) return std::nullopt;
+        j = e;
+    }
+    if (j != s.size()) return std::nullopt;
+    std::string clean;
+    for (char c : s) if (c != '_') clean.push_back(c);
+    std::istringstream is(clean);
+    is.imbue(std::locale::classic());
+    double v = 0;
+    is >> v;
+    if (is.fail()) {   // out of range: Python gives inf or 0
+        const auto e = clean.find_first_of("eE");
+        const bool big = e == std::string::npos || clean.find('-', e) == std::string::npos;
+        return big ? (neg ? -HUGE_VAL : HUGE_VAL) : (neg ? -0.0 : 0.0);
+    }
+    return v;
+}
+
+}  // namespace
+
+std::optional<double> py_float_text(std::string_view s) { return float_text_(s); }
+
+std::optional<int64_t> py_int_text(std::string_view raw) {
+    const std::string s = py_strip(raw);
+    size_t i = 0;
+    bool neg = false;
+    if (i < s.size() && (s[i] == '+' || s[i] == '-')) neg = s[i++] == '-';
+    const size_t j = digitpart(s, i);
+    if (j == i || j != s.size()) return std::nullopt;
+    int64_t v = 0;
+    for (size_t k = i; k < j; k++) {
+        if (s[k] == '_') continue;
+        if (v > (INT64_MAX - (s[k] - '0')) / 10) return std::nullopt;
+        v = v * 10 + (s[k] - '0');
+    }
+    return neg ? -v : v;
+}
+
+std::optional<double> py_float(const json::value& v) {
+    if (v.is_int64()) return double(v.as_int64());
+    if (v.is_uint64()) return double(v.as_uint64());
+    if (v.is_double()) return v.as_double();
+    if (v.is_bool()) return v.as_bool() ? 1.0 : 0.0;
+    if (v.is_string()) return float_text_(std::string_view(v.as_string()));
+    return std::nullopt;
+}
+
+std::optional<int64_t> py_int(const json::value& v) {
+    if (v.is_int64()) return v.as_int64();
+    if (v.is_uint64()) return v.as_uint64() <= uint64_t(INT64_MAX) ? std::optional<int64_t>(int64_t(v.as_uint64())) : std::nullopt;
+    if (v.is_double()) {
+        const double d = v.as_double();
+        if (!std::isfinite(d) || std::fabs(d) >= 9.2e18) return std::nullopt;
+        return int64_t(std::trunc(d));
+    }
+    if (v.is_bool()) return v.as_bool() ? 1 : 0;
+    if (v.is_string()) return py_int_text(std::string_view(v.as_string()));
+    return std::nullopt;
+}
+
+// shlex.split(s) (posix, whitespace_split, no comments)
+std::optional<std::vector<std::string>> shlex_split(std::string_view s) {
+    auto ws = [](char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\n'; };
+    std::vector<std::string> out;
+    size_t i = 0;
+    for (;;) {
+        std::string token;
+        bool quoted = false;
+        char state = ' ', escaped_state = 'a';
+        bool eof_token = false;
+        for (;;) {
+            const bool end = i >= s.size();
+            const char c = end ? '\0' : s[i++];
+            if (state == ' ') {
+                if (end) { eof_token = true; break; }
+                if (ws(c)) {
+                    if (!token.empty() || quoted) break;
+                    continue;
+                }
+                if (c == '\\') { escaped_state = 'a'; state = c; }
+                else if (c == '\'' || c == '"') state = c;
+                else { token = std::string(1, c); state = 'a'; }
+            } else if (state == '\'' || state == '"') {
+                quoted = true;
+                if (end) return std::nullopt;                       // No closing quotation
+                if (c == state) state = 'a';
+                else if (c == '\\' && state == '"') { escaped_state = state; state = c; }
+                else token.push_back(c);
+            } else if (state == '\\') {
+                if (end) return std::nullopt;                       // No escaped character
+                if ((escaped_state == '\'' || escaped_state == '"') && c != state && c != escaped_state)
+                    token.push_back(state);
+                token.push_back(c);
+                state = escaped_state;
+            } else {   // 'a'
+                if (end) { eof_token = true; break; }
+                if (ws(c)) {
+                    state = ' ';
+                    if (!token.empty() || quoted) break;
+                    continue;
+                }
+                if (c == '\'' || c == '"') state = c;
+                else if (c == '\\') { escaped_state = 'a'; state = c; }
+                else token.push_back(c);
+            }
+        }
+        if (token.empty() && !quoted) {
+            if (eof_token || i >= s.size()) break;
+            continue;
+        }
+        out.push_back(token);
+        if (eof_token) break;
+    }
+    return out;
+}
+
+std::string expand_user(const std::string& p) {
+    if (p.empty() || p[0] != '~') return p;
+    size_t i = p.find('/', 1);
+    if (i == std::string::npos) i = p.size();
+    std::string home;
+    if (i == 1) {
+        const char* h = std::getenv("HOME");
+        if (h) home = h;
+        else if (const passwd* pw = getpwuid(getuid())) home = pw->pw_dir;
+        else return p;
+    } else {
+        const passwd* pw = getpwnam(p.substr(1, i - 1).c_str());
+        if (!pw) return p;
+        home = pw->pw_dir;
+    }
+    while (!home.empty() && home.back() == '/') home.pop_back();
+    const std::string r = home + p.substr(i);
+    return r.empty() ? "/" : r;
+}
+
+// ===================================================================================================== files
+namespace {
+
+std::string basename_of(const std::string& p) {
+    const auto k = p.rfind('/');
+    return k == std::string::npos ? p : p.substr(k + 1);
+}
+
+std::string parent_of(const std::string& p) {   // pathlib's parent of a normalised path
+    const auto k = p.rfind('/');
+    if (k == std::string::npos) return ".";
+    if (k == 0) return "/";
+    return p.substr(0, k);
+}
+
+std::string join(const std::string& a, const std::string& b) {
+    if (a == ".") return py_path(b);
+    return py_path(a + "/" + b);
+}
+
+bool stat_ok(const std::string& p, struct stat& st) { return ::stat(p.c_str(), &st) == 0; }
+bool is_file(const std::string& p) {
+    struct stat st;
+    return stat_ok(p, st) && S_ISREG(st.st_mode);
+}
+bool is_dir(const std::string& p) {
+    struct stat st;
+    return stat_ok(p, st) && S_ISDIR(st.st_mode);
+}
+
+// os.stat's st_mtime as CPython computes it (seconds + nanoseconds * 1e-9 in double)
+double mtime_of(const struct stat& st) {
+#ifdef __APPLE__
+    return double(st.st_mtimespec.tv_sec) + double(st.st_mtimespec.tv_nsec) * 1e-9;
+#else
+    return double(st.st_mtim.tv_sec) + double(st.st_mtim.tv_nsec) * 1e-9;
+#endif
+}
+std::optional<double> mtime(const std::string& p) {
+    struct stat st;
+    if (!stat_ok(p, st)) return std::nullopt;
+    return mtime_of(st);
+}
+
+// The entries of a folder in the order the file system lists them (os.scandir), without '.' and '..'.
+std::vector<std::string> list_dir(const std::string& d) {
+    std::vector<std::string> out;
+    DIR* dir = ::opendir(d.c_str());
+    if (!dir) return out;
+    while (const dirent* e = ::readdir(dir)) {
+        const std::string n = e->d_name;
+        if (n != "." && n != "..") out.push_back(n);
+    }
+    ::closedir(dir);
+    return out;
+}
+
+std::optional<std::string> read_bytes(const std::string& p, int64_t offset = 0, int64_t count = -1) {
+    std::ifstream f(p, std::ios::binary);
+    if (!f) return std::nullopt;
+    if (offset > 0) f.seekg(offset);
+    std::string out;
+    if (count < 0) {
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        out = ss.str();
+    } else {
+        out.resize(size_t(count));
+        f.read(out.data(), count);
+        out.resize(size_t(f.gcount()));
+    }
+    if (f.bad()) return std::nullopt;
+    return out;
+}
+
+// Python's `json.loads(Path(p).read_text())`: nullopt when unreadable, not UTF-8 or not JSON (NaN and Infinity read).
+std::optional<json::value> load_json(const std::string& p) {
+    const auto b = read_bytes(p);
+    if (!b) return std::nullopt;
+    boost::system::error_code ec;
+    json::value v = parse_json(*b, ec);
+    if (ec) return std::nullopt;
+    return v;
+}
+
+bool truthy(const json::value* v) {
+    if (!v || v->is_null()) return false;
+    if (v->is_bool()) return v->as_bool();
+    if (v->is_int64()) return v->as_int64() != 0;
+    if (v->is_uint64()) return v->as_uint64() != 0;
+    if (v->is_double()) return v->as_double() != 0.0;
+    if (v->is_string()) return !v->as_string().empty();
+    if (v->is_array()) return !v->as_array().empty();
+    return !v->as_object().empty();
+}
+
+// datetime.fromtimestamp(t) to the microsecond, as an integer (ROUND_HALF_EVEN on the fraction)
+int64_t micro_key(double t) {
+    double ip = 0;
+    double frac = std::modf(t, &ip);
+    double us = std::nearbyint(frac * 1e6);
+    int64_t sec = int64_t(ip);
+    if (us >= 1e6) { us -= 1e6; sec += 1; }
+    if (us < 0) { us += 1e6; sec -= 1; }
+    return sec * 1000000 + int64_t(us);
+}
+
+}  // namespace
+
+std::string local_time_text(double t, const char* fmt) {
+    const int64_t k = micro_key(t);
+    time_t s = time_t(k >= 0 ? k / 1000000 : -((-k + 999999) / 1000000));
+    struct tm tm {};
+    localtime_r(&s, &tm);
+    char buf[64];
+    std::strftime(buf, sizeof buf, fmt, &tm);
+    return buf;
+}
+
+std::optional<std::pair<int, std::string>> capture(const std::vector<std::string>& argv, double timeout) {
+    try {
+        ChildSpec spec;
+        spec.argv = argv;
+        spec.search_path = true;
+        spec.pipe_stdout = true;
+        spec.stderr_devnull = true;
+        Child c(spec);
+        std::string out;
+        const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout);
+        char b[8192];
+        for (;;) {
+            const auto left =
+                std::chrono::duration_cast<std::chrono::milliseconds>(end - std::chrono::steady_clock::now()).count();
+            if (left <= 0) {
+                c.signal(SIGKILL);
+                c.wait();
+                return std::nullopt;
+            }
+            struct pollfd pf {c.out_fd(), POLLIN, 0};
+            const int r = ::poll(&pf, 1, int(left));
+            if (r < 0 && errno == EINTR) continue;
+            if (r == 0) continue;
+            const ssize_t k = ::read(c.out_fd(), b, sizeof b);
+            if (k > 0) out.append(b, size_t(k));
+            else if (k == 0 || errno != EINTR) break;
+        }
+        c.close_out();
+        return std::make_pair(c.wait(), out);
+    } catch (const Interrupted&) {
+        throw;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+bool is_run_file(const std::string& name) {
+    if (name.find(kProgressSuffix) != std::string::npos || name.find(kLockSuffix) != std::string::npos ||
+        name.find(kCheckpointSuffix) != std::string::npos || ends_with(name, ".part.tmp"))
+        return true;
+    size_t k = name.size();   // '\.part\.\d+$'
+    while (k > 0 && is_digit(name[k - 1])) k--;
+    return k < name.size() && k >= 6 && name.compare(k - 6, 6, ".part.") == 0;
+}
+
+std::string log_prefix(const std::string& name) {
+    for (const char* sfx : kLogSuffixes)
+        if (ends_with(name, sfx)) return name.substr(0, name.size() - std::strlen(sfx));
+    return name;
+}
+
+// ===================================================================================================== durations
+std::optional<double> parse_duration(std::string_view t) {
+    double total = 0;
+    bool found = false;
+    size_t i = 0;
+    while (i < t.size()) {
+        if (!(is_digit(t[i]) || t[i] == '.')) {
+            i++;
+            continue;
+        }
+        size_t j = i;
+        while (j < t.size() && (is_digit(t[j]) || t[j] == '.')) j++;
+        size_t k = j;
+        while (k < t.size() && py_space(t[k])) k++;
+        if (k < t.size() && (t[k] == 'h' || t[k] == 'm' || t[k] == 's')) {
+            const auto v = float_text_(t.substr(i, j - i));
+            if (!v) return std::nullopt;   // Python raises here ('1.2.3')
+            total += *v * (t[k] == 'h' ? 3600 : t[k] == 'm' ? 60 : 1);
+            found = true;
+            i = k + 1;
+        } else {
+            i = j;
+        }
+    }
+    return found ? std::optional<double>(total) : std::nullopt;
+}
+
+std::string format_duration(std::optional<double> sec) {
+    if (!sec) return "\xE2\x80\x94";
+    const auto n = int64_t(std::nearbyint(*sec));
+    auto fdiv = [](int64_t a, int64_t b) { return a / b - ((a % b != 0) && ((a < 0) != (b < 0))); };
+    auto fmod_ = [&](int64_t a, int64_t b) { return a - fdiv(a, b) * b; };
+    const int64_t h = fdiv(n, 3600), m = fdiv(fmod_(n, 3600), 60), s = fmod_(n, 60);
+    char buf[64];
+    if (h) std::snprintf(buf, sizeof buf, "%lldh %02lldm", (long long)h, (long long)m);
+    else if (m) std::snprintf(buf, sizeof buf, "%lldm %02llds", (long long)m, (long long)s);
+    else std::snprintf(buf, sizeof buf, "%llds", (long long)s);
+    return buf;
+}
+
+// ===================================================================================================== processes
+std::optional<bool> pid_alive(const json::value& v) {
+    const auto pid = py_int(v);
+    if (!pid || *pid <= 0 || *pid > INT_MAX) return std::nullopt;
+    if (::kill(pid_t(*pid), 0) == 0) return true;
+    if (errno == ESRCH) return false;
+    if (errno == EPERM) return true;
+    return std::nullopt;
+}
+
+std::optional<bool> dtfe_pid_alive(const json::value& v) {
+    const auto alive = pid_alive(v);
+    if (!alive || !*alive) return alive;
+    const auto pr = capture({"ps", "-p", std::to_string(*py_int(v)), "-o", "comm="}, 5.0);
+    if (!pr) return alive;
+    std::string comm = py_strip(pr->second);
+    if (pr->first != 0 || comm.empty()) return false;
+    while (!comm.empty() && comm.back() == '/') comm.pop_back();
+    const std::string name = basename_of(comm);
+    return name == "DTFE" || name == "PS-DTFE" || starts_with(name, "DTFE-") || starts_with(name, "PS-DTFE-");
+}
+
+std::optional<json::object> read_progress(const std::string& path) {
+    auto v = load_json(path);
+    if (!v || !v->is_object()) return std::nullopt;
+    json::object d = v->as_object();
+    const json::value* pid = d.if_contains("pid");
+    const auto alive = dtfe_pid_alive(pid ? *pid : json::value(nullptr));
+    d["state"] = alive ? (*alive ? "running" : "died") : "unknown";
+    return d;
+}
+
+namespace {
+
+std::string fmt_fixed(double v, int digits) {
+    if (std::isnan(v)) return "nan";
+    char buf[64];
+    std::snprintf(buf, sizeof buf, "%.*f", digits, v);
+    return buf;
+}
+
+// str(value) as Python writes a JSON value it read
+std::string py_str(const json::value& v) {
+    if (v.is_string()) return std::string(v.as_string());
+    if (v.is_bool()) return v.as_bool() ? "True" : "False";
+    if (v.is_null()) return "None";
+    if (v.is_int64()) return std::to_string(v.as_int64());
+    if (v.is_uint64()) return std::to_string(v.as_uint64());
+    if (v.is_double()) {
+        const double d = v.as_double();
+        if (std::isnan(d)) return "nan";
+        if (std::isinf(d)) return d > 0 ? "inf" : "-inf";
+        return py_float_repr(d);
+    }
+    return py_json_dumps(v);
+}
+
+}  // namespace
+
+std::string retries_text(int64_t total, const json::value* by_cause) {
+    if (!total) return "";
+    std::vector<std::string> causes;
+    if (by_cause && by_cause->is_object()) {
+        const auto& o = by_cause->as_object();
+        for (const char* c : kGpuRetryCauses) {
+            const json::value* x = o.if_contains(c);
+            if (!truthy(x)) continue;
+            const auto n = py_int(*x);
+            if (n && *n) causes.push_back(std::string(c) + " " + std::to_string(*n));
+        }
+    }
+    std::string out = std::to_string(total) + " GPU retries";
+    if (!causes.empty()) {
+        out += " (";
+        for (size_t k = 0; k < causes.size(); k++) out += (k ? ", " : "") + causes[k];
+        out += ")";
+    }
+    return out;
+}
+
+std::string progress_text(const json::object* d) {
+    if (!d || d->empty()) return "";
+    std::vector<std::string> bits;
+    auto get = [&](const char* k) -> const json::value* { return d->if_contains(k); };
+    const json::value* ph = get("phase");
+    const std::string phase = truthy(ph) ? py_strip(py_str(*ph)) : "";
+    std::string frac;
+    const json::value* done = get("done");
+    const json::value* total = get("total");
+    if (done && total) {
+        const auto di = py_int(*done), ti = py_int(*total);
+        if (di && ti) {
+            frac = std::to_string(*di) + "/" + std::to_string(*ti);
+            const auto df = py_float(*done), tf = py_float(*total);
+            if (df && tf && *tf > 0) frac += " (" + fmt_fixed(100.0 * *df / *tf, 0) + "%)";
+        }
+    }
+    std::string head = phase;
+    if (!frac.empty()) head += (head.empty() ? "" : " ") + frac;
+    if (!head.empty()) bits.push_back(head);
+    const json::value* st = get("state");
+    if (st && st->is_string() && st->as_string() == "died") {
+        bits.push_back("died (its process is gone)");
+    } else {
+        for (const auto& [key, label] : {std::pair{"eta_s", "ETA"}, std::pair{"elapsed_s", "elapsed"}}) {
+            const json::value* x = get(key);
+            const auto v = x ? py_float(*x) : std::nullopt;
+            if (!v) continue;
+            if (*v >= 0 && std::isfinite(*v)) {
+                bits.push_back(std::string(label) + " " + format_duration(*v));
+                break;
+            }
+        }
+        if (const json::value* r = get("rss_gb")) {
+            if (const auto v = py_float(*r)) bits.push_back(fmt_fixed(*v, 1) + " GB");
+        }
+        const json::value* g = get("gpu_retries");
+        if (truthy(g)) {
+            const auto n = py_int(*g);
+            if (n && *n) bits.push_back(retries_text(*n, get("gpu_retries_by_cause")));
+        }
+    }
+    std::string out;
+    for (size_t k = 0; k < bits.size(); k++) out += (k ? ", " : "") + bits[k];
+    return out;
+}
+
+// ===================================================================================================== header lines
+namespace {
+
+size_t skip_ws(std::string_view t, size_t i, size_t end) {
+    while (i < end && py_space(t[i])) i++;
+    return i;
+}
+
+bool at(std::string_view t, size_t i, size_t end, std::string_view lit) {
+    return i + lit.size() <= end && t.compare(i, lit.size(), lit) == 0;
+}
+
+bool word_char(std::string_view t, size_t i) {
+    const auto u = static_cast<unsigned char>(t[i]);
+    return std::isalnum(u) || u == '_' || u >= 0x80;
+}
+
+// The next line start at or after i (a line starts at 0 and after each '\n'), < end; npos when none.
+size_t line_start_from(std::string_view t, size_t i, size_t end) {
+    if (i == 0) return 0 < end ? 0 : std::string_view::npos;
+    if (i <= end && i > 0 && t[i - 1] == '\n') return i < end ? i : std::string_view::npos;
+    const size_t k = t.find('\n', i);
+    if (k == std::string_view::npos || k + 1 >= end) return std::string_view::npos;
+    return k + 1;
+}
+
+// `^\s*LABEL\s+:\s+` (ws in the sense of Python's \s; the \s* and \s+ may cross line ends, as re's do): where the value
+// after it starts, or npos. 'labels' are alternatives.
+size_t label_colon(std::string_view t, size_t p, size_t end, std::initializer_list<std::string_view> labels,
+                    bool ws_before_colon_optional = false, bool ws_after_colon_optional = false) {
+    const size_t q = skip_ws(t, p, end);
+    for (auto lab : labels) {
+        if (!at(t, q, end, lab)) continue;
+        const size_t r = q + lab.size();
+        const size_t r2 = skip_ws(t, r, end);
+        if (r2 == r && !ws_before_colon_optional) return std::string_view::npos;
+        if (r2 >= end || t[r2] != ':') return std::string_view::npos;
+        const size_t r3 = skip_ws(t, r2 + 1, end);
+        if (r3 == r2 + 1 && !ws_after_colon_optional) return std::string_view::npos;
+        return r3;
+    }
+    return std::string_view::npos;
+}
+
+// The first line start in [pos, end) for which f(p) gives a value (not npos), and that value.
+template <class F>
+std::pair<size_t, size_t> first_line(std::string_view t, size_t pos, size_t end, F f) {
+    for (size_t p = line_start_from(t, pos, end); p != std::string_view::npos; p = line_start_from(t, p + 1, end)) {
+        const size_t v = f(p);
+        if (v != std::string_view::npos) return {p, v};
+    }
+    return {std::string_view::npos, std::string_view::npos};
+}
+
+size_t eol(std::string_view t, size_t i, size_t end) {
+    const size_t k = t.find('\n', i);
+    return (k == std::string_view::npos || k > end) ? end : k;
+}
+
+size_t digits_end(std::string_view t, size_t i, size_t end) {
+    while (i < end && is_digit(t[i])) i++;
+    return i;
+}
+
+int64_t to_int(std::string_view s) {
+    int64_t v = 0;
+    for (char c : s) v = v * 10 + (c - '0');
+    return v;
+}
+
+}  // namespace
+
+std::string read_device(std::string_view t, size_t pos, size_t endpos) {
+    const size_t end = std::min(endpos, t.size());
+    std::string val;
+    bool any = false;
+    size_t p = line_start_from(t, pos, end);
+    while (p != std::string_view::npos) {
+        const size_t v = label_colon(t, p, end, {"'_a' interpolation", "PS deposit"});
+        if (v != std::string_view::npos) {
+            const size_t e = eol(t, v, end);
+            val = py_strip(t.substr(v, e - v));
+            any = true;
+            p = line_start_from(t, e, end);
+            if (p != std::string_view::npos && p <= e) p = line_start_from(t, e + 1, end);
+            continue;
+        }
+        p = line_start_from(t, p + 1, end);
+    }
+    if (!any) return "";
+    if (starts_with(val, "CPU")) return "cpu";
+    return val.find(" GPU") != std::string::npos ? "gpu" : "";
+}
+
+// ===================================================================================================== records
+bool RunRecord::older() const { return !command.empty() && header_run_mode.empty(); }
+
+bool RunRecord::has(const std::string& flag) const {
+    for (const auto& w : py_split(command))
+        if (w == flag) return true;
+    return false;
+}
+
+bool RunRecord::exact() const { return header_average.empty() ? has("--exact") : header_average == "exact"; }
+bool RunRecord::face_gradient() const {
+    return header_gradient.empty() ? has("--face-gradient") : header_gradient == "face";
+}
+bool RunRecord::volume_weighted() const {
+    return header_moments.empty() ? has("--ps-volume-weighted") : header_moments == "volume";
+}
+std::string RunRecord::estimator() const {
+    return starts_with(binary, "PS-DTFE") ? "ps" : starts_with(binary, "DTFE") ? "dtfe" : "";
+}
+std::string RunRecord::precision() const { return ends_with(binary, "-double") ? "double" : "single"; }
+int RunRecord::dim() const { return binary.find("-2d") != std::string::npos ? 2 : 3; }
+
+namespace {
+
+// The first `<lit>(\d+)` in s ('lit' ends in a space): the number, or nullopt.
+std::optional<int64_t> num_after(std::string_view s, std::string_view lit) {
+    for (size_t k = s.find(lit); k != std::string_view::npos; k = s.find(lit, k + 1)) {
+        const size_t a = k + lit.size(), b = digits_end(s, a, s.size());
+        if (b > a) return to_int(s.substr(a, b - a));
+    }
+    return std::nullopt;
+}
+
+// `--partition (\d+) (\d+)(?: (\d+))?`
+std::vector<int64_t> partition_groups(std::string_view s) {
+    const std::string_view lit = "--partition ";
+    for (size_t k = s.find(lit); k != std::string_view::npos; k = s.find(lit, k + 1)) {
+        size_t a = k + lit.size(), b = digits_end(s, a, s.size());
+        if (b == a) continue;
+        std::vector<int64_t> g{to_int(s.substr(a, b - a))};
+        if (b >= s.size() || s[b] != ' ') continue;
+        const size_t c = b + 1, d = digits_end(s, c, s.size());
+        if (d == c) continue;
+        g.push_back(to_int(s.substr(c, d - c)));
+        if (d < s.size() && s[d] == ' ') {
+            const size_t e = digits_end(s, d + 1, s.size());
+            if (e > d + 1) g.push_back(to_int(s.substr(d + 1, e - d - 1)));
+        }
+        return g;
+    }
+    return {};
+}
+
+// `(?:^|\s)<opt>` followed by sep: the positions after it
+std::vector<size_t> option_at(std::string_view s, std::string_view opt) {
+    std::vector<size_t> out;
+    for (size_t k = s.find(opt); k != std::string_view::npos; k = s.find(opt, k + 1))
+        if (k == 0 || py_space(s[k - 1])) out.push_back(k + opt.size());
+    return out;
+}
+
+}  // namespace
+
+std::optional<int64_t> RunRecord::grid() const { return num_after(command, "--grid "); }
+int64_t RunRecord::partitions() const {
+    const auto g = partition_groups(command);
+    if (g.empty()) return 1;
+    int64_t p = 1;
+    for (auto v : g) p *= v;
+    return p;
+}
+int64_t RunRecord::partition() const {
+    const auto g = partition_groups(command);
+    return g.empty() ? 0 : g[0];
+}
+int64_t RunRecord::max_concurrent() const { return num_after(command, "--max-concurrent ").value_or(0); }
+std::optional<int64_t> RunRecord::nsub() const {
+    const auto n = num_after(command, "--subsamples ");
+    return n ? n : header_nsub;
+}
+bool RunRecord::gpu() const { return header_device.empty() ? has("--gpu") : header_device == "gpu"; }
+bool RunRecord::sliced() const { return has("--sample-points"); }
+
+std::vector<std::string> RunRecord::fields() const {   // `--field ((?:(?!--)\S+\s*)+)`
+    const std::string_view s = command, lit = "--field ";
+    for (size_t k = s.find(lit); k != std::string_view::npos; k = s.find(lit, k + 1)) {
+        size_t i = k + lit.size(), reps = 0;
+        while (i < s.size() && !at(s, i, s.size(), "--") && !py_space(s[i])) {
+            while (i < s.size() && !py_space(s[i])) i++;
+            while (i < s.size() && py_space(s[i])) i++;
+            reps++;
+        }
+        if (reps) return py_split(s.substr(k + lit.size(), i - k - lit.size()));
+    }
+    return {};
+}
+
+std::string RunRecord::merge() const {   // `(?:^|\s)--ps-merge[ =](\S+)`
+    const std::string_view s = command;
+    for (size_t a : option_at(s, "--ps-merge")) {
+        if (a >= s.size() || (s[a] != ' ' && s[a] != '=')) continue;
+        size_t b = a + 1;
+        while (b < s.size() && !py_space(s[b])) b++;
+        if (b > a + 1) return std::string(s.substr(a + 1, b - a - 1));
+    }
+    return "";
+}
+
+std::string RunRecord::run_mode() const { return header_run_mode.empty() ? "performance" : header_run_mode; }
+
+std::string RunRecord::options_text() const {
+    if (command.empty()) return "";
+    if (older()) return "older version";
+    std::vector<std::string> bits;
+    const std::string est = estimator();
+    if (est == "ps" || est == "dtfe") bits.push_back(exact() ? "Exact" : "Fast");
+    if (est == "ps") {
+        const auto n = nsub();
+        if (!exact() && n && *n) bits.push_back(std::to_string(*n) + " sample" + (*n != 1 ? "s" : "") + " per cell axis");
+        if (face_gradient()) bits.push_back("face gradient");
+        if (has("--ps-vertex-mass")) bits.push_back("vertex mass");
+        if (volume_weighted()) bits.push_back("volume-weighted");
+        if (has("--ps-caustics")) bits.push_back("caustics");
+        const std::string m = merge();
+        if (m == "index-order") bits.push_back("ordered merge");
+        else if (m == "completion-order") bits.push_back("completion-order merge");
+    }
+    if (gpu()) bits.push_back("GPU");
+    if (precision() == "double") bits.push_back("double");
+    if (partitions() > 1) bits.push_back(std::to_string(partition()) + (dim() == 2 ? "\xC2\xB2" : "\xC2\xB3") + " partitions");
+    if (dim() == 2) bits.push_back("2D");
+    if (sliced()) bits.push_back("slice");
+    std::string out;
+    for (size_t k = 0; k < bits.size(); k++) out += (k ? ", " : "") + bits[k];
+    return out;
+}
+
+json::object RunRecord::settings() const {
+    json::object d;
+    if (command.empty() || older()) return d;
+    const std::string est = estimator();
+    d["estimator"] = est.empty() ? "ps" : est;
+    d["gpu"] = gpu();
+    d["precision"] = precision();
+    if (const auto g = grid(); g && *g) d["grid"] = *g;
+    if (est == "ps") {
+        d["quality"] = exact() ? "exact" : "fast";
+        d["face_gradient"] = !has("--per-tet-gradient");
+        d["vertex_mass"] = has("--ps-vertex-mass");
+        d["volume_weighted"] = volume_weighted();
+        d["caustics"] = has("--ps-caustics");
+        d["caustic_cusps"] = has("--ps-caustic-cusps");
+        d["parallel_triangulation"] = has("--parallel-triangulation");
+        d["ordered_merge"] = merge() != "completion-order";
+        d["output_prefix"] = prefix.empty() ? "ps_output" : prefix;
+        const std::string_view s = command;   // `(?:^|\s)--ps-alpha-shape\s+([0-9.]+)`
+        for (size_t a : option_at(s, "--ps-alpha-shape")) {
+            const size_t b = skip_ws(s, a, s.size());
+            if (b == a) continue;
+            size_t e = b;
+            while (e < s.size() && (is_digit(s[e]) || s[e] == '.')) e++;
+            if (e == b) continue;
+            if (const auto v = float_text_(s.substr(b, e - b))) d["alpha_shape"] = *v;
+            break;
+        }
+        if (const auto n = nsub(); n && *n) d["nsub"] = *n;
+        const auto f = fields();
+        if (!f.empty()) {
+            json::array a;
+            for (const auto& x : f) a.emplace_back(x);
+            d["fields"] = std::move(a);
+        }
+    } else if (est == "dtfe") {
+        d["quality"] = exact() ? "exact" : "fast";
+    }
+    return d;
+}
+
+std::string RunRecord::checkpoint_dir() const { return parent_of(path) + "/" + prefix + kCheckpointSuffix; }
+
+std::vector<std::string> RunRecord::log_files() const {
+    std::vector<std::string> out;
+    const std::string base = join(parent_of(path), prefix);
+    for (const char* sfx : kLogSuffixes)
+        if (is_file(base + sfx)) out.push_back(base + sfx);
+    return out;
+}
+
+int64_t RunRecord::size_bytes() const {
+    int64_t total = 0;
+    for (const auto& p : outputs) {
+        struct stat st;
+        if (stat_ok(p, st)) total += int64_t(st.st_size);
+    }
+    return total;
+}
+
+// ===================================================================================================== parsing
+namespace {
+
+// datetime.fromisoformat(ts.replace('Z', '+00:00')).astimezone().replace(tzinfo=None), as ISO 8601
+std::optional<std::string> build_time_of(const std::string& ts) {
+    std::string s = ts;
+    bool utc = false;
+    if (!s.empty() && s.back() == 'Z') utc = true, s.pop_back();
+    if (s.find('Z') != std::string::npos) return std::nullopt;
+    const auto tpos = s.find('T');
+    const std::string date = s.substr(0, tpos), time = tpos == std::string::npos ? "" : s.substr(tpos + 1);
+    if (tpos != std::string::npos && time.empty()) return std::nullopt;
+    auto num = [](const std::string& x, size_t a, size_t n, int& out) {
+        if (a + n > x.size()) return false;
+        out = 0;
+        for (size_t k = a; k < a + n; k++) {
+            if (!is_digit(x[k])) return false;
+            out = out * 10 + (x[k] - '0');
+        }
+        return true;
+    };
+    int Y = 0, M = 0, D = 0, h = 0, m = 0, sec = 0;
+    if (date.size() == 10 && date[4] == '-' && date[7] == '-') {
+        if (!num(date, 0, 4, Y) || !num(date, 5, 2, M) || !num(date, 8, 2, D)) return std::nullopt;
+    } else if (date.size() == 8) {
+        if (!num(date, 0, 4, Y) || !num(date, 4, 2, M) || !num(date, 6, 2, D)) return std::nullopt;
+    } else {
+        return std::nullopt;
+    }
+    if (!time.empty()) {
+        const bool colons = time.find(':') != std::string::npos;
+        if (colons) {
+            if (time.size() == 2) { if (!num(time, 0, 2, h)) return std::nullopt; }
+            else if (time.size() == 5 && time[2] == ':') { if (!num(time, 0, 2, h) || !num(time, 3, 2, m)) return std::nullopt; }
+            else if (time.size() == 8 && time[2] == ':' && time[5] == ':') {
+                if (!num(time, 0, 2, h) || !num(time, 3, 2, m) || !num(time, 6, 2, sec)) return std::nullopt;
+            } else return std::nullopt;
+        } else {
+            if (time.size() == 2) { if (!num(time, 0, 2, h)) return std::nullopt; }
+            else if (time.size() == 4) { if (!num(time, 0, 2, h) || !num(time, 2, 2, m)) return std::nullopt; }
+            else if (time.size() == 6) { if (!num(time, 0, 2, h) || !num(time, 2, 2, m) || !num(time, 4, 2, sec)) return std::nullopt; }
+            else return std::nullopt;
+        }
+    }
+    static const int mdays[] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+    const bool leap = (Y % 4 == 0 && Y % 100 != 0) || Y % 400 == 0;
+    if (Y < 1 || M < 1 || M > 12 || D < 1 || D > mdays[M - 1] + (M == 2 && leap) || h > 23 || m > 59 || sec > 59)
+        return std::nullopt;
+    struct tm tm {};
+    tm.tm_year = Y - 1900, tm.tm_mon = M - 1, tm.tm_mday = D, tm.tm_hour = h, tm.tm_min = m, tm.tm_sec = sec;
+    char buf[32];
+    if (utc) {
+        const time_t t = timegm(&tm);
+        struct tm lt {};
+        localtime_r(&t, &lt);
+        std::strftime(buf, sizeof buf, "%Y-%m-%dT%H:%M:%S", &lt);
+    } else {
+        std::snprintf(buf, sizeof buf, "%04d-%02d-%02dT%02d:%02d:%02d", Y, M, D, h, m, sec);
+    }
+    return std::string(buf);
+}
+
+// the text-derived fields of a log (results.py _parse_text); 'name' decides 'ok'
+void parse_text(RunRecord& rec, std::string_view t) {
+    const size_t n = t.size(), npos = std::string_view::npos;
+    // ^Build: (\S+) (\S+) \(built ([0-9T:\-]+Z?)\)
+    first_line(t, 0, n, [&](size_t p) -> size_t {
+        if (!at(t, p, n, "Build: ")) return npos;
+        size_t a = p + 7, b = a;
+        while (b < n && !py_space(t[b])) b++;
+        if (b == a || b >= n || t[b] != ' ') return npos;
+        size_t c = b + 1, d = c;
+        while (d < n && !py_space(t[d])) d++;
+        if (d == c || !at(t, d, n, " (built ")) return npos;
+        size_t e = d + 8, f = e;
+        while (f < n && (is_digit(t[f]) || t[f] == 'T' || t[f] == ':' || t[f] == '-')) f++;
+        if (f == e) return npos;
+        size_t g = f;
+        if (g < n && t[g] == 'Z') g++;
+        if (g >= n || t[g] != ')') return npos;
+        rec.binary = std::string(t.substr(a, b - a));
+        rec.build_rev = std::string(t.substr(c, d - c));
+        rec.build_time = build_time_of(std::string(t.substr(e, g - e)));
+        return g;
+    });
+    // ^RUNNING: (.*)$ and the header of that command, up to the next one
+    const auto running = [&](size_t from) {
+        return first_line(t, from, n, [&](size_t p) -> size_t { return at(t, p, n, "RUNNING: ") ? p : npos; }).first;
+    };
+    const size_t r = running(0);
+    if (r != npos) {
+        const size_t e = eol(t, r, n);
+        rec.command = py_strip(t.substr(r + 9, e - r - 9));
+        const auto words = py_split(rec.command);
+        const std::string exe = words.empty() ? "" : words[0];
+        if (rec.binary.empty()) {
+            for (const char* name : {"PS-DTFE-2d-double", "DTFE-2d-double", "PS-DTFE-2d", "DTFE-2d", "PS-DTFE-double",
+                                     "DTFE-double", "PS-DTFE", "DTFE"})
+                if (ends_with(exe, name)) {
+                    rec.binary = name;
+                    break;
+                }
+        }
+        const size_t nx = running(e);
+        const size_t hend = nx == npos ? n : nx;
+        // volume averaging / grid deposit : EXACT ... | SAMPLED\b
+        first_line(t, e, hend, [&](size_t p) -> size_t {
+            const size_t v = label_colon(t, p, hend, {"volume averaging", "grid deposit"});
+            if (v == npos) return npos;
+            if (at(t, v, hend, "EXACT cell-tetrahedron integration") ||
+                at(t, v, hend, "EXACT tetrahedron-cell intersection moments")) {
+                rec.header_average = "exact";
+                return v;
+            }
+            if (at(t, v, hend, "SAMPLED") && (v + 7 >= hend || !word_char(t, v + 7))) {
+                rec.header_average = "sampled";
+                return v;
+            }
+            return npos;
+        });
+        first_line(t, e, hend, [&](size_t p) -> size_t {
+            const size_t v = label_colon(t, p, hend, {"velocity gradient"});
+            if (v == npos) return npos;
+            rec.header_gradient = at(t, v, hend, "from EXACT FACE") ? "face" : "per-tet";
+            return v;
+        });
+        first_line(t, e, hend, [&](size_t p) -> size_t {
+            const size_t v = label_colon(t, p, hend, {"avg sub-samples (nSub)"}, true, true);
+            if (v == npos) return npos;
+            const size_t d = digits_end(t, v, hend);
+            if (d == v) return npos;
+            rec.header_nsub = to_int(t.substr(v, d - v));
+            return v;
+        });
+        first_line(t, e, hend, [&](size_t p) -> size_t {
+            const size_t v = label_colon(t, p, hend, {"velocity moments"});
+            if (v == npos) return npos;
+            rec.header_moments = at(t, v, hend, "volume-weighted") ? "volume" : "other";
+            return v;
+        });
+        rec.header_device = read_device(t, e, hend);
+        first_line(t, e, hend, [&](size_t p) -> size_t {
+            const size_t v = label_colon(t, p, hend, {"run mode"});
+            if (v == npos) return npos;
+            for (const char* mode : {"gentle", "balanced", "performance"}) {
+                const size_t l = std::strlen(mode);
+                if (at(t, v, hend, mode) && (v + l >= hend || !word_char(t, v + l))) {
+                    rec.header_run_mode = mode;
+                    return v;
+                }
+            }
+            return npos;
+        });
+    }
+    // ^GPU deposit retries: (\d+) \(innocent (\d+), timeout (\d+), oom (\d+), other (\d+)\) -- the last one
+    for (size_t p = line_start_from(t, 0, n); p != npos; p = line_start_from(t, p + 1, n)) {
+        if (!at(t, p, n, "GPU deposit retries: ")) continue;
+        size_t i = p + 21;
+        std::vector<int64_t> v;
+        bool good = true;
+        for (const char* lit : {"", " (innocent ", ", timeout ", ", oom ", ", other "}) {
+            if (!at(t, i, n, lit)) { good = false; break; }
+            i += std::strlen(lit);
+            const size_t d = digits_end(t, i, n);
+            if (d == i) { good = false; break; }
+            v.push_back(to_int(t.substr(i, d - i)));
+            i = d;
+        }
+        if (!good || !at(t, i, n, ")")) continue;
+        rec.gpu_retries = v[0];
+        rec.gpu_retries_by_cause.clear();
+        for (int k = 0; k < 4; k++) rec.gpu_retries_by_cause.emplace_back(kGpuRetryCauses[k], v[size_t(k) + 1]);
+    }
+    // total wall time\s*:\s*((?:\d+h\s*)?(?:\d+m\s*)?(?:[\d.]+s)?)
+    rec.wall_seconds.reset();
+    for (size_t k = t.find("total wall time"); k != npos; k = t.find("total wall time", k + 1)) {
+        size_t i = skip_ws(t, k + 15, n);
+        if (i >= n || t[i] != ':') continue;
+        i = skip_ws(t, i + 1, n);
+        const size_t g0 = i;
+        for (char unit : {'h', 'm'}) {
+            const size_t d = digits_end(t, i, n);
+            if (d > i && d < n && t[d] == unit) i = skip_ws(t, d + 1, n);
+        }
+        size_t d = i;
+        while (d < n && (is_digit(t[d]) || t[d] == '.')) d++;
+        if (d > i && d < n && t[d] == 's') i = d + 1;
+        rec.wall_seconds = parse_duration(t.substr(g0, i - g0));
+        break;
+    }
+    // peak memory \(RSS\)\s*:\s*([\d.]+)\s*GB
+    bool rss = false;
+    rec.peak_rss_gb.reset();
+    for (size_t k = t.find("peak memory (RSS)"); k != npos; k = t.find("peak memory (RSS)", k + 1)) {
+        size_t i = skip_ws(t, k + 17, n);
+        if (i >= n || t[i] != ':') continue;
+        i = skip_ws(t, i + 1, n);
+        size_t d = i;
+        while (d < n && (is_digit(t[d]) || t[d] == '.')) d++;
+        if (d == i || !at(t, skip_ws(t, d, n), n, "GB")) continue;
+        rss = true;
+        rec.peak_rss_gb = float_text_(t.substr(i, d - i));
+        break;
+    }
+    // ^\s*(\d+)\s+peak memory footprint -- the last one
+    rec.footprint_gb.reset();
+    for (size_t p = line_start_from(t, 0, n); p != npos;) {
+        const size_t q = skip_ws(t, p, n), d = digits_end(t, q, n);
+        if (d > q) {
+            const size_t w = skip_ws(t, d, n);
+            if (w > d && at(t, w, n, "peak memory footprint")) {
+                rec.footprint_gb = double(to_int(t.substr(q, d - q))) / double(int64_t(1) << 30);
+                p = line_start_from(t, w + 21, n);
+                continue;
+            }
+        }
+        p = line_start_from(t, p + 1, n);
+    }
+    rec.ok = (rss || rec.wall_seconds.has_value()) && t.find("~~~ ERROR ~~~") == npos &&
+             ends_with(basename_of(rec.path), ".runlog");
+}
+
+struct CachedFields {
+    int64_t size = -1, mtime_ns = 0;
+    RunRecord fields;
+};
+std::mutex g_cache_mu;
+std::unordered_map<std::string, CachedFields> g_log_cache;
+std::unordered_map<std::string, std::tuple<int64_t, int64_t, bool>> g_older_cache;
+
+int64_t mtime_ns_of(const struct stat& st) {
+#ifdef __APPLE__
+    return int64_t(st.st_mtimespec.tv_sec) * 1000000000 + st.st_mtimespec.tv_nsec;
+#else
+    return int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
+#endif
+}
+
+void copy_text_fields(RunRecord& to, const RunRecord& from) {
+    to.binary = from.binary, to.build_rev = from.build_rev, to.build_time = from.build_time;
+    to.command = from.command, to.header_average = from.header_average, to.header_gradient = from.header_gradient;
+    to.header_nsub = from.header_nsub, to.header_moments = from.header_moments, to.header_device = from.header_device;
+    to.header_run_mode = from.header_run_mode, to.gpu_retries = from.gpu_retries;
+    to.gpu_retries_by_cause = from.gpu_retries_by_cause, to.wall_seconds = from.wall_seconds;
+    to.peak_rss_gb = from.peak_rss_gb, to.footprint_gb = from.footprint_gb, to.ok = from.ok;
+}
+
+std::string pathlib_suffix(const std::string& name) {
+    const auto i = name.rfind('.');
+    if (i == std::string::npos || i == 0 || i == name.size() - 1) return "";
+    return name.substr(i);
+}
+
+}  // namespace
+
+std::vector<std::string> run_inputs(const RunRecord& rec) {
+    std::vector<std::string> words;
+    if (auto w = shlex_split(rec.command)) words = std::move(*w);
+    else words = py_split(rec.command);
+    // `--(?:sample-points|ps-lagrangian-input|scalar-file)\s+(.+?)(?=\s--|$)`: the unquoted path up to the next ' --'
+    const std::string_view s = rec.command;
+    size_t i = 0;
+    while (i < s.size()) {
+        size_t best = std::string_view::npos, blen = 0;
+        for (std::string_view opt : {"--sample-points", "--ps-lagrangian-input", "--scalar-file"}) {
+            const size_t k = s.find(opt, i);
+            if (k < best) best = k, blen = opt.size();
+        }
+        if (best == std::string_view::npos) break;
+        const size_t a = best + blen, b = skip_ws(s, a, s.size());
+        if (b == a) { i = best + 1; continue; }
+        size_t start = b;
+        if (b >= s.size()) start = b - 1;        // the last blank is the value then (re backtracks into \s+)
+        size_t e = start + 1;
+        while (e < s.size() && !(py_space(s[e]) && at(s, e + 1, s.size(), "--"))) e++;
+        words.push_back(py_strip(s.substr(start, e - start)));
+        i = e;
+    }
+    const std::string dir = parent_of(rec.path);
+    if (auto sd = load_json(join(dir, rec.prefix) + ".gui.json"); sd && sd->is_object()) {
+        for (const char* key : {"input_file", "sample_points", "lagrangian_file"}) {
+            const json::value* v = sd->as_object().if_contains(key);
+            if (truthy(v)) words.push_back(py_str(*v));
+        }
+    }
+    std::set<std::string> found;
+    for (const auto& w : words) {
+        std::string f = py_path(expand_user(py_path(w)));
+        if (f.empty() || f[0] != '/') f = join(dir, f);
+        if (is_file(f)) found.insert(canonical_path(f));
+    }
+    return {found.begin(), found.end()};
+}
+
+RunRecord parse_runlog(const std::string& path_in, const std::string& sim, std::optional<int64_t> snap) {
+    RunRecord rec;
+    rec.path = py_path(path_in);
+    rec.sim = sim;
+    rec.snap = snap;
+    rec.prefix = log_prefix(basename_of(rec.path));
+    struct stat st;
+    if (!stat_ok(rec.path, st)) return rec;
+    rec.finished = mtime_of(st);
+    const int64_t size = int64_t(st.st_size), mns = mtime_ns_of(st);
+    bool hit = false;
+    {
+        std::lock_guard<std::mutex> lk(g_cache_mu);
+        const auto it = g_log_cache.find(rec.path);
+        if (it != g_log_cache.end() && it->second.size == size && it->second.mtime_ns == mns) {
+            copy_text_fields(rec, it->second.fields);
+            hit = true;
+        }
+    }
+    if (!hit) {
+        const auto bytes = read_bytes(rec.path);
+        if (!bytes) return rec;
+        parse_text(rec, universal_newlines(utf8_replace(*bytes)));
+        std::lock_guard<std::mutex> lk(g_cache_mu);
+        auto& c = g_log_cache[rec.path];
+        c.size = size, c.mtime_ns = mns;
+        copy_text_fields(c.fields, rec);
+    }
+    const auto inputs_v = run_inputs(rec);
+    const std::set<std::string> inputs(inputs_v.begin(), inputs_v.end());
+    const std::string dir = parent_of(rec.path), log = rec.prefix + ".runlog", head = rec.prefix + ".";
+    for (const auto& name : list_dir(dir)) {
+        if (!starts_with(name, head)) continue;
+        const std::string p = join(dir, name), sfx = pathlib_suffix(name);
+        if (!is_file(p) || sfx == ".runlog" || sfx == ".json" || starts_with(name, log) || is_run_file(name)) continue;
+        const std::string low = lower_ascii(sfx);
+        if (low == ".hdf5" || low == ".h5" || low == ".hdf") continue;
+        if (inputs.count(canonical_path(p))) continue;
+        rec.outputs.push_back(p);
+    }
+    std::sort(rec.outputs.begin(), rec.outputs.end());
+    return rec;
+}
+
+bool older_log(const std::string& path, size_t nbytes) {
+    struct stat st;
+    if (!stat_ok(path, st)) return false;
+    const int64_t size = int64_t(st.st_size), mns = mtime_ns_of(st);
+    {
+        std::lock_guard<std::mutex> lk(g_cache_mu);
+        const auto it = g_older_cache.find(path);
+        if (it != g_older_cache.end() && std::get<0>(it->second) == size && std::get<1>(it->second) == mns)
+            return std::get<2>(it->second);
+    }
+    const auto b = read_bytes(path, 0, int64_t(nbytes));
+    if (!b) return false;
+    const std::string t = utf8_replace(*b);
+    bool found = false;
+    first_line(t, 0, t.size(), [&](size_t p) -> size_t {
+        const size_t v = label_colon(t, p, t.size(), {"run mode"});
+        if (v == std::string::npos) return v;
+        for (const char* mode : {"gentle", "balanced", "performance"}) {
+            const size_t l = std::strlen(mode);
+            if (at(t, v, t.size(), mode) && (v + l >= t.size() || !word_char(t, v + l))) {
+                found = true;
+                return v;
+            }
+        }
+        return std::string::npos;
+    });
+    std::lock_guard<std::mutex> lk(g_cache_mu);
+    g_older_cache[path] = {size, mns, !found};
+    return !found;
+}
+
+std::optional<json::object> custom_settings(const RunRecord& rec) {
+    if (!rec.sim.empty()) return std::nullopt;
+    auto v = load_json(join(parent_of(rec.path), rec.prefix) + ".gui.json");
+    if (!v || !v->is_object() || !truthy(v->as_object().if_contains("input_file"))) return std::nullopt;
+    return v->as_object();
+}
+
+bool void_candidate(const RunRecord& rec) {
+    if (rec.sim.empty() || !rec.snap || !rec.ok || rec.dim() != 3) return false;
+    const std::string est = rec.estimator();
+    if (est != "ps" && est != "dtfe") return false;
+    for (const auto& p : rec.outputs)
+        if (ends_with(p, ".a_den") || ends_with(p, ".den")) return true;
+    return false;
+}
+
+// ===================================================================================================== scanning
+namespace {
+
+std::string tail_of(const std::string& p, int64_t nbytes = 65536) {
+    struct stat st;
+    if (!stat_ok(p, st)) return "";
+    const int64_t off = std::max<int64_t>(0, int64_t(st.st_size) - nbytes);
+    const auto b = read_bytes(p, off, -1);
+    return b ? utf8_replace(*b) : "";
+}
+
+struct Group {
+    std::vector<std::pair<std::string, std::string>> logs;   // (suffix, path), in the order found
+    std::string sim;
+    std::optional<int64_t> snap;
+};
+
+std::optional<RunRecord> read_run(const Group& g) {
+    std::optional<std::string> record;
+    for (const auto& [sfx, p] : g.logs)
+        if (sfx == ".runlog") record = p;
+    const std::optional<double> t0 = record ? mtime(*record) : std::nullopt;
+    struct Att {
+        double t;
+        std::string sfx, p;
+    };
+    std::optional<Att> best;
+    for (const auto& [sfx, p] : g.logs) {
+        if (sfx == ".runlog") continue;
+        const auto t = mtime(p);
+        if (!t || (t0 && !(*t > *t0))) continue;
+        const Att a{*t, sfx, p};
+        if (!best || std::tie(a.t, a.sfx, a.p) > std::tie(best->t, best->sfx, best->p)) best = a;
+    }
+    if (!record && !best) return std::nullopt;
+    RunRecord rec = parse_runlog(record ? *record : best->p, g.sim, g.snap);
+    if (best) {
+        rec.attempt = best->sfx == ".runlog.failed" ? "failed" : "partial";
+        rec.attempt_log = best->p;
+        rec.attempt_time = best->t;
+        const std::string tail = tail_of(best->p);
+        std::string cause;
+        for (const auto& d : diagnose(tail)) cause += (cause.empty() ? "" : ", ") + d.title;
+        rec.attempt_cause = cause;
+        // '--resume'(?::|\s+refused|\s+cannot|\s+continues a partitioned run)
+        for (size_t k = tail.find("'--resume'"); k != std::string::npos; k = tail.find("'--resume'", k + 1)) {
+            const size_t a = k + 10;
+            if (a < tail.size() && tail[a] == ':') { rec.attempt_resume_refused = true; break; }
+            const size_t b = skip_ws(tail, a, tail.size());
+            if (b > a && (at(tail, b, tail.size(), "refused") || at(tail, b, tail.size(), "cannot") ||
+                          at(tail, b, tail.size(), "continues a partitioned run"))) {
+                rec.attempt_resume_refused = true;
+                break;
+            }
+        }
+        if (t0) {
+            for (const auto& q : rec.outputs)
+                if (mtime(q).value_or(0.0) > *t0 + 5.0) rec.attempt_rewrote++;
+        }
+        if (best->sfx == ".runlog.partial")
+            rec.progress = read_progress(best->p.substr(0, best->p.size() - 8) + ".progress");
+    }
+    return rec;
+}
+
+// Of these output roots, the ones a live process names on its command line; nullopt when ps cannot say.
+std::optional<std::set<std::string>> live_roots(const std::vector<std::string>& roots) {
+    const auto pr = capture({"ps", "-A", "-ww", "-o", "args="}, 5.0);
+    if (!pr) return std::nullopt;
+    const std::string& text = pr->second;
+    std::set<std::string> out;
+    for (const auto& r : roots) {
+        for (size_t k = text.find(r); k != std::string::npos; k = text.find(r, k + 1)) {
+            const size_t e = k + r.size();
+            if (e >= text.size() || py_space(text[e]) || text[e] == '.') {
+                out.insert(r);
+                break;
+            }
+        }
+    }
+    return out;
+}
+
+}  // namespace
+
+std::vector<RunRecord> scan_runs(const std::string& root_in, const std::vector<std::string>& extra_dirs) {
+    std::vector<Group> groups;
+    std::unordered_map<std::string, size_t> index;
+    auto add = [&](const std::string& log, const std::string& sim, std::optional<int64_t> snap) {
+        const std::string name = basename_of(log);
+        const char* sfx = nullptr;
+        for (const char* s : kLogSuffixes)
+            if (ends_with(name, s)) { sfx = s; break; }
+        if (!sfx || !is_file(log)) return;
+        const std::string key = join(parent_of(log), log_prefix(name));
+        auto it = index.find(key);
+        if (it == index.end()) {
+            it = index.emplace(key, groups.size()).first;
+            groups.push_back(Group{{}, sim, snap});
+        }
+        auto& logs = groups[it->second].logs;
+        bool replaced = false;
+        for (auto& [s, p] : logs)
+            if (s == sfx) p = log, replaced = true;
+        if (!replaced) logs.emplace_back(sfx, log);
+    };
+    auto snap_of = [](const std::string& dirname) -> std::optional<int64_t> {
+        const auto k = dirname.find('_');
+        if (k == std::string::npos) return std::nullopt;
+        const auto e = dirname.find('_', k + 1);
+        return py_int_text(dirname.substr(k + 1, e == std::string::npos ? std::string::npos : e - k - 1));
+    };
+    const std::string stripped = py_strip(root_in);
+    if (!stripped.empty()) {
+        const std::string root = py_path(expand_user(py_path(root_in)));
+        if (is_dir(root)) {
+            // '*/snapdir_*/*.runlog*', then '*/*/snapdir_*/*.runlog*'
+            auto snapdirs = [&](const std::string& simdir) {
+                for (const auto& sd : list_dir(simdir)) {
+                    if (!starts_with(sd, "snapdir_")) continue;
+                    const std::string sdp = join(simdir, sd);
+                    if (!is_dir(sdp)) continue;
+                    for (const auto& f : list_dir(sdp))
+                        if (f.find(".runlog") != std::string::npos)
+                            add(join(sdp, f), basename_of(simdir), snap_of(sd));
+                }
+            };
+            for (const auto& a : list_dir(root)) {
+                const std::string ap = join(root, a);
+                if (is_dir(ap)) snapdirs(ap);
+            }
+            for (const auto& a : list_dir(root)) {
+                const std::string ap = join(root, a);
+                if (!is_dir(ap)) continue;
+                for (const auto& b : list_dir(ap)) {
+                    const std::string bp = join(ap, b);
+                    if (is_dir(bp)) snapdirs(bp);
+                }
+            }
+        }
+    }
+    for (const auto& d0 : extra_dirs) {
+        const std::string d = py_path(d0);
+        if (!is_dir(d)) continue;
+        for (const auto& f : list_dir(d))
+            if (f.find(".runlog") != std::string::npos) add(join(d, f), "", std::nullopt);
+    }
+    std::vector<RunRecord> out;
+    for (const auto& g : groups)
+        if (auto r = read_run(g)) out.push_back(std::move(*r));
+    std::vector<std::string> partial_roots;
+    for (const auto& r : out)
+        if (r.attempt == "partial") partial_roots.push_back(join(parent_of(r.path), r.prefix));
+    std::optional<std::set<std::string>> live = std::set<std::string>{};
+    if (!partial_roots.empty()) live = live_roots(partial_roots);
+    for (auto& r : out) {
+        if (r.attempt != "partial") continue;
+        const json::value* st = r.progress ? r.progress->if_contains("state") : nullptr;
+        const std::string state = st && st->is_string() ? std::string(st->as_string()) : "";
+        if (state == "running" || state == "died") r.attempt = state == "running" ? "running" : "killed";
+        else if (live) r.attempt = live->count(join(parent_of(r.path), r.prefix)) ? "running" : "killed";
+    }
+    for (auto& r : out) {
+        const std::string est = r.estimator();
+        if ((r.attempt == "failed" || r.attempt == "killed") && is_dir(r.checkpoint_dir()) && !r.sim.empty() &&
+            (est == "ps" || est == "dtfe") && !r.attempt_resume_refused)
+            r.attempt = "resumable";
+    }
+    std::stable_sort(out.begin(), out.end(), [](const RunRecord& a, const RunRecord& b) {
+        const int64_t ka = a.finished ? micro_key(*a.finished) : INT64_MIN;
+        const int64_t kb = b.finished ? micro_key(*b.finished) : INT64_MIN;
+        return ka > kb;
+    });
+    return out;
+}
+
+// ===================================================================================================== notes
+std::optional<Note> attempt_note(const RunRecord& rec) {
+    if (rec.attempt.empty() || !rec.attempt_log) return std::nullopt;
+    const std::string name = basename_of(*rec.attempt_log);
+    const std::string cause = rec.attempt_cause.empty() ? "" : "; likely cause: " + rec.attempt_cause;
+    const std::string when = rec.attempt_time ? local_time_text(*rec.attempt_time, "%Y-%m-%d %H:%M") : "later";
+    std::string prog = rec.attempt == "running" && rec.progress ? progress_text(&*rec.progress) : "";
+    if (!prog.empty()) prog = " (" + prog + ")";
+    const bool self = rec.path == *rec.attempt_log;
+    if (rec.attempt == "failed" && rec.attempt_resume_refused) {
+        std::string tail;
+        if (!self)
+            tail = rec.attempt_rewrote ? "; it rewrote " + std::to_string(rec.attempt_rewrote) + " of the outputs"
+                                       : "; the outputs are still this log's";
+        return Note{"warning", "the last attempt (" + name + ", " + when + ") failed because its checkpoint could not be "
+                               "resumed (written with other settings, or incomplete): " + kStartOverHint +
+                               " runs the job from the beginning" + tail};
+    }
+    if (self) {
+        if (rec.attempt == "failed")
+            return Note{"warning", "the last attempt under this name failed (" + name + cause + "); none has finished"};
+        if (rec.attempt == "running") return Note{"info", "still running" + prog + " (its log so far: " + name + ")"};
+        if (rec.attempt == "killed")
+            return Note{"warning", "killed outright: its log " + name + " stops mid-run, so the outputs may be incomplete" + cause};
+        if (rec.attempt == "resumable")
+            return Note{"warning", "resumable: stopped before the end (" + name + cause + ") with its checkpoint kept; "
+                                   "running the same job again continues from the finished partitions (" +
+                                   kStartOverHint + " runs it from the beginning instead)"};
+        return Note{"warning", "killed outright, or still running: its log " + name + " has no end yet"};
+    }
+    const int64_t n = rec.attempt_rewrote;
+    if (rec.attempt == "running")
+        return Note{"info", "a new run under this name is going" + prog + " (" + name + "): " +
+                                (n ? "it has rewritten " + std::to_string(n) + " of the outputs so far"
+                                   : "the outputs are this run's until it ends")};
+    std::string what;
+    if (rec.attempt == "failed") what = "failed on " + when + " (" + name + cause + ")";
+    else if (rec.attempt == "killed") what = "was killed outright on " + when + " (" + name + " stops mid-run" + cause + ")";
+    else if (rec.attempt == "resumable")
+        what = "stopped on " + when + " (" + name + cause + ") with its checkpoint kept: running the same job again "
+               "resumes it (" + std::string(kStartOverHint) + " starts over)";
+    else what = "was killed outright or is still going (" + name + ", last written " + when + ")";
+    if (n)
+        return Note{"warning", "a later run under this name " + what + "; it rewrote " + std::to_string(n) +
+                                   " of the outputs, which no longer match this log: regenerate"};
+    return Note{"info", "a later run under this name " + what + "; the outputs are still this run's"};
+}
+
+std::vector<Note> stale_reasons(const RunRecord& rec) {
+    std::vector<Note> out;
+    if (auto n = attempt_note(rec)) out.push_back(*n);
+    if (rec.older())
+        out.emplace_back("warning", "made by an older version of the programs: its settings are not read here, and fixes "
+                                    "made since may apply to it; recompute it before use");
+    if (rec.estimator() == "ps" && starts_with(rec.sim, "TNG") && !rec.command.empty() && !rec.has("--ps-vertex-mass"))
+        out.emplace_back("warning", "made without tetrahedron masses from the particles: with TNG's z=127 initial "
+                                    "positions the density contrast is suppressed by 1 - D(127)/D(z)");
+    return out;
+}
+
+std::optional<std::pair<double, int>> time_estimate(const std::vector<RunRecord>& records, const EstimateQuery& q) {
+    std::vector<double> times;
+    for (const auto& r : records) {
+        if (!r.ok || r.older() || !r.wall_seconds || r.sim != q.sim || r.grid() != std::optional<int64_t>(q.grid) ||
+            r.estimator() != q.estimator || (q.gpu && r.gpu() != *q.gpu) || r.sliced() != q.sliced ||
+            r.precision() != q.precision || r.dim() != q.dim || r.run_mode() != q.run_mode ||
+            (q.exact && r.exact() != *q.exact) || (q.nsub && r.nsub() != q.nsub))
+            continue;
+        times.push_back(*r.wall_seconds);
+    }
+    if (times.empty()) return std::nullopt;
+    std::sort(times.begin(), times.end());
+    const size_t m = times.size() / 2;
+    const double med = times.size() % 2 ? times[m] : (times[m - 1] + times[m]) / 2;
+    return std::make_pair(med, int(times.size()));
+}
+
+// ===================================================================================================== diagnosis
+std::vector<Diagnosis> diagnose(std::string_view log, const std::vector<int64_t>& codes) {
+    const auto lines = py_splitlines(log);
+    std::string tail;
+    for (size_t k = lines.size() > 400 ? lines.size() - 400 : 0; k < lines.size(); k++)
+        tail += (tail.empty() && k == (lines.size() > 400 ? lines.size() - 400 : 0) ? "" : "\n") + lines[k];
+    const std::string low = lower_ascii(tail);
+    auto has = [&](std::string_view s) { return tail.find(s) != std::string::npos; };
+    auto has_i = [&](std::string_view s) { return low.find(s) != std::string::npos; };
+    // 'a.*b' on one line (lower case)
+    auto same_line_i = [&](std::string_view a, std::initializer_list<std::string_view> bs) {
+        for (size_t k = low.find(a); k != std::string::npos; k = low.find(a, k + 1)) {
+            const size_t e = eol(low, k + a.size(), low.size());
+            for (auto b : bs) {
+                const size_t j = low.find(b, k + a.size());
+                if (j != std::string::npos && j + b.size() <= e) return true;
+            }
+        }
+        return false;
+    };
+    bool any_code = false;
+    for (auto c : codes) any_code = any_code || c != 0;
+    std::vector<Diagnosis> out;
+    bool oom_code = false;
+    for (auto c : codes) oom_code = oom_code || c == 137 || c == -9 || c == 9;
+    if (has_i("std::bad_alloc") || has_i("cannot allocate memory") || has_i("out of memory") || has_i("killed: 9") ||
+        has_i("memoryerror") || oom_code)
+        out.push_back({"Out of memory",
+                       "The run needed more memory than the machine had. 'Check memory' shows what each snapshot needs; "
+                       "a scratch directory (More) moves the grids to disk (bit-identical results), and a smaller grid, "
+                       "fewer fields or a smaller slice plane lower the rest.",
+                       "check_memory"});
+    if (has("no snapshots under") || has("data root not found") || has("no data root") ||
+        has("No such file or directory: /Volumes/") || has("No such file or directory: '/Volumes/"))
+        out.push_back({"Data not found", "The data folder is missing. Is the external disk plugged in? Choose the data root again.",
+                       "choose_root"});
+    if ((has_i("no 'initialcoordinates'") || same_line_i("neither", {"initialcoordinates"}) ||
+         same_line_i("lagrangian", {"not found", "cannot open"})) &&
+        !codes.empty() && any_code)
+        out.push_back({"Initial positions missing",
+                       "PS-DTFE needs each particle's initial (Lagrangian) position: download and convert the initial "
+                       "conditions (Data tab), or use a snapshot that stores 'InitialCoordinates'.",
+                       "open_data"});
+    bool ambiguous = false;   // option '[^'\n]*' is ambiguous
+    for (size_t k = tail.find("option '"); k != std::string::npos && !ambiguous; k = tail.find("option '", k + 1)) {
+        size_t j = k + 8;
+        while (j < tail.size() && tail[j] != '\'' && tail[j] != '\n') j++;
+        ambiguous = j < tail.size() && tail[j] == '\'' && at(tail, j, tail.size(), "' is ambiguous");
+    }
+    if (has("unrecognised option") || has("unrecognized option") || ambiguous)
+        out.push_back({"An option was not recognised",
+                       "The program has no option of that name: a removed or misspelled name (its --full-help lists "
+                       "every option), or binaries older than the scripts (rebuild them: make DTFE PS-DTFE).",
+                       "build"});
+    if (has("points into iCloud") || has("iCloud Drive"))
+        out.push_back({"iCloud path refused",
+                       "Scratch and cache directories must be on a local disk, not iCloud Drive (e.g. "
+                       "/private/tmp/dtfe-scratch).",
+                       "scratch"});
+    if (has("Operation not permitted") || has("Permission denied"))
+        out.push_back({"No permission",
+                       "macOS refused access to a file. Apps started from Finder need Full Disk Access for iCloud Drive "
+                       "and external disks (System Settings -> Privacy & Security -> Full Disk Access).",
+                       ""});
+    bool refused = false;
+    for (size_t k = tail.find("'--resume'"); k != std::string::npos && !refused; k = tail.find("'--resume'", k + 1)) {
+        const size_t a = k + 10;
+        if (a < tail.size() && tail[a] == ':') refused = true;
+        const size_t b = skip_ws(tail, a, tail.size());
+        if (b > a && (at(tail, b, tail.size(), "refused") || at(tail, b, tail.size(), "cannot") ||
+                      at(tail, b, tail.size(), "continues a partitioned run")))
+            refused = true;
+    }
+    if (refused)
+        out.push_back({"Resume refused",
+                       "A killed run's checkpoint is there, but it cannot be continued (written with other settings, or "
+                       "incomplete). Tick 'Start over' on the Grids or Pipeline tab (DTFE_RESUME=0, both run scripts) to "
+                       "run the job from the beginning; it replaces the checkpoint.",
+                       "start_over"});
+    if ((has("OVER BUDGET") || has("over the memory budget") || has("exceed the memory budget")) && out.empty())
+        out.push_back({"Over the memory budget", "The auto-tuner warned that this run does not fit in memory.",
+                       "check_memory"});
+    if (out.empty() && any_code)
+        out.push_back({"The run failed", "See the last lines of the log above for the program's own message.", ""});
+    return out;
+}
+
+// ===================================================================================================== JSON
+json::object RunRecord::to_json() const {
+    json::object o;
+    auto opt_num = [](const std::optional<double>& v) { return v ? json::value(*v) : json::value(nullptr); };
+    auto opt_int = [](const std::optional<int64_t>& v) { return v ? json::value(*v) : json::value(nullptr); };
+    auto strs = [](const std::vector<std::string>& v) {
+        json::array a;
+        for (const auto& s : v) a.emplace_back(s);
+        return a;
+    };
+    o["path"] = path;
+    o["sim"] = sim;
+    o["snap"] = opt_int(snap);
+    o["prefix"] = prefix;
+    o["binary"] = binary;
+    o["command"] = command;
+    o["header_average"] = header_average;
+    o["header_gradient"] = header_gradient;
+    o["header_nsub"] = opt_int(header_nsub);
+    o["header_moments"] = header_moments;
+    o["header_device"] = header_device;
+    o["header_run_mode"] = header_run_mode;
+    o["build_rev"] = build_rev;
+    o["build_time"] = build_time ? json::value(*build_time) : json::value(nullptr);
+    o["finished"] = opt_num(finished);
+    o["finished_text"] = finished ? json::value(local_time_text(*finished, "%Y-%m-%d %H:%M")) : json::value(nullptr);
+    o["gpu_retries"] = gpu_retries;
+    json::object bc;
+    for (const auto& [k, v] : gpu_retries_by_cause) bc[k] = v;
+    o["gpu_retries_by_cause"] = std::move(bc);
+    o["wall_seconds"] = opt_num(wall_seconds);
+    o["peak_rss_gb"] = opt_num(peak_rss_gb);
+    o["footprint_gb"] = opt_num(footprint_gb);
+    o["ok"] = ok;
+    o["outputs"] = strs(outputs);
+    o["attempt"] = attempt;
+    o["attempt_log"] = attempt_log ? json::value(*attempt_log) : json::value(nullptr);
+    o["attempt_time"] = opt_num(attempt_time);
+    o["attempt_cause"] = attempt_cause;
+    o["attempt_resume_refused"] = attempt_resume_refused;
+    o["attempt_rewrote"] = attempt_rewrote;
+    o["progress"] = progress ? json::value(*progress) : json::value(nullptr);
+    o["progress_text"] = progress ? progress_text(&*progress) : "";
+    o["older"] = older();
+    o["exact"] = exact();
+    o["face_gradient"] = face_gradient();
+    o["volume_weighted"] = volume_weighted();
+    o["estimator"] = estimator();
+    o["precision"] = precision();
+    o["dim"] = dim();
+    o["grid"] = opt_int(grid());
+    o["partitions"] = partitions();
+    o["partition"] = partition();
+    o["max_concurrent"] = max_concurrent();
+    o["nsub"] = opt_int(nsub());
+    o["gpu"] = gpu();
+    o["sliced"] = sliced();
+    o["fields"] = strs(fields());
+    o["merge"] = merge();
+    o["run_mode"] = run_mode();
+    o["options_text"] = options_text();
+    o["settings"] = settings();
+    o["size_bytes"] = size_bytes();
+    o["log_files"] = strs(log_files());
+    o["checkpoint_dir"] = checkpoint_dir();
+    o["void_candidate"] = void_candidate(*this);
+    json::array notes;
+    for (const auto& [lvl, msg] : stale_reasons(*this)) notes.emplace_back(json::array{json::value(lvl), json::value(msg)});
+    o["stale_reasons"] = std::move(notes);
+    const auto cs = custom_settings(*this);
+    o["custom_settings"] = cs ? json::value(*cs) : json::value(nullptr);
+    return o;
+}
+
+std::string density_output(const RunRecord& rec) {
+    auto ends = [](const std::string& s, const std::string& t) {
+        return s.size() >= t.size() && s.compare(s.size() - t.size(), t.size(), t) == 0;
+    };
+    for (const auto& p : rec.outputs) {
+        const std::string name = p.substr(p.find_last_of('/') + 1);
+        if (ends(name, ".a_den") || ends(name, ".den")) return p;
+    }
+    return "";
+}
+
+}  // namespace lamina::runlog

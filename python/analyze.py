@@ -11,9 +11,10 @@
 The simulation is --sim NAME or DTFE_SIM (there is no default), the data root --data-root or DTFE_DATA_ROOT; the
 snapshots are --snaps.
 
-Phase 1 computes the shared products once per snapshot into python/cache/<param-hash>/; phase 2 reads the cache.
-Changing sigma/footprint/criterion in config.py changes the hash and triggers a recompute. Without snapshot ids,
-compute and export take config's ladder where the snapdir exists.
+Phase 1 builds what the core scripts read once per snapshot: lamina's void catalogue and field table ('lamina
+fields --tidal'), next to the grids (else in lamina's cache folder), and the series' colour limits; phase 2 draws.
+Another smoothing or footprint builds its own files. Without snapshot ids, compute and export take config's ladder
+where the snapdir exists.
 
 'voids' runs VOID_SCRIPTS with --sim; a script not in python/plot is skipped with a note.
 DTFE_SMOOTH_MPC is allowed there.
@@ -152,7 +153,8 @@ def check_data():
 # ---------------------------------------------------------------- compute (phase 1)
 
 def compute(snaps):
-    from dtfelib import pipeline
+    import numpy as np
+    from dtfelib import pipeline, lamina
     from dtfelib import figures as style
 
     # ids as config spells them ('99' -> '099'); an id config does not know is reported, not skipped quietly.
@@ -189,15 +191,16 @@ def compute(snaps):
             failed.append(snap)
             continue
         try:
-            p.warm()
-            ds = p.delta_slices()
-            es = p.eigen_slices()
-            ps = p.phi_slices()
+            # what the core scripts read: lamina's field table and, through --tidal, its void catalogue
+            fl = lamina.fields_of(p, tidal=True, say=lambda s: print(f"  {s}"))
+
+            def planes(name):           # the three middle slices, float32 as the field (the table holds them exactly)
+                return [np.asarray(fl[name.format(d=d)], dtype=np.float32) for d in (0, 1, 2)]
             per_snap[snap] = {
-                'delta': max(style.robust_vmax(ds[d]) for d in ds),
-                'eigenvalue': max(max(style.robust_vmax(es[d][k]) for k in ('lambda1', 'lambda2', 'lambda3'))
-                                  for d in es),
-                'potential': max(style.robust_vmax(ps[d]) for d in ps)}
+                'delta': max(style.robust_vmax(a) for a in planes('delta_slice{d}')),
+                'eigenvalue': max(style.robust_vmax(a) for k in ('lambda1', 'lambda2', 'lambda3')
+                                  for a in planes('eig{d}_' + k)),
+                'potential': max(style.robust_vmax(a) for a in planes('phi_slice{d}'))}
         except Exception as e:
             print(f"    FAILED: {e}")
             failed.append(snap)
@@ -227,10 +230,10 @@ def compute(snaps):
 # ---------------------------------------------------------------- export (void catalogues)
 
 def export(snaps, out_dir=None, formats=("csv", "hdf5")):
-    """One CSV and one HDF5 per snapshot from the cached void catalogue (computed when not cached yet),
-    with units and provenance (dtfelib.catalog), under figures/void_catalog/<sim>/ (or --out). Exit 1 on
-    an unknown id, a failed snapshot or nothing exported (the honest-exit rule)."""
-    from dtfelib import pipeline, catalog
+    """One CSV and one HDF5 per snapshot of lamina's void catalogue ('lamina export': built when it is not there yet,
+    as the figures take it), with units and the settings it was built with, under figures/void_catalog/<sim>/ (or
+    --out). Exit 1 on an unknown id, a failed snapshot or nothing exported (the honest-exit rule)."""
+    from dtfelib import pipeline, lamina
     absent = []
     if snaps:
         snaps = [pipeline.canonical_snapshot_id(s) for s in snaps]
@@ -241,8 +244,7 @@ def export(snaps, out_dir=None, formats=("csv", "hdf5")):
     out = Path(out_dir).expanduser() if out_dir else \
         Path(config.figures_path("void_catalog")) / config.SIMULATION / pipeline.smoothing_tag()   # DTFE_SMOOTH_MPC: own folder
     print(f"Export: void catalogues of {len(snaps)} snapshot(s) of {config.SIMULATION} -> {out}")
-    print(f"  sigma = {config.SMOOTHING_SIGMA_CELLS} cells, footprint = {config.FOOTPRINT_SIZE}, "
-          f"criterion = {config.VOID_EIGENVALUE_CRITERION}; cache: {pipeline.cache_dir()}")
+    print(f"  sigma = {config.SMOOTHING_SIGMA_CELLS} cells, footprint = {config.FOOTPRINT_SIZE}; lamina's catalogue rules")
     failed, unknown, written = [], [], []
     t_total = time.time()
     for snap in snaps:
@@ -260,9 +262,9 @@ def export(snaps, out_dir=None, formats=("csv", "hdf5")):
             failed.append(snap)
             continue
         try:
-            paths = catalog.export_voids(p, out, formats)
-            n = len(p.voids()["coords"])
-        except Exception as e:              # the frame guard (ValueError), a corrupt cache, memory
+            stem = f"voids_{p.sim}_{p.fs.method}_{p.snapshot}_z{z:.2f}"
+            paths, n = lamina.export_of(p, out, formats, stem, say=lambda s: print(f"  {s}"))
+        except Exception as e:              # lamina's refusal or failure (RuntimeError), no grid, memory
             print(f"  snapshot {snap}: FAILED: {e}")
             failed.append(snap)
             continue

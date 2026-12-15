@@ -281,41 +281,65 @@ def _fake_ladder():
     return a, b, c
 
 
+def _census(snaps, ref_snap, tag=""):
+    """lagrangian's census of consecutive snapshots (what plot_void_fate.py ran before 'lamina fate'; the links and
+    their cache are what plot_void_tracking --link particles uses): (intervals [(a, b, link, fate)], direct)."""
+    from dtfelib import lagrangian as L
+    intervals, direct = [], None
+    ref = next((s for s in snaps if s.snap == ref_snap), None)
+    direct_wanted = ref is not None and ref is not snaps[-1]
+    for a, b in zip(snaps[:-1], snaps[1:]):
+        last = b is snaps[-1]
+        progs = [a] + ([ref] if last and direct_wanted and ref is not a else [])
+        lks = L.cached_links(progs, b, tag, keep_prog=not last)
+        fate = L.classify(lks[0])
+        intervals.append((a, b, lks[0], fate))
+        if last and direct_wanted:
+            lk = lks[-1]
+            direct = (ref, b, lk, fate if lk is lks[0] and ref is a else L.classify(lk))
+        a.drop_members(keep_prog=a is ref)
+        b.drop_members(keep_prog=not last)
+    for s in snaps:
+        s.drop_members()
+    return intervals, direct
+
+
+def _chained(intervals):
+    from dtfelib import lagrangian as L
+    return np.array([float(L.chain_survival([f for *_x, f in intervals[i:]]).mean()) for i in range(len(intervals))])
+
+
+def _counts(fate):
+    from dtfelib import lagrangian as L
+    return {c: int((fate["cls"] == i).sum()) for i, c in enumerate(L.CLASSES)}
+
+
 def t_fate_census_script():
+    """lagrangian's census (plot_void_tracking's links): classes, the link cache (reuse, rebuild on other voids),
+    chained survival."""
     from dtfelib import config
     from dtfelib import lagrangian as L
-    import plot_void_fate as F
     saved = config.CACHE_DIR
     config.CACHE_DIR = Path(_TMP) / "cache"
     try:
         a, b, c = _fake_ladder()
-        args = SimpleNamespace(sim="SYN-1", ref_snap=33)
-        intervals, direct = F.census([a, b, c], args, "")
-        assert [F.class_counts(f) for *_x, f in intervals] == [
+        intervals, direct = _census([a, b, c], 33)
+        assert [_counts(f) for *_x, f in intervals] == [
             {"survive": 1, "merge": 2, "split": 1, "vanish": 1, "unresolved": 0},
             {"survive": 2, "merge": 0, "split": 0, "vanish": 2, "unresolved": 0}]
-        assert direct is not None and F.class_counts(direct[3])["merge"] == 2
+        assert direct is not None and _counts(direct[3])["merge"] == 2
         cached = sorted(p.name for p in L.link_cache_path(a, b).parent.glob("SYN-1_ps_fate_*.npz"))
         assert cached == ["SYN-1_ps_fate_033_067.npz", "SYN-1_ps_fate_033_099.npz", "SYN-1_ps_fate_067_099.npz"], cached
         reads = a.reads
-        F.census([a, b, c], args, "")                         # all three links from the cache: no particle read
+        _census([a, b, c], 33)                                # all three links from the cache: no particle read
         assert a.reads == reads, "a cached link must not read the particles again"
         c2 = FakeVoidSnapshot(99, c._particles, c.centres, c.radii * 1.1)
-        F.census([a, b, c2], args, "")                        # other voids at 99: those links are rebuilt
+        _census([a, b, c2], 33)                               # other voids at 99: those links are rebuilt
         assert c2.reads == 1
-        chain = F.chained_survival(intervals)
-        assert chain["snaps"].tolist() == [33, 67] and np.allclose(chain["frac"], [0.6, 0.5]), chain
-        ztab = {33: 2.0, 67: 0.5, 99: 0.0}
-        out = Path(_TMP) / "fate_out"
-        out.mkdir()
-        F.plot_census(intervals, direct, chain, ztab, SimpleNamespace(sim="SYN-1"), out / "fate_census.png")
-        F.write_table(intervals, ztab, out / "fate_table.csv")
-        assert (out / "fate_census.png").stat().st_size > 10000
-        lines = [ln for ln in (out / "fate_table.csv").read_text().splitlines() if not ln.startswith("#")]
-        assert lines[0].startswith("snap_a,z_a,snap_b") and len(lines) == 1 + 5 + 4, len(lines)
-        row = dict(zip(lines[0].split(","), lines[2].split(",")))      # A1: merges into B1 (catalogue row 3)
-        assert row["fate"] == "merge" and row["desc_row"] == "3" and row["row"] == "3", row
-        assert float(row["enclosed_delta"]) > 0       # the synthetic voids are dense balls: only the sign convention
+        assert np.allclose(_chained(intervals), [0.6, 0.5])
+        # A1 merges into B1 (catalogue row 3 of the pool)
+        fate = intervals[0][3]
+        assert L.CLASSES[fate["cls"][1]] == "merge" and int(b.pool_rows[fate["desc"][1]]) == 3
     finally:
         config.CACHE_DIR = saved
 
@@ -340,14 +364,13 @@ def t_pool_unresolved():
     """The descendants are every minimum of the next catalogue, not the followed sample alone."""
     from dtfelib import config
     from dtfelib import lagrangian as L
-    import plot_void_fate as F
     u = _pool_universe()
     a = FakeVoidSnapshot(50, (u.ids, u.pa), u.ca, u.ra)
     b = FakeVoidSnapshot(67, (u.ids, u.pb), u.cs, u.rs, extra_centres=u.cu, extra_radii=u.ru)
     saved = config.CACHE_DIR
     config.CACHE_DIR = Path(_TMP) / "cache_pool"
     try:
-        intervals, direct = F.census([a, b], SimpleNamespace(sim="SYN-1", ref_snap=33), "")
+        intervals, direct = _census([a, b], 33)
         assert direct is None and a.reads == 1 and b.reads == 1
         fate = intervals[0][3]
         got = [L.CLASSES[c] for c in fate["cls"]]
@@ -365,24 +388,16 @@ def t_pool_unresolved():
         # the chain follows FOLLOWED main descendants only: P1's ends at U0 (pool index 2, no fate of its own)
         nxt = {"cls": np.zeros(2, np.int8), "desc": np.array([0, 1]), "in_sample": np.array([True, True])}
         assert L.chain_survival([fate, nxt]).tolist() == [True, False, False, True]
-        assert np.allclose(F.chained_survival(intervals)["frac"], [0.5])
-        # the table: desc_row is a catalogue row of the POOL, with the followed flag
-        out = Path(_TMP) / "fate_pool"
-        out.mkdir()
-        F.write_table(intervals, {50: 1.0, 67: 0.5}, out / "fate_table.csv")
-        F.plot_census(intervals, None, F.chained_survival(intervals), {50: 1.0, 67: 0.5}, SimpleNamespace(sim="SYN-1"),
-                      out / "fate_census.png")
-        lines = [ln for ln in (out / "fate_table.csv").read_text().splitlines() if not ln.startswith("#")]
-        rows = [dict(zip(lines[0].split(","), ln.split(","))) for ln in lines[1:]]
-        assert [r["fate"] for r in rows] == got and [r["desc_in_sample"] for r in rows] == ["1", "0", "-1", "1"]
-        assert rows[1]["desc_row"] == str(int(b.pool_rows[2])) and int(rows[1]["desc_row"]) not in b.rows.tolist()
+        assert np.allclose(_chained(intervals), [0.5])
+        # desc is a POOL index: P1's descendant is an unfollowed catalogue row
+        assert int(b.pool_rows[fate["desc"][1]]) not in b.rows.tolist()
         # the link cache: the current version is served; a version-1 cache (descendants = the followed voids) is not
         p = L.link_cache_path(a, b)
         with np.load(p) as z:
             assert int(z["link_version"]) == L.LINK_VERSION == 2 and int(z["n_desc_sample"]) == 2
             arrays = {k: z[k] for k in z.files}
         reads = b.reads
-        F.census([a, b], SimpleNamespace(sim="SYN-1", ref_snap=33), "")
+        _census([a, b], 33)
         assert b.reads == reads, "a version-2 cache must be served"
         v1 = {k: v for k, v in arrays.items() if k not in ("link_version", "n_desc_sample")}
         np.savez(p, **v1)
@@ -556,14 +571,13 @@ def t_link_cache_r_v_key():
     (made before it) is rebuilt once; an unchanged one is served."""
     from dtfelib import config
     from dtfelib import lagrangian as L
-    import plot_void_fate as F
     saved = config.CACHE_DIR
     config.CACHE_DIR = Path(_TMP) / "cache_rv"
     try:
         a, b, _c = _fake_ladder()
         rec = np.array([0.2, 15.0, 128, 2, -0.8])
         a.r_v_settings, b.r_v_settings = rec, rec.copy()
-        F.census([a, b], SimpleNamespace(sim="SYN-1", ref_snap=-1), "")
+        _census([a, b], -1)
         p = L.link_cache_path(a, b)
         with np.load(p) as z:
             assert np.array_equal(z["prog_r_v_settings"], rec) and np.array_equal(z["desc_r_v_settings"], rec)
@@ -623,6 +637,7 @@ def t_tracker_trees():
     from dtfelib import config
     from dtfelib import voids as V
     import plot_void_tracking as T
+    import _tracking_ref as R
     n, box = 64, 35000.0
     snaps = [99, 67, 50, 33, 25, 17]
     drift = np.array([60.0, -30.0, 0.0])                       # ckpc/h per snapshot number
@@ -649,7 +664,7 @@ def t_tracker_trees():
     cat0 = catalogs[99][0]
     args = SimpleNamespace(snap=99, sel_factor=1.5, max_tracers=200, min_tracers=3, match_factor=0.75,
                            method="ps", sim="SYN-1", radius="r_v", link="trees")
-    out = T.track_voids_trees(cat0, n, np.array([1]), catalogs, ts, pool_frac, ids, box, {s: 0.1 * (99 - s) for s in snaps}, args)
+    out = R.track_voids_trees(cat0, n, np.array([1]), catalogs, ts, pool_frac, ids, box, {s: 0.1 * (99 - s) for s in snaps}, args)
     assert len(out) == 1
     k, t, r_eff0, extra = out[0]
     assert t["snap"].tolist() == snaps
@@ -661,7 +676,7 @@ def t_tracker_trees():
     assert extra["catalog_index0"] == 1 and np.isclose(r_eff0, (4.0 * 3.0 * 2.0) ** (1 / 3))
     # too few tracers: skipped, not a crash
     args.min_tracers = 100
-    assert T.track_voids_trees(cat0, n, np.array([1]), catalogs, ts, pool_frac, ids, box, {}, args) == []
+    assert R.track_voids_trees(cat0, n, np.array([1]), catalogs, ts, pool_frac, ids, box, {}, args) == []
     # the figures: one void, then a summary of many with bands, on log(1+z) axes; names by tag
     outdir = Path(_TMP) / "track"
     outdir.mkdir()
@@ -669,20 +684,21 @@ def t_tracker_trees():
     assert args.tag == ""
     T.plot_void(t, 0, args, outdir, r_eff0)
     many = [(i, {**t, "r_v": t["r_v"] * (1 + 0.05 * i)}) for i in range(8)]
-    T.plot_summary(many, args, outdir)
+    T.plot_summary(many, args, outdir, {q: R.summary_bands(many, q) for q in ("r_v", "r_eff", "e", "p")})
     assert (outdir / "void0_evolution.png").is_file() and (outdir / "voids_summary.png").is_file()
-    s_, x, pct = T.summary_bands(many, "r_v")
+    s_, x, pct = R.summary_bands(many, "r_v")
     assert np.allclose(x, 1 + np.array([0.1 * (99 - s) for s in snaps])) and np.all(pct[0] <= pct[2])
     assert config.SHOW_TITLES in (True, False)
 
 
 def t_tracker_particles():
     import plot_void_tracking as T
+    import _tracking_ref as R
     a, b, c = _fake_ladder()
     from dtfelib import lagrangian as L
     links = [L.link(a.prog_members(), b.members()), L.link(b.prog_members(), c.members())]
     ztab = {33: 2.0, 67: 0.5, 99: 0.0}
-    out = T.track_voids_particles([a, b, c], 5, ztab, links=links)
+    out = R.track_voids_particles([a, b, c], 5, ztab, links=links)
     assert len(out) == 2                                    # only two distinct voids at the reference snapshot
     k, t, r_eff0, extra = out[0]                            # the deepest at 99: B0 (row 1), from A0 (row 1)
     assert t["snap"].tolist() == [99, 67, 33] and t["catalog_row"].tolist() == [1, 1, 1], t["catalog_row"]
@@ -715,22 +731,23 @@ def t_tracker_link_tag():
     cached_link (without it a --prefix run would read and rewrite the default grids' links)."""
     from dtfelib import config
     import plot_void_fate as F
-    import plot_void_tracking as T
+    import _tracking_ref as R
     from dtfelib import lagrangian as L
     assert [L.link_tag("ps", "ps_output."), L.link_tag("dtfe", "output."), L.link_tag("ps", "ps_mw.")] == ["", "_dtfe", "_ps_mw"]
     assert F.name_tag("ps", "ps_mw.") == "_ps_mw" and F.name_tag("ps", "ps_output.") == ""
+    assert F.name_tag("ps", "ps_output") == F.name_tag("ps", None) == "" and F.name_tag("dtfe", "output.") == "_dtfe"
     saved = config.CACHE_DIR
     config.CACHE_DIR = Path(_TMP) / "cache_tag"
     try:
         a, b, c = _fake_ladder()
         for v in (a, b, c):
             v.prefix = "ps_mw."
-        T.track_voids_particles([a, b, c], 2, {33: 2.0, 67: 0.5, 99: 0.0})
+        R.track_voids_particles([a, b, c], 2, {33: 2.0, 67: 0.5, 99: 0.0})
         names = sorted(p.name for p in (config.CACHE_DIR).rglob("*_fate_*.npz"))
         assert names == ["SYN-1_ps_mw_ps_fate_033_067.npz", "SYN-1_ps_mw_ps_fate_067_099.npz"], names
         # the census of the same set finds them: no particle read
         reads = [v.reads for v in (a, b, c)]
-        F.census([a, b, c], SimpleNamespace(sim="SYN-1", ref_snap=-1), F.name_tag("ps", "ps_mw."))
+        _census([a, b, c], -1, F.name_tag("ps", "ps_mw."))
         assert [v.reads for v in (a, b, c)] == reads, ([v.reads for v in (a, b, c)], reads)
     finally:
         config.CACHE_DIR = saved
@@ -770,8 +787,8 @@ def main():
     check("exclusive members by a running per-particle best == the lexsort of every pair (ties: the lower "
           "sphere; the pool rule; the chunk index), no lexsort", t_exclusive_running_best)
     check("lagrangian: the combined-snapshot reader (chunks, fractions, members from file == in memory)", t_combined_reader)
-    check("plot_void_fate: census classes, the link cache (reuse, rebuild on other voids), chained survival, "
-          "figure, table", t_fate_census_script)
+    check("lagrangian census (the tracker's links): classes, the link cache (reuse, rebuild on other voids), chained "
+          "survival", t_fate_census_script)
     check("lagrangian.void_pool: followed first with R_v, then min(R_v, R_eff) / R_eff / R_v, none left out",
           t_void_pool)
     check("membership spheres capped at FATE_MAX_SIGMA smoothing lengths (followed and pool; config's sigma "

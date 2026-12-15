@@ -14,9 +14,10 @@ start asks for the data folder, builds the programs if needed and offers a demo 
 Quality (Exact or Fast), under PS-DTFE's Exact on a GPU build the Exact deposit (Speed: the CPU and the GPU together;
 Accuracy: the CPU alone), the Grid (a button per usual size, 512 to 4096, or any size) and the Machine use (Gentle,
 Balanced or Performance) and shows the commands its choices stand for, which it can export as a bash script or a
-SLURM job. The Grids tab's *Output* writes the run scripts' *Grid files* or a *Slice stack*: the same grid's exact cell
-averages a few slices at a time, through `python/tools/pointeval_stack.py --method exact --grid N` into
-`<snapdir>/exact_stack_z<N>x<N>/` (so a 4096^3 field needs a few GB of memory), with its own fields (density, stream
+SLURM job. The Grids tab's *Output* writes the run scripts' *Grid files* or a *Slice stack*: the same grid's *Exact cell
+averages* a few slices at a time (`./lamina stack --method exact --grid N` into `<snapdir>/exact_stack_z<N>x<N>/`), or
+its *Point values* at the pixel centres from the snapshot's tessellation (`--method point`, into
+`<snapdir>/pointeval_stack_z<N>x<N>/`), so a 4096^3 field needs a few GB of memory, with its own fields (density, stream
 count and caustics by default), after a check of the free disk. A stopped stack continues where it was, a tick adds its
 column copy, and the bar shows the slices written and the ETA. Explore lists a snapshot's stacks under *Hi-res slice*
 and shows them like a grid, along any axis ([tng.md](tng.md#slice-stacks)).
@@ -49,14 +50,26 @@ div = fs.load("divergence", mean_field=True)    # div<v> for both estimators
 ## Mean-field grids
 
 A phase-space output's mean-field divergence and shear are computed from its velocity grid, in Explore one plane at
-a time (at 1024^3 every plane is a pass over the 12.9 GB velocity grid). `python/tools/mean_field_grids.py` writes
+a time (at 1024^3 every plane is a pass over the 12.9 GB velocity grid). `./lamina meanfield` writes
 them once for the whole grid beside the velocity (`<prefix>.a_velDivMean`, `<prefix>.a_velShearMean` and the stamp
 `<prefix>.meanfield.json`); Explore and `FieldSet` then read them as grids, until the velocity grid is written again.
-A 1024^3 output takes about 34 GB of memory while they are written and 26 GB of disk beside it.
+A 1024^3 output takes about 17 GB of memory while they are written, 26 GB of disk beside it, and for a while 22 GB in
+the temporary folder (`--stage-dir`), where the shear's components wait.
 
 ```bash
-python3 python/tools/mean_field_grids.py /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
+./lamina meanfield /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
 ```
+
+## Explore's zoom and the streams at a point
+
+A drag on the map (or on a figure-grid panel's square) offers one choice: *Magnify* (the picture, instant), *Point
+values* (the fields at every point of the region, from the output's tessellation) or *Exact cell averages* (the program
+run again on the region). The *Source* group at the top of the *Zoom* tab names the output's snapshot and initial
+conditions (*Snapshot…* and *ICs…* when the launcher cannot find them) and the tessellation folder, and says what is
+there: "Tessellation: ready, 14 GB", built in part, or not built. *Build tessellation* builds a big snapshot's
+tessellation once, as partitions on disk with a flat copy of each that loads in seconds (PS-DTFE's `--flat-mesh`); a
+click on the map (the streams at that point) and point values then load it by themselves, as they do a small
+snapshot's, which is made in memory. *Unload* gives its memory back.
 
 ## Explore and the coarse copies
 
@@ -66,13 +79,14 @@ background (the file where it fits the `DTFE_GUI_CUBE_GB` cache, else the map's 
 small 'y and z planes loading… n%' beside the slice's place; a y- or z-plane asked for meanwhile waits for that load
 rather than reading the file again. Until then Explore shows the plane from a coarse copy of the grid, marked as a
 preview, and the 3D view averages a coarse copy wherever that gives the same cells.
-`python/tools/coarse_grids.py` writes the copies: every grid at 512^3 and 256^3 in `<snapdir>/coarse512/` and
+`./lamina coarse` writes the copies: every grid at 512^3 and 256^3 in `<snapdir>/coarse512/` and
 `<snapdir>/coarse256/` (block means, exact for the cell averages a run writes; a bitwise OR for the bitmasks and
-flags; the block's first cell for the web classes), with a stamp that vouches for them only while the full grids are
+flags; the most common class for the web classes; for the velocity dispersion the mass-weighted dispersion of the
+block, its cells' own dispersion plus the spread of their mean velocities), with a stamp that vouches for them only while the full grids are
 unchanged. `run_ps_dtfe.sh` runs it after each run of 512^3 or more (`COARSE_GRIDS=0`: not); for older outputs:
 
 ```bash
-python3 python/tools/coarse_grids.py /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
+./lamina coarse /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
 ```
 
 ## Flow lines
@@ -97,7 +111,7 @@ where there is one; a larger grid without one is a pass over its velocity file o
 | `DTFE_SMOOTH_MPC` | the void smoothing in Mpc | 10 cells |
 | `DTFE_VOID_GATE` | `none` drops the cut's largest-axis clause from the void samples | `ellipsoid` |
 | `DTFE_PY_RAM_GB`, `DTFE_PY_LOAD_FRAC` | the RAM `FieldSet.load` sees; the share one grid may take before it is memory-mapped | detected, 0.5 |
-| `DTFE_FATE_WORKERS`, `DTFE_FATE_CHUNK` | `plot_void_fate.py`'s parallel chunks; its particles per read | up to 4, 8000000 |
+| `DTFE_FATE_CHUNK` | the particles per read of `lamina fate --chunk` in `plot_void_fate.py` and `plot_void_tracking.py --link particles` | 8000000 |
 | `DTFE_BIN_DIR` | the folder holding the programs, for `Estimator` | the repository root, then `PATH` |
 | `DTFE_GUI_CUBE_GB` | the memory in GB Explore keeps whole grids in | a quarter of the memory, 1.5 GB to 16 GiB |
 | `DTFE_GUI_STALLS` | `1` logs every freeze of the window over a quarter second, with what it was doing (Help > Show Slowdown Log) | off |

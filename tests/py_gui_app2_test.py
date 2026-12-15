@@ -169,8 +169,9 @@ def t_memory():
     check("... DTFE_FREE_GB overrides the free reading (as for the C++ programs)", m2["free_gb"] == 12.5, m2)
     txt = rs.memory_text({"free_gb": 31.24, "swap_used_gb": 1.42, "swap_total_gb": 4.0},
                          {"runs": [(812, "PS-DTFE", 37.1)], "servers": [(90, "DTFE", None)]})
-    check("memory_text: free, swap, each run and server with its memory; no '--'",
-          txt == "free 31.2 GB · swap 1.4 of 4.0 GB · PS-DTFE pid 812, 37.1 GB · DTFE server pid 90" and "--" not in txt,
+    check("memory_text: free, swap, each run and loaded tessellation (never 'server') with its memory; no '--'",
+          txt == "free 31.2 GB · swap 1.4 of 4.0 GB · PS-DTFE pid 812, 37.1 GB · DTFE tessellation pid 90"
+          and "--" not in txt,
           txt)
 
 

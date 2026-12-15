@@ -1,4 +1,4 @@
-"""STACKS of image planes (python/tools/pointeval_stack.py writes them): 'slices' parallel planes of nu x nv pixels through
+"""STACKS of image planes ('lamina stack' writes them): 'slices' parallel planes of nu x nv pixels through
 the box, or through a slab of it. A point stack ('method' "point") holds the phase-space fields evaluated at every pixel
 centre by the query server, the same point evaluation as a '--sample-points' image plane (dtfelib.pointeval), for a whole
 volume; an exact stack ('method' "exact") holds each pixel's EXACT cell average over the pixel x pixel x slice-spacing
@@ -16,7 +16,7 @@ the slice is written). A stack still being written is readable: an unfinished sl
 
 An exact stack is a whole 3D grid of cells (nu x nv x slices), so a plane through it along either other axis is a cut of
 that grid: row(name, j) at fixed v reads one row of every slice (fast), column(name, i) at fixed u one value per row of
-every slice, which in the slice layout reads the whole file. write_columns() (python/tools/stack_columns.py) writes a
+every slice, which in the slice layout reads the whole file. 'lamina columns <stack folder>' writes a
 COLUMN COPY of a field beside it, '<file>.cols' in C order (nu, slices, nv[, components]), so a column is one contiguous
 read; 'columns.json' records the slices written when it was made, and the copy is used only while that is still so.
 
@@ -31,7 +31,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import time
 from pathlib import Path
 
 import numpy as np
@@ -52,8 +51,7 @@ FIELDS = {
     "velDiv":    ("velDiv.f32",    "<f4", 1, "km/s/Mpc",    "the divergence of the streams' mean velocity gradient"),
 }
 DEFAULT_FIELDS = ("density", "streams", "caustic")
-COLUMNS = "columns.json"             # the column copies' record (write_columns)
-COLUMNS_FORMAT = "lamina-pointstack-columns-1"
+COLUMNS = "columns.json"             # the column copies' record ('lamina columns')
 COLUMN_SUFFIX = ".cols"              # '<field file>.cols': the field in (nu, slices, nv[, components]) order
 STREAMS_MAX = 65535                  # the largest count streams.u16 holds; larger ones go to its overflow file
 OVERFLOW_SUFFIX = ".over"            # '<streams file>.over': the exact counts above STREAMS_MAX
@@ -75,7 +73,7 @@ def meaning(name: str, method: str = "point") -> str:
 
 
 def plane_axes(axis: str) -> tuple[int, int, int]:
-    """(w, u, v) axis indices of a plane perpendicular to 'axis': cyclic, as tools/make_image_plane.py (z -> x, y)."""
+    """(w, u, v) axis indices of a plane perpendicular to 'axis': cyclic, as 'lamina plane' (z -> x, y)."""
     w = AXES[axis]
     return w, (w + 1) % 3, (w + 2) % 3
 
@@ -84,11 +82,6 @@ def slice_coords(w0: float, w1: float, n: int) -> np.ndarray:
     """The n slice positions across [w0, w1]: cell centres, so n = 512 over the box puts slice k at the centre of cell k
     of a 512^3 grid."""
     return w0 + (np.arange(n) + 0.5) * (w1 - w0) / n
-
-
-def pixel_coords(a0: float, a1: float, n: int) -> np.ndarray:
-    """The n pixel centres across [a0, a1]."""
-    return a0 + (np.arange(n) + 0.5) * (a1 - a0) / n
 
 
 def field_bytes(name: str, slices: int, nv: int, nu: int) -> int:
@@ -305,7 +298,7 @@ class PointStack:
     def project(self, name: str, k0: int = 0, k1: int | None = None) -> np.ndarray:
         """The mean of a field over slices k0..k1-1 (written ones only): with closely spaced slices the slab's volume
         average, a projected map (an exact stack's density: the slab's exact average). The caustic mask is OR-ed, as a
-        bitmask must never be averaged."""
+        bitmask must never be averaged; the dispersion is the slab's over its mass (_project_dispersion)."""
         k1 = self.slices if k1 is None else int(k1)
         ks = [k for k in range(int(k0), k1) if self.done()[k]]
         if not ks:
@@ -315,88 +308,51 @@ class PointStack:
             for k in ks:
                 out |= self.slice(name, k)
             return out
+        if name == "dispTrace":
+            return self._project_dispersion(ks)
         acc = None
         for k in ks:
             s = self.slice(name, k).astype(np.float64)
             acc = s if acc is None else acc + s
         return (acc / len(ks)).astype(np.float32)
 
+    def _project_dispersion(self, ks: list) -> np.ndarray:
+        """sigma_3D of the slab over its mass, as the coarse copies and the 3D view average the dispersion:
+        sqrt(sum rho (sigma^2 + |v - V|^2) / sum rho) along each pixel's column, V its density-weighted velocity (a stack
+        without velocity: sqrt(sum rho sigma^2 / sum rho); without density, or a column without mass: the root of the
+        plain mean of sigma^2)."""
+        shape = (self.nv, self.nu)
+        has_den, has_vel = "density" in self.fields, "velocity" in self.fields and "density" in self.fields
+        m, plain, w = np.zeros(shape), np.zeros(shape), np.zeros(shape)
+        big_v = None
+        if has_vel:
+            p = np.zeros(shape + (3,))
+            for k in ks:
+                rho = self.slice("density", k).astype(np.float64)
+                m += rho
+                p += rho[..., None] * self.slice("velocity", k)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                big_v = np.where(m[..., None] > 0, p / m[..., None], 0.0)
+            del p
+            m[:] = 0.0
+        for k in ks:
+            s2 = np.square(self.slice("dispTrace", k).astype(np.float64))
+            plain += s2
+            if has_den:
+                rho = self.slice("density", k).astype(np.float64)
+                m += rho
+                if big_v is not None:
+                    dv = self.slice("velocity", k) - big_v
+                    s2 = s2 + (dv * dv).sum(axis=-1)
+                w += rho * s2
+        with np.errstate(invalid="ignore", divide="ignore"):
+            out = np.where(m > 0, w / m, plain / len(ks)) if has_den else plain / len(ks)
+        return np.sqrt(np.maximum(out, 0.0)).astype(np.float32)
+
     def __repr__(self) -> str:
         n = int(self.done().sum())
         return (f"PointStack({self.path.name}: {self.method}, {self.slices} x {self.nu} x {self.nv}, axis {self.axis}, "
                 f"{n}/{self.slices} slices written, fields {', '.join(self.fields)})")
-
-
-def _columns_of(raw: np.ndarray, tile: int = 256) -> np.ndarray:
-    """(k, nv, nu[, c]) -> (nu, k, nv[, c]): each slice transposed in tiles (cache-friendly), the slices in threads."""
-    from concurrent.futures import ThreadPoolExecutor
-    k, nv, nu = raw.shape[:3]
-    out = np.empty((nu, k, nv) + raw.shape[3:], raw.dtype)
-
-    def one(s):
-        src, dst = raw[s], out[:, s]
-        for i in range(0, nv, tile):
-            for j in range(0, nu, tile):
-                dst[j:j + tile, i:i + tile] = src[i:i + tile, j:j + tile].swapaxes(0, 1)
-
-    with ThreadPoolExecutor(max_workers=max(1, min(8, os.cpu_count() or 1, k))) as pool:
-        list(pool.map(one, range(k)))
-    return out
-
-
-def write_columns(path, fields=None, memory: int = 2 << 30, progress=None, force: bool = False) -> dict:
-    """Write the column copy of each field (all the stack holds, or 'fields') of the stack at 'path': '<file>.cols' in
-    (nu, slices, nv[, components]) order, read 'memory' bytes of slices at a time. Slices not written yet are copied
-    as they read (zeros); 'columns.json' records which were written, and PointStack uses a copy only while that is
-    unchanged, so run it again after more slices are written. Each copy is as big as its field file. A copy that is
-    current is kept unless 'force'. Returns {field: seconds} of the copies written."""
-    st = PointStack(path)
-    names = list(st.fields) if fields is None else [f for f in fields if f in st.fields]
-    done0 = st.done()                                        # BEFORE reading: a slice written meanwhile is not in it
-    key = hashlib.sha1(done0.tobytes()).hexdigest()
-    out = {}
-    for name in names:
-        if not force and st.columns_ready(name):
-            if progress is not None:
-                progress(f"{name}: the column copy is current")
-            continue
-        t0 = time.time()
-        fname, dt, comps = FIELDS[name][0], np.dtype(FIELDS[name][1]), FIELDS[name][2]
-        src = st.array(name)
-        per_slice = st.nv * st.nu * comps * dt.itemsize
-        block = max(1, min(st.slices, int(memory // max(1, 2 * per_slice))))     # the block and its transpose
-        final = st.path / (fname + COLUMN_SUFFIX)
-        tmp = final.with_name(final.name + ".tmp")
-        row = st.slices * st.nv * comps * dt.itemsize          # one column: all slices of it
-        with open(tmp, "wb") as fh:
-            fh.truncate(st.nu * row)
-            for k0 in range(0, st.slices, block):
-                k1 = min(st.slices, k0 + block)
-                raw = np.array(src[k0:k1])                          # one sequential read of the block
-                blk = _columns_of(raw)                              # (nu, k, nv[, c])
-                del raw
-                at = k0 * st.nv * comps * dt.itemsize
-                for i in range(st.nu):
-                    fh.seek(i * row + at)
-                    fh.write(blk[i].data)
-                del blk
-                if progress is not None:
-                    progress(f"{name}: slices {k0}..{k1 - 1} of {st.slices} ({time.time() - t0:.0f} s)")
-            fh.flush()
-            os.fsync(fh.fileno())
-        os.replace(tmp, final)
-        rec_path = st.path / COLUMNS
-        try:
-            rec = json.loads(rec_path.read_text())
-        except (OSError, ValueError):
-            rec = {}
-        rec.setdefault("format", COLUMNS_FORMAT)
-        rec.setdefault("fields", {})[name] = {"done": key, "written": int(done0.sum()),
-                                             "made": time.strftime("%Y-%m-%d %H:%M:%S")}
-        rec_path.write_text(json.dumps(rec, indent=1) + "\n")
-        st._maps.pop(name + COLUMN_SUFFIX, None)
-        out[name] = time.time() - t0
-    return out
 
 
 def find_stacks(snapdir) -> list:

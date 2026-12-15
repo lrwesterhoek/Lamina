@@ -111,6 +111,20 @@ struct Extrema {
 // The minima cells of 'field' over a box of 'footprint' cells (field == its box minimum), in C order.
 std::vector<Cell> local_extrema(const Grid<float>& field, int footprint, bool periodic, bool maxima);
 
+// Eigenvalues (ascending) and eigenvectors (columns, each signed so its largest component is positive) of symmetric
+// row-major 3x3 matrices of 'dim' rows; one per thread (it holds a workspace).
+class SymmetricEigen {
+public:
+    explicit SymmetricEigen(int dim);
+    ~SymmetricEigen();
+    SymmetricEigen(const SymmetricEigen&) = delete;
+    SymmetricEigen& operator=(const SymmetricEigen&) = delete;
+    void solve(const double* h, std::array<double, 3>& ev, std::array<double, 9>& evec);
+
+private:
+    void* impl_;
+};
+
 // (rho - mean) / mean in place, float32 as calculate_density_contrast; returns the mean (float32).
 float density_contrast_inplace(Grid<float>& rho);
 

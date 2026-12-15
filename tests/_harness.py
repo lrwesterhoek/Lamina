@@ -20,11 +20,15 @@ class Skip(Exception):
 
 def setup(prefix, paths=("python", "python/plot"), mpl_agg=True, figures_sub=None):
     """The suites' preamble: each of 'paths' (repo-relative) put at the front of sys.path, a fresh temp folder
-    (mkdtemp 'prefix') as DTFE_FIGURES_ROOT (or its subfolder 'figures_sub'), removed at exit. Returns the temp folder."""
+    (mkdtemp 'prefix') as DTFE_FIGURES_ROOT (or its subfolder 'figures_sub') and lamina's cache folder, removed at
+    exit. Returns the temp folder."""
     for p in paths:
         sys.path.insert(0, str(REPO / p))
     tmp = tempfile.mkdtemp(prefix=prefix)
     os.environ["DTFE_FIGURES_ROOT"] = str(Path(tmp) / figures_sub) if figures_sub else tmp
+    # lamina's own cache (catalogues of read-only folders, the fate links) in the temp folder: a suite never writes
+    # the user's (a test that wants another sets LAMINA_CACHE_DIR after this)
+    os.environ["LAMINA_CACHE_DIR"] = str(Path(tmp) / "lamina_cache")
     if mpl_agg:
         os.environ.setdefault("MPLBACKEND", "Agg")
     atexit.register(shutil.rmtree, tmp, True)

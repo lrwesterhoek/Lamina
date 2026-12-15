@@ -5,7 +5,7 @@
 #   C combined_ics.hdf5 still passed as --ps-lagrangian-input; empty PS_LAGRANGIAN_INPUT= forces it off   D no source: skipped with a message, exit 1
 #   E exit status: nothing processed exits 1, a partial skip stays 0   F no macOS-only command on the critical path
 #   G per-family data layout (<root>/<family>/<sim>), run_ps_pipeline.sh discovery and exit codes
-#   H run_dtfe.sh exact/sampled defaults, SCALAR_DATASET, padding defaults, AUTO_TUNE_REPORT   I download_snapshots.sh + merge_HDF5.py never merge half a download
+#   H run_dtfe.sh exact/sampled defaults, SCALAR_DATASET, padding defaults, AUTO_TUNE_REPORT   I download_snapshots.sh + lamina merge never merge half a download
 #   J --help/--version/DRY_RUN, no default data root or sim, driver_options   K the binaries' help lists the options the scripts and launcher use
 #   L install_lib.sh keeps a user's binaries through a failed rebuild   M run-log names (.partial, .runlog, .failed)   N Makefile stamps in the object dirs
 #   O single-instance lock and preflight   P run_ps_pipeline.sh freshness test against the run log   R PS_MERGE, SAMPLE_POINTS, --resume from a checkpoint
@@ -24,20 +24,34 @@ precision_double && export DTFE_PRECISION=double     # the drivers' own switch (
 unset DTFE_RUN_MODE DTFE_GPU
 unset SCALAR_DATASET                    # (a developer's export would add a particle field to every driver run here)
 
-export PYTHON="${PY}"                   # (tests/lib.sh) run_ps_pipeline.sh runs make_image_plane.py with the same python
+export PYTHON="${PY}"                   # (tests/lib.sh) run_ps_pipeline.sh reads a plane's sidecar with the same python
+# Which drivers: the scripts hand over to 'lamina run' by default; this suite checks the bash steps unless LAMINA_RUN=1
+# says lamina (then always this checkout's ./lamina or LAMINA_BIN, never a stand-in 'lamina' of a copied repo below)
+export LAMINA_RUN="${LAMINA_RUN:-0}"
+case "${LAMINA_RUN}" in
+    0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) DRIVERS_VIA="the bash steps (LAMINA_RUN=${LAMINA_RUN})" ;;
+    *) export LAMINA_BIN="${LAMINA_BIN:-${ROOT_DIR}/lamina}"; DRIVERS_VIA="lamina run (${LAMINA_BIN})" ;;
+esac
 
 N="${N:-16}"
 GRID="${GRID:-24}"
 BOX="${BOX:-100.0}"
 TMP="${TMP_DIR:-${DTFE_TEST_TMP}}/run_scripts"
+# the drivers' own temp files (a driver killed outright leaves its 'dtfe-run-start.*' marker) go to a folder of this
+# suite's, removed at its end, never into the caller's TMPDIR
+SUITE_TMPDIR="$(mktemp -d "${TMPDIR:-/tmp}/dtfe-run-scripts.XXXXXX")"
+trap 'rm -rf "${SUITE_TMPDIR}"' EXIT
+export TMPDIR="${SUITE_TMPDIR}"
 export DTFE_FIGURES_ROOT="${TMP}/figures"   # the pipeline's plots: never the caller's figure root
 DRIVER="scripts/run_ps_dtfe.sh"
 
 echo "============================================================"
 echo " run_ps_dtfe.sh contract check   N=${N}^3  grid=${GRID}^3"
+echo " drivers: ${DRIVERS_VIA}"
 echo "============================================================"
 
 build_target "${1:-}" PS-DTFE o_ps
+build_target "${1:-}" lamina o_lamina          # the pipeline's image planes (G), the merges (I)
 precision_require "${PS_BIN}"
 [ -x "${PS_BIN}" ] || { echo "FAIL: ${PS_BIN} not built"; exit 1; }
 
@@ -187,7 +201,7 @@ rc=0; env "${G_AVG[@]}" DRY_RUN=1 SIMS=all DTFE_DATA_ROOT="${FAMROOT}" scripts/r
 check_rc "$(has01 "${TMP}/g_pipeline.log" '^Simulations:.* FAM-1-Dark')" \
       "run_ps_pipeline.sh discovers the nested FAM-1-Dark"
 check_rc "$([ "${rc}" = "0" ] && echo 0 || echo 1)" "... and a dry run with a snapshot to plan exits 0 (${rc})"
-# the pipeline's knobs: the plane's geometry reaches make_image_plane.py, and a plane whose sidecar has another
+# the pipeline's knobs: the plane's geometry reaches 'lamina plane', and a plane whose sidecar has another
 # geometry is regenerated; its run_ps_dtfe.sh call passes the deposit but neither the device nor the run mode
 env "${G_AVG[@]}" DRY_RUN=1 SUBSAMPLES=2 SIMS=all DTFE_DATA_ROOT="${FAMROOT}" scripts/run_ps_pipeline.sh >"${TMP}/g_pipeline_s.log" 2>&1 || true
 check_rc "$([ "$(has01 "${TMP}/g_pipeline.log" '^\+ env .* DTFE_EXACT_AVERAGE=1 .*run_ps_dtfe\.sh -s FAM-1-Dark -g [0-9]+ 99$')" = 0 ] \
@@ -199,7 +213,7 @@ check_rc "$([ "$(has01 "${TMP}/g_pipeline.log" '^\+ env .* DTFE_EXACT_AVERAGE=1 
 check_rc "$([ "$(has01 "${TMP}/g_pipeline_s.log" '^\+ env .* DTFE_EXACT_AVERAGE=0 .*run_ps_dtfe\.sh -s FAM-1-Dark -g [0-9]+ 99$')" = 0 ] \
          && [ "$(lacks "${TMP}/g_pipeline_s.log" '^\+ env .*( DTFE_GPU=| DTFE_RUN_MODE=| -m( |$))')" = 0 ] && echo 0 || echo 1)" \
       "... SUBSAMPLES=2 alone: the sampled deposit (DTFE_EXACT_AVERAGE=0 handed on), no -m"
-check_rc "$(has01 "${TMP}/g_pipeline.log" 'make_image_plane.py .*--planes 1 --thickness 2 --supersample 1 -o ')" \
+check_rc "$(has01 "${TMP}/g_pipeline.log" 'lamina plane .*--planes 1 --thickness 2 --supersample 1 -o ')" \
       "... and makes a single plane without sub-sampling"
 DRY_RUN=1 DTFE_GPU=0 PTS_VEL_GRAD=0 PLANES=4 THICKNESS=3 SUPERSAMPLE=2 PLANE_WINDOW="0 50 0 25" CENTER=40 \
     SIMS=all DTFE_DATA_ROOT="${FAMROOT}" scripts/run_ps_pipeline.sh >"${TMP}/g_pipeline2.log" 2>&1 || true
@@ -207,8 +221,8 @@ check_rc "$([ "$(has01 "${TMP}/g_pipeline2.log" '^\+ env .*PTS_VEL_GRAD=0 .*run_
          && [ "$(lacks "${TMP}/g_pipeline2.log" '^\+ env .* DTFE_GPU=')" = 0 ] \
          && grep -aqF '   GPU: DTFE_GPU=0   deposit: ' "${TMP}/g_pipeline2.log" && echo 0 || echo 1)" \
       "PTS_VEL_GRAD=0 is passed on; DTFE_GPU=0 is no word of the call (the environment carries it), the header names it"
-check_rc "$(has01 "${TMP}/g_pipeline2.log" 'make_image_plane.py .*--axis z --nu [0-9]+ --planes 4 --thickness 3 --supersample 2 --center 40 --plane-window 0 50 0 25 -o ')" \
-      "PLANES, THICKNESS, SUPERSAMPLE, CENTER and PLANE_WINDOW reach make_image_plane.py"
+check_rc "$(has01 "${TMP}/g_pipeline2.log" 'lamina plane .*--axis z --nu [0-9]+ --planes 4 --thickness 3 --supersample 2 --center 40 --plane-window 0 50 0 25 -o ')" \
+      "PLANES, THICKNESS, SUPERSAMPLE, CENTER and PLANE_WINDOW reach 'lamina plane'"
 # run_ps_dtfe.sh's other knobs, which reach it in the environment: a dry run plans its call and makes no cache folder
 DRY_RUN=1 DTFE_GPU=0 PTS_VEL_GRAD=0 PLANES=4 THICKNESS=3 SUPERSAMPLE=2 PLANE_WINDOW="0 50 0 25" CENTER=40 \
     SUBSAMPLES=2 PS_MERGE=index-order DTFE_RESUME=0 TESSELLATION_CACHE="${TMP}/g_tc" PARALLEL_TRIANGULATION=1 \
@@ -239,7 +253,7 @@ check_rc "$(has01 "${TMP}/g_pipe_snaps.log" 'FAM-1-Dark: no combined snapshots n
 rc=0; DRY_RUN=1 SIMS="FAM-1-Drak FAM-1-Dark" DTFE_DATA_ROOT="${FAMROOT}" scripts/run_ps_pipeline.sh >"${TMP}/g_pipe_half.log" 2>&1 || rc=$?
 check_rc "$([ "${rc}" = "0" ] && echo 0 || echo 1)" "one simulation of two without snapshots is a partial skip: exit 0 (${rc})"
 # a real plane (tiny), then the same geometry is reused and another one regenerates it
-"${PY}" python/tools/make_image_plane.py --combined "${FAMROOT}/FAM/FAM-1-Dark/snapdir_099/combined_099.hdf5" \
+./lamina plane --combined "${FAMROOT}/FAM/FAM-1-Dark/snapdir_099/combined_099.hdf5" \
     --mpc-unit 1 --axis z --nu 8 --planes 1 -o "${FAMROOT}/FAM/FAM-1-Dark/hires_plane_z8" >/dev/null 2>&1 || true
 if [ -f "${FAMROOT}/FAM/FAM-1-Dark/hires_plane_z8.json" ]; then
     DRY_RUN=1 NU=8 SIMS=all DTFE_DATA_ROOT="${FAMROOT}" scripts/run_ps_pipeline.sh >"${TMP}/g_pipeline3.log" 2>&1 || true
@@ -250,8 +264,9 @@ if [ -f "${FAMROOT}/FAM/FAM-1-Dark/hires_plane_z8.json" ]; then
           "another plane count regenerates the plane (and so every snapshot)"
     check_rc "$([ -f "${FAMROOT}/FAM/FAM-1-Dark/hires_plane_z8.bin" ] && echo 0 || echo 1)" \
           "... but a DRY_RUN removes nothing"
-    # a comparison that FAILS (here: no python) is not 'differs': the plane stays, the sim is skipped with !!
-    rc5=0; PYTHON=/nonexistent/python3 NU=8 SIMS=all DTFE_DATA_ROOT="${FAMROOT}" scripts/run_ps_pipeline.sh >"${TMP}/g_pipeline5.log" 2>&1 || rc5=$?
+    # a comparison that FAILS (here: a sub-sample count the tool refuses, exit 1) is not 'differs': the plane stays,
+    # the sim is skipped with !!
+    rc5=0; SUPERSAMPLE=0 NU=8 SIMS=all DTFE_DATA_ROOT="${FAMROOT}" scripts/run_ps_pipeline.sh >"${TMP}/g_pipeline5.log" 2>&1 || rc5=$?
     check_rc "$(has01 "${TMP}/g_pipeline5.log" '^!! FAM-1-Dark: could not compare the plane')" \
           "a failing geometry check is reported, not read as 'differs'"
     check_rc "$([ "${rc5}" != "0" ] && [ -f "${FAMROOT}/FAM/FAM-1-Dark/hires_plane_z8.json" ] && echo 0 || echo 1)" \
@@ -268,7 +283,7 @@ if [ -f "${FAMROOT}/FAM/FAM-1-Dark/hires_plane_z8.json" ]; then
     check_rc "$(has01 "${TMP}/g_pipeline6.log" 'FAM-1-Dark: all snapshots up to date')" "... with nothing to recompute"
     rm -f "${FAMROOT}/FAM/FAM-1-Dark/snapdir_099/ps_output.pts_den" "${FAMROOT}/FAM/FAM-1-Dark/snapdir_099/ps_output.pts_velGrad"
 else
-    echo "   SKIP  plane reuse/regeneration (make_image_plane.py could not write a plane with ${PY})"
+    echo "   SKIP  plane reuse/regeneration ('lamina plane' could not write a plane; is ./lamina built?)"
 fi
 
 echo ""
@@ -481,7 +496,7 @@ else
 fi
 
 echo ""
-echo "(I) download_snapshots.sh + merge_HDF5.py: a half-finished download never becomes a merged snapshot."
+echo "(I) download_snapshots.sh + lamina merge: a half-finished download never becomes a merged snapshot."
 # TNG-like raw chunks: the header of each promises NumFilesPerSnapshot = 4
 DL="${TMP}/DL/SIMX"
 mkdir -p "${DL}/snapdir_099"
@@ -521,7 +536,7 @@ for c in range(4):
             sub = f.create_group("Subhalo"); sub["SubhaloMass"] = np.full(ng[c], 0.5, dtype=np.float32)
 PYEOF
 cp "${DL}/snapdir_099/snap_099.0.hdf5" "${TMP}/snap_099.0.keep"
-merge_dl() { "${PY}" python/tools/merge_HDF5.py -d "${DL}" "$@"; }     # the path has spaces: no word splitting
+merge_dl() { ./lamina merge -d "${DL}" "$@"; }     # the path has spaces: no word splitting
 echo "stale" > "${DL}/snapdir_099/combined_099.hdf5.partial"            # a merge stopped half-way last time
 rc=0; merge_dl --snaps 99 >"${TMP}/i_merge_ok.log" 2>&1 || rc=$?
 check_rc "$([ "${rc}" = "0" ] && echo 0 || echo 1)" "merging 4 complete chunks exits 0 (${rc})"
@@ -583,16 +598,16 @@ check_rc "$(has01 "${TMP}/i_merge_hw.log" 'MISMATCH vs header total \[4294969344
 cp "${TMP}/snap_099.0.keep" "${DL}/snapdir_099/snap_099.0.hdf5"
 # a merge with --delete-chunks, then the same command again: done, not a problem
 DLC="${TMP}/DLC/SIMX"; mkdir -p "${DLC}"; cp -R "${DL}/snapdir_099" "${DLC}/snapdir_099"
-rc=0; "${PY}" python/tools/merge_HDF5.py -d "${DLC}" --delete-chunks --snaps 99 >"${TMP}/i_merge_del.log" 2>&1 || rc=$?
+rc=0; ./lamina merge -d "${DLC}" --delete-chunks --snaps 99 >"${TMP}/i_merge_del.log" 2>&1 || rc=$?
 check_rc "$([ "${rc}" = "0" ] && [ -f "${DLC}/snapdir_099/combined_099.hdf5" ] && [ -z "$(ls "${DLC}"/snapdir_099/snap_099.*.hdf5 2>/dev/null)" ] && echo 0 || echo 1)" \
       "--delete-chunks after a verified merge: exit 0, the combined file, no chunk left (${rc})"
-rc=0; "${PY}" python/tools/merge_HDF5.py -d "${DLC}" --delete-chunks --snaps 99 >"${TMP}/i_merge_del2.log" 2>&1 || rc=$?
+rc=0; ./lamina merge -d "${DLC}" --delete-chunks --snaps 99 >"${TMP}/i_merge_del2.log" 2>&1 || rc=$?
 check_rc "$([ "${rc}" = "0" ] && echo 0 || echo 1)" "the same merge again (no chunks, the combined file there): exit 0, nothing to do (${rc})"
 check_rc "$(has01 "${TMP}/i_merge_del2.log" 'already exists and no chunks are left')" "... and says so"
 check_rc "$(lacks "${TMP}/i_merge_del2.log" 'Done, with problems')" "... with no problem reported"
 # the disk failing while the .partial is written: no file, the error named (ulimit -f caps the file size)
 rm -f "${DL}/snapdir_099/combined_099.hdf5"
-rc=0; ( ulimit -f 40; PYTHONUNBUFFERED=1 merge_dl --snaps 99 ) >"${TMP}/i_merge_disk.log" 2>&1 || rc=$?
+rc=0; ( ulimit -f 40; merge_dl --snaps 99 ) >"${TMP}/i_merge_disk.log" 2>&1 || rc=$?
 check_rc "$([ "${rc}" != "0" ] && [ ! -e "${DL}/snapdir_099/combined_099.hdf5" ] && [ ! -e "${DL}/snapdir_099/combined_099.hdf5.partial" ] && echo 0 || echo 1)" \
       "a write failure (file size limit): non-zero exit, no combined file, no .partial (${rc})"
 check_rc "$(has01 "${TMP}/i_merge_disk.log" 'could not write .*combined_099\.hdf5\.partial')" "... reported as the disk's, not a chunk's"
@@ -646,7 +661,7 @@ for sim, drop in (("NEW", None), ("SHORT", (2, "SubfindHsml")), ("OLD", None), (
         with h5py.File(d / "snap_099.1.hdf5", "r+") as f:
             f["PartType1"]["ParticleIDs"][...] = f["PartType1"]["ParticleIDs"][...][::-1].copy()
 PYEOF
-merge_df() { "${PY}" python/tools/merge_HDF5.py -d "${DF}/$1" --snaps 99 "${@:2}"; }
+merge_df() { ./lamina merge -d "${DF}/$1" --snaps 99 "${@:2}"; }
 fields_df() {   # <sim>: the merged file's other fields against its chunks; 'FIELDS OK', or what is wrong
 "${PY}" - "${DF}/$1/snapdir_099" <<'PYEOF'
 import sys
@@ -1455,6 +1470,8 @@ cp "${TMP}/HASIC/snapdir_099/combined_099.hdf5" "${PDATA}/SIM/snapdir_099/"
 : > "${PDATA}/SIM/combined_ics.hdf5"
 cp scripts/run_ps_pipeline.sh "${MREPO}/scripts/"
 ln -sfn "${ROOT_DIR}/python" "${MREPO}/python"
+# the pipeline's image planes: the real ./lamina, as a COPY ((V) writes a stand-in over this path)
+cp "${ROOT_DIR}/lamina" "${MREPO}/lamina"
 pdrive() {   # <log> [VAR=value ...]: the copied pipeline on SIM (the deposit's knobs unset first); echoes its exit status
     local log="$1"; shift
     local rc=0

@@ -1,117 +1,67 @@
-"""Track (sub)halos along their SubLink main-progenitor branch: SIZE, SHAPE, ORIENTATION, MERGERS and
-the DTFE / PS-DTFE FIELD ENVIRONMENT."""
+"""Track (sub)halos along their SubLink main-progenitor branch: SIZE, SHAPE, ORIENTATION, MERGERS and the DTFE / PS-DTFE
+FIELD ENVIRONMENT. 'lamina halos' measures them from the merger trees, group catalogues, snapshot chunks and grids; this
+script draws its table and keeps each branch as an .npz."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from dtfelib import config
 from pathlib import Path
+import tempfile
 
 import numpy as np
 import matplotlib.pyplot as plt
 
-from dtfelib.cli import make_parser, use_data_root, add_ps_gradient_arg, mean_field_wanted
-from dtfelib.trees import TreeSet
-from dtfelib import groupcat as gc
-from dtfelib import environment as env
-from dtfelib.fields import unit_cos
+from dtfelib.cli import make_parser, use_data_root, add_ps_gradient_arg, mean_field_wanted, require_data_root
+from dtfelib import lamina
 from dtfelib.figures import plot_finite, save_figure   # plot_finite: a line through the finite samples only
 
 FIGURE_ROOT = Path(config.figures_path("halo_tracking"))
 
-BRANCH_FIELDS = ["SubhaloMass", "SubhaloPos", "SubhaloHalfmassRad", "SubhaloSpin",
-                 "Group_R_Crit200", "SubhaloID", "FirstSubhaloInFOFGroupID", "SubhaloGrNr"]
-
-ENV_FIELDS = ("density", "tweb", "vweb")
 WEB_NAMES = {0: "void", 1: "wall", 2: "filament", 3: "node"}
+# the table's per-snapshot arrays, in the order the .npz files kept them
+TRACK_KEYS = ("snap", "redshift", "subfind_id", "central", "mass_msun", "r_half_ckpc", "r200c_ckpc", "b_over_a",
+              "c_over_a", "triaxiality", "major_axis_cos", "spin_cos", "pos_ckpc_h")
+ENV_KEYS = ("env_density", "env_tweb", "env_vweb")
 
 
-def track_one(ts: TreeSet, sim: str, snap0: int, subfind0: int, hubble: float,
-              box_ckpc_h: float, ztab: dict) -> dict:
-    br = ts.main_branch(snap0, subfind0, BRANCH_FIELDS)
-    n = br["SnapNum"].size
-    print(f"  subhalo {subfind0}: branch of {n} snapshots "
-          f"({int(br['SnapNum'][-1])} .. {int(br['SnapNum'][0])})")
+def halo_table(args, work) -> dict:
+    """'lamina halos' for the parsed arguments: its table. SystemExit when lamina refuses."""
+    path = Path(work) / "halos.h5"
+    cmd = ["--sim", args.sim, "--data-root", str(require_data_root()), "--start-snap", args.snap,
+           "--n-halos", args.top, "--min-ratio", repr(float(args.min_ratio)), "-o", path]
+    if args.max_particles != 2_000_000:
+        cmd += ["--max-particles", args.max_particles]
+    if args.subhalo:
+        cmd += ["--subhalos", *args.subhalo]
+    if args.no_environment:
+        cmd += ["--no-environment"]
+    else:
+        cmd += ["--estimator", args.method] + (["--prefix", args.prefix] if args.prefix else []) \
+            + (["--raw"] if args.raw else []) + ["--ps-gradient", "mean-field" if mean_field_wanted(args) else "stored"]
+    try:
+        lamina.run("halos", *cmd, say=print)
+    except RuntimeError as e:
+        raise SystemExit(f"{args.sim}: {e}")
+    return lamina.read_table(path)
 
-    z = np.array([ztab.get(int(s), np.nan) for s in br["SnapNum"]])
-    central = br["FirstSubhaloInFOFGroupID"] == br["SubhaloID"]
 
-    out = {
-        "snap": br["SnapNum"].astype(int),
-        "redshift": z,
-        "subfind_id": br["SubfindID"].astype(int),
-        "central": central,
-        # SIZE (h-free physical-ish units: mass Msun, radii comoving kpc)
-        "mass_msun": br["SubhaloMass"] * 1e10 / hubble,
-        "r_half_ckpc": br["SubhaloHalfmassRad"] / hubble,
-        "r200c_ckpc": np.where(central, br["Group_R_Crit200"], np.nan) / hubble,
-    }
-
-    # SHAPE + ORIENTATION from particles, where groupcat + snapshot chunks exist
-    b_over_a = np.full(n, np.nan)
-    c_over_a = np.full(n, np.nan)
-    triax = np.full(n, np.nan)
-    axes = np.full((n, 3, 3), np.nan)
-    shape_snaps, missing = [], []
-    for i in range(n):
-        s, sid = int(br["SnapNum"][i]), int(br["SubfindID"][i])
-        try:
-            coords = gc.read_subhalo_coordinates(sim, s, sid)
-            if coords.shape[0] < 50:      # too few particles for a meaningful tensor
-                continue
-            sh = gc.shape_from_coords(coords, br["SubhaloPos"][i], box_ckpc_h)
-            b_over_a[i], c_over_a[i], triax[i] = sh["b_over_a"], sh["c_over_a"], sh["triaxiality"]
-            axes[i] = sh["axes"]
-            shape_snaps.append(s)
-        except (FileNotFoundError, IOError):
-            missing.append(s)
-    if shape_snaps:
-        print(f"    particle shapes at {len(shape_snaps)} snapshots: {sorted(shape_snaps)}")
-    if missing:
-        u = sorted(set(missing))
-        print(f"    no particle data (groupcat and/or snapshot chunks) at {len(u)} snapshots -> "
-              f"shape skipped there (e.g. {u[:6]}...)")
-
-    out.update({"b_over_a": b_over_a, "c_over_a": c_over_a, "triaxiality": triax})
-
-    # orientation drift vs the reference (latest) snapshot
-    ref_axis = axes[0, 0] if np.isfinite(axes[0]).all() else None
-    out["major_axis_cos"] = np.array([
-        unit_cos(axes[i, 0], ref_axis) if ref_axis is not None and np.isfinite(axes[i]).all()
-        else np.nan for i in range(n)])
-    spin = br["SubhaloSpin"]
-    out["spin_cos"] = np.array([unit_cos(spin[i], spin[0]) for i in range(n)])
-    out["pos_ckpc_h"] = np.asarray(br["SubhaloPos"], dtype=np.float64)
+def tracks_of(t) -> dict:
+    """{subfind0: track} of a 'lamina halos' table, each track the dict of per-snapshot arrays the figures and the .npz
+    files take (snapshots descending), with the mergers on the figure's x axis (redshift, or snapshot without any)."""
+    out = {}
+    for w in range(int(t["@n_halos"])):
+        pre = f"halo{w}_"
+        tr = {k: np.asarray(t[pre + k]) for k in TRACK_KEYS}
+        tr["snap"] = tr["snap"].astype(int)
+        tr["subfind_id"] = tr["subfind_id"].astype(int)
+        tr["central"] = tr["central"].astype(bool)
+        use_z = np.isfinite(tr["redshift"]).any()
+        tr["merger_x"] = np.asarray(t[pre + "merger_redshift"], dtype=float) if use_z \
+            else np.asarray(t[pre + "merger_snap"]).astype(float)
+        tr["merger_ratio"] = np.asarray(t[pre + "merger_ratio"], dtype=float)
+        if pre + "env_density" in t:
+            tr.update({k: np.asarray(t[pre + k]) for k in ENV_KEYS})
+        out[int(t[f"@{pre}subfind0"])] = tr
     return out
-
-
-def add_environment(tracks: dict, sim: str, method: str, prefix: str | None = None, averaged: bool = True,
-                    mean_field: bool = True):
-    """Sample the field environment for every tracked halo, one grid load per snapshot. tracks: {subfind0: track
-    dict}."""
-    for t in tracks.values():
-        for name in ENV_FIELDS:
-            t[f"env_{name}"] = np.full(t["snap"].size, np.nan)
-
-    all_snaps = sorted({int(s) for t in tracks.values() for s in t["snap"]}, reverse=True)
-    sampled, skipped = [], []
-    for s in all_snaps:
-        where = [(sid, i) for sid, t in tracks.items() for i in np.nonzero(t["snap"] == s)[0]]
-        pos = np.array([tracks[sid]["pos_ckpc_h"][i] for sid, i in where])
-        try:
-            smp = env.sample_fields_at(sim, s, pos, ENV_FIELDS, method=method, averaged=averaged, prefix=prefix,
-                                       mean_field=mean_field)
-        except (FileNotFoundError, ValueError):
-            skipped.append(s)
-            continue
-        sampled.append(s)
-        for k, (sid, i) in enumerate(where):
-            for name in ENV_FIELDS:
-                tracks[sid][f"env_{name}"][i] = smp[name][k]
-    if sampled:
-        print(f"  environment sampled at {len(sampled)} snapshots ({min(sampled)}..{max(sampled)})")
-    if skipped:
-        print(f"  no field grids at {len(skipped)} snapshots -> environment NaN there "
-              f"(e.g. {skipped[:6]}...)")
-    return sampled
 
 
 def plot_one(t: dict, sim: str, subfind0: int, snap0: int, outdir: Path, tag: str = ""):
@@ -199,7 +149,7 @@ def plot_one(t: dict, sim: str, subfind0: int, snap0: int, outdir: Path, tag: st
                         **{k: v for k, v in t.items() if isinstance(v, np.ndarray)})
 
 
-def main():
+def main(argv=None):
     def extra(p):
         p.add_argument("--subhalos", dest="subhalo", type=int, nargs="+", metavar="ID",
                        help="SubfindID(s) at --start-snap to track (default: the --n-halos most massive centrals)")
@@ -209,64 +159,22 @@ def main():
                        help="minimum secondary/main mass ratio for a merger tick (default 0.1)")
         p.add_argument("--no-environment", action="store_true",
                        help="skip sampling the DTFE/PS-DTFE field environment")
+        p.add_argument("--max-particles", type=int, default=2_000_000,
+                       help="a shape from every k-th particle above this many (default 2000000)")
     parser = make_parser("Track subhalo size/shape/orientation/mergers/environment along "
                          "SubLink main-progenitor branches.", snap_option="--start-snap",
                          snap_help="the snapshot the subhalos are chosen at and followed back from (default 99)")
     extra(parser)
     add_ps_gradient_arg(parser)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     # --data-root for the trees, group catalogues, headers and grids alike
     use_data_root(args.data_root)
-
-    ts = TreeSet(args.sim)
-    print(f"{args.sim}: {len(ts.paths)} SubLink chunks in {ts.dir}")
-
-    ztab = gc.redshift_table(args.sim)
-    hubble = box = None
-    try:
-        hd = gc.header(args.sim, args.snap)
-        hubble, box = hd["hubble"], hd["box_ckpc_h"]
-    except FileNotFoundError:
-        snapdirs = sorted(gc.sim_dir(args.sim).glob("snapdir_*/snap_*.hdf5")) or \
-                   sorted(gc.sim_dir(args.sim).glob("snapdir_*/combined_*.hdf5"))
-        if not snapdirs:
-            raise SystemExit(f"no header source (groupcat or snapshot) found for {args.sim}; "
-                             "download groupcats first: ./scripts/download_snapshots.sh -c -s " + args.sim)
-        import h5py
-        with h5py.File(snapdirs[0], "r") as f:
-            hubble = float(f["Header"].attrs["HubbleParam"])
-            box = float(f["Header"].attrs["BoxSize"])
-            if "combined" in snapdirs[0].name:
-                box *= hubble    # combined files are h-free ckpc; convert back to ckpc/h
-
-    subs = args.subhalo or ts.subhalos_at(args.snap, n=args.top).tolist()
-    print(f"tracking {len(subs)} subhalo(s) at snap {args.snap}: {subs}")
-
-    tracks = {}
-    for sid in subs:
-        try:
-            t = track_one(ts, args.sim, args.snap, int(sid), hubble, box, ztab)
-        except KeyError as e:
-            print(f"  ! {e}")
-            continue
-        # merger events onto the branch, mapped to the plot x-axis (redshift or snapshot)
-        ev = ts.mergers_along_branch(args.snap, int(sid), min_ratio=args.min_ratio)
-        if ev["snap"].size:
-            use_z = np.isfinite(t["redshift"]).any()
-            t["merger_x"] = np.array([ztab.get(int(s), np.nan) for s in ev["snap"]]) \
-                if use_z else ev["snap"].astype(float)
-            t["merger_ratio"] = ev["ratio"]
-            print(f"    {ev['snap'].size} merger(s) >= 1:{int(round(1/args.min_ratio))} "
-                  f"at snaps {sorted(set(int(s) for s in ev['snap']))}")
-        else:
-            t["merger_x"], t["merger_ratio"] = np.empty(0), np.empty(0)
-        tracks[int(sid)] = t
+    with tempfile.TemporaryDirectory(prefix="halo-track-") as work:
+        tracks = tracks_of(halo_table(args, work))
 
     # '--ps-gradient stored' changes nothing for standard DTFE (its stored V-web IS the mean field): named only for PS
     stored_ps = not mean_field_wanted(args) and args.method != "dtfe"
-    if tracks and not args.no_environment:
-        add_environment(tracks, args.sim, args.method, prefix=args.prefix, averaged=not args.raw,
-                        mean_field=mean_field_wanted(args))
+    if not args.no_environment:
         for t in tracks.values():
             t["env_method"] = args.method + (f", {args.prefix}" if args.prefix else "") + (", raw" if args.raw else "") \
                 + (", stored PS gradient" if stored_ps else "")

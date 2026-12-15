@@ -1,5 +1,5 @@
 """The Data tab's job, moved out of runspec.py: DataSpec (scripts/download_snapshots.sh for snapshots, group
-catalogues, merger trees and ICs, then python/tools/merge_HDF5.py)."""
+catalogues, merger trees and ICs, then 'lamina merge')."""
 
 from __future__ import annotations
 
@@ -49,7 +49,7 @@ def data_snapshots(sim_path) -> list[int]:
 @dataclass
 class DataSpec:
     """Getting a simulation onto disk: download_snapshots.sh (particle snapshots, group
-    catalogues, merger trees, initial conditions) and merge_HDF5.py (h-free combined files).
+    catalogues, merger trees, initial conditions) and 'lamina merge' (h-free combined files).
     Downloads run first, then merges, one step each. The API key is never on a command line."""
     data_root: str = field(default_factory=lambda: _rs.default_data_root())
     sim: str = ""
@@ -98,10 +98,10 @@ class DataSpec:
             out.append(_rs.Step("download merger trees", dl + ["-t", "-s", self.sim], env))
         if self.download_ics and todo["ics"]:
             out.append(_rs.Step("download initial conditions", dl + ["-i", "-s", self.sim], env))
-        merge = [_rs.PYTHON, str(_rs.MERGE_TOOL), "-d", str(self.sim_path())]
+        merge = [str(_rs.LAMINA), "merge", "-d", str(self.sim_path())]
         tail = ["--delete-chunks"] if self.delete_chunks else []
         # a merge runs only when its download step exited 0: half a download merged is a product with
-        # missing particles (merge_HDF5.py refuses what it can detect; a missing TREE chunk it cannot)
+        # missing particles ('lamina merge' refuses what it can detect; a missing TREE chunk it cannot)
         have = {st.label.split(" ")[1]: st.label for st in out}        # 'snapshots', 'group', 'merger', 'initial'
         if self.merge_snapshots and snaps:
             out.append(_rs.Step(f"merge snapshots {' '.join(snaps)}", merge + ["--snaps", *snaps] + tail, {},

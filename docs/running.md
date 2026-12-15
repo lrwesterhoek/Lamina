@@ -71,7 +71,11 @@ local, non-synced volume.
 on the same inputs load them, whatever their grid, fields or sample points. Any change that would alter them is a
 miss and a rebuild, never a wrong result. A PS-DTFE `--grid-window` run (a zoom, a stack's runs) loads only the
 cells within reach of its window from a cached partition that has an occupancy map, with byte-identical grids;
-`DTFE_WINDOW_LOAD=0` loads every cell.
+`DTFE_WINDOW_LOAD=0` loads every cell. A PS-DTFE composite server with `--flat-mesh` answers each partition from a
+flat mesh beside its cached tessellation (`<cache file>.flat`: the tetrahedra it owns, their vertices and a cell index
+as plain arrays, about half the cache's size), written the first time and mapped from then on: no partition is
+reloaded between requests, and the answers are bit-identical. Explore's server and `./lamina stack --method point` use
+it (`LAMINA_FLAT_MESH=0`, `--no-flat-mesh` turn it off).
 
 **Checkpoints and resume.** A partitioned run saves its merged grids and the finished partitions in
 `<output root>.runlog.checkpoint`. After a crash, `--resume` computes only the missing partitions, and refuses,

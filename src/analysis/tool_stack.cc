@@ -1,0 +1,1780 @@
+// lamina stack: a STACK of image planes through the whole box (or a slab or window of it), written as raw float32 /
+// uint16 / uint8 files that dtfelib.pointstack.PointStack and the launcher's Explore read, with the TNG runs' options
+// (--ps-vertex-mass, the simulation's initial positions, --padding 50, --periodic). Two methods:
+//
+//   --method point (the default): the phase-space fields at every pixel centre of 'slices' parallel planes, one plane per
+//       request to the query server (PS-DTFE '--serve'): the same point evaluation as the pipeline's '--sample-points'
+//       image plane, for a whole volume.
+//   --method exact: every pixel is the EXACT AVERAGE of the field over its cell (the Exact deposit of the '_a' grids), the
+//       cells of a virtual nu x nv x slices grid over the box, by windowed PS-DTFE runs of a few slices each over the
+//       same tessellation cache.
+//
+// Resumable: every finished slice is flushed to disk and marked in 'done.u8' before the next one starts; the same command
+// goes on at the first unfinished slice, also of a stack that the Python pointeval_stack.py started. A stack folder that
+// exists with another geometry, method or other fields is never overwritten: the run refuses (exit 3) and names the
+// difference. Once the stack is complete, its void catalogue is built ('lamina voids <stack>').
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <ctime>
+#include <fcntl.h>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <map>
+#include <optional>
+#include <regex>
+#include <set>
+#include <sstream>
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include "cli.h"
+#include "fieldset.h"
+#include "numpy_ops.h"
+#include "pointstack.h"
+#include "proc.h"
+#include "query_client.h"
+#include "tools.h"
+#include "util.h"
+
+extern char** environ;
+
+namespace fs = std::filesystem;
+
+namespace lamina {
+
+namespace {
+
+const char* const kIcsName = "combined_ics.hdf5";
+constexpr double kPsPadding = 50.0;            // scripts/config.sh PADDING for PS-DTFE: the production runs' value
+constexpr int kRefused = 3;                     // exit status: the folder holds another stack
+// --estimate: memory of a request per point (server records + finalize outputs + both sides' request and reply arrays)
+constexpr int64_t kRecBytes[2] = {46, 118};     // one stream's packed record, without / with the velocity gradient
+constexpr int64_t kPointBytes = 24 + 88 + 24 + 88;
+// --method exact: the program's memory per WINDOW cell for each stored field, and the share of the memory a window may
+// take when --slices-per-run is not given (the partitions' tessellations need the rest)
+const std::map<std::string, int64_t> kExactCellBytes{{"density", 86}, {"streams", 0}, {"caustic", 27},
+                                                     {"velocity", 108}, {"dispTrace", 282}, {"velDiv", 710}};
+constexpr double kExactMemoryShare = 0.30;
+constexpr int64_t kExactMaxSlicesPerRun = 64;
+// --method exact: partitions in flight per run, what the program's memory gate books for each once they all come from
+// the cache (DTFE_CACHED_PARTITION_GB), and the RAM where an early-finished partition waits for the ordered merge
+constexpr int kExactMaxConcurrent = 3;
+constexpr double kExactCachedPartitionGb = 6.0;
+constexpr double kExactMergeParkGb = 8.0;
+const char* const kExactGpuSplit = "share";
+const char* const kExactGpuShare = "0.4";
+const char* const kFavorDefault = "accuracy";
+constexpr int64_t kNuDefault = 4096, kSlicesDefault = 512;
+constexpr double kExactGpuTetShare = 0.35;
+
+// --method exact: field -> (the program's '--field' values and switches, the file it writes, the redshift exponent of
+// the velocity unit; 0 = none)
+struct ExactSource {
+    std::vector<std::string> opts;
+    std::string suffix;
+    double exp;
+};
+const std::map<std::string, ExactSource>& exact_sources() {
+    static const std::map<std::string, ExactSource> m{
+        {"density", {{}, "a_den", 0.0}},
+        {"streams", {{}, "a_streams", 0.0}},
+        {"caustic", {{"--ps-caustics"}, "causticClass", 0.0}},
+        {"velocity", {{"velocity_a"}, "a_vel", 0.5}},
+        {"dispTrace", {{"dispersion_a"}, "a_velDisp", 1.0}},
+        {"velDiv", {{"gradient_a", "--face-gradient", "--ps-no-mass-flux", "--ps-no-stream-average"}, "a_velGrad", 0.5}},
+    };
+    return m;
+}
+
+const std::vector<std::string> kDefaultFields{"density", "streams", "caustic"};
+
+int64_t streams_cap() {
+    int64_t cap = kStreamsMax;
+    if (const char* e = std::getenv("DTFE_STACK_STREAMS_CAP")) {
+        try {
+            cap = std::min<int64_t>(cap, std::stoll(e));
+        } catch (...) {
+        }
+    }
+    return cap;
+}
+
+// ---------------------------------------------------------------------------------------------- small formatting
+std::string f(const char* fmt, double v) {
+    char b[64];
+    std::snprintf(b, sizeof b, fmt, v);
+    return b;
+}
+std::string g(double v) { return f("%g", v); }
+
+// Python's f"{n:,}"
+std::string commas(int64_t n) {
+    std::string s = std::to_string(n < 0 ? -n : n), out;
+    for (size_t i = 0; i < s.size(); i++) {
+        if (i && (s.size() - i) % 3 == 0) out += ',';
+        out += s[i];
+    }
+    return n < 0 ? "-" + out : out;
+}
+
+std::string hhmm_in(double seconds) {
+    const std::time_t t = std::time(nullptr) + std::time_t(seconds);
+    std::tm tm {};
+    localtime_r(&t, &tm);
+    char b[16];
+    std::strftime(b, sizeof b, "%H:%M", &tm);
+    return b;
+}
+
+// Python's str() of a string inside repr()
+std::string py_str_repr(const std::string& s) {
+    const char q = s.find('\'') != std::string::npos && s.find('"') == std::string::npos ? '"' : '\'';
+    std::string out(1, q);
+    for (unsigned char c : s) {
+        if (c == '\\') out += "\\\\";
+        else if (c == (unsigned char)q) out += std::string("\\") + char(q);
+        else if (c == '\n') out += "\\n";
+        else if (c == '\r') out += "\\r";
+        else if (c == '\t') out += "\\t";
+        else if (c < 32 || c == 127) {
+            char h[8];
+            std::snprintf(h, sizeof h, "\\x%02x", c);
+            out += h;
+        } else out += char(c);
+    }
+    return out + q;
+}
+
+std::string py_repr(const json::value& v) {
+    switch (v.kind()) {
+        case json::kind::null: return "None";
+        case json::kind::bool_: return v.get_bool() ? "True" : "False";
+        case json::kind::int64: return std::to_string(v.get_int64());
+        case json::kind::uint64: return std::to_string(v.get_uint64());
+        case json::kind::double_: return py_float_repr(v.get_double());
+        case json::kind::string: return py_str_repr(std::string(v.get_string()));
+        case json::kind::array: {
+            std::string s = "[";
+            bool first = true;
+            for (const auto& e : v.get_array()) {
+                s += (first ? "" : ", ") + py_repr(e);
+                first = false;
+            }
+            return s + "]";
+        }
+        case json::kind::object: {
+            std::string s = "{";
+            bool first = true;
+            for (const auto& kv : v.get_object()) {
+                s += (first ? "" : ", ") + py_str_repr(std::string(kv.key())) + ": " + py_repr(kv.value());
+                first = false;
+            }
+            return s + "}";
+        }
+    }
+    return "?";
+}
+
+bool is_number(const json::value& v) { return v.is_int64() || v.is_uint64() || v.is_double() || v.is_bool(); }
+double as_double(const json::value& v) {
+    if (v.is_bool()) return v.get_bool() ? 1.0 : 0.0;
+    return json_num(v);
+}
+
+// Python's == of two JSON values (1 == 1.0, lists element by element)
+bool py_equal(const json::value& a, const json::value& b) {
+    if (is_number(a) && is_number(b)) return as_double(a) == as_double(b);
+    if (a.kind() != b.kind()) return false;
+    if (a.is_array()) {
+        const auto &x = a.get_array(), &y = b.get_array();
+        if (x.size() != y.size()) return false;
+        for (size_t i = 0; i < x.size(); i++)
+            if (!py_equal(x[i], y[i])) return false;
+        return true;
+    }
+    if (a.is_object()) {
+        const auto &x = a.get_object(), &y = b.get_object();
+        if (x.size() != y.size()) return false;
+        for (const auto& kv : x) {
+            auto it = y.find(kv.key());
+            if (it == y.end() || !py_equal(kv.value(), it->value())) return false;
+        }
+        return true;
+    }
+    return a == b;
+}
+
+// ---------------------------------------------------------------------------------------------- paths
+std::string expanduser(const std::string& p) {
+    if (p == "~" || starts_with(p, "~/")) {
+        if (const char* h = std::getenv("HOME")) return std::string(h) + p.substr(1);
+    }
+    return p;
+}
+
+std::string path_join(const std::string& a, const std::string& b) { return py_path(a + "/" + b); }
+
+// Python's Path.parent / Path.name
+std::string path_parent(const std::string& p0) {
+    const std::string p = py_path(p0);
+    const size_t s = p.rfind('/');
+    if (s == std::string::npos) return ".";
+    if (s == 0) return "/";
+    if (p == "//") return p;
+    return p.substr(0, s);
+}
+std::string path_name(const std::string& p0) {
+    const std::string p = py_path(p0);
+    const size_t s = p.rfind('/');
+    const std::string n = s == std::string::npos ? p : p.substr(s + 1);
+    return n == "." ? "" : n;
+}
+
+bool is_file(const std::string& p) {
+    struct stat st {};
+    return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+bool is_dir(const std::string& p) {
+    struct stat st {};
+    return stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+bool exists(const std::string& p) {
+    struct stat st {};
+    return stat(p.c_str(), &st) == 0;
+}
+
+std::string repo_root() {
+    const std::string self = self_exe_path();
+    return self.empty() ? "." : fs::path(self).parent_path().string();
+}
+
+// sys.exit("message"): the message on stderr, status 1
+struct Exit : std::runtime_error {
+    int code;
+    Exit(const std::string& m, int c = 1) : std::runtime_error(m), code(c) {}
+};
+[[noreturn]] void die(const std::string& m) { throw Exit(m); }
+
+// ---------------------------------------------------------------------------------------------- the options
+struct Args {
+    std::string sim, combined, ics, axis = "z", out, cache, run_mode = "performance", favor, gpu_split, gpu_share, binary;
+    std::string method = "point";
+    std::optional<int> snap, grid, nu, slices;
+    double mpc_unit = 1000.0, cached_partition_gb = kExactCachedPartitionGb, gpu_tet_share = kExactGpuTetShare,
+           padding = kPsPadding;
+    std::vector<double> range, window;
+    std::vector<std::string> fields = kDefaultFields;
+    int partition = 0, slices_per_run = 0, max_concurrent = kExactMaxConcurrent, rows_per_request = 0, max_slices = 0;
+    bool estimate = false, no_vertex_mass = false, no_caffeinate = false, no_voids = false, ics_given = false;
+    bool no_flat_mesh = false;
+};
+
+// ---------------------------------------------------------------------------------------------- the log
+class Log {
+public:
+    explicit Log(const std::string& path) {
+        if (!path.empty()) f_ = std::fopen(path.c_str(), "a");
+    }
+    ~Log() {
+        if (f_) std::fclose(f_);
+    }
+    void operator()(const std::string& msg = "") {
+        std::cout << msg << std::endl;
+        if (f_) {
+            std::fprintf(f_, "%s  %s\n", now_text().c_str(), msg.c_str());
+            std::fflush(f_);
+        }
+    }
+
+private:
+    FILE* f_ = nullptr;
+};
+
+// ---------------------------------------------------------------------------------------------- geometry
+struct Header {
+    double box = 0, redshift = 0, time = 1;
+    int64_t particles = 0;
+};
+
+Header read_header(const std::string& combined, double mpc_unit) {
+    H5Quiet q;
+    Header h;
+    auto box = h5_attr(combined, "Header", "BoxSize");
+    if (!box || box->empty()) die(combined + ": no Header/BoxSize");
+    h.box = (*box)[0] / mpc_unit;
+    auto z = h5_attr(combined, "Header", "Redshift");
+    h.redshift = z && !z->empty() ? (*z)[0] : 0.0;
+    auto t = h5_attr(combined, "Header", "Time");
+    h.time = t && !t->empty() ? (*t)[0] : 1.0 / (1.0 + h.redshift);
+    auto np = h5_attr(combined, "Header", "NumPart_Total");
+    if (!np) np = h5_attr(combined, "Header", "NumPart_ThisFile");
+    if (np)
+        for (double v : *np) h.particles += int64_t(v);
+    return h;
+}
+
+struct Geometry {
+    std::string axis, u_axis, v_axis;
+    double u0, u1, v0, v1, w0, w1;
+    int64_t nu, nv, slices;
+    std::vector<double> coords;
+};
+
+std::pair<int64_t, int64_t> grid_size(const Args& a, double box, double width, double depth) {
+    if (a.grid) return {int64_t(std::nearbyint(*a.grid * width / box)), int64_t(std::nearbyint(*a.grid * depth / box))};
+    return {a.nu ? *a.nu : kNuDefault, a.slices ? *a.slices : kSlicesDefault};
+}
+
+Geometry geometry(const Args& a, double box) {
+    const auto ax = plane_axes(a.axis);
+    Geometry geo;
+    geo.axis = a.axis;
+    geo.u_axis = std::string(1, "xyz"[ax[1]]);
+    geo.v_axis = std::string(1, "xyz"[ax[2]]);
+    if (!a.window.empty()) {
+        geo.u0 = a.window[0], geo.u1 = a.window[1], geo.v0 = a.window[2], geo.v1 = a.window[3];
+    } else {
+        geo.u0 = 0.0, geo.u1 = box, geo.v0 = 0.0, geo.v1 = box;
+    }
+    if (!a.range.empty()) geo.w0 = a.range[0], geo.w1 = a.range[1];
+    else geo.w0 = 0.0, geo.w1 = box;
+    if (!(geo.u1 > geo.u0 && geo.v1 > geo.v0 && geo.w1 > geo.w0)) die("an empty --window or --range");
+    auto [nu, slices] = grid_size(a, box, geo.u1 - geo.u0, geo.w1 - geo.w0);
+    if (nu < 2 || slices < 1)
+        die(!a.grid ? "--nu must be at least 2 and --slices at least 1"
+                    : "--grid " + std::to_string(*a.grid) +
+                          ": the --window or --range holds less than 2 pixels or 1 slice of that grid");
+    geo.nu = nu;
+    geo.slices = slices;
+    geo.nv = std::max<int64_t>(2, int64_t(std::nearbyint(double(nu) * (geo.v1 - geo.v0) / (geo.u1 - geo.u0))));
+    geo.coords = centre_coords(geo.w0, geo.w1, geo.slices);
+    return geo;
+}
+
+// --method exact: the virtual full grid whose cells are the stack's pixels and slabs (x y z), and the stack's offset in it
+std::pair<std::array<int64_t, 3>, std::array<int64_t, 3>> exact_grid(const Geometry& geo, double box) {
+    const auto ax = plane_axes(geo.axis);
+    std::array<int64_t, 3> n{}, c0{};
+    struct Span {
+        int a;
+        double lo, hi;
+        int64_t cells;
+    };
+    // (the order Python's dict of spans takes: w, u, v)
+    const Span spans[3] = {{ax[0], geo.w0, geo.w1, geo.slices}, {ax[1], geo.u0, geo.u1, geo.nu}, {ax[2], geo.v0, geo.v1, geo.nv}};
+    for (const auto& s : spans) {
+        const double d = (s.hi - s.lo) / double(s.cells);
+        const double full = box / d, first = s.lo / d;
+        if (std::fabs(full - std::nearbyint(full)) > 1e-6 * full ||
+            std::fabs(first - std::nearbyint(first)) > 1e-6 * std::max(1.0, full))
+            die(std::string("--method exact: the ") + "xyz"[s.a] + " cells (" + std::to_string(s.cells) + " over " + g(s.lo) +
+                ".." + g(s.hi) + ") do not tile the box (" + g(box) + "): choose a --window / --range whose width is a " +
+                "whole number of cells of a grid over the box, starting on one of its cell edges");
+        n[size_t(s.a)] = int64_t(std::nearbyint(full));
+        c0[size_t(s.a)] = int64_t(std::nearbyint(first));
+    }
+    return {n, c0};
+}
+
+int64_t exact_cell_bytes(const std::vector<std::string>& fields) {
+    int64_t b = kExactCellBytes.at("density");
+    for (const auto& n : fields)
+        if (n != "density") b += kExactCellBytes.at(n);
+    return b;
+}
+
+// Python's float // float
+double py_floordiv(double a, double b) {
+    const double mod = std::fmod(a, b);
+    double div = (a - mod) / b;
+    if (mod != 0.0 && ((b < 0) != (mod < 0))) div -= 1.0;
+    double fl = std::floor(div);
+    if (div - fl > 0.5) fl += 1.0;
+    return fl;
+}
+
+int64_t exact_slices_per_run(const Args& a, const std::vector<std::string>& fields, int64_t nu, int64_t nv) {
+    if (a.slices_per_run > 0) return a.slices_per_run;
+    const double per_slice = double(nu * nv * exact_cell_bytes(fields)) * 1.25;
+    const int64_t fit = int64_t(py_floordiv(kExactMemoryShare * physical_memory_bytes(), per_slice));
+    return std::max<int64_t>(1, std::min<int64_t>(kExactMaxSlicesPerRun, fit));
+}
+
+// The partition split already in the tessellation cache for this snapshot (the most complete set), as the launcher's
+// exact zoom picks it (python/gui/grids.py cached_partition_sets), or none.
+std::optional<std::array<int, 3>> cached_split(const std::string& cache, const std::string& combined, const std::string& ics) {
+    const std::string d = expanduser(cache);
+    if (!is_dir(d)) return std::nullopt;
+    std::vector<std::string> names;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(d, ec)) {
+        const std::string n = e.path().filename().string();
+        if (starts_with(n, "tess_") && ends_with(n, ".tess")) names.push_back(n);
+    }
+    std::sort(names.begin(), names.end());
+    const std::string want_input = canonical_path(combined) + " " + cache_file_stamp(combined);
+    const std::string want_lag = ics.empty() ? "" : canonical_path(ics) + " ";
+    std::vector<std::pair<std::array<int, 3>, int>> sets;      // in order of first appearance
+    for (const auto& n : names) {
+        std::ifstream in(path_join(d, n), std::ios::binary);
+        char magic[8];
+        if (!in.read(magic, 8) || std::memcmp(magic, "DTFETESS", 8) != 0) continue;
+        uint32_t len = 0;
+        if (!in.read(reinterpret_cast<char*>(&len), 4) || !(len > 0 && len < (1u << 20))) continue;
+        std::string desc(len, '\0');
+        if (!in.read(desc.data(), len)) continue;
+        char marker[8];
+        if (!in.read(marker, 8) || std::memcmp(marker, "DTFECHK1", 8) != 0) continue;
+        std::map<std::string, std::string> fl;
+        std::istringstream ss(desc);
+        std::string line;
+        while (std::getline(ss, line)) {
+            if (!line.empty() && line.back() == '\r') line.pop_back();
+            const size_t eq = line.find('=');
+            const std::string key = line.substr(0, eq);
+            const std::string val = eq == std::string::npos ? "" : line.substr(eq + 1);
+            if (!key.empty() && !fl.count(key)) fl[key] = val;
+        }
+        if (fl["format"] != "3" || fl["input"] != want_input) continue;
+        if (!want_lag.empty() && !starts_with(fl["lagrange"], want_lag)) continue;
+        std::string per = fl.count("periodic") ? fl["periodic"] : "1";
+        per.erase(0, per.find_first_not_of(" \t\n"));
+        per.erase(per.find_last_not_of(" \t\n") + 1);
+        if (per != "1") continue;
+        const std::string part = fl["partition"];
+        const size_t sp = part.find(' ');
+        if (sp == std::string::npos) continue;
+        const std::string on = part.substr(0, sp);
+        std::string triple = part.substr(sp + 1);
+        triple = triple.substr(0, triple.find(' '));
+        while (!triple.empty() && triple.front() == ',') triple.erase(0, 1);
+        while (!triple.empty() && triple.back() == ',') triple.pop_back();
+        std::vector<int> nums;
+        bool bad = false;
+        std::stringstream ts(triple);
+        std::string tok;
+        while (std::getline(ts, tok, ',')) {
+            if (tok.empty()) continue;
+            try {
+                size_t used = 0;
+                nums.push_back(std::stoi(tok, &used));
+                if (used != tok.size()) bad = true;
+            } catch (...) {
+                bad = true;
+            }
+        }
+        if (bad || on != "1" || nums.size() != 3) continue;
+        const std::array<int, 3> t{nums[0], nums[1], nums[2]};
+        auto it = std::find_if(sets.begin(), sets.end(), [&](const auto& s) { return s.first == t; });
+        if (it == sets.end()) sets.push_back({t, 1});
+        else it->second++;
+    }
+    if (sets.empty()) return std::nullopt;
+    // max over (share of the split cached, partitions cached); the first such set wins a tie
+    size_t best = 0;
+    auto key = [&](size_t i) {
+        const auto& t = sets[i].first;
+        return std::make_pair(double(sets[i].second) / double(int64_t(t[0]) * t[1] * t[2]), sets[i].second);
+    };
+    for (size_t i = 1; i < sets.size(); i++)
+        if (key(i) > key(best)) best = i;
+    return sets[best].first;
+}
+
+std::vector<std::vector<int64_t>> runs_of(const std::vector<int64_t>& todo, int64_t k) {
+    std::vector<std::vector<int64_t>> out;
+    std::vector<int64_t> cur;
+    for (int64_t s : todo) {
+        if (!cur.empty() && (s != cur.back() + 1 || int64_t(cur.size()) == k)) {
+            out.push_back(cur);
+            cur.clear();
+        }
+        cur.push_back(s);
+    }
+    if (!cur.empty()) out.push_back(cur);
+    return out;
+}
+
+std::string favor_text(const Args& a) {
+    if (a.favor == "accuracy") return "accuracy (every partition on the CPU, in double: the exact field to the output's rounding)";
+    return "speed (GPU split " + a.gpu_split + (a.gpu_split == "share" ? ", share " + a.gpu_share : "") +
+           "; --favor accuracy keeps the CPU alone)";
+}
+
+std::string default_cache(const std::string& near) {
+    if (is_dir(near) && canonical_path(near).find("Mobile Documents") == std::string::npos && access(near.c_str(), W_OK) == 0)
+        return path_join(near, ".dtfe-tessellation-cache");
+    const char* h = std::getenv("HOME");
+    const std::string home = h ? h : "/";
+#ifdef __APPLE__
+    return path_join(home, "Library/Caches/DTFE/tessellations");
+#else
+    return path_join(home, ".cache/DTFE/tessellations");
+#endif
+}
+
+std::string revision() {
+    auto out = run_capture({"git", "-C", repo_root(), "describe", "--always", "--dirty"}, 10.0);
+    if (!out) return "unknown";
+    std::string s = *out;
+    s.erase(0, s.find_first_not_of(" \t\r\n"));
+    const size_t e = s.find_last_not_of(" \t\r\n");
+    s = e == std::string::npos ? "" : s.substr(0, e + 1);
+    return s.empty() ? "unknown" : s;
+}
+
+// numpy's a.mean(dtype=np.float64) of a float32 array: pairwise sums of the iterator's 8192-element buffers
+double np_mean_f32(const float* a, int64_t n) {
+    double acc = 0.0;
+    for (int64_t i = 0; i < n; i += 8192) acc = acc + pairwise_sum<float, double>(a + i, std::min<int64_t>(8192, n - i));
+    return acc / double(n);
+}
+
+// ---------------------------------------------------------------------------------------------- writing slices
+class SliceWriter {
+public:
+    SliceWriter(const std::string& out, const std::vector<std::string>& fields, const Geometry& geo, size_t todo, Log& log,
+                int64_t cap)
+        : out_(out), fields_(fields), geo_(geo), log_(log), todo_left_(int64_t(todo)), cap_(cap) {
+        for (const auto& n : fields) {
+            const StackField* sf = stack_field(n);
+            const std::string p = path_join(out, sf->file);
+            const int fd = ::open(p.c_str(), O_RDWR | O_CLOEXEC);
+            if (fd < 0) throw std::runtime_error("[Errno " + std::to_string(errno) + "] " + std::strerror(errno) + ": '" + p + "'");
+            fds_[n] = fd;
+            row_bytes_[n] = geo.nu * sf->comps * sf->item;
+        }
+        const std::string dp = path_join(out, "done.u8");
+        done_fd_ = ::open(dp.c_str(), O_RDWR | O_CLOEXEC);
+        if (done_fd_ < 0) throw std::runtime_error("[Errno " + std::to_string(errno) + "] " + std::strerror(errno) + ": '" + dp + "'");
+    }
+    ~SliceWriter() { close(); }
+
+    void write_rows(const std::string& name, int64_t k, int64_t r0, const void* data, size_t bytes) {
+        const char* p = static_cast<const char*>(data);
+        off_t off = off_t((k * geo_.nv + r0) * row_bytes_.at(name));
+        while (bytes) {
+            const ssize_t w = ::pwrite(fds_.at(name), p, bytes, off);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error(std::string("[Errno ") + std::to_string(errno) + "] " + std::strerror(errno));
+            }
+            p += w;
+            off += w;
+            bytes -= size_t(w);
+        }
+    }
+
+    // slice k's stream counts above the cap, exactly: 'local' their flat indices in the slice (nv x nu)
+    void write_overflow(int64_t k, const std::vector<std::pair<int64_t, uint64_t>>& local) {
+        if (local.empty()) return;
+        std::vector<char> rec(local.size() * 12);
+        for (size_t i = 0; i < local.size(); i++) {
+            const uint64_t idx = uint64_t(k * geo_.nv * geo_.nu + local[i].first);
+            const uint32_t v = uint32_t(std::min<uint64_t>(local[i].second, 0xFFFFFFFFull));
+            std::memcpy(&rec[i * 12], &idx, 8);
+            std::memcpy(&rec[i * 12 + 8], &v, 4);
+        }
+        if (over_fd_ < 0) {
+            const std::string p = path_join(out_, stack_field("streams")->file + ".over");
+            over_fd_ = ::open(p.c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+            if (over_fd_ < 0) throw std::runtime_error("[Errno " + std::to_string(errno) + "] " + std::strerror(errno) + ": '" + p + "'");
+        }
+        size_t left = rec.size();
+        const char* p = rec.data();
+        while (left) {
+            const ssize_t w = ::write(over_fd_, p, left);
+            if (w < 0) {
+                if (errno == EINTR) continue;
+                throw std::runtime_error(std::string("[Errno ") + std::to_string(errno) + "] " + std::strerror(errno));
+            }
+            p += w;
+            left -= size_t(w);
+        }
+    }
+
+    void finish(int64_t k, double seconds, double mean_den, int64_t max_streams, int64_t saturated, const std::string& note = "") {
+        for (const auto& kv : fds_) full_flush(kv.second);
+        if (over_fd_ >= 0) full_flush(over_fd_);       // (on the disk before 'done' says the slice is written)
+        const char one = 1;
+        while (::pwrite(done_fd_, &one, 1, off_t(k)) < 0 && errno == EINTR) {
+        }
+        full_flush(done_fd_);
+        times_.push_back(seconds);
+        todo_left_--;
+        const size_t from = times_.size() > 10 ? times_.size() - 10 : 0;
+        double recent = 0;
+        for (size_t i = from; i < times_.size(); i++) recent += times_[i];
+        const double eta = double(todo_left_) * recent / double(times_.size() - from);
+        std::string line = "slice " + std::to_string(k + 1) + "/" + std::to_string(geo_.slices) + " (" + geo_.axis + " = " +
+                           f("%.4f", geo_.coords[size_t(k)]) + "): " + f("%.1f", seconds) + " s" + note + ", mean density " +
+                           f("%.3g", mean_den) + ", max streams " + std::to_string(max_streams);
+        if (saturated) line += ", " + std::to_string(saturated) + " above " + std::to_string(cap_) + " (exact in the .over file)";
+        line += " | " + std::to_string(n_done()) + "/" + std::to_string(geo_.slices) + " written";
+        if (todo_left_) line += ", ETA " + duration_text(eta) + " (about " + hhmm_in(eta) + ")";
+        log_(line);
+    }
+
+    void close() {
+        for (auto& kv : fds_)
+            if (kv.second >= 0) ::close(kv.second);
+        fds_.clear();
+        if (over_fd_ >= 0) ::close(over_fd_);
+        over_fd_ = -1;
+        if (done_fd_ >= 0) ::close(done_fd_);
+        done_fd_ = -1;
+    }
+
+    void summary() {
+        double total = 0;
+        for (double t : times_) total += t;
+        std::string line = "== " + std::to_string(n_done()) + "/" + std::to_string(geo_.slices) + " slices written in " + out_;
+        if (!times_.empty())
+            line += "; " + std::to_string(times_.size()) + " this run, " + duration_text(total) + " (" +
+                    f("%.1f", total / double(times_.size())) + " s per slice)";
+        log_(line);
+    }
+
+    int64_t n_done() const {
+        std::ifstream in(path_join(out_, "done.u8"), std::ios::binary);
+        int64_t n = 0;
+        char c;
+        while (in.get(c))
+            if (c) n++;
+        return n;
+    }
+
+private:
+    std::string out_;
+    std::vector<std::string> fields_;
+    const Geometry& geo_;
+    Log& log_;
+    std::map<std::string, int> fds_;
+    std::map<std::string, int64_t> row_bytes_;
+    int done_fd_ = -1, over_fd_ = -1;
+    int64_t todo_left_;
+    int64_t cap_;
+    std::vector<double> times_;
+};
+
+// ---------------------------------------------------------------------------------------------- --method point
+std::string find_ps_binary() {
+    std::vector<std::string> cands;
+    if (const char* d = std::getenv("DTFE_BIN_DIR"); d && *d) cands.push_back(path_join(d, "PS-DTFE"));
+    cands.push_back(path_join(repo_root(), "PS-DTFE"));
+    for (const auto& c : cands)
+        if (is_file(c) && access(c.c_str(), X_OK) == 0) return c;
+    const std::string w = which("PS-DTFE");
+    if (!w.empty()) return w;
+    std::string looked;
+    for (const auto& c : cands) looked += c + ", ";
+    throw std::runtime_error("cannot find the 'PS-DTFE' executable. Build it ('scripts/install.sh', or 'make PS-DTFE'), or "
+                             "point DTFE_BIN_DIR at the directory holding it. Looked in: " + looked + "and $PATH.");
+}
+
+int run_point(const Args& a, const std::string& combined, const std::string& ics, const Header& head, const Geometry& geo,
+              const std::vector<std::string>& fields, const std::string& out, const std::string& cache,
+              const std::vector<int64_t>& todo, Log& log, int64_t cap) {
+    const int64_t nv = geo.nv, nu = geo.nu;
+    const bool vel_grad = std::find(fields.begin(), fields.end(), "velDiv") != fields.end();
+    auto has = [&](const char* n) { return std::find(fields.begin(), fields.end(), n) != fields.end(); };
+    const int64_t rows = 0 < a.rows_per_request && a.rows_per_request < nv ? a.rows_per_request : nv;
+    log("   starting the query server on " + path_name(combined) + " (the first start builds every partition into " + cache +
+        ") ...");
+    const auto t0 = std::chrono::steady_clock::now();
+    auto since = [](std::chrono::steady_clock::time_point t) {
+        return std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+    };
+    std::unique_ptr<QueryServer> est;
+    double scale = 1.0;
+    try {
+        QueryServerOptions o;
+        o.binary = a.binary.empty() ? find_ps_binary() : canonical_path(expanduser(a.binary));
+        o.snapshot = combined;
+        o.periodic = true;
+        o.mpc_unit = py_float_repr(a.mpc_unit);
+        o.lagrangian_input = ics;
+        o.caustics = has("caustic");
+        o.velocity_gradient = vel_grad;
+        o.tessellation_cache = cache;
+        o.run_mode = a.run_mode;
+        o.padding = g(a.padding);
+        o.verbose = 1;
+        o.progress = true;
+        o.log_path = path_join(out, "server.log");
+        if (!a.no_vertex_mass) o.options = {"--ps-vertex-mass"};
+        // partitions answered from their flat meshes (written beside the cache the first time): the same values, no
+        // reloads between slices; not one of the stack's settings (a stack continues with or without them)
+        o.flat_mesh = !a.no_flat_mesh;
+        o.partition = a.partition;
+        est = std::make_unique<QueryServer>(o);
+        // peculiar velocities with the snapshot's scale factor (dtfelib.Estimator: its header's Time, else raw units)
+        H5Quiet q;
+        auto t = h5_attr(combined, "Header", "Time");
+        scale = t && !t->empty() ? (*t)[0] : 1.0;
+    } catch (const Interrupted&) {
+        log("stopped (Ctrl-C): the finished slices are kept; the same command goes on from the next one");
+        return 130;
+    } catch (const std::exception& e) {
+        log(std::string("!! the query server did not start: ") + e.what());
+        log("   its log: " + path_join(out, "server.log"));
+        return 1;
+    }
+    (void)head;
+    const std::string parts = est->n_partitions > 1 ? ", " + std::to_string(est->n_partitions) + " partitions (" +
+                                                          std::to_string(est->resident) + " held in memory at once)"
+                                                    : "";
+    log("   server ready in " + duration_text(since(t0)) + ": " + commas(int64_t(est->n_vertices)) + " vertices" + parts);
+
+    const auto ax = plane_axes(a.axis);
+    const std::vector<double> u = centre_coords(geo.u0, geo.u1, nu), v = centre_coords(geo.v0, geo.v1, nv);
+    const double s = std::sqrt(scale);
+    SliceWriter wr(out, fields, geo, todo.size(), log, cap);
+    int rc = 0;
+    try {
+        // one request's stored values, (rows, nu[, 3])
+        std::vector<float> den32, vel32, disp32, div32;
+        std::vector<uint16_t> st16;
+        std::vector<uint8_t> ca8;
+        std::vector<double> den64;
+        for (int64_t k : todo) {
+            const auto t = std::chrono::steady_clock::now();
+            const double w = geo.coords[size_t(k)];
+            int64_t saturated = 0, max_streams = 0;
+            double den_sum = 0.0;
+            for (int64_t r0 = 0; r0 < nv; r0 += rows) {
+                const int64_t r1 = std::min(nv, r0 + rows), n = (r1 - r0) * nu;
+                den64.assign(size_t(n), 0.0);
+                den32.assign(size_t(n), 0.f);
+                if (has("velocity")) vel32.assign(size_t(3 * n), 0.f);
+                if (has("dispTrace")) disp32.assign(size_t(n), 0.f);
+                if (vel_grad) div32.assign(size_t(n), 0.f);
+                st16.assign(size_t(n), 0);
+                ca8.assign(size_t(n), 0);
+                std::vector<std::pair<int64_t, uint64_t>> big;
+                int64_t req_max = INT64_MIN;
+                est->query(
+                    uint64_t(n),
+                    [&](uint64_t i0, uint64_t c, double* xyz) {
+                        for (uint64_t i = 0; i < c; i++) {
+                            const int64_t p = int64_t(i0 + i), row = r0 + p / nu, col = p % nu;
+                            xyz[3 * i + ax[0]] = w;
+                            xyz[3 * i + ax[1]] = u[size_t(col)];
+                            xyz[3 * i + ax[2]] = v[size_t(row)];
+                        }
+                    },
+                    [&](ReplyPart part, const void* data, uint64_t i0, uint64_t c) {
+                        const double* d = static_cast<const double*>(data);
+                        const int32_t* q = static_cast<const int32_t*>(data);
+                        switch (part) {
+                            case ReplyPart::Density:
+                                for (uint64_t i = 0; i < c; i++) {
+                                    den64[i0 + i] = d[i];
+                                    den32[i0 + i] = float(d[i]);
+                                }
+                                break;
+                            case ReplyPart::Velocity:
+                                if (has("velocity"))
+                                    for (uint64_t i = 0; i < 3 * c; i++) vel32[3 * i0 + i] = float(scale != 1.0 ? d[i] * s : d[i]);
+                                break;
+                            case ReplyPart::Dispersion:
+                                if (has("dispTrace"))
+                                    for (uint64_t i = 0; i < c; i++) {
+                                        const double* e = d + 6 * i;
+                                        const double x0 = scale != 1.0 ? e[0] * scale : e[0];
+                                        const double x3 = scale != 1.0 ? e[3] * scale : e[3];
+                                        const double x5 = scale != 1.0 ? e[5] * scale : e[5];
+                                        const double tr = (x0 + x3) + x5;
+                                        disp32[i0 + i] = float(std::sqrt(std::isnan(tr) ? tr : std::max(tr, 0.0)));
+                                    }
+                                break;
+                            case ReplyPart::Streams:
+                                for (uint64_t i = 0; i < c; i++) {
+                                    const int64_t sc = q[i];
+                                    req_max = std::max(req_max, sc);
+                                    st16[i0 + i] = uint16_t(std::min<int64_t>(sc, cap));
+                                    if (sc > cap) big.push_back({r0 * nu + int64_t(i0 + i), uint64_t(sc)});
+                                }
+                                break;
+                            case ReplyPart::Caustic:
+                                for (uint64_t i = 0; i < c; i++) ca8[i0 + i] = uint8_t(q[i] & 0xFF);
+                                break;
+                            case ReplyPart::VelocityGradient:
+                                if (vel_grad)
+                                    for (uint64_t i = 0; i < c; i++) {
+                                        const double* e = d + 9 * i;
+                                        const double g0 = scale != 1.0 ? e[0] * s : e[0];
+                                        const double g4 = scale != 1.0 ? e[4] * s : e[4];
+                                        const double g8 = scale != 1.0 ? e[8] * s : e[8];
+                                        div32[i0 + i] = float((g0 + g4) + g8);
+                                    }
+                                break;
+                        }
+                    });
+                if (has("streams")) {
+                    wr.write_overflow(k, big);
+                    saturated += int64_t(big.size());
+                }
+                den_sum += pairwise_sum<double, double>(den64.data(), n);
+                max_streams = std::max(max_streams, req_max);
+                for (const auto& name : fields) {
+                    if (name == "density") wr.write_rows(name, k, r0, den32.data(), size_t(n) * 4);
+                    else if (name == "streams") wr.write_rows(name, k, r0, st16.data(), size_t(n) * 2);
+                    else if (name == "caustic") wr.write_rows(name, k, r0, ca8.data(), size_t(n));
+                    else if (name == "velocity") wr.write_rows(name, k, r0, vel32.data(), size_t(n) * 12);
+                    else if (name == "dispTrace") wr.write_rows(name, k, r0, disp32.data(), size_t(n) * 4);
+                    else if (name == "velDiv") wr.write_rows(name, k, r0, div32.data(), size_t(n) * 4);
+                }
+            }
+            wr.finish(k, since(t), den_sum / double(nv * nu), max_streams, saturated);
+        }
+    } catch (const Interrupted&) {
+        log("stopped (Ctrl-C): the finished slices are kept; the same command goes on from the next one");
+        rc = 130;
+    } catch (const std::exception& e) {
+        log(std::string("!! stopped: ") + e.what());
+        log("   the finished slices are kept; the server's log: " + path_join(out, "server.log"));
+        rc = 1;
+    }
+    wr.close();
+    try {
+        est->close();
+    } catch (...) {
+    }
+    if (rc == 0) wr.summary();
+    return rc;
+}
+
+// ---------------------------------------------------------------------------------------------- --method exact
+// --gpu-split plan: the '--gpu-share list:' value for a run from the previous run's window tetrahedra per partition
+std::string plan_gpu_split(const std::map<int64_t, int64_t>& prev, double share, int64_t total) {
+    share = std::min(std::max(share, 0.0), 1.0);
+    std::vector<std::pair<int64_t, int64_t>> order(prev.begin(), prev.end());
+    std::sort(order.begin(), order.end(), [](const auto& x, const auto& y) {
+        return x.second != y.second ? x.second > y.second : x.first < y.first;
+    });
+    double gl = 0, cl = 0;
+    std::vector<int64_t> gpu;
+    for (const auto& [pi, n] : order) {
+        if (share >= 1.0 || (share > 0.0 && gl * (1.0 - share) <= cl * share)) {
+            gpu.push_back(pi);
+            gl += double(n);
+        } else {
+            cl += double(n);
+        }
+    }
+    if (share >= 0.5)
+        for (int64_t pi = 0; pi < total; pi++)
+            if (!prev.count(pi)) gpu.push_back(pi);
+    std::sort(gpu.begin(), gpu.end());
+    std::string s = "list:";
+    for (size_t i = 0; i < gpu.size(); i++) s += (i ? "," : "") + std::to_string(gpu[i]);
+    return s;
+}
+
+struct DepositTimes {
+    char device;
+    double seconds;
+    std::optional<int64_t> tets;
+};
+
+// The program's 'partition deposit seconds' line -> {index: (device, seconds, window tets)}
+std::optional<std::map<int64_t, DepositTimes>> parse_gpu_split(const std::string& line) {
+    static const std::regex re(R"(partition deposit seconds[^:]*:\s*(.*)$)");
+    std::smatch m;
+    if (!std::regex_search(line, m, re)) return std::nullopt;
+    std::map<int64_t, DepositTimes> out;
+    std::istringstream ss(m[1].str());
+    std::string tok;
+    while (ss >> tok) {
+        std::vector<std::string> parts;
+        std::stringstream ts(tok);
+        std::string p;
+        while (std::getline(ts, p, ':')) parts.push_back(p);
+        if (!tok.empty() && tok.back() == ':') parts.push_back("");
+        if (parts.size() < 2 || parts[0].empty() || !std::all_of(parts[0].begin(), parts[0].end(), ::isdigit)) continue;
+        if (parts[1].empty() || (parts[1][0] != 'G' && parts[1][0] != 'C')) continue;
+        try {
+            DepositTimes d{parts[1][0], std::stod(parts[1].substr(1)), std::nullopt};
+            if (parts.size() > 2) d.tets = std::stoll(parts[2]);
+            out[std::stoll(parts[0])] = d;
+        } catch (...) {
+            throw std::runtime_error("could not read the program's line: " + line);
+        }
+    }
+    return out;
+}
+
+// Python's json.dumps(..., sort_keys=True): the keys of every object in order
+json::value sorted_keys(const json::value& v) {
+    if (v.is_object()) {
+        std::vector<std::string> keys;
+        for (const auto& kv : v.get_object()) keys.emplace_back(kv.key());
+        std::sort(keys.begin(), keys.end());
+        json::object o;
+        for (const auto& k : keys) o[k] = sorted_keys(v.get_object().at(k));
+        return o;
+    }
+    if (v.is_array()) {
+        json::array arr;
+        for (const auto& e : v.get_array()) arr.push_back(sorted_keys(e));
+        return arr;
+    }
+    return v;
+}
+
+std::vector<std::string> exact_command(const Args& a, const std::string& binary, const std::string& combined,
+                                       const std::string& ics, const std::string& root, const std::vector<std::string>& fields,
+                                       const std::array<int64_t, 3>& vgrid, const std::array<std::array<double, 2>, 3>& window,
+                                       const std::optional<std::array<int, 3>>& split, const std::string& cache,
+                                       const std::string& gpu_share) {
+    std::vector<std::string> grids{"density_a"}, switches;
+    for (const auto& n : fields)
+        for (const auto& o : exact_sources().at(n).opts) {
+            auto& dest = starts_with(o, "--") ? switches : grids;
+            if (std::find(dest.begin(), dest.end(), o) == dest.end()) dest.push_back(o);
+        }
+    std::vector<std::string> cmd{binary, combined, root, "--input-format", "105", "--mpc-unit", py_float_repr(a.mpc_unit), "--grid"};
+    for (auto n : vgrid) cmd.push_back(std::to_string(n));
+    cmd.insert(cmd.end(), {"--periodic", "--padding", g(a.padding), "--grid-window"});
+    for (const auto& pair : window)
+        for (double c : pair) cmd.push_back(f("%.12g", c));
+    cmd.push_back("--field");
+    cmd.insert(cmd.end(), grids.begin(), grids.end());
+    cmd.push_back("--exact");
+    cmd.insert(cmd.end(), switches.begin(), switches.end());
+    if (!a.no_vertex_mass) cmd.push_back("--ps-vertex-mass");
+    if (!ics.empty()) cmd.insert(cmd.end(), {"--ps-lagrangian-input", ics});
+    cmd.insert(cmd.end(), {"--run-mode", a.run_mode, "--tessellation-cache", cache});
+    if (split) {
+        cmd.push_back("--partition");
+        for (int v : *split) cmd.push_back(std::to_string(v));
+    }
+    if (a.max_concurrent > 0) cmd.insert(cmd.end(), {"--max-concurrent", std::to_string(a.max_concurrent)});
+    if (!gpu_share.empty()) cmd.insert(cmd.end(), {"--gpu-share", gpu_share});
+    cmd.insert(cmd.end(), {"--verbose", "2"});
+    return cmd;
+}
+
+// A window run's field as the stack stores it, (slices, nv, nu[, 3]) bytes in the stack's dtype, the velocities in
+// peculiar km/s; 'full' streams: the uncapped counts as uint32.
+struct WindowField {
+    std::vector<char> bytes;
+};
+
+template <class T>
+void convert_window(const std::vector<T>& raw, const std::string& name, const std::array<int64_t, 3>& count, int comps,
+                    const std::array<int, 3>& ax, int64_t cap, float fscale, bool full, std::vector<char>& out) {
+    const int64_t ns = count[size_t(ax[0])], nu = count[size_t(ax[1])], nv = count[size_t(ax[2])];
+    const int64_t cells = ns * nv * nu;
+    auto src = [&](int64_t s, int64_t j, int64_t i) {
+        int64_t c[3];
+        c[ax[0]] = s;
+        c[ax[1]] = i;
+        c[ax[2]] = j;
+        return ((c[0] * count[1] + c[1]) * count[2] + c[2]) * comps;
+    };
+    const T sc = T(fscale);
+    auto at = [&](int64_t o) -> size_t { return size_t(o); };
+    if (name == "density") {
+        out.resize(size_t(cells) * 4);
+        float* o = reinterpret_cast<float*>(out.data());
+        for (int64_t s = 0, p = 0; s < ns; s++)
+            for (int64_t j = 0; j < nv; j++)
+                for (int64_t i = 0; i < nu; i++, p++) o[p] = float(raw[at(src(s, j, i))]);
+    } else if (name == "streams") {
+        out.resize(size_t(cells) * (full ? 4 : 2));
+        for (int64_t s = 0, p = 0; s < ns; s++)
+            for (int64_t j = 0; j < nv; j++)
+                for (int64_t i = 0; i < nu; i++, p++) {
+                    const T r = std::nearbyint(raw[at(src(s, j, i))]);
+                    if (full) {
+                        const double c = std::max(0.0, std::min(double(r), 4294967295.0));
+                        reinterpret_cast<uint32_t*>(out.data())[p] = uint32_t(c);
+                    } else {
+                        const double c = std::max(0.0, std::min(double(r), double(cap)));
+                        reinterpret_cast<uint16_t*>(out.data())[p] = uint16_t(c);
+                    }
+                }
+    } else if (name == "caustic") {
+        out.resize(size_t(cells));
+        for (int64_t s = 0, p = 0; s < ns; s++)
+            for (int64_t j = 0; j < nv; j++)
+                for (int64_t i = 0; i < nu; i++, p++)
+                    reinterpret_cast<uint8_t*>(out.data())[p] = uint8_t(int64_t(std::nearbyint(raw[at(src(s, j, i))])) & 0xFF);
+    } else if (name == "velocity") {
+        out.resize(size_t(cells) * 12);
+        float* o = reinterpret_cast<float*>(out.data());
+        for (int64_t s = 0, p = 0; s < ns; s++)
+            for (int64_t j = 0; j < nv; j++)
+                for (int64_t i = 0; i < nu; i++, p++) {
+                    const int64_t b = src(s, j, i);
+                    for (int c = 0; c < 3; c++) o[3 * p + c] = float(raw[at(b + c)] * sc);
+                }
+    } else if (name == "dispTrace") {
+        out.resize(size_t(cells) * 4);
+        float* o = reinterpret_cast<float*>(out.data());
+        for (int64_t s = 0, p = 0; s < ns; s++)
+            for (int64_t j = 0; j < nv; j++)
+                for (int64_t i = 0; i < nu; i++, p++) {
+                    const T x = raw[at(src(s, j, i))];
+                    const T m = std::isnan(x) ? x : std::max(x, T(0));
+                    o[p] = float(std::sqrt(m * sc));
+                }
+    } else if (name == "velDiv") {        // the grid's [j*3+i] = dv_j/dx_i: the trace is entries 0, 4, 8
+        out.resize(size_t(cells) * 4);
+        float* o = reinterpret_cast<float*>(out.data());
+        for (int64_t s = 0, p = 0; s < ns; s++)
+            for (int64_t j = 0; j < nv; j++)
+                for (int64_t i = 0; i < nu; i++, p++) {
+                    const int64_t b = src(s, j, i);
+                    o[p] = float(((raw[at(b)] + raw[at(b + 4)]) + raw[at(b + 8)]) * sc);
+                }
+    } else {
+        throw std::runtime_error("unknown field " + name);
+    }
+}
+
+std::vector<char> read_window(const std::string& root, const std::string& name, const std::array<int64_t, 3>& count,
+                              const Geometry& geo, double redshift, int64_t cap, bool full = false) {
+    const ExactSource& src = exact_sources().at(name);
+    const std::string path = path_parent(root) + "/" + path_name(root) + "." + src.suffix;
+    const int comps = src.suffix == "a_vel" ? 3 : src.suffix == "a_velGrad" ? 9 : 1;
+    const int64_t cells = count[0] * count[1] * count[2];
+    const int64_t n = cells * comps;
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0) throw std::runtime_error("[Errno 2] No such file or directory: '" + path + "'");
+    const int64_t size = int64_t(st.st_size);
+    if (size != 4 * n && size != 8 * n)
+        throw std::runtime_error(path_name(path) + " holds " + std::to_string(size) + " bytes, not the window's " +
+                                 std::to_string(cells) + " x " + std::to_string(comps) + " values");
+    const double scale = src.exp != 0.0 ? std::pow(1.0 / (1.0 + redshift), src.exp) : 1.0;
+    const auto ax = plane_axes(geo.axis);
+    std::vector<char> out;
+    std::ifstream in(path, std::ios::binary);
+    if (size == 4 * n) {
+        std::vector<float> raw(static_cast<size_t>(n));
+        if (!in.read(reinterpret_cast<char*>(raw.data()), size)) throw std::runtime_error("cannot read " + path);
+        convert_window(raw, name, count, comps, ax, cap, float(scale), full, out);
+    } else {
+        std::vector<double> raw(static_cast<size_t>(n));
+        if (!in.read(reinterpret_cast<char*>(raw.data()), size)) throw std::runtime_error("cannot read " + path);
+        convert_window(raw, name, count, comps, ax, cap, float(scale), full, out);
+    }
+    return out;
+}
+
+int run_exact(const Args& a, const std::string& combined, const std::string& ics, const Header& head, const Geometry& geo,
+              const std::vector<std::string>& fields, const std::string& out, const std::string& cache,
+              const std::vector<int64_t>& todo, Log& log, const std::array<int64_t, 3>& vgrid,
+              const std::array<int64_t, 3>& voff, int64_t k_run, int64_t cap) {
+    const std::string binary = canonical_path(expanduser(a.binary.empty() ? path_join(repo_root(), "PS-DTFE") : a.binary));
+    if (!is_file(binary)) {
+        log("!! " + binary + " is not built (make PS-DTFE)");
+        return 1;
+    }
+    const std::optional<std::array<int, 3>> split =
+        a.partition ? std::optional<std::array<int, 3>>(std::array<int, 3>{a.partition, a.partition, a.partition})
+                    : cached_split(cache, combined, ics);
+    const auto ax = plane_axes(geo.axis);
+    const double d[3] = {head.box / double(vgrid[0]), head.box / double(vgrid[1]), head.box / double(vgrid[2])};
+    const std::string scratch = path_join(out, ".exact_run");
+    const auto runs = runs_of(todo, k_run);
+    log("   " + std::to_string(runs.size()) + " PS-DTFE run(s) of up to " + std::to_string(k_run) + " slices on the virtual " +
+        std::to_string(vgrid[0]) + " x " + std::to_string(vgrid[1]) + " x " + std::to_string(vgrid[2]) + " grid, " +
+        (split ? "partitions " + std::to_string((*split)[0]) + " x " + std::to_string((*split)[1]) + " x " +
+                     std::to_string((*split)[2]) + " from " + cache
+               : "the program's partitions (none of this snapshot in " + cache + " yet: the first run builds them)"));
+    FILE* plog = std::fopen(path_join(out, "exact.log").c_str(), "a");
+    if (!plog) throw std::runtime_error("cannot open " + path_join(out, "exact.log"));
+    // the program's environment: ours, without CLICOLOR_FORCE, plus the memory gate's and the merge's settings
+    std::vector<std::string> env;
+    std::set<std::string> names;
+    for (char** e = environ; *e; e++) {
+        const std::string kv = *e;
+        const std::string k = kv.substr(0, kv.find('='));
+        if (k == "CLICOLOR_FORCE") continue;
+        env.push_back(kv);
+        names.insert(k);
+    }
+    auto setdefault = [&](const std::string& k, const std::string& v) {
+        if (!names.count(k)) {
+            env.push_back(k + "=" + v);
+            names.insert(k);
+        }
+    };
+    if (a.cached_partition_gb > 0) setdefault("DTFE_CACHED_PARTITION_GB", g(a.cached_partition_gb));
+    log("Favor: " + favor_text(a));
+    if (a.max_concurrent != 1) {
+        setdefault("DTFE_MERGE_STAGE_GB", g(kExactMergeParkGb));
+        setdefault("DTFE_MERGE_SPILL", "0");
+    }
+    SliceWriter wr(out, fields, geo, todo.size(), log, cap);
+    const std::string split_file = path_join(out, "gpu_split.json");
+    json::object splits;
+    if (exists(split_file)) {
+        auto v = read_json_file(split_file);
+        if (v && v->is_object()) splits = v->as_object();
+    }
+    int rc = 0;
+    std::unique_ptr<Child> proc;
+    auto has = [&](const char* n) { return std::find(fields.begin(), fields.end(), n) != fields.end(); };
+    try {
+        for (const auto& run : runs) {
+            const int64_t k0 = run.front(), k1 = run.back() + 1;
+            std::string gpu_share;
+            if (a.gpu_split == "share" && !a.gpu_share.empty() && a.gpu_share != "auto") gpu_share = a.gpu_share;
+            else if (a.gpu_split == "live") gpu_share = "live";
+            else if (a.gpu_split == "plan") {
+                // the run just before this one in the stack (its slices end where these begin), if it was kept
+                for (const auto& kv : splits) {
+                    if (!kv.value().is_object()) continue;
+                    const auto& pv = kv.value().get_object();
+                    const bool ends_here = pv.contains("k1") && is_number(pv.at("k1")) && as_double(pv.at("k1")) == double(k0);
+                    const bool has_tets = pv.contains("tets") && pv.at("tets").is_object() && !pv.at("tets").get_object().empty();
+                    if (ends_here && has_tets) {
+                        std::map<int64_t, int64_t> prev;
+                        for (const auto& t : pv.at("tets").get_object())
+                            prev[std::stoll(std::string(t.key()))] = json_int(t.value());
+                        gpu_share = plan_gpu_split(prev, a.gpu_tet_share,
+                                                   pv.contains("total") ? json_int(pv.at("total")) : 0);
+                        break;
+                    }
+                }
+            }
+            // the window, its edges inside the cells (the program snaps them outward to the cell edges)
+            std::array<std::array<double, 2>, 3> window{};
+            std::array<int64_t, 3> count{};
+            const std::array<std::pair<int, std::pair<int64_t, int64_t>>, 3> spans{{
+                {ax[0], {voff[size_t(ax[0])] + k0, k1 - k0}},
+                {ax[1], {voff[size_t(ax[1])], geo.nu}},
+                {ax[2], {voff[size_t(ax[2])], geo.nv}},
+            }};
+            for (const auto& [axis, lc] : spans) {
+                const double inset = axis == ax[0] ? 0.25 : 0.5;
+                window[size_t(axis)] = {(double(lc.first) + inset) * d[axis], (double(lc.first + lc.second) - inset) * d[axis]};
+                count[size_t(axis)] = lc.second;
+            }
+            std::error_code ec;
+            if (exists(scratch)) fs::remove_all(scratch);
+            fs::create_directory(scratch);
+            const std::string root = path_join(scratch, "w");
+            const auto cmd = exact_command(a, binary, combined, ics, root, fields, vgrid, window, split, cache, gpu_share);
+            std::string joined;
+            for (size_t i = 0; i < cmd.size(); i++) joined += (i ? " " : "") + cmd[i];
+            std::fprintf(plog, "\n===== %s  slices %lld..%lld of %lld\n%s\n", now_text().c_str(), (long long)(k0 + 1),
+                         (long long)k1, (long long)geo.slices, joined.c_str());
+            std::fflush(plog);
+            const auto t = std::chrono::steady_clock::now();
+            ChildSpec spec;
+            spec.argv = cmd;
+            spec.env = &env;
+            spec.pipe_stdout = true;
+            spec.stderr_to_stdout = true;
+            proc = std::make_unique<Child>(spec);
+            std::map<std::string, std::string> notes;
+            std::optional<std::map<int64_t, DepositTimes>> parts_split;
+            static const std::regex re_parts(R"((\d+) of (\d+) partitions never reach)");
+            static const std::regex re_list(R"('--gpu-share (list:[0-9,]*)' replays it)");
+            std::string line;
+            while (proc->read_line(line)) {
+                std::fwrite(line.data(), 1, line.size(), plog);
+                std::string ls = line;
+                ls.erase(0, ls.find_first_not_of(" \t\r\n\f\v"));
+                const size_t e = ls.find_last_not_of(" \t\r\n\f\v");
+                ls = e == std::string::npos ? "" : ls.substr(0, e + 1);
+                std::smatch m;
+                if (ls.find("never reach the window") != std::string::npos) {
+                    if (std::regex_search(ls, m, re_parts))
+                        notes["parts"] = std::to_string(std::stoll(m[2].str()) - std::stoll(m[1].str())) + " of " + m[2].str() +
+                                         " partitions";
+                } else if (starts_with(ls, "peak memory (RSS)")) {
+                    std::string v = ls.substr(ls.find(':') == std::string::npos ? ls.size() : ls.find(':') + 1);
+                    v.erase(0, v.find_first_not_of(" \t"));
+                    notes["rss"] = v;
+                } else if (ls.find("reading the particles after all") != std::string::npos) {
+                    notes["build"] = "partitions not cached: built and cached";
+                } else if (ls.find("partition deposit seconds") != std::string::npos) {
+                    parts_split = parse_gpu_split(ls);
+                } else if (ls.find("replays it") != std::string::npos) {
+                    if (std::regex_search(ls, m, re_list)) notes["list"] = m[1].str();
+                }
+            }
+            const int rc_run = proc->wait();
+            proc.reset();
+            std::fflush(plog);
+            if (rc_run != 0)
+                throw std::runtime_error("PS-DTFE failed (" + std::to_string(rc_run) + ") on slices " + std::to_string(k0 + 1) +
+                                         ".." + std::to_string(k1) + "; its log: " + path_join(out, "exact.log"));
+            const double run_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+            const std::vector<char> stm_b = read_window(root, "streams", count, geo, head.redshift, cap, true);
+            const uint32_t* stm = reinterpret_cast<const uint32_t*>(stm_b.data());
+            std::map<std::string, std::vector<char>> data;
+            for (const auto& n : fields) {
+                if (n == "streams") {
+                    std::vector<char> b(stm_b.size() / 2);
+                    for (size_t i = 0; i < b.size() / 2; i++)
+                        reinterpret_cast<uint16_t*>(b.data())[i] = uint16_t(std::min<int64_t>(stm[i], cap));
+                    data[n] = std::move(b);
+                } else {
+                    data[n] = read_window(root, n, count, geo, head.redshift, cap);
+                }
+            }
+            const std::vector<char> den_b = has("density") ? std::vector<char>() : read_window(root, "density", count, geo, head.redshift, cap);
+            const float* den = reinterpret_cast<const float*>(has("density") ? data["density"].data() : den_b.data());
+            std::string msg = "   run of slices " + std::to_string(k0 + 1) + ".." + std::to_string(k1) + ": " + f("%.1f", run_s) + " s";
+            for (const char* k : {"parts", "build"})
+                if (notes.count(k)) msg += ", " + notes[k];
+            if (notes.count("rss")) msg += ", peak memory " + notes["rss"];
+            log(msg);
+            if (parts_split && !parts_split->empty()) {
+                const auto& ps = *parts_split;
+                std::map<int64_t, int64_t> tets;
+                for (const auto& [pi, v] : ps)
+                    if (v.tets) tets[pi] = *v.tets;
+                int64_t n_g = 0, n_all = 0, on_gpu = 0;
+                double s_g = 0, s_c = 0;
+                for (const auto& [pi, n] : tets) {
+                    if (ps.at(pi).device == 'G') n_g += n;
+                    n_all += n;
+                }
+                for (const auto& [pi, v] : ps) {
+                    if (v.device == 'G') s_g += v.seconds, on_gpu++;
+                    else s_c += v.seconds;
+                }
+                int64_t total = 0;
+                if (notes.count("parts")) {
+                    std::smatch m;
+                    static const std::regex re_of(R"(of (\d+))");
+                    if (std::regex_search(notes["parts"], m, re_of)) total = std::stoll(m[1].str());
+                }
+                json::object rec;
+                rec["k0"] = k0;
+                rec["k1"] = k1;
+                rec["mode"] = a.gpu_split;
+                rec["asked"] = gpu_share;
+                rec["list"] = notes.count("list") ? notes["list"] : "";
+                rec["total"] = total;
+                json::object jt, js;
+                for (const auto& [pi, n] : tets) jt[std::to_string(pi)] = n;
+                for (const auto& [pi, v] : ps) js[std::to_string(pi)] = v.seconds;
+                rec["tets"] = jt;
+                rec["seconds"] = js;
+                rec["run_s"] = py_round(run_s, 2);
+                splits[std::to_string(k0)] = rec;
+                write_text_atomic(split_file, py_json_dumps(sorted_keys(splits), 1), "tmp");
+                std::string gl = "   GPU split (" + a.gpu_split + (starts_with(gpu_share, "list:") ? ", planned" : "") + "): " +
+                                 std::to_string(on_gpu) + " of " + std::to_string(ps.size()) + " partitions on the GPU";
+                if (n_all) gl += ", " + f("%.2f", double(n_g) / double(n_all)) + " of the window's tetrahedra";
+                gl += "; deposits " + f("%.0f", s_g) + " s GPU, " + f("%.0f", s_c) + " s CPU";
+                log(gl);
+            }
+            const int64_t per = geo.nv * geo.nu;
+            for (int64_t i = 0, k = k0; k < k1; i++, k++) {
+                for (const auto& n : fields) {
+                    const StackField* sf = stack_field(n);
+                    const size_t sb = size_t(per * sf->comps * sf->item);
+                    wr.write_rows(n, k, 0, data[n].data() + size_t(i) * sb, sb);
+                }
+                int64_t saturated = 0;
+                const uint32_t* sl = stm + i * per;
+                if (has("streams")) {
+                    std::vector<std::pair<int64_t, uint64_t>> big;
+                    for (int64_t p = 0; p < per; p++)
+                        if (int64_t(sl[p]) > cap) big.push_back({p, sl[p]});
+                    wr.write_overflow(k, big);
+                    saturated = int64_t(big.size());
+                }
+                uint32_t mx = 0;
+                for (int64_t p = 0; p < per; p++) mx = std::max(mx, sl[p]);
+                wr.finish(k, run_s / double(k1 - k0), np_mean_f32(den + i * per, per), int64_t(mx), saturated,
+                          " (its run's share)");
+            }
+            fs::remove_all(scratch, ec);
+        }
+    } catch (const Interrupted&) {
+        log("stopped (Ctrl-C): the finished slices are kept; the same command goes on from the next one");
+        rc = 130;
+    } catch (const std::exception& e) {
+        log(std::string("!! stopped: ") + e.what());
+        log("   the finished slices are kept; the program's log: " + path_join(out, "exact.log"));
+        rc = 1;
+    }
+    if (proc && proc->running()) {          // (a Ctrl-C reached us alone: the program stops too)
+        proc->signal(SIGINT);
+        if (!proc->wait_for(30.0)) {
+            proc->signal(SIGKILL);
+            proc->wait_for(30.0);
+        }
+    }
+    wr.close();
+    std::fclose(plog);
+    if (rc != 0 && exists(scratch)) {
+        std::error_code ec;
+        fs::remove_all(scratch, ec);
+    }
+    if (rc == 0) wr.summary();
+    return rc;
+}
+
+// ---------------------------------------------------------------------------------------------- the void catalogue
+// A finished stack's void catalogue ('lamina voids <stack>'; reused when it is there and current). Stacks that are no
+// cube of cubic cells hold no catalogue; a failure is logged and leaves the stack as it is.
+void stack_voids(const std::string& out, const Geometry& geo, const std::vector<std::string>& fields, Log& log) {
+    if (std::find(fields.begin(), fields.end(), "density") == fields.end()) {
+        log("   (no void catalogue: the stack holds no density)");
+        return;
+    }
+    const double du = (geo.u1 - geo.u0) / double(geo.nu), dv = (geo.v1 - geo.v0) / double(geo.nv),
+                 dw = (geo.w1 - geo.w0) / double(geo.slices);
+    if (!(geo.nu == geo.nv && geo.nu == geo.slices) || std::fabs(du - dv) > 1e-9 * du || std::fabs(du - dw) > 1e-9 * du) {
+        log("   (no void catalogue: voids need a cube of cubic cells, this stack is " + std::to_string(geo.nu) + " x " +
+            std::to_string(geo.nv) + " x " + std::to_string(geo.slices) + ")");
+        return;
+    }
+    const std::string self = self_exe_path();
+    if (self.empty()) {
+        log("!! no void catalogue: this program cannot find itself; run 'lamina voids " + out + "'");
+        return;
+    }
+    log("== the void catalogue of the finished stack (lamina voids " + out + ")");
+    const auto t = std::chrono::steady_clock::now();
+    int rc;
+    try {
+        ChildSpec spec;
+        spec.argv = {self, "voids", out};
+        Child c(spec);
+        rc = c.wait();
+    } catch (const Interrupted&) {
+        throw;
+    } catch (const std::exception& e) {
+        log(std::string("!! no void catalogue: ") + e.what());
+        return;
+    }
+    const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
+    if (rc == 0) log("   void catalogue ready (" + duration_text(secs) + ")");
+    else log("!! no void catalogue (lamina voids exited " + std::to_string(rc) + "); the stack is complete: 'lamina voids " +
+             out + "' builds it");
+}
+
+// ---------------------------------------------------------------------------------------------- main
+bool parse_args(int argc, char** argv, Args& a, int& rc) {
+    po::options_description opts(
+        "lamina stack [options]\n\n"
+        "Evaluate a STACK of image planes through the whole box (or a slab or window of it), written as raw arrays with "
+        "stack.json and done.u8 (python/dtfelib/pointstack.py and Explore read them). --method point: the fields AT every "
+        "pixel centre, through the query server; --method exact: the exact AVERAGE over every pixel's cell, by windowed "
+        "PS-DTFE runs. Resumable: the same command goes on at the first unfinished slice. A folder holding another stack is "
+        "never overwritten (exit 3). A finished stack's void catalogue is built at the end.\n\n"
+        "  DTFE_SIM=TNG100-3-Dark lamina stack --snap 99 --nu 4096 --slices 512 --estimate\n"
+        "  DTFE_SIM=TNG100-3-Dark lamina stack --snap 99 --method exact --grid 2048\n\nOptions");
+    std::string grid_s;
+    opts.add_options()("help,h", "this help")
+        ("sim", po::value(&a.sim), "simulation under DTFE_DATA_ROOT (default DTFE_SIM); needs --snap")
+        ("combined", po::value(&a.combined), "an explicit combined_*.hdf5 snapshot instead of --sim/--snap")
+        ("snap", po::value<int>(), "snapshot number (with --sim)")
+        ("method", po::value(&a.method), "point (the default): the fields AT every pixel centre, through the query server; "
+                                         "exact: the exact AVERAGE over every pixel's cell")
+        ("ics", po::value(&a.ics), "the initial positions (--ps-lagrangian-input): default the simulation's "
+                                   "combined_ics.hdf5 when it exists, else the snapshot's own InitialCoordinates; 'none' "
+                                   "for the latter")
+        ("mpc-unit", po::value(&a.mpc_unit), "input length units per box unit (default 1000, kpc)")
+        ("axis", po::value(&a.axis), "the stack's axis, perpendicular to the slices: x, y or z (default z)")
+        ("grid", po::value<int>(), "the whole box as an N^3 grid (N pixels across, one slice per cell along --axis; with "
+                                   "--window / --range the pixels and slices inside them). Instead of --nu and --slices")
+        ("nu", po::value<int>(), "pixels across a slice (default 4096); square pixels")
+        ("slices", po::value<int>(), "slices across --range (default 512)")
+        ("range", po::value(&a.range)->multitoken(), "W0 W1: the stack's extent along --axis in box units (default the box)")
+        ("window", po::value(&a.window)->multitoken(), "U0 U1 V0 V1: each slice's extent in box units (default the box)")
+        ("fields", po::value(&a.fields)->multitoken(), "fields to store (default: density streams caustic; also velocity, "
+                                                       "dispTrace, velDiv). Bytes per point: density 4, streams 2 (+12 for "
+                                                       "a count above 65535), caustic 1, velocity 12, dispTrace 4, velDiv 4")
+        ("out,o", po::value(&a.out), "the stack folder (default <snapdir>/pointeval_stack_<axis><nu>x<slices>, or "
+                                     "exact_stack_..., '_sub' added for a --range or --window)")
+        ("cache", po::value(&a.cache), "the tessellation cache, a local disk with room (~0.15 KB per vertex; default "
+                                       "<data root>/.dtfe-tessellation-cache)")
+        ("partition", po::value(&a.partition), "partitions per axis (default: the server's choice for the memory; exact: "
+                                               "the split already in the cache, else the program's)")
+        ("run-mode", po::value(&a.run_mode), "the program's thread budget: gentle, balanced or performance (default)")
+        ("slices-per-run", po::value(&a.slices_per_run), "--method exact: slices per PS-DTFE run (default: as many as fit "
+                                                         "in 30% of the memory, at most 64)")
+        ("max-concurrent", po::value(&a.max_concurrent), "--method exact: partitions in flight per run (default 3; 0 = "
+                                                         "the program's own choice)")
+        ("cached-partition-gb", po::value(&a.cached_partition_gb), "--method exact: memory booked per cached partition "
+                                                                   "in flight (default 6; 0 = the program's own)")
+        ("favor", po::value(&a.favor), "--method exact: accuracy (the default: the CPU alone, in double) or speed (the "
+                                       "GPU deposits part of each run)")
+        ("gpu-split", po::value(&a.gpu_split), "--method exact: share (default), live or plan")
+        ("gpu-share", po::value(&a.gpu_share), "--gpu-split share: the program's --gpu-share (default 0.4; 'auto')")
+        ("gpu-tet-share", po::value(&a.gpu_tet_share), "--gpu-split plan: the GPU's share of a window's tetrahedra "
+                                                       "(default 0.35)")
+        ("padding", po::value(&a.padding), "particles copied around each partition, in mean spacings (default 50)")
+        ("rows-per-request", po::value(&a.rows_per_request), "split each slice into requests of R rows (default 0: one "
+                                                             "request per slice)")
+        ("max-slices", po::value(&a.max_slices), "stop after K more slices (a timing test; the next run goes on)")
+        ("estimate", po::bool_switch(&a.estimate), "print the pixels, disk and memory this stack needs, then stop")
+        ("no-vertex-mass", po::bool_switch(&a.no_vertex_mass), "leave out --ps-vertex-mass")
+        ("no-flat-mesh", po::bool_switch(&a.no_flat_mesh), "--method point: reload the partitions' tessellations instead of "
+                                                           "mapping their flat meshes (the same values, slower)")
+        ("no-caffeinate", po::bool_switch(&a.no_caffeinate), "macOS: let the computer sleep while the run works")
+        ("no-voids", po::bool_switch(&a.no_voids), "do not build the finished stack's void catalogue")
+        ("binary", po::value(&a.binary), "the PS-DTFE binary (default the repository's)");
+    po::positional_options_description pos;
+    po::variables_map vm;
+    if (!cli_parse("stack", argc, argv, opts, pos, vm)) {
+        rc = 2;
+        return false;
+    }
+    if (vm.count("help")) {
+        std::cout << opts << std::endl;
+        rc = 0;
+        return false;
+    }
+    auto error = [&](const std::string& m) {
+        std::cerr << "lamina stack: error: " << m << std::endl;
+        rc = 2;
+        return false;
+    };
+    if (vm.count("snap")) a.snap = vm["snap"].as<int>();
+    if (vm.count("grid")) a.grid = vm["grid"].as<int>();
+    if (vm.count("nu")) a.nu = vm["nu"].as<int>();
+    if (vm.count("slices")) a.slices = vm["slices"].as<int>();
+    a.ics_given = vm.count("ics") > 0;
+    if (vm.count("sim") && vm.count("combined")) return error("argument --combined: not allowed with argument --sim");
+    if (a.method != "point" && a.method != "exact") return error("argument --method: invalid choice: '" + a.method + "' (choose from 'point', 'exact')");
+    if (a.axis != "x" && a.axis != "y" && a.axis != "z") return error("argument --axis: invalid choice: '" + a.axis + "' (choose from 'x', 'y', 'z')");
+    if (a.run_mode != "gentle" && a.run_mode != "balanced" && a.run_mode != "performance")
+        return error("argument --run-mode: invalid choice: '" + a.run_mode + "' (choose from 'gentle', 'balanced', 'performance')");
+    if (!a.favor.empty() && a.favor != "speed" && a.favor != "accuracy")
+        return error("argument --favor: invalid choice: '" + a.favor + "' (choose from 'speed', 'accuracy')");
+    if (!a.gpu_split.empty() && a.gpu_split != "share" && a.gpu_split != "live" && a.gpu_split != "plan")
+        return error("argument --gpu-split: invalid choice: '" + a.gpu_split + "' (choose from 'share', 'live', 'plan')");
+    if (vm.count("range") && a.range.size() != 2) return error("argument --range: expected 2 arguments");
+    if (vm.count("window") && a.window.size() != 4) return error("argument --window: expected 4 arguments");
+    for (const auto& n : a.fields)
+        if (!stack_field(n))
+            return error("argument --fields: invalid choice: '" + n + "' (choose from 'density', 'streams', 'caustic', "
+                         "'velocity', 'dispTrace', 'velDiv')");
+    if (a.grid && (a.nu || a.slices)) return error("--grid sets the pixels and the slices: give it instead of --nu and --slices");
+    if (a.grid && *a.grid < 2) return error("--grid must be at least 2");
+    const bool split_asked = (!a.gpu_split.empty() && a.gpu_split != "share") || (!a.gpu_share.empty() && a.gpu_share != "0");
+    if (a.favor.empty()) a.favor = split_asked ? "speed" : kFavorDefault;
+    if (a.favor == "accuracy") {
+        if (split_asked) return error("--favor accuracy runs every partition on the CPU: leave out --gpu-split and --gpu-share");
+        a.gpu_split = "share";
+        a.gpu_share = "0";
+    } else {
+        if (a.gpu_split.empty()) a.gpu_split = kExactGpuSplit;
+        if (a.gpu_share.empty()) a.gpu_share = kExactGpuShare;
+    }
+    return true;
+}
+
+int stack_main(Args& a) {
+    const bool exact = a.method == "exact";
+    const int64_t cap = streams_cap();
+    // ---- the inputs
+    std::string combined, ics, snapdir, near;
+    if (!a.combined.empty()) {
+        combined = py_path(expanduser(a.combined));
+        if (!is_file(combined)) die("snapshot not found: " + combined);
+        snapdir = path_parent(combined);
+        near = snapdir;
+    } else {
+        std::string sim;
+        try {
+            sim = require_sim(a.sim);
+        } catch (const std::exception& e) {
+            die(e.what());
+        }
+        if (!a.snap) die("--snap is required with --sim / DTFE_SIM");
+        try {
+            snapdir = py_path(snapdir_path(sim, *a.snap));
+            near = py_path(require_data_root());
+        } catch (const std::exception& e) {
+            die(e.what());
+        }
+        char name[64];
+        std::snprintf(name, sizeof name, "combined_%03d.hdf5", *a.snap);
+        combined = path_join(snapdir, name);
+        if (!is_file(combined)) die("snapshot not found: " + combined);
+    }
+    const std::string sim_root = path_parent(snapdir);
+    if (a.ics == "none") {
+        ics = "";
+    } else if (!a.ics.empty()) {
+        ics = py_path(expanduser(a.ics));
+        if (!is_file(ics)) die("initial positions not found: " + ics);
+    } else {
+        ics = is_file(path_join(sim_root, kIcsName)) ? path_join(sim_root, kIcsName) : "";
+    }
+    const Header head = read_header(combined, a.mpc_unit);
+    const Geometry geo = geometry(a, head.box);
+    std::vector<std::string> fields;
+    for (const auto& n : a.fields)
+        if (std::find(fields.begin(), fields.end(), n) == fields.end()) fields.push_back(n);
+    const int64_t ns = geo.slices, nv = geo.nv, nu = geo.nu;
+    const bool sub = !a.range.empty() || !a.window.empty();
+    const std::string kind = exact ? "exact_stack" : "pointeval_stack";
+    const std::string out = py_path(expanduser(!a.out.empty() ? a.out
+                                                              : path_join(snapdir, kind + "_" + a.axis + std::to_string(nu) + "x" +
+                                                                                       std::to_string(ns) + (sub ? "_sub" : ""))));
+    const std::string cache = py_path(expanduser(!a.cache.empty() ? a.cache : default_cache(near)));
+    const bool vel_grad = std::find(fields.begin(), fields.end(), "velDiv") != fields.end();
+    auto has = [&](const char* n) { return std::find(fields.begin(), fields.end(), n) != fields.end(); };
+    json::array server_options{"--periodic", "--padding", g(a.padding)};
+    if (!a.no_vertex_mass) server_options.push_back("--ps-vertex-mass");
+    std::array<int64_t, 3> vgrid{}, voff{};
+    int64_t k_run = 0;
+    if (exact) {
+        std::tie(vgrid, voff) = exact_grid(geo, head.box);
+        k_run = std::min(ns, exact_slices_per_run(a, fields, nu, nv));
+    }
+    const int64_t pts_slice = nv * nu;
+    std::vector<std::pair<std::string, int64_t>> disk;
+    int64_t total = 0;
+    for (const auto& n : fields) {
+        disk.push_back({n, stack_field_bytes(n, ns, nv, nu)});
+        total += disk.back().second;
+    }
+    const std::string out_parent = path_parent(out);
+    const double free = disk_free_bytes(exists(out_parent) ? out_parent : snapdir);
+
+    std::cout << "Stack: " << ns << " slices of " << nu << " x " << nv << " pixels along " << a.axis << " (" << geo.u_axis
+              << geo.v_axis << " slices), " << a.axis << " " << g(geo.w0) << ".." << g(geo.w1) << ", slice spacing "
+              << f("%.4g", (geo.w1 - geo.w0) / double(ns)) << ", pixel " << f("%.4g", (geo.u1 - geo.u0) / double(nu))
+              << " box units\n";
+    std::cout << "Method: " << (exact ? "exact cell averages (the pixel x pixel x slice-spacing cell)" : "point evaluation at pixel centres") << "\n";
+    if (exact) std::cout << "Favor:  " << favor_text(a) << "\n";
+    std::cout << "Snapshot: " << combined << " (z = " << f("%.3f", head.redshift) << ", " << commas(head.particles)
+              << " particles, box " << g(head.box) << ")\n";
+    std::cout << "Pixels: " << commas(pts_slice) << " per slice, " << commas(pts_slice * ns) << " in all\n";
+    std::string dl;
+    for (size_t i = 0; i < disk.size(); i++) dl += (i ? ", " : "") + disk[i].first + " " + gb_text(double(disk[i].second));
+    std::cout << "Disk:   " << dl << "  = " << gb_text(double(total)) << " in " << out << " (free there: " << gb_text(free) << ")\n";
+    if (exact) {
+        const double win = double(k_run * pts_slice * exact_cell_bytes(fields));
+        const int64_t per_cell = 6 + 3 * has("velocity") + 7 * has("dispTrace") + 9 * vel_grad;
+        std::cout << "Runs:   " << k_run << " slices per PS-DTFE run (" << (ns + k_run - 1) / k_run
+                  << " runs for the whole stack) on the virtual " << vgrid[0] << " x " << vgrid[1] << " x " << vgrid[2]
+                  << " grid; a run's window holds about " << gb_text(win) << " beside the partitions' tessellations (memory "
+                  << gb_text(physical_memory_bytes()) << "); each run also writes about "
+                  << gb_text(double(k_run * pts_slice * 4 * per_cell)) << " of grids into the stack folder before they are copied in\n";
+        const auto split = a.partition ? std::optional<std::array<int, 3>>(std::array<int, 3>{a.partition, a.partition, a.partition})
+                                       : cached_split(cache, combined, ics);
+        std::cout << "Cache:  " << cache << ": "
+                  << (split && !a.partition ? "partitions " + std::to_string((*split)[0]) + " x " + std::to_string((*split)[1]) +
+                                                  " x " + std::to_string((*split)[2]) + " found"
+                      : a.partition ? "partitions " + std::to_string(a.partition) + " per axis (--partition)"
+                                    : "no partitions of this snapshot yet: the first run builds them (about " +
+                                          gb_text(double(head.particles) * 1.3 * 150) + " once)")
+                  << "\n";
+    } else {
+        const int64_t rows = 0 < a.rows_per_request && a.rows_per_request < nv ? a.rows_per_request : nv;
+        const int64_t req_pts = rows * nu;
+        const int64_t req_mem = req_pts * (kPointBytes + (vel_grad ? 72 + 72 : 0) + 4 * kRecBytes[vel_grad]);
+        std::cout << "Server: one request of " << commas(req_pts) << " points holds about " << gb_text(double(req_mem))
+                  << " beside the resident tessellations (about 4 streams per point; at z = 0 halos raise it); tessellation "
+                  << "cache in " << cache << " (about " << gb_text(double(head.particles) * 1.3 * 150) << " once)\n";
+    }
+    std::cout.flush();
+    if (a.estimate) {
+        std::cout << "Time: start with '--max-slices " << (exact ? std::min(ns, k_run * 2) : 3)
+                  << "': the log gives the time per slice and the ETA for the rest." << std::endl;
+        return 0;
+    }
+
+    // ---- the stack folder: create it, or check that it is this stack
+    json::object side;
+    side["format"] = kStackFormat;
+    side["method"] = a.method;
+    side["snapshot"] = combined;
+    side["initial_positions"] = ics.empty() ? json::value(nullptr) : json::value(ics);
+    side["mpc_unit"] = a.mpc_unit;
+    side["box"] = head.box;
+    side["redshift"] = head.redshift;
+    side["axis"] = geo.axis;
+    side["u_axis"] = geo.u_axis;
+    side["v_axis"] = geo.v_axis;
+    side["u0"] = geo.u0;
+    side["u1"] = geo.u1;
+    side["v0"] = geo.v0;
+    side["v1"] = geo.v1;
+    side["w0"] = geo.w0;
+    side["w1"] = geo.w1;
+    side["nu"] = nu;
+    side["nv"] = nv;
+    side["slices"] = ns;
+    json::array sc;
+    for (double c : geo.coords) sc.push_back(c);
+    side["slice_coords"] = sc;
+    json::array fl;
+    for (const auto& n : fields) fl.push_back(json::value(n));
+    side["fields"] = fl;
+    side["server_options"] = server_options;
+    if (exact) {
+        side["virtual_grid"] = json::array{vgrid[0], vgrid[1], vgrid[2]};
+        side["virtual_offset"] = json::array{voff[0], voff[1], voff[2]};
+    }
+    const std::string sidecar = path_join(out, "stack.json");
+    if (is_file(sidecar)) {
+        auto have_v = read_json_file(sidecar);
+        if (!have_v || !have_v->is_object()) die(sidecar + " cannot be read (not JSON); move the folder away or give another -o");
+        const json::object& have = have_v->as_object();
+        static const char* const kIdentity[] = {"format", "method", "snapshot", "initial_positions", "mpc_unit", "axis", "u0",
+                                                "u1", "v0", "v1", "w0", "w1", "nu", "nv", "slices", "fields", "server_options"};
+        std::vector<std::string> diff;
+        for (const char* k : kIdentity) {
+            const json::value dflt = std::string(k) == "method" ? json::value("point") : json::value(nullptr);
+            const json::value av = have.contains(k) ? have.at(k) : dflt;
+            const json::value bv = side.contains(k) ? side.at(k) : dflt;
+            bool same;
+            if (av.is_double() || bv.is_double()) {
+                same = is_number(av) && is_number(bv) &&
+                       std::fabs(as_double(av) - as_double(bv)) <= 1e-9 * std::max(1.0, std::fabs(as_double(bv)));
+            } else {
+                same = py_equal(av, bv);
+            }
+            if (!same) diff.push_back(std::string(k) + ": the folder has " + py_repr(av) + ", this run asks for " + py_repr(bv));
+        }
+        if (!diff.empty()) {
+            std::cout << "!! " << out << " holds another stack; it is left as it is. Give another -o, or move it away:\n";
+            for (const auto& d : diff) std::cout << "   " << d << "\n";
+            std::cout.flush();
+            return kRefused;
+        }
+    } else {
+        fs::create_directories(out);
+        if (free < double(total) + 2e9)
+            die("not enough free disk in " + out_parent + ": the stack needs " + gb_text(double(total)) + " (+2 GB), " +
+                gb_text(free) + " is free");
+        for (const auto& [n, bytes] : disk) {
+            const std::string p = path_join(out, stack_field(n)->file);
+            const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            if (fd < 0 || ::ftruncate(fd, off_t(bytes)) != 0)
+                die("cannot write " + p + ": " + std::strerror(errno));
+            ::close(fd);
+        }
+        {
+            const std::string p = path_join(out, "done.u8");
+            const int fd = ::open(p.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+            const std::vector<char> zeros(size_t(ns), 0);
+            if (fd < 0 || ::write(fd, zeros.data(), zeros.size()) != ssize_t(zeros.size())) die("cannot write " + p);
+            full_flush(fd);
+            ::close(fd);
+        }
+        side["created"] = now_text();
+        side["revision"] = revision();
+        json::object info;
+        for (const auto& n : fields) {
+            const StackField* sf = stack_field(n);
+            json::object o;
+            o["file"] = sf->file;
+            o["dtype"] = sf->dtype;
+            o["components"] = sf->comps;
+            o["unit"] = sf->unit;
+            o["meaning"] = stack_meaning(n, a.method);
+            info[n] = o;
+        }
+        side["field_info"] = info;
+        write_text(sidecar, py_json_dumps(side, 2));
+    }
+    for (const auto& [n, bytes] : disk) {
+        const std::string p = path_join(out, stack_field(n)->file);
+        if (file_stamp(p).size != bytes)
+            die(p + " has the wrong size for this stack; move the folder away or give another -o");
+    }
+    std::vector<uint8_t> done;
+    {
+        const std::string p = path_join(out, "done.u8");
+        std::ifstream in(p, std::ios::binary);
+        if (!in) die("[Errno 2] No such file or directory: '" + p + "'");
+        done.assign(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
+        if (int64_t(done.size()) != ns)
+            die(p + " holds " + std::to_string(done.size()) + " entries for " + std::to_string(ns) +
+                " slices; move the folder away or give another -o");
+    }
+    std::vector<int64_t> todo;
+    int64_t n_done = 0;
+    for (int64_t k = 0; k < ns; k++) {
+        if (!done[size_t(k)]) todo.push_back(k);
+        else n_done++;
+    }
+    Log log(path_join(out, "stack.log"));
+    if (todo.empty()) {
+        log(out + ": all " + std::to_string(ns) + " slices are written; nothing to do");
+        if (!a.no_voids) stack_voids(out, geo, fields, log);
+        return 0;
+    }
+    if (a.max_slices > 0 && int64_t(todo.size()) > a.max_slices) todo.resize(size_t(a.max_slices));
+
+    std::unique_ptr<Child> caffeinate;
+#ifdef __APPLE__
+    if (!a.no_caffeinate && !which("caffeinate").empty()) {
+        try {
+            ChildSpec spec;
+            spec.argv = {"caffeinate", "-i", "-w", std::to_string(getpid())};
+            spec.search_path = true;
+            caffeinate = std::make_unique<Child>(spec);
+        } catch (...) {
+        }
+    }
+#endif
+    fs::create_directories(cache);
+    const std::string name = path_name(out);
+    if (a.max_slices > 0)
+        log("== " + name + ": " + std::to_string(todo.size()) + " of " + std::to_string(ns) + " slices to compute (" +
+            std::to_string(ns - n_done - int64_t(todo.size())) + " left after this run)");
+    else
+        log("== " + name + ": " + std::to_string(todo.size()) + " of " + std::to_string(ns) + " slices to compute");
+    int rc;
+    try {
+        rc = exact ? run_exact(a, combined, ics, head, geo, fields, out, cache, todo, log, vgrid, voff, k_run, cap)
+                   : run_point(a, combined, ics, head, geo, fields, out, cache, todo, log, cap);
+        if (rc == 0 && !a.no_voids) {
+            int64_t written = 0;
+            std::ifstream in(path_join(out, "done.u8"), std::ios::binary);
+            char c;
+            while (in.get(c)) written += c ? 1 : 0;
+            if (written == ns) stack_voids(out, geo, fields, log);
+        }
+    } catch (const Interrupted&) {
+        log("stopped (Ctrl-C): the finished slices are kept; the same command goes on from the next one");
+        rc = 130;
+    }
+    if (caffeinate && caffeinate->running()) caffeinate->signal(SIGTERM);
+    return rc;
+}
+
+}  // namespace
+
+int run_stack(int argc, char** argv) {
+    Args a;
+    int rc = 0;
+    if (!parse_args(argc, argv, a, rc)) return rc;
+    ignore_sigpipe();
+    install_interrupt_flag();
+    try {
+        return stack_main(a);
+    } catch (const Exit& e) {
+        std::cout.flush();
+        std::cerr << e.what() << std::endl;
+        return e.code;
+    } catch (const Interrupted&) {
+        std::cerr << "stopped (Ctrl-C)" << std::endl;
+        return 130;
+    } catch (const std::exception& e) {
+        std::cout.flush();
+        std::cerr << "lamina stack: " << e.what() << std::endl;
+        return 1;
+    }
+}
+
+}  // namespace lamina

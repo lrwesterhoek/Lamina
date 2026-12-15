@@ -497,9 +497,14 @@ class TabsMixin:
         self.ps_group.setVisible(s.estimator == "ps" and not stack)
         self.slice_group.setVisible(not stack)
         self.stack_box.setVisible(stack)
-        self.output_note.setText(f"PS-DTFE's exact cell averages, {s.grid} slices of {s.grid}² into "
-                                 f"exact_stack_{rs.STACK_AXIS}{s.grid}x{s.grid} in each snapshot folder, a few at a "
-                                 "time; a stopped stack continues where it was. Explore: Hi-res slice." if stack else "")
+        point = s.stack_method == "point"
+        self.output_note.setText((f"PS-DTFE's point values at the pixel centres, {s.grid} slices of {s.grid}² into "
+                                  f"pointeval_stack_{rs.STACK_AXIS}{s.grid}x{s.grid}, from the snapshot's tessellation "
+                                  "(built once)" if point else
+                                  f"PS-DTFE's exact cell averages, {s.grid} slices of {s.grid}² into "
+                                  f"exact_stack_{rs.STACK_AXIS}{s.grid}x{s.grid}, a few at a time")
+                                 + " in each snapshot folder; a stopped stack continues where it was. Explore: Hi-res "
+                                   "slice." if stack else "")
         self.grids_form.setRowVisible(self.output_note, stack)
         more = self.more_group.form
         for label in ("Output prefix", "Scratch directory"):
@@ -509,14 +514,18 @@ class TabsMixin:
                                           else "none: triangulate every run")
 
     def _stack_group(self) -> QGroupBox:
-        """The Grids tab's 'Stack fields' (Output: Slice stack, in place of the Fields and Phase space groups): the
-        fields a stack stores (rs.STACK_FIELDS, the stack tool's three by default) and its column copy."""
+        """The Grids tab's 'Stack fields' (Output: Slice stack, in place of the Fields and Phase space groups): what the
+        pixels hold (exact cell averages or point values, the words of Explore's zoom), the fields a stack stores
+        (rs.STACK_FIELDS, the stack tool's three by default) and its column copy."""
         g = QGroupBox("Stack fields")
         grid, self.stack_checks = field_grid([(n, label) for n, label, _ in rs.STACK_FIELDS], 3, self._changed)
+        self.stack_method = ChoiceRadios([(k, text, rs.STACK_METHOD_TIP[k]) for k, text in rs.STACK_METHODS])
+        self.stack_method.changed.connect(self._changed)
+        grid.addWidget(self.stack_method, (len(rs.STACK_FIELDS) + 2) // 3 + 1, 0, 1, 3)
         for n, _, b in rs.STACK_FIELDS:
             self.stack_checks[n].setToolTip(f"{b} byte{'s' if b != 1 else ''} per cell: {b * 64:g} GiB at 4096³")
         self.stack_cols = QCheckBox("Column copy for fast x- and y-planes (as big as the stack again)")
-        tip(self.stack_cols, "After each stack, python/tools/stack_columns.py writes every field again in column order",
+        tip(self.stack_cols, "After each stack, 'lamina columns' writes every field again in column order",
             "A plane across the slices reads one value of every row of every slice, the whole field file; the column "
             "copy makes it one contiguous read. Explore uses it for the x- and y-planes of a z-stack.")
         self.stack_cols.toggled.connect(self._changed)
@@ -848,7 +857,7 @@ class TabsMixin:
         self.p_super = QSpinBox(minimum=1, maximum=8)
         tip(self.p_super, "K: evaluate K×K sample points per pixel and average them (costs K² points):\n"
                           "the pixel's mean, as the deposit grid reports it, without aliasing.",
-            "The supersample option of make_image_plane.py. The map then estimates the pixel-AREA mean instead of a "
+            "The supersample option of 'lamina plane'. The map then estimates the pixel-AREA mean instead of a "
             "point sample: no aliasing where structure is finer than a pixel (halo cores, thin caustics).")
         self.p_super.valueChanged.connect(self._changed)
         self.p_super_note = QLabel()
@@ -877,13 +886,13 @@ class TabsMixin:
         self.p_planes = QSpinBox(minimum=1, maximum=256)
         tip(self.p_planes, "Sampling planes spread across a slab, which the figures' 'slab' projection averages.\n"
                            f"1 = one crisp cross-section; else at least {rs.PLANE_GHOSTING_MIN} for a smooth projection.",
-            "The planes option of make_image_plane.py. One plane is a zero-thickness cross-section. A handful of "
+            "The planes option of 'lamina plane'. One plane is a zero-thickness cross-section. A handful of "
             "planes ghosts every inclined structure (one displaced copy per plane).")
         self.p_planes.valueChanged.connect(self._changed)
         self.p_thick = QDoubleSpinBox(minimum=0.01, maximum=1000.0, decimals=2, singleStep=0.5)
         self.p_thick.setSuffix(" Mpc")
         self.p_thick.setToolTip("The slab's depth along the normal axis, over which the planes are spread "
-                                "(the thickness option of make_image_plane.py; one plane has no thickness)")
+                                "(the thickness option of 'lamina plane'; one plane has no thickness)")
         self.p_thick.valueChanged.connect(self._changed)
         slab.addWidget(self.p_planes)
         slab.addWidget(QLabel("planes across"))
@@ -893,7 +902,7 @@ class TabsMixin:
         self.p_window = QLineEdit(placeholderText="whole box: u0 u1 v0 v1")
         tip(self.p_window, "Image only this part of the plane: horizontal u0..u1 and vertical v0..v1 in Mpc;\n"
                            "blank = the whole box.",
-            "The plane window of make_image_plane.py (PLANE_WINDOW). Pixels stay square, so the vertical pixel count "
+            "The plane window of 'lamina plane' (PLANE_WINDOW). Pixels stay square, so the vertical pixel count "
             "follows the window's aspect.")
         self.p_window.editingFinished.connect(self._changed)
         f.addRow("Plane window (Mpc)", self.p_window)

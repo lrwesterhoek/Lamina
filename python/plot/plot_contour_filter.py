@@ -10,6 +10,8 @@ from dtfelib.figures import save_figure
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import pipeline
+from dtfelib import lamina
+from dtfelib import theory
 from dtfelib.cli import make_parser, sim_dir
 from dtfelib.cli import run_series, report_series
 
@@ -79,12 +81,30 @@ def filter_valid_data(data_array, parameter_type='axis_ratios'):
     
     return data_array, np.ones(len(data_array), dtype=bool)
 
-def bbks_theoretical_distribution(e, p, gamma=0.6):
-    in_range = np.logical_and(p >= -e, p <= e)
-    distribution = np.zeros_like(e, dtype=float)
-    distribution[in_range] = e[in_range] * (e[in_range]**2 - p[in_range]**2) * \
-                            np.exp(-5/(2*(1-gamma**2)) * ((3*e[in_range])**2 + p[in_range]**2))
-    return distribution
+CONTOUR_FRACTIONS = (0.95, 0.68, 0.5)    # the contours enclose these fractions of the voids (outermost first)
+
+
+def draw_kde_contours(x, y, GX, GY, inside, color):
+    """The voids' KDE (Scott's bandwidth) on the grid cells 'inside', drawn as the contours enclosing
+    CONTOUR_FRACTIONS of the voids (each level the KDE value that fraction of the voids lies above: highest-density
+    regions, the same whatever the plotted window), and their mean as a dot. Returns whether contours were drawn."""
+    kde = gaussian_kde([x, y], bw_method='scott')
+    Z = np.zeros(GX.size)
+    idx = np.where(inside.ravel())[0]
+    Z[idx] = kde(np.vstack([GX.ravel(), GY.ravel()])[:, idx])
+    Z = np.ma.array(Z.reshape(GX.shape), mask=~inside)
+    levels = style.sample_hdr_levels(kde(np.vstack([x, y])), CONTOUR_FRACTIONS)
+    drawn = bool(np.all(np.isfinite(levels)) and np.all(np.diff(levels) > 0) and Z.max() > levels[0])
+    if drawn:
+        print(f"    contours enclosing {', '.join(f'{f:.0%}' for f in CONTOUR_FRACTIONS)} of the voids")
+        plt.contour(GX, GY, Z, levels=levels, colors=[color], linewidths=2.0, alpha=0.8)
+        plt.contourf(GX, GY, Z, levels=levels, colors=[color], alpha=0.15, extend='max')
+    else:
+        print("    Warning: no distinct contour levels, only plotting the mean")
+    mx, my = np.mean(x), np.mean(y)
+    print(f"    Plotting mean at ({mx:.3f}, {my:.3f})")
+    plt.scatter(mx, my, color=color, s=120, edgecolor='black', marker='o', linewidths=2.5, zorder=10)
+    return drawn
 
 def process_snapshot(snapshot, redshift, sim, method, prefix=None, data_root=None):
 
@@ -95,7 +115,7 @@ def process_snapshot(snapshot, redshift, sim, method, prefix=None, data_root=Non
 
     try:
         p = pipeline.products(snapshot, redshift, sim=sim, method=method, prefix=prefix, data_root=data_root)
-        cat = p.voids()
+        cat = lamina.voids_of(p)
         p.release()
 
         if len(cat['coords']) == 0:
@@ -138,16 +158,21 @@ def process_snapshot(snapshot, redshift, sim, method, prefix=None, data_root=Non
                 f.write("  Mean axis ratios:\n")
                 f.write(f"    b/a: {np.mean(valid_axis_ratios[:, 0]):.3f} ± {np.std(valid_axis_ratios[:, 0]):.3f}\n")
                 f.write(f"    c/a: {np.mean(valid_axis_ratios[:, 1]):.3f} ± {np.std(valid_axis_ratios[:, 1]):.3f}\n")
+                t = theory.triaxiality(valid_axis_ratios[:, 0], valid_axis_ratios[:, 1])
+                t_pro, t_obl = theory.triaxiality_fractions(valid_axis_ratios[:, 0], valid_axis_ratios[:, 1])
+                f.write("  Triaxiality T = (1 - (b/a)^2) / (1 - (c/a)^2):\n")
+                f.write(f"    Mean T: {np.nanmean(t):.3f} ± {np.nanstd(t):.3f}\n")
+                f.write(f"    Prolate shapes (T > 2/3): {t_pro:.1f}%\n")
+                f.write(f"    Oblate shapes (T < 1/3): {t_obl:.1f}%\n")
             
             if np.any(valid_bbks_mask):
                 valid_bbks_params = bbks_params[valid_bbks_mask]
                 f.write("  BBKS parameters:\n")
                 f.write(f"    Mean ellipticity (e): {np.mean(valid_bbks_params[:, 0]):.3f} ± {np.std(valid_bbks_params[:, 0]):.3f}\n")
                 f.write(f"    Mean prolateness (p): {np.mean(valid_bbks_params[:, 1]):.3f} ± {np.std(valid_bbks_params[:, 1]):.3f}\n")
-                prolate_percentage = 100 * np.sum(valid_bbks_params[:, 1] > 0.05) / len(valid_bbks_params)
-                oblate_percentage = 100 * np.sum(valid_bbks_params[:, 1] < -0.05) / len(valid_bbks_params)
-                f.write(f"    Prolate shapes (p > 0.05): {prolate_percentage:.1f}%\n")
-                f.write(f"    Oblate shapes (p < -0.05): {oblate_percentage:.1f}%\n")
+                prolate_percentage, oblate_percentage = theory.shape_fractions(valid_bbks_params[:, 1])
+                f.write(f"    Prolate shapes (p < -{theory.PROLATE_CUT}): {prolate_percentage:.1f}%\n")
+                f.write(f"    Oblate shapes (p > {theory.PROLATE_CUT}): {oblate_percentage:.1f}%\n")
         
         return {
             'minima_indices': minima_indices,
@@ -206,45 +231,7 @@ def plot_contour_axis_ratios(snapshots_data, snapshot_ids, output_path=None):
         print(f"    c/a range: [{np.min(c_a):.3f}, {np.max(c_a):.3f}]")
 
         try:
-            kde = gaussian_kde([b_a, c_a], bw_method='scott')
-            positions = np.vstack([X.ravel(), Y.ravel()])
-            valid_indices = np.where(mask.ravel())[0]
-
-            Z = np.zeros(X.size)
-            Z[valid_indices] = kde(positions[:, valid_indices])
-            Z = Z.reshape(X.shape)
-
-            Z_masked = np.ma.array(Z, mask=~mask)
-            z_min, z_max = Z_masked.min(), Z_masked.max()
-
-            print(f"    KDE z_min={z_min:.6f}, z_max={z_max:.6f}")
-
-            if z_max > z_min:
-                Z_norm = (Z_masked - z_min) / (z_max - z_min)
-                positive_Z = Z_norm.compressed()
-                positive_Z = positive_Z[positive_Z > 0]
-
-                if len(positive_Z) > 0:
-                    color = colors[i]
-                    levels = np.percentile(positive_Z, [25, 50, 68, 85, 95])
-                    print(f"    Plotting {len(levels)} contour levels")
-                    plt.contour(X, Y, Z_norm, levels=levels, colors=[color], linewidths=2.0, alpha=0.8)
-                    plt.contourf(X, Y, Z_norm, levels=levels, colors=[color], alpha=0.15)
-
-                    mean_b_a = np.mean(b_a)
-                    mean_c_a = np.mean(c_a)
-                    print(f"    Plotting mean at ({mean_b_a:.3f}, {mean_c_a:.3f})")
-                    plt.scatter(mean_b_a, mean_c_a, color=color, s=120, edgecolor='black',
-                              marker='o', linewidths=2.5, zorder=10)
-                else:
-                    print("    Warning: No positive Z values, only plotting mean")
-                    color = colors[i]
-                    mean_b_a = np.mean(b_a)
-                    mean_c_a = np.mean(c_a)
-                    plt.scatter(mean_b_a, mean_c_a, color=color, s=120, edgecolor='black',
-                              marker='o', linewidths=2.5, zorder=10)
-            else:
-                print("    Warning: z_max <= z_min, skipping")
+            draw_kde_contours(b_a, c_a, X, Y, mask, colors[i])
 
             legend_elements.append(Line2D([0], [0], color=colors[i], linewidth=2,
                                           label=f'z = {redshift:.2f}'))
@@ -306,21 +293,16 @@ def plot_contour_bbks(snapshots_data, snapshot_ids, output_path=None):
     E, P = np.meshgrid(e_grid, p_grid)
     triangle_mask = np.logical_and(P >= -E, P <= E)
     
-    gamma = 0.6
-    Z_theory = bbks_theoretical_distribution(E, P, gamma)
-    Z_theory_masked = np.ma.array(Z_theory, mask=~triangle_mask)
-    
-    if Z_theory_masked.max() > Z_theory_masked.min():
-        Z_theory_norm = (Z_theory_masked - Z_theory_masked.min()) / (Z_theory_masked.max() - Z_theory_masked.min())
-    else:
-        Z_theory_norm = Z_theory_masked
-    
-    theory_levels = np.percentile(Z_theory_norm.compressed()[Z_theory_norm.compressed() > 0], 
-                                 [50, 68, 85, 95, 99])
-    plt.contour(E, P, Z_theory_norm, levels=theory_levels, colors=['gray'], 
-               linestyles=['--'], alpha=0.5, linewidths=1.0)
-    
-    legend_elements = []
+    # BBKS's (e, p) of ALL the minima of a Gaussian random field (spectrum-independent; theory.py, as lamina
+    # population's shape percentiles): the contours enclosing the same fractions as the voids'
+    th = theory.minima_shape_joint_pdf()
+    TE, TP = np.meshgrid(th['e'], th['p'], indexing='ij')
+    theory_levels = style.grid_hdr_levels(th['pdf'], CONTOUR_FRACTIONS)
+    plt.contour(TE, TP, th['pdf'], levels=theory_levels, colors=['gray'],
+                linestyles=['--'], alpha=0.6, linewidths=1.0)
+
+    legend_elements = [Line2D([0], [0], color='gray', linestyle='--', linewidth=1.0,
+                              label='Gaussian-field minima (BBKS)')]
     for i, (redshift, snapshot_id, snapshot_data) in enumerate(redshift_data):
         bbks_params = snapshot_data['bbks_params']
         valid_data, _ = filter_valid_data(bbks_params, 'bbks_params')
@@ -337,52 +319,17 @@ def plot_contour_bbks(snapshots_data, snapshot_ids, output_path=None):
         print(f"    e range: [{np.min(e_values):.3f}, {np.max(e_values):.3f}]")
         print(f"    p range: [{np.min(p_values):.3f}, {np.max(p_values):.3f}]")
 
-        prolate_percentage = 100 * np.sum(p_values > 0.05) / len(p_values)
-        oblate_percentage = 100 * np.sum(p_values < -0.05) / len(p_values)
+        prolate_percentage, oblate_percentage = theory.shape_fractions(p_values)
+        axes_valid, _ = filter_valid_data(snapshot_data['axis_ratios'], 'axis_ratios') \
+            if snapshot_data.get('axis_ratios') is not None else (np.empty((0, 2)), None)
+        t_pro, t_obl = theory.triaxiality_fractions(axes_valid[:, 0], axes_valid[:, 1])
+        t_text = f"; T: Pro={t_pro:.1f}%, Obl={t_obl:.1f}%" if np.isfinite(t_pro) else ""
 
         try:
-            kde = gaussian_kde([e_values, p_values], bw_method='scott')
-            positions = np.vstack([E.ravel(), P.ravel()])
-            valid_indices = np.where(triangle_mask.ravel())[0]
-
-            Z = np.zeros(E.size)
-            Z[valid_indices] = kde(positions[:, valid_indices])
-            Z = Z.reshape(E.shape)
-
-            Z_masked = np.ma.array(Z, mask=~triangle_mask)
-            z_min, z_max = Z_masked.min(), Z_masked.max()
-
-            print(f"    KDE z_min={z_min:.6f}, z_max={z_max:.6f}")
-
-            if z_max > z_min:
-                Z_norm = (Z_masked - z_min) / (z_max - z_min)
-                positive_Z = Z_norm.compressed()
-                positive_Z = positive_Z[positive_Z > 0]
-
-                if len(positive_Z) > 0:
-                    color = colors[i]
-                    levels = np.percentile(positive_Z, [25, 50, 68, 85, 95])
-                    print(f"    Plotting {len(levels)} contour levels")
-                    plt.contour(E, P, Z_norm, levels=levels, colors=[color], linewidths=2.0, alpha=0.8)
-                    plt.contourf(E, P, Z_norm, levels=levels, colors=[color], alpha=0.15)
-
-                    mean_e = np.mean(e_values)
-                    mean_p = np.mean(p_values)
-                    print(f"    Plotting mean at ({mean_e:.3f}, {mean_p:.3f})")
-                    plt.scatter(mean_e, mean_p, color=color, s=120, edgecolor='black',
-                              marker='o', linewidths=2.5, zorder=10)
-                else:
-                    print("    Warning: No positive Z values, only plotting mean")
-                    color = colors[i]
-                    mean_e = np.mean(e_values)
-                    mean_p = np.mean(p_values)
-                    plt.scatter(mean_e, mean_p, color=color, s=120, edgecolor='black',
-                              marker='o', linewidths=2.5, zorder=10)
-            else:
-                print("    Warning: z_max <= z_min, skipping")
+            draw_kde_contours(e_values, p_values, E, P, triangle_mask, colors[i])
 
             legend_elements.append(Line2D([0], [0], color=colors[i], linewidth=2,
-                                        label=f'z = {redshift:.2f}: Pro={prolate_percentage:.1f}%, Obl={oblate_percentage:.1f}%'))
+                                        label=f'z = {redshift:.2f}: Pro={prolate_percentage:.1f}%, Obl={oblate_percentage:.1f}% (p){t_text}'))
         except Exception as e:
             print(f"    Error: {e}")
             import traceback
@@ -429,7 +376,10 @@ def compute_snapshot_statistics(snapshots_data, snapshot_ids):
             'std_ca': np.std(ax[:, 1]), 'std_ba': np.std(ax[:, 0]),
             'mean_e': np.mean(e), 'mean_p': np.mean(p),
             'std_e': np.std(e), 'std_p': np.std(p),
-            'prolate_frac': 100 * np.sum(p > 0.05) / len(p),
+            'prolate_frac': theory.shape_fractions(p)[0],
+            'mean_T': float(np.nanmean(theory.triaxiality(ax[:, 0], ax[:, 1]))),
+            'prolate_frac_T': theory.triaxiality_fractions(ax[:, 0], ax[:, 1])[0],
+            'oblate_frac_T': theory.triaxiality_fractions(ax[:, 0], ax[:, 1])[1],
         })
     rows.sort(key=lambda r: -r['z'])
     return rows
@@ -438,14 +388,15 @@ def compute_snapshot_statistics(snapshots_data, snapshot_ids):
 def write_summary_table(rows, output_path):
     header = (f"{'z':>7} {'snap':>5} {'N_voids':>8} {'<c/a>':>7} {'s(c/a)':>7} "
               f"{'<b/a>':>7} {'s(b/a)':>7} {'<e>':>7} {'s(e)':>7} "
-              f"{'<p>':>7} {'s(p)':>7} {'prolate%':>9}")
+              f"{'<p>':>7} {'s(p)':>7} {'prolate%':>9} {'<T>':>7} {'T-prol%':>8} {'T-obl%':>7}")
     lines = [header, '-' * len(header)]
     for r in rows:
         lines.append(f"{r['z']:7.2f} {r['snapshot']:>5} {r['n_voids']:8d} "
                      f"{r['mean_ca']:7.3f} {r['std_ca']:7.3f} "
                      f"{r['mean_ba']:7.3f} {r['std_ba']:7.3f} "
                      f"{r['mean_e']:7.3f} {r['std_e']:7.3f} "
-                     f"{r['mean_p']:7.3f} {r['std_p']:7.3f} {r['prolate_frac']:9.1f}")
+                     f"{r['mean_p']:7.3f} {r['std_p']:7.3f} {r['prolate_frac']:9.1f} "
+                     f"{r['mean_T']:7.3f} {r['prolate_frac_T']:8.1f} {r['oblate_frac_T']:7.1f}")
     Path(output_path).write_text('\n'.join(lines) + '\n')
     print(f"  Summary table written: {output_path}")
 
@@ -538,10 +489,15 @@ def plot_shape_evolution_summary(rows, output_dir):
     prolate_sem = [100.0 * np.sqrt((r['prolate_frac'] / 100.0)
                                    * (1.0 - r['prolate_frac'] / 100.0)
                                    / r['n_voids']) for r in rows]
+    prolate_sem_t = [100.0 * np.sqrt((r['prolate_frac_T'] / 100.0)
+                                     * (1.0 - r['prolate_frac_T'] / 100.0)
+                                     / r['n_voids']) for r in rows]
     _evolution_panel(zp1, [
         ([r['prolate_frac'] for r in rows], None, prolate_sem,
-         dict(marker='o', color='tab:red')),
-    ], 'Prolate fraction ($p > 0.05$) [%]', output_dir / 'evolution_prolate_fraction.png')
+         dict(marker='o', color='tab:red', label=f'BBKS $p < -{theory.PROLATE_CUT}$')),
+        ([r['prolate_frac_T'] for r in rows], None, prolate_sem_t,
+         dict(marker='s', color='tab:purple', label='axes $T > 2/3$')),
+    ], 'Prolate fraction [%]', output_dir / 'evolution_prolate_fraction.png')
 
     _evolution_panel(zp1, [
         ([r['n_voids'] for r in rows], None, None,

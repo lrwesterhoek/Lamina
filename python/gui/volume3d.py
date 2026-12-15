@@ -131,12 +131,40 @@ def read_rows(path, dtype, shape, rows, cube=None) -> np.ndarray:
     return out
 
 
+# How a block of cells averages (as the coarse copies, dtfelib.io.coarse_mode): the web classes as the block's most
+# common class (ties: the lower class), the velocity dispersion over the block's mass,
+# sum rho (sigma^2 + (v - V)(v - V)) / sum rho with V the block's density-weighted velocity, else the mean.
+CLASS_FIELDS = ("tweb", "vweb")
+MASS_FIELDS = ("dispersion", "dispersion_tensor")
+_TENSOR_IJ = ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))       # xx xy xz yy yz zz
+MAX_CLASSES = 16
+
+
+def _pass_of(o, name: str) -> str:
+    """'a_' when the field's grid is a cell-average ('a_') grid, else ''."""
+    return "a_" if o.files[name].path.name[len(o.prefix) + 1:].startswith("a_") else ""
+
+
+def mass_sources(o, name: str) -> list[str]:
+    """The grids the dispersion's mass rule reads beside its own: the same pass's density, and velocity when there is
+    one ([] without a density: the plain mean)."""
+    if name not in MASS_FIELDS or o.dim != 3:
+        return []
+    out = []
+    for f in ("density", "velocity"):
+        if f not in o.files or _pass_of(o, f) != _pass_of(o, name) or (f == "velocity" and o.files[f].ncomp != 3):
+            break
+        out.append(f)
+    return out
+
+
 def sources(o, name: str) -> list[str]:
     """The grid files a volume of 'name' reads: the exact fold flag of a periodic PS run (OutputSet.fold_exact) is
-    computed from up to three, any other field is its own file."""
+    computed from up to three, the dispersion also reads the density and velocity its mass rule weighs with, any other
+    field is its own file."""
     if name == "caustic" and o.fold_exact():
         return [n for n in ("caustic_class", "streams", "hidden_streams") if n in o.files]
-    return [name]
+    return [name] + mass_sources(o, name)
 
 
 def file_shape(o, name: str) -> tuple:
@@ -215,6 +243,66 @@ def coarse_for_volume(o, name: str, lo, hi, detail: int):
     return None
 
 
+def _block_sums(a: np.ndarray, e1: np.ndarray, e2: np.ndarray) -> np.ndarray:
+    """Sums of a (rows, n1, n2[, k]) array over its rows and the blocks e1 x e2 of the other two axes, in float64."""
+    return np.add.reduceat(np.add.reduceat(np.asarray(a, dtype=np.float64), e2[:-1], axis=2), e1[:-1], axis=1).sum(axis=0)
+
+
+def _class_blocks(vals: np.ndarray, e1: np.ndarray, e2: np.ndarray) -> np.ndarray:
+    """The most common class of each block (ties: the lower class); a block without one keeps its first cell."""
+    v = np.asarray(vals, dtype=np.float64)
+    cls = np.where(np.isfinite(v), np.rint(np.where(np.isfinite(v), v, -1.0)), -1.0)
+    best = np.full((len(e1) - 1, len(e2) - 1), -1.0)
+    top = np.zeros(best.shape)
+    for c in range(MAX_CLASSES):
+        hit = cls == c
+        if not hit.any():
+            continue
+        n = _block_sums(hit, e1, e2)
+        take = n > top                      # (classes in increasing order: a tie keeps the lower one)
+        best[take], top[take] = float(c), n[take]
+    first = v[0][np.ix_(e1[:-1], e2[:-1])]
+    return np.where(best >= 0, best, first).astype(np.float32)
+
+
+def _mass_blocks(o, name: str, component: str, blocks: dict, e1: np.ndarray, e2: np.ndarray, unit: bool) -> np.ndarray:
+    """The dispersion of each block over its mass, sum rho (sigma^2 + (v - V)(v - V)) / sum rho with V the block's
+    density-weighted velocity (without a velocity grid: sum rho sigma^2 / sum rho; a block without mass: the plain
+    mean), for the map's component, in its units. One cell a block: the cell's own value."""
+    disp = blocks[name]
+    nc = o.ncomp(name)
+    if nc > 1:
+        comps = G.components(name, nc, o.dim)
+        t = comps.index(component) if component in comps else 0
+        own, (ci, cj) = np.asarray(disp[..., t], dtype=np.float64), _TENSOR_IJ[t]
+        diagonal = ci == cj
+    else:
+        own, ci, cj, diagonal = np.asarray(disp, dtype=np.float64), None, None, True
+    factor = o.velocity_factor(name)
+    if unit:
+        vals = own[0]
+        return (vals * factor if factor != 1.0 else vals).astype(np.float32)
+    rho = np.asarray(blocks["density"], dtype=np.float64)
+    m = _block_sums(rho, e1, e2)
+    w = rho * own
+    if "velocity" in blocks:
+        vel = np.asarray(blocks["velocity"], dtype=np.float64)
+        p = _block_sums(rho[..., None] * vel, e1, e2)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            big_v = np.where(m[..., None] > 0, p / m[..., None], 0.0)
+        s1, s2 = np.diff(e1), np.diff(e2)
+        dv = vel - np.repeat(np.repeat(big_v, s1, axis=0), s2, axis=1)[None]
+        spread = (dv * dv).sum(axis=-1) if ci is None else dv[..., ci] * dv[..., cj]
+        w = w + rho * spread
+    total = _block_sums(w, e1, e2)
+    count = rho.shape[0] * np.diff(e1)[:, None] * np.diff(e2)[None, :]
+    with np.errstate(invalid="ignore", divide="ignore"):
+        vals = np.where(m > 0, total / m, _block_sums(own, e1, e2) / count)
+    if diagonal:
+        vals = np.where(m > 0, np.maximum(vals, 0.0), vals)
+    return (vals * factor if factor != 1.0 else vals).astype(np.float32)
+
+
 def average_window(o, name: str, component: str, lo, hi, detail: int = DEFAULT_DETAIL, progress: dict | None = None
                    ) -> dict:
     """The field over the window lo..hi (Mpc, periodic: cell_window's cells), block-averaged to at most 'detail' cells
@@ -252,8 +340,11 @@ def average_window(o, name: str, component: str, lo, hi, detail: int = DEFAULT_D
     # a scalar field shown as stored (no component, no velocity factor, no fold flag) is the grid's own values: no
     # float64 copy of each block (summed in float64 straight from the file's floats: the same sums), and a window at
     # its own cells (the detail at least its cells) not summed at all, each averaged cell being one grid cell
-    plain = srcs == [name] and o.files[name].ncomp == 1 and not curl and o.velocity_factor(name) == 1.0
+    plain = srcs == [name] and o.files[name].ncomp == 1 and not curl and o.velocity_factor(name) == 1.0 \
+        and name not in CLASS_FIELDS
     unit = shape == tuple(len(i) for i in idx)
+    classes = name in CLASS_FIELDS and o.files[name].ncomp == 1
+    mass = len(srcs) > 1 and name in MASS_FIELDS
     # blocks of one size f <= 4 along y and z (1024 -> 512 or 256): each block summed by f strided adds in reduceat's
     # own order -- its first term plus the sum of the rest, that sum taken from 0 one term after another (numpy's
     # pairwise sum below 8 terms): a0 + (((0 + a1) + a2) + a3), the same sums bit for bit -- without reduceat's cost
@@ -284,9 +375,15 @@ def average_window(o, name: str, component: str, lo, hi, detail: int = DEFAULT_D
             if not full[2]:
                 a = np.take(a, idx[2], axis=2)
             blocks[s] = a
-        if plain and unit:
+        if (plain or classes) and unit:
             out[j] = blocks[name][0]
             out[j] += np.float32(0.0)       # as the summing path's final sum from 0 did: a -0.0 becomes +0.0
+            return
+        if classes:
+            out[j] = _class_blocks(blocks[name], edges[1], edges[2])
+            return
+        if mass:
+            out[j] = _mass_blocks(o, name, component, blocks, edges[1], edges[2], unit)
             return
         if plain and even:
             vals = strided_sum(strided_sum(blocks.pop(name), f2, 2), f1, 1).sum(axis=0)

@@ -21,4 +21,12 @@ struct Grid {
     void release() { std::vector<T>().swap(v); }
 };
 
+// A periodic (n, n, n, 3) grid of vectors (the velocity in km/s), C order with the component last.
+struct VecGrid {
+    int64_t n = 0;
+    std::vector<float> v;
+    const float* at(int64_t i, int64_t j, int64_t k) const { return &v[size_t(((i * n + j) * n + k) * 3)]; }
+    void release() { std::vector<float>().swap(v); }
+};
+
 }  // namespace lamina

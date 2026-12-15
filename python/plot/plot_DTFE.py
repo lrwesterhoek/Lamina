@@ -1,18 +1,19 @@
 """Slice-map plots of the standard-DTFE field family (density, velocity, divergence, shear)
-across a snapshot series."""
+across a snapshot series. The numbers are 'lamina slices'' table (the three middle slices of each field, the
+density smoothed and in rho/rho_bar, the shear's magnitude; tests/py_lamina_slices_test.py); this script draws it."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from dtfelib import config
 from pathlib import Path
+import tempfile
 
 import numpy as np
 import matplotlib.pyplot as plt
-from scipy.ndimage import gaussian_filter
 
-from dtfelib import FieldSet
-from dtfelib.cli import make_parser, sim_dir, snapdir_path, add_ps_gradient_arg, mean_field_wanted
+from dtfelib import FieldSet, lamina
+from dtfelib.cli import make_parser, sim_dir, snapdir_path, add_ps_gradient_arg
 from dtfelib import figures as style
-from dtfelib.fields import extract_2d_slice as extract_slice, extract_velocity_slice, block_mean_slice
+from dtfelib.fields import block_mean_slice
 
 style.apply()                                   # the house style (serif, SHOW_TITLES, DPI)
 
@@ -34,8 +35,13 @@ SLICE_PLANES = config.SLICE_PLANES              # (the maps' axis labels, DPI an
 
 _title = style.z_title                          # 'text (z=..)': the map titles (SHOW_TITLES)
 
-def plot_density(density_field, slice_dim, box_size, redshift=None, save_path=None):
-    dens_slice = extract_slice(density_field, slice_dim).T
+# the velocity components in each slice's plane (extract_velocity_slice's): x = 0, y = 1, z = 2
+_IN_PLANE = {0: (1, 2), 1: (0, 2), 2: (0, 1)}
+
+
+def plot_density(dens_slice, slice_dim, box_size, redshift=None, save_path=None):
+    """dens_slice: the middle slice as stored (rho/rho_bar), drawn transposed."""
+    dens_slice = np.asarray(dens_slice).T
     if not (dens_slice > 0).any():                  # as plot_PS_DTFE: the fixed range alone would draw a flat floor
         print(f"  density: no positive value in this slice, map skipped ({save_path})")
         return
@@ -43,14 +49,15 @@ def plot_density(density_field, slice_dim, box_size, redshift=None, save_path=No
     style.slice_map(dens_slice, box_size, slice_dim, cmap=style.MAP_CMAPS['density'], norm=norm, floor=True,
                     label=style.MAP_LABELS['density'], title=_title("DTFE Density", redshift), path=save_path)
 
-def plot_velocity(velocity_field, slice_dim, box_size, quiver_step,
-                  redshift=None, save_path=None, density_field=None):
-    """The velocity slice as arrows, each the MEAN velocity of a quiver_step x quiver_step block of cells drawn at the
-    block's centre (every cell counts, not every quiver_step-th one). density_field: the block means are
-    density-weighted (an older PS run's mass-weighted velocity grid: FieldSet.velocity_weighting)."""
-    X, Y, U, V = extract_velocity_slice(velocity_field, slice_dim)
-    U, V = U.T, V.T
-    W = None if density_field is None else extract_slice(density_field, slice_dim).T
+def plot_velocity(vel_slice, slice_dim, box_size, quiver_step,
+                  redshift=None, save_path=None, weight_slice=None):
+    """The velocity slice (n, n, 3) as arrows, each the MEAN in-plane velocity of a quiver_step x quiver_step block
+    of cells drawn at the block's centre (every cell counts, not every quiver_step-th one). weight_slice: the block
+    means are density-weighted (an older PS run's mass-weighted velocity grid: FieldSet.velocity_weighting)."""
+    a, b = _IN_PLANE[slice_dim]
+    vel_slice = np.asarray(vel_slice)
+    U, V = vel_slice[..., a].T, vel_slice[..., b].T
+    W = None if weight_slice is None else np.asarray(weight_slice).T
 
     ny, nx = U.shape
     pixel_size = box_size / nx
@@ -76,32 +83,42 @@ def plot_velocity(velocity_field, slice_dim, box_size, quiver_step,
         style.save_figure(fig, save_path, bbox_inches='tight')
     plt.close(fig)
 
-def plot_divergence(div_field, slice_dim, box_size, redshift=None, save_path=None):
-    div_slice = extract_slice(div_field, slice_dim).T
+def plot_divergence(div_slice, slice_dim, box_size, redshift=None, save_path=None):
+    div_slice = np.asarray(div_slice).T
     style.slice_map(div_slice, box_size, slice_dim, cmap=style.MAP_CMAPS['divergence'],
                     norm=style.norm_symmetric(div_slice),                   # centred on 0: white = no divergence
                     label=style.MAP_LABELS['divergence'], title=_title("DTFE Velocity Divergence", redshift), path=save_path)
 
-def plot_shear(shear_field, slice_dim, box_size, redshift=None, save_path=None):
-    σ_xx = shear_field[..., 0]
-    σ_xy = shear_field[..., 1]
-    σ_xz = shear_field[..., 2]
-    σ_yy = shear_field[..., 3]
-    σ_yz = shear_field[..., 4]
-    σ_zz = -(σ_xx + σ_yy)
-
-    shear_mag = np.sqrt(
-        σ_xx**2 + σ_yy**2 + σ_zz**2 +
-        2*(σ_xy**2 + σ_xz**2 + σ_yz**2)
-    )
-
-    shear_slice = extract_slice(shear_mag, slice_dim).T
+def plot_shear(shear_slice, slice_dim, box_size, redshift=None, save_path=None):
+    """shear_slice: the shear's magnitude sqrt(sum_ij s_ij^2) in the middle slice (lamina slices: the traceless
+    tensor's 5 stored components, s_zz = -(s_xx + s_yy))."""
+    shear_slice = np.asarray(shear_slice).T
     norm = style.norm_log_range(shear_slice)                                # the slice's own positive range
     if norm is None:                                                        # an empty slice crashed on the min of nothing
         print(f"  shear: no positive value in this slice, map skipped ({save_path})")
         return
     style.slice_map(shear_slice, box_size, slice_dim, cmap=style.MAP_CMAPS['shear'], norm=norm,
                     label=style.MAP_LABELS['shear'], title=_title("DTFE Velocity Shear", redshift), path=save_path)
+
+
+def wanted_fields():
+    """The fields the PROCESS_* switches ask for, in drawing order."""
+    return [name for name, on in (("density", PROCESS_DENSITY), ("velocity", PROCESS_VELOCITY),
+                                  ("divergence", PROCESS_DIVERGENCE), ("shear", PROCESS_SHEAR)) if on]
+
+
+def slices_table(fs, args):
+    """'lamina slices' for the grids fs names, with this script's settings: the density smoothed by --smooth cells;
+    under --estimator ps the divergence and the shear of the MEAN flow by default, the quantities a standard-DTFE
+    map shows (a face-gradient run's own grids, else derived from the PS velocity grid; '--ps-gradient stored': the
+    binary's PS grids as they are); standard DTFE reads its grids. The table, read into memory."""
+    with tempfile.TemporaryDirectory(prefix="plot_dtfe_") as work:
+        out = Path(work) / "slices.h5"
+        lamina.run("slices", fs.snapdir, "-o", out, "--estimator", fs.method, "--prefix", fs.prefix.rstrip("."),
+                   *([] if fs.averaged else ["--raw"]), "--ps-gradient", args.ps_gradient,
+                   "--smooth", repr(float(args.smooth)), "--fields", *wanted_fields(), say=None)
+        return lamina.read_table(out)
+
 
 def process_snapshot(args, snap):
     snap_dir = snapdir_path(args.sim, snap, args.data_root)   # flat or per-family layout
@@ -116,43 +133,19 @@ def process_snapshot(args, snap):
     box_size = fs.meta.box_mpc
     print(f"\nProcessing snapshot {snap:03d} (z={redshift:.2f})")
 
-    fields = {}
-
     try:
-        if PROCESS_DENSITY and fs.has('density'):
-            dens = fs.density(units='mean')
-            if args.smooth > 0:
-                dens = gaussian_filter(dens, sigma=args.smooth, mode='wrap')
-            fields['density'] = dens
-
-        if PROCESS_VELOCITY and fs.has('velocity'):
-            fields['velocity'] = fs.load('velocity')
-            weighting, why = fs.velocity_weighting      # the quiver's block means: as the deposit weighted the cells
-            if weighting == "mass" and fs.has('density'):
-                fields['velocity_weight'] = fs.density(units='mean')    # unsmoothed: the cells' own mass
-            print(f"  velocity arrows: {weighting}-weighted block means of {VELOCITY_QUIVER_STEP}^2 cells ({why})")
-
-        # under --estimator ps the divergence and the shear of the MEAN flow by default, the quantities a
-        # standard-DTFE map shows: FieldSet.load(..., mean_field=True) reads a face-gradient run's own grids, else
-        # derives them from the PS velocity grid ('--ps-gradient stored': the binary's PS grids as they are, the
-        # stream average <grad v> of a run without the face gradient); standard DTFE reads its grids
-        mean_field = mean_field_wanted(args)
-        if PROCESS_DIVERGENCE and fs.has('divergence', mean_field=mean_field):
-            fields['divergence'] = fs.load('divergence', mean_field=mean_field)
-
-        if PROCESS_SHEAR and fs.has('shear', mean_field=mean_field):
-            fields['shear'] = fs.load('shear', mean_field=mean_field)
-
-    except FileNotFoundError:
-        print(f"  skipping snapshot {snap:03d} (no {args.method} fields)")
-        return False
+        t = slices_table(fs, args)
     except Exception as e:
         print(f"  Error: Failed to load data for snapshot {snap:03d}: {e}")
         return False
 
+    fields = list(t["@fields"])
     if not fields:
         print(f"  skipping snapshot {snap:03d} (no {fs.method} fields)")
         return False
+    if "velocity" in fields:                      # the quiver's block means: as the deposit weighted the cells
+        print(f"  velocity arrows: {t['@velocity_weighting']}-weighted block means of {VELOCITY_QUIVER_STEP}^2 cells "
+              f"({t['@velocity_weighting_why']})")
 
     output_base = OUTPUT_DIR / f"snapshot_{snap:03d}_z{redshift:.2f}"
 
@@ -165,20 +158,20 @@ def process_snapshot(args, snap):
         try:
             if 'density' in fields:
                 save_path = plane_dir / f"density_{plane_name}_z{redshift:.2f}.png"
-                plot_density(fields['density'], slice_dim, box_size, redshift, save_path)
+                plot_density(t[f"density_{slice_dim}"], slice_dim, box_size, redshift, save_path)
 
             if 'velocity' in fields:
                 save_path = plane_dir / f"velocity_{plane_name}_z{redshift:.2f}.png"
-                plot_velocity(fields['velocity'], slice_dim, box_size,
-                              VELOCITY_QUIVER_STEP, redshift, save_path, fields.get('velocity_weight'))
+                plot_velocity(t[f"velocity_{slice_dim}"], slice_dim, box_size,
+                              VELOCITY_QUIVER_STEP, redshift, save_path, t.get(f"weight_{slice_dim}"))
 
             if 'divergence' in fields:
                 save_path = plane_dir / f"divergence_{plane_name}_z{redshift:.2f}.png"
-                plot_divergence(fields['divergence'], slice_dim, box_size, redshift, save_path)
+                plot_divergence(t[f"divergence_{slice_dim}"], slice_dim, box_size, redshift, save_path)
 
             if 'shear' in fields:
                 save_path = plane_dir / f"shear_{plane_name}_z{redshift:.2f}.png"
-                plot_shear(fields['shear'], slice_dim, box_size, redshift, save_path)
+                plot_shear(t[f"shear_{slice_dim}"], slice_dim, box_size, redshift, save_path)
 
         except Exception as e:
             print(f"  Error: Failed to create plots for {plane_name}: {e}")
@@ -203,11 +196,7 @@ def main():
     else:
         snapshots = SNAPSHOTS
 
-    fields_to_process = []
-    if PROCESS_DENSITY: fields_to_process.append("density")
-    if PROCESS_VELOCITY: fields_to_process.append("velocity")
-    if PROCESS_DIVERGENCE: fields_to_process.append("divergence")
-    if PROCESS_SHEAR: fields_to_process.append("shear")
+    fields_to_process = wanted_fields()
 
     print("Starting DTFE field visualization")
     print(f"Data directory: {sim_dir(args.sim, args.data_root)}")

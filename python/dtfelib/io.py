@@ -54,8 +54,8 @@ DEFAULT_LAMBDA_TH = 0.3
 # The family load(..., stream_average=True) serves: the stream average <grad v> under either gradient route
 STREAM_AVERAGE_NAMES = ("gradient", "divergence", "shear", "vorticity")
 
-# The mean-field divergence and shear of a whole output, written ONCE from its velocity grid (python/tools/
-# mean_field_grids.py: what mean_field() computes, raw u-units per Mpc, the binary's layout and component order) for
+# The mean-field divergence and shear of a whole output, written ONCE from its velocity grid ('lamina meanfield':
+# what mean_field() computes, raw u-units per Mpc, the binary's layout and component order) for
 # readers to take instead of computing them: '<prefix>.a_velDivMean' and '<prefix>.a_velShearMean' beside '<prefix>.a_vel'
 # (their own suffixes: a PS output's '.a_velDiv' is the stream average unless the face gradient wrote it), trusted only
 # while '<prefix>.meanfield.json' -- written last -- names the velocity grid as it is now (size, mtime) and the same box.
@@ -92,22 +92,6 @@ def mean_field_stamp_path(velocity) -> Path:
     return velocity.with_name(f"{velocity.stem}.meanfield.json")
 
 
-def write_mean_field_stamp(velocity, box_mpc: float, names) -> Path:
-    """The stamp of the mean-field grids 'names' just written for 'velocity' (after them: the stamp makes them
-    trusted), atomically."""
-    import json
-    import os
-    velocity = Path(velocity)
-    st = velocity.stat()
-    stamp = mean_field_stamp_path(velocity)
-    tmp = stamp.with_name(stamp.name + ".partial")
-    tmp.write_text(json.dumps({"velocity": velocity.name, "size": st.st_size, "mtime_ns": st.st_mtime_ns,
-                               "box_mpc": float(box_mpc),
-                               "fields": {nm: mean_field_paths(velocity)[nm].name for nm in names}}, indent=1) + "\n")
-    os.replace(tmp, stamp)
-    return stamp
-
-
 def mean_field_files(velocity, box_mpc: float) -> dict:
     """name -> path of the mean-field grids written for the velocity grid file 'velocity' that its stamp vouches for
     (the velocity grid's size and mtime and the box as stamped, the file present); {} when none."""
@@ -126,21 +110,60 @@ def mean_field_files(velocity, box_mpc: float) -> dict:
         return {}
 
 
-# The coarse copies of a 3D output's grids (python/tools/coarse_grids.py), for the launcher's Explore to show at once
-# while a full-resolution plane is read (a z-plane of a 1024^3 grid is a pass over the whole file) and for its 3D view:
-# '<dir>/coarse<L>/<prefix>.<suffix>', each grid at L^3 (L = 512, 256), the block mean of the full grid's cells (exact
-# for the cell averages a run writes: density, velocity, the face gradient), a bitwise OR over the block for the
-# bitmasks and flags, and the block's first cell for the web classes. Trusted file by file only while
-# '<dir>/coarse<L>/<prefix>.coarse.json' -- written last -- names the full grid as it is now (size, mtime).
+# The coarse copies of a 3D output's grids ('lamina coarse'), for the launcher's Explore to show at once while a
+# full-resolution plane is read (a z-plane of a 1024^3 grid is a pass over the whole file) and for its 3D view:
+# '<dir>/coarse<L>/<prefix>.<suffix>', each grid at L^3 (L = 512, 256), over each block of the full grid's cells: the
+# mean (exact for the cell averages a run writes: density, velocity, the face gradient), a bitwise OR for the bitmasks
+# and flags, the most common class for the web classes (ties: the lower class), and for the velocity dispersion its
+# value over the block's mass: sum rho (sigma^2 + (v - V)(v - V)) / sum rho, V the block's density-weighted velocity
+# ('mass'; 'mass-den' without a velocity grid). Trusted file by file only while '<dir>/coarse<L>/<prefix>.coarse.json'
+# -- written last -- names the full grid as it is now (size, mtime) and the rule its copy took is today's.
 COARSE_LEVELS = (512, 256)
-COARSE_NGP = ("tweb", "velVweb")                                      # labels: the block's first cell
+COARSE_MODE = ("tweb", "velVweb")                           # classes: the block's most common class
 COARSE_OR = ("hidden_streams", "caustic", "causticClass")   # bitmasks and flags: OR over the block
+COARSE_MASS = ("velDisp", "velDispTensor")                  # the dispersion over the block's mass
 
 
 def coarse_mode(suffix: str) -> str:
-    """How a grid file's suffix ('a_den', 'causticClass') is coarsened: 'mean', 'or' or 'ngp'."""
+    """How a grid file's suffix ('a_den', 'causticClass') is coarsened: 'mean', 'or', 'mode' or 'mass'."""
     s = suffix[2:] if suffix.startswith("a_") else suffix
-    return "ngp" if s in COARSE_NGP else "or" if s in COARSE_OR else "mean"
+    return "mode" if s in COARSE_MODE else "or" if s in COARSE_OR else "mass" if s in COARSE_MASS else "mean"
+
+
+def copy_mode(root, suffix: str) -> str:
+    """The rule the copy of '<root>.<suffix>' takes: coarse_mode, the dispersion's 'mass' with the same pass's density
+    and velocity grids beside it, 'mass-den' with the density alone, else 'mean'; the velocity's 'mass-vel' (its
+    block's momentum over its mass) with the density beside it."""
+    m = coarse_mode(suffix)
+    root = Path(root)
+    pas = "a_" if suffix.startswith("a_") else ""
+    if suffix == f"{pas}vel":       # the velocity: the block's momentum over its mass (sum rho v / sum rho)
+        return "mass-vel" if (root.parent / f"{root.name}.{pas}den").is_file() else "mean"
+    if m != "mass":
+        return m
+    if not (root.parent / f"{root.name}.{pas}den").is_file():
+        return "mean"
+    return "mass" if (root.parent / f"{root.name}.{pas}vel").is_file() else "mass-den"
+
+
+def _stamped_mode(suffix: str, rec: dict) -> str:
+    """The rule a stamp says a copy took (a copy written before the rules were recorded: the rules of then)."""
+    if "mode" in rec:
+        return str(rec["mode"])
+    s = suffix[2:] if suffix.startswith("a_") else suffix
+    return "ngp" if s in COARSE_MODE else "or" if s in COARSE_OR else "mean"
+
+
+def _deps_unchanged(root: Path, rec: dict) -> bool:
+    """The other full grids a copy was weighted by (its stamp record's 'deps') still as they were."""
+    for dep, d in (rec.get("deps") or {}).items():
+        try:
+            st = (root.parent / f"{root.name}.{dep}").stat()
+        except OSError:
+            return False
+        if st.st_size != d["size"] or st.st_mtime_ns != d["mtime_ns"]:
+            return False
+    return True
 
 
 def coarse_dir(root, level: int) -> Path:
@@ -156,8 +179,8 @@ def coarse_stamp_path(root, level: int) -> Path:
 
 def coarse_files(root, level: int) -> dict:
     """suffix -> path of the level-L coarse copies of the output '<dir>/<prefix>' that the stamp vouches for: the full
-    grid '<prefix>.<suffix>' still of the size and mtime stamped, the copy present and L^3 x the full grid's components;
-    {} when none."""
+    grid '<prefix>.<suffix>' still of the size and mtime stamped, the copy present and L^3 x the full grid's components,
+    and made by today's rule for it (copy_mode); {} when none."""
     import json
     root = Path(root)
     try:
@@ -175,7 +198,8 @@ def coarse_files(root, level: int) -> dict:
                 continue
             ncomp = st.st_size // (n ** 3 * item)
             if (st.st_size == rec["size"] and st.st_mtime_ns == rec["mtime_ns"] and ncomp >= 1
-                    and cst.st_size == int(level) ** 3 * ncomp * item):
+                    and cst.st_size == int(level) ** 3 * ncomp * item
+                    and _stamped_mode(sfx, rec) == copy_mode(root, sfx) and _deps_unchanged(root, rec)):
                 out[sfx] = copy
         return out
     except (OSError, ValueError, KeyError, TypeError):
@@ -543,7 +567,7 @@ class FieldSet:
             raise FileNotFoundError(f"no combined_*.hdf5 snapshot in {self.snapdir} (needed for units)")
         with h5py.File(snaps[0], "r") as f:
             h = f["Header"].attrs
-            box_mpc = float(h["BoxSize"]) / 1000.0          # h-free ckpc -> Mpc (see tools/merge_HDF5.py)
+            box_mpc = float(h["BoxSize"]) / 1000.0          # h-free ckpc -> Mpc (see 'lamina merge')
             npart = int(h["NumPart_ThisFile"][1])
             mass = float(h["MassTable"][1])                  # 1e10 Msun, h-free
             if mass <= 0:                                    # per-particle masses instead of table
@@ -845,7 +869,7 @@ class FieldSet:
 
 def plane_geometry_matches(side: dict, center=None, planes: int = 1, thickness: float = 2.0,
                            supersample: int = 1, window=None) -> bool:
-    """Does an image-plane sidecar (tools/make_image_plane.py's .json) describe this geometry? run_ps_pipeline.sh
+    """Does an image-plane sidecar ('lamina plane''s .json) describe this geometry? run_ps_pipeline.sh
     regenerates a plane whose sidecar differs, and the launcher predicts that. The centre counts only when one is
     given; a sidecar without 'supersample' means K = 1; 'window' is (u0, u1, v0, v1) in Mpc."""
     try:
@@ -866,7 +890,7 @@ def plane_geometry_matches(side: dict, center=None, planes: int = 1, thickness: 
 
 class PointPlane:
     """Point-evaluated image plane: the '<prefix>.pts_*' outputs of a '--sample-points' run on a plane from
-    tools/make_image_plane.py, plus its JSON sidecar. field(name) returns the CENTRAL sampled plane (nv, nu[, c]).
+    'lamina plane', plus its JSON sidecar. field(name) returns the CENTRAL sampled plane (nv, nu[, c]).
     Units mirror FieldSet.load; derived names (velDiv/velShear/velVort) need '.pts_velGrad'; see available()."""
 
     #: field -> (file extension, components, u-unit scale exponent as in _VELOCITY_SCALE_EXP)
@@ -890,13 +914,13 @@ class PointPlane:
         self.side = json.loads(Path(plane_json).read_text())
         self.nu, self.nv = int(self.side["nu"]), int(self.side["nv"])
         self.planes = int(self.side["planes"])
-        # KxK sub-samples per output pixel (make_image_plane --supersample): averaging the
+        # KxK sub-samples per output pixel (lamina plane --supersample): averaging the
         # block turns the POINT sample into an estimate of the pixel-AREA average, the
         # quantity the deposit grid reports. 1 = plain point sampling (the default).
         self.supersample = int(self.side.get("supersample", 1))
         # 'plane' = the central sampling plane (a zero-thickness cross-section);
         # 'slab' = mean over all planes, i.e. the slab-VOLUME average when combined with
-        # enough planes (see make_image_plane --planes; few planes ghost).
+        # enough planes (see lamina plane --planes; few planes ghost).
         if project not in ("plane", "slab"):
             raise ValueError("project must be 'plane' or 'slab'")
         self.project = project

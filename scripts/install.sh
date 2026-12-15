@@ -180,6 +180,8 @@ make clean >/dev/null
 # shellcheck disable=SC2086  # GPU_ARG is deliberately word-split ("" or METAL=1)
 make DTFE    $GPU_ARG -j"$JOBS" 2>&1 | tee -a "$BUILD_LOG"
 make PS-DTFE $GPU_ARG -j"$JOBS" 2>&1 | tee -a "$BUILD_LOG"
+# ./lamina (voids, stacks, coarse copies, image planes, merges): CPU only, the same for every backend
+make lamina -j"$JOBS" 2>&1 | tee -a "$BUILD_LOG"
 # the double and 2D sets noted above: their own object directories and binary names; inside the trap, so a
 # failure brings the old binaries back
 for set_args in ${EXTRA_SETS[@]+"${EXTRA_SETS[@]}"}; do
@@ -256,7 +258,7 @@ else
 fi
 
 # ---------------------------------------------------------------- 6/6 report + verify hints
-good "step 6/6: done -- ./DTFE and ./PS-DTFE${EXTRA_NAMES} rebuilt (${BACKEND}); GUI: ${GUI_STATE}"
+good "step 6/6: done -- ./DTFE, ./PS-DTFE${EXTRA_NAMES} and ./lamina rebuilt (${BACKEND}); GUI: ${GUI_STATE}"
 if [ -n "$GPU_ARG" ]; then
     info "build mode stamped in o/.build_mode and o_ps/.build_mode ($GPU_ARG);"
     info "incremental rebuilds must keep it: make PS-DTFE \$(cat o_ps/.build_mode)"

@@ -10,7 +10,7 @@ from collections import Counter
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import QApplication, QComboBox
 
 import contours as CT
@@ -1308,6 +1308,7 @@ class GridMixin:
         self.view.canvas.marker = None
         self.view.canvas.arrows = self.view.canvas.circles = self.view.canvas.dashed = None
         self.view.canvas.extrema = None                 # the shown field's extrema: the map's alone
+        self.view.canvas.crit = None                    # and its critical points
         self._flow_clear()                                          # the flow lines are the single map's
         self.view.canvas.labels = res["labels"]
         self.view.canvas.contours = res.get("contours") or None     # each panel's own contour lines (and the layer
@@ -1557,9 +1558,16 @@ class GridMixin:
             return "dropped"                # evaluated before, no longer kept: again only on a request
         o = job["output"]
         if job["kind"] == "point":
-            if not (self._server_running and self._same(self._server_output, o)):
-                return "server"
-            return None
+            if self._server_running and self._same(self._server_output, o):
+                return None
+            if self._server_starting and self._same(self._server_output, o):
+                return "loading"            # evaluated when it is loaded (_server_started shows the grid again)
+            if not self._tess_note and self.tess_quick(o):
+                # the map's own output, built already (or small): load it, as a click or a point zoom does; a load
+                # that failed is not tried again by the squares (the Source line says why; its button retries)
+                QTimer.singleShot(0, lambda: self.load_then(o, lambda: None))
+                return "loading"
+            return "server"
         if o.box is None:
             return "box"
         if not self._gz_armed and job["key"] not in self._gz_allowed:
@@ -1740,7 +1748,7 @@ class GridMixin:
             self._gz_next()
 
     def _grid_zoom_job_failed(self, kind: str, msg: str) -> bool:
-        """A failure of the square running (kind 'point': the query server's, 'exact': the exact run's), else False:
+        """A failure of the square running (kind 'point': the point evaluator's, 'exact': the exact run's), else False:
         the map's own zoom's (the server answers in order: the map's zoom asked first fails first)."""
         run = self._gz_running
         if run is None or run["kind"] != kind:
@@ -1881,7 +1889,8 @@ class GridMixin:
         line.setVisible(run is not None)
         parts = []
         whys = self._gz_whys if on else Counter()
-        names = {"server": "start the query server on this output (Zoom & streams tab) for point values",
+        names = {"server": "point values need this output's tessellation (Zoom tab, Source: build or load it)",
+                 "loading": "the tessellation is loading",
                  "unasked": "press Evaluate for exact cell averages (stepping the slice or redshift starts no run)",
                  "box": "the output's box is unknown", "field": "the evaluation has no values of this field",
                  "skipped": "not evaluated (Evaluate tries again)",

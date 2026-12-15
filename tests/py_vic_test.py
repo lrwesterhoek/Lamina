@@ -219,23 +219,32 @@ def t_environment_script():
     from dtfelib import classify, catalog, cli
     rho, vel, cat = _three_voids()
     root = Path(tempfile.mkdtemp(prefix="vic_run_"))
-    saved = (pev.pipeline, pev.catalog, pev.style.set_suptitle, catalog.frame_of,
+    import _env_tables as ET
+    saved = (pev.environment_table, pev.centres_table, pev.lamina, pev.style.set_suptitle, catalog.frame_of,
              catalog.assert_frame, cli._data_root_override)
     titles = []
     try:
         data = root / "data" / "SYN"
         for s in (50, 99):
             (data / f"snapdir_{s:03d}").mkdir(parents=True)
-        real_pl = pev.pipeline
-        pev.pipeline = types.SimpleNamespace(
-            products=lambda s, *a, **kw: _StubProd(rho, vel, cat, z=0.0 if int(s) == 99 else 1.0,
-                                                   snapdir=data / f"snapdir_{int(s):03d}"),
-            add_smoothing_mpc_arg=real_pl.add_smoothing_mpc_arg, apply_smoothing_args=real_pl.apply_smoothing_args,
-            smoothing_tag=real_pl.smoothing_tag)
         frame = lambda p: (1.0, 64.0, 64, "header")
         catalog.frame_of, catalog.assert_frame = frame, (lambda c, cell: None)
-        pev.catalog = types.SimpleNamespace(frame_of=frame, r_v_mpc=catalog.r_v_mpc, R_V_DEFINITIONS=catalog.R_V_DEFINITIONS)
-        real_title = saved[2]
+
+        # 'lamina environment' stood in for by classify (the Python it matches: tests/py_lamina_analysis_test.py)
+        def environment_table(sim, snap, args, work):
+            z = 0.0 if int(snap) == 99 else 1.0
+            e = classify.classify_voids(_StubProd(rho, vel, cat, z=z, snapdir=data / f"snapdir_{int(snap):03d}"),
+                                        factor=args.factor, distinct=not args.keep_overlaps,
+                                        definition=args.r_v_definition, criterion=args.criterion)
+            return ET.env_table(e, redshift=z)
+
+        def centres_table(sim, snap, method, prefix, rows, args, work):
+            grids = {"velocity": {"velocity": vel, "redshift": 0.0},
+                     "density_smoothed": {"density_smoothed": rho}}.get(args.criterion, {})
+            return ET.centres_table(rows, rho, 1.0, 64, args.criterion, args.factor, cat=cat, **grids)
+        pev.environment_table, pev.centres_table = environment_table, centres_table
+        pev.lamina = types.SimpleNamespace(has_grids=lambda *a, **kw: True)
+        real_title = saved[3]
         pev.style.set_suptitle = lambda fig, text, *a, **kw: (titles.append(text), real_title(fig, text, *a, **kw))[1]
         tdir = root / "tracking"
         tdir.mkdir()
@@ -284,7 +293,7 @@ def t_environment_script():
         assert pev.name_tag({99: "ps"}, {99: "ps_output."}, False, 2.0, "crossing", "density_raw") == ""
         assert all("--" not in pev.criterion_text(c) for c in classify.CRITERIA)
     finally:
-        (pev.pipeline, pev.catalog, pev.style.set_suptitle, catalog.frame_of,
+        (pev.environment_table, pev.centres_table, pev.lamina, pev.style.set_suptitle, catalog.frame_of,
          catalog.assert_frame, _root) = saved
         cli.use_data_root(_root)                    # main()'s --data-root is process-wide
         shutil.rmtree(root, ignore_errors=True)

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# python/tools/pointeval_stack.py, both methods, on the crossed-waves test snapshot.
+# ./lamina stack, both methods, on the crossed-waves test snapshot.
 #   E1  --method exact over the whole box, in runs of 5 slices, stopped after 7 and resumed: every slice of every field
 #       equals the full exact grid's cells (density, streams, caustic bit for bit; velocity, sigma_3D, velDiv to float
 #       rounding), and the run takes the partition split already in the tessellation cache
@@ -25,15 +25,17 @@ mkdir -p "${TMP}"
 CACHE="$(mktemp -d "${TMPDIR:-/tmp}/dtfe-stack-tess.XXXXXX")"   # a local, non-synced volume, as the cache needs
 trap 'rm -rf "${CACHE}"' EXIT
 SNAP="${TMP}/snap.hdf5"
-TOOL=(python/tools/pointeval_stack.py --combined "${SNAP}" --mpc-unit 1 --padding 15 --cache "${CACHE}"
+TOOL=(./lamina stack --combined "${SNAP}" --mpc-unit 1 --padding 15 --cache "${CACHE}"
       --binary "${PS_BIN}" --no-caffeinate)
 
 echo "============================================================"
 echo " stack tool: point and exact methods"
 echo "============================================================"
 build_target "${1:-}" PS-DTFE "${PS_OBJ}"
+build_target "${1:-}" lamina o_lamina
 precision_require "${PS_BIN}"
 [ -x "${PS_BIN}" ] || { echo "FAIL: ${PS_BIN} not built"; exit 1; }
+[ -x ./lamina ] || { echo "FAIL: ./lamina not built (make lamina)"; exit 1; }
 
 "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${SNAP}" --n 32 --box 100 --amplitude-factor 1.5 \
     --crossed-waves >/dev/null
@@ -56,36 +58,36 @@ ref "${TMP}/ref2" "32 64 64" --field density_a --ps-caustics
 ALL=(density streams caustic velocity dispTrace velDiv)
 echo ">> E1: exact stack of 32 slices of 64^2 in runs of 5: 7 slices, then the rest"
 set +e
-"${PY}" "${TOOL[@]}" --method exact --nu 64 --slices 32 --fields "${ALL[@]}" --slices-per-run 5 --max-slices 7 \
+"${TOOL[@]}" --method exact --nu 64 --slices 32 --fields "${ALL[@]}" --slices-per-run 5 --max-slices 7 \
     -o "${TMP}/E" > "${TMP}/E1a.log" 2>&1
 rc1=$?
-"${PY}" "${TOOL[@]}" --method exact --nu 64 --slices 32 --fields "${ALL[@]}" --slices-per-run 5 \
+"${TOOL[@]}" --method exact --nu 64 --slices 32 --fields "${ALL[@]}" --slices-per-run 5 \
     -o "${TMP}/E" > "${TMP}/E1b.log" 2>&1
 rc2=$?
 set -e
-die_on_failed_run "$rc1" "${TMP}/E1a.log" pointeval_stack.py
-die_on_failed_run "$rc2" "${TMP}/E1b.log" pointeval_stack.py
+die_on_failed_run "$rc1" "${TMP}/E1a.log" "lamina stack"
+die_on_failed_run "$rc2" "${TMP}/E1b.log" "lamina stack"
 agrep "E1 the run takes the cached 2 x 2 x 2 split" "partitions 2 x 2 x 2 from" "${TMP}/E1a.log"
 agrep "E1 the second invocation goes on with the 25 slices left" "25 of 32 slices to compute" "${TMP}/E1b.log"
 
 echo ">> E3: exact sub-stack along x (y, z window 25..75 at 32 pixels, x range 0..50 at 16 slices)"
 set +e
-"${PY}" "${TOOL[@]}" --method exact --axis x --nu 32 --slices 16 --window 25 75 25 75 --range 0 50 \
+"${TOOL[@]}" --method exact --axis x --nu 32 --slices 16 --window 25 75 25 75 --range 0 50 \
     --slices-per-run 6 -o "${TMP}/S" > "${TMP}/E3.log" 2>&1
 rc=$?
 set -e
-die_on_failed_run "$rc" "${TMP}/E3.log" pointeval_stack.py
+die_on_failed_run "$rc" "${TMP}/E3.log" "lamina stack"
 
 echo ">> E4, E5: refusals"
 set +e
-"${PY}" "${TOOL[@]}" --method exact --nu 31 --slices 16 --window 25 75 25 75 --estimate > "${TMP}/E4.log" 2>&1
+"${TOOL[@]}" --method exact --nu 31 --slices 16 --window 25 75 25 75 --estimate > "${TMP}/E4.log" 2>&1
 rc4=$?
-"${PY}" "${TOOL[@]}" --nu 64 --slices 32 --fields "${ALL[@]}" -o "${TMP}/E" > "${TMP}/E5.log" 2>&1
+"${TOOL[@]}" --nu 64 --slices 32 --fields "${ALL[@]}" -o "${TMP}/E" > "${TMP}/E5.log" 2>&1
 rc5=$?
-"${PY}" "${TOOL[@]}" --nu 64 --slices 32 --partition 2 --max-slices 1 -o "${TMP}/P" > "${TMP}/P1.log" 2>&1
+"${TOOL[@]}" --nu 64 --slices 32 --partition 2 --max-slices 1 -o "${TMP}/P" > "${TMP}/P1.log" 2>&1
 rcp1=$?
 set -e
-die_on_failed_run "$rcp1" "${TMP}/P1.log" pointeval_stack.py
+die_on_failed_run "$rcp1" "${TMP}/P1.log" "lamina stack"
 "${PY}" - "${TMP}/P/stack.json" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))
@@ -93,20 +95,20 @@ s.pop("method")                      # as a stack written before '--method'
 json.dump(s, open(sys.argv[1], "w"))
 PY
 set +e
-"${PY}" "${TOOL[@]}" --nu 64 --slices 32 --partition 2 --max-slices 1 -o "${TMP}/P" > "${TMP}/P2.log" 2>&1
+"${TOOL[@]}" --nu 64 --slices 32 --partition 2 --max-slices 1 -o "${TMP}/P" > "${TMP}/P2.log" 2>&1
 rcp2=$?
 set -e
 echo ">> E6: stream counts above the cap (lowered to 1: the waves' 3-stream cells) kept exactly"
 set +e
-DTFE_STACK_STREAMS_CAP=1 "${PY}" "${TOOL[@]}" --method exact --nu 64 --slices 32 --fields density streams \
+DTFE_STACK_STREAMS_CAP=1 "${TOOL[@]}" --method exact --nu 64 --slices 32 --fields density streams \
     --slices-per-run 8 -o "${TMP}/C" > "${TMP}/E6.log" 2>&1
 rc6=$?
-DTFE_STACK_STREAMS_CAP=1 "${PY}" "${TOOL[@]}" --nu 64 --slices 32 --partition 2 --max-slices 2 -o "${TMP}/Q" \
+DTFE_STACK_STREAMS_CAP=1 "${TOOL[@]}" --nu 64 --slices 32 --partition 2 --max-slices 2 -o "${TMP}/Q" \
     > "${TMP}/E6q.log" 2>&1
 rc6q=$?
 set -e
-die_on_failed_run "$rc6" "${TMP}/E6.log" pointeval_stack.py
-die_on_failed_run "$rc6q" "${TMP}/E6q.log" pointeval_stack.py
+die_on_failed_run "$rc6" "${TMP}/E6.log" "lamina stack"
+die_on_failed_run "$rc6q" "${TMP}/E6q.log" "lamina stack"
 agrep "E6 the log says how many counts went to the overflow file" "above 1 .exact in the .over file" "${TMP}/E6.log"
 check_ok "E4 a window that does not tile the box is refused" "$([ "$rc4" -ne 0 ] && has "${TMP}/E4.log" "do not tile the box" && echo 1 || echo 0)"
 check_ok "E5 the point method refuses the exact stack's folder (exit 3)" "$([ "$rc5" -eq 3 ] && has "${TMP}/E5.log" "method: the folder has 'exact'" && echo 1 || echo 0)"
@@ -167,7 +169,8 @@ ok("E6 exact: every slice, row and column reads the full grid's counts (uint32)"
    all(np.array_equal(C.slice("streams", k), true[k]) for k in range(32)) and C.slice("streams", 0).dtype == np.uint32
    and all(np.array_equal(C.row("streams", j), true[:, j, :]) for j in range(0, 64, 7))
    and all(np.array_equal(C.column("streams", i), true[:, :, i]) for i in range(0, 64, 7)))
-PSM.write_columns(tmp / "C")
+import subprocess
+subprocess.run(["./lamina", "columns", str(tmp / "C")], check=True, stdout=subprocess.DEVNULL)
 C2 = PointStack(tmp / "C")
 ok("E6 exact: columns from the column copy read the exact counts too", C2.columns_ready("streams")
    and all(np.array_equal(C2.column("streams", i), true[:, :, i]) for i in range(0, 64, 5)))

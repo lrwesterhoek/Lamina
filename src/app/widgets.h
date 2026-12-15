@@ -1,0 +1,186 @@
+// The app's own small widgets and widget helpers, as the launcher's (python/gui/app_widgets.py): the run tabs' choice
+// rows, folding groups, grey notes, the tick-box delegate and the form helpers. No moc: a widget's "signal" is a list
+// of callbacks (on_changed, on_opened, on_clicked).
+#pragma once
+#include <functional>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <QGroupBox>
+#include <QLabel>
+#include <QStyledItemDelegate>
+#include <QWidget>
+
+#include <boost/json.hpp>
+
+class QButtonGroup;
+class QComboBox;
+class QFormLayout;
+class QGridLayout;
+class QHBoxLayout;
+class QLayout;
+class QLineEdit;
+class QListWidget;
+class QRadioButton;
+class QScrollArea;
+class QSettings;
+class QCheckBox;
+class QSpinBox;
+class QToolButton;
+
+namespace lamina::app {
+
+using Callbacks = std::vector<std::function<void()>>;
+void emit_all(const Callbacks& cbs);
+
+inline constexpr int kGap = 2, kGroupMargin = 4, kIndent = 24, kSectionGap = 12, kWideComboPx = 300;
+inline constexpr const char* kOpenKey = "open_sections";
+inline const int kGridPresets[] = {512, 1024, 2048, 4096};
+
+QString qs(const std::string& s);
+std::string ss(const QString& s);
+
+QLayout* flush(QLayout* layout);
+QGroupBox* group(const QString& title);                 // a titled group with a form (form_of)
+QFormLayout* form_of(QWidget* w);
+void set_tip(QWidget* w, const std::string& short_text, const std::string& more = "");          // tip()
+void option_tip(QWidget* w, const std::string& key, const std::string& binary = "PS-DTFE", const std::string& more = "");
+void tip_auto(QWidget* w, const std::string& text);
+
+struct FieldGrid {
+    QGridLayout* grid;
+    std::map<std::string, QCheckBox*> checks;
+};
+FieldGrid field_grid(const std::vector<std::pair<std::string, std::string>>& names_labels, int columns,
+                     const std::function<void()>& changed);
+
+QComboBox* grid_combo(QWidget* parent);
+struct GridRow {
+    QHBoxLayout* row;
+    QComboBox* combo;
+    QLabel* label;
+    std::vector<QToolButton*> presets;
+};
+GridRow grid_row(QWidget* parent, const std::function<void()>& changed, const QString& cells = QString::fromUtf8("³ cells"));
+
+QHBoxLayout* button_row(const std::vector<QWidget*>& buttons, bool stretch = true, QWidget* field = nullptr);
+QHBoxLayout* dir_row(QLineEdit* edit, const std::function<void()>& on_browse);
+QFont mono();
+QLabel* note(const QString& text = QString());
+QScrollArea* scroll(QWidget* inner);
+void grow_fields(QWidget* root);
+QListWidget* checkable(QListWidget* view);
+void checkable_view(QWidget* view);                     // a list or table: CheckDelegate
+std::string state_text(int64_t chunks, bool merged);
+int64_t to_int(const QString& text);                    // _int: 0 when not a number
+
+// One choice among a few, as radio buttons in a row (or a column); the first ticked at the start.
+class ChoiceRadios : public QWidget {
+public:
+    struct Choice {
+        std::string key;
+        QString text, tip;
+    };
+    explicit ChoiceRadios(const std::vector<Choice>& choices, bool vertical = false);
+    std::string value() const;
+    void set_value(const std::string& key);
+    QRadioButton* button(const std::string& key) const;
+    const std::vector<QRadioButton*>& radios() const { return radios_; }
+    Callbacks on_changed;
+
+private:
+    QButtonGroup* group_;
+    std::vector<QRadioButton*> radios_;
+    std::vector<std::string> keys_;
+};
+
+// A one-line label that never widens its form: its text cut with '…' at the width it is given (the whole text its
+// tooltip); a click is on_clicked.
+class ElidedLabel : public QLabel {
+public:
+    explicit ElidedLabel(const QString& text = QString());
+    void set_full_text(const QString& text);
+    Callbacks on_clicked;
+
+protected:
+    void resizeEvent(QResizeEvent* e) override;
+    void mousePressEvent(QMouseEvent* e) override;
+
+private:
+    void elide();
+    QString full_;
+};
+
+// A group that folds to one line: its title, an arrow and a summary of what it holds.
+class Collapsible : public QGroupBox {
+public:
+    Collapsible(const QString& title, const std::string& key, QSettings* settings,
+                std::function<std::string()> summary, bool start_open = false);
+    bool is_open() const;
+    void set_open(bool on);
+    void update_summary();
+    std::string summary_text() const { return summary_text_; }
+    QFormLayout* form() const { return form_; }
+    QWidget* body() const { return body_; }
+    QToolButton* arrow() const { return arrow_; }
+    std::vector<std::function<void(bool)>> on_opened;
+
+private:
+    bool remembered(bool dflt) const;
+    void show_body(bool on);
+    void toggled(bool on);
+    std::string key_;
+    QSettings* settings_;
+    std::function<std::string()> summary_;
+    std::string summary_text_;
+    QToolButton* arrow_;
+    ElidedLabel* summary_label_;
+    QWidget* body_;
+    QFormLayout* form_;
+};
+
+// A grey note that wraps, as a form row of its own: exactly the height of its lines at the width it is given.
+class FormNote : public QLabel {
+public:
+    explicit FormNote(const QString& text = QString());
+    QSize sizeHint() const override;
+
+protected:
+    void resizeEvent(QResizeEvent* e) override;
+
+private:
+    int width_ = -1;
+};
+
+// One row of the opt-in Advanced group: its control, whose first choice is Automatic (a spin box's special value, or
+// a drop-down's first item), and beside it a grey note (what Automatic gives the job now, or why the value is not
+// passed). Values are json (null: Automatic), as the job's overrides hold them.
+class AutoRow : public QWidget {
+public:
+    explicit AutoRow(std::optional<std::pair<int, int>> number = std::nullopt);
+    bool is_number() const { return spin_ != nullptr; }
+    QWidget* control() const;
+    boost::json::value value() const;
+    void set_value(const boost::json::value& v);    // the value shown already leaves the box alone
+    void set_choices(const std::vector<std::pair<boost::json::value, std::string>>& choices);
+    void set_note(const QString& text);
+    Callbacks on_changed;
+
+private:
+    QSpinBox* spin_ = nullptr;
+    QComboBox* combo_ = nullptr;
+    FormNote* note_;
+    std::vector<boost::json::value> values_{nullptr};
+};
+
+// Draws the tick boxes of a checkable list or table itself (the native macOS style paints the current row's only).
+class CheckDelegate : public QStyledItemDelegate {
+public:
+    using QStyledItemDelegate::QStyledItemDelegate;
+    void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override;
+};
+
+}  // namespace lamina::app

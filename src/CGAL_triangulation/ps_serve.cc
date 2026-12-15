@@ -6,6 +6,8 @@
 
 #include "tessellation_cache.h"
 #include "../auto_tune.h"
+
+#include <unordered_map>
 #include "../env_knobs.h"
 #include "../run_mode.h"
 
@@ -67,12 +69,23 @@ struct ServePart
     OwnBox own;                              // standard binary: the Eulerian box it owns
     std::vector<uint64_t> occ;               // occupancy bits (OCC_WORDS words); empty = owns nothing
     std::unique_ptr<DT> dt;                  // resident tessellation, or null (in the cache only)
+#ifdef PHASE_SPACE
+    std::unique_ptr<psFlat::FlatMesh> flat;  // '--flat-mesh': its mapped flat mesh (then dt stays null)
+#endif
     std::unique_ptr<ServeIndex> index;       // its cell index (see INDEX_AFTER_WALKS)
     uint64_t walks = 0;                      // requests answered by walking it since it was loaded
     double indexBytes = 0.;                  // its cell index's arrays, while it has one
     uint64_t lastUse = 0;
     uint64_t nVertices = 0;
     bool cached = false;                     // a valid cache file exists: may be dropped and reloaded
+    bool flatReady() const
+    {
+#ifdef PHASE_SPACE
+        return bool( flat );
+#else
+        return false;
+#endif
+    }
 };
 
 struct Composite
@@ -86,6 +99,7 @@ struct Composite
     bool byBytes = false;                    // automatic: as many as fit in budgetBytes (else maxResident)
     double budgetBytes = 0.;
     double indexPerVertex = SERVE_INDEX_BYTES_PER_VERTEX;   // the last built index's, per vertex
+    bool flat = false;                       // '--flat-mesh': partitions answered from their flat meshes
 };
 
 // The servers' state, ONE instance (g_serve): the protocol channel, '--serve-progress' and the composite server.
@@ -181,9 +195,19 @@ inline int serveBucketOf(ServeIndex const &I, double x, int d)
     return b;
 }
 
-// the cell's bucket range (unwrapped for periodic axes; callers wrap); false = no overlap
-static bool serveRange(ServeIndex const &I, Cell_handle const &c, int lo[NO_DIM], int hi[NO_DIM])
+#ifdef PHASE_SPACE
+inline Real storedEulerian(psFlat::FlatCell const &c, int v, int d)
 {
+    return c.vertex(v).info().eulerianPosition(d);
+}
+#endif
+
+// the cell's bucket range in a grid of n[d] buckets of width 1 / invW[d] (unwrapped for periodic axes; callers wrap);
+// false = no overlap
+template <class CellT>
+static bool serveRangeOf(int const n[NO_DIM], double const invW[NO_DIM], CellT const &c, int lo[NO_DIM], int hi[NO_DIM])
+{
+    struct { int const *n; double const *invW; } const I{ n, invW };
     for (int d = 0; d < NO_DIM; ++d)
     {
         double const x0 = double( storedEulerian(c, 0, d) );
@@ -215,6 +239,11 @@ static bool serveRange(ServeIndex const &I, Cell_handle const &c, int lo[NO_DIM]
         }
     }
     return true;
+}
+
+static bool serveRange(ServeIndex const &I, Cell_handle const &c, int lo[NO_DIM], int hi[NO_DIM])
+{
+    return serveRangeOf( I.n, I.invW, c, lo, hi );
 }
 
 static void buildServeIndex(DT &dt, ServeIndex &I)
@@ -642,6 +671,170 @@ static void computeOccupancy(DT &dt, ServePart &P, OccFrame const &F)
     }
 }
 
+#ifdef PHASE_SPACE
+/* ---- '--flat-mesh' (ps_flat_mesh.h) ------------------------------------------------------------------------------------------ */
+
+static std::string flatPath(User_options const &o) { return psFlat::flatPathOf( TessellationCache::cachePath( o ) ); }
+
+// the flat index's bucket widths: its grid over the run's box (the same frame as the servers' cell index)
+static void flatIndexFrame(psFlat::FlatMesh &m)
+{
+    for (int d = 0; d < NO_DIM; ++d)
+        m.invW[d] = double( m.nb[d] ) / g_pe.ctx.boxLen[d];
+}
+
+// Partition P's flat mesh from its tessellation 'dt' (loaded or just built, read-only but for the vertex-mass pass): the cells
+// the point evaluation keeps (psFilterCell, as interpolatePoints_phaseSpace runs it), their vertices, the vertex-mass ratios
+// (prepareVertexMass: stored whatever this server's '--ps-vertex-mass'), a cell index over the kept cells and the occupancy
+// map, written beside the cached tessellation. False, with why, when it could not be written (the partition then loads its
+// tessellation as without '--flat-mesh').
+static bool writeFlatMesh(DT &dt, ServePart &P, std::string &why)
+{
+    User_options &opts = P.opts;
+    prepareVertexMass( dt, opts );
+    Box boxCoordinates = opts.region;
+    psFlat::FlatArrays A;
+    A.dtVertices = uint64_t( dt.number_of_vertices() );
+    std::unordered_map<void const *, uint32_t> id;
+    id.reserve( dt.number_of_vertices() );
+    auto vertexId = [&](Vertex_handle const &vh) -> uint32_t
+    {
+        auto const it = id.find( &*vh );
+        if ( it != id.end() ) return it->second;
+        uint32_t const k = uint32_t( A.den.size() );
+        id.emplace( &*vh, k );
+        for (int d = 0; d < NO_DIM; ++d)
+        {
+            A.lag.push_back( double( vh->point()[d] ) );
+            A.euler.push_back( vh->info().eulerianPosition(d) );
+        }
+        A.den.push_back( vh->info().density() );
+        for (size_t j = 0; j < noVelComp; ++j) A.vel.push_back( vh->info().velocity(int(j)) );
+        for (size_t j = 0; j < noScalarComp; ++j) A.scal.push_back( vh->info().scalar(int(j)) );
+        A.pid.push_back( vh->info().particleID() );
+        A.cmass.push_back( vh->info().volumeAccumulator() );
+        return k;
+    };
+    for (PSFiniteCellIterator it = PS_PE_FINITE_BEGIN(dt); it != PS_PE_FINITE_END(dt); ++it)
+    {
+        Cell_handle cell = it;
+        PSCellGeometry geo;
+        if ( not psFilterCell( cell, opts, boxCoordinates, true, NULL, geo ) ) continue;
+        if ( A.den.size() + NO_DIM + 1 > size_t( std::numeric_limits<uint32_t>::max() ) )
+        {
+            why = "more than 2^32 vertices in one partition";
+            return false;
+        }
+        for (int v = 0; v <= NO_DIM; ++v) A.cells.push_back( vertexId( cell->vertex(v) ) );
+    }
+    size_t const nc = A.cells.size() / (NO_DIM + 1);
+    if ( nc > size_t( std::numeric_limits<uint32_t>::max() ) ) { why = "more than 2^32 kept cells in one partition"; return false; }
+    // the cell index (as buildServeIndex: buckets about a few tetrahedra wide), over the kept cells only
+    int nb = int( std::pow( double(nc) / 8., 1. / double(NO_DIM) ) );
+    nb = std::max( 1, std::min( nb, 256 ) );
+    size_t nTot = 1;
+    for (int d = 0; d < NO_DIM; ++d) { A.nb[d] = nb; nTot *= size_t(nb); }
+    psFlat::FlatMesh m;
+    A.istart.assign( nTot + 1, 0 );
+    A.view( m );
+    flatIndexFrame( m );
+    std::vector<uint64_t> fill;
+    for (int pass = 0; pass < 2; ++pass)
+    {
+        for (size_t c = 0; c < nc; ++c)
+        {
+            int lo[NO_DIM], hi[NO_DIM];
+            if ( not serveRangeOf( m.nb, m.invW, psFlat::FlatCell{ &m, uint64_t(c) }, lo, hi ) ) continue;
+            forEachBucketIn( lo, hi, m.nb, g_pe.ctx.periodic, [&](size_t b) {
+                if ( pass == 0 ) ++A.istart[b+1];
+                else             A.imemb[ fill[b]++ ] = uint32_t(c);
+            } );
+        }
+        if ( pass == 0 )
+        {
+            for (size_t b = 0; b < nTot; ++b) A.istart[b+1] += A.istart[b];
+            A.imemb.resize( A.istart[nTot] );
+            fill.assign( A.istart.begin(), A.istart.end() - 1 );
+            A.view( m );
+        }
+    }
+    // the occupancy map, from the kept cells read through the flat view (the same filter, the same answer as computeOccupancy)
+    A.occ.assign( OCC_WORDS, 0 );
+    A.view( m );
+    OccFrame const F = occFrameFromCtx();
+    for (size_t c = 0; c < nc; ++c)
+    {
+        psFlat::FlatCell cell{ &m, uint64_t(c) };
+        PSCellGeometry geo;
+        if ( not psFilterCell( cell, opts, boxCoordinates, true, NULL, geo ) ) continue;
+        markOccupancy( A.occ, geo.eulerPos, F );
+    }
+    std::string const path = flatPath( opts );
+    std::string const descriptor = TessellationCache::makeDescriptor( opts );
+    double const need = double( A.fileBytes( descriptor ) );
+    double const free = TessellationCache::freeBytes( opts.tessellationCacheDir );
+    if ( free > 0. and need > free )
+    {
+        char buf[160];
+        std::snprintf( buf, sizeof buf, "it needs %.1f GB and the cache volume has %.1f GB free", need / 1.e9, free / 1.e9 );
+        why = buf;
+        return false;
+    }
+    return A.write( path, descriptor, why );
+}
+
+// Maps partition P's flat mesh when one was written for exactly its inputs; its occupancy map and vertex count come with it.
+static bool mapFlatMesh(ServePart &P, std::string &why)
+{
+    std::unique_ptr<psFlat::FlatMesh> m( new psFlat::FlatMesh );
+    if ( not psFlat::mapFlat( flatPath( P.opts ), TessellationCache::makeDescriptor( P.opts ), *m, why ) ) return false;
+    if ( m->occWords != OCC_WORDS ) { why = "damaged"; return false; }
+    flatIndexFrame( *m );
+    P.occ.assign( m->occ, m->occ + m->occWords );
+    bool any = false;
+    for (uint64_t const w : P.occ) if ( w ) { any = true; break; }
+    if ( not any ) P.occ.clear();               // owns nothing
+    P.nVertices = m->dtVertices;
+    P.flat = std::move( m );
+    return true;
+}
+
+// The kept cells of a flat mesh registered in the buckets of the current request's points (serveCandidates on its index).
+static void flatCandidates(psFlat::FlatMesh const &m, std::vector<uint32_t> &list)
+{
+    list.clear();
+    size_t const nTot = m.nBuckets();
+    std::vector<uint64_t> used( (nTot + 63) / 64, 0 );
+    for (size_t i = 0; i < g_pe.ctx.nPoints; ++i)
+    {
+        size_t b = 0;
+        for (int d = 0; d < NO_DIM; ++d)
+        {
+            int k = int( std::floor( (g_pe.ctx.pos[i*NO_DIM+d] - g_pe.ctx.boxLo[d]) * m.invW[d] ) );
+            if ( k < 0 ) k = 0;
+            if ( k >= m.nb[d] ) k = m.nb[d] - 1;
+            b = b * size_t(m.nb[d]) + size_t(k);
+        }
+        used[b >> 6] |= uint64_t(1) << (b & 63);
+    }
+    std::vector<uint64_t> seen( size_t( (m.nc + 63) / 64 ), 0 );
+    for (size_t w = 0; w < used.size(); ++w)
+        for (uint64_t bits = used[w]; bits != 0; bits &= bits - 1)
+        {
+            size_t const b = w * 64 + size_t( __builtin_ctzll( bits ) );
+            for (uint64_t k = m.istart[b]; k < m.istart[b+1]; ++k)
+            {
+                uint32_t const c = m.imemb[k];
+                uint64_t &s = seen[c >> 6];
+                uint64_t const bit = uint64_t(1) << (c & 63);
+                if ( s & bit ) continue;
+                s |= bit;
+                list.push_back( c );
+            }
+        }
+}
+#endif // PHASE_SPACE
+
 // '<cache file>.occ': the occupancy map, stamped with the tessellation's own descriptor.
 static std::string occPath(User_options const &o) { return TessellationCache::cachePath( o ) + ".occ"; }
 
@@ -781,6 +974,7 @@ void psServeCompositeBegin(User_options const &userOptions, int const totalParti
     g_serve.comp.parts.clear();
     g_serve.comp.parts.resize( size_t( std::max( 1, totalPartitions ) ) );
     g_serve.comp.verbose = userOptions.verboseLevel;
+    g_serve.comp.flat = userOptions.psServeFlat and not userOptions.tessellationCacheDir.empty();
     g_serve.progress = userOptions.psServeProgress;
     g_serve.comp.done = 0;
     MESSAGE::Message message( userOptions.verboseLevel );
@@ -809,9 +1003,20 @@ void psServeCompositeAddPartition(int const index, User_options &partOptions,
     bool const caching = not P.opts.tessellationCacheDir.empty();
     char const *how = "built";
 
+    bool const flat = caching and g_serve.comp.flat;
+    std::string flatWhy, mapWhy;
+#ifdef PHASE_SPACE
+    // '--flat-mesh': a flat mesh written for exactly these inputs is mapped, and that is all
+    if ( flat and mapFlatMesh( P, mapWhy ) )
+    {
+        P.cached = true;
+        how = "flat mesh";
+    }
+    else
+#endif
     // an earlier session (or a batch run with the cache) left this partition's tessellation AND
-    // its map: register it without loading anything
-    if ( caching and TessellationCache::headerMatches( P.opts ) and readOccupancy( P ) )
+    // its map: register it without loading anything ('--flat-mesh' wants the tessellation: below)
+    if ( not flat and caching and TessellationCache::headerMatches( P.opts ) and readOccupancy( P ) )
     {
         P.cached = true;
         how = "cached";
@@ -848,6 +1053,17 @@ void psServeCompositeAddPartition(int const index, User_options &partOptions,
             {
                 writeOccupancy( P );
                 P.cached = true;
+#ifdef PHASE_SPACE
+                if ( flat )
+                {
+                    // the flat mesh from this tessellation, then mapped (the partition is answered from it from now on)
+                    std::string why;
+                    if ( writeFlatMesh( *dt, P, why ) and mapFlatMesh( P, why ) )
+                        how = std::strcmp( how, "built" ) == 0 ? "built, flat mesh written" : "loaded, flat mesh written";
+                    else
+                        flatWhy = "its flat mesh was not written (" + why + "): it reloads from the cache when needed";
+                }
+#endif
                 dt.reset();             // out of core: reloaded when a request needs it
             }
             else
@@ -866,6 +1082,9 @@ void psServeCompositeAddPartition(int const index, User_options &partOptions,
     ++g_serve.comp.done;
     serveProgress( "[partitions %d/%zu] partition %d: %s, %llu vertices, %.1f s\n", g_serve.comp.done, g_serve.comp.parts.size(),
                    index, how, (unsigned long long)P.nVertices, sec );
+    if ( not flatWhy.empty() )
+        serveProgress( "[partitions %d/%zu] partition %d: %s\n", g_serve.comp.done, g_serve.comp.parts.size(), index,
+                       flatWhy.c_str() );
     MESSAGE::Message prog( g_serve.comp.verbose );
     prog << MESSAGE::cGreen() << "  [partitions " << g_serve.comp.done << "/" << g_serve.comp.parts.size() << "]"
          << MESSAGE::cReset() << MESSAGE::cDim() << "  partition " << index << ": " << how << ", "
@@ -924,7 +1143,8 @@ static std::vector<size_t> compositeNeeded(size_t const nParts)
     }
     // the resident ones first, so a load never evicts a partition this request still needs
     // while an already-loaded one waits
-    std::stable_partition( need.begin(), need.end(), [](size_t p) { return bool( g_serve.comp.parts[p].dt ); } );
+    std::stable_partition( need.begin(), need.end(), [](size_t p)
+                           { return bool( g_serve.comp.parts[p].dt ) or g_serve.comp.parts[p].flatReady(); } );
     return need;
 }
 
@@ -952,7 +1172,7 @@ static void compositeStartLoads(std::vector<size_t> const &need, size_t const nP
     for (size_t const p : need)
     {
         inNeed[p] = 1;
-        if ( not g_serve.comp.parts[p].dt ) L.toLoad.push_back( p );
+        if ( not g_serve.comp.parts[p].dt and not g_serve.comp.parts[p].flatReady() ) L.toLoad.push_back( p );
     }
     // how many of toLoad (in order) fit next to the resident ones
     auto fittingLoads = [&]() -> size_t
@@ -1026,6 +1246,34 @@ static std::string compositeEvaluatePartition(size_t const p, size_t const k, si
                                               CompositeLoads &L, double &loadSeconds, size_t &loaded)
 {
     ServePart &P = g_serve.comp.parts[p];
+#ifdef PHASE_SPACE
+    if ( P.flat )
+    {
+        // '--flat-mesh': mapped since the server started; a small or thin request lists its cells from the mesh's index
+        serveProgress( "[request %zu/%zu] partition %zu: flat mesh\n", k, nNeed, p );
+        auto const tFlat = std::chrono::steady_clock::now();
+        static thread_local std::vector<uint32_t> flatList;
+        if ( useIndex )
+        {
+            flatCandidates( *P.flat, flatList );
+            interpolatePoints_phaseSpaceFlat( *P.flat, P.opts, &flatList );
+        }
+        else
+        {
+            if ( not walkBucketed )
+            {   // the request was bucketed for the index (1 bucket floor): a walk wants the walk's buckets
+                bucketQueryPoints( bucketFloor );
+                walkBucketed = true;
+            }
+            interpolatePoints_phaseSpaceFlat( *P.flat, P.opts, nullptr );
+        }
+        P.lastUse = ++g_serve.comp.clock;
+        serveProgress( "[request %zu/%zu] partition %zu done in %.2f s (load 0.00 s, index 0.00 s)\n", k, nNeed, p,
+                       std::chrono::duration<double>( std::chrono::steady_clock::now() - tFlat ).count() );
+        (void)candidates; (void)L; (void)loadSeconds; (void)loaded;
+        return std::string();
+    }
+#endif
     bool const wasResident = bool( P.dt );
     serveProgress( "[request %zu/%zu] partition %zu: %s\n", k, nNeed, p,
                    wasResident ? "in memory" : "loading from the cache" );
@@ -1120,21 +1368,31 @@ static void compositeRequestReport(User_options const &userOptions, size_t const
     MESSAGE::Message message( userOptions.verboseLevel );
     size_t const nParts = g_serve.comp.parts.size();
     uint64_t nVertTotal = 0, nVertMax = 0;
-    size_t nCached = 0;
+    size_t nCached = 0, nFlat = 0;
+    double flatBytes = 0.;
     for (ServePart const &P : g_serve.comp.parts)
     {
         nVertTotal += P.nVertices;
         nVertMax = std::max( nVertMax, P.nVertices );
         if ( P.cached ) ++nCached;
+#ifdef PHASE_SPACE
+        if ( P.flat ) { ++nFlat; flatBytes += double( P.flat->fileBytes ); }
+#endif
     }
 
     compositeResidentSet( userOptions, nParts, nVertMax, nCached );
+    // '--flat-mesh': the mapped partitions are all "in memory" (the page cache holds what the requests read)
+    if ( nFlat > 0 and nFlat == nCached )
+        g_serve.comp.maxResident = nParts;
     char budgetText[32];
     std::snprintf( budgetText, sizeof budgetText, "%.1f GB", g_serve.comp.budgetBytes / 1.e9 );
 
     message << "\n" << MESSAGE::cBold() << PTS_MSG_BINARY << MESSAGE::cReset() << " composite server ready: "
             << nParts << " partitions, " << nVertTotal << " vertices in total; "
-            << ( nCached == 0 ? std::string( "all held in memory" )
+            << ( nFlat > 0 and nFlat == nCached
+                 ? "every partition mapped from its flat mesh (" + std::to_string( long( flatBytes / 1.e6 + 0.5 ) ) + " MB)"
+                 : nFlat > 0 ? std::to_string( nFlat ) + " mapped from their flat meshes, the others reloaded from the cache on demand"
+                 : nCached == 0 ? std::string( "all held in memory" )
                  : g_serve.comp.byBytes ? "as many held in memory at once as fit in " + std::string( budgetText )
                                     + " (" + std::to_string( g_serve.comp.maxResident ) + " of the largest), the others reloaded from the cache on demand"
                  : std::to_string( g_serve.comp.maxResident ) + " held in memory at once (--serve-resident), the others reloaded from the cache on demand" )

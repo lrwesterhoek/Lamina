@@ -1,17 +1,19 @@
-"""Density power spectrum P(k): the estimators' grids against linear theory."""
+"""Density power spectrum P(k): the estimators' grids against theory. 'lamina spectrum' measures each grid (one HDF5
+table: the binned P(k) with the cell window divided out, its Gaussian intervals, and linear and Halofit theory in the
+snapshot's cosmology, at the bins and averaged over each bin's modes); this script draws the tables."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from dtfelib import config
 from pathlib import Path
+
+import tempfile
 
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from scipy.stats import chi2
-
-from dtfelib import FieldSet, spectra
+from dtfelib import lamina
 from dtfelib.cli import make_parser, snapdir_path, add_snaps_arg, add_out_arg
 from dtfelib import figures as style
 
@@ -20,20 +22,26 @@ LABEL = {"dtfe": "DTFE", "ps": "PS-DTFE"}
 
 
 def spectra_of(snapdir, methods, prefix, nbins):
-    """{method: power_spectrum dict} for the estimators with grids in snapdir; the redshift and box."""
+    """{method: spectrum} for the estimators with grids in snapdir ('lamina spectrum''s table: k, P (the cell window
+    divided out), P_raw, modes, edges, k_f, k_nyquist, the Gaussian intervals, linear and Halofit theory, the
+    cosmology); the redshift and box."""
     out, z, box = {}, None, None
-    for m in methods:
-        try:
-            fs = FieldSet(snapdir, method=m, prefix=prefix)
-            delta = fs.density(units="mean") - 1.0
-            box = float(fs.meta.box_mpc)
-            z = float(fs.meta.redshift)
-        except (FileNotFoundError, ValueError, OSError) as e:    # OSError: h5py on an unreadable snapshot file
-            print(f"    {LABEL.get(m, m)}: {e}")
-            continue
-        out[m] = spectra.power_spectrum(delta, box, nbins=nbins or None)     # 0: k_f-wide linear bins
-        del delta
-        print(f"    {LABEL.get(m, m)}: {fs.grid_n}^3 cells, k_f = {out[m]['k_f']:.4f}, k_Ny = {out[m]['k_nyquist']:.3f} /Mpc")
+    with tempfile.TemporaryDirectory(prefix="lamina_pk_") as work:
+        for m in methods:
+            path = Path(work) / f"{m}.h5"
+            try:
+                lamina.run("spectrum", snapdir, "-o", path, "--estimator", m,
+                           *(["--prefix", str(prefix).rstrip(".")] if prefix else []), "--n-bins", str(int(nbins)),
+                           say=None)                               # 0: k_f-wide linear bins
+            except RuntimeError as e:
+                print(f"    {LABEL.get(m, m)}: {e}")
+                continue
+            t = lamina.read_table(path)
+            out[m] = {**{k: v for k, v in t.items() if not k.startswith("@")},
+                      "k_f": float(t["@k_f"]), "k_nyquist": float(t["@k_nyquist"]), "growth": float(t["@growth"]),
+                      "window": str(t["@window"]), "sigma8": float(t["@sigma8"]), "cosmology": str(t["@cosmology"])}
+            box, z = float(t["@box_mpc"]), float(t["@redshift"])
+            print(f"    {LABEL.get(m, m)}: {t['@n_grid']}^3 cells, k_f = {out[m]['k_f']:.4f}, k_Ny = {out[m]['k_nyquist']:.3f} /Mpc")
     return out, z, box
 
 
@@ -43,15 +51,18 @@ def same_edges(a, b) -> bool:
     return a.shape == b.shape and np.allclose(a, b)
 
 
-def chi2_interval(P, modes, lo=0.16, hi=0.84):
-    """P M / chi2.ppf(lo, M)."""
-    m = np.asarray(modes, dtype=np.float64)
-    return P * m / chi2.ppf(hi, m), P * m / chi2.ppf(lo, m)
+def theory_at_bins(p):
+    """Linear and Halofit theory per bin: averaged over the bin's modes (what a binned measurement of the theory
+    gives), else at the bin's mean k where the table has no mode averages."""
+    lin, nl = p["P_linear_modes"], p["P_halofit_modes"]
+    if not np.isfinite(lin[p["modes"] > 0]).all():
+        lin, nl = p["P_linear"], p["P_halofit"]
+    return lin, nl
 
 
 def plot_pk(ps, z, box, title, path, labels=None, note=None, ref=None):
-    """The spectra of 'ps' ({method: power_spectrum dict}) against linear theory, with each estimator's own
-    k_Ny (dashed) and k_Ny/2 (dotted) when the grids differ in size (one grey pair when they agree)."""
+    """The spectra of 'ps' ({method: power_spectrum dict}) against linear and Halofit theory, with each estimator's
+    own k_Ny (dashed) and k_Ny/2 (dotted) when the grids differ in size (one grey pair when they agree)."""
     labels = labels or LABEL
     ref_ps, z_ref = ref if ref else ({}, None)
     use_ref = z_ref is not None and abs(z_ref - z) > 1e-6 and any(
@@ -64,30 +75,31 @@ def plot_pk(ps, z, box, title, path, labels=None, note=None, ref=None):
     axg = axes[2] if use_ref else None
     k_nys = {m: p["k_nyquist"] for m, p in ps.items()}
     k_max = max(k_nys.values())
-    k = np.geomspace(min(p["k_f"] for p in ps.values()) * 0.5, k_max * 1.5, 300)
-    lin = spectra.linear_pk(k, z)
-    ax.plot(k, lin, "k-", lw=1.2, label=f"linear theory, z = {z:.2f} (EH98, $\\sigma_8$ = {config.COSMOLOGY['sigma8']})")
+    finest = max(ps.values(), key=lambda p: p["k_nyquist"])      # linear theory from k_f / 2 to 1.5 k_Ny of the finest
+    k, lin = finest["curve_k"], finest["curve_P"]
+    ax.plot(k, lin, "k-", lw=1.2, label=f"linear theory, z = {z:.2f} (EH98, $\\sigma_8$ = {finest['sigma8']:g})")
+    ax.plot(k, finest["curve_P_halofit"], "k--", lw=1.0, label="nonlinear (Halofit, Takahashi+ 2012)")
     colors = {"dtfe": "#1f5fa8", "ps": "#e4572e"}
     ratios = []
     for i, (m, p) in enumerate(ps.items()):
         ok = p["modes"] > 0
-        lo68, hi68 = chi2_interval(p["P"][ok], p["modes"][ok])
+        lo68, hi68 = p["P_lo68"][ok], p["P_hi68"][ok]              # a Gaussian field's 68% (chi-square, M modes)
         err = np.vstack([p["P"][ok] - lo68, hi68 - p["P"][ok]])
-        plin = spectra.linear_pk(p["k"][ok], z)
+        th_lin, th_nl = theory_at_bins(p)
+        plin = th_lin[ok]
         r = p["P"][ok] / plin
         ratios.append(r)
         ax.errorbar(p["k"][ok], p["P"][ok], yerr=err, fmt="o-", ms=3, lw=1.0, color=colors.get(m, None), label=labels.get(m, m), capsize=0)
         axr.plot(p["k"][ok], r, "o-", ms=3, lw=1.0, color=colors.get(m, None))
-        if i == 0:                              # the band of one Gaussian realisation, where the linear null holds
-            mm = p["modes"][ok].astype(np.float64)
+        if i == 0:                              # Halofit over linear at the bins; the band of one Gaussian
+            axr.plot(p["k"][ok], th_nl[ok] / plin, "k--", lw=1.0, label="Halofit / linear")   # realisation
             lin_ok = p["k"][ok] ** 3 * plin / (2.0 * np.pi ** 2) < 1.0          # Delta^2_lin < 1: k < ~0.15 /Mpc at z=0
             if lin_ok.any():
-                axr.fill_between(p["k"][ok][lin_ok], chi2.ppf(0.025, mm[lin_ok]) / mm[lin_ok],
-                                 chi2.ppf(0.975, mm[lin_ok]) / mm[lin_ok], color="0.5", alpha=0.2, lw=0,
+                axr.fill_between(p["k"][ok][lin_ok], p["band_lo95"][ok][lin_ok], p["band_hi95"][ok][lin_ok],
+                                 color="0.5", alpha=0.2, lw=0,
                                  label="95% of a Gaussian field (cosmic variance)")
-                axr.legend(fontsize=6, loc="lower right")
         if use_ref and m in ref_ps and same_edges(ref_ps[m]["edges"], p["edges"]):
-            g = (float(spectra.growth_factor(z)) / float(spectra.growth_factor(z_ref))) ** 2
+            g = (p["growth"] / ref_ps[m]["growth"]) ** 2         # D(z)^2 / D(z_ref)^2
             rp = ref_ps[m]["P"][ok] * g
             pos = rp > 0                                # a bin with no reference power has no ratio
             axg.plot(p["k"][ok][pos], p["P"][ok][pos] / rp[pos], "o-", ms=3, lw=1.0, color=colors.get(m, None))
@@ -111,11 +123,14 @@ def plot_pk(ps, z, box, title, path, labels=None, note=None, ref=None):
         for m, kn in k_nys.items():
             ax.text(kn, ax.get_ylim()[1] / 2.0, f" $k_{{\\rm Ny}}$ ({labels.get(m, m)})", color=colors.get(m, "gray"), fontsize=7, va="top")
         ax.text(0.98, 0.98, "dotted: each estimator's $k_{\\rm Ny}/2$, aliased above", transform=ax.transAxes, ha="right", va="top", fontsize=7, color="gray")
+    if any(p["window"] == "cell" for p in ps.values()):
+        note = "cell window divided out" + (f"; {note}" if note else "")
     if note:
         ax.text(0.02, 0.02, note, transform=ax.transAxes, fontsize=7, color="gray")
     ax.legend(fontsize=8, loc="lower left" if not note else "upper right")
     axr.axhline(1.0, color="k", lw=0.8)
     axr.set_ylabel("P / linear")
+    axr.legend(fontsize=6, loc="lower right")
     if use_ref:
         axg.axhline(1.0, color="k", lw=0.8)
         axg.set_yscale("log")
@@ -150,7 +165,7 @@ def option_tag(args) -> str:
 
 
 def main():
-    parser = make_parser("Density power spectrum: DTFE and PS-DTFE grids against linear theory.")
+    parser = make_parser("Density power spectrum: DTFE and PS-DTFE grids against linear and Halofit theory.")
     add_snaps_arg(parser)
     parser.add_argument("--n-bins", dest="nbins", type=int, default=DEFAULT_NBINS, metavar="N",
                         help=f"logarithmic k bins from k_f to k_Ny (default {DEFAULT_NBINS}; 0 = k_f-wide linear bins); "
@@ -160,6 +175,7 @@ def main():
                              f"(default {DEFAULT_REF_SNAP}; -1 = no panel); another value tags the files '_ref<S>' / '_noref'")
     add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
     args = parser.parse_args()
+    lamina.binary()                                 # FileNotFoundError at once when ./lamina is not built
     style.apply()
     out_dir = Path(args.out).expanduser() if args.out else OUTPUT_DIR / args.sim
     methods = ("dtfe", "ps") if args.method == "auto" and args.prefix is None else (args.method if args.method != "auto" else "ps",)
@@ -191,11 +207,13 @@ def main():
         tag = args.prefix or "+".join(ps)               # the file names what it holds: an --estimator or --prefix rerun
         base = out_dir / f"pk_{tag}{option_tag(args)}_z{z:.2f}"     # would overwrite the default file (suffixes APPENDED)
         base.parent.mkdir(parents=True, exist_ok=True)
-        arrays = {"redshift": z, "box_mpc": box, "k_linear": np.geomspace(1e-3, 10.0, 400),
+        first = next(iter(ps.values()))
+        arrays = {"redshift": z, "box_mpc": box, "k_linear": first["wide_k"],      # 1e-3 .. 10 /Mpc, 400 points
                   "prefix": args.prefix or "", "methods": np.array(list(ps))}
-        arrays["P_linear"] = spectra.linear_pk(arrays["k_linear"], z)
+        arrays["P_linear"] = first["wide_P"]
+        arrays["P_halofit"] = first["wide_P_halofit"]
         for m, p in ps.items():
-            for key in ("k", "P", "modes", "edges"):
+            for key in ("k", "P", "P_raw", "modes", "edges", "P_linear_modes", "P_halofit_modes"):
                 arrays[f"{m}_{key}"] = p[key]
             arrays[f"{m}_k_nyquist"] = p["k_nyquist"]
             if ref is not None and m in ref[0] and same_edges(ref[0][m]["edges"], p["edges"]):
@@ -203,7 +221,7 @@ def main():
         if ref is not None:
             arrays["ref_snapshot"], arrays["ref_redshift"] = args.ref_snap, ref[1]
         np.savez_compressed(f"{base}.npz", **arrays)
-        title = f"{args.sim}  z = {z:.2f}  P(k): {' and '.join(LABEL[m] for m in ps)} vs linear theory"
+        title = f"{args.sim}  z = {z:.2f}  P(k): {' and '.join(LABEL[m] for m in ps)} vs theory"
         plot_pk(ps, z, box, title, Path(f"{base}.png"), labels=labels, note=note, ref=ref)
         written.append(base)
     print(f"\n{len(written)} snapshot(s) under {out_dir}" + (f"; failed: {failed}" if failed else ""))

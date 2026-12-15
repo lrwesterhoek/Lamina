@@ -1,0 +1,310 @@
+// The launcher's queue without Qt (see jobqueue.h).
+#include "jobqueue.h"
+
+#include <cstdio>
+#include <stdexcept>
+
+#include "jobs_detail.h"
+
+namespace lamina::jobqueue {
+
+namespace jb = jobs;
+
+bool known_kind(const std::string& kind) {
+    if (kind == "voids") return true;
+    for (const char* k : kKinds)
+        if (kind == k) return true;
+    return false;
+}
+
+bool heavy_kind(const std::string& kind) { return kind == "grids" || kind == "pipeline" || kind == "custom"; }
+
+Built Built::of(const std::string& kind, const json::object& spec) {
+    Built b;
+    b.kind_ = kind;
+    if (kind == "grids") b.run_ = std::make_shared<jb::RunSpec>(jb::RunSpec::from_dict(spec));
+    else if (kind == "pipeline") b.run_ = std::make_shared<jb::PipelineSpec>(jb::PipelineSpec::from_dict(spec));
+    else if (kind == "custom") b.run_ = std::make_shared<jb::CustomSpec>(jb::CustomSpec::from_dict(spec));
+    else if (kind == "data") b.data_ = jb::DataSpec::from_dict(spec);
+    else if (kind == "plots") b.plots_ = jb::PlotSpec::from_dict(spec);
+    else if (kind == "voids") b.voids_ = VoidsJob::from_dict(spec);
+    else throw std::invalid_argument("unknown job kind '" + kind + "'");
+    return b;
+}
+
+std::vector<jb::Step> Built::steps() const {
+    if (kind_ == "grids") return static_cast<const jb::RunSpec&>(*run_).steps();
+    if (kind_ == "pipeline") return static_cast<const jb::PipelineSpec&>(*run_).steps();
+    if (kind_ == "custom") return static_cast<const jb::CustomSpec&>(*run_).steps();
+    if (data_) return data_->steps();
+    if (voids_) return voids_->steps();
+    return plots_->steps();
+}
+
+jb::Problems Built::problems() const {
+    if (kind_ == "grids") return static_cast<const jb::RunSpec&>(*run_).problems();
+    if (kind_ == "pipeline") return static_cast<const jb::PipelineSpec&>(*run_).problems();
+    if (kind_ == "custom") return static_cast<const jb::CustomSpec&>(*run_).problems();
+    if (data_) return data_->problems();
+    if (voids_) return voids_->problems();
+    return plots_->problems();
+}
+
+std::string Built::summary() const {
+    if (kind_ == "grids") return static_cast<const jb::RunSpec&>(*run_).summary();
+    if (kind_ == "pipeline") return static_cast<const jb::PipelineSpec&>(*run_).summary();
+    if (kind_ == "custom") return static_cast<const jb::CustomSpec&>(*run_).summary();
+    if (data_) return data_->summary();
+    if (voids_) return voids_->summary();
+    return plots_->summary();
+}
+
+json::object Built::to_dict() const {
+    if (run_) return run_->to_dict();
+    if (data_) return data_->to_dict();
+    if (voids_) return voids_->to_dict();
+    return plots_->to_dict();
+}
+
+// ---------------------------------------------------------------- VoidsJob
+VoidsJob VoidsJob::from_dict(const json::object& d) {
+    VoidsJob j;
+    auto str = [&](const char* k, std::string& out) {
+        if (const json::value* v = d.if_contains(k)) {
+            if (!v->is_string()) throw std::invalid_argument(std::string("'") + k + "' is not text");
+            out = std::string(v->as_string());
+        }
+    };
+    str("data_root", j.data_root);
+    str("sim", j.sim);
+    str("method", j.method);
+    str("prefix", j.prefix);
+    str("density", j.density);
+    str("cache_dir", j.cache_dir);
+    if (const json::value* v = d.if_contains("snap")) {
+        if (!v->is_int64() && !v->is_uint64()) throw std::invalid_argument("'snap' is not a whole number");
+        j.snap = v->to_number<int64_t>();
+    }
+    return j;
+}
+
+json::object VoidsJob::to_dict() const {
+    return {{"data_root", data_root}, {"sim", sim}, {"snap", snap}, {"method", method}, {"prefix", prefix},
+            {"density", density}, {"cache_dir", cache_dir}};
+}
+
+namespace {
+std::string snap3(int64_t n) {
+    char b[24];
+    std::snprintf(b, sizeof b, "%03lld", static_cast<long long>(n));
+    return b;
+}
+}  // namespace
+
+std::vector<jb::Step> VoidsJob::steps() const {
+    std::vector<std::string> argv{jb::places().repo + "/lamina", "voids", density};
+    if (!cache_dir.empty()) argv.insert(argv.end(), {"--cache-dir", cache_dir});
+    return {jb::Step{"Void catalogue " + sim + " snap " + snap3(snap), argv, jb::Env{}, "", ""}};
+}
+
+jb::Problems VoidsJob::problems() const {
+    jb::Problems out;
+    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built (make lamina)");
+    if (density.empty() || !jb::detail::is_file(density))
+        out.emplace_back("error", "the run's density grid is gone" + (density.empty() ? std::string() : ": " + density));
+    return out;
+}
+
+std::string VoidsJob::summary() const {
+    return "Void catalogue: " + sim + " " + snap3(snap) + " (" + (method == "dtfe" ? "DTFE" : "PS-DTFE") +
+           (prefix.empty() ? "" : ", " + prefix) + ")";
+}
+
+std::string Built::advanced_text() const { return run_ ? jb::advanced_text(*run_) : ""; }
+
+QueuedJob QueuedJob::of(const Built& b) {
+    QueuedJob j;
+    j.kind = b.kind();
+    j.spec = b.to_dict();
+    j.title = b.summary();
+    return j;
+}
+
+namespace {
+// a job class's fields: its default settings' keys (plus 'advanced', which a job without an override does not save)
+std::vector<std::string> fields_of(const std::string& kind) {
+    std::vector<std::string> out;
+    for (const auto& kv : Built::of(kind, json::object{}).to_dict()) out.emplace_back(kv.key());
+    if (heavy_kind(kind)) out.emplace_back("advanced");
+    return out;
+}
+const std::vector<std::string>& advanced_keys_of(const std::string& kind) {
+    static const std::vector<std::string> grids = jb::RunSpec().advanced_keys(),
+                                          pipeline = jb::PipelineSpec().advanced_keys(),
+                                          custom = jb::CustomSpec().advanced_keys();
+    return kind == "grids" ? grids : kind == "pipeline" ? pipeline : custom;
+}
+std::string str_field(const json::object& d, const char* k, const std::string& dflt) {
+    const json::value* v = d.if_contains(k);
+    if (!v) return dflt;
+    if (!v->is_string()) throw std::invalid_argument(std::string("'") + k + "' is not text");
+    return std::string(v->as_string());
+}
+}  // namespace
+
+QueuedJob QueuedJob::from_dict(const json::object& d) {
+    QueuedJob j;
+    if (!d.contains("kind") || !d.contains("spec")) throw std::invalid_argument("a queue entry needs kind and spec");
+    j.kind = str_field(d, "kind", "");
+    j.spec = d.at("spec");
+    j.title = str_field(d, "title", "");
+    j.state = str_field(d, "state", "waiting");
+    j.note = str_field(d, "note", "");
+    if (!known_kind(j.kind)) throw std::invalid_argument("unknown job kind '" + j.kind + "'");
+    if (j.spec.is_object()) {
+        const json::object& raw = j.spec.as_object();
+        json::object kept;
+        const std::vector<std::string> fields = fields_of(j.kind);
+        for (const auto& kv : raw)
+            for (const auto& f : fields)
+                if (kv.key() == f) kept[kv.key()] = kv.value();
+        if (const json::value* adv = kept.if_contains("advanced")) {
+            const jb::Advanced a = jb::clean_advanced(*adv, advanced_keys_of(j.kind));
+            const json::object ao = jb::advanced_object(a);
+            kept.erase("advanced");
+            if (!ao.empty()) kept["advanced"] = ao;
+        }
+        j.spec = kept;
+    }
+    if (j.state == "running") {          // the window closed during it: it was stopped
+        j.state = "stopped";
+        j.note = "interrupted when the window closed";
+    }
+    return j;
+}
+
+json::object QueuedJob::to_dict() const {
+    return {{"kind", kind}, {"spec", spec}, {"title", title}, {"state", state}, {"note", note}};
+}
+
+Built QueuedJob::build() const {
+    if (!spec.is_object()) throw std::invalid_argument("the settings are not a dict");
+    return Built::of(kind, spec.as_object());
+}
+
+std::optional<size_t> next_waiting(const std::vector<QueuedJob>& q) {
+    for (size_t i = 0; i < q.size(); i++)
+        if (q[i].state == "waiting") return i;
+    return std::nullopt;
+}
+
+std::string state_icon(const std::string& state) {
+    if (state == "waiting") return "\xE2\x97\x8B";        // ○
+    if (state == "running") return "\xE2\x96\xB6";        // ▶
+    if (state == "done") return "\xE2\x9C\x94";           // ✔
+    if (state == "failed") return "\xE2\x9C\x96";         // ✖
+    if (state == "stopped") return "\xE2\x96\xA0";        // ■
+    if (state == "skipped") return "\xE2\xA4\xBC";        // ⤼
+    return "?";
+}
+
+std::string check_icon(const std::string& level) {
+    if (level == "error") return "\xE2\x9C\x96  ";
+    if (level == "ok") return "\xE2\x9C\x94  ";
+    if (level == "info") return "\xE2\x84\xB9  ";
+    if (level == "hint") return "\xE2\x86\x92  ";
+    return "\xE2\x9A\xA0  ";                              // warning, and any other level
+}
+
+std::string queued_advanced(const QueuedJob& j) {
+    if (!j.spec.is_object()) return "";
+    const json::value* a = j.spec.as_object().if_contains("advanced");
+    if (!a) return "";
+    const bool truthy = a->is_object()   ? !a->as_object().empty()
+                        : a->is_array()  ? !a->as_array().empty()
+                        : a->is_string() ? !a->as_string().empty()
+                        : a->is_bool()   ? a->as_bool()
+                        : a->is_number() ? a->to_number<double>() != 0.0
+                                         : false;
+    if (!truthy) return "";
+    try {
+        return j.build().advanced_text();
+    } catch (const std::exception&) {
+        return "";
+    }
+}
+
+std::string queue_line(const QueuedJob& j, size_t k) {
+    const std::string adv = queued_advanced(j);
+    return state_icon(j.state) + "  " + std::to_string(k) + ". " + j.title + (adv.empty() ? "" : " \xC2\xB7 advanced") +
+           (j.note.empty() ? "" : "   (" + j.note + ")");
+}
+
+std::string queue_tip(const QueuedJob& j) {
+    const std::string adv = queued_advanced(j);
+    return j.title + (adv.empty() ? "" : "\nAdvanced: " + adv) + (j.note.empty() ? "" : "\n" + j.note);
+}
+
+std::string queue_detail(const QueuedJob& j) {
+    std::vector<std::string> text{j.title, "state: " + j.state + (j.note.empty() ? "" : " (" + j.note + ")")};
+    try {
+        const Built b = j.build();
+        const std::string script = jb::script_text(b.steps());
+        text.emplace_back("");
+        text.emplace_back(j.state == "waiting" ? "Commands if it started now:" : "Commands (as of now):");
+        text.push_back(script.empty() ? "(none: nothing left to do)" : script);
+        const jb::Problems ps = b.problems();
+        if (!ps.empty()) {
+            text.emplace_back("");
+            text.emplace_back("Checks now:");
+            for (const auto& [lv, m] : ps) {
+                std::string icon = check_icon(lv);
+                while (!icon.empty() && icon.back() == ' ') icon.pop_back();
+                text.push_back(icon + " " + m);
+            }
+        }
+    } catch (const std::exception& e) {
+        text.push_back(std::string("unreadable settings: ") + e.what());
+    }
+    std::string out;
+    for (size_t i = 0; i < text.size(); i++) out += (i ? "\n" : "") + text[i];
+    return out;
+}
+
+std::string state_counts(const std::vector<QueuedJob>& q) {
+    std::vector<std::pair<std::string, int>> c;
+    for (const auto& j : q) {
+        bool found = false;
+        for (auto& kv : c)
+            if (kv.first == j.state) {
+                kv.second++;
+                found = true;
+            }
+        if (!found) c.emplace_back(j.state, 1);
+    }
+    std::string out;
+    for (size_t i = 0; i < c.size(); i++) out += (i ? ", " : "") + std::to_string(c[i].second) + " " + c[i].first;
+    return out;
+}
+
+std::vector<QueuedJob> restore(const json::value& saved) {
+    std::vector<QueuedJob> out;
+    if (!saved.is_array()) return out;
+    for (const auto& v : saved.as_array()) {
+        if (!v.is_object()) continue;
+        try {
+            out.push_back(QueuedJob::from_dict(v.as_object()));
+        } catch (const std::exception&) {
+            // a job from an incompatible older version
+        }
+    }
+    return out;
+}
+
+json::array save(const std::vector<QueuedJob>& q) {
+    json::array a;
+    for (const auto& j : q) a.push_back(j.to_dict());
+    return a;
+}
+
+}  // namespace lamina::jobqueue

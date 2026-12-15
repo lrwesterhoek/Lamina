@@ -1,0 +1,248 @@
+#include "npstats.h"
+
+#include <unordered_set>
+
+#include <array>
+
+namespace lamina {
+
+namespace {
+
+// numpy/random/bit_generator.pyx: SeedSequence's hash and mix constants
+constexpr uint32_t kInitA = 0x43b0d7e5u, kMultA = 0x931e8875u, kInitB = 0x8b51f9ddu, kMultB = 0x58f38dedu;
+constexpr uint32_t kMixL = 0xca01f9ddu, kMixR = 0x4973f715u;
+constexpr int kXShift = 16;
+constexpr int kPoolSize = 4;
+
+uint32_t hashmix(uint32_t value, uint32_t& hash_const) {
+    value ^= hash_const;
+    hash_const *= kMultA;
+    value *= hash_const;
+    value ^= value >> kXShift;
+    return value;
+}
+
+uint32_t mix(uint32_t x, uint32_t y) {
+    uint32_t r = kMixL * x - kMixR * y;
+    r ^= r >> kXShift;
+    return r;
+}
+
+// SeedSequence(seed).generate_state(4, np.uint64)
+std::array<uint64_t, 4> seed_state(uint64_t seed) {
+    std::vector<uint32_t> entropy;                      // _int_to_uint32_array: 32-bit words, least significant first
+    if (seed == 0) entropy.push_back(0);
+    for (uint64_t n = seed; n > 0; n >>= 32) entropy.push_back(uint32_t(n & 0xffffffffu));
+    std::array<uint32_t, kPoolSize> pool{};
+    uint32_t hc = kInitA;
+    for (int i = 0; i < kPoolSize; i++)
+        pool[size_t(i)] = hashmix(i < int(entropy.size()) ? entropy[size_t(i)] : 0u, hc);
+    for (int s = 0; s < kPoolSize; s++)
+        for (int d = 0; d < kPoolSize; d++)
+            if (s != d) pool[size_t(d)] = mix(pool[size_t(d)], hashmix(pool[size_t(s)], hc));
+    for (size_t s = kPoolSize; s < entropy.size(); s++)
+        for (int d = 0; d < kPoolSize; d++) pool[size_t(d)] = mix(pool[size_t(d)], hashmix(entropy[s], hc));
+    std::array<uint32_t, 8> words{};
+    uint32_t hb = kInitB;
+    for (int i = 0; i < 8; i++) {
+        uint32_t v = pool[size_t(i % kPoolSize)];
+        v ^= hb;
+        hb *= kMultB;
+        v *= hb;
+        v ^= v >> kXShift;
+        words[size_t(i)] = v;
+    }
+    std::array<uint64_t, 4> out{};
+    for (int i = 0; i < 4; i++) out[size_t(i)] = uint64_t(words[size_t(2 * i)]) | (uint64_t(words[size_t(2 * i + 1)]) << 32);
+    return out;
+}
+
+constexpr unsigned __int128 kPcgMult =
+    (static_cast<unsigned __int128>(2549297995355413924ULL) << 64) | 4865540595714422341ULL;
+
+}  // namespace
+
+NumpyRng::NumpyRng(uint64_t seed) {
+    const auto v = seed_state(seed);
+    const unsigned __int128 s = (static_cast<unsigned __int128>(v[0]) << 64) | v[1];
+    const unsigned __int128 i = (static_cast<unsigned __int128>(v[2]) << 64) | v[3];
+    state_ = 0;
+    inc_ = (i << 1u) | 1u;
+    state_ = state_ * kPcgMult + inc_;
+    state_ += s;
+    state_ = state_ * kPcgMult + inc_;
+}
+
+uint64_t NumpyRng::next64() {
+    state_ = state_ * kPcgMult + inc_;
+    const uint64_t x = uint64_t(state_ >> 64) ^ uint64_t(state_);
+    const unsigned rot = unsigned(state_ >> 122);
+    return (x >> rot) | (x << ((64u - rot) & 63u));
+}
+
+uint32_t NumpyRng::next32() {
+    if (has32_) {
+        has32_ = false;
+        return buf32_;
+    }
+    const uint64_t n = next64();
+    has32_ = true;
+    buf32_ = uint32_t(n >> 32);
+    return uint32_t(n & 0xffffffffu);
+}
+
+int64_t NumpyRng::below(int64_t n) {
+    const uint64_t rng = uint64_t(n - 1);               // the inclusive range numpy draws from
+    if (rng == 0) return 0;
+    if (rng == 0xffffffffull) return int64_t(next32());
+    const uint32_t excl = uint32_t(rng) + 1u;
+    uint64_t m = uint64_t(next32()) * excl;
+    uint32_t left = uint32_t(m & 0xffffffffu);
+    if (left < excl) {
+        const uint32_t threshold = (0xffffffffu - uint32_t(rng)) % excl;
+        while (left < threshold) {
+            m = uint64_t(next32()) * excl;
+            left = uint32_t(m & 0xffffffffu);
+        }
+    }
+    return int64_t(m >> 32);
+}
+
+void NumpyRng::below(int64_t n, int64_t count, std::vector<int64_t>& out) {
+    out.reserve(out.size() + size_t(count));
+    for (int64_t i = 0; i < count; i++) out.push_back(below(n));
+}
+
+uint64_t NumpyRng::interval(uint64_t max) {
+    if (max == 0) return 0;
+    uint64_t mask = max;
+    mask |= mask >> 1;
+    mask |= mask >> 2;
+    mask |= mask >> 4;
+    mask |= mask >> 8;
+    mask |= mask >> 16;
+    mask |= mask >> 32;
+    uint64_t value;
+    if (max <= 0xffffffffull) {
+        while ((value = (uint64_t(next32()) & mask)) > max) {
+        }
+    } else {
+        while ((value = (next64() & mask)) > max) {
+        }
+    }
+    return value;
+}
+
+uint64_t NumpyRng::bounded(uint64_t max) {
+    if (max == 0) return 0;
+    if (max <= 0xffffffffull) return uint64_t(below(int64_t(max) + 1));
+    if (max == ~0ull) return next64();
+    const uint64_t excl = max + 1;
+    unsigned __int128 m = static_cast<unsigned __int128>(next64()) * excl;
+    uint64_t left = uint64_t(m);
+    if (left < excl) {
+        const uint64_t threshold = (~0ull - max) % excl;
+        while (left < threshold) {
+            m = static_cast<unsigned __int128>(next64()) * excl;
+            left = uint64_t(m);
+        }
+    }
+    return uint64_t(m >> 64);
+}
+
+std::vector<int64_t> NumpyRng::choice(int64_t pop, int64_t size) {
+    // _shuffle_int(n, first, data): data[n-1] .. data[first] each swapped with a draw in [0, i]
+    auto shuffle_int = [this](int64_t n, int64_t first, int64_t* data) {
+        for (int64_t i = n - 1; i >= first; i--) std::swap(data[bounded(uint64_t(i))], data[i]);
+    };
+    std::vector<int64_t> idx;
+    if (pop > 10000 && size > pop / 50) {
+        std::vector<int64_t> all(static_cast<size_t>(pop));
+        for (int64_t i = 0; i < pop; i++) all[size_t(i)] = i;
+        shuffle_int(pop, std::max<int64_t>(pop - size, 1), all.data());
+        idx.assign(all.end() - size, all.end());
+        return idx;
+    }
+    idx.resize(static_cast<size_t>(size));
+    std::unordered_set<int64_t> taken;              // membership only: numpy's hash table layout never shows
+    taken.reserve(static_cast<size_t>(size) * 2);
+    for (int64_t j = pop - size; j < pop; j++) {
+        const int64_t val = int64_t(bounded(uint64_t(j)));
+        const int64_t v = taken.count(val) ? j : val;
+        taken.insert(v);
+        idx[size_t(j - pop + size)] = v;
+    }
+    shuffle_int(size, 1, idx.data());
+    return idx;
+}
+
+std::vector<int64_t> NumpyRng::permutation(int64_t n) {
+    std::vector<int64_t> a(size_t(std::max<int64_t>(n, 0)));
+    for (int64_t i = 0; i < n; i++) a[size_t(i)] = i;
+    for (int64_t i = n - 1; i >= 1; i--) std::swap(a[size_t(interval(uint64_t(i)))], a[size_t(i)]);
+    return a;
+}
+
+std::vector<double> np_percentiles(std::vector<double>& v, const std::vector<double>& q) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::vector<double> out;
+    if (v.empty()) return std::vector<double>(q.size(), nan);
+    for (double x : v)
+        if (std::isnan(x)) return std::vector<double>(q.size(), nan);
+    std::sort(v.begin(), v.end());
+    const int64_t n = int64_t(v.size());
+    for (double qq : q) {
+        const double vi = double(n - 1) * (qq / 100.0);   // (n - 1) * quantiles
+        if (vi >= double(n - 1)) {
+            out.push_back(v.back());
+            continue;
+        }
+        if (vi < 0) {
+            out.push_back(v.front());
+            continue;
+        }
+        const double lo = std::floor(vi);
+        const double t = vi - lo;
+        const double a = v[size_t(lo)], b = v[size_t(lo) + 1];
+        const double diff = b - a;
+        out.push_back(t >= 0.5 ? b - diff * (1.0 - t) : a + diff * t);   // numpy's _lerp
+    }
+    return out;
+}
+
+double np_percentile(std::vector<double> v, double q) { return np_percentiles(v, {q})[0]; }
+
+std::vector<double> np_nanpercentiles(const std::vector<double>& v, const std::vector<double>& q) {
+    std::vector<double> f;
+    f.reserve(v.size());
+    for (double x : v)
+        if (!std::isnan(x)) f.push_back(x);
+    return np_percentiles(f, q);
+}
+
+double np_median(std::vector<double>& v) {
+    if (v.empty()) return std::numeric_limits<double>::quiet_NaN();
+    for (double x : v)
+        if (std::isnan(x)) return std::numeric_limits<double>::quiet_NaN();
+    std::sort(v.begin(), v.end());
+    const size_t n = v.size();
+    if (n % 2) return v[n / 2];
+    const double a[2] = {v[n / 2 - 1], v[n / 2]};
+    return pairwise_sum<double>(a, 2) / 2.0;
+}
+
+double np_var(const std::vector<double>& v, int ddof) {
+    const int64_t n = int64_t(v.size());
+    if (n - ddof <= 0) return std::numeric_limits<double>::quiet_NaN();
+    const double mean = np_mean(v.data(), n);
+    std::vector<double> d(v.size());
+    for (size_t i = 0; i < v.size(); i++) {
+        const double x = v[i] - mean;
+        d[i] = x * x;
+    }
+    return pairwise_sum<double>(d.data(), n) / double(n - ddof);
+}
+
+double np_std(const std::vector<double>& v, int ddof) { return std::sqrt(np_var(v, ddof)); }
+
+}  // namespace lamina

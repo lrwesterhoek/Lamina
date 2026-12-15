@@ -27,7 +27,7 @@ def _chunks(d: Path, pattern: str) -> list[Path]:
 
 
 def _groupcat_files(sim: str, snap: int) -> list[Path]:
-    """The merged catalog (merge_HDF5.py --groupcats) when present, else the raw chunks --
+    """The merged catalog ('lamina merge --groupcats') when present, else the raw chunks --
     the merge concatenates in chunk order, so both read identically."""
     d = groupcat_dir(sim, snap)
     combined = d / f"combined_fof_subhalo_tab_{snap:03d}.hdf5"

@@ -287,6 +287,7 @@ struct User_options
     bool   psPtsLagrangian;            // --ps-per-stream-lagrangian (PS-DTFE only): also write each stream's Lagrangian coordinate q(x) to '.pts_stream_lagpos' (float64 x3 per stream; implies --ps-per-stream)
     std::string scalarDataset;         // --scalar-dataset NAME: Gadget HDF5 input reads '/PartTypeN/NAME' (one raw value per particle) as the scalar field every estimator interpolates (empty = the reader's own scalar, if any)
     bool   psServeProgress;            // --serve-progress: plain stderr progress lines for the build and every request, whatever --verbose says (the launcher's progress bar)
+    bool   psServeFlat;                // --flat-mesh: with '--serve --partition --tessellation-cache' (PS-DTFE), every partition answered from its flat mesh beside the cache ('<cache file>.flat', ps_flat_mesh.h), written first where missing
     int    serveResident;              // --serve-resident N: with '--serve --partition', how many partition tessellations stay in memory at once (the rest reload from '--tessellation-cache'); 0 = automatic
 #ifdef PHASE_SPACE
     int    psAvgSubsamples; // PS-DTFE --subsamples: linear sub-sample count nSub for the sampled deposit's '_a' fields (nSub^NO_DIM per cell); 1 = one point per cell (the default). The exact deposit ignores it where it clips; an exact run without a count holds 3 here (user_options.cc kPsExactSliverSubsamples)

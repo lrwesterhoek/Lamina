@@ -1,10 +1,10 @@
-"""Slice STACKS in Explore (python/tools/pointeval_stack.py writes them: dtfelib.pointstack): a stack of an output's
+"""Slice STACKS in Explore ('lamina stack' writes them: dtfelib.pointstack): a stack of an output's
 snapshot is listed in the "Hi-res slice" menu beside the point-evaluated planes, and shown like the output's own grid,
 along any of the three axes: the slice spin box and slider step through the stack's cells along the axis shown -- its
 slices along its own axis, its pixel columns or rows across it. A stack is a 3D grid (nu x nv x slices), so a plane
 across its slices is a cut of that grid, no new evaluation: its cells are the slice spacing thick along the stack's axis
 (shown as that many square pixels), and a plane at fixed u reads fast only with the stack's column copy
-(tools/stack_columns.py). A point stack holds the fields at the pixel centres; an exact stack each cell's exact average.
+('lamina columns'). A point stack holds the fields at the pixel centres; an exact stack each cell's exact average.
 Explore keeps the request's 'index' the grid cell that holds the plane (the overlays, the remembered place) and passes
 the stack's own index along the axis as 'stack_index'."""
 
@@ -255,7 +255,7 @@ def plane(data, k: int, field: str, component: str, axis=None, max_side: int = M
         if not st.columns_ready(name) and st.column_cost(name) > SLOW_COLUMN:
             raise ValueError(f"{'an' if AXES[a] == 'x' else 'a'} {AXES[a]}-plane through this {kind(st)} reads the whole "
                              f"{st.column_cost(name) / 1e9:.0f} GB {name} file without its column copy: make it once "
-                             f"with  python3 python/tools/stack_columns.py \"{st.path}\"  (or look along "
+                             f"with  \"{G.REPO_ROOT / 'lamina'}\" columns \"{st.path}\"  (or look along "
                              f"{st.side['v_axis']} or {st.axis})")
         raw, other = st.column(name, k), PS.AXES[st.side["v_axis"]]
     else:                                                              # fixed v: (slices, nu), one row of each

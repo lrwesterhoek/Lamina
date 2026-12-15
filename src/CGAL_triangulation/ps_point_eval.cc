@@ -618,6 +618,201 @@ inline bool anyPointInBuckets(int const bLo[NO_DIM], int const bHi[NO_DIM])
 
 #ifdef PHASE_SPACE
 
+// One cell's streams at the installed points: the per-cell work of interpolatePoints_phaseSpace, on a CGAL cell or on a flat mesh's
+// (ps_flat_mesh.h FlatCell, the same reads): the same arithmetic on the same numbers either way. onReach() runs once the cell has
+// query points in reach, before its vertex data is read (the batch's lazy vertex-mass pass).
+template <class CellT, class OnReach>
+inline void phaseSpaceCell(CellT &cell, User_options &userOptions, Box &boxCoordinates, double const avgDens,
+                           OnReach const &onReach, HitSink &hits)
+{
+    bool const vertexMass = g_pe.ctx.vertexMass;
+    // The CPU grid deposit's filter chain, shared via ps_cell_filter.h (Real/double
+    // arithmetic identical to the grid path, so borderline cells classify identically).
+    PSCellGeometry geo;
+    if ( !psFilterCell(cell, userOptions, boxCoordinates, true, NULL, geo) )
+        return;
+    bool const useVolumeRatioDensity = geo.useVolumeRatioDensity;
+    Real (&eulerPos)[NO_DIM+1][NO_DIM] = geo.eulerPos;
+    double (&Ax)[NO_DIM][NO_DIM] = geo.Ax;
+    double const cellAbsDet = geo.cellAbsDet;
+
+    // Eulerian bounding box (+ exact-test slack) -> bucket range (shared helper); a
+    // tetrahedron with no query point in reach skips everything below
+    double relLo[NO_DIM], relHi[NO_DIM];
+    int bLo[NO_DIM], bHi[NO_DIM];
+    if ( not tetBucketRange(eulerPos, relLo, relHi, bLo, bHi) ) { return; }
+    if ( not anyPointInBuckets(bLo, bHi) ) { return; }
+    onReach();
+
+    // double-precision inverse for the evaluation (same zero criterion as above)
+    double inv[NO_DIM][NO_DIM];
+    if ( not inverseNd(Ax, inv) ) { return; }
+
+    // the tetrahedron's constant density rho_bar * V_lag / V_eul (= m_tet * d! / |det Ax|): a hull
+    // cell's density (below) and the second key of the streams' sort (finalizeLoadPoint)
+    double denGeo;
+    // --ps-caustics: the same per-tetrahedron mask the grid deposit accumulates (fold parity
+    // plus the collapse multiplicity from the constant deformation tensor), carried per stream
+    // so the reduction can OR the masks of every tetrahedron containing the point.
+    PSCausticClass::CausticMask tetCaustic = 0;
+    {
+        double Lag[NO_DIM][NO_DIM];
+        for (int v = 0; v < NO_DIM; ++v)
+            for (int i = 0; i < NO_DIM; ++i)
+                Lag[v][i] = double(cell->vertex(v+1)->point()[i]) - double(cell->vertex(0)->point()[i]);
+        denGeo = avgDens * std::fabs(determinant(Lag)) / cellAbsDet;
+        // --ps-vertex-mass (the grid's conventions): times the mean mass-model ratio of the vertices (above)
+        if ( vertexMass )
+        {
+            double c = 0.;
+            for (int v = 0; v <= NO_DIM; ++v)
+                c += cell->vertex(v)->info().volumeAccumulator();
+            denGeo *= c / double( NO_DIM + 1 );
+        }
+        if (denGeo < 0.) denGeo = 0.;
+        if ( g_pe.ctx.psCaustics )
+            tetCaustic = (PSCausticClass::CausticMask)
+                         ( (geo.cellDet > 0. ? PSCausticClass::BIT_PARITY_POS
+                                             : PSCausticClass::BIT_PARITY_NEG)
+                           | PSCausticClass::classifyTet( geo.Ax, Lag ) );
+    }
+
+    double rho[NO_DIM+1], vel[NO_DIM+1][noVelComp];
+    for (int v = 0; v <= NO_DIM; ++v)
+    {
+        rho[v] = double( cell->vertex(v)->info().density() );
+        for (size_t j = 0; j < noVelComp; ++j)
+            vel[v][j] = double( cell->vertex(v)->info().velocity(j) );
+    }
+    // the 'dtfe' vertex densities with the grid's masses: rho_v c_v = M(star)/V_eul(star) (prepareVertexMass)
+    if ( vertexMass )
+        for (int v = 0; v <= NO_DIM; ++v)
+            rho[v] *= cell->vertex(v)->info().volumeAccumulator();
+    // --pts-scalar: the vertices' scalar values; --ps-per-stream-lagrangian: their Lagrangian positions
+    // (the triangulation's own points). A tetrahedron is compact in Lagrangian space, so the
+    // differences need no wrap; only the interpolated q is wrapped into the box.
+    double scal[NO_DIM+1][noScalarComp], lagV[NO_DIM+1][NO_DIM];
+    if ( g_pe.ctx.ptsScalar )
+        for (int v = 0; v <= NO_DIM; ++v)
+            for (size_t j = 0; j < noScalarComp; ++j)
+                scal[v][j] = double( cell->vertex(v)->info().scalar(int(j)) );
+    if ( g_pe.ctx.ptsLagrangian )
+        for (int v = 0; v <= NO_DIM; ++v)
+            for (int d = 0; d < NO_DIM; ++d)
+                lagV[v][d] = double( cell->vertex(v)->point()[d] );
+
+    // stored (unwrapped) Eulerian vertex positions: the exact containment test canonicalizes
+    // these, so a periodic copy and its original resolve to the same vertex
+    Real rawPos[NO_DIM+1][NO_DIM];
+    for (int v = 0; v <= NO_DIM; ++v)
+        for (int d = 0; d < NO_DIM; ++d)
+            rawPos[v][d] = cell->vertex(v)->info().eulerianPosition(d);
+    TetTest tt;
+    double const band1 = fineBand( g_pe.ctx.canon, Ax, cellAbsDet );
+
+    StreamRec rec;
+    rec.denGeo = denGeo;
+    rec.caustic = tetCaustic;
+    for (size_t j = 0; j < noScalarComp; ++j)
+        rec.scal[j] = 0.;
+    for (int d = 0; d < NO_DIM; ++d)
+        rec.lag[d] = 0.;
+    for (int v = 0; v <= NO_DIM; ++v)
+        rec.ids[v] = 0;
+    if ( g_pe.ctx.perStreamIds )
+    {
+        // sorted ascending: the quadruple is orientation-independent, and identical for the
+        // original cell and any periodic image (copies keep the original's ParticleID)
+        for (int v = 0; v <= NO_DIM; ++v)
+            rec.ids[v] = cell->vertex(v)->info().particleID();
+        std::sort( rec.ids, rec.ids + NO_DIM + 1 );
+    }
+    for (int i = 0; i < NO_DIM; ++i)
+        rec.grad[i] = 0.;
+    if ( g_pe.ctx.ptsDenGrad && !useVolumeRatioDensity )
+    {
+        // constant 'dtfe' gradient of this stream: rho(p) = rho_0 + grad . (p - x_0) with
+        // bary = (Ax^-1)^T rel  =>  grad_i = sum_v inv[i][v] (rho_{v+1} - rho_0) -- the same
+        // affine convention as the velocity gradient below. Hull
+        // cells (volume-ratio density) have a constant profile: gradient stays 0.
+        for (int i = 0; i < NO_DIM; ++i)
+            for (int v = 0; v < NO_DIM; ++v)
+                rec.grad[i] += inv[i][v] * (rho[v+1] - rho[0]);
+    }
+    for (int q = 0; q < NO_DIM*NO_DIM; ++q)
+        rec.vgrad[q] = 0.;
+    if ( g_pe.ctx.ptsVelGrad )
+    {
+        // constant velocity gradient of this stream: dv_j/dx_d = sum_v inv[d][v] (vel_{v+1,j} - vel_{0,j}), the same matrix
+        // as the grid deposit's velGrad, stored TRANSPOSED: the grid writes it [j*3+d], a point [d*3+j]. The velocity
+        // profile is linear on every kept cell (hull cells included), so there is no volume-ratio gate here.
+        for (int d = 0; d < NO_DIM; ++d)
+            for (size_t j = 0; j < noVelComp; ++j)
+                for (int v = 0; v < NO_DIM; ++v)
+                    rec.vgrad[d*NO_DIM + j] += inv[d][v] * (vel[v+1][j] - vel[0][j]);
+    }
+
+    int bc[NO_DIM];
+    for (bool more = firstBucket(bc, bLo, bHi); more; more = nextBucket(bc, bLo, bHi))
+    {
+        size_t const b = bucketIndex(bc);
+        if ( b == NO_BUCKET ) continue;
+
+        for (size_t s = g_pe.ctx.bucketStart[b]; s < g_pe.ctx.bucketStart[b+1]; ++s)
+        {
+            uint32_t const p = g_pe.ctx.bucketPts[s];
+
+            // min-image displacement + bbox pre-test + exact containment (shared helper)
+            double bary[NO_DIM];
+            if ( not pointInTet(p, eulerPos, rawPos, tt, band1, inv, relLo, relHi, bary) ) continue;
+
+            if ( useVolumeRatioDensity )
+                rec.denDtfe = denGeo;   // hull cell: vertex densities are undefined (0)
+            else
+            {
+                double dd = rho[0];
+                for (int v = 0; v < NO_DIM; ++v)
+                    dd += bary[v] * (rho[v+1] - rho[0]);
+                rec.denDtfe = (dd > 0.) ? dd : 0.;   // a point ON a face can graze negative by rounding
+            }
+            for (size_t j = 0; j < noVelComp; ++j)
+            {
+                double vv = vel[0][j];
+                for (int v = 0; v < NO_DIM; ++v)
+                    vv += bary[v] * (vel[v+1][j] - vel[0][j]);
+                rec.vel[j] = vv;
+            }
+            // the scalar and the Lagrangian coordinate follow the SAME affine map as the
+            // velocity: q(x) = q_0 + sum_v bary_v (q_{v+1} - q_0) inverts x(q) on this stream
+            if ( g_pe.ctx.ptsScalar )
+                for (size_t j = 0; j < noScalarComp; ++j)
+                {
+                    double ss = scal[0][j];
+                    for (int v = 0; v < NO_DIM; ++v)
+                        ss += bary[v] * (scal[v+1][j] - scal[0][j]);
+                    rec.scal[j] = ss;
+                }
+            if ( g_pe.ctx.ptsLagrangian )
+                for (int d = 0; d < NO_DIM; ++d)
+                {
+                    double qq = lagV[0][d];
+                    for (int v = 0; v < NO_DIM; ++v)
+                        qq += bary[v] * (lagV[v+1][d] - lagV[0][d]);
+                    if ( g_pe.ctx.periodic )
+                    {
+                        double w = std::fmod( qq - g_pe.ctx.boxLo[d], g_pe.ctx.boxLen[d] );
+                        if ( w < 0. ) w += g_pe.ctx.boxLen[d];
+                        if ( w >= g_pe.ctx.boxLen[d] ) w -= g_pe.ctx.boxLen[d];
+                        qq = g_pe.ctx.boxLo[d] + w;
+                    }
+                    rec.lag[d] = qq;
+                }
+
+            hits.push_back( std::make_pair( p, rec ) );
+        }
+    }
+}
+
 /* Collects this partition's stream contributions for every query point. Called once per Lagrangian partition (or once for a
    single-triangulation run) after vertexDensity(); the tessellation is read-only here and concurrent workers synchronize
    only on the short record merge at the end. */
@@ -632,200 +827,67 @@ void interpolatePoints_phaseSpace(DT &dt, User_options &userOptions)
     // built or loaded the tessellation (a request must not repeat a whole-tessellation pass); a batch partition
     // runs it when its walk first meets a tetrahedron with query points in reach, so the many partitions a plane
     // never reaches skip it. The pass runs once and alone (call_once); the walk reads no field it writes before.
-    bool const vertexMass = g_pe.ctx.vertexMass;
-    bool const vertexMassLazy = vertexMass and not userOptions.psServe;
+    bool const vertexMassLazy = g_pe.ctx.vertexMass and not userOptions.psServe;
     std::once_flag vertexMassOnce;
-
-    forEachCellParallel( dt, pointEvalThreads(),
-                         [&](Cell_handle &cell, HitSink &hits)
+    auto const onReach = [&]()
     {
-        // The CPU grid deposit's filter chain, shared via ps_cell_filter.h (Real/double
-        // arithmetic identical to the grid path, so borderline cells classify identically).
-        PSCellGeometry geo;
-        if ( !psFilterCell(cell, userOptions, boxCoordinates, true, NULL, geo) )
-            return;
-        bool const useVolumeRatioDensity = geo.useVolumeRatioDensity;
-        Real (&eulerPos)[NO_DIM+1][NO_DIM] = geo.eulerPos;
-        double (&Ax)[NO_DIM][NO_DIM] = geo.Ax;
-        double const cellAbsDet = geo.cellAbsDet;
-
-        // Eulerian bounding box (+ exact-test slack) -> bucket range (shared helper); a
-        // tetrahedron with no query point in reach skips everything below
-        double relLo[NO_DIM], relHi[NO_DIM];
-        int bLo[NO_DIM], bHi[NO_DIM];
-        if ( not tetBucketRange(eulerPos, relLo, relHi, bLo, bHi) ) { return; }
-        if ( not anyPointInBuckets(bLo, bHi) ) { return; }
         if ( vertexMassLazy )
             std::call_once( vertexMassOnce, [&]() { prepareVertexMass( dt, userOptions ); } );
+    };
 
-        // double-precision inverse for the evaluation (same zero criterion as above)
-        double inv[NO_DIM][NO_DIM];
-        if ( not inverseNd(Ax, inv) ) { return; }
+    forEachCellParallel( dt, pointEvalThreads(), [&](Cell_handle &cell, HitSink &hits)
+    {
+        phaseSpaceCell( cell, userOptions, boxCoordinates, avgDens, onReach, hits );
+    } );
+}
 
-        // the tetrahedron's constant density rho_bar * V_lag / V_eul (= m_tet * d! / |det Ax|): a hull
-        // cell's density (below) and the second key of the streams' sort (finalizeLoadPoint)
-        double denGeo;
-        // --ps-caustics: the same per-tetrahedron mask the grid deposit accumulates (fold parity
-        // plus the collapse multiplicity from the constant deformation tensor), carried per stream
-        // so the reduction can OR the masks of every tetrahedron containing the point.
-        PSCausticClass::CausticMask tetCaustic = 0;
+// The same from a partition's flat mesh ('--serve --flat-mesh'): every kept cell, or only 'list' (a request's candidates from the
+// mesh's cell index). The vertex-mass ratios were stored when the mesh was written.
+void interpolatePoints_phaseSpaceFlat(psFlat::FlatMesh const &mesh, User_options &userOptions, std::vector<uint32_t> const *list)
+{
+    if ( not g_pe.ctx.active || mesh.nc == 0 )
+        return;
+    Box boxCoordinates = userOptions.region;
+    double const avgDens = double( userOptions.averageDensity );
+    auto const onReach = []() {};
+    size_t const BLOCK = 256;
+    size_t const n = list ? list->size() : size_t( mesh.nc );
+    int nThreads = pointEvalThreads();
+    if ( list )   // as forEachCellParallel: a small candidate list is not worth a thread per block
+        nThreads = int( std::min<size_t>( size_t(std::max(1, nThreads)), n / (8 * BLOCK) + 1 ) );
+    size_t const nT = size_t( std::max(1, nThreads) );
+    std::vector<HitSink> hits( nT );
+    for (HitSink &h : hits) h.part = g_curPartition;
+    std::vector<std::exception_ptr> errors( nT );
+    auto run = [&](int t)
+    {
+        try
         {
-            double Lag[NO_DIM][NO_DIM];
-            for (int v = 0; v < NO_DIM; ++v)
-                for (int i = 0; i < NO_DIM; ++i)
-                    Lag[v][i] = double(cell->vertex(v+1)->point()[i]) - double(cell->vertex(0)->point()[i]);
-            denGeo = avgDens * std::fabs(determinant(Lag)) / cellAbsDet;
-            // --ps-vertex-mass (the grid's conventions): times the mean mass-model ratio of the vertices (above)
-            if ( vertexMass )
-            {
-                double c = 0.;
-                for (int v = 0; v <= NO_DIM; ++v)
-                    c += cell->vertex(v)->info().volumeAccumulator();
-                denGeo *= c / double( NO_DIM + 1 );
-            }
-            if (denGeo < 0.) denGeo = 0.;
-            if ( g_pe.ctx.psCaustics )
-                tetCaustic = (PSCausticClass::CausticMask)
-                             ( (geo.cellDet > 0. ? PSCausticClass::BIT_PARITY_POS
-                                                 : PSCausticClass::BIT_PARITY_NEG)
-                               | PSCausticClass::classifyTet( geo.Ax, Lag ) );
-        }
-
-        double rho[NO_DIM+1], vel[NO_DIM+1][noVelComp];
-        for (int v = 0; v <= NO_DIM; ++v)
-        {
-            rho[v] = double( cell->vertex(v)->info().density() );
-            for (size_t j = 0; j < noVelComp; ++j)
-                vel[v][j] = double( cell->vertex(v)->info().velocity(j) );
-        }
-        // the 'dtfe' vertex densities with the grid's masses: rho_v c_v = M(star)/V_eul(star) (prepareVertexMass)
-        if ( vertexMass )
-            for (int v = 0; v <= NO_DIM; ++v)
-                rho[v] *= cell->vertex(v)->info().volumeAccumulator();
-        // --pts-scalar: the vertices' scalar values; --ps-per-stream-lagrangian: their Lagrangian positions
-        // (the triangulation's own points). A tetrahedron is compact in Lagrangian space, so the
-        // differences need no wrap; only the interpolated q is wrapped into the box.
-        double scal[NO_DIM+1][noScalarComp], lagV[NO_DIM+1][NO_DIM];
-        if ( g_pe.ctx.ptsScalar )
-            for (int v = 0; v <= NO_DIM; ++v)
-                for (size_t j = 0; j < noScalarComp; ++j)
-                    scal[v][j] = double( cell->vertex(v)->info().scalar(int(j)) );
-        if ( g_pe.ctx.ptsLagrangian )
-            for (int v = 0; v <= NO_DIM; ++v)
-                for (int d = 0; d < NO_DIM; ++d)
-                    lagV[v][d] = double( cell->vertex(v)->point()[d] );
-
-        // stored (unwrapped) Eulerian vertex positions: the exact containment test canonicalizes
-        // these, so a periodic copy and its original resolve to the same vertex
-        Real rawPos[NO_DIM+1][NO_DIM];
-        for (int v = 0; v <= NO_DIM; ++v)
-            for (int d = 0; d < NO_DIM; ++d)
-                rawPos[v][d] = cell->vertex(v)->info().eulerianPosition(d);
-        TetTest tt;
-        double const band1 = fineBand( g_pe.ctx.canon, Ax, cellAbsDet );
-
-        StreamRec rec;
-        rec.denGeo = denGeo;
-        rec.caustic = tetCaustic;
-        for (size_t j = 0; j < noScalarComp; ++j)
-            rec.scal[j] = 0.;
-        for (int d = 0; d < NO_DIM; ++d)
-            rec.lag[d] = 0.;
-        for (int v = 0; v <= NO_DIM; ++v)
-            rec.ids[v] = 0;
-        if ( g_pe.ctx.perStreamIds )
-        {
-            // sorted ascending: the quadruple is orientation-independent, and identical for the
-            // original cell and any periodic image (copies keep the original's ParticleID)
-            for (int v = 0; v <= NO_DIM; ++v)
-                rec.ids[v] = cell->vertex(v)->info().particleID();
-            std::sort( rec.ids, rec.ids + NO_DIM + 1 );
-        }
-        for (int i = 0; i < NO_DIM; ++i)
-            rec.grad[i] = 0.;
-        if ( g_pe.ctx.ptsDenGrad && !useVolumeRatioDensity )
-        {
-            // constant 'dtfe' gradient of this stream: rho(p) = rho_0 + grad . (p - x_0) with
-            // bary = (Ax^-1)^T rel  =>  grad_i = sum_v inv[i][v] (rho_{v+1} - rho_0) -- the same
-            // affine convention as the velocity gradient below. Hull
-            // cells (volume-ratio density) have a constant profile: gradient stays 0.
-            for (int i = 0; i < NO_DIM; ++i)
-                for (int v = 0; v < NO_DIM; ++v)
-                    rec.grad[i] += inv[i][v] * (rho[v+1] - rho[0]);
-        }
-        for (int q = 0; q < NO_DIM*NO_DIM; ++q)
-            rec.vgrad[q] = 0.;
-        if ( g_pe.ctx.ptsVelGrad )
-        {
-            // constant velocity gradient of this stream: dv_j/dx_d = sum_v inv[d][v] (vel_{v+1,j} - vel_{0,j}), the same matrix
-            // as the grid deposit's velGrad, stored TRANSPOSED: the grid writes it [j*3+d], a point [d*3+j]. The velocity
-            // profile is linear on every kept cell (hull cells included), so there is no volume-ratio gate here.
-            for (int d = 0; d < NO_DIM; ++d)
-                for (size_t j = 0; j < noVelComp; ++j)
-                    for (int v = 0; v < NO_DIM; ++v)
-                        rec.vgrad[d*NO_DIM + j] += inv[d][v] * (vel[v+1][j] - vel[0][j]);
-        }
-
-        int bc[NO_DIM];
-        for (bool more = firstBucket(bc, bLo, bHi); more; more = nextBucket(bc, bLo, bHi))
-        {
-            size_t const b = bucketIndex(bc);
-            if ( b == NO_BUCKET ) continue;
-
-            for (size_t s = g_pe.ctx.bucketStart[b]; s < g_pe.ctx.bucketStart[b+1]; ++s)
-            {
-                uint32_t const p = g_pe.ctx.bucketPts[s];
-
-                // min-image displacement + bbox pre-test + exact containment (shared helper)
-                double bary[NO_DIM];
-                if ( not pointInTet(p, eulerPos, rawPos, tt, band1, inv, relLo, relHi, bary) ) continue;
-
-                if ( useVolumeRatioDensity )
-                    rec.denDtfe = denGeo;   // hull cell: vertex densities are undefined (0)
-                else
+            for (size_t b = size_t(t) * BLOCK; b < n; b += nT * BLOCK)
+                for (size_t i = b; i < std::min(b + BLOCK, n); ++i)
                 {
-                    double dd = rho[0];
-                    for (int v = 0; v < NO_DIM; ++v)
-                        dd += bary[v] * (rho[v+1] - rho[0]);
-                    rec.denDtfe = (dd > 0.) ? dd : 0.;   // a point ON a face can graze negative by rounding
+                    psFlat::FlatCell cell{ &mesh, list ? uint64_t( (*list)[i] ) : uint64_t( i ) };
+                    phaseSpaceCell( cell, userOptions, boxCoordinates, avgDens, onReach, hits[size_t(t)] );
                 }
-                for (size_t j = 0; j < noVelComp; ++j)
-                {
-                    double vv = vel[0][j];
-                    for (int v = 0; v < NO_DIM; ++v)
-                        vv += bary[v] * (vel[v+1][j] - vel[0][j]);
-                    rec.vel[j] = vv;
-                }
-                // the scalar and the Lagrangian coordinate follow the SAME affine map as the
-                // velocity: q(x) = q_0 + sum_v bary_v (q_{v+1} - q_0) inverts x(q) on this stream
-                if ( g_pe.ctx.ptsScalar )
-                    for (size_t j = 0; j < noScalarComp; ++j)
-                    {
-                        double ss = scal[0][j];
-                        for (int v = 0; v < NO_DIM; ++v)
-                            ss += bary[v] * (scal[v+1][j] - scal[0][j]);
-                        rec.scal[j] = ss;
-                    }
-                if ( g_pe.ctx.ptsLagrangian )
-                    for (int d = 0; d < NO_DIM; ++d)
-                    {
-                        double qq = lagV[0][d];
-                        for (int v = 0; v < NO_DIM; ++v)
-                            qq += bary[v] * (lagV[v+1][d] - lagV[0][d]);
-                        if ( g_pe.ctx.periodic )
-                        {
-                            double w = std::fmod( qq - g_pe.ctx.boxLo[d], g_pe.ctx.boxLen[d] );
-                            if ( w < 0. ) w += g_pe.ctx.boxLen[d];
-                            if ( w >= g_pe.ctx.boxLen[d] ) w -= g_pe.ctx.boxLen[d];
-                            qq = g_pe.ctx.boxLo[d] + w;
-                        }
-                        rec.lag[d] = qq;
-                    }
-
-                hits.push_back( std::make_pair( p, rec ) );
-            }
         }
-    } );   // end cell loop
+        catch (...) { errors[size_t(t)] = std::current_exception(); }
+    };
+    if ( nT <= 1 )
+        run(0);
+    else
+    {
+        CorePool::Hold const hold( int(nT) - 1 );
+        std::vector<std::thread> pool;
+        pool.reserve( nT - 1 );
+        for (size_t t = 1; t < nT; ++t)
+            pool.emplace_back( run, int(t) );
+        run(0);
+        for (std::thread &th : pool) th.join();
+    }
+    for (std::exception_ptr const &e : errors)
+        if ( e ) std::rethrow_exception( e );
+    for (HitSink &h : hits)
+        h.flush();
 }
 
 #else // !PHASE_SPACE

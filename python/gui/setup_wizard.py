@@ -44,6 +44,13 @@ def binary_status(name: str) -> tuple[bool, str]:
     return True, f"{ver or name} · {gpu}{tbb}"
 
 
+def lamina_status() -> tuple[bool, str]:
+    """(built, one-line description) of ./lamina, the analysis program (voids, stacks, coarse copies, planes)."""
+    if not rs.LAMINA.is_file():
+        return False, "lamina: not built (the void catalogues, slice stacks, coarse copies and image planes need it)"
+    return True, "lamina: voids, slice stacks, coarse copies, image planes"
+
+
 def python_status() -> tuple[bool, str]:
     try:
         r = subprocess.run([rs.PYTHON, "-c", "import numpy, h5py, matplotlib, scipy"], capture_output=True,
@@ -57,9 +64,9 @@ def python_status() -> tuple[bool, str]:
 
 def build_command(double: bool = False, dim: int = 3) -> list[str]:
     """make for both binaries -- with the GPU backend this machine can build (Metal on a Mac; elsewhere
-    CPU-only), as scripts/install.sh does; double=True builds the double-precision pair
-    (DTFE-double, PS-DTFE-double) instead, same backend."""
-    cmd = ["make", "DTFE", "PS-DTFE", f"-j{os.cpu_count() or 4}"]
+    CPU-only), as scripts/install.sh does, plus ./lamina (voids, stacks, coarse copies, image planes; CPU only);
+    double=True builds the double-precision pair (DTFE-double, PS-DTFE-double) instead, same backend."""
+    cmd = ["make", "DTFE", "PS-DTFE"] + (["lamina"] if not double and dim == 3 else []) + [f"-j{os.cpu_count() or 4}"]
     gpu = rs.gpu_compiler() if dim == 3 else ""
     if gpu:
         cmd.append(gpu)
@@ -365,6 +372,8 @@ class SetupDialog(QDialog):
         for name in BINARIES:
             ok, text = binary_status(name)
             lines.append(("✔ " if ok else "✖ ") + text)
+        ok, text = lamina_status()
+        lines.append(("✔ " if ok else "✖ ") + text)
         for name in DOUBLE_BINARIES + TWO_D_BINARIES:
             ok, text = binary_status(name)
             lines.append(("✔ " if ok else "○ ") + text)
@@ -373,7 +382,7 @@ class SetupDialog(QDialog):
         lines.append(("✔ wget found" if shutil.which("wget") else "⚠ wget not found (only needed for TNG downloads: "
                                                                  "brew install wget)"))
         self.prog_info.setText("\n".join(lines))
-        both = all(binary_status(n)[0] for n in BINARIES)
+        both = all(binary_status(n)[0] for n in BINARIES) and lamina_status()[0]
         self.build_btn.setText("Rebuild the programs" if both else "Build the programs")
         if all(binary_status(n)[0] for n in DOUBLE_BINARIES) and not self.build_double.isChecked():
             self.build_double.setChecked(True)      # a pair that exists is kept up to date

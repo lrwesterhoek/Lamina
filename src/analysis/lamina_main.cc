@@ -1,6 +1,8 @@
 // lamina: the analysis program. Subcommands:
 //   voids   the void catalogue of one output (density minima, radii, ellipsoids) and the extrema of its other fields,
 //           written next to its grids; --json prints what the launcher's Explore map draws.
+//   stack, columns, coarse, plane, meanfield, compare, merge, ics: the tools of tools.h, one file each (tool_*.cc).
+//   profiles, environment, population, convergence, fate: what the void analysis measures (void_stats.h, theory.h), as tables.
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -9,6 +11,7 @@
 #include <string>
 #include <unistd.h>
 
+#include <boost/json.hpp>
 #include <boost/program_options.hpp>
 #include <omp.h>
 
@@ -17,6 +20,9 @@
 #include "grid_input.h"
 #include "numpy_ops.h"
 #include "spectral.h"
+#include "cli.h"
+#include "tools.h"
+#include "void_source.h"
 #include "voids.h"
 
 namespace fs = std::filesystem;
@@ -25,36 +31,7 @@ using namespace lamina;
 
 namespace {
 
-constexpr double kProductionCells = 10.0;    // the production smoothing: 10 cells of a 512^3 grid of the box
-constexpr double kProductionGrid = 512.0;
-constexpr double kCoarseMinSigma = 4.0;      // a block average keeps the smoothing over at least this many cells
-// the build's peak per cell: contrast, transform, work copy, potential; the transform and work copy in double (the
-// default rules) or float32 (--python). Measured at 512^3: 28.6 and 16.5 on macOS, 24.3 and 16.3 on Linux
-constexpr double kBytesPerCell = 29.0, kBytesPerCellPython = 17.0;
-constexpr double kHeadroom = 4e9;
-
 void say(const std::string& s) { std::cerr << s << std::endl; }
-
-std::string gfmt(double v, int digits = 6) {
-    char b[48];
-    std::snprintf(b, sizeof b, "%.*g", digits, v);
-    return b;
-}
-
-// sigma in cells of a grid of 'cell_mpc' for a smoothing of sigma_mpc (pipeline.set_smoothing: rounded to 1e-9).
-double sigma_cells_for(double sigma_mpc, double cell_mpc) { return py_round(sigma_mpc / cell_mpc, 9); }
-
-bool writable_dir(const fs::path& d) { return access(d.c_str(), W_OK) == 0; }
-
-fs::path cache_root() {
-    if (const char* e = std::getenv("LAMINA_CACHE_DIR")) return e;
-#ifdef __APPLE__
-    if (const char* h = std::getenv("HOME")) return fs::path(h) / "Library" / "Caches" / "lamina";
-#endif
-    if (const char* x = std::getenv("XDG_CACHE_HOME")) return fs::path(x) / "lamina";
-    if (const char* h = std::getenv("HOME")) return fs::path(h) / ".cache" / "lamina";
-    return fs::temp_directory_path() / "lamina";
-}
 
 int run_voids(int argc, char** argv) {
     std::string path, out, cache_dir, estimator;
@@ -62,6 +39,8 @@ int run_voids(int argc, char** argv) {
     int coarsen = 0, footprint = 0, threads = 0, dim = 0;
     std::vector<double> region;
     bool json = false, force = false, python = false, no_raw = false, no_extrema = false, periodic = false, open = false;
+    bool status = false;
+    std::string gate = "ellipsoid";
     po::options_description opts("lamina voids <output> [options]\n\n"
                                  "The void catalogue of one output: the minima of its smoothed density contrast, their "
                                  "Hessian, radii and ellipsoids, and the extrema of its other fields. <output> is a grid "
@@ -85,9 +64,13 @@ int run_voids(int argc, char** argv) {
         ("cache-dir", po::value(&cache_dir), "where catalogues go when the grids' folder is not writable")
         ("json", po::bool_switch(&json), "print the catalogue as one line of JSON for the launcher's Explore map")
         ("force", po::bool_switch(&force), "build again even when the file matches")
+        ("status", po::bool_switch(&status), "build nothing: print one line of JSON, the catalogue's state ('cached', "
+                                             "'stale': a file built from another grid or with other settings, "
+                                             "'absent', 'error'), why, and its file (the launcher's Runs tab)")
         ("python", po::bool_switch(&python), "the Python pipeline's rules: ellipsoid size 2/sqrt(eigenvalue), overdense "
                                              "minima kept, ridge = largest shell mean, Hessian in float32 (rebuilds its "
                                              "catalogues)")
+        ("gate", po::value(&gate), "the resolution gate: ellipsoid (default) or none, without its largest-semi-axis clause (the ungated voids; file tag _gatenone)")
         ("no-raw", po::bool_switch(&no_raw), "skip the raw-density delta08 radii (the slowest part)")
         ("no-extrema", po::bool_switch(&no_extrema), "skip the other fields' extrema")
         ("threads", po::value(&threads), "threads (default: all cores)");
@@ -99,7 +82,7 @@ int run_voids(int argc, char** argv) {
     all.add(opts).add(hidden);
     po::variables_map vm;
     try {
-        po::store(po::command_line_parser(argc, argv).options(all).positional(pos).run(), vm);
+        po::store(po::command_line_parser(argc, argv).options(all).positional(pos).style(kCliStyle).run(), vm);
         po::notify(vm);
     } catch (const std::exception& e) {
         say(std::string("lamina voids: ") + e.what());
@@ -120,6 +103,10 @@ int run_voids(int argc, char** argv) {
     if (threads > 0) omp_set_num_threads(threads);
     fftw_threads(omp_get_max_threads());
 
+    auto state_line = [](const std::string& state, const std::string& why, const std::string& file) {
+        boost::json::object o{{"state", state}, {"why", why}, {"file", file}};
+        std::cout << boost::json::serialize(o) << std::endl;
+    };
     InputOverrides ov;
     if (box_mpc > 0) ov.box_mpc = box_mpc;
     if (!region.empty()) ov.region = region;
@@ -129,121 +116,43 @@ int run_voids(int argc, char** argv) {
     ov.estimator = estimator;
     try {
         const OutputInput in = find_output(path, ov);
-        const double cell = in.frame.cell_mpc;
-        // the smoothing in Mpc (in cells when no box is known)
-        const bool production = !(smooth_mpc > 0) && !(smooth_cells > 0);
-        const double sigma_mpc = smooth_cells > 0 ? smooth_cells * cell
-                               : smooth_mpc > 0 ? smooth_mpc
-                               : kProductionCells * (in.full_box_mpc / kProductionGrid);
-        // the block size: given, else the smallest that fits in memory with the smoothing still over 4 cells
-        const double avail = memory_gb > 0 ? memory_gb * 1e9 : available_memory_bytes();
-        const double bytes_per_cell = python ? kBytesPerCellPython : kBytesPerCell;
-        auto cells_of = [&](int k) { double c = 1; for (int a = 0; a < in.dim; a++) c *= double(in.n / k); return c; };
-        auto sigma_at = [&](int k) { return smooth_cells > 0 ? smooth_cells / k : sigma_cells_for(sigma_mpc, cell * k); };
-        int k = coarsen;
-        if (k <= 0) {
-            k = 0;
-            for (int c : {1, 2, 4, 8}) {
-                if (c > 1 && (in.n % c || sigma_at(c) < kCoarseMinSigma)) break;
-                if (avail <= 0 || bytes_per_cell * cells_of(c) <= avail - kHeadroom) {
-                    k = c;
-                    break;
-                }
+        CatalogueOptions o;
+        o.smooth_mpc = smooth_mpc;
+        o.smooth_cells = smooth_cells;
+        o.memory_gb = memory_gb;
+        o.coarsen = coarsen;
+        o.footprint = footprint;
+        o.python = python;
+        o.no_raw = no_raw;
+        o.no_extrema = no_extrema;
+        o.force = force;
+        o.out = out;
+        o.cache_dir = cache_dir;
+        o.gate = gate;
+        o.status_only = status;
+        CatalogueResult r;
+        try {
+            r = catalogue_for(in, o, "lamina voids", status ? std::function<void(const std::string&)>([](const std::string&) {}) : std::function<void(const std::string&)>(say));
+        } catch (const CatalogueRefused& e) {
+            if (status) {
+                state_line("error", e.what(), "");
+                return 0;
             }
-            if (!k) {
-                say("lamina voids: no catalogue for " + in.root + ": building it at " + std::to_string(in.n) +
-                    " cells needs about " + gfmt(bytes_per_cell * cells_of(1) / 1e9, 3) + " GB with " +
-                    gfmt(avail / 1e9, 3) + " GB free, and averaging blocks would leave the smoothing under " +
-                    gfmt(kCoarseMinSigma, 2) + " cells; give --coarsen or --memory-gb");
-                return 1;
-            }
-        }
-        if (in.n % k) {
-            say("lamina voids: the grid's " + std::to_string(in.n) + " cells do not divide into blocks of " + std::to_string(k));
+            say(std::string("lamina voids: ") + e.what());
             return 1;
         }
-        Frame fr = in.frame;
-        fr.n = in.n / k;
-        fr.cell_mpc = cell * k;
-        VoidSettings s = python ? python_settings() : VoidSettings{};
-        s.sigma_cells = sigma_at(k);
-        s.footprint = footprint > 0 ? footprint : (smooth_cells > 0 ? 11 : footprint_for(s.sigma_cells));
-        s.raw = !no_raw;
-        // the catalogue's file: next to the grids, tagged by a non-production smoothing and a block average
-        std::string tag;
-        if (!production) tag += "_s" + gfmt(smooth_cells > 0 ? smooth_cells * cell : smooth_mpc) + "Mpc";
-        if (k > 1) tag += "_avg" + std::to_string(k);
-        if (python) tag += "_py";
-        // given --cache-dir (the launcher's), it is written there and one next to the grids is only read: nothing is
-        // written beside the data
-        fs::path file = out, near_only;
-        if (file.empty()) {
-            const fs::path near = in.kind == "stack" ? fs::path(in.root) / ("voids" + tag + ".h5")
-                                                     : fs::path(in.root + ".voids" + tag + ".h5");
-            if (cache_dir.empty() && writable_dir(near.parent_path())) file = near;
-            else {
-                const fs::path dir = cache_dir.empty() ? cache_root() / "voids" : fs::path(cache_dir);
-                fs::create_directories(dir);
-                const size_t h = std::hash<std::string>{}(in.root);
-                char hx[20];
-                std::snprintf(hx, sizeof hx, "%016zx", h);
-                file = dir / (fs::path(in.root).filename().string() + "_" + hx + tag + ".h5");
-                if (fs::is_regular_file(near)) near_only = near;
-            }
+        if (status) {
+            state_line(r.cached ? "cached" : r.why == "no catalogue yet" ? "absent" : "stale", r.cached ? "" : r.why,
+                       r.file);
+            return 0;
         }
-        CatalogueSource want;
-        want.grid_path = in.density_path;
-        want.stamp = in.stamp;
-        want.coarsen = k;
-        want.sim = in.sim;
-        want.snap = in.snap;
-        want.method = in.method;
-        want.prefix = in.prefix;
-        VoidCatalogue cat;
-        CatalogueSource got;
-        std::vector<Extrema> extrema;
-        std::string why;
-        bool reuse = !force && read_catalogue(file.string(), s, want, cat, got, extrema, why);
-        if (!reuse && !force && !near_only.empty()) {   // one beside the data that matches (a run's own build)
-            std::string why_near;
-            if (read_catalogue(near_only.string(), s, want, cat, got, extrema, why_near)) {
-                file = near_only;
-                reuse = true;
-            }
-        }
-        if (reuse) {
-            say("lamina voids: " + file.string() + " (cached)");
-        } else {
-            say("lamina voids: " + in.root + ": " + std::to_string(fr.n) + "^" + std::to_string(in.dim) + " cells" +
-                (k > 1 ? " (blocks of " + std::to_string(k) + " averaged)" : "") + ", sigma " + gfmt(s.sigma_cells) +
-                " cells = " + gfmt(s.sigma_cells * fr.cell_mpc, 4) + " Mpc, footprint " + std::to_string(s.footprint) +
-                (fr.periodic ? "" : ", a region with edges") + (why == "no catalogue yet" || why.empty() ? "" : " (the file there was " + why + ")"));
-            Grid<float> rho = read_density(in, k);
-            Extrema pm;
-            cat = build_void_catalogue(rho, fr, s, [&] { return read_density(in, k); },
-                                       no_extrema || !fr.periodic || in.dim != 3 ? nullptr : &pm);
-            rho.release();
-            extrema.clear();
-            if (!pm.coords.empty()) extrema.push_back(std::move(pm));
-            if (!no_extrema) {
-                Grid<float> div = read_field(in, "divergence", k);
-                if (div.size()) extrema.push_back(smoothed_maxima(div, fr, s.sigma_cells, s.footprint, "velocity_divergence", 0.0f));
-                div.release();
-                Grid<float> st = read_field(in, "streams", k);
-                if (st.size()) extrema.push_back(single_stream_regions(st, nullptr, fr, s.footprint, 2.0));
-            }
-            write_catalogue(file.string(), cat, want, extrema);
-            size_t resolved = 0;
-            for (auto w : cat.well_resolved) resolved += w;
-            std::string ex;
-            for (const auto& x : extrema) ex += ", " + std::to_string(x.coords.size()) + " " + x.field + " " + x.kind;
-            say("lamina voids: " + std::to_string(cat.size()) + " minima, " + std::to_string(resolved) + " resolved" + ex +
-                " -> " + file.string());
-            got = want;
-        }
-        if (json) std::cout << outlines_json(cat, got, extrema, production ? 0.0 : sigma_mpc) << "\n";
+        if (json) std::cout << outlines_json(r.cat, r.src, r.extrema, r.production ? 0.0 : r.sigma_mpc) << "\n";
         return 0;
     } catch (const std::exception& e) {
+        if (status) {
+            state_line("error", e.what(), "");
+            return 0;
+        }
         say(std::string("lamina voids: no catalogue for ") + path + ": " + e.what());
         return 1;
     }
@@ -252,13 +161,76 @@ int run_voids(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
-    const std::string usage = "usage: lamina <command> [options]\n\ncommands:\n  voids   the void catalogue and field extrema of an output\n\n'lamina <command> --help' describes one.";
+    const std::string usage =
+        "usage: lamina <command> [options]\n\ncommands:\n"
+        "  voids      the void catalogue and field extrema of an output\n"
+        "  export     an output's void catalogue as CSV and HDF5, with units and the settings it was built with\n"
+        "  stack      a whole-box stack of slices, point-evaluated or exact (resumable)\n"
+        "  columns    a stack's column copies, for fast planes across the slices\n"
+        "  coarse     coarse copies of an output's grids (512^3 and 256^3), for the 3D view and previews\n"
+        "  plane      an image plane's sample points (PS-DTFE --sample-points)\n"
+        "  meanfield  the mean-field divergence and shear of an output's velocity\n"
+        "  compare    compare two grid sets of one snapshot (an A/B of two deposits)\n"
+        "  merge      combine a TNG snapshot's chunks into one file (and the group catalogues)\n"
+        "  ics        h-free initial conditions (positions in Mpc) from a TNG IC file\n"
+        "  profiles   void-centred stacked profiles (density, radial velocity, single-stream fraction) and their fits\n"
+        "  environment  void-in-void versus void-in-cloud, by every criterion the grids allow\n"
+        "  population   void counts, shapes and abundance, and the size function against linear theory\n"
+        "  convergence  the voids against a coarser grid of the same output, or another estimator's, void by void\n"
+        "  fate       what becomes of every void between snapshots, by its member particles (survive, merge, split, ...)\n"
+        "  fields     the smoothed contrast's critical points, Hessian eigenvalues and potential, for the field figures\n"
+        "  critical   one field's minima, saddles and maxima, ranked by persistence (Explore's critical points)\n"
+        "  correlation  the voids' marked shape and orientation correlations with separation, with their random bands\n"
+        "  phi-voids    how the potential's maxima sit among the voids: match fraction, separations, stacked profile\n"
+        "  veldiv     the velocity divergence against the density contrast: slopes, linear theory, planes\n"
+        "  spectrum   the density power spectrum P(k) against linear theory, with its Gaussian error bands\n"
+        "  webstreams stream multiplicity and caustic class by T-web / V-web class\n"
+        "  shear      the velocity shear's magnitude and triaxiality on the three middle slices\n"
+        "  slices     the three middle slices of the density, velocity, divergence and shear (plot_DTFE's maps)\n"
+        "  track      the deepest voids followed back in time: size, shape and alignment at every output\n"
+        "  halos      subhalos followed back along their merger-tree branch: size, shape, spin, mergers, environment\n"
+        "  void-halos halos in and around the voids: number profiles, bias, census, mass function\n"
+        "  run        the batch drivers (run_ps_dtfe.sh, run_dtfe.sh, run_ps_pipeline.sh): runs or plans a batch as they do\n"
+        "  runs       earlier runs read back from their run logs: settings, outputs, failed or killed attempts\n"
+        "  job        a launcher job worked out from its settings: checks, commands, steps (so far: grids)\n"
+        "  explore    the Explore tab's data side: the runs with grids and what their grids are\n\n"
+        "'lamina <command> --help' describes one.";
     if (argc < 2) {
         std::cerr << usage << std::endl;
         return 2;
     }
     const std::string cmd = argv[1];
     if (cmd == "voids") return run_voids(argc - 1, argv + 1);
+    if (cmd == "coarse") return run_coarse(argc - 1, argv + 1);
+    if (cmd == "columns") return run_columns(argc - 1, argv + 1);
+    if (cmd == "plane") return run_plane(argc - 1, argv + 1);
+    if (cmd == "merge") return run_merge(argc - 1, argv + 1);
+    if (cmd == "ics") return run_ics(argc - 1, argv + 1);
+    if (cmd == "meanfield") return run_meanfield(argc - 1, argv + 1);
+    if (cmd == "compare") return run_compare(argc - 1, argv + 1);
+    if (cmd == "stack") return run_stack(argc - 1, argv + 1);
+    if (cmd == "profiles") return run_profiles(argc - 1, argv + 1);
+    if (cmd == "environment") return run_environment(argc - 1, argv + 1);
+    if (cmd == "population") return run_population(argc - 1, argv + 1);
+    if (cmd == "convergence") return run_convergence(argc - 1, argv + 1);
+    if (cmd == "fate") return run_fate(argc - 1, argv + 1);
+    if (cmd == "fields") return run_fields(argc - 1, argv + 1);
+    if (cmd == "critical") return run_critical(argc - 1, argv + 1);
+    if (cmd == "correlation") return run_correlation(argc - 1, argv + 1);
+    if (cmd == "phi-voids") return run_phi_voids(argc - 1, argv + 1);
+    if (cmd == "veldiv") return run_veldiv(argc - 1, argv + 1);
+    if (cmd == "spectrum") return run_spectrum(argc - 1, argv + 1);
+    if (cmd == "webstreams") return run_webstreams(argc - 1, argv + 1);
+    if (cmd == "shear") return run_shear(argc - 1, argv + 1);
+    if (cmd == "slices") return run_slices(argc - 1, argv + 1);
+    if (cmd == "track") return run_track(argc - 1, argv + 1);
+    if (cmd == "halos") return run_halos(argc - 1, argv + 1);
+    if (cmd == "void-halos") return run_void_halos(argc - 1, argv + 1);
+    if (cmd == "export") return run_export(argc - 1, argv + 1);
+    if (cmd == "run") return run_run(argc - 1, argv + 1);
+    if (cmd == "runs") return run_runs(argc - 1, argv + 1);
+    if (cmd == "job") return run_job(argc - 1, argv + 1);
+    if (cmd == "explore") return run_explore(argc - 1, argv + 1);
     if (cmd == "-h" || cmd == "--help" || cmd == "help") {
         std::cout << usage << std::endl;
         return 0;

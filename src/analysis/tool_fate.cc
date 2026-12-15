@@ -1,0 +1,1098 @@
+// lamina fate: what becomes of every distinct resolved void between consecutive snapshots, by its member particles
+// (dtfelib/lagrangian.py and plot_void_fate.py's census). The particles within a void's membership sphere are found
+// again by ParticleID in the next snapshot's descendant pool (its followed voids, then every other minimum with a
+// usable radius); the shared fractions give each void a class: survive, merge, split, vanish or unresolved (lives on
+// in an unfollowed minimum). The links stream the later snapshot's particles once and never hold its pool's members.
+// Results equal lagrangian.py's: the membership test is cKDTree's (periodic box 1 + 1e-12, squared distances summed
+// in axis order, <= r^2), the exclusive members' nearest centre is numpy's (einsum order, float32 ranks, lower sphere
+// on a tie), the link counts and classes are the same arithmetic.
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <filesystem>
+#include <functional>
+#include <iostream>
+#include <limits>
+#include <numeric>
+#include <string>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include <omp.h>
+
+#include "cli.h"
+#include "grid_input.h"
+#include "h5util.h"
+#include "table_io.h"
+#include "tools.h"
+#include "util.h"
+#include "void_source.h"
+#include "void_stats.h"
+
+namespace lamina {
+
+namespace {
+
+namespace po = boost::program_options;
+namespace fs = std::filesystem;
+
+// a TNG snapshot name ('050') as a number; -1 when it is none
+int64_t snap_number(const std::string& s) {
+    if (s.empty() || !std::all_of(s.begin(), s.end(), [](char c) { return c >= '0' && c <= '9'; })) return -1;
+    return std::stoll(s);
+}
+
+void say(const std::string& s) { std::cerr << s << std::endl; }
+
+std::string gfmt(double v, int digits = 6) {
+    char b[64];
+    std::snprintf(b, sizeof b, "%.*g", digits, v);
+    return b;
+}
+
+constexpr double kSurviveFrac = 0.5;      // the shared fraction that makes a descendant THE descendant
+constexpr double kSplitFrac = 0.25;       // the fraction each of >= 2 descendants needs for a split
+constexpr double kFateMaxSigma = 15.0;    // membership spheres capped at this many smoothing lengths
+constexpr int64_t kDenseMax = 50'000'000; // link counts in a dense table up to this many (progenitor, descendant) cells
+constexpr int64_t kThreadDenseMax = 1'000'000;   // ... one per thread up to this many
+const std::vector<std::string> kClasses{"survive", "merge", "split", "vanish", "unresolved"};
+enum : int8_t { kSurvive = 0, kMerge = 1, kSplit = 2, kVanish = 3, kUnresolved = 4 };
+const char* kLinkFormat = "lamina-fate-link-1";
+constexpr double kPi = 3.141592653589793;   // np.pi
+
+// cKDTree(boxsize = 1 + 1e-12)'s periodic box: lagrangian.py builds its trees so, as a position of exactly 1.0 (np.mod
+// of a tiny negative fraction) would be refused by a box of 1
+const double kFullBox = 1.0 + 1e-12;
+const double kHalfBox = 0.5 * kFullBox;
+
+// np.mod(x, 1.0) (npy_divmod's remainder)
+inline double np_mod1(double x) {
+    double m = std::fmod(x, 1.0);
+    if (m != 0.0) {
+        if (m < 0.0) m += 1.0;
+    } else {
+        m = 0.0;
+    }
+    return m;
+}
+
+// ckdtree's BoxDist1D::point_point: the difference wrapped into the box, its size
+inline double box_dist(double x) {
+    if (x < -kHalfBox) x = kFullBox + x;
+    else if (x > kHalfBox) x = x - kFullBox;
+    return std::fabs(x);
+}
+
+// ------------------------------------------------------------------ the particles of a combined snapshot
+struct ParticleFile {
+    std::string path;
+    double box = 0;
+    int64_t n = 0;
+    h5::Id file, pos, ids;
+
+    explicit ParticleFile(const std::string& p) : path(p) {
+        file = h5::open_file(p);
+        const h5::Id hdr = h5::open_group(file, "Header");
+        box = h5::attr_doubles(hdr, "BoxSize").at(0);
+        pos = h5::open_dataset(file, "PartType1/Coordinates");
+        ids = h5::open_dataset(file, "PartType1/ParticleIDs");
+        const h5::Shape sp = h5::shape_of(pos), si = h5::shape_of(ids);
+        n = int64_t(si.rows());
+        if (sp.dims.size() != 2 || sp.dims[1] != 3 || int64_t(sp.rows()) != n)
+            throw std::runtime_error(p + ": PartType1/Coordinates is not (" + std::to_string(n) + ", 3)");
+        if (!(box > 0)) throw std::runtime_error(p + ": Header BoxSize is not positive");
+    }
+    // particles lo .. lo + cnt: ids, and their positions as fractions of the box (np.mod 1) in frac (cnt x 3)
+    void read(int64_t lo, int64_t cnt, std::vector<uint64_t>& id, std::vector<double>& frac) const {
+        id.resize(size_t(cnt));
+        frac.resize(size_t(cnt) * 3);
+        h5::read_rows(ids, hsize_t(lo), hsize_t(cnt), H5T_NATIVE_UINT64, id.data());
+        h5::read_rows(pos, hsize_t(lo), hsize_t(cnt), H5T_NATIVE_DOUBLE, frac.data());
+        for (double& v : frac) v = np_mod1(v / box);
+    }
+};
+
+// ------------------------------------------------------------------ spheres and their cell lists
+struct Spheres {
+    std::vector<std::array<double, 3>> c;   // centres, fractional
+    std::vector<double> r;                  // membership radii, fractional
+    size_t size() const { return r.size(); }
+};
+
+// Which spheres can reach each of G^3 cells (the sphere, a hair wider than the box's wrap needs, meets the cell),
+// each cell's list in sphere order. G: cells about half the median radius wide, coarser while the lists would exceed
+// 64M entries.
+struct SphereCells {
+    int64_t G = 1;
+    std::vector<int64_t> start;
+    std::vector<int32_t> list;
+
+    static constexpr double kMargin = 1e-9;
+
+    // the cells along one axis a sphere at c of radius r can meet, with the distance from c to each (0 inside)
+    static void axis(double c, double r, int64_t G, std::vector<int64_t>& cell, std::vector<double>& dist) {
+        cell.clear();
+        dist.clear();
+        const int64_t lo = int64_t(std::floor((c - r - kMargin) * double(G)));
+        const int64_t hi = int64_t(std::floor((c + r + kMargin) * double(G)));
+        const bool all = hi - lo + 1 >= G;
+        const int64_t a = all ? 0 : lo, b = all ? G - 1 : hi;
+        for (int64_t j = a; j <= b; j++) {
+            const int64_t w = ((j % G) + G) % G;
+            // periodic distance from c to the cell's interval [w, w + 1) / G
+            double d = std::fabs((double(w) + 0.5) / double(G) - c);
+            d = std::min(d, 1.0 - d);
+            cell.push_back(w);
+            dist.push_back(std::max(0.0, d - 0.5 / double(G)));
+        }
+    }
+
+    int64_t entries(const Spheres& s, int64_t g) const {
+        int64_t tot = 0;
+        for (size_t v = 0; v < s.size(); v++) {
+            if (!(s.r[v] > 0)) continue;
+            int64_t n = 1;
+            for (int a = 0; a < 3; a++) {
+                const int64_t lo = int64_t(std::floor((s.c[v][size_t(a)] - s.r[v] - kMargin) * double(g)));
+                const int64_t hi = int64_t(std::floor((s.c[v][size_t(a)] + s.r[v] + kMargin) * double(g)));
+                n *= std::min(g, hi - lo + 1);
+            }
+            tot += n;
+        }
+        return tot;
+    }
+
+    explicit SphereCells(const Spheres& s) {
+        std::vector<double> rs;
+        for (double r : s.r)
+            if (r > 0) rs.push_back(r);
+        if (!rs.empty()) {
+            std::nth_element(rs.begin(), rs.begin() + rs.size() / 2, rs.end());
+            const double med = rs[rs.size() / 2];
+            G = std::clamp<int64_t>(int64_t(std::floor(2.0 / med)), 1, 128);
+            while (G > 4 && entries(s, G) > 64'000'000) G /= 2;
+        }
+        std::vector<int64_t> count(size_t(G * G * G) + 1, 0);
+        std::vector<int64_t> cx, cy, cz;
+        std::vector<double> dx, dy, dz;
+        std::vector<int64_t> fill;
+        for (int pass = 0; pass < 2; pass++) {
+            if (pass == 1) {
+                start.assign(count.size(), 0);
+                for (size_t i = 0; i + 1 < count.size(); i++) start[i + 1] = start[i] + count[i];
+                list.assign(size_t(start.back()), 0);
+                fill.assign(start.begin(), start.end() - 1);
+            }
+            for (size_t v = 0; v < s.size(); v++) {
+                const double r = s.r[v];
+                if (!(r > 0)) continue;
+                axis(s.c[v][0], r, G, cx, dx);
+                axis(s.c[v][1], r, G, cy, dy);
+                axis(s.c[v][2], r, G, cz, dz);
+                const double reach = (r + kMargin) * (r + kMargin);
+                for (size_t i = 0; i < cx.size(); i++)
+                    for (size_t j = 0; j < cy.size(); j++) {
+                        const double dxy = dx[i] * dx[i] + dy[j] * dy[j];
+                        if (dxy > reach) continue;
+                        for (size_t k = 0; k < cz.size(); k++) {
+                            if (dxy + dz[k] * dz[k] > reach) continue;
+                            const size_t cell = size_t((cx[i] * G + cy[j]) * G + cz[k]);
+                            if (pass == 0) count[cell]++;
+                            else list[size_t(fill[cell]++)] = int32_t(v);
+                        }
+                    }
+            }
+        }
+    }
+    size_t cell_of(const double* t) const {
+        int64_t ix[3];
+        for (int a = 0; a < 3; a++) ix[a] = std::min<int64_t>(G - 1, std::max<int64_t>(0, int64_t(t[a] * double(G))));
+        return size_t((ix[0] * G + ix[1]) * G + ix[2]);
+    }
+};
+
+// One chunk's member pairs: chunk particle index and sphere, in particle order (then sphere order).
+struct ChunkPairs {
+    std::vector<int64_t> idx;
+    std::vector<int32_t> v;
+};
+
+// lagrangian._pairs_of_chunk: the members (within the radius, periodic) of every sphere among the chunk's particles;
+// exclusive: each particle to the sphere whose centre is nearest in units of its radius, spheres from n_s on ranked
+// behind every one before (a pool's unfollowed minima behind its followed voids), one pair per ID.
+ChunkPairs chunk_pairs(const std::vector<uint64_t>& ids, const std::vector<double>& frac, const Spheres& s,
+                       const SphereCells& sc, bool exclusive, int64_t n_s) {
+    const int64_t m = int64_t(ids.size());
+    const int nt = omp_get_max_threads();
+    std::vector<ChunkPairs> part(static_cast<size_t>(nt));
+    std::vector<float> best_q;
+    std::vector<int32_t> best_v;
+    if (exclusive) {
+        best_q.assign(size_t(m), std::numeric_limits<float>::infinity());
+        best_v.assign(size_t(m), -1);
+    }
+#pragma omp parallel
+    {
+        ChunkPairs& mine = part[size_t(omp_get_thread_num())];
+#pragma omp for schedule(static)
+        for (int64_t p = 0; p < m; p++) {
+            const double* f = &frac[size_t(p) * 3];
+            double t[3];
+            for (int a = 0; a < 3; a++) t[a] = np_mod1(f[a]);    // the tree's own np.mod of the fractions
+            const size_t cell = sc.cell_of(t);
+            for (int64_t q = sc.start[cell]; q < sc.start[cell + 1]; q++) {
+                const int32_t v = sc.list[size_t(q)];
+                const double r = s.r[size_t(v)];
+                double d2 = 0.0;
+                for (int a = 0; a < 3; a++) {
+                    const double r1 = box_dist(t[a] - s.c[size_t(v)][size_t(a)]);
+                    d2 += r1 * r1;
+                }
+                if (!(d2 <= r * r)) continue;
+                if (exclusive) {
+                    double d[3];
+                    for (int a = 0; a < 3; a++) {
+                        d[a] = f[a] - s.c[size_t(v)][size_t(a)];
+                        d[a] -= std::nearbyint(d[a]);
+                    }
+                    const double dot = (d[0] * d[0] + d[2] * d[2]) + d[1] * d[1];   // numpy einsum's order
+                    const float qv = float(std::sqrt(dot) / r + (v >= n_s ? 2.0 : 0.0));
+                    if (qv < best_q[size_t(p)]) {
+                        best_q[size_t(p)] = qv;
+                        best_v[size_t(p)] = v;
+                    }
+                } else {
+                    mine.idx.push_back(p);
+                    mine.v.push_back(v);
+                }
+            }
+        }
+    }
+    ChunkPairs out;
+    if (!exclusive) {
+        size_t tot = 0;
+        for (const auto& x : part) tot += x.idx.size();
+        out.idx.reserve(tot);
+        out.v.reserve(tot);
+        for (auto& x : part) {
+            out.idx.insert(out.idx.end(), x.idx.begin(), x.idx.end());
+            out.v.insert(out.v.end(), x.v.begin(), x.v.end());
+            std::vector<int64_t>().swap(x.idx);
+            std::vector<int32_t>().swap(x.v);
+        }
+        return out;
+    }
+    std::vector<int64_t> has;
+    for (int64_t p = 0; p < m; p++)
+        if (best_v[size_t(p)] >= 0) has.push_back(p);
+    // one pair per ID: an ID held by two particles of the chunk (a hand-made input) keeps the nearest sphere over both
+    std::vector<uint64_t> sid(has.size());
+    for (size_t i = 0; i < has.size(); i++) sid[i] = ids[size_t(has[i])];
+    std::sort(sid.begin(), sid.end());
+    if (std::adjacent_find(sid.begin(), sid.end()) != sid.end()) {
+        std::stable_sort(has.begin(), has.end(), [&](int64_t a, int64_t b) {
+            const uint64_t ia = ids[size_t(a)], ib = ids[size_t(b)];
+            if (ia != ib) return ia < ib;
+            if (best_q[size_t(a)] != best_q[size_t(b)]) return best_q[size_t(a)] < best_q[size_t(b)];
+            return best_v[size_t(a)] < best_v[size_t(b)];
+        });
+        std::vector<int64_t> keep;
+        for (size_t i = 0; i < has.size(); i++)
+            if (i == 0 || ids[size_t(has[i])] != ids[size_t(has[i - 1])]) keep.push_back(has[i]);
+        has.swap(keep);
+        std::sort(has.begin(), has.end());
+    }
+    out.idx = has;
+    out.v.resize(has.size());
+    for (size_t i = 0; i < has.size(); i++) out.v[i] = best_v[size_t(has[i])];
+    return out;
+}
+
+// ------------------------------------------------------------------ member sets and links
+// The member particles of k voids: (id, void) pairs sorted by id, then void; the member count per void; the particles
+// read (lagrangian.MemberSet).
+struct MemberSet {
+    std::vector<uint64_t> ids;
+    std::vector<int32_t> voids;
+    std::vector<int64_t> n_members;
+    int64_t n_particles = 0;
+    bool ready = false;
+};
+
+// Collects (id, void) pairs and sorts them: one packed key while every id fits 32 bits, else pairs.
+struct PairCollector {
+    std::vector<uint64_t> keys;
+    std::vector<std::pair<uint64_t, int32_t>> wide;
+    bool packed = true;
+    void add(uint64_t id, int32_t v) {
+        if (packed && id >= (uint64_t(1) << 32)) {
+            for (uint64_t k : keys) wide.emplace_back(k >> 32, int32_t(k & 0xFFFFFFFFu));
+            std::vector<uint64_t>().swap(keys);
+            packed = false;
+        }
+        if (packed) keys.push_back((id << 32) | uint64_t(uint32_t(v)));
+        else wide.emplace_back(id, v);
+    }
+    MemberSet sorted(size_t k, int64_t n_particles) {
+        MemberSet m;
+        m.n_particles = n_particles;
+        m.n_members.assign(k, 0);
+        if (packed) {
+            std::sort(keys.begin(), keys.end());
+            m.ids.resize(keys.size());
+            m.voids.resize(keys.size());
+            for (size_t i = 0; i < keys.size(); i++) {
+                m.ids[i] = keys[i] >> 32;
+                m.voids[i] = int32_t(keys[i] & 0xFFFFFFFFu);
+            }
+            std::vector<uint64_t>().swap(keys);
+        } else {
+            std::sort(wide.begin(), wide.end());
+            for (const auto& [id, v] : wide) {
+                m.ids.push_back(id);
+                m.voids.push_back(v);
+            }
+            std::vector<std::pair<uint64_t, int32_t>>().swap(wide);
+        }
+        for (int32_t v : m.voids) m.n_members[size_t(v)]++;
+        m.ready = true;
+        return m;
+    }
+};
+
+// Shared member counts between k_a progenitors and k_b descendants (sparse, keys prog * k_b + desc ascending).
+struct Link {
+    std::vector<int64_t> prog, desc, count;
+    std::vector<int64_t> n_prog_members, n_desc_members;
+    int64_t n_desc_sample = -1;
+    int64_t n_followed() const {
+        const int64_t k_b = int64_t(n_desc_members.size());
+        return n_desc_sample < 0 ? k_b : std::min(n_desc_sample, k_b);
+    }
+};
+
+// A progenitor set's running counts against the pool: dense (per thread or shared) or sparse.
+struct LinkAcc {
+    int64_t k_a = 0, k_b = 0;
+    bool per_thread = false, dense = false;
+    std::vector<std::vector<int64_t>> td;                       // per thread, dense
+    std::vector<int64_t> shared;                                // dense, atomic adds
+    std::vector<std::unordered_map<int64_t, int64_t>> tm;       // per thread, sparse
+    LinkAcc(int64_t ka, int64_t kb, int nt) : k_a(ka), k_b(kb) {
+        const int64_t cells = ka * kb;
+        if (cells <= kThreadDenseMax) {
+            per_thread = dense = true;
+            td.assign(size_t(nt), std::vector<int64_t>(size_t(cells), 0));
+        } else if (cells <= kDenseMax) {
+            dense = true;
+            shared.assign(size_t(cells), 0);
+        } else {
+            tm.resize(size_t(nt));
+        }
+    }
+    void add(int t, int64_t key) {
+        if (per_thread) td[size_t(t)][size_t(key)]++;
+        else if (dense) {
+#pragma omp atomic
+            shared[size_t(key)]++;
+        } else {
+            tm[size_t(t)][key]++;
+        }
+    }
+    void finish(Link& lk) {
+        std::vector<int64_t> keys, counts;
+        if (dense) {
+            std::vector<int64_t>& d = per_thread ? td[0] : shared;
+            if (per_thread)
+                for (size_t t = 1; t < td.size(); t++)
+                    for (size_t i = 0; i < d.size(); i++) d[i] += td[t][i];
+            for (size_t i = 0; i < d.size(); i++)
+                if (d[i]) {
+                    keys.push_back(int64_t(i));
+                    counts.push_back(d[i]);
+                }
+        } else {
+            std::unordered_map<int64_t, int64_t> all;
+            for (auto& m : tm)
+                for (const auto& [k, c] : m) all[k] += c;
+            std::vector<std::pair<int64_t, int64_t>> kv(all.begin(), all.end());
+            std::sort(kv.begin(), kv.end());
+            for (const auto& [k, c] : kv) {
+                keys.push_back(k);
+                counts.push_back(c);
+            }
+        }
+        lk.prog.resize(keys.size());
+        lk.desc.resize(keys.size());
+        for (size_t i = 0; i < keys.size(); i++) {
+            lk.prog[i] = keys[i] / k_b;
+            lk.desc[i] = keys[i] % k_b;
+        }
+        lk.count = counts;
+    }
+};
+
+// One pass over a snapshot's particles with spheres 's': the members of every sphere (keep_from..: the pairs of
+// spheres below 'keep_below' kept as a member set) and the links of every progenitor set of 'progs' to the spheres
+// (lagrangian.void_members / link_stream).
+struct PassResult {
+    std::vector<Link> links;
+    MemberSet kept;
+    int64_t n_particles = 0, n_pairs = 0;
+};
+
+PassResult particle_pass(const ParticleFile& pf, const Spheres& s, bool exclusive, int64_t n_s,
+                         const std::vector<const MemberSet*>& progs, bool keep, int64_t keep_below, int64_t chunk) {
+    const SphereCells sc(s);
+    const int64_t k = int64_t(s.size());
+    const int nt = omp_get_max_threads();
+    std::vector<LinkAcc> accs;
+    for (const MemberSet* a : progs) accs.emplace_back(int64_t(a->n_members.size()), k, nt);
+    std::vector<int64_t> n_desc(size_t(k), 0);
+    PairCollector kept;
+    PassResult res;
+    std::vector<uint64_t> ids;
+    std::vector<double> frac;
+    for (int64_t lo = 0; lo < pf.n; lo += chunk) {
+        const int64_t cnt = std::min(chunk, pf.n - lo);
+        pf.read(lo, cnt, ids, frac);
+        res.n_particles += cnt;
+        const ChunkPairs cp = chunk_pairs(ids, frac, s, sc, exclusive, n_s);
+        res.n_pairs += int64_t(cp.idx.size());
+        for (int32_t v : cp.v) n_desc[size_t(v)]++;
+        if (keep)
+            for (size_t i = 0; i < cp.idx.size(); i++)
+                if (cp.v[i] < keep_below) kept.add(ids[size_t(cp.idx[i])], cp.v[i]);
+        if (progs.empty() || cp.idx.empty()) continue;
+        // the pairs grouped by particle (they come in particle order): each particle looked up once per set
+        std::vector<int64_t> gstart{0};
+        for (size_t i = 1; i < cp.idx.size(); i++)
+            if (cp.idx[i] != cp.idx[i - 1]) gstart.push_back(int64_t(i));
+        gstart.push_back(int64_t(cp.idx.size()));
+        const int64_t ng = int64_t(gstart.size()) - 1;
+        for (size_t j = 0; j < progs.size(); j++) {
+            const MemberSet& a = *progs[j];
+            LinkAcc& acc = accs[j];
+#pragma omp parallel
+            {
+                const int t = omp_get_thread_num();
+#pragma omp for schedule(dynamic, 4096)
+                for (int64_t g = 0; g < ng; g++) {
+                    const uint64_t id = ids[size_t(cp.idx[size_t(gstart[size_t(g)])])];
+                    const auto r = std::equal_range(a.ids.begin(), a.ids.end(), id);
+                    for (auto it = r.first; it != r.second; ++it) {
+                        const int64_t pa = int64_t(a.voids[size_t(it - a.ids.begin())]);
+                        for (int64_t i = gstart[size_t(g)]; i < gstart[size_t(g) + 1]; i++)
+                            acc.add(t, pa * k + int64_t(cp.v[size_t(i)]));
+                    }
+                }
+            }
+        }
+    }
+    for (size_t j = 0; j < progs.size(); j++) {
+        Link lk;
+        accs[j].finish(lk);
+        lk.n_prog_members = progs[j]->n_members;
+        lk.n_desc_members = n_desc;
+        lk.n_desc_sample = n_s;
+        res.links.push_back(std::move(lk));
+    }
+    if (keep) res.kept = kept.sorted(size_t(std::min(keep_below, k)), res.n_particles);
+    return res;
+}
+
+// ------------------------------------------------------------------ classes
+struct Fate {
+    std::vector<int64_t> cls, desc, n_split, n_main;
+    std::vector<uint8_t> in_sample;
+    std::vector<double> f_desc, f_max, f_second, f_sample;
+};
+
+// lagrangian._top_two over the entries 'use' of the link: per progenitor the descendant with the largest fraction
+// (the lower index on a tie; -1 if none), that fraction and the second largest
+void top_two(const Link& lk, const std::vector<double>& f, const std::vector<uint8_t>& use, int64_t k_a,
+             std::vector<int64_t>& best, std::vector<double>& f_max, std::vector<double>& f_second) {
+    best.assign(size_t(k_a), -1);
+    f_max.assign(size_t(k_a), 0.0);
+    f_second.assign(size_t(k_a), 0.0);
+    std::vector<uint8_t> seen(size_t(k_a), 0), has2(size_t(k_a), 0);
+    for (size_t i = 0; i < f.size(); i++) {
+        if (!use[i]) continue;
+        const size_t p = size_t(lk.prog[i]);
+        if (!seen[p]) {
+            seen[p] = 1;
+            best[p] = lk.desc[i];
+            f_max[p] = f[i];
+        } else if (f[i] > f_max[p]) {
+            f_second[p] = f_max[p];
+            has2[p] = 1;
+            best[p] = lk.desc[i];
+            f_max[p] = f[i];
+        } else if (!has2[p] || f[i] > f_second[p]) {
+            f_second[p] = f[i];
+            has2[p] = 1;
+        }
+    }
+}
+
+// lagrangian.classify
+Fate classify(const Link& lk) {
+    const int64_t k_a = int64_t(lk.n_prog_members.size());
+    const int64_t k_s = lk.n_followed();
+    const size_t ne = lk.count.size();
+    std::vector<double> f(ne, 0.0);
+    for (size_t i = 0; i < ne; i++) {
+        const double nm = double(lk.n_prog_members[size_t(lk.prog[i])]);
+        if (nm > 0) f[i] = double(lk.count[i]) / nm;
+    }
+    std::vector<uint8_t> all(ne, 1), followed(ne, 0);
+    for (size_t i = 0; i < ne; i++) followed[i] = lk.desc[i] < k_s;
+    std::vector<int64_t> best, best_s;
+    std::vector<double> f_max, f_second, f_sample, unused;
+    top_two(lk, f, all, k_a, best, f_max, f_second);
+    top_two(lk, f, followed, k_a, best_s, f_sample, unused);
+    Fate F;
+    F.desc.assign(size_t(k_a), -1);
+    F.f_desc.assign(size_t(k_a), 0.0);
+    F.n_split.assign(size_t(k_a), 0);
+    F.n_main.assign(size_t(k_a), 0);
+    F.in_sample.assign(size_t(k_a), 0);
+    F.cls.assign(size_t(k_a), kVanish);
+    std::vector<int64_t> desc(static_cast<size_t>(k_a));
+    for (int64_t p = 0; p < k_a; p++) {
+        const bool pick_s = f_sample[size_t(p)] >= kSurviveFrac;
+        desc[size_t(p)] = pick_s ? best_s[size_t(p)] : best[size_t(p)];
+        F.f_desc[size_t(p)] = pick_s ? f_sample[size_t(p)] : f_max[size_t(p)];
+    }
+    for (size_t i = 0; i < ne; i++)
+        if (f[i] >= kSplitFrac) F.n_split[size_t(lk.prog[i])]++;
+    std::vector<int64_t> shared(std::max<size_t>(lk.n_desc_members.size(), 1), 0);
+    for (int64_t p = 0; p < k_a; p++)
+        if (F.f_desc[size_t(p)] >= kSurviveFrac) shared[size_t(desc[size_t(p)])]++;
+    for (int64_t p = 0; p < k_a; p++) {
+        const size_t q = size_t(p);
+        const bool main = F.f_desc[q] >= kSurviveFrac;
+        F.n_main[q] = main ? shared[size_t(desc[q])] : 0;
+        F.desc[q] = F.f_desc[q] > 0 ? desc[q] : -1;
+        F.in_sample[q] = F.desc[q] >= 0 && F.desc[q] < k_s;
+        int64_t c = kVanish;
+        if (main) c = kSurvive;
+        if (main && F.n_main[q] >= 2) c = kMerge;
+        if (!main && F.n_split[q] >= 2) c = kSplit;
+        if (main && !F.in_sample[q]) c = kUnresolved;
+        F.cls[q] = c;
+    }
+    F.f_max = f_max;
+    F.f_second = f_second;
+    F.f_sample = f_sample;
+    return F;
+}
+
+// lagrangian.chain_survival over fates[from..]: whether each progenitor of the first still has a followed main
+// descendant (survive or merge) after every interval
+std::vector<uint8_t> chain_survival(const std::vector<Fate>& fates, size_t from) {
+    const size_t k = fates[from].cls.size();
+    std::vector<uint8_t> alive(k, 1);
+    std::vector<int64_t> cur(k);
+    std::iota(cur.begin(), cur.end(), 0);
+    for (size_t i = from; i < fates.size(); i++) {
+        const Fate& F = fates[i];
+        for (size_t p = 0; p < k; p++) {
+            const size_t c = size_t(cur[p]);
+            const bool ok = (F.cls[c] == kSurvive || F.cls[c] == kMerge) && F.in_sample[c];
+            alive[p] = alive[p] && ok;
+            cur[p] = alive[p] ? F.desc[c] : 0;
+        }
+    }
+    return alive;
+}
+
+// ------------------------------------------------------------------ one snapshot's voids
+struct Snap {
+    OutputInput in;
+    std::string combined, catalogue;
+    std::vector<int64_t> stamp;              // the combined file's (size, mtime_ns)
+    int64_t n_grid = 0, n_particles = 0;
+    double cell = 0, box = 0, sigma_cells = 0, redshift = std::nan("");
+    std::vector<int64_t> rows, pool_rows;    // followed rows (sorted), then the pool: followed first, then the rest
+    Spheres followed, pool;
+    std::vector<double> r_v_mpc, delta_c, pos_mpc;    // of the followed voids
+    MemberSet members;                        // the followed voids' members, when held
+};
+
+std::string snap_label(const Snap& s) { return s.in.snap.empty() ? s.in.root : s.in.snap; }
+
+// VoidSnapshot: the followed sample (distinct, well resolved, with a crossing R_v), the descendant pool (lagrangian.
+// void_pool: min(R_v, R_eff), capped at kFateMaxSigma smoothing lengths) and their spheres
+void set_voids(Snap& s, const VoidCatalogue& cat) {
+    s.n_grid = cat.frame.n;
+    s.cell = cat.frame.cell_mpc;
+    s.box = cat.frame.box_mpc();
+    s.sigma_cells = cat.settings.sigma_cells;
+    const double cap = kFateMaxSigma * std::max(s.sigma_cells, 1.0);
+    const std::vector<double> rv = r_v_mpc_of(cat, "crossing");
+    std::vector<uint8_t> sel(cat.size());
+    for (size_t i = 0; i < sel.size(); i++) sel[i] = cat.well_resolved[i] && std::isfinite(rv[i]);
+    const std::vector<uint8_t> keep = distinct_mask(cat, sel);
+    s.rows.clear();
+    for (size_t i = 0; i < keep.size(); i++)
+        if (keep[i]) s.rows.push_back(int64_t(i));
+    // the pool: the followed rows first (their R_v), then every other row with a usable claim, ascending
+    const float fcell = float(s.cell);
+    std::vector<uint8_t> in_sample(cat.size(), 0);
+    for (int64_t r : s.rows) in_sample[size_t(r)] = 1;
+    s.pool_rows = s.rows;
+    std::vector<double> radii;
+    for (int64_t r : s.rows) radii.push_back(cat.r_v_cells[size_t(r)]);
+    for (size_t i = 0; i < cat.size(); i++) {
+        if (in_sample[i]) continue;
+        const double re = s.cell ? double(cat.r_eff_mpc[i] / fcell) : std::nan("");
+        const double rvc = cat.r_v_cells[i];
+        const double claim = std::isnan(rvc) ? re : std::isnan(re) ? rvc : std::min(rvc, re);   // np.fmin
+        if (std::isfinite(claim) && claim > 0) {
+            s.pool_rows.push_back(int64_t(i));
+            radii.push_back(claim);
+        }
+    }
+    const double n = double(s.n_grid);
+    s.pool = Spheres{};
+    s.followed = Spheres{};
+    for (size_t t = 0; t < s.pool_rows.size(); t++) {
+        const size_t r = size_t(s.pool_rows[t]);
+        std::array<double, 3> c;
+        for (int a = 0; a < 3; a++) c[size_t(a)] = np_mod1((double(cat.coords[r][size_t(a)]) + 0.5) / n);
+        const double rad = std::min(radii[t], cap) / n;
+        s.pool.c.push_back(c);
+        s.pool.r.push_back(rad);
+        if (t < s.rows.size()) {
+            s.followed.c.push_back(c);
+            s.followed.r.push_back(rad);
+        }
+    }
+    s.r_v_mpc.clear();
+    s.delta_c.clear();
+    s.pos_mpc.clear();
+    for (int64_t r : s.rows) {
+        s.r_v_mpc.push_back(cat.r_v_cells[size_t(r)] * s.cell);
+        s.delta_c.push_back(double(cat.delta_values[size_t(r)]));
+        for (int a = 0; a < 3; a++) s.pos_mpc.push_back((double(cat.coords[size_t(r)][size_t(a)]) + 0.5) * s.cell);
+    }
+}
+
+// ------------------------------------------------------------------ the link cache
+std::string link_tag(const std::string& method, const std::string& prefix) {
+    // lagrangian.link_tag: '' for PS-DTFE's default grids, else '_<method>' or '_<prefix>'
+    std::string p = prefix;
+    while (!p.empty() && p.back() == '.') p.pop_back();
+    const std::string g = (method == "ps" && (p.empty() || p == "ps_output")) || (method == "dtfe" && p == "output")
+                              ? method : (p.empty() ? method : p);
+    return g == "ps" ? "" : "_" + g;
+}
+
+std::string cache_path(const std::string& dir, const Snap& a, const Snap& b, const std::string& tag, bool exclusive) {
+    const std::string key = a.combined + "|" + b.combined + "|" + a.in.root + "|" + b.in.root;
+    char hx[20];
+    std::snprintf(hx, sizeof hx, "%016zx", std::hash<std::string>{}(key));
+    const std::string sim = b.in.sim.empty() ? "out" : b.in.sim;
+    return (fs::path(dir) / (sim + tag + "_" + (b.in.method.empty() ? std::string("grid") : b.in.method) + "_fate" +
+                             (exclusive ? "_excl" : "") + "_" + snap_label(a) + "_" + snap_label(b) + "_" + hx + ".h5"))
+        .string();
+}
+
+std::vector<double> flat(const Spheres& s) {
+    std::vector<double> out;
+    for (size_t i = 0; i < s.size(); i++) {
+        out.insert(out.end(), s.c[i].begin(), s.c[i].end());
+        out.push_back(s.r[i]);
+    }
+    return out;
+}
+
+bool read_cached(const std::string& path, const Snap& a, const Snap& b, bool exclusive, Link& lk, std::string& why) {
+    if (!fs::is_regular_file(path)) return false;
+    try {
+        TableReader t(path);
+        if (t.attr_str("format") != kLinkFormat) return why = "another format", false;
+        if (bool(t.attr_i64("exclusive")) != exclusive) return why = "other members", false;
+        if (t.attr_i64("n_desc_sample") != int64_t(b.rows.size())) return why = "other followed voids", false;
+        if (t.i64("prog_stamp") != a.stamp || t.i64("desc_stamp") != b.stamp)
+            return why = "the particle files changed", false;
+        if (t.f64("prog_spheres") != flat(a.followed) || t.f64("desc_spheres") != flat(b.pool))
+            return why = "made for other voids than today's catalogues", false;
+        lk.prog = t.i64("prog");
+        lk.desc = t.i64("desc");
+        lk.count = t.i64("count");
+        lk.n_prog_members = t.i64("n_prog_members");
+        lk.n_desc_members = t.i64("n_desc_members");
+        lk.n_desc_sample = t.attr_i64("n_desc_sample");
+        return true;
+    } catch (const std::exception& e) {
+        why = std::string("unreadable (") + e.what() + ")";
+        return false;
+    }
+}
+
+void write_cached(const std::string& path, const Snap& a, const Snap& b, bool exclusive, const Link& lk) {
+    try {
+        fs::create_directories(fs::path(path).parent_path());
+        TableWriter t(path);
+        t.attr("format", kLinkFormat);
+        t.attr("exclusive", exclusive);
+        t.attr("n_desc_sample", lk.n_desc_sample);
+        t.attr("prog_particles", a.combined);
+        t.attr("desc_particles", b.combined);
+        t.i64("prog_stamp", a.stamp);
+        t.i64("desc_stamp", b.stamp);
+        t.f64("prog_spheres", flat(a.followed), {hsize_t(a.followed.size()), 4});
+        t.f64("desc_spheres", flat(b.pool), {hsize_t(b.pool.size()), 4});
+        t.i64("prog", lk.prog);
+        t.i64("desc", lk.desc);
+        t.i64("count", lk.count);
+        t.i64("n_prog_members", lk.n_prog_members);
+        t.i64("n_desc_members", lk.n_desc_members);
+        t.close();
+    } catch (const std::exception& e) {
+        say(std::string("lamina fate: the link cache ") + path + " was not written (" + e.what() + ")");
+    }
+}
+
+// ------------------------------------------------------------------ the table
+void write_link(TableWriter& tw, const std::string& pre, const Link& lk) {
+    tw.i64(pre + "prog", lk.prog);
+    tw.i64(pre + "desc", lk.desc);
+    tw.i64(pre + "count", lk.count);
+    tw.i64(pre + "n_prog_members", lk.n_prog_members);
+    tw.i64(pre + "n_desc_members", lk.n_desc_members);
+    tw.attr(pre + "n_desc_sample", lk.n_followed());
+}
+
+std::vector<int64_t> class_counts(const Fate& F) {
+    std::vector<int64_t> c(kClasses.size(), 0);
+    for (int64_t x : F.cls) c[size_t(x)]++;
+    return c;
+}
+
+void write_fate(TableWriter& tw, const std::string& pre, const Fate& F, const Link& lk, const Snap& a, const Snap& b) {
+    tw.i64(pre + "cls", F.cls);
+    tw.i64(pre + "desc", F.desc);
+    tw.u8(pre + "in_sample", F.in_sample);
+    tw.f64(pre + "f_desc", F.f_desc);
+    tw.f64(pre + "f_max", F.f_max);
+    tw.f64(pre + "f_second", F.f_second);
+    tw.f64(pre + "f_sample", F.f_sample);
+    tw.i64(pre + "n_split", F.n_split);
+    tw.i64(pre + "n_main", F.n_main);
+    tw.i64(pre + "class_counts", class_counts(F));
+    // the descendant's catalogue row (-1: none) and whether it is followed (-1: none), as the fate table lists them
+    std::vector<int64_t> drow, din;
+    for (size_t p = 0; p < F.desc.size(); p++) {
+        drow.push_back(F.desc[p] >= 0 ? b.pool_rows[size_t(F.desc[p])] : -1);
+        din.push_back(F.desc[p] >= 0 ? int64_t(F.in_sample[p]) : -1);
+    }
+    tw.i64(pre + "desc_row", drow);
+    tw.i64(pre + "desc_in_sample", din);
+    // the mean density contrast inside each membership sphere: members / (N x 4/3 pi R^3) - 1
+    std::vector<double> enc;
+    for (size_t p = 0; p < a.rows.size(); p++) {
+        const double vol = 4.0 / 3.0 * kPi * std::pow(a.followed.r[p], 3.0);
+        enc.push_back(a.n_particles ? double(lk.n_prog_members[p]) / (double(a.n_particles) * vol) - 1.0 : std::nan(""));
+    }
+    tw.f64(pre + "enclosed_delta", enc);
+}
+
+}  // namespace
+
+int run_fate(int argc, char** argv) {
+    std::vector<std::string> paths;
+    std::string out, estimator, link_cache, ref_snap;
+    double box_mpc = 0;
+    int64_t chunk = 8'000'000;
+    int threads = 0;
+    bool exclusive = false, relink = false, no_cache = false;
+    CatalogueOptions o;
+    InputOverrides ov;
+    po::options_description opts(
+        "lamina fate <output> <output> [<output> ...] -o <table.h5> [options]\n\n"
+        "The fate of every distinct resolved void between consecutive snapshots (the outputs, in time order: snapshot "
+        "folders or grid roots of one simulation, each beside its merged particle file combined_NNN.hdf5). A void's "
+        "members are the particles within its R_v of the centre, at most 15 smoothing lengths; they are found again by "
+        "ParticleID among the members of the next snapshot's voids (its followed voids and every other minimum with a "
+        "radius). A void SURVIVES when one followed void holds half its matter, MERGES when that void holds half the "
+        "matter of another as well, is UNRESOLVED when the half lies in an unfollowed minimum, SPLITS when two or more "
+        "voids hold a quarter each, and VANISHES otherwise. --ref-snap also links that snapshot directly to the last. "
+        "The links are cached (one file per pair of snapshots) and reused while the voids and particle files are the "
+        "same.\n\nOptions");
+    opts.add_options()
+        ("help,h", "this help")
+        ("out,o", po::value(&out), "the table to write (HDF5)")
+        ("ref-snap", po::value(&ref_snap), "SNAP: also link this snapshot (one of the outputs) directly to the last one")
+        ("exclusive", po::bool_switch(&exclusive), "give a particle inside several voids' spheres to the one whose "
+                                                   "centre is nearest in units of its R_v (a partition of the matter)")
+        ("link-cache", po::value(&link_cache), "DIR: where the links are cached (default <cache>/fate)")
+        ("relink", po::bool_switch(&relink), "make every link from the particles (the cache is rewritten)")
+        ("no-link-cache", po::bool_switch(&no_cache), "neither read nor write cached links")
+        ("chunk", po::value(&chunk), "particles read at a time (default 8000000)")
+        ("threads", po::value(&threads), "threads (default: all cores)");
+    add_catalogue_options(opts, o, ov, estimator, box_mpc);
+    po::options_description hidden;
+    hidden.add_options()("paths", po::value(&paths)->multitoken());
+    po::positional_options_description pos;
+    pos.add("paths", -1);
+    po::options_description all;
+    all.add(opts).add(hidden);
+    po::variables_map vm;
+    if (!cli_parse("fate", argc, argv, all, pos, vm)) return 2;
+    if (vm.count("help")) {
+        std::cout << opts << std::endl;
+        return 0;
+    }
+    if (out.empty() || paths.size() < 2) {
+        say("lamina fate: give two or more outputs in time order and -o <table.h5> ('lamina fate --help')");
+        return 2;
+    }
+    if (chunk < 1) return say("lamina fate: --chunk must be positive"), 2;
+    if (o.smooth_mpc > 0 && o.smooth_cells > 0) return say("lamina fate: give --smooth-mpc or --smooth-cells, not both"), 2;
+    if (threads > 0) omp_set_num_threads(threads);
+    if (box_mpc > 0) ov.box_mpc = box_mpc;
+    ov.estimator = estimator;
+    h5::quiet();
+    const std::string cache_dir = link_cache.empty() ? (fs::path(cache_root()) / "fate").string() : link_cache;
+
+    // the snapshots: each with its particle file and catalogue; one without either is left out (said)
+    std::vector<Snap> snaps;
+    std::vector<std::string> left_out;
+    for (const std::string& p : paths) {
+        Snap s;
+        try {
+            s.in = find_output(p, ov);
+        } catch (const std::exception& e) {
+            say(std::string("lamina fate: ") + e.what());
+            return 1;
+        }
+        if (s.in.kind != "grids" || s.in.dim != 3 || !s.in.frame.periodic) {
+            say("lamina fate: " + s.in.root + ": the fate needs a periodic 3D box of grids");
+            return 1;
+        }
+        const fs::path dir = fs::path(s.in.root).parent_path();
+        if (s.in.snap.empty() && dir.filename().string().rfind("snapdir_", 0) == 0) {   // a folder without its header
+            s.in.snap = dir.filename().string().substr(8);
+            if (s.in.sim.empty()) s.in.sim = dir.parent_path().filename().string();
+        }
+        s.combined = (dir / (s.in.snap.empty() ? std::string("combined.hdf5")
+                                               : "combined_" + s.in.snap + ".hdf5")).string();
+        if (!fs::is_regular_file(s.combined)) {
+            say("lamina fate: snapshot " + snap_label(s) + " left out: no merged particle file " + s.combined +
+                " ('lamina merge' makes it)");
+            left_out.push_back(snap_label(s));
+            continue;
+        }
+        const FileStamp st = file_stamp(s.combined);
+        s.stamp = {st.size, st.mtime_ns};
+        try {
+            const ParticleFile pf(s.combined);
+            s.n_particles = pf.n;
+        } catch (const std::exception& e) {
+            say("lamina fate: snapshot " + snap_label(s) + " left out: " + s.combined + " unreadable (" + e.what() + ")");
+            left_out.push_back(snap_label(s));
+            continue;
+        }
+        CatalogueResult cr;
+        try {
+            cr = catalogue_for(s.in, o, "lamina fate", say);
+        } catch (const CatalogueRefused& e) {
+            say("lamina fate: snapshot " + snap_label(s) + " left out: " + e.what());
+            left_out.push_back(snap_label(s));
+            continue;
+        }
+        s.catalogue = cr.file;
+        s.redshift = s.in.redshift;
+        set_voids(s, cr.cat);
+        snaps.push_back(std::move(s));
+    }
+    if (snaps.size() < 2) {
+        say("lamina fate: fewer than two snapshots with a merged particle file and a void catalogue: nothing to link");
+        return 1;
+    }
+    for (size_t i = 1; i < snaps.size(); i++)
+        if (snap_number(snaps[i].in.snap) >= 0 && snap_number(snaps[i - 1].in.snap) >= 0 &&
+            snap_number(snaps[i].in.snap) <= snap_number(snaps[i - 1].in.snap)) {
+            say("lamina fate: the outputs must come in time order (snapshot " + snaps[i - 1].in.snap + " before " +
+                snaps[i].in.snap + ")");
+            return 2;
+        }
+    const std::string tag = link_tag(snaps.back().in.method, snaps.back().in.prefix);
+    {
+        std::string ls;
+        for (const Snap& s : snaps) ls += (ls.empty() ? "" : " ") + snap_label(s) + " (" + std::to_string(s.rows.size()) +
+                                          " followed of " + std::to_string(s.pool_rows.size()) + ")";
+        say("lamina fate: linking " + std::to_string(snaps.size()) + " snapshots: " + ls);
+    }
+    size_t ref = snaps.size();
+    if (!ref_snap.empty()) {
+        for (size_t i = 0; i < snaps.size(); i++)
+            if (snap_number(snaps[i].in.snap) >= 0 && snap_number(snaps[i].in.snap) == snap_number(ref_snap)) ref = i;
+        if (ref == snaps.size()) say("lamina fate: --ref-snap " + ref_snap + " is none of the linked snapshots: no direct link");
+    }
+    const bool direct_wanted = ref + 1 < snaps.size();
+
+    // the followed members of a snapshot, from its own pass over the followed spheres when not held
+    auto members_of = [&](Snap& s) -> const MemberSet& {
+        if (!s.members.ready) {
+            const ParticleFile pf(s.combined);
+            const double t0 = omp_get_wtime();
+            PassResult r = particle_pass(pf, s.followed, exclusive, int64_t(s.rows.size()), {}, true,
+                                         int64_t(s.rows.size()), chunk);
+            s.members = std::move(r.kept);
+            say("lamina fate:   snapshot " + snap_label(s) + ": " + std::to_string(s.rows.size()) + " followed voids, " +
+                std::to_string(s.members.ids.size()) + " member particles read in " + gfmt(omp_get_wtime() - t0, 3) + " s");
+        }
+        return s.members;
+    };
+
+    std::vector<Link> links;
+    std::vector<Fate> fates;
+    std::vector<std::string> sources;
+    Link direct_link;
+    Fate direct_fate;
+    std::string direct_source;
+    for (size_t i = 0; i + 1 < snaps.size(); i++) {
+        Snap &a = snaps[i], &b = snaps[i + 1];
+        const bool last = i + 2 == snaps.size();
+        std::vector<size_t> progs{i};
+        if (last && direct_wanted && ref != i) progs.push_back(ref);
+        std::vector<Link> got(progs.size());
+        std::vector<std::string> src(progs.size(), "cache");
+        std::vector<size_t> todo;
+        for (size_t j = 0; j < progs.size(); j++) {
+            const Snap& p = snaps[progs[j]];
+            const std::string cp = cache_path(cache_dir, p, b, tag, exclusive);
+            std::string why;
+            if (!no_cache && !relink && read_cached(cp, p, b, exclusive, got[j], why)) {
+                say("lamina fate:   link " + snap_label(p) + " -> " + snap_label(b) + ": " + cp + " (cached)");
+            } else {
+                if (!why.empty()) say("lamina fate:   cached " + cp + ": " + why + ": relinking");
+                todo.push_back(j);
+                src[j] = "particles";
+            }
+        }
+        if (!todo.empty()) {
+            std::vector<const MemberSet*> pm;
+            for (size_t j : todo) pm.push_back(&members_of(snaps[progs[j]]));
+            const bool keep = !last && !b.members.ready;
+            const ParticleFile pf(b.combined);
+            const double t0 = omp_get_wtime();
+            PassResult r = particle_pass(pf, b.pool, exclusive, int64_t(b.rows.size()), pm, keep,
+                                         int64_t(b.rows.size()), chunk);
+            say("lamina fate:   snapshot " + snap_label(b) + ": " + std::to_string(b.rows.size()) + " followed voids of " +
+                std::to_string(b.pool_rows.size()) + " in the pool streamed against " + std::to_string(pm.size()) +
+                " progenitor set(s) in " + gfmt(omp_get_wtime() - t0, 3) + " s (" + std::to_string(r.n_pairs) +
+                " member pairs)");
+            if (keep) b.members = std::move(r.kept);
+            for (size_t t = 0; t < todo.size(); t++) {
+                got[todo[t]] = std::move(r.links[t]);
+                if (!no_cache) write_cached(cache_path(cache_dir, snaps[progs[todo[t]]], b, tag, exclusive),
+                                            snaps[progs[todo[t]]], b, exclusive, got[todo[t]]);
+            }
+        }
+        const Fate F = classify(got[0]);
+        {
+            const std::vector<int64_t> cc = class_counts(F);
+            std::string line;
+            for (size_t c = 0; c < kClasses.size(); c++) line += "  " + kClasses[c] + " " + std::to_string(cc[c]);
+            say("lamina fate: " + snap_label(a) + " -> " + snap_label(b) + ": " + std::to_string(a.rows.size()) +
+                " voids:" + line);
+        }
+        links.push_back(got[0]);
+        fates.push_back(F);
+        sources.push_back(src[0]);
+        if (last && direct_wanted) {
+            direct_link = progs.size() > 1 ? got[1] : got[0];
+            direct_fate = progs.size() > 1 ? classify(got[1]) : F;
+            direct_source = progs.size() > 1 ? src[1] : src[0];
+        }
+        // the members a later link needs: the reference snapshot's, and this interval's descendant's
+        if (i != ref) a.members = MemberSet();
+        if (last) b.members = MemberSet();
+    }
+
+    TableWriter tw(out);
+    tw.attr("format", "lamina-void-fate-1");
+    tw.attr_strings("classes", kClasses);
+    tw.attr("survive_frac", kSurviveFrac);
+    tw.attr("split_frac", kSplitFrac);
+    tw.attr("fate_max_sigma", kFateMaxSigma);
+    tw.attr("exclusive", exclusive);
+    tw.attr("link_tag", tag);
+    tw.attr("sim", snaps.back().in.sim);
+    tw.attr("method", snaps.back().in.method);
+    tw.attr("prefix", snaps.back().in.prefix);
+    tw.attr("rules", o.python ? "python" : "default");
+    tw.attr("gate", o.gate);
+    tw.attr("n_snaps", int64_t(snaps.size()));
+    tw.attr("n_intervals", int64_t(links.size()));
+    tw.attr_strings("left_out", left_out);
+    std::vector<std::string> labels;
+    std::vector<int64_t> snap_numbers;
+    std::vector<double> z;
+    for (size_t j = 0; j < snaps.size(); j++) {
+        const Snap& s = snaps[j];
+        const std::string pre = "snap" + std::to_string(j) + "_";
+        labels.push_back(snap_label(s));
+        snap_numbers.push_back(snap_number(s.in.snap));
+        z.push_back(s.redshift);
+        tw.attr(pre + "output", s.in.root);
+        tw.attr(pre + "catalogue", s.catalogue);
+        tw.attr(pre + "particles", s.combined);
+        tw.attr(pre + "n_grid", s.n_grid);
+        tw.attr(pre + "cell_mpc", s.cell);
+        tw.attr(pre + "box_mpc", s.box);
+        tw.attr(pre + "sigma_cells", s.sigma_cells);
+        tw.attr(pre + "sigma_mpc", std::max(s.sigma_cells, 1.0) * s.cell);
+        tw.attr(pre + "n_particles", s.n_particles);
+        tw.i64(pre + "rows", s.rows);
+        tw.i64(pre + "pool_rows", s.pool_rows);
+        tw.f64(pre + "radii", s.followed.r);
+        tw.f64(pre + "pool_radii", s.pool.r);
+        tw.f64(pre + "r_v_mpc", s.r_v_mpc);
+        tw.f64(pre + "delta_c", s.delta_c);
+        tw.f64(pre + "pos_mpc", s.pos_mpc, {hsize_t(s.rows.size()), 3});
+    }
+    tw.strings("snap_labels", labels);
+    tw.i64("snaps", snap_numbers);
+    tw.f64("redshift", z);
+    std::vector<int64_t> chain_snap, chain_n;
+    std::vector<double> chain_frac;
+    for (size_t i = 0; i < links.size(); i++) {
+        const std::string pre = "int" + std::to_string(i) + "_";
+        tw.attr(pre + "a", int64_t(i));
+        tw.attr(pre + "b", int64_t(i + 1));
+        tw.attr(pre + "link_from", sources[i]);
+        write_link(tw, pre + "link_", links[i]);
+        write_fate(tw, pre, fates[i], links[i], snaps[i], snaps[i + 1]);
+        const std::vector<uint8_t> alive = chain_survival(fates, i);
+        int64_t na = 0;
+        for (uint8_t x : alive) na += x;
+        chain_snap.push_back(int64_t(i));
+        chain_frac.push_back(alive.empty() ? std::nan("") : double(na) / double(alive.size()));
+        chain_n.push_back(int64_t(alive.size()));
+    }
+    tw.i64("chain_snap_index", chain_snap);
+    tw.f64("chain_frac", chain_frac);
+    tw.i64("chain_n", chain_n);
+    tw.attr("has_direct", direct_wanted);
+    if (direct_wanted) {
+        tw.attr("direct_a", int64_t(ref));
+        tw.attr("direct_b", int64_t(snaps.size() - 1));
+        tw.attr("direct_link_from", direct_source);
+        write_link(tw, "direct_link_", direct_link);
+        write_fate(tw, "direct_", direct_fate, direct_link, snaps[ref], snaps.back());
+    }
+    tw.close();
+    say("lamina fate: -> " + out);
+    return 0;
+}
+
+}  // namespace lamina

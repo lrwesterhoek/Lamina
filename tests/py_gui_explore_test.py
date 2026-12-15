@@ -1067,8 +1067,8 @@ def gui():
         check("4. no run going (a server alone is not a run): never asks, never blocks",
               x.heavy_ok("Exact zoom", "it", 50.0) and not asked)
         line = x.memory_status()
-        check("4. the memory status line: free GB and the server with its memory", "free" in line
-              and "server pid 1, 5.0 GB" in line, line)
+        check("4. the memory status line: free GB and the loaded tessellation with its memory", "free" in line
+              and "tessellation pid 1, 5.0 GB" in line and "server" not in line, line)
         check("launcher texts carry no '--'", all("--" not in t for t in (E.VOID_TIP, E.VOID_REFF_TIP, E.VOID_SIGMA_TIP,
                                                                            x.void_goto.toolTip())))
     finally:
@@ -1741,6 +1741,120 @@ def lamina_extrema_gui():
     finally:
         rs.dtfe_processes = real_procs
         x.stop_void_search()
+        view.close()
+        x.shutdown()
+
+
+def critical_points_gui():
+    """17. Critical points (explore_critical, lamina critical): ticked over the density's map, all four kinds come
+    back with an Euler sum of 0 and are drawn with their own markers; the six dips are the six most persistent minima,
+    and a persistence cut of 0.2 sigma keeps exactly those; the box filter keeps the void rule's minima; the mouse
+    over a marker names it; the PDF / CDF window shows what is drawn; the divergence's map gets its own points, the
+    stream count's none (the note says why); unticked, none."""
+    try:
+        from PySide6.QtWidgets import QApplication
+    except ImportError as e:
+        print(f"SKIP (critical points): PySide6 is not importable ({e})")
+        return
+    import explore as E
+    import runspec as rs
+    if E.lamina_bin() is None:
+        print("SKIP (critical points): ./lamina is not built (make lamina)")
+        return
+    print("critical points (lamina critical)")
+    qa = QApplication.instance() or QApplication([])
+    data = TMP / "data_critical"
+    d = make_snapdir(data, 99, 0.0, 13)
+    ii = np.indices((N, N, N))
+    div = np.zeros((N, N, N), np.float32)
+    for c in ((16, 16, 32), (46, 20, 30), (20, 48, 34)):
+        r2 = sum((((ii[k] - c[k] + N // 2) % N) - N // 2) ** 2 for k in range(3))
+        div += 50.0 * np.exp(-0.5 * r2 / 6.0 ** 2)
+    div.tofile(str(d / "ps_output.a_velDiv"))
+    E.VOID_CACHE_DIR = TMP / "void cache critical"
+    view = E.ExploreView()
+    x = E.ExploreControls(view, lambda: str(data), lambda: [])
+    view.resize(900, 800)
+    view.show()
+    real_procs = rs.dtfe_processes
+    rs.dtfe_processes = lambda max_age=2.0: {"runs": [], "servers": []}
+    try:
+        x.refresh_outputs()
+        wait_for(qa, lambda: not x._busy and x._plane is not None, 30)
+        x.crit.setChecked(True)
+        ok = wait_for(qa, lambda: x._crit_proc is None and bool(x._crit_cache), 120)
+        res = x.crit_result() or {}
+        cnt = {k: (res.get("points") or {}).get(k, {}).get("count", 0) for k in ("minima", "saddle1", "saddle2",
+                                                                                   "maxima")}
+        check("17. the density's critical points: all four kinds, Euler sum 0", ok and res.get("euler") == 0
+              and all(v > 0 for v in cnt.values()), f"{cnt} {str(x._crit_cache)[:300]}")
+        mins = res["points"]["minima"]
+        top = np.argsort(-mins["_pers"])[:6]
+        cell = BOX / N
+        dips = np.array([(16, 16, 32), (46, 20, 30), (20, 48, 34), (50, 50, 28), (8, 36, 54), (36, 6, 10)]) + 0.5
+        dist = []
+        for p in mins["_pos"][top] / cell:
+            dd = np.abs(((dips - p) + N / 2) % N - N / 2)
+            dist.append(float(np.min(np.linalg.norm(dd, axis=1))))
+        check("17. the six most persistent minima are the six dips (within 2 cells)", max(dist) < 2.0, f"{dist}")
+        x.crit_persist.setValue(0.2)
+        qa.processEvents()
+        kept = x.crit_rows(res, "minima")
+        check("17. a persistence cut of 0.2 in ln(1 + δ) (the density's unit, on the spin box) keeps exactly the six",
+              sorted(kept.tolist()) == sorted(top.tolist()) and x.crit_persist.suffix() == " ln(1+δ)"
+              and res.get("persistence_unit") == "ln(1+delta)",
+              f"{len(kept)} {mins['_pers'][np.argsort(-mins['_pers'])[:9]]}")
+        x.crit_persist.setValue(0.0)
+        x.crit_box.setChecked(True)
+        qa.processEvents()
+        boxed = x.crit_rows(res, "minima")
+        check("17. box extrema only: the minima the void rule keeps", 0 < len(boxed) <= cnt["minima"]
+              and bool(np.all(mins["_box"][boxed])), f"{len(boxed)}")
+        x.crit_box.setChecked(False)
+        x.index.setValue(32 if x.axis.currentIndex() == 2 else 16)
+        wait_for(qa, lambda: not x._busy, 30)
+        x._voids_redraw()
+        c = view.canvas
+        pts = (c.crit or {}).get("points") or []
+        kinds = {t for _x, _y, t, _own, _r in pts}
+        check("17. drawn over the map with a marker per kind (several kinds near the slice)", len(pts) > 3
+              and len(kinds) >= 3, f"{len(pts)} {kinds}")
+        own = next((p for p in pts if p[3]), pts[0] if pts else None)
+        text = x.crit_pick(int(own[1]), int(own[0])) if own else ""
+        check("17. the mouse over a marker names it (kind, ν, eigenvalues)", ("ν" in text and "Mpc⁻²" in text
+              and any(w in text for w in ("minimum", "maximum", "saddle"))), f"{text!r}")
+        img = c.grab().toImage()
+        check("17. ... painted", not img.isNull())
+        x.crit_dist.click()
+        qa.processEvents()
+        dlg = x._crit_dialog
+        ok = dlg is not None and dlg.isVisible() and dlg.data is not None and all(
+            len(dlg.data[k]) == len(x.crit_rows(res, k)) for k in dlg.data)
+        check("17. PDF / CDF: a window with the ν of every kind drawn", ok and len(dlg.data) == 4,
+              f"{None if dlg is None else {k: len(v) for k, v in (dlg.data or {}).items()}}")
+        x.crit_kind["saddle2"].setChecked(False)
+        qa.processEvents()
+        check("17. ... a kind turned off leaves the map and the window", "saddle2" not in dlg.data
+              and all(t != 2 for _x, _y, t, _o, _r in (c.crit or {}).get("points") or []), f"{list(dlg.data)}")
+        x.crit_kind["saddle2"].setChecked(True)
+        dlg.close()
+        x.field.setCurrentIndex(x.field.findData("divergence"))
+        ok = wait_for(qa, lambda: not x._busy and (x._req or {}).get("field") == "divergence", 30)
+        ok = ok and wait_for(qa, lambda: x._crit_proc is None and x.crit_result() is not None, 120)
+        r2 = x.crit_result() or {}
+        check("17. the divergence's map: its own critical points (the three outflow peaks the most persistent maxima)",
+              ok and r2.get("field") == "divergence" and r2.get("euler") == 0
+              and np.sum(r2["points"]["maxima"]["_pers"] > 0.5) == 3, f"{str(r2)[:200]}")
+        x.field.setCurrentIndex(x.field.findData("streams"))
+        ok = wait_for(qa, lambda: not x._busy and (x._req or {}).get("field") == "streams", 30)
+        x._voids_redraw()
+        check("17. the stream count's map: none, and the note says why", ok and not c.crit
+              and "none worth drawing" in x.crit_note.text(), f"{x.crit_note.text()!r}")
+        x.crit.setChecked(False)
+        qa.processEvents()
+        check("17. unticked: none drawn, the note empty", not c.crit and not x.crit_note.text())
+    finally:
+        rs.dtfe_processes = real_procs
         view.close()
         x.shutdown()
 
@@ -4187,16 +4301,18 @@ def mean_field_pure():
           and abs(bare_o.value("divergence", (3, 4, 9)) - float(ref_o.slice("divergence", 0, 3)[4, 9]))
           <= 1e-5 * float(np.abs(ref_o.slice("divergence", 0, 3)).max()),
           "; ".join(dbad[:6]) + f" {bare_o.fields()} {bare_o.derived_fields()}")
-    # the mean field written once for the whole grid (python/tools/mean_field_grids.py): the map reads it as a grid
-    # -- dtfelib's mean field, so ref_o's planes exactly, on every axis -- and names it as the file the map reads; the
-    # list stays as it was; the velocity grid written again: its mean field computed plane by plane again
+    # the mean field written once for the whole grid ('lamina meanfield'): the map reads it as a grid -- dtfelib's mean
+    # field to the FFT's float32 rounding, so ref_o's planes, on every axis -- and names it as the file the map reads;
+    # the list stays as it was; the velocity grid written again: its mean field computed plane by plane again
     _sh.copyfile(d / "combined_050.hdf5", bare / "combined_050.hdf5")
-    res = subprocess.run([sys.executable, str(ROOT / "python" / "tools" / "mean_field_grids.py"), str(bare / "ps_bare")],
+    res = subprocess.run([str(ROOT / "lamina"), "meanfield", str(bare / "ps_bare")],
                          capture_output=True, text=True, env=dict(os.environ, DTFE_FREE_GB="64"), timeout=300)
     wrote = bare_o.mean_field_file("divergence"), bare_o.mean_field_file("shear")
+    def near(a, b):         # the C++ transforms (FFTW) round differently from numpy's pocketfft: 1e-5 of the peak
+        return a.shape == b.shape and float(np.abs(a - b).max()) <= 1e-5 * max(1e-30, float(np.abs(b).max()))
     wbad = [f"{name} [{comp}] axis {axis}" for name in ("divergence", "shear")
             for comp in G.components(name, bare_o.ncomp(name)) for axis in range(3)
-            if not np.array_equal(bare_o.slice(name, axis, 9, comp), ref_o.slice(name, axis, 9, comp))]
+            if not near(bare_o.slice(name, axis, 9, comp), ref_o.slice(name, axis, 9, comp))]
     srcs = bare_o.source_files("shear")
     v_bare = np.fromfile(bare / "ps_bare.a_vel", dtype=np.float32)
     before = bare_o.slice("divergence", 2, 9, "value")
@@ -4205,8 +4321,8 @@ def mean_field_pure():
     stale = bare_o.mean_field_file("divergence")
     after = bare_o.slice("divergence", 2, 9, "value")
     v_bare.tofile(str(bare / "ps_bare.a_vel"))
-    check("9. the mean field written for the whole grid (tools/mean_field_grids.py) is read as a grid: dtfelib's planes "
-          "exactly (every component, every axis), the busy line names its file, the list unchanged; once the velocity "
+    check("9. the mean field written for the whole grid ('lamina meanfield') is read as a grid: dtfelib's planes to "
+          "the FFT's rounding (every component, every axis), the busy line names its file, the list unchanged; once the velocity "
           "is written again it is ignored (twice the velocity, twice the divergence, computed plane by plane)",
           res.returncode == 0 and None not in wrote and not wbad and srcs == (str(wrote[1].path),)
           and bare_o.fields() == ["density", "streams", "velocity", "divergence", "shear"]
@@ -4724,11 +4840,13 @@ def keep_slice():
         said.clear()
         ok = pick(x.snap_combo, 50)                       # its 'output' (the prefix chosen last): no zoom of it yet
         st = x.zoom_state.text()
-        check("7. zoom window kept, not shown where there is no zoom of it (no memory, no server): the slice map at "
+        check("7. zoom window kept, not shown where there is no zoom of it (no memory, no tessellation loaded): the "
+              "slice map at "
               "the kept place, and the zoom and status lines say which window and why",
               z99 and ok and not x.is_zoomed() and x.current.prefix == "output" and at() == (0, N // 4)
               and x._plane is not None and x._plane.shape == (32, 32) and st.startswith("zoom window y 20.00–30.00, "
-              "z 40.00–50.00 Mpc kept") and "query server" in st and st in said, f"{z99} {at()} {st!r} {said}")
+              "z 40.00–50.00 Mpc kept") and "tessellation is not loaded" in st and "server" not in st and st in said,
+              f"{z99} {at()} {st!r} {said}")
         ok = pick(x.snap_combo, 99)
         check("7. ... back on the snapshot zoomed: its zoom of the window, from memory",
               ok and x.is_zoomed() and x._zoom_fields is f99 and x._zoom["a0"] == (20.0, 30.0)
@@ -5273,13 +5391,14 @@ def explore_details():
               and x.pages.isAncestorOf(x.cmap) and x.pages.isAncestorOf(x.voids) and x.pages.isAncestorOf(x.compare)
               and x.pages.isAncestorOf(x.server_btn) and x.pages.isAncestorOf(x.view3d_toggle))
         # the zoom's three kinds, by what they compute: the picture magnified (nothing evaluated again, the default),
-        # point values from the query server, or the exact cell averages of a run on the region; the Streams group
-        # has no residency control (the binary fits its partitions in memory)
+        # point values from the output's tessellation, or the exact cell averages of a run on the region; the Source
+        # group has no residency control (the binary fits its partitions in memory), and the word 'server' is nowhere
         zk = x.zoom_kind
-        check("the Zoom group's kinds read 'Magnify (instant)' (the default), 'Point values (query server)' and "
-              "'Exact cell averages (recompute)'; no 'exact' tick and no 'Partitions in memory' control are left",
-              [b.text() for b in zk.radios] == ["Magnify (instant)", "Point values (query server)",
-                                                 "Exact cell averages (recompute)"]
+        check("the Zoom group's kinds read 'Magnify' (the default), 'Point values' and 'Exact cell averages', as the "
+              "figure grid's squares; no 'exact' tick and no 'Partitions in memory' control are left",
+              [b.text() for b in zk.radios] == ["Magnify", "Point values", "Exact cell averages"]
+              and [x.grid_zoom_kind.itemText(k) for k in range(x.grid_zoom_kind.count())] == [
+                  "Magnify", "Point values", "Exact cell averages"]
               and zk.value() == "view" and zk.radios[0].isChecked() and on_tab(x, zk)
               and zk.button("view").toolTip() and zk.button("point").toolTip() and zk.button("exact").toolTip()
               and not [w for w in x.findChildren(QCheckBox) if w.text().lower() == "exact"]
@@ -6494,7 +6613,7 @@ def contours_gui():
 
 
 def coarse_preview_gui():
-    """The coarse copies (python/tools/coarse_grids.py): written as block means and vouched for while the full grids
+    """The coarse copies ('lamina coarse'): written as block means and vouched for while the full grids
     are unchanged; a z-plane whose full read is long is drawn at once from one, marked as a preview, then replaced by
     the full plane -- also when another plane is asked for before the first full read is done; the 3D view averages a
     copy where that gives the same cells."""
@@ -6503,28 +6622,32 @@ def coarse_preview_gui():
     except ImportError as e:
         print(f"SKIP (coarse preview): PySide6 is not importable ({e})")
         return
-    import importlib.util
     import explore as E
     import runspec as rs
     import volume3d as V3
     from dtfelib import io as IO
     print("coarse preview (window)")
-    spec = importlib.util.spec_from_file_location("coarse_grids", ROOT / "python" / "tools" / "coarse_grids.py")
-    CG = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(CG)
+    if not (ROOT / "lamina").is_file():
+        check("./lamina is built (make lamina): 'lamina coarse' writes the coarse copies", False)
+        return
+
+    def write_output(root, levels):         # 'lamina coarse' on one output: its report
+        r = subprocess.run([str(ROOT / "lamina"), "coarse", str(root), "--levels", *map(str, levels)],
+                           capture_output=True, text=True, timeout=300)
+        return r.stdout + r.stderr
     qa = QApplication.instance() or QApplication([])
     data = TMP / "coarse data"
     snap = make_snapdir(data, 99, 0.0, 31)
     root = snap / "ps_output"
-    line = CG.write_output(root, (32, 16), False)
+    line = write_output(root, (32, 16))
     full = np.fromfile(str(root) + ".a_den", np.float32).reshape(N, N, N)
     c32 = np.fromfile(snap / "coarse32" / "ps_output.a_den", np.float32).reshape(32, 32, 32)
     want = full.astype(np.float64).reshape(32, 2, 32, 2, 32, 2).mean(axis=(1, 3, 5))
-    check("coarse_grids: every grid at each level (32^3 and 16^3 of a 64^3 output) as the block means, a stamp per "
+    check("lamina coarse: every grid at each level (32^3 and 16^3 of a 64^3 output) as the block means, a stamp per "
           "level vouching for them; a second call finds them up to date",
           "3 grids at 32^3, 16^3" in line and float(np.abs(c32 - want).max()) < 1e-6
           and sorted(IO.coarse_files(root, 32)) == ["a_den", "a_streams", "a_vel"]
-          and "up to date" in CG.write_output(root, (32, 16), False), line)
+          and "up to date" in write_output(root, (32, 16)), line)
     levels, min_bytes, real_read = G.COARSE_LEVELS, G.PREVIEW_MIN_BYTES, G.read_grid
     G.COARSE_LEVELS, G.PREVIEW_MIN_BYTES = (32, 16), 0
 
@@ -6584,8 +6707,10 @@ def coarse_preview_gui():
               and V3.coarse_for_volume(o, "density", lo + 1.0, hi, 16) is None
               and V3.coarse_for_volume(o, "density", lo, hi, 64) is None)
         os.utime(str(root) + ".a_den", ns=(time.time_ns(), time.time_ns()))
-        check("a full grid written again: its copies are no longer vouched for (the others are)",
-              "a_den" not in IO.coarse_files(root, 32) and "a_vel" in IO.coarse_files(root, 32)
+        check("a full grid written again: its copies are no longer vouched for, nor the velocity's (weighted by "
+              "the density); the others are",
+              "a_den" not in IO.coarse_files(root, 32) and "a_vel" not in IO.coarse_files(root, 32)
+              and "a_streams" in IO.coarse_files(root, 32)
               and (G.coarse_output(o, 32) is None or "density" not in G.coarse_output(o, 32).files))
     finally:
         G.read_grid = real_read
@@ -7134,9 +7259,10 @@ def nested_zoom_eval_gui():
         x.grid_zoom_kind.setCurrentIndex(x.grid_zoom_kind.findData("point"))
         wait_for(qa, idle, 30)
         st = shown()
-        check("point values without a query server: the squares shown magnified, the line says to start one, "
+        check("point values without a tessellation to load: the squares shown magnified, the line says to build it, "
               "nothing sent", not sent and all(st[k][0] == "magnified" for k in (1, 2, 3))
-              and "query server" in x._gz_text and x.grid_zoom_res.isEnabled(),
+              and "build or load it" in x._gz_text and "server" not in x._gz_text
+              and x.grid_zoom_res.isEnabled(),
               f"{[st[k][0] for k in (1, 2, 3)]} {x._gz_text!r}")
         x._server_running, x._server_output = True, o
         x._server_started("stand-in", None)             # the server ready: the squares asked for, step 1 first
@@ -7417,6 +7543,7 @@ def main():
         gui()
         voids_ellipsoids_gui()
         lamina_extrema_gui()
+        critical_points_gui()
         view3d_gui()
         planes3d_inside()
         view3d_volume_gui()

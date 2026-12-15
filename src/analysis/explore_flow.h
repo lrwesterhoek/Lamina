@@ -1,0 +1,195 @@
+// Explore's flow lines (python/gui/flow.py, reviewed): where the matter on a slice streams, at one snapshot
+// (evenly spaced streamlines) and across the redshifts of one simulation (path lines, streaklines), from the outputs'
+// velocity grids averaged to a flow grid of at most 256 cells a side -- by mass where a density grid is beside them
+// (flow.py averaged by volume). Path lines start at seeds placed by mass (or flow.py's even lattice); every line
+// carries what its colour can show: the flow across the slice, the speed, or how far a path left the slice.
+#pragma once
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include "explore_data.h"
+
+namespace lamina::explore::flow {
+
+// Tunables (flow.py's module constants; tests set them smaller)
+struct Settings {
+    int64_t flow_n = 256;                 // FLOW_N: the flow grid's cells a side at most
+    int64_t slab_bytes = 256 << 20;       // SLAB_BYTES: a full grid is averaged this many bytes of x-layers at a time
+    int64_t cache_min_bytes = 512 << 20;  // CACHE_MIN_BYTES: a flow grid averaged from a grid this big is kept on disk
+    std::string cache_dir;                // CACHE_DIR: '' = the user cache (~/Library/Caches/DTFE/flow, as Python)
+    // The flow grid's velocity over a block: the matter's, sum(rho v) / sum(rho) (true), or the plain volume mean
+    // (false: flow.py's rule; its cached grids are then shared)
+    bool mass_weighted = true;
+};
+Settings& settings();
+
+constexpr double kCFL = 0.5;
+constexpr int kMaxSteps = 6000;
+constexpr int kPathPoints = 96;
+constexpr int kReleases = 40;
+constexpr int kStreamSamples = 160;
+constexpr int kBands = 5;
+
+// A job's progress: 'cancel' stops it (LoadCancelled), 'say' is told the step in words.
+struct Progress {
+    std::atomic<bool> cancel{false};
+    std::function<void(const std::string&)> say;
+};
+struct Cancelled : std::runtime_error {
+    Cancelled() : std::runtime_error("flow lines: no longer wanted") {}
+};
+
+// ---- the cosmology
+struct Cosmology {
+    double H0 = 67.74, Om = 0.3089, OL = 0.6911;
+};
+Cosmology cosmology(const OutputSet& o);          // the snapshot header's, else IllustrisTNG's Planck 2015
+double hubble_rate(double a, const Cosmology& c); // km/s/Mpc
+
+// ---- one snapshot's velocity on the flow grid
+class FlowGrid {
+public:
+    FlowGrid(std::vector<float> v, int d, int64_t m, const std::vector<double>& lo, const std::vector<double>& length,
+             double a, bool periodic, std::optional<double> z, std::string source, std::vector<float> rho = {});
+    std::vector<float> v;                 // (m,)*d + (d,) peculiar km/s at cell centres lo + (i + 0.5) h
+    std::vector<float> rho;               // (m,)*d block-mean density (the grid's units), empty without a density grid
+    int d;
+    int64_t m;
+    std::array<double, 3> lo{}, length{}, h{};
+    double a;
+    std::optional<double> z;
+    bool periodic;
+    std::string source;                   // what it was read from, in words
+    double vmax = 0;
+    int64_t nbytes() const { return int64_t(v.size() + rho.size()) * 4; }
+    // the velocity at k positions (k*d Mpc): trilinear between cell centres; a periodic box wraps, else edge cells
+    std::vector<double> sample(const std::vector<double>& x) const;
+    std::vector<double> sample_rho(const std::vector<double>& x) const;     // the density there (empty: none)
+};
+
+int64_t flow_level(int64_t n);
+struct Source {
+    std::shared_ptr<const OutputSet> src;
+    int64_t f = 1;
+    std::string words;
+};
+Source flow_source(const std::shared_ptr<const OutputSet>& o);
+std::string flow_why(const OutputSet* o, bool across = false);
+std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>& o, Progress* prog = nullptr);
+void drop_flow_grids();
+int64_t flow_memo_bytes();
+std::string cache_dir();
+
+// ---- the snapshots of one simulation
+using Outputs = std::vector<std::shared_ptr<const OutputSet>>;
+Outputs series(const std::shared_ptr<const OutputSet>& o, const Outputs& outputs);
+std::string series_gap(const std::shared_ptr<const OutputSet>& o, const Outputs& outputs);
+Outputs between(const Outputs& chain, double z0, double z1);
+
+// ---- the time-dependent flow
+class Flow {
+public:
+    Flow(std::vector<std::shared_ptr<const FlowGrid>> grids, const Cosmology& c);
+    std::vector<std::shared_ptr<const FlowGrid>> grids;
+    std::vector<double> a, k;
+    int d;
+    std::array<double, 3> lo{}, length{};
+    bool periodic;
+    double hmin;
+    std::vector<double> rate(const std::vector<double>& x, double a) const;
+    std::vector<double> steps(double a0, double a1) const;
+    // one midpoint step from a to b; 'alive' (one per position) is updated in a non-periodic box
+    std::vector<double> advance(const std::vector<double>& x, double a, double b, std::vector<char>* alive) const;
+};
+
+// (k, P, d) positions, earliest first; P = points per path
+struct Paths {
+    int64_t k = 0, p = 0;
+    int d = 3;
+    std::vector<double> x;
+};
+Paths path_lines(const Flow& flow, const std::vector<double>& seeds, double a_seed, double a_other,
+                 int keep = kPathPoints, Progress* prog = nullptr);
+Paths streak_lines(const Flow& flow, const std::vector<double>& seeds, double a_early, double a_late,
+                   int releases = kReleases, Progress* prog = nullptr);
+
+// ---- the slice
+using Pt = std::array<double, 2>;
+using Line = std::vector<Pt>;
+// Evenly spaced streamlines of the in-plane velocity over the window (Jobard & Lefer 1997): lines 'count' a side
+// apart (d_sep = the window's width / count), each grown both ways from a seed until it leaves the window, the flow
+// stalls, it comes within d_sep / 2 of another line or closes on itself; new seeds d_sep to either side of every
+// line, then a lattice for what those cannot reach; lines shorter than d_sep dropped. Each line runs with the flow.
+struct Streamlines {
+    std::vector<Line> lines;
+    std::vector<std::vector<double>> across, speed;    // per point: the velocity across the slice, the speed (km/s)
+};
+Streamlines even_streamlines(const FlowGrid& g, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi,
+                             int count);
+std::vector<Pt> seed_points(Pt lo, Pt hi, int count, uint64_t rng_seed = 0);
+std::vector<double> lift(const std::vector<Pt>& seeds, int d, int axis, std::array<int, 2> rest, double position);
+using Head = std::array<double, 5>;      // x, y, dx, dy, length
+Head head(const Line& line);
+
+// count x count seeds placed by mass: drawn in proportion to the density over the window (stratified: each of the
+// count^2 equal shares of the mass gets one seed), the same every time; area seeds (seed_points) without a density
+std::vector<Pt> mass_seed_points(const FlowGrid& g, int axis, double position, std::array<int, 2> rest, Pt lo, Pt hi,
+                                 int count, uint64_t rng_seed = 0);
+
+// numpy's default_rng(seed) (SeedSequence + PCG64): uniform(low, high) draws
+class Pcg64 {
+public:
+    explicit Pcg64(uint64_t seed);
+    uint64_t next64();
+    double next_double() { return double(next64() >> 11) * (1.0 / 9007199254740992.0); }
+    double uniform(double low, double high) { return low + (high - low) * next_double(); }
+private:
+    unsigned __int128 state_ = 0, inc_ = 0;
+};
+
+// ---- a request
+struct Request {
+    std::string mode;                     // stream | path | streak
+    std::shared_ptr<const OutputSet> output, other;
+    Outputs chain;
+    int axis = 2;
+    std::array<int, 2> rest{0, 1};
+    double position = 0;
+    Pt lo{}, hi{};
+    int count = 12;
+    std::string seeding = "mass";         // path lines' seeds: mass | area (flow.py's even lattice)
+    Progress* progress = nullptr;
+};
+struct Result {
+    std::string mode;
+    std::vector<Line> lines;
+    std::vector<Head> heads;
+    // per line, per point: streamlines the velocity across the slice and the speed (km/s); path lines and
+    // streaklines the distance from the slice along its axis (Mpc, signed; 3D only) -- for the line's colour or fade
+    std::vector<std::vector<double>> across, speed;
+    std::optional<std::vector<Pt>> dots;
+    std::vector<std::string> grids;
+    int snapshots = 1;
+    std::vector<std::optional<double>> z;
+    std::optional<double> z_other;
+    std::optional<double> moved, out_of_plane;
+    double seconds = 0;
+};
+Result compute(const Request& req);
+
+// ---- for the canvas
+std::vector<Pt> to_fractions(const Line& pts, Pt lo, Pt hi);
+struct Band {
+    double alpha;
+    std::vector<std::array<Pt, 2>> segments;   // image fractions
+};
+std::vector<Band> bands(const std::vector<Line>& lines, const std::string& mode, Pt lo, Pt hi, int n = kBands);
+std::vector<Head> head_fractions(const std::vector<Head>& heads, Pt lo, Pt hi);
+
+}  // namespace lamina::explore::flow

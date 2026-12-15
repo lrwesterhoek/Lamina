@@ -94,7 +94,7 @@ class MenusMixin:
                                        ("unmagnify_action", "Magnify Less", "Ctrl+-", "unmagnify"),
                                        ("zoom_out_action", "Zoom Out", "Ctrl+Shift+O", "zoom"),
                                        ("grid_action", "Figure Grid", "Ctrl+G", "grid"),
-                                       ("server_action", "Start Query Server", "", "server")):
+                                       ("server_action", "Build Tessellation", "", "server")):
             if attr == "server_action":
                 explore_menu.addSeparator()
             action = QAction(text, self, enabled=what in ("open", "find", "save_options"))
@@ -287,8 +287,8 @@ class MenusMixin:
          "server": lambda: x._server_button()}[what]()
 
     def _sync_explore_actions(self, tab: int | None = None):
-        """Save Image needs a map on screen; the server can be started from Explore and stopped
-        (or its start cancelled) from anywhere."""
+        """Save Image needs a map on screen; the tessellation can be built or loaded from Explore and unloaded (or its
+        load cancelled) from anywhere. The item says what the Zoom tab's Source button says."""
         x = getattr(self, "explore", None)
         if x is None or not hasattr(self, "tabs"):
             return
@@ -302,8 +302,8 @@ class MenusMixin:
         self.grid_action.setEnabled(x.current is not None)
         self.grid_action.setText("Back to the Map" if x._grid_shown else "Figure Grid")
         phase = x.server_phase()
-        self.server_action.setText({"starting": "Cancel Server Start",
-                                    "running": "Stop Query Server"}.get(phase, "Start Query Server"))
+        self.server_action.setText({"starting": "Cancel Tessellation Load", "running": "Unload Tessellation"}.get(
+            phase, "Load Tessellation" if x.server_btn.text() == "Load" else "Build Tessellation"))
         self.server_action.setEnabled(x.server_btn.isEnabled() and (on or phase != "stopped"))
 
     def _sync_run_actions(self, tab: int):

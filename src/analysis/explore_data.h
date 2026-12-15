@@ -1,0 +1,125 @@
+// The data side of the Explore tab (python/gui/grids.py), no Qt: the field tables, which runs have grids (the TNG
+// layout under the data root and the custom-snapshot output folders), and what each run's grids are (dimension,
+// cells, precision, box, redshift, the fields a map can show and how their velocity derivatives are meant).
+#pragma once
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+#include <vector>
+
+#include <boost/json.hpp>
+
+namespace lamina::explore {
+
+namespace json = boost::json;
+
+// ---- the field tables (grids.FIELDS and friends)
+struct Field {
+    std::string name, suffix;
+    int ncomp = 1;
+    bool ps_only = false;
+};
+const std::vector<Field>& fields();                       // dtfelib's + scalar, scalar_gradient, velocity_std
+const Field* field(const std::string& name);
+const std::vector<std::pair<std::string, std::string>>& field_labels();   // menu order
+std::string field_label_base(const std::string& name);    // FIELD_LABELS.get(name, name)
+std::string field_help(const std::string& name);          // FIELD_HELP ('' when none)
+std::string field_unit(const std::string& name);          // FIELD_UNITS ('' for a number or a count)
+std::optional<double> scale_exp(const std::string& name); // u-units -> peculiar km/s exponent of a
+int ncomp_of(const std::string& name, int dim = 3);
+std::vector<std::string> components(const std::string& name, int ncomp, int dim = 3);
+bool is_gradient_field(const std::string& name);          // the velocity derivatives (MEAN_FIELD_NAMES)
+bool is_curl_field(const std::string& name);
+bool is_vector_field(const std::string& name);
+bool is_web_field(const std::string& name);
+bool is_eigen_field(const std::string& name);
+bool log_default_name(const std::string& name);           // LOG_DEFAULT
+bool diverging_name(const std::string& name);             // DIVERGING
+std::vector<std::string> web_classes(int dim = 3);
+std::string component_suffix(const std::string& component);
+std::string colourbar_label(const std::string& label, const std::string& field, const std::string& component, bool log);
+inline constexpr const char* kPsPrefix = "ps_output";
+inline constexpr const char* kDtfePrefix = "output";
+
+// (n, bytes per value) of a raw n^dim x ncomp float32 / float64 grid file; nullopt when the size fits neither
+std::optional<std::pair<int64_t, int>> grid_shape(const std::string& path, int ncomp, int dim = 3);
+
+struct FieldFile {
+    std::string name, path;
+    int ncomp = 1;
+    bool averaged = true;
+};
+
+using Box = std::pair<std::vector<double>, std::vector<double>>;    // (lo, hi) corners in Mpc, 2 or 3 entries each
+
+// The grid files of one run: '<dir>/<prefix>.*' (grids.OutputSet). dim 2 or 3, else the settings sidecar's, else read
+// off the file sizes.
+class OutputSet {
+public:
+    OutputSet(const std::string& root, std::optional<Box> box = std::nullopt, std::optional<double> redshift = std::nullopt,
+              const std::string& title = "", std::optional<int> dim = std::nullopt, const std::string& sim = "",
+              std::optional<int64_t> snap = std::nullopt);
+    explicit operator bool() const { return !files.empty() && n > 0; }
+
+    std::string root, dir, prefix, title, sim;
+    std::optional<int64_t> snap;
+    int dim = 3;
+    int64_t n = 0;
+    int bytes = 4;                                        // the dtype: 4 float32, 8 float64
+    std::vector<FieldFile> files;                         // FIELDS order
+    std::optional<Box> box;
+    std::optional<double> redshift;
+    // a coarse copy's output (grids.CoarseOutputSet, explore_slice.h coarse_output): the full output it copies and its
+    // cells per side; what depends on the run rather than on the grids (estimator, factors, the mean field) is parent's
+    std::shared_ptr<const OutputSet> parent;
+    int64_t level = 0;
+
+    const FieldFile* file(const std::string& name) const;
+    bool has(const std::string& name) const { return file(name) != nullptr; }
+    std::vector<std::string> field_names() const;         // fields(): stored + derived, FIELD_LABELS order
+    std::vector<std::pair<std::string, int>> derived_fields() const;
+    int ncomp(const std::string& name) const;
+    std::vector<double> lo() const;                       // three entries
+    std::vector<double> length() const;                   // three entries (a 2D grid's z: 0; no box: cell units)
+    std::string estimator_label() const;                  // 'PS-DTFE' | 'DTFE'
+    std::string type_label() const;
+    std::string mean_field_reason() const;                // '' when the mean field can be computed
+    // the grid is a whole periodic box (the sidecar's 'periodic', default yes, and no 'window'): its planes wrap at
+    // their edges (smoothing, contours); else they end there (smoothing mirrors)
+    bool wraps() const;
+    bool face_gradient() const;
+    std::string gradient_family(const std::string& name, const std::string& gradient = "stored") const;
+    bool from_velocity(const std::string& name, const std::string& gradient = "stored") const;
+    double velocity_factor(const std::string& name) const;
+    std::string scalar_dataset() const;
+    std::pair<double, std::string> scalar_units() const;
+    std::optional<std::string> snapshot_file() const;
+    std::optional<double> hubble() const;                 // the h of an h-free box (saved figures' Mpc/h)
+    std::optional<double> header_hubble() const;         // the snapshot's HubbleParam
+    std::string field_key(const std::string& name) const;
+    std::string field_label(const std::string& name, const std::string& family = "",
+                            std::optional<bool> qualify = std::nullopt) const;
+    bool diverging(const std::string& name, const std::string& component = "") const;
+    bool log_default(const std::string& name) const;
+    std::optional<json::object> sidecar() const;
+
+private:
+    mutable std::optional<std::string> estimator_, mf_reason_, scalar_ds_;
+    mutable std::optional<std::pair<double, std::string>> scalar_units_;
+    mutable std::optional<std::optional<double>> hubble_, header_h_;
+    mutable std::optional<std::vector<std::pair<std::string, int>>> derived_;
+};
+
+std::optional<json::object> sidecar(const std::string& root);               // '<root>.gui.json'
+// A snapshot header attribute's first value (nullopt: unreadable or absent)
+std::optional<double> header_value(const std::string& file, const std::string& attr);
+std::optional<Box> custom_box(const json::object& settings);
+std::optional<double> custom_redshift(const json::object& settings);
+// (menu title, run) for every run with grids: the TNG layout under the data root, then the custom output folders
+std::vector<std::pair<std::string, std::shared_ptr<OutputSet>>> find_outputs(const std::string& data_root,
+                                                                             const std::vector<std::string>& extra_dirs);
+bool sim_less(const std::string& a, const std::string& b);                  // sim_sort_key order
+
+}  // namespace lamina::explore

@@ -1,0 +1,948 @@
+// The data side of the Explore tab (python/gui/grids.py), no Qt. See explore_data.h.
+#include "explore_data.h"
+
+#include <sys/stat.h>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <limits>
+#include <set>
+#include <sstream>
+
+#include "fieldset.h"
+#include "h5util.h"
+#include "runlog.h"
+#include "util.h"
+
+namespace lamina::explore {
+
+namespace fs = std::filesystem;
+
+namespace {
+
+// generated from python/gui/grids.py (FIELD_LABELS, FIELD_HELP, FIELD_UNITS)
+const std::vector<std::pair<std::string, std::string>> kLabels = {
+    {"density", "density ρ/ρ̄"},
+    {"streams", "stream count"},
+    {"hidden_streams", "hidden streams"},
+    {"velocity", "velocity"},
+    {"divergence", "velocity divergence"},
+    {"vorticity", "vorticity"},
+    {"shear", "shear"},
+    {"gradient", "velocity gradient"},
+    {"divergence_streams", "velocity divergence (stream average ⟨∇v⟩)"},
+    {"vorticity_streams", "vorticity (stream average ⟨∇v⟩)"},
+    {"shear_streams", "shear (stream average ⟨∇v⟩)"},
+    {"gradient_streams", "velocity gradient (stream average ⟨∇v⟩)"},
+    {"mass_flux_divergence", "mass flux divergence"},
+    {"dispersion", "velocity dispersion"},
+    {"dispersion_tensor", "dispersion tensor"},
+    {"caustic", "caustic (fold) cells"},
+    {"caustic_class", "caustic class"},
+    {"tet_touch", "tetrahedra touching"},
+    {"tweb", "T-web class"},
+    {"tweb_eigenvalues", "T-web eigenvalues"},
+    {"vweb", "V-web class"},
+    {"vweb_eigenvalues", "V-web eigenvalues"},
+    {"scalar", "per-particle scalar"},
+    {"scalar_gradient", "scalar gradient"},
+    {"velocity_std", "velocity spread in the cell"},
+};
+const std::map<std::string, std::string> kHelp = {
+    {"streams", "How many streams overlap the cell: 1 = single-stream, 3, 5, … in folds."},
+    {"hidden_streams", "1 = the cell holds multi-stream volume its stream count misses (a fold thinner than the sampling).\n2 = a tetrahedron too small to be sampled left its mass here (usually of the same stream).\n3 = both."},
+    {"caustic", "1 = a fold caustic crosses the cell: a folded tetrahedron overlaps it (stream count above 1, or hidden-streams bit 1). Exact for every periodic phase-space run."},
+    {"scalar", "The particles' own value of the run's scalar dataset (SCALAR_DATASET, e.g. the potential): in standard DTFE the cell average of the linear interpolant of the particles' values, in PS-DTFE the streams' mean weighted by their volume in the cell. A TNG field is shown in physical units: the stored value times a^a_scaling, its own attribute in the snapshot (the potential in (km/s)², the Subfind densities in 10¹⁰ M☉/kpc³, the smoothing length in kpc)."},
+    {"divergence_streams", "The stream average of each stream's own divergence (from ⟨∇v⟩), written beside an Exact run's divergence of the mean flow (from ∇⟨v⟩, exact face sums): the grid a Fast run stores as its divergence. The two agree in single-stream cells."},
+    {"vorticity_streams", "The stream average of each stream's own vorticity (from ⟨∇v⟩), written beside an Exact run's vorticity of the mean flow (from ∇⟨v⟩, exact face sums): the grid a Fast run stores as its vorticity. The two agree in single-stream cells."},
+    {"shear_streams", "The stream average of each stream's own shear (from ⟨∇v⟩), written beside an Exact run's shear of the mean flow (from ∇⟨v⟩, exact face sums): the grid a Fast run stores as its shear. The two agree in single-stream cells."},
+    {"gradient_streams", "The stream average of each stream's own velocity gradient (from ⟨∇v⟩), written beside an Exact run's velocity gradient of the mean flow (from ∇⟨v⟩, exact face sums): the grid a Fast run stores as its velocity gradient. The two agree in single-stream cells."},
+    {"mass_flux_divergence", "∇·(Σ ρ_s v_s), the streams' momentum (ρ/ρ̄ times velocity) out of the cell per volume, from exact face sums: by continuity the rate the cell loses mass (an Exact run in 3D)."},
+    {"scalar_gradient", "The gradient of the run's per-particle scalar (its norm or one component); for the potential this is minus the gravitational acceleration, per Mpc."},
+    {"velocity_std", "Standard DTFE: the standard deviation of the velocities sampled in the cell (the spread its cell average is taken over), in km/s."},
+};
+const std::map<std::string, std::string> kUnits = {
+    {"velocity", "km/s"},
+    {"divergence", "km/s/Mpc"},
+    {"vorticity", "km/s/Mpc"},
+    {"shear", "km/s/Mpc"},
+    {"gradient", "km/s/Mpc"},
+    {"divergence_streams", "km/s/Mpc"},
+    {"vorticity_streams", "km/s/Mpc"},
+    {"shear_streams", "km/s/Mpc"},
+    {"gradient_streams", "km/s/Mpc"},
+    {"mass_flux_divergence", "km/s/Mpc"},
+    {"dispersion", "(km/s)²"},
+    {"dispersion_tensor", "(km/s)²"},
+    {"velocity_std", "km/s"},
+};
+
+const std::map<std::string, std::string> kScalarUnits = {
+    {"Potential", "(km/s)²"}, {"SubfindVelDisp", "km/s"}, {"SubfindHsml", "kpc"},
+    {"SubfindDensity", "10¹⁰ M☉/kpc³"}, {"SubfindDMDensity", "10¹⁰ M☉/kpc³"}};
+const std::map<std::string, std::string> kScalarNames = {{"Potential", "Gravitational potential"}};
+const std::set<std::string> kSignedScalars = {"Potential"};
+const std::set<std::string> kLogScalars = {"SubfindDensity", "SubfindDMDensity"};
+const std::map<std::string, int> kNcomp2d = {{"velocity", 2},         {"gradient", 4},         {"dispersion_tensor", 3},
+                                             {"shear", 2},            {"vorticity", 1},        {"tweb_eigenvalues", 2},
+                                             {"vweb_eigenvalues", 2}, {"scalar_gradient", 2}};
+const std::map<std::string, std::vector<std::string>> kComponents2d = {
+    {"velocity", {"norm", "x", "y"}},
+    {"gradient", {"trace (divergence)", "xx", "xy", "yx", "yy"}},
+    {"dispersion_tensor", {"xx", "xy", "yy"}},
+    {"shear", {"xx", "xy"}},
+    {"shear_streams", {"xx", "xy"}},
+    {"scalar_gradient", {"norm", "x", "y"}},
+    {"gradient_streams", {"trace (divergence)", "xx", "xy", "yx", "yy"}}};
+const std::map<int, std::vector<std::string>> kComponents = {
+    {3, {"norm", "x", "y", "z"}},
+    {5, {"xx", "xy", "xz", "yy", "yz"}},
+    {6, {"xx", "xy", "xz", "yy", "yz", "zz"}},
+    {9, {"trace (divergence)", "xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"}}};
+const std::set<std::string> kGradient = {"gradient", "divergence", "shear", "vorticity", "vweb", "vweb_eigenvalues"};
+const std::set<std::string> kCurl = {"vorticity", "vorticity_streams"};
+const std::set<std::string> kLogDefault = {"density", "dispersion", "tet_touch"};
+const std::set<std::string> kDiverging = {"divergence", "vorticity", "gradient", "shear", "tweb_eigenvalues",
+                                          "vweb_eigenvalues", "divergence_streams", "vorticity_streams",
+                                          "gradient_streams", "shear_streams", "mass_flux_divergence"};
+const char* const kDerived[] = {"divergence", "shear"};
+const std::map<std::string, std::string> kQualifier = {{"mean", "mean field ∇⟨v⟩"},
+                                                       {"stream", "stream average ⟨∇v⟩"}};
+
+bool is_file(const std::string& p) {
+    std::error_code ec;
+    return fs::is_regular_file(p, ec);
+}
+bool is_dir(const std::string& p) {
+    std::error_code ec;
+    return fs::is_directory(p, ec);
+}
+int64_t file_size(const std::string& p) {
+    struct stat st {};
+    return ::stat(p.c_str(), &st) == 0 ? int64_t(st.st_size) : -1;
+}
+std::string name_of(const std::string& p) { return fs::path(p).filename().string(); }
+std::string parent_of(const std::string& p) { return fs::path(p).parent_path().string(); }
+
+bool truthy(const json::value* v) {
+    if (!v || v->is_null()) return false;
+    if (v->is_bool()) return v->as_bool();
+    if (v->is_int64()) return v->as_int64() != 0;
+    if (v->is_uint64()) return v->as_uint64() != 0;
+    if (v->is_double()) return v->as_double() != 0.0;
+    if (v->is_string()) return !v->as_string().empty();
+    if (v->is_array()) return !v->as_array().empty();
+    return !v->as_object().empty();
+}
+std::optional<double> number(const json::value* v) {
+    if (!v) return std::nullopt;
+    if (v->is_double()) return v->as_double();
+    if (v->is_int64()) return double(v->as_int64());
+    if (v->is_uint64()) return double(v->as_uint64());
+    if (v->is_bool()) return v->as_bool() ? 1.0 : 0.0;
+    if (v->is_string()) return runlog::py_float_text(std::string(v->as_string()));
+    return std::nullopt;
+}
+std::optional<int> dim_of(const json::value* v) {       // a sidecar's dim when it is 2 or 3 (True == 1 is neither)
+    if (!v || v->is_bool()) return std::nullopt;
+    const auto d = number(v);
+    if (!d || v->is_string()) return std::nullopt;
+    if (*d == 2.0) return 2;
+    if (*d == 3.0) return 3;
+    return std::nullopt;
+}
+
+// pathlib's sort order: by path components
+bool path_less(const fs::path& a, const fs::path& b) {
+    return std::lexicographical_compare(a.begin(), a.end(), b.begin(), b.end(),
+                                        [](const fs::path& x, const fs::path& y) { return x.native() < y.native(); });
+}
+
+// fnmatch of one name ('*' and literal text only: the patterns here)
+bool match(const std::string& pat, const std::string& s) {
+    size_t p = 0, i = 0, star = std::string::npos, mark = 0;
+    while (i < s.size()) {
+        if (p < pat.size() && pat[p] == '*') {
+            star = p++;
+            mark = i;
+        } else if (p < pat.size() && pat[p] == s[i]) {
+            p++;
+            i++;
+        } else if (star != std::string::npos) {
+            p = star + 1;
+            i = ++mark;
+        } else {
+            return false;
+        }
+    }
+    while (p < pat.size() && pat[p] == '*') p++;
+    return p == pat.size();
+}
+
+// Path(base).glob('a/b/c') for patterns of plain names and '*': every part but the last names folders
+std::vector<std::string> glob(const std::string& base, const std::vector<std::string>& parts) {
+    std::vector<fs::path> level = {fs::path(base)};
+    for (size_t k = 0; k < parts.size(); k++) {
+        const bool last = k + 1 == parts.size();
+        std::vector<fs::path> next;
+        for (const auto& d : level) {
+            std::error_code ec;
+            for (fs::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) {
+                const std::string nm = it->path().filename().string();
+                if (!match(parts[k], nm)) continue;
+                std::error_code e2;
+                if (last || fs::is_directory(it->path(), e2)) next.push_back(it->path());
+            }
+        }
+        level = std::move(next);
+    }
+    std::sort(level.begin(), level.end(), path_less);
+    std::vector<std::string> out;
+    for (const auto& p : level) out.push_back(p.string());
+    return out;
+}
+
+std::string stem(const std::string& name) {             // pathlib's .stem
+    const auto dot = name.rfind('.');
+    return dot == std::string::npos || dot == 0 ? name : name.substr(0, dot);
+}
+
+std::string read_text(const std::string& path, bool& ok) {
+    std::ifstream in(path, std::ios::binary);
+    ok = bool(in);
+    std::ostringstream ss;
+    ss << in.rdbuf();
+    return ss.str();
+}
+
+// Header attributes of an HDF5 file (nullopt: unreadable or absent)
+std::optional<double> header_attr(const std::string& file, const std::string& attr) {
+    try {
+        h5::quiet();
+        h5::Id f = h5::open_file(file);
+        h5::Id g = h5::open_group(f, "Header");
+        if (!h5::has_attr(g, attr)) return std::nullopt;
+        const auto v = h5::attr_doubles(g, attr);
+        if (v.empty()) return std::nullopt;
+        return v[0];
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::vector<std::string> combined_files(const std::string& dir) {
+    std::vector<std::string> out;
+    for (const auto& f : glob(dir, {"combined_*.hdf5"})) {
+        const std::string nm = name_of(f);       // combined_[0-9][0-9][0-9].hdf5
+        if (nm.size() == 17 && std::isdigit((unsigned char)nm[9]) && std::isdigit((unsigned char)nm[10]) &&
+            std::isdigit((unsigned char)nm[11]))
+            out.push_back(f);
+    }
+    return out;
+}
+
+// ((lo, hi), redshift) of a TNG-layout snapshot from its combined file (h-free ckpc -> Mpc)
+std::pair<std::optional<Box>, std::optional<double>> tng_box(const std::string& snapdir) {
+    const auto files = combined_files(snapdir);
+    if (files.empty()) return {std::nullopt, std::nullopt};
+    const auto b = header_attr(files[0], "BoxSize");
+    if (!b) return {std::nullopt, std::nullopt};
+    const double box = *b / 1000.0;
+    const auto z = header_attr(files[0], "Redshift");
+    return {Box{{0.0, 0.0, 0.0}, {box, box, box}}, z ? *z : 0.0};
+}
+
+std::optional<std::pair<int64_t, int>> grid_shape_size(int64_t size, int ncomp, int dim) {
+    if (size < 0) return std::nullopt;
+    for (int item : {4, 8}) {
+        const double x = double(size) / item / ncomp;
+        const int64_t n = int64_t(std::nearbyint(std::pow(x, 1.0 / dim)));
+        int64_t cells = 1;
+        for (int d = 0; d < dim; d++) cells *= n;
+        if (n > 0 && cells * ncomp * item == size) return std::pair<int64_t, int>{n, item};
+    }
+    return std::nullopt;
+}
+
+int64_t cells_of(int64_t n, int dim) { return dim == 3 ? n * n * n : n * n; }
+
+struct Fit {
+    int hits = 0;
+    int64_t n = 0;
+    int bytes = 0;
+};
+Fit fits(const std::vector<std::pair<std::string, std::string>>& files, int dim) {
+    Fit f;
+    for (const auto& [name, path] : files) {
+        if (auto s = grid_shape(path, ncomp_of(name, dim), dim)) {
+            f.n = s->first;
+            f.bytes = s->second;
+            break;
+        }
+    }
+    if (!f.n) return f;
+    for (const auto& [name, path] : files)
+        if (file_size(path) == cells_of(f.n, dim) * ncomp_of(name, dim) * f.bytes) f.hits++;
+    return f;
+}
+
+std::vector<double> read_values(const std::string& path, int bytes, size_t count) {
+    std::vector<double> out;
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return out;
+    std::vector<char> buf(count * size_t(bytes));
+    in.read(buf.data(), std::streamsize(buf.size()));
+    const size_t got = size_t(in.gcount()) / size_t(bytes);
+    out.resize(got);
+    for (size_t i = 0; i < got; i++) {
+        if (bytes == 4) {
+            float v;
+            std::memcpy(&v, buf.data() + i * 4, 4);
+            out[i] = v;
+        } else {
+            std::memcpy(&out[i], buf.data() + i * 8, 8);
+        }
+    }
+    return out;
+}
+
+bool look_like_stream_counts(const std::string& path, int bytes) {
+    std::ifstream in(path, std::ios::binary);
+    if (!in) return false;
+    const size_t count = 65536 / size_t(bytes);
+    std::vector<char> buf(count * size_t(bytes));
+    in.read(buf.data(), std::streamsize(buf.size()));
+    const size_t got = size_t(in.gcount()) / size_t(bytes);
+    if (got == 0) return false;
+    size_t good = 0;
+    for (size_t i = 0; i < got; i++) {
+        if (bytes == 4) {               // in float32 throughout, as numpy compares a float32 array with 1e-3
+            float v;
+            std::memcpy(&v, buf.data() + i * 4, 4);
+            const float w = std::nearbyint(v);
+            if (std::isfinite(v) && w >= 1.0f && std::fabs(v - w) < 1e-3f) good++;
+        } else {
+            double v;
+            std::memcpy(&v, buf.data() + i * 8, 8);
+            const double w = std::nearbyint(v);
+            if (std::isfinite(v) && w >= 1.0 && std::fabs(v - w) < 1e-3) good++;
+        }
+    }
+    return double(good) / double(got) > 0.5;
+}
+
+double nanmedian_abs_diff(const std::vector<double>& x, size_t step, bool& any_finite) {
+    std::vector<double> d;
+    any_finite = false;
+    for (size_t i = step; i < x.size(); i++) {
+        const double v = std::fabs(x[i] - x[i - step]);
+        if (std::isfinite(v)) any_finite = true;
+        if (!std::isnan(v)) d.push_back(v);
+    }
+    if (!any_finite || d.empty()) return 0.0;
+    std::sort(d.begin(), d.end());
+    const size_t m = d.size() / 2;
+    return d.size() % 2 ? d[m] : (d[m - 1] + d[m]) / 2.0;
+}
+
+int ambiguous_dim(const std::string& root, std::pair<int64_t, int> plane, std::pair<int64_t, int> cube) {
+    const std::string dir = parent_of(root), prefix = name_of(root);
+    if (plane.second != cube.second) {
+        for (const char* sfx : {"a_streams", "streams"}) {
+            const std::string p = dir + "/" + prefix + "." + sfx;
+            if (is_file(p)) {
+                const bool as_plane = look_like_stream_counts(p, plane.second);
+                const bool as_cube = look_like_stream_counts(p, cube.second);
+                if (as_plane != as_cube) return as_plane ? 2 : 3;
+                break;
+            }
+        }
+        return 3;
+    }
+    std::string path;
+    for (const char* sfx : {"a_den", "den"})
+        if (is_file(dir + "/" + prefix + "." + sfx)) {
+            path = dir + "/" + prefix + "." + sfx;
+            break;
+        }
+    const int64_t n = plane.first, m = cube.first;
+    if (path.empty() || n <= m) return 3;
+    const auto x = read_values(path, plane.second, size_t(std::min(n * n, 64 * n)));
+    if (int64_t(x.size()) <= n) return 3;
+    bool fc = false, fp = false;
+    const double d_cube = nanmedian_abs_diff(x, size_t(m), fc);
+    const double d_plane = nanmedian_abs_diff(x, size_t(n), fp);
+    return d_plane < 0.8 * d_cube ? 2 : 3;
+}
+
+}  // namespace
+
+std::optional<double> header_value(const std::string& file, const std::string& attr) { return header_attr(file, attr); }
+
+// ------------------------------------------------------------------------------------------------ tables
+const std::vector<Field>& fields() {
+    static const std::vector<Field> t = [] {
+        std::vector<Field> v;
+        for (const auto& f : fields_table()) v.push_back({f.name, f.suffix, f.ncomp, f.ps_only});
+        v.push_back({"scalar", "scalar", 1, false});
+        v.push_back({"scalar_gradient", "scalarGrad", 3, false});
+        v.push_back({"velocity_std", "velStd", 1, false});
+        return v;
+    }();
+    return t;
+}
+const Field* field(const std::string& name) {
+    for (const auto& f : fields())
+        if (f.name == name) return &f;
+    return nullptr;
+}
+const std::vector<std::pair<std::string, std::string>>& field_labels() { return kLabels; }
+std::string field_label_base(const std::string& name) {
+    for (const auto& [k, v] : kLabels)
+        if (k == name) return v;
+    return name;
+}
+std::string field_help(const std::string& name) {
+    const auto it = kHelp.find(name);
+    return it == kHelp.end() ? "" : it->second;
+}
+std::string field_unit(const std::string& name) {
+    const auto it = kUnits.find(name);
+    return it == kUnits.end() ? "" : it->second;
+}
+std::optional<double> scale_exp(const std::string& name) {
+    if (name == "velocity_std") return 0.5;
+    return velocity_scale_exp(name);
+}
+int ncomp_of(const std::string& name, int dim) {
+    if (dim == 2)
+        if (auto it = kNcomp2d.find(name); it != kNcomp2d.end()) return it->second;
+    const Field* f = field(name);
+    return f ? f->ncomp : 1;
+}
+std::vector<std::string> components(const std::string& name, int ncomp, int dim) {
+    if (ncomp <= 1) return {"value"};
+    if (is_eigen_field(name)) {
+        std::vector<std::string> l = {"λ1", "λ2", "λ3"};
+        l.resize(size_t(std::min(ncomp, 3)));
+        return l;
+    }
+    if (dim == 2)
+        if (auto it = kComponents2d.find(name); it != kComponents2d.end()) return it->second;
+    if (dim != 2)
+        if (auto it = kComponents.find(ncomp); it != kComponents.end()) return it->second;
+    std::vector<std::string> out;
+    for (int i = 0; i < ncomp; i++) out.push_back(std::to_string(i + 1));
+    return out;
+}
+bool is_gradient_field(const std::string& name) { return kGradient.count(name) > 0; }
+bool is_curl_field(const std::string& name) { return kCurl.count(name) > 0; }
+bool is_vector_field(const std::string& name) { return name == "velocity" || is_curl_field(name); }
+bool is_web_field(const std::string& name) { return name == "tweb" || name == "vweb"; }
+bool is_eigen_field(const std::string& name) { return name == "tweb_eigenvalues" || name == "vweb_eigenvalues"; }
+bool log_default_name(const std::string& name) { return kLogDefault.count(name) > 0; }
+bool diverging_name(const std::string& name) { return kDiverging.count(name) > 0; }
+std::vector<std::string> web_classes(int dim) {
+    if (dim == 2) return {"void", "filament", "node"};
+    return {"void", "wall", "filament", "node"};
+}
+std::string component_suffix(const std::string& component) {
+    return component == "value" || component.empty() ? "" : ", " + component;
+}
+std::string colourbar_label(const std::string& label, const std::string& field, const std::string& component, bool log) {
+    const std::string unit = field_unit(field);
+    return (log ? "log₁₀ " : "") + label + component_suffix(component) + (unit.empty() ? "" : " [" + unit + "]");
+}
+
+std::optional<std::pair<int64_t, int>> grid_shape(const std::string& path, int ncomp, int dim) {
+    return grid_shape_size(file_size(path), ncomp, dim);
+}
+
+// ------------------------------------------------------------------------------------------------ OutputSet
+OutputSet::OutputSet(const std::string& root_, std::optional<Box> box_, std::optional<double> redshift_,
+                     const std::string& title_, std::optional<int> dim_, const std::string& sim_,
+                     std::optional<int64_t> snap_)
+    : root(root_), dir(parent_of(root_)), prefix(name_of(root_)), sim(sim_), snap(snap_), box(std::move(box_)),
+      redshift(redshift_) {
+    title = title_.empty() ? name_of(dir) + "/" + prefix : title_;
+    std::vector<FieldFile> found;
+    for (const auto& f : fields()) {
+        for (bool averaged : {true, false}) {
+            const std::string p = dir + "/" + prefix + "." + (averaged ? "a_" : "") + f.suffix;
+            if (is_file(p)) {
+                found.push_back({f.name, p, f.ncomp, averaged});
+                break;
+            }
+        }
+    }
+    std::optional<int> d = dim_ && (*dim_ == 2 || *dim_ == 3) ? dim_ : std::nullopt;
+    if (!d) {
+        if (auto side = sidecar()) d = dim_of(side->if_contains("dim"));
+    }
+    std::vector<std::pair<std::string, std::string>> paths;
+    for (const auto& ff : found) paths.emplace_back(ff.name, ff.path);
+    const Fit f3 = fits(paths, 3), f2 = fits(paths, 2);
+    if (!d) {
+        d = f3.hits > f2.hits ? 3
+            : f2.hits > f3.hits ? 2
+            : f3.hits ? ambiguous_dim(root, {f2.n, f2.bytes}, {f3.n, f3.bytes})
+                      : 3;
+    }
+    dim = *d;
+    n = dim == 3 ? f3.n : f2.n;
+    bytes = dim == 3 ? f3.bytes : f2.bytes;
+    if (n) {
+        for (auto& ff : found) {
+            ff.ncomp = ncomp_of(ff.name, dim);
+            if (file_size(ff.path) == cells_of(n, dim) * ff.ncomp * bytes) files.push_back(ff);
+        }
+    }
+    if (!bytes) bytes = 4;
+}
+
+const FieldFile* OutputSet::file(const std::string& name) const {
+    for (const auto& f : files)
+        if (f.name == name) return &f;
+    return nullptr;
+}
+
+std::vector<std::pair<std::string, int>> OutputSet::derived_fields() const {
+    if (!derived_) {
+        std::vector<std::pair<std::string, int>> d;
+        if (!parent && !files.empty() && n && estimator_label() == "PS-DTFE" && mean_field_reason().empty())
+            for (const char* nm : kDerived)
+                if (!has(nm)) d.emplace_back(nm, ncomp_of(nm, dim));
+        derived_ = d;
+    }
+    return *derived_;
+}
+
+std::vector<std::string> OutputSet::field_names() const {
+    const auto der = derived_fields();
+    std::vector<std::string> out;
+    for (const auto& [nm, _] : kLabels) {
+        const bool d = std::any_of(der.begin(), der.end(), [&](const auto& p) { return p.first == nm; });
+        if (has(nm) || d) out.push_back(nm);
+    }
+    return out;
+}
+
+int OutputSet::ncomp(const std::string& name) const {
+    if (const FieldFile* f = file(name)) return f->ncomp;
+    for (const auto& [nm, c] : derived_fields())
+        if (nm == name) return c;
+    return ncomp_of(name, dim);
+}
+
+std::vector<double> OutputSet::lo() const {
+    if (!box) return {0.0, 0.0, 0.0};
+    std::vector<double> l = box->first;
+    if (l.size() == 2) l.push_back(0.0);
+    return l;
+}
+
+std::vector<double> OutputSet::length() const {
+    std::vector<double> out;
+    if (!box) {
+        out.assign(3, double(n ? n : 1));
+    } else {
+        for (size_t i = 0; i < box->first.size() && i < box->second.size(); i++)
+            out.push_back(box->second[i] - box->first[i]);
+        if (out.size() == 2) out.push_back(0.0);
+    }
+    if (dim == 2 && out.size() > 2) out[2] = 0.0;
+    return out;
+}
+
+std::optional<json::object> OutputSet::sidecar() const { return explore::sidecar(root); }
+
+std::string OutputSet::estimator_label() const {
+    if (parent) return parent->estimator_label();
+    if (!estimator_) {
+        std::string est;
+        if (auto s = sidecar()) {
+            if (const json::value* e = s->if_contains("estimator"); e && e->is_string() &&
+                                                                    (e->as_string() == "ps" || e->as_string() == "dtfe"))
+                est = std::string(e->as_string());
+        }
+        if (est.empty()) est = has("streams") || prefix.rfind("ps", 0) == 0 ? "ps" : "dtfe";
+        estimator_ = est == "ps" ? "PS-DTFE" : "DTFE";
+    }
+    return *estimator_;
+}
+
+std::string OutputSet::type_label() const {
+    const std::string lab = estimator_label();
+    const std::string def = lab == "PS-DTFE" ? kPsPrefix : kDtfePrefix;
+    return prefix == def ? lab : lab + " · " + prefix;
+}
+
+std::string OutputSet::mean_field_reason() const {
+    if (parent) return parent->mean_field_reason();
+    if (!mf_reason_) {
+        const auto side = sidecar().value_or(json::object{});
+        const json::value* periodic = side.if_contains("periodic");
+        const auto len = length();
+        const double mx = *std::max_element(len.begin(), len.end());
+        const double ptp = mx - *std::min_element(len.begin(), len.end());
+        mf_reason_ = estimator_label() != "PS-DTFE" ? "standard DTFE stores the mean field"
+                     : dim != 3                     ? "a 2D grid: the mean field is computed for 3D grids only"
+                     : !has("velocity")             ? "no velocity grid to compute it from"
+                     : (periodic && !truthy(periodic)) ? "not a periodic box"
+                     : truthy(side.if_contains("window")) ? "a window of the grid, not the whole periodic box"
+                     : !box                                ? "the box is not known"
+                     : ptp > 1e-9 * mx                     ? "the box is not a cube"
+                                                           : "";
+    }
+    return *mf_reason_;
+}
+
+bool OutputSet::wraps() const {
+    if (parent) return parent->wraps();
+    const auto side = sidecar().value_or(json::object{});
+    const json::value* periodic = side.if_contains("periodic");
+    return !(periodic && !truthy(periodic)) && !truthy(side.if_contains("window"));
+}
+
+bool OutputSet::face_gradient() const {
+    if (parent) return parent->face_gradient();
+    return estimator_label() == "PS-DTFE" && has("divergence_streams");
+}
+
+std::string OutputSet::gradient_family(const std::string& name, const std::string& gradient) const {
+    if (!is_gradient_field(name)) return "";
+    for (const auto& [nm, _] : derived_fields())
+        if (nm == name) return "mean";
+    if (estimator_label() != "PS-DTFE" || face_gradient()) return "mean";
+    return gradient == "mean-field" && mean_field_reason().empty() ? "mean" : "stream";
+}
+
+bool OutputSet::from_velocity(const std::string& name, const std::string& gradient) const {
+    for (const auto& [nm, _] : derived_fields())
+        if (nm == name) return true;
+    return gradient == "mean-field" && gradient_family(name, gradient) == "mean" && estimator_label() == "PS-DTFE" &&
+           !face_gradient();
+}
+
+double OutputSet::velocity_factor(const std::string& name) const {
+    if (parent) return parent->velocity_factor(name);
+    if (name == "scalar" || name == "scalar_gradient") return scalar_units().first;
+    const auto e = scale_exp(name);
+    if (!e || !redshift) return 1.0;
+    return std::pow(1.0 / (1.0 + *redshift), *e);
+}
+
+std::optional<std::string> OutputSet::snapshot_file() const {
+    if (!sim.empty()) {
+        if (snap) {
+            char nm[64];
+            std::snprintf(nm, sizeof nm, "/combined_%03lld.hdf5", (long long)*snap);
+            if (is_file(dir + nm)) return dir + nm;
+        }
+        const auto files = combined_files(dir);
+        if (files.empty()) return std::nullopt;
+        return files[0];
+    }
+    if (auto s = sidecar())
+        if (const json::value* f = s->if_contains("input_file"); f && truthy(f) && f->is_string())
+            return std::string(f->as_string());
+    return std::nullopt;
+}
+
+std::string OutputSet::scalar_dataset() const {
+    if (scalar_ds_) return *scalar_ds_;
+    std::string name;
+    if (auto s = sidecar())
+        if (const json::value* v = s->if_contains("scalar_dataset"); v && truthy(v))
+            name = v->is_string() ? std::string(v->as_string()) : json::serialize(*v);
+    if (name.empty()) {
+        for (const char* log : {".runlog", ".a_scalar.log"}) {
+            bool ok = false;
+            const std::string text = read_text(root + log, ok);
+            if (!ok) continue;
+            auto word_ok = [](char c, bool quote) {
+                return !(c == '/' || c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v' ||
+                         (quote && c == '\''));
+            };
+            std::string found;
+            // re.findall(r"reading the scalar dataset '([^'/\s]+)'"): the last
+            const std::string a = "reading the scalar dataset '";
+            for (size_t p = text.find(a); p != std::string::npos; p = text.find(a, p + 1)) {
+                size_t q = p + a.size(), e = q;
+                while (e < text.size() && word_ok(text[e], true)) e++;
+                if (e > q && e < text.size() && text[e] == '\'') found = text.substr(q, e - q);
+            }
+            if (found.empty()) {   // re.findall(r"--scalar-dataset[ =]+([^\s/]+)")
+                const std::string b = "--scalar-dataset";
+                for (size_t p = text.find(b); p != std::string::npos; p = text.find(b, p + 1)) {
+                    size_t q = p + b.size();
+                    const size_t q0 = q;
+                    while (q < text.size() && (text[q] == ' ' || text[q] == '=')) q++;
+                    if (q == q0) continue;
+                    size_t e = q;
+                    while (e < text.size() && word_ok(text[e], false)) e++;
+                    if (e > q) found = text.substr(q, e - q);
+                    // (a backtrack: '[ =]+' gives back a char when the word is empty -- then no match either)
+                }
+            }
+            if (!found.empty()) {
+                name = found;
+                break;
+            }
+        }
+    }
+    scalar_ds_ = name;
+    return name;
+}
+
+std::pair<double, std::string> OutputSet::scalar_units() const {
+    if (scalar_units_) return *scalar_units_;
+    std::pair<double, std::string> out{1.0, ""};
+    const std::string name = scalar_dataset();
+    const auto src = name.empty() ? std::nullopt : snapshot_file();
+    if (src) {
+        try {
+            h5::quiet();
+            h5::Id f = h5::open_file(*src);
+            std::vector<std::string> groups = h5::members(f);
+            std::sort(groups.begin(), groups.end());
+            std::optional<h5::Id> ds;
+            for (const auto& g : groups)
+                if (g.rfind("PartType", 0) == 0 && h5::is_group(f, g) && h5::exists(f, g + "/" + name)) {
+                    ds = h5::open_dataset(f, g + "/" + name);
+                    break;
+                }
+            double a = 0.0;
+            if (h5::is_group(f, "Header")) {
+                h5::Id h = h5::open_group(f, "Header");
+                if (h5::has_attr(h, "Time")) a = h5::attr_doubles(h, "Time").at(0);
+            }
+            if (ds && h5::has_attr(*ds, "a_scaling") && h5::has_attr(*ds, "h_power_applied") && a > 0) {
+                const auto it = kScalarUnits.find(name);
+                out = {std::pow(a, h5::attr_doubles(*ds, "a_scaling").at(0)), it == kScalarUnits.end() ? "" : it->second};
+            }
+        } catch (...) {
+            return {1.0, ""};       // (not kept: the next look tries again, as grids.scalar_units)
+        }
+    }
+    scalar_units_ = out;
+    return out;
+}
+
+std::optional<double> OutputSet::hubble() const {
+    if (hubble_) return *hubble_;
+    std::optional<double> h;
+    if (box) {
+        std::optional<std::string> src;
+        bool need_mark = false;
+        if (!sim.empty()) {
+            const auto files = combined_files(dir);
+            if (!files.empty()) src = files[0];
+        } else if (auto s = sidecar()) {
+            if (const json::value* f = s->if_contains("input_file"); f && f->is_string() && !f->as_string().empty())
+                src = std::string(f->as_string());
+            need_mark = true;
+        }
+        if (src) {
+            const auto hp = header_attr(*src, "HubbleParam");
+            const auto hf = header_attr(*src, "HFreeUnits");
+            if (!need_mark || hf) {
+                const auto v = hp ? hp : hf;
+                if (v && *v > 0.1 && *v < 2.0) h = v;
+            }
+        }
+    }
+    hubble_ = h;
+    return h;
+}
+
+std::optional<double> OutputSet::header_hubble() const {
+    if (header_h_) return *header_h_;
+    std::optional<double> h;
+    if (const auto src = snapshot_file())
+        if (const auto v = header_attr(*src, "HubbleParam"); v && *v > 0) h = v;
+    header_h_ = h;
+    return h;
+}
+
+std::string OutputSet::field_key(const std::string& name) const {
+    const std::string ds = name == "scalar" || name == "scalar_gradient" ? scalar_dataset() : "";
+    return ds.empty() ? name : name + ":" + ds;
+}
+
+std::string OutputSet::field_label(const std::string& name, const std::string& family, std::optional<bool> qualify) const {
+    if ((name == "scalar" || name == "scalar_gradient") && !scalar_dataset().empty()) {
+        const std::string ds = scalar_dataset();
+        const auto it = kScalarNames.find(ds);
+        std::string shown = it == kScalarNames.end() ? ds : it->second, unit = scalar_units().second;
+        if (name == "scalar_gradient") {
+            shown += " gradient";
+            unit = unit.empty() ? "" : unit + "/Mpc";
+        }
+        return unit.empty() ? shown : shown + " [" + unit + "]";
+    }
+    const std::string base = field_label_base(name);
+    if (family.empty()) return base;
+    const bool q = qualify ? *qualify : estimator_label() == "PS-DTFE";
+    const auto it = kQualifier.find(family);
+    return q && it != kQualifier.end() ? base + " (" + it->second + ")" : base;
+}
+
+bool OutputSet::diverging(const std::string& name, const std::string& component) const {
+    if (component == "norm") return false;
+    return diverging_name(name) || (name == "scalar" && kSignedScalars.count(scalar_dataset()));
+}
+
+bool OutputSet::log_default(const std::string& name) const {
+    return log_default_name(name) || (name == "scalar" && kLogScalars.count(scalar_dataset()));
+}
+
+// ------------------------------------------------------------------------------------------------ discovery
+std::optional<json::object> sidecar(const std::string& root) {
+    auto v = read_json_file(root + ".gui.json");
+    if (!v || !v->is_object()) return std::nullopt;
+    return v->as_object();
+}
+
+std::optional<Box> custom_box(const json::object& s) {
+    const auto unit_v = number(s.if_contains("mpc_unit"));
+    const double unit = truthy(s.if_contains("mpc_unit")) && unit_v ? *unit_v : 1.0;
+    const int dim = dim_of(s.if_contains("dim")).value_or(3);
+    auto nums = [](const json::value* v) {
+        std::vector<double> out;
+        if (v && v->is_array())
+            for (const auto& x : v->as_array())
+                if (auto d = number(&x)) out.push_back(*d);
+        return out;
+    };
+    std::vector<double> box = truthy(s.if_contains("box_mpc")) ? nums(s.if_contains("box_mpc")) : std::vector<double>{};
+    const auto raw = nums(s.if_contains("box"));
+    if (int(box.size()) != 2 * dim && int(raw.size()) == 2 * dim) {
+        box.clear();
+        for (double v : raw) box.push_back(v / unit);
+    }
+    if (int(box.size()) != 2 * dim) {
+        const json::value* f = s.if_contains("input_file");
+        if (f && f->is_string() && !f->as_string().empty()) {
+            box.clear();
+            if (const auto b = header_attr(std::string(f->as_string()), "BoxSize"))
+                for (int i = 0; i < dim; i++) {
+                    box.push_back(0.0);
+                    box.push_back(*b / unit);
+                }
+        }
+    }
+    if (int(box.size()) != 2 * dim) return std::nullopt;
+    Box out;
+    for (int i = 0; i < dim; i++) {
+        out.first.push_back(box[size_t(2 * i)]);
+        out.second.push_back(box[size_t(2 * i + 1)]);
+    }
+    return out;
+}
+
+std::optional<double> custom_redshift(const json::object& s) {
+    if (const json::value* z = s.if_contains("redshift")) {
+        if (z->is_null()) return std::nullopt;
+        return number(z);
+    }
+    const json::value* f = s.if_contains("input_file");
+    if (!f || !f->is_string() || f->as_string().empty()) return std::nullopt;
+    const auto t = number(s.if_contains("input_type"));
+    if (truthy(s.if_contains("input_type")) && t && int64_t(*t) != 105) return std::nullopt;
+    return header_attr(runlog::expand_user(std::string(f->as_string())), "Redshift");
+}
+
+std::vector<std::pair<std::string, std::shared_ptr<OutputSet>>> find_outputs(const std::string& data_root,
+                                                                             const std::vector<std::string>& extra_dirs) {
+    std::vector<std::pair<std::string, std::shared_ptr<OutputSet>>> out;
+    const std::string root = runlog::expand_user(data_root);
+    std::set<std::string> seen;
+    std::map<std::string, std::pair<std::optional<Box>, std::optional<double>>> boxes;
+    if (!runlog::py_strip(data_root).empty() && is_dir(root)) {
+        const std::vector<std::vector<std::string>> patterns = {{"*", "snapdir_*", "*.a_den"},
+                                                                {"*", "*", "snapdir_*", "*.a_den"},
+                                                                {"*", "snapdir_*", "*.den"},
+                                                                {"*", "*", "snapdir_*", "*.den"}};
+        for (const auto& pat : patterns) {
+            for (const auto& f : glob(root, pat)) {
+                const std::string pdir = parent_of(f), pre = stem(name_of(f)), key = pdir + "/" + pre;
+                if (!seen.insert(key).second) continue;
+                if (!boxes.count(pdir)) boxes[pdir] = tng_box(pdir);
+                const auto& [box, z] = boxes[pdir];
+                const std::string dname = name_of(pdir);
+                const std::string snap = dname.substr(dname.rfind('_') == std::string::npos ? 0 : dname.rfind('_') + 1);
+                const std::string sim = name_of(parent_of(pdir));
+                std::string title = sim + " · " + snap;
+                if (z) {
+                    char b[64];
+                    std::snprintf(b, sizeof b, " (z=%.2f)", *z);
+                    title += b;
+                }
+                title += " · " + pre;
+                const bool digits = !snap.empty() && std::all_of(snap.begin(), snap.end(), [](unsigned char c) {
+                    return std::isdigit(c);
+                });
+                auto o = std::make_shared<OutputSet>(key, box, z, title, std::nullopt, sim,
+                                                     digits ? std::optional<int64_t>(std::stoll(snap)) : std::nullopt);
+                if (*o) out.emplace_back(title, o);
+            }
+        }
+    }
+    for (const auto& d : extra_dirs) {
+        auto list = glob(d, {"*.a_den"});
+        const auto den = glob(d, {"*.den"});
+        list.insert(list.end(), den.begin(), den.end());
+        for (const auto& f : list) {
+            const std::string pre = stem(name_of(f)), key = parent_of(f) + "/" + pre;
+            if (!seen.insert(key).second) continue;
+            const json::object s = sidecar(key).value_or(json::object{});
+            auto o = std::make_shared<OutputSet>(key, custom_box(s), custom_redshift(s),
+                                                 "custom · " + pre + " (" + name_of(parent_of(key)) + ")",
+                                                 dim_of(s.if_contains("dim")));
+            if (*o) out.emplace_back(o->title, o);
+        }
+    }
+    return out;
+}
+
+bool sim_less(const std::string& a, const std::string& b) {
+    // re.split(r'(\d+)', name): text and numbers alternate, text first; text lowercased, numbers as numbers
+    auto key = [](const std::string& s) {
+        std::vector<std::pair<std::string, long double>> k;   // (text, -1) or ("", number)
+        size_t i = 0;
+        std::string text;
+        while (i <= s.size()) {
+            if (i < s.size() && std::isdigit((unsigned char)s[i])) {
+                k.emplace_back(text, -1);
+                text.clear();
+                size_t j = i;
+                while (j < s.size() && std::isdigit((unsigned char)s[j])) j++;
+                k.emplace_back("", std::stold(s.substr(i, j - i)));
+                i = j;
+            } else if (i == s.size()) {
+                k.emplace_back(text, -1);
+                break;
+            } else {
+                text += char(std::tolower((unsigned char)s[i]));
+                i++;
+            }
+        }
+        return k;
+    };
+    const auto ka = key(a), kb = key(b);
+    for (size_t i = 0; i < ka.size() && i < kb.size(); i++) {
+        if (ka[i].second < 0) {
+            if (ka[i].first != kb[i].first) return ka[i].first < kb[i].first;
+        } else if (ka[i].second != kb[i].second) {
+            return ka[i].second < kb[i].second;
+        }
+    }
+    return ka.size() < kb.size();
+}
+
+}  // namespace lamina::explore

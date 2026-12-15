@@ -1,11 +1,15 @@
-"""Shear magnitude and triaxiality slice maps + per-snapshot statistics."""
+"""Shear magnitude and triaxiality slice maps + per-snapshot statistics. 'lamina shear' computes the three middle
+slices' magnitude and triaxiality at the maps' smoothing and the statistics over every cell of the cube at the
+statistics' smoothing (the void catalogue's length in Mpc; the mean-field shear derived there from the PS velocity
+grid); this script draws the maps and writes the statistics."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
+import tempfile
 from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
-from dtfelib import fields as dtfe
+from dtfelib import lamina
 from dtfelib.figures import save_figure
 from dtfelib import config
 from dtfelib import figures as style
@@ -21,48 +25,6 @@ OUTPUT_DIR = config.figures_path('shear')
 
 
 SLICE_PLANES = config.SLICE_PLANES
-
-
-smooth_components = dtfe.smooth_components     # per component, dtfe.smooth_field (periodic); sigma <= 0: as is
-
-
-def shear_tensor_slice_from_5comp(velShear_field, slice_dim, index=None):
-    comp = [dtfe.extract_2d_slice(velShear_field[..., c], slice_dim, index)
-            for c in range(5)]
-    Sxx, Sxy, Sxz, Syy, Syz = comp
-    Szz = -(Sxx + Syy)
-    sh = Sxx.shape
-    S = np.zeros(sh + (3, 3), dtype=velShear_field.dtype)
-    S[..., 0, 0] = Sxx
-    S[..., 0, 1] = S[..., 1, 0] = Sxy
-    S[..., 0, 2] = S[..., 2, 0] = Sxz
-    S[..., 1, 1] = Syy
-    S[..., 1, 2] = S[..., 2, 1] = Syz
-    S[..., 2, 2] = Szz
-    return S
-
-
-def shear_tensor_slice_from_grad9(velGrad_field, slice_dim, index=None):
-    comp = [dtfe.extract_2d_slice(velGrad_field[..., c], slice_dim, index)
-            for c in range(9)]
-    sh = comp[0].shape
-    G = np.zeros(sh + (3, 3), dtype=velGrad_field.dtype)
-    for c in range(9):
-        G[..., c // 3, c % 3] = comp[c]
-    S = 0.5 * (G + np.swapaxes(G, -2, -1))
-    tr = np.trace(S, axis1=-2, axis2=-1) / 3.0
-    for d in range(3):
-        S[..., d, d] -= tr
-    return S
-
-
-def triaxiality_from_eigenvalues(evals):
-    s1, s2, s3 = evals[..., 2], evals[..., 1], evals[..., 0]
-    den = s1 - s3
-    T = np.zeros_like(den)
-    ok = np.abs(den) > 1e-12
-    T[ok] = (s1[ok] - s2[ok]) / den[ok]
-    return T
 
 
 def visualize_shear_magnitude(shear_slice, slice_dim, redshift, box_size, save_path, norm):
@@ -102,58 +64,69 @@ def visualize_triaxiality(T_slice, slice_dim, redshift, box_size, save_path):
     plt.close(fig)
 
 
+def stats_sigma_args():
+    """The statistics' smoothing for lamina shear: config's smoothing length in Mpc (the void catalogue's), the same
+    physical length on every grid; --sigma-stats 0 when config smooths nothing."""
+    if float(config.SMOOTHING_SIGMA_CELLS) <= 0:
+        return ["--sigma-stats", "0"]
+    return ["--sigma-stats-mpc", repr(float(config.SMOOTHING_SIGMA_CELLS) * float(config.CELL_SIZE))]
+
+
+CUBE_KEYS = ('mean_magnitude', 'std_magnitude', 'p995_magnitude', 'max_magnitude', 'mean_triaxiality',
+             'std_triaxiality')
+
+
+def slice_stats(planes):
+    """The statistics over the three middle slices (what the script reported before the whole-cube numbers)."""
+    mag = np.concatenate([planes[d]['magnitude'].ravel() for d in (0, 1, 2)])
+    T = np.concatenate([planes[d]['triaxiality'].ravel() for d in (0, 1, 2)])
+    return {'mean_magnitude': np.mean(mag), 'std_magnitude': np.std(mag),
+            'p995_magnitude': np.percentile(mag, 99.5), 'max_magnitude': np.max(mag),
+            'mean_triaxiality': np.mean(T), 'std_triaxiality': np.std(T), 'cells': mag.size}
+
+
 def compute_snapshot_slices(fs, mean_field=True):
+    """The shear magnitude and triaxiality, 'lamina shear''s table: {'source', 'stats_planes': {slice_dim:
+    {'magnitude', 'triaxiality'}} at the statistics' sigma, 'map_planes': the same at the maps' sigma, 'stats': the
+    statistics over the whole cube ('over': 'cube') or, from an old table, over the three slices, 'slice_stats',
+    'sigma_stats_mpc', 'sigma_stats_cells'}; None without a shear."""
     if mean_field and fs.method == 'ps':
-        # the shear of the mean flow (module docstring): the 5 components, which is all the tensor needs and
-        # less memory than the 9-component gradient
+        # the shear of the mean flow: the 5 components, which is all the tensor needs
         if not fs.has('shear', mean_field=True):
             print("  No velocity grid to derive the mean-field shear from (--ps-gradient stored reads the PS grids)")
             return None
         print("  Computing the mean-field velocity shear from the velocity grid (FFT)")
-        field = fs.load('shear', mean_field=True)
-        tensor_slice = shear_tensor_slice_from_5comp
-        source = '5-component shear, mean field (FFT of the PS velocity grid)'
     elif fs.has('gradient'):
         print("  Loading 9-component velocity gradient field")
-        field = fs.load('gradient')
-        tensor_slice = shear_tensor_slice_from_grad9
-        source = '9-component gradient'
     elif fs.has('shear'):
         print("  Loading 5-component velocity shear field")
-        field = fs.load('shear')
-        tensor_slice = shear_tensor_slice_from_5comp
-        source = '5-component shear'
     else:
         print("  No velocity shear/gradient fields found")
         return None
+    with tempfile.TemporaryDirectory(prefix="lamina_shear_") as work:
+        path = Path(work) / "shear.h5"
+        lamina.run("shear", str(fs.snapdir), "-o", path, "--estimator", fs.method, "--prefix", fs.prefix.rstrip("."),
+                   "--ps-gradient", "mean-field" if mean_field else "stored", *stats_sigma_args(),
+                   "--sigma-maps", repr(float(config.SHEAR_MAPS_SIGMA)), *([] if fs.averaged else ["--raw"]), say=None)
+        t = lamina.read_table(path)
 
-    # u-units -> peculiar km/s/Mpc is applied centrally by FieldSet.load()
-    # (dtfelib.io._VELOCITY_SCALE_EXP) -- no per-script correction needed.
-
-    def plane_products(smoothed_field):
-        planes = {}
-        for slice_dim in (0, 1, 2):
-            S = tensor_slice(smoothed_field, slice_dim)
-            magnitude = np.sqrt(np.sum(S ** 2, axis=(-2, -1)))
-            evals = np.linalg.eigvalsh(
-                S.reshape(-1, 3, 3)).reshape(S.shape[:2] + (3,))
-            planes[slice_dim] = {
-                'magnitude': magnitude,
-                'triaxiality': triaxiality_from_eigenvalues(evals),
-            }
-        return planes
-
-    out = {'source': source}
-
-    print(f"  Smoothing components for statistics "
-          f"(sigma = {config.SMOOTHING_SIGMA_CELLS} cells)")
-    out['stats_planes'] = plane_products(smooth_components(field, config.SMOOTHING_SIGMA_CELLS))
-
-    if config.SHEAR_MAPS_SIGMA == config.SMOOTHING_SIGMA_CELLS:
-        out['map_planes'] = out['stats_planes']
+    def planes(kind):
+        return {d: {'magnitude': t[f"{kind}_{d}_magnitude"], 'triaxiality': t[f"{kind}_{d}_triaxiality"]}
+                for d in (0, 1, 2)}
+    out = {'source': str(t['@source']), 'stats_planes': planes('stats')}
+    out['map_planes'] = out['stats_planes'] if int(t['@maps_are_stats']) else planes('maps')
+    out['slice_stats'] = slice_stats(out['stats_planes'])
+    if t.get('@stats_over') == 'cube':
+        out['stats'] = {k: float(t[f'@cube_{k}']) for k in CUBE_KEYS}
+        out['stats']['cells'] = int(t['@cube_cells'])
+        out['over'] = 'cube'
     else:
-        print(f"  Smoothing components for maps (sigma = {config.SHEAR_MAPS_SIGMA} cells)")
-        out['map_planes'] = plane_products(smooth_components(field, config.SHEAR_MAPS_SIGMA))
+        out['stats'], out['over'] = out['slice_stats'], 'slices'
+    out['sigma_stats_cells'] = float(t['@sigma_stats'])
+    out['sigma_stats_mpc'] = float(t.get('@sigma_stats_mpc', np.nan))
+    print(f"  Statistics over the {'whole cube' if out['over'] == 'cube' else 'three middle slices'} at sigma = "
+          f"{out['sigma_stats_mpc']:.3g} Mpc ({out['sigma_stats_cells']:g} cells); maps at "
+          f"{config.SHEAR_MAPS_SIGMA} cells")
     return out
 
 
@@ -164,6 +137,7 @@ def main():
                          snap_help="process only this snapshot (default: full snapshot series)")
     add_ps_gradient_arg(parser)
     args = parser.parse_args()
+    lamina.binary()                                 # FileNotFoundError at once when ./lamina is not built
 
     snapshots = [snapshot for snapshot, _ in snapshot_series(args)]
 
@@ -193,7 +167,6 @@ def main():
         if r is not None:
             r['redshift'] = z_cfg if z_cfg is not None else fs.meta.redshift
             r['box_mpc'] = fs.meta.box_mpc
-            r['smoothing_mpc'] = config.SMOOTHING_SIGMA_CELLS * fs.cell_mpc
             results[snapshot] = r
 
     if not results:
@@ -230,32 +203,35 @@ def main():
                 pl['triaxiality'], slice_dim, redshift, box_size,
                 plane_dir / f'triaxiality_{plane_name}_z{redshift:.2f}.png')
 
-        mag = np.concatenate([r['stats_planes'][d]['magnitude'].ravel()
-                              for d in (0, 1, 2)])
-        T = np.concatenate([r['stats_planes'][d]['triaxiality'].ravel()
-                            for d in (0, 1, 2)])
+        st, sl = r['stats'], r['slice_stats']
         stats_lines.append(
-            f"{redshift:7.2f} {snapshot:>5} {np.mean(mag):10.1f} "
-            f"{np.percentile(mag, 99.5):10.1f} {np.max(mag):10.1f} "
-            f"{np.mean(T):7.3f} {np.std(T):7.3f}")
+            f"{redshift:7.2f} {snapshot:>5} {st['mean_magnitude']:10.1f} "
+            f"{st['p995_magnitude']:10.1f} {st['max_magnitude']:10.1f} "
+            f"{st['mean_triaxiality']:7.3f} {st['std_triaxiality']:7.3f}")
 
         summary_file = output_path / f'shear_analysis_summary_z{redshift:.2f}.txt'
         with open(summary_file, 'w') as f:
-            f.write("Shear Analysis Summary (mid-plane slices)\n")
+            over = (f"the whole cube ({st['cells']} cells)" if r['over'] == 'cube'
+                    else f"the three middle slices ({st['cells']} cells)")
+            f.write(f"Shear Analysis Summary ({'whole cube' if r['over'] == 'cube' else 'mid-plane slices'})\n")
             f.write(f"Snapshot: {snapshot}, Redshift: {redshift:.2f}\n")
             f.write(f"{'=' * 50}\n\n")
             f.write(f"Data source: {r['source']}\n")
-            f.write(f"Statistics smoothing: {config.SMOOTHING_SIGMA_CELLS} cells "
-                    f"({r['smoothing_mpc']:.2f} Mpc); "
+            f.write(f"Statistics over {over}, smoothing {r['sigma_stats_mpc']:.2f} Mpc "
+                    f"({r['sigma_stats_cells']:g} cells); "
                     f"maps drawn at {config.SHEAR_MAPS_SIGMA} cells (visualization)\n\n")
             f.write("Shear magnitude [km/s/Mpc]:\n")
-            f.write(f"  Mean: {np.mean(mag):.3f}\n")
-            f.write(f"  Std: {np.std(mag):.3f}\n")
-            f.write(f"  99.5th percentile: {np.percentile(mag, 99.5):.3f}\n")
-            f.write(f"  Max: {np.max(mag):.3f}\n\n")
+            f.write(f"  Mean: {st['mean_magnitude']:.3f}\n")
+            f.write(f"  Std: {st['std_magnitude']:.3f}\n")
+            f.write(f"  99.5th percentile: {st['p995_magnitude']:.3f}\n")
+            f.write(f"  Max: {st['max_magnitude']:.3f}\n\n")
             f.write("Triaxiality:\n")
-            f.write(f"  Mean: {np.mean(T):.3f}\n")
-            f.write(f"  Std: {np.std(T):.3f}\n")
+            f.write(f"  Mean: {st['mean_triaxiality']:.3f}\n")
+            f.write(f"  Std: {st['std_triaxiality']:.3f}\n")
+            if r['over'] == 'cube':
+                f.write(f"\nThe three middle slices alone (as reported before): mean |S| "
+                        f"{sl['mean_magnitude']:.3f}, max |S| {sl['max_magnitude']:.3f}, "
+                        f"mean T {sl['mean_triaxiality']:.3f}\n")
 
     stats_file = Path(OUTPUT_DIR) / 'shear_stats.txt'
     stats_file.parent.mkdir(parents=True, exist_ok=True)

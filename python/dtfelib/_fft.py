@@ -1,5 +1,5 @@
-"""The real FFTs dtfelib uses (pipeline's Hessian / gradient / potential, spectra's P(k)): scipy.fft on every core
-(workers=-1) when scipy is installed, else numpy.fft. One shim, so the two modules cannot drift apart."""
+"""The real FFTs dtfelib uses (pipeline's Hessian / gradient / potential): scipy.fft on every core
+(workers=-1) when scipy is installed, else numpy.fft."""
 
 import numpy as np
 

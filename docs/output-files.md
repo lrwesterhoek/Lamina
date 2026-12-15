@@ -44,7 +44,31 @@ shell-mean contrast first rises through 0, `r_v_delta08_cells` where the enclose
 (`raw08_r_cells` on the raw density), `well_resolved`, `distinct`), and under `extrema/` the other fields' own: the
 velocity divergence's and the potential's maxima and the single-stream regions. The settings it was built with are
 attributes of the file; a run that changes the grids makes `./lamina voids` build it again, and `--python` writes the
-Python pipeline's catalogue. Explore draws both.
+Python pipeline's catalogue. Explore draws both, and the figure scripts take their voids from it (the void
+statistics through the `lamina` tables, the shape and field scripts through `dtfelib.lamina.voids_of`).
+
+The field figure scripts (`plot_PDF_CDF`, `plot_eigenvalues`, `plot_ellipses_contour_3D`,
+`plot_tidal_correlation`) read `<output root>.fields.h5` (`_s<sigma>Mpc` in the name at another smoothing), which
+`./lamina fields` writes next to the grids (`analyze.py compute` builds it): the smoothed contrast's critical points
+(`minima`, `maxima`, `saddle1`, `saddle2`: cell `_coords`, `_values`, Hessian `_eigenvalues`; the contrast's mean and
+spread as attributes), the Hessian's eigenvalues on the three middle slices (`eig<d>_lambda1..3`, `_trace`, `_det`),
+the contrast and the potential there (`delta_slice<d>`, `phi_slice<d>`), the potential's maxima and, with `--tidal`,
+the tidal tensor's eigenvalues and eigenvectors at the catalogue's voids. It is built again when the grid, the
+smoothing or the catalogue changes.
+`plot_phi_delta` draws a table `./lamina phi-voids` writes to a temporary folder for each snapshot (random bands
+seeded per snapshot, so nothing is kept): the match of the potential's maxima to the voids (a maximum within one
+R_v of a void centre is in that void; `--match-cells` the old fixed cell distance), the contrast at the maxima, the
+stacked shell profile around them, and the planes through the maxima it draws.
+`plot_velDiv_den` draws a table `./lamina veldiv` writes to a temporary folder for each snapshot: the slopes of the
+divergence against the contrast, the linear regime's Pearson coefficient and residual spread, linear theory's slope,
+the scatter sample (seeded per snapshot) and the middle planes of the contrast, the divergence and the residual.
+The linear theory in the `lamina` tables (veldiv, spectrum, profiles, environment, population) takes Omega_m,
+Omega_Lambda and h from the snapshot header (`Omega0`, `OmegaLambda`, `HubbleParam`; Planck 2015 for what it lacks)
+and records them (`omega_m`, `omega_lambda`, `hubble_h`, `cosmology` = header, planck2015 or header+planck2015).
+`plot_pk_compare` draws `./lamina spectrum`: P(k) with the cell window divided out (`P`; `P_raw` as measured),
+linear theory and Halofit (Takahashi et al. 2012), each also averaged over the modes of every bin.
+`plot_shear_triaxial` draws `./lamina shear`: the three middle slices' maps and the statistics over every cell of
+the cube, smoothed at the void catalogue's length in Mpc.
 
 ## Point outputs
 

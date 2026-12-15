@@ -13,6 +13,7 @@
 #include "ndfilter.h"
 #include "numpy_ops.h"
 #include "shells.h"
+#include "util.h"
 
 namespace lamina {
 
@@ -218,6 +219,12 @@ int footprint_for(double sigma_cells) {
     return std::max(3, int(2 * py_round_int((1.1 * sigma_cells - 1.0) / 2.0) + 1));
 }
 
+SymmetricEigen::SymmetricEigen(int dim) : impl_(new Eigen(dim)) {}
+SymmetricEigen::~SymmetricEigen() { delete static_cast<Eigen*>(impl_); }
+void SymmetricEigen::solve(const double* h, std::array<double, 3>& ev, std::array<double, 9>& evec) {
+    static_cast<Eigen*>(impl_)->solve(h, ev, evec);
+}
+
 float density_contrast_inplace(Grid<float>& rho) {
     const int64_t n = rho.size();
     const float mean = pairwise_sum<float, float>(rho.v.data(), n) / float(n);
@@ -230,11 +237,18 @@ float density_contrast_inplace(Grid<float>& rho) {
 std::vector<Cell> local_extrema(const Grid<float>& field, int footprint, bool periodic, bool maxima) {
     Grid<float> box = field;
     box_extremum_filter(box, footprint, periodic ? Edge::wrap : Edge::reflect, maxima);
-    std::vector<Cell> out;
+    // the cells in C order: each plane's own list, joined in plane order
+    std::vector<std::vector<Cell>> planes(size_t(field.n0));
+#pragma omp parallel for schedule(dynamic, 4)
     for (int64_t i = 0; i < field.n0; i++)
         for (int64_t j = 0; j < field.n1; j++)
             for (int64_t k = 0; k < field.n2; k++)
-                if (field(i, j, k) == box(i, j, k)) out.push_back({i, j, field.dim == 3 ? k : 0});
+                if (field(i, j, k) == box(i, j, k)) planes[size_t(i)].push_back({i, j, field.dim == 3 ? k : 0});
+    std::vector<Cell> out;
+    size_t total = 0;
+    for (const auto& p : planes) total += p.size();
+    out.reserve(total);
+    for (const auto& p : planes) out.insert(out.end(), p.begin(), p.end());
     if (field.dim == 2)                      // a 2D grid's cells are (i, j)
         for (auto& c : out) c[2] = 0;
     return out;
@@ -437,12 +451,16 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
     cat.frame = fr;
     cat.settings = s;
     const int dim = fr.dim;
+    StageClock clock;
     // the smoothed density contrast, in place
     cat.density_mean = density_contrast_inplace(rho);
+    clock.mark("contrast");
     gaussian_filter(rho, s.sigma_cells, fr.periodic ? Edge::wrap : Edge::reflect);
+    clock.mark("smooth");
     const Grid<float>& delta_s = rho;
     // its minima and the Hessian there
     std::vector<Cell> cand = local_extrema(delta_s, s.footprint, fr.periodic, false);
+    clock.mark("minima");
     const size_t nc = cand.size();
     std::vector<double> H(nc * 9, 0.0);
     if (s.hessian != "double" && s.hessian != "float") throw std::invalid_argument("unknown Hessian precision " + s.hessian);
@@ -456,19 +474,32 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
                 }
             if (potential_maxima && dim == 3) phi = potential(spec, fr.cell_mpc, double(cat.density_mean));
         };
-        if (s.hessian == "double") {
+        if (s.hessian == "double" && dim == 3) {
+            // the six second derivatives at the minima only (SpectrumT::hessian_at): about one inverse transform's
+            // work instead of six; the potential then transforms the spectrum itself: no work copy of it at all
+            SpectrumD spec(delta_s);
+            const std::vector<double> h6 = spec.hessian_at(cand);
+            static constexpr int kAb[6][2] = {{0, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}, {2, 2}};
+            for (size_t i = 0; i < nc; i++)
+                for (int c = 0; c < 6; c++)
+                    H[i * 9 + size_t(kAb[c][0] * 3 + kAb[c][1])] = H[i * 9 + size_t(kAb[c][1] * 3 + kAb[c][0])] =
+                        h6[i * 6 + size_t(c)];
+            if (potential_maxima) phi = potential(spec, fr.cell_mpc, double(cat.density_mean), true);
+        } else if (s.hessian == "double") {
             SpectrumD spec(delta_s);
             spectral(spec);
         } else {
             Spectrum spec(delta_s);
             spectral(spec);
         }   // the transform's memory is freed before the potential's maxima are searched
+        clock.mark("hessian");
         if (phi.size()) {
             potential_maxima->field = "potential";
             potential_maxima->kind = "maxima";
             potential_maxima->coords = local_extrema(phi, s.footprint, true, true);
             potential_maxima->values.clear();
             for (const Cell& c : potential_maxima->coords) potential_maxima->values.push_back(phi(c[0], c[1], c[2]));
+            clock.mark("potential_maxima");
         }
     } else {
 #pragma omp parallel for schedule(static)
@@ -585,8 +616,10 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
             cat.prolateness[i] = float(d2 > 1e-12 ? (a * a - b * b) / d2 : 0.0);
         }
     }
+    clock.mark("eigen_shapes");
     // the radii on the smoothed contrast
     void_radii(delta_s, fr, s, cat);
+    clock.mark("radii");
     // R_eff = (a b c)^(1/3) of the resolved ellipsoid (sqrt(a b) in 2D), float32 as catalog.r_eff_mpc
     cat.r_eff_mpc.assign(nv, std::numeric_limits<float>::quiet_NaN());
     for (size_t i = 0; i < nv; i++) {
@@ -633,9 +666,11 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
             if (cat.well_resolved[i]) rows.push_back(i);
         if (!rows.empty()) {
             Grid<float> raw = reload();
+            clock.mark("reload");
             std::vector<Cell> cells;
             for (size_t i : rows) cells.push_back(cat.coords[i]);
             const RawRadii base = raw_radii(raw, cells, fr, s);
+            clock.mark("raw_radii");
             for (size_t t = 0; t < rows.size(); t++) {
                 const size_t i = rows[t];
                 cat.raw_measured[i] = 1;
@@ -648,6 +683,7 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
                 // raw_radius.recentred_radii_cells: search half the uncentred radius (else half the crossing R_v)
                 Grid<float> smoothed = raw;
                 gaussian_filter(smoothed, s.rc_smooth_cells, fr.periodic ? Edge::wrap : Edge::reflect);
+                clock.mark("recentre_smooth");
                 const size_t m = rows.size();
                 std::vector<int8_t> rule(m, 0);
                 std::vector<double> search(m, kNaN);
@@ -699,6 +735,7 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
                     }
                     cat.rc_offset_cells[i] = std::sqrt(ss);
                 }
+                clock.mark("recentre");
             }
         }
     }

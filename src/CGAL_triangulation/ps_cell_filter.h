@@ -27,8 +27,10 @@ struct PSCellGeometry
 struct PSNoEarlyReject { bool operator()(Real const (&)[NO_DIM+1][NO_DIM]) const { return false; } };
 
 // earlyReject(eulerPos) drops a cell on its wrapped positions alone, before the edge matrix (default: none).
-template <class EarlyReject = PSNoEarlyReject>
-inline bool psFilterCell(Cell_handle &cell,
+// CellT: a CGAL Cell_handle, or a view with the same reads (cell->vertex(v)->point()[d], ->info().density(), ...), such as a
+// flat mesh's cell (ps_flat_mesh.h): the same arithmetic on the same numbers, so the same answer.
+template <class CellT, class EarlyReject = PSNoEarlyReject>
+inline bool psFilterCell(CellT &cell,
                          User_options &userOptions,
                          Box &boxCoordinates,
                          bool const checkSingularInverse,

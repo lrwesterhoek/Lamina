@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Slice stacks (python/tools/pointeval_stack.py) in the Explore tab: listed in the Hi-res slice menu of their
+"""Slice stacks ('lamina stack') in the Explore tab: listed in the Hi-res slice menu of their
 snapshot's output, shown along any axis with the slice controls stepping through their cells along it (explore_stack),
-and the stack's column copy (dtfelib.pointstack.write_columns, tools/stack_columns.py) that makes x-cuts fast."""
+and the stack's column copy ('lamina columns') that makes x-cuts fast."""
 
 import json
 import os
@@ -55,7 +55,7 @@ def make_snapdir(data: Path, snap: int = 50) -> Path:
 
 
 def make_stack(snapdir: Path, name: str, method: str | None, nu: int, slices: int, written: int, fields) -> Path:
-    """A stack folder as pointeval_stack.py writes it: slice k's density 1 + k + a ramp along u, its streams k + 1,
+    """A stack folder as 'lamina stack' writes it: slice k's density 1 + k + a ramp along u, its streams k + 1,
     its velocity (k, -k, 2k), sigma_3D 3, caustic bits 3 (a fold) on the first row; the first 'written' slices done."""
     out = snapdir / name
     out.mkdir()
@@ -312,19 +312,22 @@ def columns(exact: Path):
     check("row j and column i of every slice, as the slices hold them", np.array_equal(st.row("density", 5), arr[:, 5, :])
           and np.array_equal(st.column("density", 10), arr[:, :, 10]) and not st.columns_ready("density")
           and st.column_cost("density") == arr.nbytes)
-    tool = ROOT / "python" / "tools" / "stack_columns.py"
-    r = subprocess.run([sys.executable, str(tool), str(exact), "--check"], capture_output=True, text=True)
-    check("stack_columns.py --check: no copy yet, the space it takes", r.returncode == 0
+    tool = ROOT / "lamina"
+    if not tool.is_file():
+        check("./lamina is built (make lamina): 'lamina columns' writes the column copy", False)
+        return
+    r = subprocess.run([str(tool), "columns", str(exact), "--check"], capture_output=True, text=True)
+    check("lamina columns --check: no copy yet, the space it takes", r.returncode == 0
           and "density: no current column copy" in r.stdout and "20 of 32 slices written" in r.stdout
           and not (exact / "density.f32.cols").exists(), r.stdout + r.stderr)
-    r = subprocess.run([sys.executable, str(tool), str(exact)], capture_output=True, text=True)
+    r = subprocess.run([str(tool), "columns", str(exact)], capture_output=True, text=True)
     st = PS.PointStack(exact)
     ok = all(np.array_equal(st.column(f, i), st.array(f)[:, :, i]) for f in st.fields for i in (0, 10, 127))
-    check("stack_columns.py writes a current copy of every field; its columns equal the slices'", r.returncode == 0
+    check("lamina columns writes a current copy of every field; its columns equal the slices'", r.returncode == 0
           and all(st.columns_ready(f) for f in st.fields) and ok and st.column_cost("density") == arr.nbytes // 128
           and (exact / "density.f32.cols").stat().st_size == arr.nbytes and not list(exact.glob("*.tmp")),
           r.stdout + r.stderr)
-    r = subprocess.run([sys.executable, str(tool), str(exact)], capture_output=True, text=True)
+    r = subprocess.run([str(tool), "columns", str(exact)], capture_output=True, text=True)
     check("run again: the current copies are kept", r.returncode == 0 and "to write: 0.0 GB" in r.stdout, r.stdout)
     done = np.fromfile(exact / PS.DONE, dtype=np.uint8)
     later = done.copy()
@@ -390,7 +393,7 @@ def across(o, e):
         XS.SLOW_COLUMN = keep
         cols.with_suffix(".away").rename(cols)
     check("an x-plane that would read a big file without its column copy says how to make it",
-          "stack_columns.py" in msg and "column copy" in msg, msg)
+          "lamina\" columns" in msg and "column copy" in msg, msg)
 
 
 def gui(data: Path, exact: Path, point: Path):

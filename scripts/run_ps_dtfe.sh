@@ -17,6 +17,18 @@ set -uo pipefail   # no -e: a batch goes on after a failed snapshot (config.sh, 
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"   # the binaries and Makefile live one level up
+# The batch runs through 'lamina run ps' (the rewrite's driver: the same options, knobs, output and logs) when
+# ./lamina is built (LAMINA_BIN names another); LAMINA_RUN=0 runs the bash steps below instead, which stay until the
+# launcher and the checks no longer read this file's text. LAMINA_RUN=1 insists on lamina.
+case "${LAMINA_RUN:-}" in
+    0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]) ;;
+    *)  LAMINA_BIN="${LAMINA_BIN:-${REPO_ROOT}/lamina}"
+        if [ -x "${LAMINA_BIN}" ]; then
+            export LAMINA_REPO="${REPO_ROOT}"; exec "${LAMINA_BIN}" run ps --as "$0" -- "$@"
+        elif [ -n "${LAMINA_RUN:-}" ]; then
+            echo "Error: LAMINA_RUN=${LAMINA_RUN}, but there is no lamina at ${LAMINA_BIN} ('make lamina' builds it)" >&2; exit 2
+        fi ;;
+esac
 source "${SCRIPT_DIR}/config.sh"
 
 PARTITION="${PARTITION:-}"        # Lagrangian-partition grid. EMPTY (default) = the binary AUTO-TUNES the split;
@@ -34,7 +46,7 @@ SCRATCH_DIR="${SCRATCH_DIR:-}"  # out-of-core mode (--scratch-dir): back the ful
                            # (bit-identical results; scratch files self-delete on any exit). Required for
                            # GRID_SIZE=1024. A non-synced path, e.g. /private/tmp/dtfe-scratch (mkdir it first):
                            # the binary rejects iCloud paths.
-SAMPLE_POINTS="${SAMPLE_POINTS:-}"  # path to a --sample-points file (e.g. from python/tools/make_image_plane.py):
+SAMPLE_POINTS="${SAMPLE_POINTS:-}"  # path to a --sample-points file (e.g. from './lamina plane'):
                            # evaluate the continuous field at those points in addition to the grid deposit, writing
                            # <snapdir>/<prefix>.pts_* (CPU, double precision), sharing the run's triangulation
                            # (see run_ps_pipeline.sh).
@@ -75,7 +87,7 @@ PS_STREAM_AVERAGE="${PS_STREAM_AVERAGE:-1}"  # 0 = '--ps-no-stream-average': a f
                            # gradient and writes no '.a_velDivStreams' / '.a_vel*Streams'; the mean-flow grids are
                            # unchanged in a periodic box. Lowers the peak at the normalization and every partition's load
 COARSE_GRIDS="${COARSE_GRIDS:-1}"    # 1 (default) = after a run of a grid of 512^3 or more, write its grids' coarse copies
-                           # (python/tools/coarse_grids.py: <snapdir>/coarse512/, coarse256/, about 14% more disk) for
+                           # ('./lamina coarse': <snapdir>/coarse512/, coarse256/, about 14% more disk) for
                            # the launcher's Explore to show at once; 0 = not
 VOIDS="${VOIDS:-1}"        # 1 (default) = after a run that wrote the density, its void catalogue beside the grids
                            # ('./lamina voids', when built: <prefix>.voids.h5, config.sh void_catalogue); 0 = not
@@ -145,7 +157,7 @@ esac
 data_root_problem "${DATA_DIR}" || exit 2
 
 # Lagrangian positions, matched to present-day Coordinates by ParticleID, in the SAME units as the snapshots
-# (h-removed ckpc: the IC was rescaled by 1/h via python/tools/convert_ic_units.py). Do NOT reconstruct the grid
+# (h-removed ckpc: the IC was rescaled by 1/h via './lamina ics'). Do NOT reconstruct the grid
 # from ParticleID: TNG IDs are Peano-Hilbert ordered.
 
 # Passed when present but NOT required: PS-DTFE reads Lagrangian positions from the snapshot's own
@@ -297,7 +309,7 @@ for i in "${SNAPSHOTS[@]}"; do
                 [ -n "${PS_LAGRANGIAN_INPUT}" ] && \
                     echo "           '${PS_LAGRANGIAN_INPUT}' does not exist, and"
                 echo "           the snapshot carries no 'InitialCoordinates' dataset either."
-                echo "           Convert an IC snapshot with python/tools/convert_ic_units.py (it must"
+                echo "           Convert an IC snapshot with './lamina ics' (it must"
                 echo "           be in the snapshot's units: h-removed ckpc for combined_*.hdf5)."
                 echo "  Skipping snapshot ${n_str}"
                 n_skipped=$((n_skipped+1))
@@ -394,8 +406,12 @@ for i in "${SNAPSHOTS[@]}"; do
     [ "${rc}" -eq 0 ] || run_log="${run_log}.failed"
     # the coarse copies Explore previews from (COARSE_GRIDS; a failure here leaves the run's grids as they are)
     if [ "${rc}" -eq 0 ] && [ "${COARSE_GRIDS}" = "1" ] && [ "${GRID_SIZE}" -ge 512 ] 2>/dev/null; then
-        "$(h5py_python)" "${REPO_ROOT}/python/tools/coarse_grids.py" "${output_root}" \
-            || echo "  WARNING: the coarse copies were not written (python/tools/coarse_grids.py '${output_root}' retries)"
+        if [ -x "${REPO_ROOT}/lamina" ]; then
+            "${REPO_ROOT}/lamina" coarse "${output_root}" \
+                || echo "  WARNING: the coarse copies were not written ('./lamina coarse ${output_root}' retries)"
+        else
+            echo "  Note: no coarse copies: ./lamina is not built (make lamina; COARSE_GRIDS=0 leaves this out)"
+        fi
     fi
     [ "${rc}" -eq 0 ] && void_catalogue "${output_root}"
 
