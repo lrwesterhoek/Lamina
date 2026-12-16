@@ -1213,7 +1213,7 @@ echo "(M) the run-log contract: a failed, stopped or killed re-run keeps the .ru
 # Copies of the drivers run beside STAND-IN binaries, so success, failure, stop and SIGKILL are deterministic.
 MREPO="${TMP}/runlog_repo"; MDATA="${TMP}/runlog_data"; MPID="${TMP}/m_binary.pid"
 mkdir -p "${MREPO}/scripts" "${MDATA}/SIM/snapdir_099"
-cp scripts/run_dtfe.sh scripts/run_ps_dtfe.sh scripts/config.sh "${MREPO}/scripts/"
+cp scripts/run_dtfe.sh scripts/run_ps_dtfe.sh scripts/config.sh scripts/legacy_env.sh "${MREPO}/scripts/"
 cat > "${MREPO}/DTFE" <<'FEOF'
 #!/usr/bin/env bash
 # stand-in binary. FAKE_MODE: ok, fail, hang (until killed), report, write ('.part.<pid>' renamed into place, then

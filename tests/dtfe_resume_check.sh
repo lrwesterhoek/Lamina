@@ -177,7 +177,7 @@ echo ">> D11: scripts/run_dtfe.sh passes --resume when a checkpoint exists"
 # level above its own folder), on a fake data root: no real run, deterministic
 DREPO="$TMP/drv_repo"; DDATA="$TMP/drv_data"
 mkdir -p "$DREPO/scripts" "$DDATA/SIM/snapdir_099"
-cp scripts/run_dtfe.sh scripts/config.sh "$DREPO/scripts/"
+cp scripts/run_dtfe.sh scripts/config.sh scripts/legacy_env.sh "$DREPO/scripts/"
 printf '#!/usr/bin/env bash\necho "RUNNING: $0 $*"\necho "total wall time : 1 s"\nexit 0\n' > "$DREPO/DTFE"
 chmod +x "$DREPO/DTFE"
 : > "$DDATA/SIM/snapdir_099/combined_099.hdf5"

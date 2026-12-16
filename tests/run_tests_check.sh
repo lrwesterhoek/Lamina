@@ -102,7 +102,7 @@ check_rc "$([ "$rc" = "1" ] && [ "$(has01 "$TMP/r4_1.log" '^FAIL \(required\): .
 
 echo ">> D1: ps_double_check.sh beside ./DTFE and ./PS-DTFE only"
 # the suite and what it sources (tests/lib.sh: skip_or_fail; lib.sh sources scripts/h5py_python.sh)
-cp tests/ps_double_check.sh tests/lib.sh "$TMP/dc/tests/"; cp scripts/h5py_python.sh "$TMP/dc/scripts/"
+cp tests/ps_double_check.sh tests/lib.sh "$TMP/dc/tests/"; cp scripts/h5py_python.sh scripts/legacy_env.sh "$TMP/dc/scripts/"
 printf '#!/bin/sh\nexit 0\n' > "$TMP/dc/DTFE"; cp "$TMP/dc/DTFE" "$TMP/dc/PS-DTFE"; chmod +x "$TMP/dc/DTFE" "$TMP/dc/PS-DTFE"
 for req in 0 1; do
     rc=0; env -u LAMINA_TEST_PRECISION LAMINA_TEST_REQUIRED=$req LAMINA_TEST_TMP="$TMP/dc_tmp" bash "$TMP/dc/tests/ps_double_check.sh" --no-build \
