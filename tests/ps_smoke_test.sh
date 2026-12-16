@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ROOT_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT_DIR}"
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 
 # Parameters (override via environment).
 N="${N:-32}"                 # particles per side (total N^3)
@@ -16,7 +16,7 @@ GRID="${GRID:-64}"           # output grid per side (GRID^3)
 BOX="${BOX:-100.0}"          # box size in Mpc
 AMP="${AMP:-1.8}"            # Zel'dovich amplitude factor (>1 => shell crossing)
 BIN="${BIN:-${PS_BIN}}"
-TMP_DIR="${TMP_DIR:-${DTFE_TEST_TMP}}"
+TMP_DIR="${TMP_DIR:-${LAMINA_TEST_TMP}}"
 INPUT_H5="${TMP_DIR}/ps_zeldovich.hdf5"
 OUT_ROOT="${TMP_DIR}/ps_out"
 

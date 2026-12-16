@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Tests for the MEAN-FIELD velocity derivatives: dtfelib.fields.mean_field_derivatives, the FieldSet API around it.
-Usage:  python3 tests/py_meanfield_test.py        (exit 0 = pass; DTFE_TEST_TMP = where the binary runs write)"""
+Usage:  python3 tests/py_meanfield_test.py        (exit 0 = pass; LAMINA_TEST_TMP = where the binary runs write)"""
 
 import json
 import os
@@ -18,12 +18,12 @@ from _harness import REPO, Skip, check as _check, setup, summary
 setup("meanfield_figs_", paths=("python",), mpl_agg=False)
 # the binary checks run DTFE and PS-DTFE themselves: at the binaries' earlier defaults, as tests/lib.sh pins them for
 # the shell suites (performance, the CPU unless '--gpu'); a caller's own value stays
-os.environ.setdefault("DTFE_RUN_MODE", "performance")
-os.environ.setdefault("DTFE_GPU", "0")
+os.environ.setdefault("LAMINA_RUN_MODE", "performance")
+os.environ.setdefault("LAMINA_GPU", "0")
 
 
 def check(name, fn):
-    """Skip marks a binary-backed check whose binary is not built: a FAILURE under DTFE_TEST_REQUIRED=1."""
+    """Skip marks a binary-backed check whose binary is not built: a FAILURE under LAMINA_TEST_REQUIRED=1."""
     _check(name, fn, required=True)
 
 
@@ -261,8 +261,8 @@ def t_fieldset_api():
                 raise AssertionError("a non-gradient name accepted")
             except ValueError:
                 pass
-        old = os.environ.get("DTFE_PY_RAM_GB")
-        os.environ["DTFE_PY_RAM_GB"] = "0.000001"
+        old = os.environ.get("LAMINA_PY_RAM_GB")
+        os.environ["LAMINA_PY_RAM_GB"] = "0.000001"
         try:
             ps.mean_field("divergence")
             raise AssertionError("the memory gate let a 1 kB budget through")
@@ -270,9 +270,9 @@ def t_fieldset_api():
             pass
         finally:
             if old is None:
-                os.environ.pop("DTFE_PY_RAM_GB", None)
+                os.environ.pop("LAMINA_PY_RAM_GB", None)
             else:
-                os.environ["DTFE_PY_RAM_GB"] = old
+                os.environ["LAMINA_PY_RAM_GB"] = old
         (d / "ps_output.a_vel").unlink()
         assert not ps.has("divergence", mean_field=True)
         try:
@@ -311,7 +311,7 @@ def t_written_grids():
 
     def near(a, b):         # FFTW's float32 transforms round differently from numpy's pocketfft: ~1e-7 of the peak
         return a.shape == b.shape and float(np.abs(a.astype(np.float64) - b).max()) <= 2e-6 * float(np.abs(b).max())
-    env = {"DTFE_FREE_GB": "64"}
+    env = {"LAMINA_FREE_GB": "64"}
     try:
         d = _snapdir(root, z, 0.7, box, n)
         v, _ = analytic_flow(n, box, np.float32, scale=400.0)
@@ -336,12 +336,12 @@ def t_written_grids():
         assert not IO.mean_field_files(d / "ps_output.a_vel", box * 1.01), "another box: not trusted"
         # read, not computed: a 1 kB memory budget would refuse the computation
         ps = FieldSet(d, method="ps")
-        os.environ["DTFE_PY_RAM_GB"] = "0.000001"
+        os.environ["LAMINA_PY_RAM_GB"] = "0.000001"
         try:
             both = ps.mean_field(("divergence", "shear"), scaled=False)
             scaled = ps.load("divergence", mean_field=True)
         finally:
-            os.environ.pop("DTFE_PY_RAM_GB", None)
+            os.environ.pop("LAMINA_PY_RAM_GB", None)
         assert np.array_equal(both["divergence"], got_div) and np.array_equal(both["shear"], got_shear)
         assert np.array_equal(scaled, got_div * np.float32(np.sqrt(1.0 / (1.0 + z))))
         # up to date: nothing written again
@@ -356,7 +356,7 @@ def t_written_grids():
         again = ps.mean_field("divergence", scaled=False)
         assert np.allclose(again, 2.0 * want["divergence"], rtol=1e-5, atol=1e-6 * float(np.abs(want["divergence"]).max()))
         # short of memory: refused before anything is written (the old grids stay untrusted)
-        rc, out = tool_run([d / "ps_output", "--stage-dir", stage], {"DTFE_FREE_GB": "0.000001"})
+        rc, out = tool_run([d / "ps_output", "--stage-dir", stage], {"LAMINA_FREE_GB": "0.000001"})
         assert rc != 0 and "GB of memory" in out and not IO.mean_field_files(d / "ps_output.a_vel", box), out
         assert fields.mean_field_peak_bytes(512, ("divergence", "shear"), streamed=True) \
             < fields.mean_field_peak_bytes(512, ("divergence", "shear")), "the writer holds one result at a time"
@@ -383,7 +383,7 @@ def t_scripts_default():
         stored.tofile(str(d / "ps_output.a_tweb"))
         out = root / "ws"
         args = [plot / "plot_web_streams.py", "--sim", "SYN", "--data-root", data, "--snap", "50", "--web", "vweb", "--out", out]
-        rc, log = _run_py(args, {"DTFE_FIGURES_ROOT": str(figs)})
+        rc, log = _run_py(args, {"LAMINA_FIGURES_ROOT": str(figs)})
         assert rc == 0, log[-1500:]
         t = json.loads((out / "web_streams_vweb_z0.00.json").read_text())
         assert t["vweb_source"] == "mean-field", t.get("vweb_source")
@@ -391,7 +391,7 @@ def t_scripts_default():
         lab = FieldSet(d, method="ps").load("vweb", mean_field=True)
         frac = {nm: float(np.mean(lab == k)) for k, nm in enumerate(("void", "wall", "filament", "node"))}
         assert all(abs(t["classes"][nm]["volume_fraction"] - f) < 1e-12 for nm, f in frac.items() if f > 0), (t["classes"], frac)
-        rc, log = _run_py(args + ["--ps-gradient", "stored"], {"DTFE_FIGURES_ROOT": str(figs)})
+        rc, log = _run_py(args + ["--ps-gradient", "stored"], {"LAMINA_FIGURES_ROOT": str(figs)})
         assert rc == 0, log[-1500:]
         names = sorted(q.name for q in out.iterdir())
         assert "web_streams_vweb_stored_z0.00.json" in names and "web_streams_vweb_z0.00.json" in names, names
@@ -399,14 +399,14 @@ def t_scripts_default():
         assert t2["vweb_source"] == "stored" and abs(t2["classes"]["void"]["volume_fraction"] - 0.25) < 1e-12, t2["classes"]["void"]
         # plot_cosmic_web: the mean-field V-web by default, the stored one asked for
         rc, log = _run_py([plot / "plot_cosmic_web.py", "--sim", "SYN", "--data-root", data, "--snap", "50"],
-                          {"DTFE_FIGURES_ROOT": str(figs)})
+                          {"LAMINA_FIGURES_ROOT": str(figs)})
         assert rc == 0 and "V-web classification + eigenvalues: mean field" in log, log[-1500:]
         rc, log = _run_py([plot / "plot_cosmic_web.py", "--sim", "SYN", "--data-root", data, "--snap", "50",
-                           "--ps-gradient", "stored"], {"DTFE_FIGURES_ROOT": str(figs)})
+                           "--ps-gradient", "stored"], {"LAMINA_FIGURES_ROOT": str(figs)})
         assert rc == 0 and "Loaded V-web classification: vweb" in log and "mean field" not in log, log[-1500:]
         # plot_shear_triaxial: the summary's data source
         rc, log = _run_py([plot / "plot_shear_triaxial.py", "--sim", "SYN", "--data-root", data, "--snap", "50", "--estimator", "ps"],
-                          {"DTFE_FIGURES_ROOT": str(figs)})
+                          {"LAMINA_FIGURES_ROOT": str(figs)})
         summ = list(figs.rglob("shear_analysis_summary_z*.txt"))
         assert rc == 0 and summ and "mean field" in summ[0].read_text(), (rc, summ, log[-1500:])
     finally:
@@ -415,7 +415,7 @@ def t_scripts_default():
 
 # ---------------------------------------------------------------- the binaries (acceptance)
 def _binaries():
-    double = os.environ.get("DTFE_TEST_PRECISION", "single") == "double"
+    double = os.environ.get("LAMINA_TEST_PRECISION", "single") == "double"
     suffix = "-double" if double else ""
     return REPO / f"DTFE{suffix}", REPO / f"PS-DTFE{suffix}", (np.float64 if double else np.float32)
 
@@ -474,7 +474,7 @@ def _corr(a, b):
 
 
 def _tmp_root():
-    root = Path(os.environ.get("DTFE_TEST_TMP") or Path(os.environ.get("TMPDIR", "/tmp")) / "dtfe-tests") / "meanfield"
+    root = Path(os.environ.get("LAMINA_TEST_TMP") or Path(os.environ.get("TMPDIR", "/tmp")) / "dtfe-tests") / "meanfield"
     root.mkdir(parents=True, exist_ok=True)
     return root
 

@@ -20,10 +20,10 @@ import numpy as np
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_veldiv_", paths=("python", "python/plot", "tests"), mpl_agg=True))
-os.environ.setdefault("DTFE_SIM", "TNG50-4-Dark")
+os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 os.environ["LAMINA_CACHE_DIR"] = str(TMP / "cache")
-os.environ["DTFE_CACHE_DIR"] = str(TMP / "pycache")
+os.environ["LAMINA_ANALYSIS_CACHE"] = str(TMP / "pycache")
 N, BOX, Z = 48, 48.0, 0.5
 LINEAR = (-0.5, 1.0)
 
@@ -206,7 +206,7 @@ def t_script():
     import importlib
     import sys
     from dtfelib import config
-    os.environ["DTFE_DATA_ROOT"] = str(TMP)
+    os.environ["LAMINA_DATA_ROOT"] = str(TMP)
     out = TMP / "figs"
     config.figures_path = lambda name: str(out / name)
     config.SNAPSHOT_TO_REDSHIFT = {"050": Z, "099": 0.0}

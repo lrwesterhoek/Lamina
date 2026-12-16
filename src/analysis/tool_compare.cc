@@ -148,7 +148,7 @@ int run_compare(int argc, char** argv) {
         "snapshot and grid: mass conservation, empty cells, void interiors, the density PDF tail and per-field "
         "summaries. '--prefix-a' is the reference (sampled), '--prefix-b' the candidate (exact).\n\nOptions");
     opts.add_options()("help,h", "this help")
-        ("sim", po::value(&sim), "simulation name (required unless DTFE_SIM is set)")
+        ("sim", po::value(&sim), "simulation name (required unless LAMINA_SIM is set)")
         ("snap", po::value(&snap)->required(), "snapshot number")
         ("prefix-a", po::value(&prefix_a), "reference prefix (default ps_sampled)")
         ("prefix-b", po::value(&prefix_b), "candidate prefix (default ps_output)")

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <type_traits>
+#include <array>
 #include <vector>
 
 #include "grid.h"
@@ -158,6 +159,21 @@ void gaussian_filter(Grid<T>& g, double sigma, Edge edge) {
     const bool fma = scipy_fma();
     for (int axis = 0; axis < g.dim; axis++) {
         if (g.extent(axis) < 1) continue;
+        detail::along_axis(g, axis, s1, s1, edge, [&](const double* x, int64_t lane, int64_t len, double* y) {
+            if (fma) detail::corr_sym_rows<true>(x, lane, len, w.data(), s1, y);
+            else detail::corr_sym_rows<false>(x, lane, len, w.data(), s1, y);
+        });
+    }
+}
+
+// ... with a sigma of its own along each axis (a plane of rectangular cells smoothed by one length); 0: not along it
+template <class T>
+void gaussian_filter_axes(Grid<T>& g, const std::array<double, 3>& sigma, Edge edge) {
+    const bool fma = scipy_fma();
+    for (int axis = 0; axis < g.dim; axis++) {
+        if (g.extent(axis) < 1 || !(sigma[size_t(axis)] > 0)) continue;
+        const std::vector<double> w = gaussian_weights(sigma[size_t(axis)]);
+        const int64_t s1 = int64_t(w.size()) / 2;
         detail::along_axis(g, axis, s1, s1, edge, [&](const double* x, int64_t lane, int64_t len, double* y) {
             if (fma) detail::corr_sym_rows<true>(x, lane, len, w.data(), s1, y);
             else detail::corr_sym_rows<false>(x, lane, len, w.data(), s1, y);

@@ -1,5 +1,5 @@
 """The Explore tab's data side in C++ (src/analysis/explore_data.cc, `lamina explore`) against the launcher's
-python/gui/grids.py, which it replaces: the field tables, and for a data root and custom output folders full of
+tests/reference/gui/grids.py, which it replaces: the field tables, and for a data root and custom output folders full of
 made-up runs (TNG layouts with and without a group folder, standard and phase-space prefixes, a- and plain grids,
 float32 and float64, 2D planes, sizes that read as a plane and as a cube, an interrupted file, settings sidecars with
 a box, a window, no periodicity, a dimension, a scalar dataset) every run found, its title, files, dimension, cells,
@@ -14,9 +14,9 @@ import numpy as np
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_explore_data_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_data_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
-os.environ.pop("DTFE_DATA_ROOT", None)
+os.environ.pop("LAMINA_DATA_ROOT", None)
 
 import grids as G  # noqa: E402
 

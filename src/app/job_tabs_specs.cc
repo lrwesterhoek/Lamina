@@ -1,4 +1,4 @@
-// The job tabs' jobs <-> widgets (job_tabs.h): python/gui/app_specs.py's SpecsMixin.
+// The job tabs' jobs <-> widgets (job_tabs.h): tests/reference/gui/app_specs.py's SpecsMixin.
 #include <cmath>
 #include <cstdlib>
 #include <set>

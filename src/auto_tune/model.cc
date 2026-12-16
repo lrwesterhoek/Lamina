@@ -29,7 +29,7 @@ constexpr double kStdFaceShell = 2.;
 constexpr double kSpeedSplitGain = 0.85;
 // the '--sample-points' HitSink block one point-walk thread fills before handing it over (ps_point_eval.cc's size)
 constexpr double kHitSinkBlockBytes = double(16 << 20);
-// below this many particles a split is chosen for speed only (DTFE_AUTO_MINN overrides; see the header comment)
+// below this many particles a split is chosen for speed only (LAMINA_AUTO_MINN overrides; see the header comment)
 constexpr double kAutoMinN = 2.e6;
 // the GPU kernels number a partition's sub-grid cells with 32 bits: a larger sub-grid deposits on the CPU
 constexpr double kGpuCellCap = double(UINT32_MAX);
@@ -353,7 +353,7 @@ inline double autoTuneDerivedBytes(Field &f)
 }
 
 // ... the same grids one entry per allocation, for the standard plan under --scratch-dir (auto_tune.cc: an allocation of
-// at least DTFE_SCRATCH_MIN_GB is a file): the derived grids and the web labels and eigenvalues, and the tidal stage's
+// at least LAMINA_SCRATCH_MIN_GB is a file): the derived grids and the web labels and eigenvalues, and the tidal stage's
 // work array, its two half-spectra (each ~8.016 B: n/2+1 complex values per row) and its six tensor components, all
 // through operator new (web_fields.cc FftwAligned). Their sum is autoTuneDerivedBytes.
 inline std::vector<double> autoTuneStdDerivedPerCell(Field &f)
@@ -442,7 +442,7 @@ inline double autoTuneBytesPerCell(Field &f, AutoTunePS const &ps, int const pha
 
 // Standard DTFE's pre-sized full grids of a field set, in bytes per cell each: what Quantities::reserveMemory sizes
 // before the partition loop (the deposit-phase grids of autoTuneBytesPerCell; the derived fields come after it). Under
-// --scratch-dir an allocation of at least DTFE_SCRATCH_MIN_GB is backed by a file and the smaller ones stay on the
+// --scratch-dir an allocation of at least LAMINA_SCRATCH_MIN_GB is backed by a file and the smaller ones stay on the
 // heap (scratch_alloc.cc), so the standard plan books them apart (auto_tune.cc).
 inline std::vector<double> autoTuneStdGridsPerCell(Field &f)
 {
@@ -590,13 +590,13 @@ inline char const *autoTuneOverrideNote(bool const autoPart, bool const autoConc
 // Whether a tessellation of 'padded' points is inserted in parallel (CGAL's TBB insert, whose sorted copies the planners book at
 // kParInsertBytes a point) while 'builds' tessellations are built at once: triangulation.cpp's rule (delaunayTriangulation) at
 // the planned count: the default rule (at least User_options::parallelInsertMinPoints), '--parallel-triangulation' or
-// DTFE_TRIANGULATION_THREADS (any size; a count of 1 keeps the insert sequential) when the threads divided by the builds leave
+// LAMINA_TRIANGULATION_THREADS (any size; a count of 1 keeps the insert sequential) when the threads divided by the builds leave
 // 2 or more. The OpenMP cap is not followed: at 1 thread it books copies the run does not make (the safe side).
 inline bool autoTuneParallelInsert(User_options const &u, double const padded, int const builds)
 {
 #if defined(PARALLEL_TRIANGULATION) && NO_DIM==3
-    long const pinned = Env::integer( "DTFE_TRIANGULATION_THREADS", 0 );
-    bool const pinSet = Env::isSet( "DTFE_TRIANGULATION_THREADS" );
+    long const pinned = Env::integer( "LAMINA_TRIANGULATION_THREADS", 0 );
+    bool const pinSet = Env::isSet( "LAMINA_TRIANGULATION_THREADS" );
     if ( not ( u.psParallelTriangulation or pinSet ) or pinned == 1 ) return false;
     int const hardware = ( pinned > 0 and runModeState().budgetLowered )
                          ? std::max( 1, int( std::thread::hardware_concurrency() ) ) : dtfeHardwareThreads();

@@ -177,7 +177,7 @@ def add_smoothing_mpc_arg(parser: argparse.ArgumentParser) -> argparse.ArgumentP
     """The void scripts' --smooth-mpc (beside make_parser's --smooth in cells)."""
     parser.add_argument("--smooth-mpc", type=float, default=0.0, metavar="MPC",
                         help="the void catalogue's smoothing length in Mpc, the same physical scale in every box (the "
-                             "minima footprint follows); instead of --smooth in cells (also: DTFE_SMOOTH_MPC)")
+                             "minima footprint follows); instead of --smooth in cells (also: LAMINA_SMOOTH_MPC)")
 
 
 def apply_smoothing_args(args: argparse.Namespace, tag: str = "pipeline") -> float:
@@ -227,11 +227,11 @@ VOID_GATES = ('ellipsoid', 'none')
 
 
 def void_gate() -> str:
-    """The void sample gate for this process (config.VOID_GATE, DTFE_VOID_GATE): 'ellipsoid' (default:
+    """The void sample gate for this process (config.VOID_GATE, LAMINA_VOID_GATE): 'ellipsoid' (default:
     well_resolved is the ellipsoid cut) or 'none' (the max-axis clause dropped, gate_view). Read at call time."""
     g = str(getattr(config, 'VOID_GATE', 'ellipsoid') or 'ellipsoid').strip().lower()
     if g not in VOID_GATES:
-        raise ValueError(f"DTFE_VOID_GATE must be one of {VOID_GATES}, got {g!r}")
+        raise ValueError(f"LAMINA_VOID_GATE must be one of {VOID_GATES}, got {g!r}")
     return g
 
 
@@ -274,7 +274,7 @@ def catalog_cuts_ok(cat: dict) -> bool:
 
 def snapshot_frame(products: SnapshotProducts) -> tuple[float, float, int, str]:
     """(cell_mpc, box_mpc, grid_n, source) of a snapshot: its header's box over its grid, which must be
-    config.CELL_SIZE (the DTFE_SIM box over FIELD_RESOLUTION); else ValueError, BEFORE any cache is read or
+    config.CELL_SIZE (the LAMINA_SIM box over FIELD_RESOLUTION); else ValueError, BEFORE any cache is read or
     written. Needs the snapshot header (FileNotFoundError without a combined file); 'source' is always 'header'."""
     fs = products.fs
     n = int(getattr(products, "grid_n", None) or fs.grid_n)     # a coarsened product's grid: its own n
@@ -283,7 +283,7 @@ def snapshot_frame(products: SnapshotProducts) -> tuple[float, float, int, str]:
     if abs(cell - config.CELL_SIZE) > 1e-6 * max(cell, config.CELL_SIZE):
         why = []                                # the hint by cause: only advice that would change something
         if products.sim != config.SIMULATION:
-            why.append(f"run with DTFE_SIM={products.sim}")
+            why.append(f"run with LAMINA_SIM={products.sim}")
         if n != config.FIELD_RESOLUTION:
             why.append(f"set config.FIELD_RESOLUTION = {n} (this grid's; hard-coded in python/dtfelib/config.py) or regrid at "
                        f"{config.FIELD_RESOLUTION}")
@@ -292,7 +292,7 @@ def snapshot_frame(products: SnapshotProducts) -> tuple[float, float, int, str]:
                        f"(config.SIMULATION_BOX_MPC['{config.SIMULATION}'] or the box read for it)")
         why = " and ".join(why)
         raise ValueError(f"the snapshot's cell is {cell:.6g} Mpc (box {box:g} Mpc / {n}), the catalogue's frame "
-                         f"config.CELL_SIZE is {config.CELL_SIZE:.6g} (DTFE_SIM={config.SIMULATION}: box "
+                         f"config.CELL_SIZE is {config.CELL_SIZE:.6g} (LAMINA_SIM={config.SIMULATION}: box "
                          f"{config.BOX_SIZE:g} / {config.FIELD_RESOLUTION}): {why}")
     return cell, box, n, "header"
 
@@ -300,7 +300,7 @@ def snapshot_frame(products: SnapshotProducts) -> tuple[float, float, int, str]:
 def adopt_snapshot_grid(products: SnapshotProducts) -> tuple[float, float, int]:
     """Make config's frame THIS snapshot's (its header's box over its grid n) for a tool that shows one snapshot,
     keeping the smoothing length in Mpc (the footprint follows, set_smoothing); cached under its own namespace
-    (r{n}_...). Returns (cell_mpc, box_mpc, n). NOT for the analysis scripts: their frame is DTFE_SIM's on purpose."""
+    (r{n}_...). Returns (cell_mpc, box_mpc, n). NOT for the analysis scripts: their frame is LAMINA_SIM's on purpose."""
     fs = products.fs
     n, box = int(getattr(products, "grid_n", None) or fs.grid_n), float(fs.meta.box_mpc)
     if n != int(config.FIELD_RESOLUTION) or abs(box - float(config.BOX_SIZE)) > 1e-6 * box:
@@ -444,10 +444,10 @@ class SnapshotProducts:
 
     def __init__(self, snapshot, redshift=None, sim=None, method=None, prefix=None, data_root=None, coarsen: int = 1):
         self.snapshot = f"{int(snapshot):03d}"   # accepts 99, '99' or '099'
-        self.sim = require_sim(sim)              # --sim / DTFE_SIM: there is no default simulation
+        self.sim = require_sim(sim)              # --sim / LAMINA_SIM: there is no default simulation
         self.method = method or "auto"
         self.prefix = prefix                     # alternate OUTPUT_PREFIX set, see FieldSet
-        self.data_root = data_root               # None = require_data_root() (DTFE_DATA_ROOT); a script's --data-root
+        self.data_root = data_root               # None = require_data_root() (LAMINA_DATA_ROOT); a script's --data-root
         # the density averaged in blocks of 'coarsen' cells a side before anything is derived from it (the launcher's
         # voids of a grid whose own catalogue would not fit in memory: void_outlines), its products in that grid's
         # frame (grid_n) and under a cache name of their own
@@ -585,7 +585,7 @@ class SnapshotProducts:
     def voids(self):
         """The void catalogue, from the cache, whose minima and eigenvalues (cell units) never go stale. The ellipsoid
         fits are re-derived (refit_catalog) and the cache rewritten when their FRAME is not config.CELL_SIZE or the
-        cuts changed; the cache always holds the PRODUCTION gate (DTFE_VOID_GATE=none is applied by gate_view only)."""
+        cuts changed; the cache always holds the PRODUCTION gate (LAMINA_VOID_GATE=none is applied by gate_view only)."""
         snapshot_frame(self)                    # the header's frame must be config's: refuse before any cache is touched
         p = self._cpath('voids')
         if self._cached('voids') is not None:
@@ -611,7 +611,7 @@ class SnapshotProducts:
             why = []
             if not frame_ok:
                 why.append(f"built with cell {catalog_cell_mpc(cat):.5g} Mpc, not this frame's {config.CELL_SIZE:.5g} "
-                           f"(DTFE_SIM={config.SIMULATION})")
+                           f"(LAMINA_SIM={config.SIMULATION})")
             if not cuts_ok:
                 why.append("its ellipsoid cuts or deep threshold are not config's" if 'cuts_mpc' in cat
                            else "it carries no record of its ellipsoid cuts")
@@ -705,7 +705,7 @@ class SnapshotProducts:
 def products(snapshot: int | str, redshift: float | None = None, sim: str | None = None, method: str | None = None,
              prefix: str | None = None, data_root: str | Path | None = None, coarsen: int = 1) -> SnapshotProducts:
     """The derived products of one snapshot. data_root: a script's --data-root (default: require_data_root(),
-    so DTFE_DATA_ROOT); the caches stay keyed by (sim, prefix, method, snapshot), as they are for a root
+    so LAMINA_DATA_ROOT); the caches stay keyed by (sim, prefix, method, snapshot), as they are for a root
     set through the environment. coarsen: SnapshotProducts' (the launcher's voids of a large grid)."""
     return SnapshotProducts(snapshot, redshift, sim=sim, method=method, prefix=prefix, data_root=data_root,
                             coarsen=coarsen)
@@ -719,7 +719,7 @@ def _limits_path(sim=None):
 
 
 def save_global_limits(limits: dict, sim: str | None = None) -> None:
-    """Write the cross-epoch colour limits {field: amplitude} of 'sim' (default DTFE_SIM) into its
+    """Write the cross-epoch colour limits {field: amplitude} of 'sim' (default LAMINA_SIM) into its
     global_limits_<sim>.json in the cache namespace (record_limits writes them; series_vmax reads them)."""
     with open(_limits_path(sim), 'w') as f:
         json.dump(limits, f, indent=2)
@@ -731,7 +731,7 @@ def _snapshot_limits_path(sim=None):
 
 def load_snapshot_limits(sim: str | None = None) -> dict:
     """{snapshot id ('099'): {field: amplitude}} -- what analyze.py compute measured per snapshot of
-    'sim' (default: the DTFE_SIM simulation)."""
+    'sim' (default: the LAMINA_SIM simulation)."""
     p = _snapshot_limits_path(sim)
     if not p.exists():
         return {}
@@ -747,7 +747,7 @@ def canonical_snapshot_id(snap: int | str) -> str:
 
 def record_limits(updates: dict | None, canonical=None, sim: str | None = None) -> tuple:
     """analyze.py compute's bookkeeping. 'updates' = {snapshot: {field: amplitude}} for the snapshots just computed
-    of 'sim' (default DTFE_SIM), merged into the per-snapshot store; the global limits are the MAXIMUM over every
+    of 'sim' (default LAMINA_SIM), merged into the per-snapshot store; the global limits are the MAXIMUM over every
     stored snapshot, not one run. Returns (limits, covered, missing): the limits written (None if nothing computed)."""
     canonical = [canonical_snapshot_id(s) for s in (canonical if canonical is not None
                                                      else config.SNAPSHOT_TO_REDSHIFT)]
@@ -771,7 +771,7 @@ def record_limits(updates: dict | None, canonical=None, sim: str | None = None) 
 
 
 def load_global_limits(sim: str | None = None) -> dict:
-    """The cross-epoch colour limits {field: amplitude} recorded for 'sim' (default DTFE_SIM); {} before any compute."""
+    """The cross-epoch colour limits {field: amplitude} recorded for 'sim' (default LAMINA_SIM); {} before any compute."""
     p = _limits_path(sim)
     if not p.exists():
         return {}
@@ -780,7 +780,7 @@ def load_global_limits(sim: str | None = None) -> dict:
 
 
 def series_vmax(field: str, fallback_data=None, sim: str | None = None) -> float | None:
-    """The cross-epoch colour amplitude of 'field' for simulation 'sim' (default DTFE_SIM): a fixed
+    """The cross-epoch colour amplitude of 'field' for simulation 'sim' (default LAMINA_SIM): a fixed
     config.FIELD_LIMITS entry, else what analyze.py compute recorded for that simulation, else the
     robust maximum of 'fallback_data' (None without it)."""
     fixed = config.FIELD_LIMITS.get(field)

@@ -1,4 +1,4 @@
-/* The CPU exact deposit's cell volumes and moments without 3D clipping (the default; DTFE_TEST_EXACT_R3D=1: r3d, exact_sweep.h).
+/* The CPU exact deposit's cell volumes and moments without 3D clipping (the default; LAMINA_TEST_EXACT_R3D=1: r3d, exact_sweep.h).
    For the column R x (-inf, c] over a cell's xy rectangle R, the divergence theorem with F = (0, 0, z - c) gives
        vol( T ∩ R x (-inf, c] ) = sum over T's outward faces f of the integral over proj(f) ∩ R ∩ {z_f <= c} of (z_f - c) dx dy
    with the projection's signed area (n_z dA): the column's walls are vertical (n_z = 0) and its cap z = c has z - c = 0.

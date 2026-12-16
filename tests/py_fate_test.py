@@ -13,7 +13,7 @@ import os
 from _harness import REPO as ROOT, Skip, check, data_root, setup, summary
 
 _TMP = setup("fate_test_", figures_sub="figs")
-os.environ.setdefault("DTFE_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
+os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
 
 
 # ---------------------------------------------------------------- a synthetic two-snapshot universe

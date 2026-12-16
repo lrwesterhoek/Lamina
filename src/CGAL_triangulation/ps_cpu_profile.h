@@ -1,4 +1,4 @@
-/* DTFE_CPU_PROFILE=1: where the CPU deposit loop's time goes, per pass and over the run (a diagnostic; it changes no output).
+/* LAMINA_CPU_PROFILE=1: where the CPU deposit loop's time goes, per pass and over the run (a diagnostic; it changes no output).
    Every tetrahedron the loop visits is counted at each stage it reaches; one in eight (by visit order, per thread) is also
    timed stage by stage, and the stage times are scaled by visited / timed. The stages:
      filter   psFilterCell: ownership, hull, wrap, (early window cull), edge matrix, degeneracy, inverse
@@ -28,11 +28,11 @@ enum Stage { FILTER, MASS, SPAN, CLIP, FLIP, SHARES, SAMPLED, NSTAGE };
 enum Count { WALKED, KEPT, EARLY_OUT, SPAN_REACH, CLIPPED, BBOX_CELLS, PIECES, INTERIOR, EMPTY, NCOUNT };
 char const *const stageName[NSTAGE] = { "filter", "mass+caustic", "span", "clip", "flip", "shares", "sampled" };
 
-inline bool on() { static bool const v = Env::integer( "DTFE_CPU_PROFILE", 0 ) != 0; return v; }
+inline bool on() { static bool const v = Env::integer( "LAMINA_CPU_PROFILE", 0 ) != 0; return v; }
 // The exact deposit takes its cell volumes and moments from the tetrahedron's faces in projection (exact_proj.h);
-// DTFE_TEST_EXACT_R3D=1 clips every tetrahedron with r3d instead (exact_sweep.h), the reference tests/ps_exact_proj_check.sh
+// LAMINA_TEST_EXACT_R3D=1 clips every tetrahedron with r3d instead (exact_sweep.h), the reference tests/ps_exact_proj_check.sh
 // compares against (not bit-identical: the projection is closer to the exact values in the tetrahedron's frame)
-inline bool projVolumes() { static bool const v = Env::integer( "DTFE_TEST_EXACT_R3D", 0 ) == 0; return v; }
+inline bool projVolumes() { static bool const v = Env::integer( "LAMINA_TEST_EXACT_R3D", 0 ) == 0; return v; }
 unsigned long const SAMPLE_MASK = 7;   // one tet in 8 is timed
 
 inline double now() { return std::chrono::duration<double>( std::chrono::steady_clock::now().time_since_epoch() ).count(); }

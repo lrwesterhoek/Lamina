@@ -26,7 +26,7 @@ static inline void psDepositThreadMode(PSPassCtx const &passCtx, PSLayoutCtx con
         int const blockCap = std::max( 1, int( blocks / 4 ) + 1 );
         nDepThreads = std::max( 1, std::min( nDepThreads, blockCap ) );
         int const slabThreads = std::max( 1, std::min( wantThreads, blockCap ) );
-        int const slabSetting = Env::tristate( "DTFE_DEPOSIT_SLABS" );     // 1 force, 0 never, unset automatic
+        int const slabSetting = Env::tristate( "LAMINA_DEPOSIT_SLABS" );     // 1 force, 0 never, unset automatic
         // automatic: only when the copies leave fewer than HALF the threads (a slab run classifies a straddling tet once per
         // slab, so copies win while they keep half). The fixed-point grids, counts and flags are shared (psAddCount), so the
         // single build copies nothing and this rule only meets the float sums (the double build).
@@ -37,12 +37,12 @@ static inline void psDepositThreadMode(PSPassCtx const &passCtx, PSLayoutCtx con
             nDepThreads = slabThreads;
         }
         // THE DYNAMIC TEAM (PSBlockClaim): the copy mode with nothing copied (the single build: accBytes == 0) claims its blocks
-        // from one counter and, unless DTFE_DEPOSIT_THREADS pins the team, follows the free cores (CorePool). The double build
+        // from one counter and, unless LAMINA_DEPOSIT_THREADS pins the team, follows the free cores (CorePool). The double build
         // and a pass with a float grid keep the static rule: their per-thread copies are summed in thread order, so their sums
-        // depend on which thread took which block (so do DTFE_MASS_AUDIT's per-thread double tallies).
+        // depend on which thread took which block (so do LAMINA_MASS_AUDIT's per-thread double tallies).
         if ( !slabMode && accBytes == 0. && std::is_same<Real, float>::value && !massAudit )
         {
-            bool const pinned = Env::integer( "DTFE_DEPOSIT_THREADS", 0 ) > 0;
+            bool const pinned = Env::integer( "LAMINA_DEPOSIT_THREADS", 0 ) > 0;
             int const most = pinned ? nDepThreads : std::max( 1, std::min( CorePool::total(), blockCap ) );
             if ( most > 1 )
             {
@@ -55,14 +55,14 @@ static inline void psDepositThreadMode(PSPassCtx const &passCtx, PSLayoutCtx con
     // The GPU-DEFERRED tetrahedra run in slab mode too, on the deferred cells only: one thread walking every
     // finite cell could outlast the GPU deposit itself (a deferred tet is typically a large one whose samples all
     // take the exact double test). Slab mode writes the real arrays in the single-threaded loop's order, so the grids
-    // stay bit-identical to the one-thread loop (DTFE_DEPOSIT_SLABS=0 keeps that loop). A few hundred deferred tets are
+    // stay bit-identical to the one-thread loop (LAMINA_DEPOSIT_SLABS=0 keeps that loop). A few hundred deferred tets are
     // not worth the binning: below DEFERRED_SLAB_MIN the loop stays serial.
     size_t const DEFERRED_SLAB_MIN = 2048;
     if ( metalDeposited && deferredOrd.size() >= DEFERRED_SLAB_MIN && !userOptions.psCausticCusps
          && subDims[0] >= 2 && noTotalCells < size_t(UINT32_MAX) )
     {
         int const slabThreads = std::max( 1, std::min( psDepositThreads(), int( deferredOrd.size() / 1024 ) + 1 ) );
-        if ( Env::tristate( "DTFE_DEPOSIT_SLABS" ) != 0 && slabThreads > 1 )
+        if ( Env::tristate( "LAMINA_DEPOSIT_SLABS" ) != 0 && slabThreads > 1 )
         {
             slabMode = true;
             nDepThreads = slabThreads;
@@ -218,7 +218,7 @@ static inline void psSlabBinning(PSPassCtx const &passCtx, PSLayoutCtx const &la
         int const perThread = std::max( 2, std::min( 64 / std::max( 1, nDepThreads ),
                               int( std::lround( double(nx) / ( 4. * std::max( 1., meanExtent ) * double(nDepThreads) ) ) ) ) );
         nSlabs = int( std::min<long>( nx, std::min( 64L, long(perThread) * long(nDepThreads) ) ) );
-        if ( long const v = Env::integer( "DTFE_DEPOSIT_NSLABS", 0 ); v > 0 )
+        if ( long const v = Env::integer( "LAMINA_DEPOSIT_NSLABS", 0 ); v > 0 )
             nSlabs = int( std::min( long(nx), std::min( 64L, v ) ) );
         slabXLo.assign( size_t(nSlabs), 0 ); slabXHi.assign( size_t(nSlabs), 0 );
         std::vector<int> slabOfX( static_cast<size_t>(nx), 0 );

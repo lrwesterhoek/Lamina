@@ -1,9 +1,10 @@
 # Shared configuration for run_dtfe.sh, run_ps_dtfe.sh, run_ps_pipeline.sh and download_snapshots.sh (sourced).
-# Every value can be overridden per run by environment (DTFE_DATA_ROOT=/path DTFE_SIM=TNG50-3-Dark GRID_SIZE=256 ...)
+# Every value can be overridden per run by environment (LAMINA_DATA_ROOT=/path LAMINA_SIM=TNG50-3-Dark GRID_SIZE=256 ...)
 # or by script flag (-s, -d, -g; long forms --sim, --sim-dir, --grid, --gpu, --exact, --sampled, --subsamples, --run-mode).
-# The data root and the simulation have NO default: every run sets DTFE_DATA_ROOT (require_data_root; a driver's -d
-# stands in for it) and names the simulation with -s or DTFE_SIM (require_simulation). dtfelib.cli honours the same variables.
+# The data root and the simulation have NO default: every run sets LAMINA_DATA_ROOT (require_data_root; a driver's -d
+# stands in for it) and names the simulation with -s or LAMINA_SIM (require_simulation). dtfelib.cli honours the same variables.
 
+source "$(dirname "${BASH_SOURCE[0]}")/legacy_env.sh"   # DTFE_* settings from before the rename, as LAMINA_*
 source "$(dirname "${BASH_SOURCE[0]}")/h5py_python.sh"   # h5py_python: the python with numpy and h5py
 
 # ---- the knobs' values ---------------------------------------------------------------------------------------
@@ -32,7 +33,7 @@ knob_bool() {
 #   per family  $DATA_ROOT/<family>/<sim>/snapdir_NNN/   e.g. TNG100/TNG100-3-Dark
 #   flat        $DATA_ROOT/<sim>/snapdir_NNN/            e.g. TNG100-3-Dark
 # A root that does not exist (a data disk not mounted) stops the run scripts rather than letting them write elsewhere.
-DATA_ROOT="${DTFE_DATA_ROOT:-}"
+DATA_ROOT="${LAMINA_DATA_ROOT:-}"
 
 # The directory of simulation $1 under DATA_ROOT: an existing <sim> or <family>/<sim> directory wins; else the
 # family folder when that exists, else flat. Python: dtfelib.cli.sim_dir -- keep the two in step.
@@ -47,20 +48,20 @@ sim_dir() {
     fi
 }
 
-# Simulation to process; snapshots live in $(sim_dir $SIMULATION)/snapdir_NNN/. No default: -s or DTFE_SIM.
-SIMULATION="${DTFE_SIM:-}"
+# Simulation to process; snapshots live in $(sim_dir $SIMULATION)/snapdir_NNN/. No default: -s or LAMINA_SIM.
+SIMULATION="${LAMINA_SIM:-}"
 
 # Stops a driver that was not told where the simulations are (after its option parsing, so --help still works).
 require_data_root() {
     [ -n "${DATA_ROOT}" ] && return 0
-    echo "Error: no data root: set DTFE_DATA_ROOT to the folder that holds the simulations (e.g. DTFE_DATA_ROOT=~/IllustrisTNG)." >&2
+    echo "Error: no data root: set LAMINA_DATA_ROOT to the folder that holds the simulations (e.g. LAMINA_DATA_ROOT=~/IllustrisTNG)." >&2
     exit 2
 }
 
 # Stops a driver that was not told which simulation to process (after its option parsing, so --help still works).
 require_simulation() {
     [ -n "${SIMULATION}" ] && return 0
-    echo "Error: no simulation given: pass -s SIMULATION (or set DTFE_SIM), e.g. -s TNG100-3-Dark." >&2
+    echo "Error: no simulation given: pass -s SIMULATION (or set LAMINA_SIM), e.g. -s TNG100-3-Dark." >&2
     exit 2
 }
 
@@ -93,7 +94,7 @@ data_root_problem() {
     case "${dir}" in "${root}"|"${root}"/*) ;; *) root="$(dirname "${dir}")" ;; esac   # -d given: its parent
     [ -d "${root}" ] && return 0
     echo "Error: the data folder '${root}' does not exist: is the data disk mounted?" >&2
-    echo "       Set DTFE_DATA_ROOT (or -d DATA_DIR) to where the snapshots are." >&2
+    echo "       Set LAMINA_DATA_ROOT (or -d DATA_DIR) to where the snapshots are." >&2
     return 1
 }
 
@@ -176,7 +177,7 @@ output_space_problem() {
 
 # run_lock_take <lock dir>: 0 = taken; 1 = held by a live driver or process (the refusal printed).
 # run_lock_live_process <output root>: prints 'pid args' of the first live process naming the root on its command
-# line, as the launcher's _live_roots does (python/gui/results.py); status 1 when there is none or ps cannot say
+# line, as the launcher's _live_roots does (tests/reference/gui/results.py); status 1 when there is none or ps cannot say
 run_lock_live_process() {
     local root="$1" line pid args
     [ -n "${root}" ] || return 1
@@ -399,7 +400,7 @@ driver_long_options() {
     done
 }
 
-# average_option e|S: a driver's -e (--exact) or --sampled (-S): DTFE_EXACT_AVERAGE becomes 1 or 0, and _avg_flag
+# average_option e|S: a driver's -e (--exact) or --sampled (-S): LAMINA_EXACT_AVERAGE becomes 1 or 0, and _avg_flag
 # names the option for average_resolve ('both' once the two were given: refused there).
 average_option() {
     local f=--sampled v=0
@@ -407,12 +408,12 @@ average_option() {
     if [ -n "${_avg_flag:-}" ] && [ "${_avg_flag}" != "${f}" ]; then
         _avg_flag=both
     else
-        _avg_flag="${f}"; DTFE_EXACT_AVERAGE="${v}"
+        _avg_flag="${f}"; LAMINA_EXACT_AVERAGE="${v}"
     fi
 }
 
-# average_resolve [what]: DTFE_EXACT_AVERAGE as 1 or 0 by the binaries' own rule (exact is the default). Order: -e or
-# --sampled (not both), then DTFE_EXACT_AVERAGE when the caller set it (_caller_exact; empty and 'auto' are unset),
+# average_resolve [what]: LAMINA_EXACT_AVERAGE as 1 or 0 by the binaries' own rule (exact is the default). Order: -e or
+# --sampled (not both), then LAMINA_EXACT_AVERAGE when the caller set it (_caller_exact; empty and 'auto' are unset),
 # then a SUBSAMPLES count (environment or -n: the sampled one), then the default. average_src names which decided.
 # With <what> an exact one beside a count earns one note that the count is ignored (run_ps_pipeline.sh passes none).
 average_resolve() {
@@ -423,33 +424,33 @@ average_resolve() {
     elif [ -n "${_avg_flag:-}" ]; then
         average_src="${_avg_flag}"
     elif [ -n "${_caller_exact:-}" ]; then
-        knob_bool DTFE_EXACT_AVERAGE
-        average_src="DTFE_EXACT_AVERAGE=${DTFE_EXACT_AVERAGE}"
+        knob_bool LAMINA_EXACT_AVERAGE
+        average_src="LAMINA_EXACT_AVERAGE=${LAMINA_EXACT_AVERAGE}"
     elif [ -n "${SUBSAMPLES:-}" ]; then
-        DTFE_EXACT_AVERAGE=0; average_src="SUBSAMPLES=${SUBSAMPLES}"
+        LAMINA_EXACT_AVERAGE=0; average_src="SUBSAMPLES=${SUBSAMPLES}"
     else
-        DTFE_EXACT_AVERAGE=1; average_src="the default"
+        LAMINA_EXACT_AVERAGE=1; average_src="the default"
     fi
-    if [ -n "${1:-}" ] && [ "${DTFE_EXACT_AVERAGE}" = "1" ] && [ -n "${SUBSAMPLES:-}" ]; then
-        echo "Note: SUBSAMPLES=${SUBSAMPLES} is ignored: ${average_src} asks for the exact $1, which the driver runs without a count (--sampled or DTFE_EXACT_AVERAGE=0 runs the sampled one with it)"
+    if [ -n "${1:-}" ] && [ "${LAMINA_EXACT_AVERAGE}" = "1" ] && [ -n "${SUBSAMPLES:-}" ]; then
+        echo "Note: SUBSAMPLES=${SUBSAMPLES} is ignored: ${average_src} asks for the exact $1, which the driver runs without a count (--sampled or LAMINA_EXACT_AVERAGE=0 runs the sampled one with it)"
     fi
 }
 
 # run_mode_option <mode>: a driver's --run-mode MODE (-R), passed on to the binary as given: run_mode_args=(--run-mode MODE),
-# the last one given. 'auto' chooses nothing (empty): the binary then reads DTFE_RUN_MODE, else takes its default.
+# the last one given. 'auto' chooses nothing (empty): the binary then reads LAMINA_RUN_MODE, else takes its default.
 run_mode_option() {
     if [ "$1" = "auto" ]; then run_mode_args=(); else run_mode_args=(--run-mode "$1"); fi
 }
 
 # device_given, run_mode_given: a driver's banner words for the device and the run mode, as the driver was GIVEN them.
-# device_given: 'the GPU (-m)' after -m (_gpu_flag), else 'DTFE_GPU=<value>' when set, else "the program's pick".
-# run_mode_given: '--run-mode MODE' when the option named a mode, else 'DTFE_RUN_MODE=<value>' when set, else
+# device_given: 'the GPU (-m)' after -m (_gpu_flag), else 'LAMINA_GPU=<value>' when set, else "the program's pick".
+# run_mode_given: '--run-mode MODE' when the option named a mode, else 'LAMINA_RUN_MODE=<value>' when set, else
 # "the program's default".
 device_given() {
     if [ -n "${_gpu_flag:-}" ]; then
         printf '%s\n' "the GPU (-m)"
-    elif [ -n "${DTFE_GPU:-}" ]; then
-        printf '%s\n' "DTFE_GPU=${DTFE_GPU}"
+    elif [ -n "${LAMINA_GPU:-}" ]; then
+        printf '%s\n' "LAMINA_GPU=${LAMINA_GPU}"
     else
         printf '%s\n' "the program's pick"
     fi
@@ -457,8 +458,8 @@ device_given() {
 run_mode_given() {
     if [ -n "${run_mode_args[*]+x}" ]; then
         printf '%s\n' "${run_mode_args[*]}"
-    elif [ -n "${DTFE_RUN_MODE:-}" ]; then
-        printf '%s\n' "DTFE_RUN_MODE=${DTFE_RUN_MODE}"
+    elif [ -n "${LAMINA_RUN_MODE:-}" ]; then
+        printf '%s\n' "LAMINA_RUN_MODE=${LAMINA_RUN_MODE}"
     else
         printf '%s\n' "the program's default"
     fi
@@ -497,7 +498,7 @@ driver_binary() {
     case "$3" in
         single) bin="./$2" ;;
         double) bin="./$2-double" ;;
-        *) echo "Error: DTFE_PRECISION must be 'single' or 'double' (got '$3')." >&2; exit 1 ;;
+        *) echo "Error: LAMINA_PRECISION must be 'single' or 'double' (got '$3')." >&2; exit 1 ;;
     esac
     printf -v "$1" '%s' "${bin}"
     if [ ! -x "${bin}" ]; then
@@ -591,7 +592,7 @@ snapshot_start() {
 }
 
 # resume_args_for <output root> <resume knob> <its value>: resume_args=(--resume) when a killed partitioned run left
-# its checkpoint (ps_checkpoint_dir) and the knob (DTFE_RESUME) is not 0. Empty for a report. The FILE 'checkpoint'
+# its checkpoint (ps_checkpoint_dir) and the knob (LAMINA_RESUME) is not 0. Empty for a report. The FILE 'checkpoint'
 # is tested, not the folder: the binary refuses '--resume' on an empty folder, and every rerun would fail the same way.
 resume_args_for() {
     local ckpt_dir

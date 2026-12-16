@@ -1,5 +1,5 @@
 """The Explore map's contour lines in C++ (src/analysis/explore_contours.cc, `lamina explore view` ops contours and
-level_plan) against the launcher's python/gui/contours.py, which it replaces: the levels of every kind of map (the
+level_plan) against the launcher's tests/reference/gui/contours.py, which it replaces: the levels of every kind of map (the
 density's ladder around its mean, the stream count's even counts, round steps elsewhere; log and linear, a comparison,
 every position of the level slider), the slider's factor and old stops, the line colours, and marching squares on
 planes small and large (block-averaged above 256 a side), with NaN holes and saddles, clipped and in image pixels.
@@ -13,7 +13,7 @@ import numpy as np
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_explore_contours_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_contours_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 
 import contours as C  # noqa: E402

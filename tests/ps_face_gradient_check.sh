@@ -6,12 +6,12 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 # the gradient route's environment pin: the runs below name their route by flag, and P14 checks the binary's default
-unset DTFE_FACE_GRADIENT
+unset LAMINA_FACE_GRADIENT
 precision_require "${PS_BIN}"
 [ -x "${PS_BIN}" ] || { echo "FAIL: ${PS_BIN} is not built"; exit 1; }
-TMP="${DTFE_TEST_TMP}/ps_face_gradient_check"
+TMP="${LAMINA_TEST_TMP}/ps_face_gradient_check"
 rm -rf "$TMP"; mkdir -p "$TMP"
 OBJ="$PS_OBJ"
 GPU=0
@@ -36,12 +36,12 @@ run() {
 }
 echo ">> pancakes at amplitude factors 0.6 (one stream) and 2 (three across two folds), each with both routes"
 for amp in 0.6 2.0; do
-    run "b$amp" "pan_$amp" OMP_NUM_THREADS=1 DTFE_DEPOSIT_THREADS=1 -- --per-tet-gradient
-    run "f$amp" "pan_$amp" OMP_NUM_THREADS=1 DTFE_DEPOSIT_THREADS=1 -- --face-gradient
+    run "b$amp" "pan_$amp" OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=1 -- --per-tet-gradient
+    run "f$amp" "pan_$amp" OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=1 -- --face-gradient
 done
 echo ">> determinism (10 threads, slab mode), --partition 2 2 2, a one-cell --grid-window"
-run t10  pan_2.0 OMP_NUM_THREADS=1 DTFE_DEPOSIT_THREADS=10 -- --face-gradient
-run slab pan_2.0 OMP_NUM_THREADS=1 DTFE_DEPOSIT_THREADS=6 DTFE_DEPOSIT_SLABS=1 -- --face-gradient
+run t10  pan_2.0 OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=10 -- --face-gradient
+run slab pan_2.0 OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=6 LAMINA_DEPOSIT_SLABS=1 -- --face-gradient
 run part pan_2.0 OMP_NUM_THREADS=1 -- --face-gradient --partition 2 2 2 --max-concurrent 2
 run win  pan_2.0 OMP_NUM_THREADS=1 -- --face-gradient --grid-window 0.01 99.99 0.01 99.99 50.1 53.0
 # the regular part's twins (P15): its gradient, shear and vorticity beside the mean flow's
@@ -54,7 +54,7 @@ same_div_shear() { cmp -s "$TMP/$1.a_velDiv" "$TMP/$2.a_velDiv" && cmp -s "$TMP/
 echo ">> a 2^3 split: killed after 3 partitions and resumed; a one-cell window over it"
 P8=(--face-gradient --partition 2 2 2 --max-concurrent 2)
 run full8 pan_2.0 OMP_NUM_THREADS=1 -- "${P8[@]}"
-DTFE_TEST_EXIT_AFTER_PARTITIONS=3 OMP_NUM_THREADS=1 "${PS_BIN}" "$TMP/pan_2.0.hdf5" "$TMP/res8" "${C[@]}" "${P8[@]}" \
+LAMINA_TEST_EXIT_AFTER_PARTITIONS=3 OMP_NUM_THREADS=1 "${PS_BIN}" "$TMP/pan_2.0.hdf5" "$TMP/res8" "${C[@]}" "${P8[@]}" \
     > "$TMP/res8a.log" 2>&1
 rc_kill=$?
 run res8 pan_2.0 OMP_NUM_THREADS=1 -- "${P8[@]}" --resume
@@ -101,7 +101,7 @@ else fail "P15 a regular-part twin differs from the grid a '--per-tet-gradient' 
 # fields (one '--field' per command line: both spelled out)
 for k in fsh bsh; do
     route=--face-gradient; [ "$k" = bsh ] && route=--per-tet-gradient
-    OMP_NUM_THREADS=1 DTFE_DEPOSIT_THREADS=1 "${PS_BIN}" "$TMP/pan_2.0.hdf5" "$TMP/$k" --grid 32 --periodic \
+    OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=1 "${PS_BIN}" "$TMP/pan_2.0.hdf5" "$TMP/$k" --grid 32 --periodic \
         --input-format 105 --mpc-unit 1 --field density_a shear_a --exact "$route" \
         > "$TMP/$k.log" 2>&1 || { echo "FAIL: run $k (see $TMP/$k.log)"; exit 1; }
 done
@@ -110,7 +110,7 @@ if [ -f "$TMP/fsh.a_velDivStreams" ] && [ ! -e "$TMP/fsh.a_velGradStreams" ] && 
     pass "P15 'shear_a' alone: the shear twin (a '--per-tet-gradient' run's shear), the divergence one, no other"
 else fail "P15 the twins of a 'shear_a'-only run (see $TMP/fsh.log)"; fi
 
-"$PY" - "$TMP" "${DTFE_TEST_REAL}" <<'PY' || FAIL=1
+"$PY" - "$TMP" "${LAMINA_TEST_REAL}" <<'PY' || FAIL=1
 import sys
 import numpy as np
 tmp, dt = sys.argv[1], sys.argv[2]
@@ -218,7 +218,7 @@ PY
             > "$TMP/${tag}_$k.log" 2>&1 || { echo "FAIL: run ${tag}_$k (see $TMP/${tag}_$k.log)"; exit 1; }
     done; done
 fi
-"$PY" - "$TMP" "${DTFE_TEST_REAL}" <<'PY' || FAIL=1
+"$PY" - "$TMP" "${LAMINA_TEST_REAL}" <<'PY' || FAIL=1
 import os, sys
 import numpy as np
 tmp, dt = sys.argv[1], sys.argv[2]
@@ -260,7 +260,7 @@ echo ">> the regular part's twins of a linear velocity field (a non-periodic clu
 OMP_NUM_THREADS=1 "${PS_BIN}" "$TMP/lin.hdf5" "$TMP/lin" --grid 32 --box 30 70 30 70 30 70 --input-format 105 \
     --mpc-unit 1 --field density_a velocity_a gradient_a divergence_a shear_a vorticity_a --exact \
     --face-gradient > "$TMP/lin.log" 2>&1 || { echo "FAIL: run lin (see $TMP/lin.log)"; exit 1; }
-"$PY" - "$TMP" "${DTFE_TEST_REAL}" <<'PY' || FAIL=1
+"$PY" - "$TMP" "${LAMINA_TEST_REAL}" <<'PY' || FAIL=1
 import sys
 import numpy as np
 tmp, dt = sys.argv[1], sys.argv[2]
@@ -296,13 +296,13 @@ refuse() {   # refuse <what> <expected message part> [args ...]
 }
 refuse "with --sampled" "add '--exact' (or drop '--sampled')" --sampled --face-gradient
 refuse "both route flags" "exclude each other" --exact --face-gradient --per-tet-gradient
-export DTFE_FACE_GRADIENT=1
-refuse "DTFE_FACE_GRADIENT=1 with --sampled" "add '--exact' (or drop '--sampled')" --sampled
-unset DTFE_FACE_GRADIENT
+export LAMINA_FACE_GRADIENT=1
+refuse "LAMINA_FACE_GRADIENT=1 with --sampled" "add '--exact' (or drop '--sampled')" --sampled
+unset LAMINA_FACE_GRADIENT
 
 echo ">> the default: the face gradient where the run qualifies, else the stream average and why"
-run d2.0 pan_2.0 OMP_NUM_THREADS=1 DTFE_DEPOSIT_THREADS=1 --
-run e2.0 pan_2.0 OMP_NUM_THREADS=1 DTFE_DEPOSIT_THREADS=1 DTFE_FACE_GRADIENT=0 --
+run d2.0 pan_2.0 OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=1 --
+run e2.0 pan_2.0 OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=1 LAMINA_FACE_GRADIENT=0 --
 # the binary's default (src/user_options.cc kPsFaceGradientDefault) as its header names it
 dref=f2.0; nf_why=""
 if grep -qF "is not PS-DTFE's default" "$TMP/d2.0.log"; then dref=b2.0; nf_why="is not PS-DTFE's default"; fi
@@ -318,8 +318,8 @@ sameset() {   # sameset <run a> <run b>: the same output files, byte for byte (l
 }
 if sameset "$dref" d2.0; then pass "P14 a qualifying run without a flag writes the $dref run's files byte for byte"
 else fail "P14 a qualifying run without a flag differs from the $dref run (see $TMP/d2.0.log)"; fi
-if sameset b2.0 e2.0; then pass "P14 DTFE_FACE_GRADIENT=0 is '--per-tet-gradient' byte for byte"
-else fail "P14 DTFE_FACE_GRADIENT=0 differs from '--per-tet-gradient' (see $TMP/e2.0.log)"; fi
+if sameset b2.0 e2.0; then pass "P14 LAMINA_FACE_GRADIENT=0 is '--per-tet-gradient' byte for byte"
+else fail "P14 LAMINA_FACE_GRADIENT=0 differs from '--per-tet-gradient' (see $TMP/e2.0.log)"; fi
 # gline <run>: its header's 'velocity gradient' line, the route the run took (P19 compares it)
 gline() { grep -F "velocity gradient      :" "$TMP/$1.log" | head -1; }
 p14c=1
@@ -357,7 +357,7 @@ noface "the halo release" "cannot run with '--ps-halo-release'" --exact --ps-hal
 echo ">> --interlace: every grid but the density is the first pass's, the face gradient's family among them"
 # P19: the default run above (d2.0) with '--interlace' -- the second pass, on the particles moved by half a cell,
 # gives the density only (main.cpp); the face sums, their normalization and the face outputs are the first pass's
-run i2.0 pan_2.0 OMP_NUM_THREADS=1 DTFE_DEPOSIT_THREADS=1 -- --interlace
+run i2.0 pan_2.0 OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=1 -- --interlace
 p19=1
 for f in "$TMP"/d2.0.*; do
     case "$f" in *.log|*.runlog*) continue ;; esac
@@ -384,7 +384,7 @@ if [ "$GPU" = "1" ]; then
     elif ! grep -q "face sums (--face-gradient) of the GPU-deposited" "$TMP/gpu.log"; then
         fail "P11 the --gpu run did not run the face walk (see $TMP/gpu.log)"
     else
-        "$PY" - "$TMP" "$DTFE_TEST_REAL" <<'EOF' || FAIL=1
+        "$PY" - "$TMP" "$LAMINA_TEST_REAL" <<'EOF' || FAIL=1
 import numpy as np, sys
 tmp, dt = sys.argv[1], np.dtype(sys.argv[2])
 rd = lambda name: np.fromfile(f"{tmp}/{name}", dtype=dt).astype(np.float64)
@@ -446,7 +446,7 @@ LBOX=(--box "$XLO" "$XHI" 30 70 30 70)
 LB=("${LBOX[@]}" --partition 1 1 1)
 runb lc  lat OMP_NUM_THREADS=1 -- "${LB[@]}"
 runb lc8 lat OMP_NUM_THREADS=1 -- "${LBOX[@]}" --partition 2 2 2 --max-concurrent 2
-"$PY" - "$TMP" "$DTFE_TEST_REAL" <<'EOF' || FAIL=1
+"$PY" - "$TMP" "$LAMINA_TEST_REAL" <<'EOF' || FAIL=1
 import numpy as np, sys
 tmp, dt = sys.argv[1], np.dtype(sys.argv[2])
 n, ok = 32, True
@@ -493,11 +493,11 @@ EOF
 if [ "$GPU" = "1" ]; then
     echo ">> the face walk's filter against the deposit loop's (--gpu): a window, non-periodic boxes, the NaN hook"
     JB=(--box 35.9375 64.0625 35.9375 64.0625 35.9375 64.0625)
-    run  gwin pan_2.0 OMP_NUM_THREADS=1 DTFE_TEST_FX_BOUNDS=1 -- --face-gradient \
+    run  gwin pan_2.0 OMP_NUM_THREADS=1 LAMINA_TEST_FX_BOUNDS=1 -- --face-gradient \
         --grid-window 0.01 99.99 0.01 99.99 50.1 53.0 --gpu
     runb jc pan_2.0 OMP_NUM_THREADS=1 -- "${JB[@]}"
-    runb jg pan_2.0 OMP_NUM_THREADS=1 DTFE_TEST_FX_BOUNDS=1 -- "${JB[@]}" --gpu
-    runb lg lat     OMP_NUM_THREADS=1 DTFE_TEST_FX_BOUNDS=1 -- "${LB[@]}" --gpu
+    runb jg pan_2.0 OMP_NUM_THREADS=1 LAMINA_TEST_FX_BOUNDS=1 -- "${JB[@]}" --gpu
+    runb lg lat     OMP_NUM_THREADS=1 LAMINA_TEST_FX_BOUNDS=1 -- "${LB[@]}" --gpu
     gpu_walked() {   # the run deposited on the GPU and ran the face walk beside it
         grep -q " GPU (" "$TMP/$1.log" && ! grep -q "using the CPU deposit" "$TMP/$1.log" \
             && grep -q "face sums (--face-gradient) of the GPU-deposited" "$TMP/$1.log"
@@ -509,7 +509,7 @@ if [ "$GPU" = "1" ]; then
         if ! gpu_walked "$1"; then
             fail "P12 $2: the --gpu run did not deposit on the GPU or skipped the face walk (see $TMP/$1.log)"; return 1
         elif ! bounds_ok "$1"; then
-            fail "P12 $2: no bounds check line of DTFE_TEST_FX_BOUNDS (see $TMP/$1.log)"; return 1
+            fail "P12 $2: no bounds check line of LAMINA_TEST_FX_BOUNDS (see $TMP/$1.log)"; return 1
         fi
     }
     pair() {         # pair <cpu run> <gpu run> <what>
@@ -520,7 +520,7 @@ if [ "$GPU" = "1" ]; then
     pair win gwin "a one-cell --grid-window"
     pair jc  jg   "a non-periodic --box"
     if gpu_run_ok lg "a particle plane as the box face"; then
-        "$PY" - "$TMP" "$DTFE_TEST_REAL" <<'EOF' || FAIL=1
+        "$PY" - "$TMP" "$LAMINA_TEST_REAL" <<'EOF' || FAIL=1
 import numpy as np, sys
 tmp, dt = sys.argv[1], np.dtype(sys.argv[2])
 n, ok = 32, True
@@ -541,8 +541,8 @@ sys.exit(0 if ok else 1)
 EOF
     fi
     if ! precision_double; then   # the hook's shares are fixed-point words: the single build (ps_fixed_moments_check.sh F5)
-        run nc pan_2.0 OMP_NUM_THREADS=1 DTFE_TEST_NAN_SHARE=50 -- --face-gradient
-        run ng pan_2.0 OMP_NUM_THREADS=1 DTFE_TEST_NAN_SHARE=50 -- --face-gradient --gpu
+        run nc pan_2.0 OMP_NUM_THREADS=1 LAMINA_TEST_NAN_SHARE=50 -- --face-gradient
+        run ng pan_2.0 OMP_NUM_THREADS=1 LAMINA_TEST_NAN_SHARE=50 -- --face-gradient --gpu
         drops() { sed -n 's/.*face mass flux (--face-gradient) grid \([0-9][0-9]*\).*/\1/p' "$TMP/$1.log" | head -1; }
         dc="$(drops nc)"; dg="$(drops ng)"
         if ! gpu_walked ng; then
@@ -586,7 +586,7 @@ else echo "   (P12's --gpu cases: not a GPU build)"; fi
 
 if [ "$GPU" = "1" ]; then
     echo ">> the face walk beside the device call: one domain, a window, splits, faults, NaN masses"
-    FAULT=DTFE_GPU_FAULT_AT=1:persist     # every command buffer fails: the CPU deposits (tests/gpu_retry_check.sh R4)
+    FAULT=LAMINA_GPU_FAULT_AT=1:persist     # every command buffer fails: the CPU deposits (tests/gpu_retry_check.sh R4)
     beside() { grep -q "of the GPU-deposited tetrahedra on the CPU in .*(beside the GPU deposit)" "$TMP/$1.log"; }
     fell_back() {    # the run's device call failed and the CPU deposit made the face sums
         grep -q "using the CPU deposit\|ran on the CPU instead" "$TMP/$1.log" \
@@ -601,7 +601,7 @@ if [ "$GPU" = "1" ]; then
     }
     PG=(--face-gradient --partition 2 2 2 --max-concurrent 4 --gpu)
     # (P11's run gpu with 4 deposit threads)
-    run gpu4 pan_2.0 OMP_NUM_THREADS=1 DTFE_DEPOSIT_THREADS=4 -- --face-gradient --gpu
+    run gpu4 pan_2.0 OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=4 -- --face-gradient --gpu
     if precision_double; then
         if gpu_walked gpu4 && ! beside gpu4 && ! beside gpu && grids_same gpu gpu4; then
             pass "P16 the double build: the walk stays after the deposit (4 deposit threads: the same grids)"
@@ -634,8 +634,8 @@ if [ "$GPU" = "1" ]; then
             fail "P16 a 2^3 split, every device call failing: '${wf}' kept / thrown away, not '0 8' ($TMP/gp8f.log)"
         fi
         # a NaN vertex mass (P12's snapshot): the shares the walk leaves out are counted once, with either outcome
-        run nmg4 pan_nanm OMP_NUM_THREADS=1 DTFE_DEPOSIT_THREADS=4 -- "${NM[@]}" --gpu
-        run nmf  pan_nanm OMP_NUM_THREADS=1 DTFE_DEPOSIT_THREADS=4 "$FAULT" -- "${NM[@]}" --gpu
+        run nmg4 pan_nanm OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=4 -- "${NM[@]}" --gpu
+        run nmf  pan_nanm OMP_NUM_THREADS=1 LAMINA_DEPOSIT_THREADS=4 "$FAULT" -- "${NM[@]}" --gpu
         dc="$(drops nmc)"; dg="$(drops nmg4)"; df="$(drops nmf)"
         if ! gpu_walked nmg4 || ! beside nmg4 || ! fell_back nmf; then
             fail "P16 a NaN mass: no walk beside the call, or no fallback (see $TMP/nmg4.log)"
@@ -658,7 +658,7 @@ for k in f2.0 b2.0; do
     ln -sf "$TMP/pan_2.0.hdf5" "$TMP/snap_$k/combined_099.hdf5"
     for g in "$TMP"/$k.a_*; do ln -sf "$g" "$TMP/snap_$k/ps_output.${g##*/$k.}"; done
 done
-PYTHONPATH="$ROOT/python${PYTHONPATH:+:$PYTHONPATH}" "$PY" - "$TMP" "${DTFE_TEST_REAL}" <<'PY' || FAIL=1
+PYTHONPATH="$ROOT/python${PYTHONPATH:+:$PYTHONPATH}" "$PY" - "$TMP" "${LAMINA_TEST_REAL}" <<'PY' || FAIL=1
 import sys
 import numpy as np
 from dtfelib.io import FieldSet

@@ -1,4 +1,4 @@
-// The Explore map's voids without Qt (python/gui/grids.py's void outlines and python/gui/explore_voids.py's catalogue
+// The Explore map's voids without Qt (tests/reference/gui/grids.py's void outlines and tests/reference/gui/explore_voids.py's catalogue
 // handling): a 'lamina voids --json' catalogue read as the map uses it, the ellipsoids drawn at half the depth (the one
 // place their size is computed), the ellipsoid sample, where spheres and ellipsoids cut the shown slice (image pixels
 // and a saved figure's Mpc frame), the centres' marks, picking an outline, the field extrema drawn with them and the

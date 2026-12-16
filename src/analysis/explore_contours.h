@@ -1,4 +1,4 @@
-// Contour lines of an Explore map without Qt (python/gui/contours.py's 2D part, reviewed): the levels a map's colour
+// Contour lines of an Explore map without Qt (tests/reference/gui/contours.py's 2D part, reviewed): the levels a map's colour
 // scale gives (round steps, the density's ladder around its mean, the stream count's even counts, the level slider's
 // factor), the colour each line is drawn in, and the lines traced at the screen's resolution (see trace below) where
 // contours.py traced a copy block-averaged to 256 a side, split saddles by the centre mean and drew loose pieces.
@@ -33,6 +33,40 @@ std::vector<Rgba> colours(const std::vector<double>& levels, double lo, double h
                           double alpha = kAlpha);
 std::vector<std::array<double, 3>> solid_colours(const std::vector<double>& levels, double lo, double hi,
                                                  const std::string& cmap, double alpha = kAlpha);
+
+// ---- the 3D volume's contour shells (contours.py shell_plan, reviewed: Luuk's choices 49-51). A shell is a surface of
+// one of the map's levels (volume3d's Surface, drawn where a ray crosses it), on the side of the field where its voids
+// lie: the density's minima (levels below the mean, below the shown range where the volume is clear) and, choice 51,
+// the velocity divergence's and the potential's maxima (levels above 0 / in the top tail). The whole cube: levels
+// enclosing at most kShellEnclosed of its cells and past its kShellLowPct-th percentile from that end; a close-up:
+// levels past the void's own extreme near its centre (the 'edge'). At most kShells, every k-th level of the rule
+// (the smallest k that keeps so few), the outermost first.
+constexpr int kShells = 4;
+constexpr double kShellEnclosed = 0.25, kShellLowPct = 0.5;
+constexpr double kShellAlphaNear = 0.25, kShellAlphaDeep = 0.5;   // opacity of one crossing: outermost .. innermost
+constexpr std::array<int, 3> kShellNear{205, 225, 255}, kShellDeep{60, 140, 255};
+// "below" (minima), "above" (maxima) or "" (no shells for this field); scalar_dataset: the run's scalar ('Potential')
+std::string shell_side(const std::string& field, const std::string& scalar_dataset = "");
+struct ShellPlan {
+    std::vector<double> levels;                 // the bar's units (log10 on a log map), outermost first
+    std::vector<double> values;                 // the field's own
+    std::vector<std::array<uint8_t, 3>> colours;
+    std::vector<double> alpha;                  // opacity of one crossing
+    std::string field, side;
+    bool log = false;
+    double spacing = 0;
+};
+// levels / counts: the volume's 256 levels (level 0: no value) and how many cells hold each; lo: the transfer
+// function's low end (a density's shells stay below it); edge: a close-up's extreme near the void's centre; outer: a
+// close-up's limit (only levels strictly between edge and outer: the shells that close around its void)
+std::optional<ShellPlan> shell_plan(const std::string& field, const std::string& side, const std::vector<double>& levels,
+                                    const std::vector<int64_t>& counts, double lo, bool log = false,
+                                    const std::string& cmap = "", std::optional<double> edge = std::nullopt,
+                                    int detail = kDetail, std::optional<double> outer = std::nullopt);
+std::string describe_shells(const ShellPlan* shells);   // the 3D colour bar's tooltip
+inline constexpr const char* kNoShells =
+    "No contour shells in the volume for this field: they are drawn for the density (around its voids' minima), the "
+    "velocity divergence and the potential (around their maxima); the planes show any field's lines";
 
 // The lines themselves: traced on the visible window of the plane, block-averaged only as far as the screen needs
 // (a block per 'target' pixels; zoomed in, every cell), saddles split by the asymptotic decider (the bilinear

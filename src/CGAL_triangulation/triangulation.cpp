@@ -158,8 +158,8 @@ bool buildTessellation(vector<Particle_data> *p,
     {
     t.start();
     delaunayTriangulation( &dt, p, userOptions.verboseLevel,
-                           userOptions.psParallelTriangulation || Env::isSet( "DTFE_TRIANGULATION_THREADS" ),
-                           userOptions.parallelTriangulationForced || Env::isSet( "DTFE_TRIANGULATION_THREADS" ) );
+                           userOptions.psParallelTriangulation || Env::isSet( "LAMINA_TRIANGULATION_THREADS" ),
+                           userOptions.parallelTriangulationForced || Env::isSet( "LAMINA_TRIANGULATION_THREADS" ) );
     printComputationTime( &t, &userOptions, "triangulation" );
     vector<Particle_data>().swap(*p);  // data lives in the triangulation now; swap-with-empty actually frees the input array (clear() keeps capacity)
 #ifdef PHASE_SPACE
@@ -479,10 +479,10 @@ std::atomic<int> dtfePartitionsInFlight{0};   // (thread_count.h: the dynamic PS
 #if defined(PARALLEL_TRIANGULATION) && NO_DIM==3
 // The cores the parallel insertion may use: the PERFORMANCE cores only, at most six. CGAL's parallel insert is
 // lock-coupled, so a thread on an efficiency core stalls the others, and more threads mostly add lock contention.
-// DTFE_TRIANGULATION_THREADS overrides the cap.
+// LAMINA_TRIANGULATION_THREADS overrides the cap.
 static int parallelInsertCores()
 {
-    if ( long const v = Env::integer( "DTFE_TRIANGULATION_THREADS", 0 ); v > 0 )
+    if ( long const v = Env::integer( "LAMINA_TRIANGULATION_THREADS", 0 ); v > 0 )
         return int( v );
     int cores = dtfeHardwareThreads();
 #ifdef __APPLE__
@@ -535,7 +535,7 @@ static void insertSequential(DT *dt, vector<Particle_data> *p, MESSAGE::Message 
 }
 
 // Inserts every particle: in parallel (CGAL's lock grid) for at least 1000000 points (minPoints) when more than one
-// core is free, or when forced ('--parallel-triangulation', DTFE_TRIANGULATION_THREADS=N); '--sequential-triangulation'
+// core is free, or when forced ('--parallel-triangulation', LAMINA_TRIANGULATION_THREADS=N); '--sequential-triangulation'
 // (or N=1) is bit-reproducible. The parallel insert's cell order differs run to run, so CPU sums in that order move at
 // rounding; integer sums (fixed_units.h) and PS-DTFE's canonical vertex order (ps_vertex_order.h) do not. It inserts
 // a COPY of the points, so the particles are freed once it exists (auto_tune.h budgets it).
@@ -549,11 +549,11 @@ void delaunayTriangulation(DT *dt,
 
 #if defined(PARALLEL_TRIANGULATION) && NO_DIM==3
     int threads = parallelAllowed ? parallelInsertCores() : 1;
-    // A count given with DTFE_TRIANGULATION_THREADS is an explicit lever: like OMP_NUM_THREADS and '--max-concurrent'
+    // A count given with LAMINA_TRIANGULATION_THREADS is an explicit lever: like OMP_NUM_THREADS and '--max-concurrent'
     // it beats a run mode's lowered thread budget, keeping the caps it has without a mode (the OpenMP default and the
     // hardware threads shared among the builds). The rule's own count follows the mode.
     RunModeState const &mode = runModeState();
-    bool const pinnedOverMode = mode.budgetLowered && Env::integer( "DTFE_TRIANGULATION_THREADS", 0 ) > 0;
+    bool const pinnedOverMode = mode.budgetLowered && Env::integer( "LAMINA_TRIANGULATION_THREADS", 0 ) > 0;
 #ifdef OPEN_MP
     threads = std::min( threads, pinnedOverMode ? std::max( 1, mode.ompDefault ) : dtfeOmpMax() );
 #endif

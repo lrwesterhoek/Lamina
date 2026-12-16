@@ -2,11 +2,11 @@
 
 Runs the pipeline's own catalogue (pipeline.SnapshotProducts.voids(), cached) in config's frame ADOPTED from the
 grid itself (pipeline.adopt_snapshot_grid), so any full-box grid set of a simulation works, at any resolution.
-Run with DTFE_DATA_ROOT set; --sim names the simulation (default DTFE_SIM):
+Run with LAMINA_DATA_ROOT set; --sim names the simulation (default LAMINA_SIM):
 
     python3 tools/void_outlines.py --sim TNG100-3-Dark --snap 99 --estimator ps
 
-When the catalogue is not cached and a build would not fit in the free memory (DTFE_FREE_GB overrides the
+When the catalogue is not cached and a build would not fit in the free memory (LAMINA_FREE_GB overrides the
 reading), it is found on the grid averaged in 2^3 or 4^3 blocks at the same smoothing in Mpc ('coarsened' in the
 JSON); only when that does not fit either does the tool refuse. Prints ONE line of JSON on stdout (messages go to
 stderr): centres, R_v and R_eff in Mpc, the flags 'resolved' / 'distinct' / 'deep', the fitted ellipsoids, the
@@ -30,10 +30,10 @@ HEADROOM_BYTES = 4e9
 
 
 def available_bytes():
-    """What the other programs leave free now (bytes), or None when it cannot be read: DTFE_FREE_GB, else psutil,
+    """What the other programs leave free now (bytes), or None when it cannot be read: LAMINA_FREE_GB, else psutil,
     else macOS vm_stat (free + inactive + speculative + purgeable pages), else Linux MemAvailable."""
-    if os.environ.get("DTFE_FREE_GB"):
-        return float(os.environ["DTFE_FREE_GB"]) * 1e9
+    if os.environ.get("LAMINA_FREE_GB"):
+        return float(os.environ["LAMINA_FREE_GB"]) * 1e9
     try:
         import psutil
         return float(psutil.virtual_memory().available)
@@ -178,15 +178,15 @@ def write_csv(res: dict, path, rows=None, extra=None, extra_note: str = "") -> s
 
 
 def name_simulation(sim: str) -> None:
-    """Make 'sim' the simulation config reads the box for. config reads DTFE_SIM once, when it is first imported
-    (config.SIMULATION), so DTFE_SIM is set to 'sim' for this process before that; a process that imported config
-    already must have it for this simulation, else SystemExit naming DTFE_SIM (void_cache.py build: the same rule)."""
+    """Make 'sim' the simulation config reads the box for. config reads LAMINA_SIM once, when it is first imported
+    (config.SIMULATION), so LAMINA_SIM is set to 'sim' for this process before that; a process that imported config
+    already must have it for this simulation, else SystemExit naming LAMINA_SIM (void_cache.py build: the same rule)."""
     cfg = sys.modules.get("dtfelib.config")
     if cfg is None:
-        os.environ["DTFE_SIM"] = sim
+        os.environ["LAMINA_SIM"] = sim
     elif cfg.SIMULATION != sim:
-        how = f"imported for {cfg.SIMULATION}" if cfg.SIMULATION else "imported with no DTFE_SIM"
-        raise SystemExit(f"run with DTFE_SIM={sim}: config reads the box for the simulation it names (it was {how})")
+        how = f"imported for {cfg.SIMULATION}" if cfg.SIMULATION else "imported with no LAMINA_SIM"
+        raise SystemExit(f"run with LAMINA_SIM={sim}: config reads the box for the simulation it names (it was {how})")
 
 
 def outlines(sim, snap, prefix=None, data_root=None, method="auto", sigma_mpc=None) -> dict:
@@ -257,11 +257,11 @@ def outlines(sim, snap, prefix=None, data_root=None, method="auto", sigma_mpc=No
 def main(argv=None):
     from dtfelib.cli import add_sim_arg, new_parser, add_estimator_arg
     p = new_parser(description=__doc__.split("\n\n")[0])
-    add_sim_arg(p)                                  # required unless DTFE_SIM names it
+    add_sim_arg(p)                                  # required unless LAMINA_SIM names it
     p.add_argument("--snap", type=int, required=True)
     add_estimator_arg(p, help="the estimator of the grids")
     p.add_argument("--prefix", default=None, help="the grid set's output prefix (default the method's)")
-    p.add_argument("--data-root", type=Path, default=None, help="the data root (default DTFE_DATA_ROOT's)")
+    p.add_argument("--data-root", type=Path, default=None, help="the data root (default LAMINA_DATA_ROOT's)")
     p.add_argument("--cache-dir", type=Path, default=None, help="the catalogue cache (default config.CACHE_DIR)")
     p.add_argument("--smooth-mpc", type=float, default=0.0, metavar="MPC",
                    help="the smoothing in Mpc (default 0: the production smoothing and its catalogue)")

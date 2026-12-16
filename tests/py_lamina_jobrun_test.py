@@ -1,5 +1,5 @@
 """The launcher's run panel in C++ (src/analysis/jobrun.cc; the Qt app's run panel, src/app/run_panel.cc) against the
-launcher's Python (python/gui/app_run.py RunMixin, runspec.parse_progress), which the Qt app replaces.
+launcher's Python (tests/reference/gui/app_run.py RunMixin, runspec.parse_progress), which the Qt app replaces.
   * progress: thousands of random output lines built from the pieces the run scripts, wget, lamina merge and lamina
     stack print (partition progress, snapshots, downloads, merge chunks, problem words, the pipeline's plan, a
     simulation's header, a stack's slices) and from near misses of each: what 'lamina job progress' reads in each line,
@@ -19,12 +19,15 @@ from pathlib import Path
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_jobrun_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_jobrun_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
-os.environ.pop("DTFE_DATA_ROOT", None)
+os.environ.pop("LAMINA_DATA_ROOT", None)
 
 import runspec as rs  # noqa: E402
+import _reference_patches  # noqa: E402
+
+_reference_patches.apply(TMP)
 
 PIECES = [
     "[partitions 3/10 | 30%] elapsed 1m 2s, ETA ~5m 3s", "[partitions 3/10 | 30%] elapsed 1m 2s, ETA 5m",
@@ -156,7 +159,7 @@ def app_texts(tmp, name, tab, steps, stop_when):
         spec.update(grids_sim="TNG-A", total_snaps=2, total_known=True)
     f = tmp / "spec.json"
     f.write_text(json.dumps(spec))
-    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", DTFE_GUI_NO_NOTIFY="1", LAMINA_REPO=str(REPO))
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", LAMINA_GUI_NO_NOTIFY="1", LAMINA_REPO=str(REPO))
     out = subprocess.run([str(APP), "--run-steps", str(f)], capture_output=True, text=True, env=env, timeout=120)
     assert out.returncode == 0, (name, out.stderr[-500:])
     return json.loads(out.stdout.strip().splitlines()[-1])
@@ -375,7 +378,7 @@ def t_queue_runs(qa, w, tmp):
     for name, entries, opts in queue_jobs(root):
         f = tmp / "queue.json"
         f.write_text(json.dumps({"queue": entries, "wait": False, **opts}))
-        env = dict(os.environ, QT_QPA_PLATFORM="offscreen", DTFE_GUI_NO_NOTIFY="1", LAMINA_REPO=str(REPO),
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen", LAMINA_GUI_NO_NOTIFY="1", LAMINA_REPO=str(REPO),
                    PYTHON=rs.PYTHON)
         pr = subprocess.run([str(APP), "--run-queue", str(f)], capture_output=True, text=True, env=env, timeout=600)
         assert pr.returncode == 0, (name, pr.stderr[-500:])
@@ -407,7 +410,7 @@ def t_custom_sidecar(qa, w, tmp):
         if who == "app":
             f = tmp / "queue.json"
             f.write_text(json.dumps({"queue": entries, "wait": False, "stop_on_fail": True}))
-            env = dict(os.environ, QT_QPA_PLATFORM="offscreen", DTFE_GUI_NO_NOTIFY="1", LAMINA_REPO=str(REPO),
+            env = dict(os.environ, QT_QPA_PLATFORM="offscreen", LAMINA_GUI_NO_NOTIFY="1", LAMINA_REPO=str(REPO),
                        PYTHON=rs.PYTHON)
             pr = subprocess.run([str(APP), "--run-queue", str(f)], capture_output=True, text=True, env=env, timeout=600)
             assert pr.returncode == 0, pr.stderr[-500:]
@@ -428,7 +431,7 @@ def app_part():
     except ImportError as e:
         raise Skip(f"PySide6 is not importable ({e})")
     os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
-    os.environ["DTFE_GUI_NO_NOTIFY"] = "1"
+    os.environ["LAMINA_GUI_NO_NOTIFY"] = "1"
     import app as A
     qa = QApplication.instance() or QApplication([])
     w = A.MainWindow(rs.RunSpec(), remember=False, plots=rs.PlotSpec(sets=[]))

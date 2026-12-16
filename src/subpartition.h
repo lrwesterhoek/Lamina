@@ -151,7 +151,7 @@ void findParticlesInBoxLagrangianPeriodic(std::vector<Particle_data> &p,
 /* The periodic SEAM of the Lagrangian ownership tiling: a periodic PS-DTFE run tiles ONE period [s - L, s) per axis; a tetrahedron
    is deposited by the copy whose Lagrangian centroid lies in it (psFilterCell), which is exclusive and exhaustive only if the
    copies beyond the period's edges are exact translates of their originals. Real y + L keeps only ulp(L), so with s = lagBox_hi
-   near-lattice ICs (TNG's) flip near-degenerate Delaunay choices and tetrahedra are deposited twice or never (DTFE_MASS_AUDIT=2,
+   near-lattice ICs (TNG's) flip near-degenerate Delaunay choices and tetrahedra are deposited twice or never (LAMINA_MASS_AUDIT=2,
    tests/ps_periodic_seam_check.sh). So s = lagBox_lo + L - pad (less a margin): no +L copy, and y - L is exact (psShiftDownExact).
    If no such s exists (padding above ~L/4, coordinates that forbid exact shifts) the axis keeps s = lagBox_hi. */
 

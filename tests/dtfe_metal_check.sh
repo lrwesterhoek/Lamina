@@ -7,10 +7,10 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair (built by make ... DOUBLE=1)
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair (built by make ... DOUBLE=1)
 
 
-TMP="${DTFE_TEST_TMP}/metal_check"
+TMP="${LAMINA_TEST_TMP}/metal_check"
 mkdir -p "$TMP"
 
 # this test REQUIRES a GPU build: reuse the current mode if it is a GPU one, else default
@@ -54,8 +54,8 @@ run gpu       "$TMP/s_gpu" --sampled --gpu
 assert_gpu "--gpu" "$TMP/s_gpu.log"
 run gpu-again "$TMP/s_gpu2" --sampled --gpu  # run-to-run: only atomic summation order may differ
 assert_gpu "--gpu (second run)" "$TMP/s_gpu2.log"
-echo ">> single box, per-tetrahedron kernel (DTFE_GPU_ITEMS=0: the A/B reference kernel)"
-DTFE_GPU_ITEMS=0 run gpu-pertet "$TMP/s_gpu0" --sampled --gpu
+echo ">> single box, per-tetrahedron kernel (LAMINA_GPU_ITEMS=0: the A/B reference kernel)"
+LAMINA_GPU_ITEMS=0 run gpu-pertet "$TMP/s_gpu0" --sampled --gpu
 assert_gpu "--gpu per-tet kernel" "$TMP/s_gpu0.log"
 # A coarse grid makes most tetrahedra single-cell: the fast path.
 echo ">> coarse 32^3 grid: the single-cell fast path"
@@ -90,7 +90,7 @@ assert_gpu "--exact --gpu on a fine region" "$TMP/f_gpu.log"
 
 "$PY" - "$TMP" <<'EOF'
 import numpy as np, sys
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 tmp = sys.argv[1]
 REL_TOL   = 5e-2    # per-cell ceiling (borderline tets flip a sample across a cell wall)
 FRAC_TOL  = 1e-3    # at most this fraction of cells may exceed 1e-3 relative

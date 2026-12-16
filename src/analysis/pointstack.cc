@@ -112,6 +112,149 @@ PointStack::PointStack(const std::string& p) : path(p) {
     nu = json_int(side.at("nu"));
     for (const auto& f : side.at("fields").as_array()) fields.push_back(json_str(f));
     method = side.contains("method") ? json_str(side.at("method")) : "point";
+    if (const auto* c = side.if_contains("slice_coords"); c && c->is_array())
+        for (const auto& x : c->as_array()) coords.push_back(json_num(x));
+    if (int64_t(coords.size()) != slices && side.contains("w0") && side.contains("w1"))
+        coords = centre_coords(json_num(side.at("w0")), json_num(side.at("w1")), slices);
+}
+
+bool PointStack::has(const std::string& name) const {
+    const std::string base = name == "speed" ? "velocity" : name;
+    return std::find(fields.begin(), fields.end(), base) != fields.end();
+}
+
+int64_t PointStack::index_of(double w) const {
+    int64_t best = 0;
+    for (int64_t k = 1; k < int64_t(coords.size()); k++)
+        if (std::abs(coords[size_t(k)] - w) < std::abs(coords[size_t(best)] - w)) best = k;
+    return best;
+}
+
+std::vector<std::pair<int64_t, uint32_t>> PointStack::overflow() const {
+    const fs::path p = fs::path(path) / "streams.u16.over";
+    std::error_code ec;
+    const auto size = int64_t(fs::file_size(p, ec));
+    if (ec) return {};
+    const auto mt = static_cast<long long>(fs::last_write_time(p, ec).time_since_epoch().count());
+    std::lock_guard<std::mutex> l(overflow_->m);
+    if (overflow_->size == size && overflow_->mtime == mt) return overflow_->rec;
+    std::vector<uint8_t> raw(static_cast<size_t>(size));
+    FILE* f = std::fopen(p.string().c_str(), "rb");
+    if (!f) return {};
+    const size_t got = std::fread(raw.data(), 1, raw.size(), f);
+    std::fclose(f);
+    const size_t n = got / 12;
+    std::map<int64_t, uint32_t> last;                      // a cell written twice keeps its last record
+    for (size_t r = 0; r < n; r++) {
+        uint64_t i;
+        uint32_t v;
+        std::memcpy(&i, raw.data() + 12 * r, 8);
+        std::memcpy(&v, raw.data() + 12 * r + 8, 4);
+        last[int64_t(i)] = v;
+    }
+    overflow_->rec.assign(last.begin(), last.end());
+    overflow_->size = size, overflow_->mtime = mt;
+    return overflow_->rec;
+}
+
+std::vector<float> PointStack::read_runs(const std::string& file, const StackField& f,
+                                         const std::vector<int64_t>& offsets, int64_t step) const {
+    const int64_t per = step / f.item;                     // values per run
+    std::vector<float> out(size_t(per) * offsets.size());
+    std::vector<uint8_t> buf(f.item == 4 ? 0 : static_cast<size_t>(step));   // (float32 is read straight into 'out')
+    const int fd = ::open((fs::path(path) / file).string().c_str(), O_RDONLY);
+    if (fd < 0) fail((fs::path(path) / file).string() + " cannot be opened");
+    for (size_t r = 0; r < offsets.size(); r++) {
+        float* o = out.data() + r * size_t(per);
+        uint8_t* into = f.item == 4 ? reinterpret_cast<uint8_t*>(o) : buf.data();
+        int64_t got = 0;
+        while (got < step) {
+            const ssize_t k = ::pread(fd, into + got, size_t(step - got), off_t(offsets[r] + got));
+            if (k <= 0) break;
+            got += k;
+        }
+        if (got < step) std::memset(into + got, 0, size_t(step - got));     // a file still growing: zeros
+        if (f.item == 4) {
+        } else if (f.item == 2) {
+            for (int64_t q = 0; q < per; q++) {
+                uint16_t u;
+                std::memcpy(&u, buf.data() + 2 * q, 2);
+                o[q] = float(u);
+            }
+        } else {
+            for (int64_t q = 0; q < per; q++) o[q] = float(buf[size_t(q)]);
+        }
+    }
+    ::close(fd);
+    return out;
+}
+
+namespace {
+const StackField& base_field(const PointStack& st, const std::string& name) {
+    const StackField* f = stack_field(name);
+    if (!f || std::find(st.fields.begin(), st.fields.end(), name) == st.fields.end()) {
+        std::string held;
+        for (size_t i = 0; i < st.fields.size(); i++) held += (i ? ", " : "") + st.fields[i];
+        fail("the stack has no '" + name + "'; it holds " + held);
+    }
+    return *f;
+}
+}  // namespace
+
+std::vector<float> PointStack::slice(const std::string& name, int64_t k) const {
+    const StackField& f = base_field(*this, name);
+    const int64_t step = nv * nu * f.comps * f.item;
+    auto out = read_runs(f.file, f, {k * step}, step);
+    if (name == "streams") {
+        const auto ov = overflow();
+        const int64_t plane = nv * nu;
+        auto it = std::lower_bound(ov.begin(), ov.end(), std::make_pair(k * plane, uint32_t(0)));
+        for (; it != ov.end() && it->first < (k + 1) * plane; ++it) out[size_t(it->first - k * plane)] = float(it->second);
+    }
+    return out;
+}
+
+std::vector<float> PointStack::row(const std::string& name, int64_t j) const {
+    const StackField& f = base_field(*this, name);
+    const int64_t step = nu * f.comps * f.item, per = nv * step;
+    std::vector<int64_t> offs(static_cast<size_t>(slices));
+    for (int64_t k = 0; k < slices; k++) offs[size_t(k)] = k * per + j * step;
+    auto out = read_runs(f.file, f, offs, step);
+    if (name == "streams") {
+        const int64_t plane = nv * nu;
+        for (const auto& [idx, v] : overflow())
+            if ((idx / nu) % nv == j) out[size_t((idx / plane) * nu + idx % nu)] = float(v);
+    }
+    return out;
+}
+
+std::vector<float> PointStack::column(const std::string& name, int64_t i) const {
+    const StackField& f = base_field(*this, name);
+    std::vector<float> out;
+    if (columns_ready(name)) {
+        const int64_t step = slices * nv * f.comps * f.item;
+        out = read_runs(f.file + ".cols", f, {i * step}, step);
+    } else {                                           // the whole field, a slice at a time: its column i
+        out.resize(size_t(slices * nv * f.comps));
+        const int64_t step = nv * nu * f.comps * f.item;
+        for (int64_t k = 0; k < slices; k++) {
+            const auto s = read_runs(f.file, f, {k * step}, step);
+            for (int64_t r = 0; r < nv; r++)
+                for (int c = 0; c < f.comps; c++)
+                    out[size_t((k * nv + r) * f.comps + c)] = s[size_t((r * nu + i) * f.comps + c)];
+        }
+    }
+    if (name == "streams") {
+        const int64_t plane = nv * nu;
+        for (const auto& [idx, v] : overflow())
+            if (idx % nu == i) out[size_t((idx / plane) * nv + (idx / nu) % nv)] = float(v);
+    }
+    return out;
+}
+
+int64_t PointStack::column_cost(const std::string& name) const {
+    const std::string base = name == "speed" ? "velocity" : name;
+    return columns_ready(name) ? stack_field_bytes(base, slices, nv, 1) : stack_field_bytes(base, slices, nv, nu);
 }
 
 std::vector<uint8_t> PointStack::done() const {

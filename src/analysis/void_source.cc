@@ -38,16 +38,6 @@ bool writable_dir(const fs::path& d) { return access(d.c_str(), W_OK) == 0; }
 
 }  // namespace
 
-std::string cache_root() {
-    if (const char* e = std::getenv("LAMINA_CACHE_DIR")) return e;
-#ifdef __APPLE__
-    if (const char* h = std::getenv("HOME")) return (fs::path(h) / "Library" / "Caches" / "lamina").string();
-#endif
-    if (const char* x = std::getenv("XDG_CACHE_HOME")) return (fs::path(x) / "lamina").string();
-    if (const char* h = std::getenv("HOME")) return (fs::path(h) / ".cache" / "lamina").string();
-    return (fs::temp_directory_path() / "lamina").string();
-}
-
 CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, const std::string& who,
                               const std::function<void(const std::string&)>& say) {
     CatalogueResult res;
@@ -97,20 +87,24 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
     if (k > 1) tag += "_avg" + std::to_string(k);
     if (o.gate == "none") tag += "_gatenone";
     if (o.python) tag += "_py";
-    // given --cache-dir (the launcher's), it is written there and one next to the grids is only read: nothing is
-    // written beside the data
+    // given --cache-dir (the app's), it is written there and one next to the grids is only read: nothing is
+    // written beside the data. Without it, beside the grids when that folder is writable (one in the cache, the
+    // app's, is read first if it matches), else in the cache. The app's cache is this one (jobs::void_cache_dir).
     fs::path file = o.out, near_only;
     if (file.empty()) {
         const fs::path near = in.kind == "stack" ? fs::path(in.root) / ("voids" + tag + ".h5")
                                                  : fs::path(in.root + ".voids" + tag + ".h5");
-        if (o.cache_dir.empty() && writable_dir(near.parent_path())) file = near;
-        else {
-            const fs::path dir = o.cache_dir.empty() ? fs::path(cache_root()) / "voids" : fs::path(o.cache_dir);
+        const fs::path dir = o.cache_dir.empty() ? fs::path(cache_root()) / "voids" : fs::path(o.cache_dir);
+        const size_t h = std::hash<std::string>{}(in.root);
+        char hx[20];
+        std::snprintf(hx, sizeof hx, "%016zx", h);
+        const fs::path cached = dir / (fs::path(in.root).filename().string() + "_" + hx + tag + ".h5");
+        if (o.cache_dir.empty() && writable_dir(near.parent_path())) {
+            file = near;
+            if (fs::is_regular_file(cached)) near_only = cached;
+        } else {
             if (!o.status_only) fs::create_directories(dir);
-            const size_t h = std::hash<std::string>{}(in.root);
-            char hx[20];
-            std::snprintf(hx, sizeof hx, "%016zx", h);
-            file = dir / (fs::path(in.root).filename().string() + "_" + hx + tag + ".h5");
+            file = cached;
             if (fs::is_regular_file(near)) near_only = near;
         }
     }
@@ -203,7 +197,7 @@ void add_catalogue_options(po::options_description& opts, CatalogueOptions& o, I
         ("box-mpc", po::value(&box_mpc), "the box side in Mpc, when the output does not say it")
         ("cache-dir", po::value(&o.cache_dir), "where catalogues go when the grids' folder is not writable")
         ("python", po::bool_switch(&o.python), "the void catalogue under the Python pipeline's rules (lamina voids --python)")
-        ("gate", po::value(&o.gate), "the resolution gate: ellipsoid (default) or none, without its largest-semi-axis clause (the ungated voids; DTFE_VOID_GATE=none)");
+        ("gate", po::value(&o.gate), "the resolution gate: ellipsoid (default) or none, without its largest-semi-axis clause (the ungated voids; LAMINA_VOID_GATE=none)");
 }
 
 }  // namespace lamina

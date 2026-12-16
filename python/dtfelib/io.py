@@ -308,13 +308,13 @@ STREAM_TOL = 1e-3
 # ---------------------------------------------------------------- machine awareness
 # The Python loader's equivalent of the C++ auto-tune (src/auto_tune.h): FieldSet.load(mode="auto") returns an
 # eager ndarray whenever the field fits the budget, else a memmap. Env overrides (also what makes tests
-# deterministic): DTFE_PY_RAM_GB (available-RAM override in GB), DTFE_PY_LOAD_FRAC (fraction of available RAM
+# deterministic): LAMINA_PY_RAM_GB (available-RAM override in GB), LAMINA_PY_LOAD_FRAC (fraction of available RAM
 # one eager load may use, default 0.5).
 
 def _available_ram_bytes() -> int:
     """Available (not total) RAM in bytes, best effort across platforms."""
     import os
-    env = os.environ.get("DTFE_PY_RAM_GB")
+    env = os.environ.get("LAMINA_PY_RAM_GB")
     if env:
         try:
             v = float(env)
@@ -348,7 +348,7 @@ def _load_budget_bytes() -> int:
     """Bytes one eager load() may allocate before mode='auto' switches to memmap."""
     import os
     frac = 0.5
-    env = os.environ.get("DTFE_PY_LOAD_FRAC")
+    env = os.environ.get("LAMINA_PY_LOAD_FRAC")
     if env:
         try:
             v = float(env)
@@ -361,7 +361,7 @@ def _load_budget_bytes() -> int:
 
 # the PS-DTFE run-log header's line on the velocity moments (src/user_options.cc, printed by every PS-DTFE run beside
 # the command line): 'velocity moments : volume-weighted (the dispersion mass-weighted)'. A log of an older binary
-# has none (python/gui/results.py _MOMENTS reads it the same way)
+# has none (tests/reference/gui/results.py _MOMENTS reads it the same way)
 _MOMENTS_LINE = r"^\s*velocity moments\s+:\s+volume-weighted"
 
 
@@ -404,7 +404,7 @@ def run_lambda_th(runlog) -> float:
 
 # the run-log header's line on the velocity gradient's route (src/user_options.cc, printed where a field built on the
 # gradient is computed): 'velocity gradient : from EXACT FACE sums, ...' for the face gradient, any other text for the
-# stream average of each stream's own gradient (the launcher reads it the same way: python/gui/results.py _GRADIENT)
+# stream average of each stream's own gradient (the launcher reads it the same way: tests/reference/gui/results.py _GRADIENT)
 _GRADIENT_LINE = r"^\s*velocity gradient\s+:\s+(from EXACT FACE)?"
 # the warning of a pass whose face sums found no fixed-point unit: that pass keeps the stream average
 # (src/CGAL_triangulation/ps_interpolation.cc), and the warning does not say which pass
@@ -713,7 +713,7 @@ class FieldSet:
         peak = _fields.mean_field_peak_bytes(self.grid_n, wanted, vel.dtype.itemsize)
         if peak > _available_ram_bytes():
             raise MemoryError(f"the mean-field {', '.join(wanted)} of a {self.grid_n}^3 grid needs ~{peak / 1e9:.1f} GB "
-                              f"(available {_available_ram_bytes() / 1e9:.1f} GB; DTFE_PY_RAM_GB overrides the detection)")
+                              f"(available {_available_ram_bytes() / 1e9:.1f} GB; LAMINA_PY_RAM_GB overrides the detection)")
         a = 1.0 / (1.0 + self.meta.redshift)
         out = _fields.mean_field_derivatives(vel, self.meta.box_mpc, wanted, scale_factor=a,
                                              hubble_h=self.meta.hubble_h,

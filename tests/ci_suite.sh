@@ -46,15 +46,18 @@ stage_build() {
     ./DTFE-2d --version; ./PS-DTFE-2d --version
     step "build: lamina (voids, slice stacks and the analysis tools)"
     make lamina ARCH_FLAGS="$ARCH" -j"$JOBS"
+    # the Qt app (the launcher: job tabs, run panel, Runs, Explore); the core stage's app suites need it
+    step "build: lamina-app (the Qt app)"
+    make lamina-app ARCH_FLAGS="$ARCH" -j"$JOBS"
 }
 
 # the suites that run the programs (also the double pass, but for face_sweep_check and interlacing_check: they
 run_program_suites() {
-    step "standard DTFE regression (stored reference)"; env -u DTFE_TEST_REFERENCE_DIR "$PY" tests/run_tests.py
+    step "standard DTFE regression (stored reference)"; env -u LAMINA_TEST_REFERENCE_DIR "$PY" tests/run_tests.py
     step "standard DTFE Monte-Carlo average (unbiased, split-invariant)"; tests/dtfe_mc_average_check.sh --no-build
     # the face method: its geometry against exact references, then standard DTFE's
     # --face-gradient against the per-tetrahedron gradient
-    if [ "${DTFE_TEST_PRECISION:-single}" != double ]; then   # header-only, compiled here with fixed flags
+    if [ "${LAMINA_TEST_PRECISION:-single}" != double ]; then   # header-only, compiled here with fixed flags
         step "face sweep geometry (sections, pieces, Gauss on a tessellation)"; tests/face_sweep_check.sh --no-build
     fi
     step "standard DTFE --face-gradient (== the per-tet gradient; threads, deposits, splits)"; tests/dtfe_face_gradient_check.sh --no-build
@@ -95,7 +98,7 @@ run_program_suites() {
     # dtfelib's mean-field velocity derivatives (a PS grid given standard DTFE's grad<v> and V-web), checked
     # against the standard binary's own a_velDiv / a_velGrad / V-web and a PS run; single and double pair alike
     step "mean-field velocity derivatives + V-web"; MPLBACKEND=Agg "$PY" tests/py_meanfield_test.py
-    if [ "${DTFE_TEST_PRECISION:-single}" != double ]; then   # its unit in both precisions; end to end ./DTFE, ./PS-DTFE
+    if [ "${LAMINA_TEST_PRECISION:-single}" != double ]; then   # its unit in both precisions; end to end ./DTFE, ./PS-DTFE
         step "interlacing (unit, 2D + 3D)";         tests/interlacing_check.sh
     fi
     step "composite server split";              tests/serve_split_check.sh --no-build
@@ -104,7 +107,7 @@ run_program_suites() {
     step "resume of a killed partitioned run";  tests/ps_resume_check.sh --no-build
     step "resume of a killed partitioned standard run"; tests/dtfe_resume_check.sh --no-build
     step "run modes (gentle / balanced / performance, --gpu-share)"; tests/run_mode_check.sh --no-build
-    # the device the programs choose without '--gpu' (DTFE_GPU, the pick), its header and checkpoint key lines.
+    # the device the programs choose without '--gpu' (LAMINA_GPU, the pick), its header and checkpoint key lines.
     step "the programs' defaults: the device, its header and key lines, the padding, the '_a' average"; tests/defaults_check.sh --no-build
     step "resume with --sample-points";         tests/ps_resume_points_check.sh --no-build
 }
@@ -139,7 +142,7 @@ EOF
 }
 
 stage_core() {
-    unset DTFE_TEST_PRECISION
+    unset LAMINA_TEST_PRECISION
     step "every .py parses under the oldest supported Python"; old_python_parse
     run_program_suites
     # against the single pair (the double stage does not repeat them): the memory model's predictions against a measured peak,
@@ -152,50 +155,59 @@ stage_core() {
     # AFTER the program suites: ps_caustic_class_check.sh leaves the crossed-waves run (pcc_out.*) under the
     # temp root, which the caustic-skeleton test's real-grid half reads (else it is a SKIP, not a pass)
     step "dtfelib python suite (synthetic tier; the data-backed tier skips without simulation data)"; "$PY" tests/py_dtfelib_test.py
-    # the suites' own contract: skips that DTFE_TEST_REQUIRED=1 turns into failures, which the double
+    # the suites' own contract: skips that LAMINA_TEST_REQUIRED=1 turns into failures, which the double
     # stage relies on, and run_tests.py's regression SKIP in a fresh reference folder, which it does not
     step "skip / fail contract of run_tests.py and ps_double_check.sh"; tests/run_tests_check.sh --no-build
     # the void analyses, one suite each (synthetic; the data-backed parts skip without simulation data)
     step "void catalogue: R_v definitions, cache identity, gate"; MPLBACKEND=Agg "$PY" tests/py_void_core_test.py
-    step "lamina voids: --python == the Python catalogue, the default rules, --json, --status"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_voids_test.py
-    step "lamina profiles / environment == the old Python statistics"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_analysis_test.py
-    step "lamina population == the old Python statistics (counts, size function, fixed R)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_population_test.py
-    step "lamina convergence == the old Python statistics (block means, matches, stacks, estimators)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_convergence_test.py
-    step "lamina fate == the old Python links and classes (members, pool, cache)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_fate_test.py
-    step "the field scripts' voids and field table from lamina (voids_of, fields_of == the Python products)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_fields_test.py
-    step "the marked correlations from lamina (lamina correlation == the old Python's curves and bands)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_correlation_test.py
-    step "the potential's maxima among the voids from lamina (lamina phi-voids == the old Python's match, bands and profile; the match by void radius)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_phivoids_test.py
-    step "the velocity divergence against the contrast from lamina (lamina veldiv == the old Python's slopes, sample and planes)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_veldiv_test.py
-    step "the power spectrum from lamina (lamina spectrum == the old Python's P(k), intervals and linear theory; known spectra; cell window, Halofit, header cosmology)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_spectrum_test.py
-    step "stream multiplicity by web class from lamina (lamina webstreams == the old Python's tables; the mean-field V-web)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_webstreams_test.py
-    step "the shear's magnitude and triaxiality from lamina (lamina shear == the old Python's middle slices; whole-cube statistics)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_shear_test.py
-    step "void tracking from lamina (lamina track == the old tracker: merger-tree tracers and particle links, one void sample)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_track_test.py
-    step "the void catalogue export from lamina (lamina export == the old export's columns on its catalogue)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_export_test.py
-    step "halo tracking from lamina (lamina halos == the old tracker: branches, shapes, mergers, environment)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_halos_test.py
+    step "lamina voids: --python == the Python catalogue, the default rules, --json, --status"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_voids_test.py
+    step "lamina profiles / environment == the old Python statistics"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_analysis_test.py
+    step "lamina population == the old Python statistics (counts, size function, fixed R)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_population_test.py
+    step "lamina convergence == the old Python statistics (block means, matches, stacks, estimators)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_convergence_test.py
+    step "lamina fate == the old Python links and classes (members, pool, cache)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_fate_test.py
+    step "the field scripts' voids and field table from lamina (voids_of, fields_of == the Python products)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_fields_test.py
+    step "the marked correlations from lamina (lamina correlation == the old Python's curves and bands)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_correlation_test.py
+    step "the potential's maxima among the voids from lamina (lamina phi-voids == the old Python's match, bands and profile; the match by void radius)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_phivoids_test.py
+    step "the velocity divergence against the contrast from lamina (lamina veldiv == the old Python's slopes, sample and planes)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_veldiv_test.py
+    step "the power spectrum from lamina (lamina spectrum == the old Python's P(k), intervals and linear theory; known spectra; cell window, Halofit, header cosmology)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_spectrum_test.py
+    step "stream multiplicity by web class from lamina (lamina webstreams == the old Python's tables; the mean-field V-web)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_webstreams_test.py
+    step "the shear's magnitude and triaxiality from lamina (lamina shear == the old Python's middle slices; whole-cube statistics)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_shear_test.py
+    step "void tracking from lamina (lamina track == the old tracker: merger-tree tracers and particle links, one void sample)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_track_test.py
+    step "the void catalogue export from lamina (lamina export == the old export's columns on its catalogue)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_export_test.py
+    step "halo tracking from lamina (lamina halos == the old tracker: branches, shapes, mergers, environment)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_halos_test.py
     step "the void-shape figures: BBKS prolate/oblate convention, axis triaxiality T, the theory pdf, enclosing contour levels, plot_contour_filter"; "$PY" tests/py_shape_figures_test.py
-    step "the slice maps from lamina (lamina slices == plot_DTFE's old whole-cube slices, smoothing, mean-flow derivatives; its arrows)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_slices_test.py
-    step "the Runs browser from lamina (lamina runs == results.py: scan, every record field, one log, failure advice; the app's Runs tab and its Voids column)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_runs_test.py
-    step "the Running now panel from lamina (lamina runs now == runspec.py: command lines, DTFE processes, progress sidecars, memory strip)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_machine_test.py
-    step "the Grids job from lamina (lamina job grids == runspec.py: settings, checks, commands, steps, exported script, Advanced rows, slice-stack plans)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_jobs_test.py
-    step "the Pipeline job from lamina (lamina job pipeline == runspec_pipeline.py: settings, checks, commands, adaptive steps, plane staleness, memory-check step)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_pipeline_job_test.py
-    step "the Custom job from lamina (lamina job custom == runspec_custom.py: snapshot probes, checks, program call, steps, demo, settings sidecar)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_custom_job_test.py
-    step "the Data job from lamina (lamina job data == runspec_data.py: what is on disk, download and merge steps, checks, byte estimates)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_data_job_test.py
-    step "the Plots job from lamina (lamina job plots == runspec_plot.py: figure sets table, settings, checks, steps, script, summary, plane sidecars)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_plot_job_test.py
-    step "critical points from lamina (lamina critical: minima, saddles, maxima of a field, Euler sum, persistence == a plain sweep, thesis rule == lamina fields)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_critical_test.py
-    step "the run panel from lamina (lamina job progress == runspec.parse_progress; the Qt app's run panel == the launcher's: log, texts, bar, banner, run-log files; the run queue, the demo's settings sidecar == the launcher's)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_jobrun_test.py
-    step "the job tabs from lamina-app (lamina job texts == presets.py: wrapping, help tooltips, presets; the Qt app's five job tabs, data panel, Advanced groups, memory check, Load settings, Figures tab and menus == the launcher's, widget by widget)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_tabs_test.py
-    step "the Setup dialog from lamina-app (every page, build and cache-move commands, the demo job, the analysis Python == setup_wizard.py)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_setup_test.py
-    step "the Explore tab's data side from lamina (lamina explore fields|outputs == grids.py: the runs with grids, their files, dimension, box, fields, labels)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_data_test.py
-    step "the Explore tab's drawing from lamina (lamina explore view == grids.py: colour tables, log scales, ranges, colours, 2D smoothing, ticks)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_view_test.py
-    step "the Explore map's planes from lamina (lamina explore slice == grids.py: every field, component, axis, mean field from the velocity, fold flag, smoothing, arrows)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_slice_test.py
-    step "the Explore map's voids from lamina (lamina explore voids == grids.py: drawn ellipsoids, the ellipsoid sample, outlines on a slice, picks, extrema, inspector texts)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_voids_test.py
-    step "the Explore map's contour lines from lamina (lamina explore view contours == contours.py: levels, slider, colours, marching squares, clipping)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_contours_test.py
-    step "the Explore map's flow lines from lamina (lamina explore flow: flow.py's rules equal where kept; mass-weighted flow grid and seeds, evenly spaced streamlines)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_flow_test.py
-    step "the Qt app's Explore tab (lamina-app --explore-steps on made-up runs: map pane, first map and its whole-cube colours, arrow keys, smoothing in Mpc, slabs, comparison across resolutions, readout, arrows, contours, 2D run, Runs tab's Explore)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_tab_test.py
-    step "halos around voids (lamina void-halos == a NumPy reference: shells, bias, census, randoms, mass function; plot_void_halos.py)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_void_halos_test.py
-    step "the batch drivers' plan from lamina (lamina run --dry-run == run_ps_dtfe.sh / run_dtfe.sh DRY_RUN=1)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_run_test.py
-    step "the pipeline from lamina (lamina run pipeline == run_ps_pipeline.sh, dry runs and the resume test)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_pipeline_test.py
-    step "the drivers for real (bash steps == lamina run: ./DTFE and ./PS-DTFE grids byte for byte, catalogue, driver lines, supersede, pipeline)"; DTFE_TEST_REQUIRED=1 "$PY" tests/py_lamina_driver_parity_test.py
+    step "the slice maps from lamina (lamina slices == plot_DTFE's old whole-cube slices, smoothing, mean-flow derivatives; its arrows)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_slices_test.py
+    step "the Runs browser from lamina (lamina runs == results.py: scan, every record field, one log, failure advice; the app's Runs tab and its Voids column)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_runs_test.py
+    step "the Running now panel from lamina (lamina runs now == runspec.py: command lines, DTFE processes, progress sidecars, memory strip)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_machine_test.py
+    step "the Grids job from lamina (lamina job grids == runspec.py: settings, checks, commands, steps, exported script, Advanced rows, slice-stack plans)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_jobs_test.py
+    step "the Pipeline job from lamina (lamina job pipeline == runspec_pipeline.py: settings, checks, commands, adaptive steps, plane staleness, memory-check step)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_pipeline_job_test.py
+    step "the Custom job from lamina (lamina job custom == runspec_custom.py: snapshot probes, checks, program call, steps, demo, settings sidecar)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_custom_job_test.py
+    step "the Data job from lamina (lamina job data == runspec_data.py: what is on disk, download and merge steps, checks, byte estimates)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_data_job_test.py
+    step "the Plots job from lamina (lamina job plots == runspec_plot.py: figure sets table, settings, checks, steps, script, summary, plane sidecars)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_plot_job_test.py
+    step "critical points from lamina (lamina critical: minima, saddles, maxima of a field, Euler sum, persistence == a plain sweep, thesis rule == lamina fields)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_critical_test.py
+    step "the run panel from lamina (lamina job progress == runspec.parse_progress; the Qt app's run panel == the launcher's: log, texts, bar, banner, run-log files; the run queue, the demo's settings sidecar == the launcher's)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_jobrun_test.py
+    step "the job tabs from lamina-app (lamina job texts == presets.py: wrapping, help tooltips, presets; the Qt app's five job tabs, data panel, Advanced groups, memory check, Load settings, Figures tab and menus == the launcher's, widget by widget)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tabs_test.py
+    step "the Setup dialog from lamina-app (every page, build and cache-move commands, the demo job, the analysis Python == setup_wizard.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_setup_test.py
+    step "the Explore tab's data side from lamina (lamina explore fields|outputs == grids.py: the runs with grids, their files, dimension, box, fields, labels)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_data_test.py
+    step "the Explore tab's drawing from lamina (lamina explore view == grids.py: colour tables, log scales, ranges, colours, 2D smoothing, ticks)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_view_test.py
+    step "the Explore map's planes from lamina (lamina explore slice == grids.py: every field, component, axis, mean field from the velocity, fold flag, smoothing, arrows)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_slice_test.py
+    step "the Explore map's voids from lamina (lamina explore voids == grids.py: drawn ellipsoids, the ellipsoid sample, outlines on a slice, picks, extrema, inspector texts)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_voids_test.py
+    step "the Explore map's contour lines from lamina (lamina explore view contours == contours.py: levels, slider, colours, marching squares, clipping)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_contours_test.py
+    step "the Explore map's flow lines from lamina (lamina explore flow: flow.py's rules equal where kept; mass-weighted flow grid and seeds, evenly spaced streamlines)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_flow_test.py
+    step "the Qt app's Explore tab (lamina-app --explore-steps on made-up runs: map pane, first map and its whole-cube colours, arrow keys, smoothing in Mpc, slabs, comparison across resolutions, readout, arrows, contours, 2D run, Runs tab's Explore)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_tab_test.py
+    step "the Qt app's Save (choice 29: figsave's options and presets, the Save options dialog, file names, .npy / .csv values, the figure data, figures by python/plot/plot_explore_figure.py in every format, full resolution, the figure grid, the voids' CSV)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_save_test.py
+    step "the Explore exact zoom (lamina explore zoom with the real DTFE / PS-DTFE: explore_zoom.py's command and grids, square cells (31), slabs (33); the Qt tab's drag, the map's colours (32), Magnify, Back, Zoom out, memory, saving a zoom)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_zoom_test.py
+    step "the Explore tessellation server (lamina explore server with the real DTFE / PS-DTFE: the Estimator's command and fields bit for bit, the click readout, the Source and progress lines, failure reasons; the point zoom as explore_zoom.py, 2x2 per pixel (34), slabs (33))"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_server_test.py
+    step "the Explore hi-res slices and slice stacks (lamina explore hires: explore.pts_plane and explore_stack.plane on every axis and field, the plane list, places and titles; the slab mean (41), partial blocks (44), the run's named plane (39), true cut shape (38), sampled range (40), column copy)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_hires_test.py
+    step "the Explore figure grid's nested zoom from lamina (lamina explore nested == explore_grid.py: snake order, squares on whole cells, regions, the sample, gaps, connecting lines, labels)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_nested_test.py
+    step "the Explore 3D view's camera and pictures from lamina (lamina explore view3d == view3d.py: camera, edges, faces, paint order, textures, void outlines and cuts, close-ups)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_view3d_test.py
+    step "the Explore 3D volume from lamina (lamina explore volume == volume3d.py: window averages, transfer, quantising; the ray-march (46) by path length, cells without a value, the GPU = the CPU's march; computed fields (48))"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_volume3d_test.py
+    step "the Qt app's 3D view (Show in 3D: the volume on the GPU and the CPU alike, Shade (47), a computed field, planes following the slice, voids' periodic images (36), close-up, a 2D output, remembered settings)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_3d_test.py
+    step "the tessellation cache read without the binary (lamina explore tess == grids.py: server_cost, cached_partition_sets, tessellation_state, globals_recorded, occupancy maps)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tess_cache_test.py
+    step "halos around voids (lamina void-halos == a NumPy reference: shells, bias, census, randoms, mass function; plot_void_halos.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_void_halos_test.py
+    step "the batch drivers' plan from lamina (lamina run --dry-run == run_ps_dtfe.sh / run_dtfe.sh DRY_RUN=1)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_run_test.py
+    step "the pipeline from lamina (lamina run pipeline == run_ps_pipeline.sh, dry runs and the resume test)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_pipeline_test.py
+    step "the drivers for real (bash steps == lamina run: ./DTFE and ./PS-DTFE grids byte for byte, catalogue, driver lines, supersede, pipeline)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_driver_parity_test.py
     step "the batch drivers' runs through lamina (run_scripts_check.sh with LAMINA_RUN=1: lamina run's contract)"; LAMINA_RUN=1 LAMINA_BIN="$PWD/lamina" tests/run_scripts_check.sh --no-build
     step "void profiles across z + HSW fits";   MPLBACKEND=Agg "$PY" tests/py_profiles_test.py
     step "size function theory, cross-box shapes"; MPLBACKEND=Agg "$PY" tests/py_population_test.py
@@ -204,7 +216,7 @@ stage_core() {
     step "void convergence: grid, mass, estimator"; MPLBACKEND=Agg "$PY" tests/py_convergence_test.py
     step "size function on the raw density";    MPLBACKEND=Agg "$PY" tests/py_size_function_test.py
     step "void-in-cloud criteria";               MPLBACKEND=Agg "$PY" tests/py_vic_test.py
-    step "python CLIs: each script's options parse, none guessed from an abbreviation; DTFE_SMOOTH_MPC"; MPLBACKEND=Agg "$PY" tests/py_cli_alias_test.py
+    step "python CLIs: each script's options parse, none guessed from an abbreviation; LAMINA_SMOOTH_MPC"; MPLBACKEND=Agg "$PY" tests/py_cli_alias_test.py
     # what the README and docs/ tell a user to type exists in the code, and the drivers' knobs are documented
     step "docs drift (README and docs/ against the code)"; "$PY" tests/docs_drift_check.py
     # the python analysis stack end to end on a synthetic two-snapshot set (pins its own temp folders)
@@ -238,38 +250,25 @@ stage_variants() {
 
 # after stage_build the pairs EXIST.
 stage_double() {
-    step "the double pair against the single pair"; DTFE_TEST_REQUIRED=1 tests/ps_double_check.sh --no-build
-    export DTFE_TEST_PRECISION=double DTFE_TEST_REQUIRED=1
+    step "the double pair against the single pair"; LAMINA_TEST_REQUIRED=1 tests/ps_double_check.sh --no-build
+    export LAMINA_TEST_PRECISION=double LAMINA_TEST_REQUIRED=1
     run_program_suites
-    unset DTFE_TEST_PRECISION DTFE_TEST_REQUIRED
+    unset LAMINA_TEST_PRECISION LAMINA_TEST_REQUIRED
 }
 
 stage_2d() {
-    step "2D phase space (PS-DTFE-2d, DTFE-2d)"; DTFE_TEST_REQUIRED=1 tests/ps_2d_check.sh --no-build
+    step "2D phase space (PS-DTFE-2d, DTFE-2d)"; LAMINA_TEST_REQUIRED=1 tests/ps_2d_check.sh --no-build
 }
 
-stage_gui() {
-    step "launcher job specifications (no Qt)"; "$PY" tests/py_gui_runspec_test.py
-    if [ -n "${DTFE_GUI_PYTHON:-}" ]; then
-        step "launcher end-to-end (offscreen)"
-        QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}" DTFE_GUI_TEST_REQUIRED=1 "$DTFE_GUI_PYTHON" tests/py_gui_app_test.py
-    fi
-    # these launcher suites: their Qt tier runs with PySide6, their pure tier everywhere
-    local gp="${DTFE_GUI_PYTHON:-$PY}"
-    step "Explore: void inspector, outlines, smoothing, memory guard"; QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}" "$gp" tests/py_gui_explore_test.py
-    step "launcher: memory strip, Running now, void catalogues, run files"; QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}" "$gp" tests/py_gui_app2_test.py
-    step "Explore: flow lines (streamlines, path lines, streaklines across redshift)"; QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}" "$gp" tests/py_gui_flow_test.py
-    step "Explore: slice stacks (point and exact) in the Hi-res slice menu"; QT_QPA_PLATFORM="${QT_QPA_PLATFORM:-offscreen}" "$gp" tests/py_gui_stack_test.py
-}
 
 [ "$#" -gt 0 ] || { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${SCRIPT_DIR}/${BASH_SOURCE[0]##*/}"; exit 2; }
 STAGE=""
 for s in "$@"; do
     STAGE="$s"
     case "$s" in
-        build|core|double|2d|gui|oldpy|variants) "stage_$s" ;;
+        build|core|double|2d|oldpy|variants) "stage_$s" ;;
         all) STAGE=build; stage_build; STAGE=core; stage_core; STAGE=double; stage_double; STAGE=2d; stage_2d ;;
-        *) echo "unknown stage '$s' (build core double 2d gui oldpy variants all)"; exit 2 ;;
+        *) echo "unknown stage '$s' (build core double 2d oldpy variants all)"; exit 2 ;;
     esac
 done
 if [ -n "${STEP_FAILED[*]-}" ]; then

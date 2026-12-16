@@ -64,12 +64,17 @@ def visualize_triaxiality(T_slice, slice_dim, redshift, box_size, save_path):
     plt.close(fig)
 
 
-def stats_sigma_args():
+def stats_sigma_args(box_mpc=None):
     """The statistics' smoothing for lamina shear: config's smoothing length in Mpc (the void catalogue's), the same
-    physical length on every grid; --sigma-stats 0 when config smooths nothing."""
+    physical length on every grid; --sigma-stats 0 when config smooths nothing. Without LAMINA_SIM (the simulation
+    given as --sim only) the cells are those of a FIELD_RESOLUTION grid of 'box_mpc', the snapshot's box."""
     if float(config.SMOOTHING_SIGMA_CELLS) <= 0:
         return ["--sigma-stats", "0"]
-    return ["--sigma-stats-mpc", repr(float(config.SMOOTHING_SIGMA_CELLS) * float(config.CELL_SIZE))]
+    if config.SIMULATION or box_mpc is None:
+        mpc = float(config.SMOOTHING_SIGMA_CELLS) * float(config.CELL_SIZE)
+    else:
+        mpc = float(config.SMOOTHING_SIGMA_CELLS) * float(box_mpc) / float(config.FIELD_RESOLUTION)
+    return ["--sigma-stats-mpc", repr(mpc)]
 
 
 CUBE_KEYS = ('mean_magnitude', 'std_magnitude', 'p995_magnitude', 'max_magnitude', 'mean_triaxiality',
@@ -106,7 +111,7 @@ def compute_snapshot_slices(fs, mean_field=True):
     with tempfile.TemporaryDirectory(prefix="lamina_shear_") as work:
         path = Path(work) / "shear.h5"
         lamina.run("shear", str(fs.snapdir), "-o", path, "--estimator", fs.method, "--prefix", fs.prefix.rstrip("."),
-                   "--ps-gradient", "mean-field" if mean_field else "stored", *stats_sigma_args(),
+                   "--ps-gradient", "mean-field" if mean_field else "stored", *stats_sigma_args(fs.meta.box_mpc),
                    "--sigma-maps", repr(float(config.SHEAR_MAPS_SIGMA)), *([] if fs.averaged else ["--raw"]), say=None)
         t = lamina.read_table(path)
 

@@ -11,7 +11,7 @@ namespace lamina::jobqueue {
 namespace jb = jobs;
 
 bool known_kind(const std::string& kind) {
-    if (kind == "voids") return true;
+    if (kind == "voids" || kind == "columns") return true;
     for (const char* k : kKinds)
         if (kind == k) return true;
     return false;
@@ -28,6 +28,7 @@ Built Built::of(const std::string& kind, const json::object& spec) {
     else if (kind == "data") b.data_ = jb::DataSpec::from_dict(spec);
     else if (kind == "plots") b.plots_ = jb::PlotSpec::from_dict(spec);
     else if (kind == "voids") b.voids_ = VoidsJob::from_dict(spec);
+    else if (kind == "columns") b.columns_ = ColumnsJob::from_dict(spec);
     else throw std::invalid_argument("unknown job kind '" + kind + "'");
     return b;
 }
@@ -38,6 +39,7 @@ std::vector<jb::Step> Built::steps() const {
     if (kind_ == "custom") return static_cast<const jb::CustomSpec&>(*run_).steps();
     if (data_) return data_->steps();
     if (voids_) return voids_->steps();
+    if (columns_) return columns_->steps();
     return plots_->steps();
 }
 
@@ -47,6 +49,7 @@ jb::Problems Built::problems() const {
     if (kind_ == "custom") return static_cast<const jb::CustomSpec&>(*run_).problems();
     if (data_) return data_->problems();
     if (voids_) return voids_->problems();
+    if (columns_) return columns_->problems();
     return plots_->problems();
 }
 
@@ -56,6 +59,7 @@ std::string Built::summary() const {
     if (kind_ == "custom") return static_cast<const jb::CustomSpec&>(*run_).summary();
     if (data_) return data_->summary();
     if (voids_) return voids_->summary();
+    if (columns_) return columns_->summary();
     return plots_->summary();
 }
 
@@ -63,6 +67,7 @@ json::object Built::to_dict() const {
     if (run_) return run_->to_dict();
     if (data_) return data_->to_dict();
     if (voids_) return voids_->to_dict();
+    if (columns_) return columns_->to_dict();
     return plots_->to_dict();
 }
 
@@ -118,6 +123,56 @@ jb::Problems VoidsJob::problems() const {
 std::string VoidsJob::summary() const {
     return "Void catalogue: " + sim + " " + snap3(snap) + " (" + (method == "dtfe" ? "DTFE" : "PS-DTFE") +
            (prefix.empty() ? "" : ", " + prefix) + ")";
+}
+
+// ---------------------------------------------------------------- ColumnsJob
+ColumnsJob ColumnsJob::from_dict(const json::object& d) {
+    ColumnsJob j;
+    if (const json::value* v = d.if_contains("path")) {
+        if (!v->is_string()) throw std::invalid_argument("'path' is not text");
+        j.path = std::string(v->as_string());
+    }
+    if (const json::value* v = d.if_contains("fields")) {
+        if (!v->is_array()) throw std::invalid_argument("'fields' is not a list");
+        for (const auto& f : v->as_array()) {
+            if (!f.is_string()) throw std::invalid_argument("'fields' holds something other than text");
+            j.fields.emplace_back(f.as_string());
+        }
+    }
+    return j;
+}
+
+json::object ColumnsJob::to_dict() const {
+    json::array f;
+    for (const auto& x : fields) f.emplace_back(x);
+    return {{"path", path}, {"fields", f}};
+}
+
+std::vector<jb::Step> ColumnsJob::steps() const {
+    std::vector<std::string> argv{jb::places().repo + "/lamina", "columns", path};
+    if (!fields.empty()) {
+        argv.emplace_back("--fields");
+        argv.insert(argv.end(), fields.begin(), fields.end());
+    }
+    const auto slash = path.find_last_of('/');
+    return {jb::Step{"Column copy of " + (slash == std::string::npos ? path : path.substr(slash + 1)), argv, jb::Env{},
+                     "", ""}};
+}
+
+jb::Problems ColumnsJob::problems() const {
+    jb::Problems out;
+    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built (make lamina)");
+    if (path.empty() || !jb::detail::is_file(path + "/stack.json"))
+        out.emplace_back("error", "the stack is gone" + (path.empty() ? std::string() : ": " + path));
+    return out;
+}
+
+std::string ColumnsJob::summary() const {
+    const auto slash = path.find_last_of('/');
+    std::string f;
+    for (const auto& x : fields) f += (f.empty() ? "" : ", ") + x;
+    return "Column copy: " + (slash == std::string::npos ? path : path.substr(slash + 1)) +
+           (f.empty() ? "" : " (" + f + ")");
 }
 
 std::string Built::advanced_text() const { return run_ ? jb::advanced_text(*run_) : ""; }

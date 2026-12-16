@@ -1,4 +1,4 @@
-"""lamina runs now (src/analysis/machine.cc) against the launcher's Python (python/gui/runspec.py), which the Qt app
+"""lamina runs now (src/analysis/machine.cc) against the launcher's Python (tests/reference/gui/runspec.py), which the Qt app
 replaces: the same reading of this machine.
   * parse: command lines as the Running-now panel reads them (parse_run_args: the program, its input and output root
     with spaces in the paths, the simulation and snapshot), ps's elapsed times, and what kind of DTFE process a line is
@@ -23,10 +23,10 @@ from pathlib import Path
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_machine_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_machine_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
-os.environ["DTFE_FREE_GB"] = "12.34"        # the free memory both sides report (it moves from one reading to the next)
+os.environ["LAMINA_FREE_GB"] = "12.34"        # the free memory both sides report (it moves from one reading to the next)
 
 import results as R  # noqa: E402
 import runspec as rs  # noqa: E402

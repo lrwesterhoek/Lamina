@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # PS-DTFE periodic seam: the period must end where every periodic copy is an exact -L shift (subpartition.h psPeriodicSeam).
 #   S1 OFFSET single stream   S2 OFFSET crossed waves   S3 NEARLAT single stream   S4 the logs name the exact seam
-# Usage: tests/ps_periodic_seam_check.sh [--no-build]   (DTFE_TEST_PRECISION=double for the double build)
+# Usage: tests/ps_periodic_seam_check.sh [--no-build]   (LAMINA_TEST_PRECISION=double for the double build)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -11,12 +11,12 @@ source "${SCRIPT_DIR}/precision.sh"
 
 BIN="${PS_BIN}"
 precision_require "${BIN}"
-TMP="${DTFE_TEST_TMP}/ps_seam_check"
+TMP="${LAMINA_TEST_TMP}/ps_seam_check"
 mkdir -p "${TMP}"
 GRID=64
 
 echo "============================================================"
-echo " PS-DTFE periodic seam (exact periodic copies)   grid=${GRID}^3  (${DTFE_TEST_PRECISION})"
+echo " PS-DTFE periodic seam (exact periodic copies)   grid=${GRID}^3  (${LAMINA_TEST_PRECISION})"
 echo "============================================================"
 
 build_target "${1:-}" PS-DTFE o_ps
@@ -36,7 +36,7 @@ run() {  # $1 = output name, $2 = snapshot, rest = extra options
     local name="$1" snap="$2"; shift 2
     local out="${TMP}/run_${name}"
     rm -f "${out}".a_den "${out}".a_streams "${out}".a_hidden_streams
-    if ! DTFE_MASS_AUDIT=2 "${BIN}" "${snap}" "${out}" --grid "${GRID}" --periodic --field density_a --sampled --ps-vertex-mass \
+    if ! LAMINA_MASS_AUDIT=2 "${BIN}" "${snap}" "${out}" --grid "${GRID}" --periodic --field density_a --sampled --ps-vertex-mass \
             --input-format 105 --mpc-unit 1 --verbose 2 "$@" > "${out}.log" 2>&1; then
         echo "FAIL: run ${name} exited non-zero -- last lines of ${out}.log:"
         tail -n 15 "${out}.log" | sed 's/^/   | /'
@@ -51,7 +51,7 @@ run ms_p1  "${TMP}/off_ms.hdf5" --partition 1 1 1 --subsamples 1 "${OFFBOX[@]}"
 run ms_p2  "${TMP}/off_ms.hdf5" --partition 2 2 2 --subsamples 1 "${OFFBOX[@]}"
 run near   "${TMP}/nearlat.hdf5" --partition 1 1 1 --subsamples 3
 
-"${PY}" - "${TMP}" "${GRID}" "${DTFE_TEST_REAL}" <<'PY'
+"${PY}" - "${TMP}" "${GRID}" "${LAMINA_TEST_REAL}" <<'PY'
 import re, sys
 from pathlib import Path
 import numpy as np

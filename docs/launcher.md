@@ -1,12 +1,17 @@
-# The launcher, Explore and the analysis
+# The app, Explore and the analysis
 
-## The launcher
+## The app
 
-The launcher is a window for what the drivers and the programs do from a terminal:
+The app (`./lamina-app`, Qt 6) is a window for what the drivers and the programs do from a terminal:
 
 ```bash
-scripts/gui.sh
+scripts/gui.sh                    # builds ./lamina and ./lamina-app first when they are missing
+scripts/install_gui_app.sh        # Lamina in Applications and on the Desktop (Linux: a .desktop entry)
 ```
+
+On macOS the installed Lamina asks once for Full Disk Access (iCloud Drive and external drives are protected) and runs
+the app inside its own bundle, `~/Library/Application Support/Lamina/Lamina.app`, refreshed from `./lamina-app`
+after each rebuild (`--standalone` copies Qt and every library it loads into it instead, through macdeployqt and `scripts/bundle_fixup.py`, so it runs without Homebrew).
 
 It downloads and merges TNG data, runs either program on a TNG snapshot or on any snapshot file, runs the pipeline
 and the plot scripts, and shows the grids as maps and in 3D with the voids of the analysis catalogue. Its first
@@ -31,7 +36,7 @@ share one parser (`--sim`, `--snap`, `--estimator auto|ps|dtfe`, `--prefix`, `--
 its options.
 
 ```bash
-DTFE_SIM=TNG100-3-Dark python3 python/analyze.py all
+LAMINA_SIM=TNG100-3-Dark python3 python/analyze.py all
 ```
 
 ## dtfelib
@@ -75,8 +80,9 @@ snapshot's, which is made in memory. *Unload* gives its memory back.
 
 Explore opens a 3D output on an x-plane, which is one block of each grid file. A z-plane is a pass over the whole file
 (about 22 s for a 1024^3 shear grid on an external disk), so once a map is shown Explore loads its grid whole in the
-background (the file where it fits the `DTFE_GUI_CUBE_GB` cache, else the map's component for every cell), said by a
-small 'y and z planes loading… n%' beside the slice's place; a y- or z-plane asked for meanwhile waits for that load
+background (the file memory-mapped and read ahead where it fits the `LAMINA_GUI_CUBE_GB` cache, else the map's
+component for every cell; `LAMINA_NO_MMAP=1` reads a private copy instead), said by a small 'y and z planes
+loading… n%' beside the slice's place; a y- or z-plane asked for meanwhile waits for that load
 rather than reading the file again. Until then Explore shows the plane from a coarse copy of the grid, marked as a
 preview, and the 3D view averages a coarse copy wherever that gives the same cells.
 `./lamina coarse` writes the copies: every grid at 512^3 and 256^3 in `<snapdir>/coarse512/` and
@@ -97,21 +103,27 @@ the slice to or from another redshift of the simulation, carried in 3D through t
 between and drawn projected on the slice (faint at the earlier end, an arrow at the later); and *streaklines*, the
 matter released from fixed points of the slice (dots) between the two redshifts, as it lies at the later one. Comoving
 positions move with dx/da = v / (a² H(a)), that rate interpolated linearly in a between the snapshots and trilinearly
-in space (`python/gui/flow.py`; on a Zel'dovich flow the path lines follow the exact trajectories from z = 3 to 0 to
+in space (`src/analysis/explore_flow.cc`; on a Zel'dovich flow the path lines follow the exact trajectories from z = 3 to 0 to
 about 6% of the distance moved). The velocity is read block-averaged to at most 256³ cells, from the 256³ coarse copy
 where there is one; a larger grid without one is a pass over its velocity file once, then kept in
-`~/Library/Caches/DTFE/flow` (`~/.cache/DTFE/flow` on Linux). *Save image* draws the lines with the arrows.
+lamina's cache, `$LAMINA_CACHE_DIR/flow` (else `~/Library/Caches/lamina/flow`, `~/.cache/lamina/flow` on Linux). *Save image* draws the lines with the arrows.
+
+*Particle paths* draw the simulation's own dark-matter particles instead of the mean flow: those within half a grid
+cell of the slice (inside the window) at the snapshot shown, up to count² of them picked by a hash of their ID, found
+by ID in every snapshot file (`combined_NNN.hdf5`, `PartType1`) between it and the other redshift, and drawn through
+their positions and velocities there as cubic curves in a (dx/da = v / (a² H), the files' velocity times √a). Where
+they part from the path lines, the mean flow smooths over shell crossing. Both ends need a particle file; each file's
+IDs are read once per draw, in chunks of 4 million.
 
 ## Variables
 
 | variable | meaning | default |
 |---|---|---|
-| `DTFE_FIGURES_ROOT` | where every figure goes | `python/figures` |
-| `DTFE_CACHE_DIR` | the analysis cache's folder | the recorded folder, else `python/cache` |
-| `DTFE_SMOOTH_MPC` | the void smoothing in Mpc | 10 cells |
-| `DTFE_VOID_GATE` | `none` drops the cut's largest-axis clause from the void samples | `ellipsoid` |
-| `DTFE_PY_RAM_GB`, `DTFE_PY_LOAD_FRAC` | the RAM `FieldSet.load` sees; the share one grid may take before it is memory-mapped | detected, 0.5 |
-| `DTFE_FATE_CHUNK` | the particles per read of `lamina fate --chunk` in `plot_void_fate.py` and `plot_void_tracking.py --link particles` | 8000000 |
-| `DTFE_BIN_DIR` | the folder holding the programs, for `Estimator` | the repository root, then `PATH` |
-| `DTFE_GUI_CUBE_GB` | the memory in GB Explore keeps whole grids in | a quarter of the memory, 1.5 GB to 16 GiB |
-| `DTFE_GUI_STALLS` | `1` logs every freeze of the window over a quarter second, with what it was doing (Help > Show Slowdown Log) | off |
+| `LAMINA_FIGURES_ROOT` | where every figure goes | `python/figures` |
+| `LAMINA_ANALYSIS_CACHE` | the analysis cache's folder | the recorded folder, else `python/cache` |
+| `LAMINA_SMOOTH_MPC` | the void smoothing in Mpc | 10 cells |
+| `LAMINA_VOID_GATE` | `none` drops the cut's largest-axis clause from the void samples | `ellipsoid` |
+| `LAMINA_PY_RAM_GB`, `LAMINA_PY_LOAD_FRAC` | the RAM `FieldSet.load` sees; the share one grid may take before it is memory-mapped | detected, 0.5 |
+| `LAMINA_FATE_CHUNK` | the particles per read of `lamina fate --chunk` in `plot_void_fate.py` and `plot_void_tracking.py --link particles` | 8000000 |
+| `LAMINA_BIN_DIR` | the folder holding the programs, for `Estimator` | the repository root, then `PATH` |
+| `LAMINA_GUI_CUBE_GB` | the memory in GB Explore keeps whole grids in | a quarter of the memory, 1.5 GB to 16 GiB |

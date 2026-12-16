@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Chunk-level checkpoints inside the PS GPU deposit and its cause-aware retry (src/CGAL_triangulation/ps_metal_host.cc).
-# DTFE_GPU_FAULT_AT=<k>[:<kind>] fails the k-th command buffer AFTER it ran, so only a correct restore keeps the grids exact.
+# LAMINA_GPU_FAULT_AT=<k>[:<kind>] fails the k-th command buffer AFTER it ran, so only a correct restore keeps the grids exact.
 # Pinned chunk sizes (PS_GPU_CHUNK=2000), checkpoint every 2 buffers.
 #   R5  the failed buffers count into the run
 #   R6  the same counts by cause, from the run log's closing 'GPU deposit retries' line
@@ -9,12 +9,12 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 precision_require "${PS_BIN}"
 [ -x "${PS_BIN}" ] || { echo "FAIL: ${PS_BIN} is not built"; exit 1; }
 OBJ="$PS_OBJ"
 require_gpu_backend "$OBJ"                                # SKIP without a Metal build (tests/lib.sh)
-TMP="${DTFE_TEST_TMP}/gpu_retry_check"
+TMP="${LAMINA_TEST_TMP}/gpu_retry_check"
 mkdir -p "$TMP"
 SNAP="$TMP/waves.hdf5"
 [ -f "$SNAP" ] || "$PY" tests/generate_ps_test_data.py --out "$SNAP" --n 48 --box 100 --amplitude-factor 1.8 \
@@ -26,27 +26,27 @@ run() { local out="$1"; shift; "$@" > "$out.log" 2>&1 || { echo "FAIL: $(basenam
             && { echo "FAIL: $(basename "$out") fell back to the CPU (see $out.log)"; exit 1; }; return 0; }
 # pinned chunking: the controller rescales by elapsed time, so only the opening chunk and the checkpoint
 # interval are fixed; the fault at buffer 3 then lands after the checkpoint at buffer 2
-export PS_GPU_CHUNK=2000 DTFE_GPU_CHECKPOINT_CHUNKS=2
-unset DTFE_GPU_FAULT_AT
+export PS_GPU_CHUNK=2000 LAMINA_GPU_CHECKPOINT_CHUNKS=2
+unset LAMINA_GPU_FAULT_AT
 C=(--grid 32 --periodic --input-format 105 --mpc-unit 1 --verbose 2 --field density_a velocity_a --subsamples 2 --gpu)
 P=(--partition 2 2 2 --max-concurrent 1)
 echo ">> R1: one-thread-per-tet deposit, without and with an innocent-victim fault at buffer 3"
 run "$TMP/t0" "${PS_BIN}" "$SNAP" "$TMP/t0" "${C[@]}"
 grep -q " GPU deposit (" "$TMP/t0.log" || { echo "FAIL: t0 did not run the GPU deposit (see $TMP/t0.log)"; exit 1; }
-run "$TMP/t1" env DTFE_GPU_FAULT_AT=3 "${PS_BIN}" "$SNAP" "$TMP/t1" "${C[@]}"
+run "$TMP/t1" env LAMINA_GPU_FAULT_AT=3 "${PS_BIN}" "$SNAP" "$TMP/t1" "${C[@]}"
 echo ">> R2: --exact, without and with an out-of-memory fault at buffer 3"
 run "$TMP/e0" "${PS_BIN}" "$SNAP" "$TMP/e0" "${C[@]}" --exact
-run "$TMP/e1" env DTFE_GPU_FAULT_AT=3:oom "${PS_BIN}" "$SNAP" "$TMP/e1" "${C[@]}" --exact
+run "$TMP/e1" env LAMINA_GPU_FAULT_AT=3:oom "${PS_BIN}" "$SNAP" "$TMP/e1" "${C[@]}" --exact
 echo ">> R3: 2 x 2 x 2 partitions, without and with a watchdog fault at buffer 9"
 run "$TMP/p0" "${PS_BIN}" "$SNAP" "$TMP/p0" "${C[@]}" "${P[@]}"
-run "$TMP/p1" env DTFE_GPU_FAULT_AT=9:timeout "${PS_BIN}" "$SNAP" "$TMP/p1" "${C[@]}" "${P[@]}"
+run "$TMP/p1" env LAMINA_GPU_FAULT_AT=9:timeout "${PS_BIN}" "$SNAP" "$TMP/p1" "${C[@]}" "${P[@]}"
 echo ">> R7: the same watchdog fault, then the pace recovers after a clean stretch (set to 0 s)"
-run "$TMP/p2" env DTFE_GPU_FAULT_AT=9:timeout DTFE_GPU_PACE_RECOVER_SEC=0 "${PS_BIN}" "$SNAP" "$TMP/p2" "${C[@]}" "${P[@]}"
+run "$TMP/p2" env LAMINA_GPU_FAULT_AT=9:timeout LAMINA_GPU_PACE_RECOVER_SEC=0 "${PS_BIN}" "$SNAP" "$TMP/p2" "${C[@]}" "${P[@]}"
 echo ">> R4: a persistent fault from buffer 3 on: the partition goes to the CPU"
-ALLOW_CPU=1 run "$TMP/x1" env DTFE_GPU_FAULT_AT=3:persist "${PS_BIN}" "$SNAP" "$TMP/x1" "${C[@]}"
+ALLOW_CPU=1 run "$TMP/x1" env LAMINA_GPU_FAULT_AT=3:persist "${PS_BIN}" "$SNAP" "$TMP/x1" "${C[@]}"
 "$PY" - "$TMP" <<'PYEOF'
 import numpy as np, re, sys
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 from pathlib import Path
 tmp = Path(sys.argv[1]); fails = 0
 def check(tag, ok, msg):

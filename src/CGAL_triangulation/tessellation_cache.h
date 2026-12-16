@@ -100,11 +100,11 @@ inline size_t loadChunkThreads()
 
 /* libdeflate (compiled in when installed, LIBDEFLATE=0 forces zlib): the chunks are whole buffers of known size, what
    its one-shot API wants. The members stay plain gzip, so every build reads every cache.
-   DTFE_TESSELLATION_CACHE_ZLIB=1 uses zlib for both directions. */
+   LAMINA_TESSELLATION_CACHE_ZLIB=1 uses zlib for both directions. */
 inline bool useLibdeflate()
 {
 #ifdef DTFE_HAVE_LIBDEFLATE
-    static bool const v = not Env::flag( "DTFE_TESSELLATION_CACHE_ZLIB" );
+    static bool const v = not Env::flag( "LAMINA_TESSELLATION_CACHE_ZLIB" );
     return v;
 #else
     return false;
@@ -538,13 +538,13 @@ inline void removeStaleParts(std::string const &path)
    CGAL's 3D binary format: dimension, n, n points (3 doubles), m, each cell's 4 vertex then 4 neighbour indices
    (size_t, 0 = infinite vertex). This reads the same bytes in blocks (CGAL's reader pays a sentry per number) and
    builds through CGAL's calls in file order (a vertex's cell = the LAST cell naming it), so the loaded triangulation,
-   iteration order included, is CGAL's. Only dimension 3 (else a miss); DTFE_TESSELLATION_CACHE_CGAL_IO=1 uses CGAL's. */
+   iteration order included, is CGAL's. Only dimension 3 (else a miss); LAMINA_TESSELLATION_CACHE_CGAL_IO=1 uses CGAL's. */
 
 template <class Tr> using Tds_of = typename Tr::Triangulation_data_structure;
 
 inline bool useCgalIO()
 {
-    static bool const v = Env::flag( "DTFE_TESSELLATION_CACHE_CGAL_IO" );
+    static bool const v = Env::flag( "LAMINA_TESSELLATION_CACHE_CGAL_IO" );
     return v;
 }
 
@@ -609,13 +609,13 @@ inline int writeTriangulationBlocks(std::streambuf &sb, Tr const &dt)
     return good ? 1 : -1;
 }
 
-/* The parse's threads (DTFE_TESSELLATION_LOAD_THREADS=N sets them; 1 = the one-thread parse): the run mode's budget,
+/* The parse's threads (LAMINA_TESSELLATION_LOAD_THREADS=N sets them; 1 = the one-thread parse): the run mode's budget,
    shared among the loads in flight, at most 8. The structure is the same at every count: the cells are CREATED in file
    order on the calling thread (the containers' iteration order is CGAL's reader's), only the handles they store are set
    on the others, each cell and each vertex by one thread. */
 inline size_t parseThreads()
 {
-    static long const env = Env::integer( "DTFE_TESSELLATION_LOAD_THREADS", 0 );
+    static long const env = Env::integer( "LAMINA_TESSELLATION_LOAD_THREADS", 0 );
     if ( env > 0 ) return size_t( env );
     unsigned const hw = unsigned( dtfeHardwareThreads() );
     int const loads = std::max( 1, activeLoads().load() );
@@ -755,7 +755,7 @@ inline bool readTriangulationBlocks(std::streambuf &sb, Tr &dt)
 }
 
 
-// DTFE_TESSELLATION_CACHE_FINGERPRINT=1: after a load, print a hash of the loaded STRUCTURE (every point, the cell it
+// LAMINA_TESSELLATION_CACHE_FINGERPRINT=1: after a load, print a hash of the loaded STRUCTURE (every point, the cell it
 // stores, every cell's vertex and neighbour indices, in iteration order), so the tests can show that the block reader
 // builds exactly what CGAL's reader builds.
 template <class Tr>
@@ -925,7 +925,7 @@ inline bool readPayload(std::istream &is, DT &dt)
    the full load's. The L cells are created in file order, so the finite cells iterate in the full load's order with the
    others left out; a neighbour outside L is one stub cell of four infinite vertices. The file's finite-cell ordinal of
    each loaded cell is kept (windowLoaded), so the deposit groups the cells into the full load's blocks (the bound walk's
-   sums, the static thread rule): the window's grids are the full load's bit for bit. DTFE_WINDOW_LOAD=0: the full load. */
+   sums, the static thread rule): the window's grids are the full load's bit for bit. LAMINA_WINDOW_LOAD=0: the full load. */
 
 struct WindowLoad
 {
@@ -976,10 +976,10 @@ inline std::shared_ptr<WindowLoad const> windowLoaded(DT const &dt)
 inline bool windowLoadWanted(User_options const &o)
 {
 #if defined(PHASE_SPACE) && NO_DIM == 3
-    static bool const on = Env::integer( "DTFE_WINDOW_LOAD", 1 ) != 0;
+    static bool const on = Env::integer( "LAMINA_WINDOW_LOAD", 1 ) != 0;
     if ( not on or useCgalIO() or not o.psWindowOn or o.psServe or o.psUseMetal or o.psCausticCusps ) return false;
     if ( o.psHaloRelease > Real(0.) ) return false;
-    if ( Env::integer( "DTFE_MASS_AUDIT", 0 ) != 0 ) return false;
+    if ( Env::integer( "LAMINA_MASS_AUDIT", 0 ) != 0 ) return false;
     if ( o.gridSize.size() < size_t(NO_DIM) or o.region.coords.size() < size_t(2*NO_DIM) ) return false;
     for (int d = 0; d < NO_DIM; ++d)
         if ( o.gridSize[d] == 0 or o.psWindowDims[d] == 0
@@ -1184,8 +1184,8 @@ inline int readTriangulationWindow(BodyChunks const &B, Tr &dt, User_options con
     typedef typename Tr::Point                        TrPoint;
     static_assert( sizeof(std::size_t) == 8, "the cache format stores size_t as 8 bytes" );
     size_t const T = parseThreads();
-    // DTFE_WINDOW_LOAD_PROFILE=1: the stages' wall times on stderr
-    static bool const prof = Env::flag( "DTFE_WINDOW_LOAD_PROFILE" );
+    // LAMINA_WINDOW_LOAD_PROFILE=1: the stages' wall times on stderr
+    static bool const prof = Env::flag( "LAMINA_WINDOW_LOAD_PROFILE" );
     auto const tStart = std::chrono::steady_clock::now();
     auto tLap = tStart;
     char profLine[512];
@@ -1571,7 +1571,7 @@ inline int readTriangulationWindow(BodyChunks const &B, Tr &dt, User_options con
     lap( "payload-apply" );
     if ( prof )
     {
-        std::fprintf( stderr, "DTFE_WINDOW_LOAD_PROFILE: %zu thread(s), %zu of %zu cells;%s; total %.3f s\n", T,
+        std::fprintf( stderr, "LAMINA_WINDOW_LOAD_PROFILE: %zu thread(s), %zu of %zu cells;%s; total %.3f s\n", T,
                       cellsL.size(), size_t( m ), profLine,
                       std::chrono::duration<double>( std::chrono::steady_clock::now() - tStart ).count() );
     }
@@ -1713,14 +1713,14 @@ inline bool tryLoad(DT &dt, User_options const &userOptions, bool const windowAl
 #endif
     if ( not structureOk or dt.number_of_vertices() == 0 ) { dt.clear(); return false; }
 #if NO_DIM == 3
-    if ( Env::flag( "DTFE_TESSELLATION_CACHE_FINGERPRINT" ) ) printStructureFingerprint( dt );
+    if ( Env::flag( "LAMINA_TESSELLATION_CACHE_FINGERPRINT" ) ) printStructureFingerprint( dt );
 #endif
     if ( not readPayload( zin, dt ) )           { dt.clear(); return false; }
     return true;
 }
 
 
-// the triangulation part of a cache body: in blocks, or through CGAL (DTFE_TESSELLATION_CACHE_CGAL_IO=1, or
+// the triangulation part of a cache body: in blocks, or through CGAL (LAMINA_TESSELLATION_CACHE_CGAL_IO=1, or
 // a triangulation that is not 3D); a refused write leaves the stream bad, which save() reports
 template <class Tr>
 inline void writeTriangulation(std::ostream &zout, Tr const &dt)

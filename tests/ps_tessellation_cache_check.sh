@@ -12,12 +12,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 
 N="${N:-24}"; GRID="${GRID:-48}"; BOX="${BOX:-100.0}"
 BIN="${PS_BIN}"
 precision_require "${BIN}"
-TMP="${DTFE_TEST_TMP}"
+TMP="${LAMINA_TEST_TMP}"
 SNAP="${TMP}/ptc_input.hdf5"
 # The cache must live on a LOCAL volume (the binary rejects iCloud Drive); ${TMPDIR:-/tmp} also works on Linux CI,
 # where /private/tmp does not exist.
@@ -288,15 +288,15 @@ rm -rf "${FCACHE}"
 
 echo ""
 echo "(I) the block-wise reader and writer: exactly CGAL's triangulation, exactly CGAL's bytes"
-# The block-wise reader (readTriangulationBlocks) replaces CGAL's operator>>: DTFE_TESSELLATION_CACHE_CGAL_IO=1
-# restores CGAL's, and DTFE_TESSELLATION_CACHE_FINGERPRINT=1 prints a hash of the loaded structure; same hashes expected.
+# The block-wise reader (readTriangulationBlocks) replaces CGAL's operator>>: LAMINA_TESSELLATION_CACHE_CGAL_IO=1
+# restores CGAL's, and LAMINA_TESSELLATION_CACHE_FINGERPRINT=1 prints a hash of the loaded structure; same hashes expected.
 fprints() { echo "${RUN_OUT}" | grep "^TESS_FINGERPRINT" | sort || true; }
-export DTFE_TESSELLATION_CACHE_FINGERPRINT=1
+export LAMINA_TESSELLATION_CACHE_FINGERPRINT=1
 for which in single part; do
     if [ "${which}" = "single" ]; then dir="${CACHE}"; extra=(); else dir="${PCACHE}"; extra=(--partition 2 2 2); fi
-    export DTFE_TESSELLATION_CACHE_CGAL_IO=1
+    export LAMINA_TESSELLATION_CACHE_CGAL_IO=1
     run "${TMP}/ptc_rd_cgal_${which}" "${GRID}" --tessellation-cache "${dir}" ${extra[@]+"${extra[@]}"}
-    unset DTFE_TESSELLATION_CACHE_CGAL_IO
+    unset LAMINA_TESSELLATION_CACHE_CGAL_IO
     fp_cgal="$(fprints)"; h_cgal=$(hits)
     run "${TMP}/ptc_rd_block_${which}" "${GRID}" --tessellation-cache "${dir}" ${extra[@]+"${extra[@]}"}
     fp_block="$(fprints)"; h_block=$(hits)
@@ -320,7 +320,7 @@ if [ -x "${DTFE_BIN}" ]; then
            --partition 1 1 1 --tessellation-cache "${SCACHE}" >/dev/null 2>&1 || true
     # Each reader's whole output stays beside its grids: a mismatch that a rerun does not repeat (a loaded machine)
     # can still be read afterwards, and the failure shows where the two lists part and how each run used the cache.
-    DTFE_TESSELLATION_CACHE_CGAL_IO=1 "${DTFE_BIN}" "${SNAP}" "${TMP}/ptc_std_rd1" --grid "${GRID}" --periodic \
+    LAMINA_TESSELLATION_CACHE_CGAL_IO=1 "${DTFE_BIN}" "${SNAP}" "${TMP}/ptc_std_rd1" --grid "${GRID}" --periodic \
            --field density --mpc-unit 1 --partition 1 1 1 --tessellation-cache "${SCACHE}" > "${TMP}/ptc_std_rd1.log" 2>&1 || true
     "${DTFE_BIN}" "${SNAP}" "${TMP}/ptc_std_rd2" --grid "${GRID}" --periodic \
            --field density --mpc-unit 1 --partition 1 1 1 --tessellation-cache "${SCACHE}" > "${TMP}/ptc_std_rd2.log" 2>&1 || true
@@ -338,22 +338,22 @@ if [ -x "${DTFE_BIN}" ]; then
     cmp -s "${TMP}/ptc_std_rd1.den" "${TMP}/ptc_std_rd2.den" && check_yes 1 "standard binary: bit-identical '.den'" \
                                                             || check_yes 0 "standard binary: bit-identical '.den'"
     SCACHE2="${CACHE}-std2"; rm -rf "${SCACHE2}"; mkdir -p "${SCACHE2}"
-    DTFE_TESSELLATION_CACHE_CGAL_IO=1 "${DTFE_BIN}" "${SNAP}" "${TMP}/ptc_std_wr" --grid "${GRID}" --periodic --field density \
+    LAMINA_TESSELLATION_CACHE_CGAL_IO=1 "${DTFE_BIN}" "${SNAP}" "${TMP}/ptc_std_wr" --grid "${GRID}" --periodic --field density \
            --mpc-unit 1 --tessellation-cache "${SCACHE2}" >/dev/null 2>&1 || true
     same=1; nw=0
     for f in "${SCACHE2}"/*.tess; do nw=$((nw+1)); cmp -s "${f}" "${SCACHE}/$(basename "${f}")" || same=0; done
     check_yes "$([ "${nw}" -ge 2 ] && [ "${same}" = 1 ] && echo 1 || echo 0)" "standard binary: the block writer's ${nw} sub-domain files are byte-identical to CGAL's"
     rm -rf "${SCACHE}" "${SCACHE2}"
 fi
-unset DTFE_TESSELLATION_CACHE_FINGERPRINT
+unset LAMINA_TESSELLATION_CACHE_FINGERPRINT
 # ... and the block-wise WRITER writes CGAL's bytes: the same run cached by each writer gives
 # byte-identical files (the chunks deflate independently, so equal content means equal files)
 for which in single part; do
     if [ "${which}" = "single" ]; then extra=(); else extra=(--partition 2 2 2); fi
     WA="${CACHE}-wcgal"; WB="${CACHE}-wblock"; rm -rf "${WA}" "${WB}"; mkdir -p "${WA}" "${WB}"
-    export DTFE_TESSELLATION_CACHE_CGAL_IO=1
+    export LAMINA_TESSELLATION_CACHE_CGAL_IO=1
     run "${TMP}/ptc_wr_cgal" "${GRID}" --tessellation-cache "${WA}" ${extra[@]+"${extra[@]}"}
-    unset DTFE_TESSELLATION_CACHE_CGAL_IO
+    unset LAMINA_TESSELLATION_CACHE_CGAL_IO
     run "${TMP}/ptc_wr_block" "${GRID}" --tessellation-cache "${WB}" ${extra[@]+"${extra[@]}"}
     same=1; nw=0
     for f in "${WA}"/*.tess; do
@@ -393,13 +393,13 @@ run "${TMP}/ptc_codec_probe" "${GRID}" --tessellation-cache "${CACHE}"
 if grep -q "read with libdeflate" <<< "${RUN_OUT}"; then
     for w in zlib libdeflate; do
         KC="${CACHE}-codec-${w}"; rm -rf "${KC}"; mkdir -p "${KC}"
-        if [ "${w}" = zlib ]; then export DTFE_TESSELLATION_CACHE_ZLIB=1; fi
+        if [ "${w}" = zlib ]; then export LAMINA_TESSELLATION_CACHE_ZLIB=1; fi
         run "${TMP}/ptc_codec_w_${w}" "${GRID}" --tessellation-cache "${KC}"
-        unset DTFE_TESSELLATION_CACHE_ZLIB
-        if [ "${w}" = libdeflate ]; then export DTFE_TESSELLATION_CACHE_ZLIB=1; fi
+        unset LAMINA_TESSELLATION_CACHE_ZLIB
+        if [ "${w}" = libdeflate ]; then export LAMINA_TESSELLATION_CACHE_ZLIB=1; fi
         run "${TMP}/ptc_codec_r_${w}" "${GRID}" --tessellation-cache "${KC}"
         reader=$(echo "${RUN_OUT}" | grep -o "read with [a-z]*" | head -1 | cut -d' ' -f3)
-        unset DTFE_TESSELLATION_CACHE_ZLIB
+        unset LAMINA_TESSELLATION_CACHE_ZLIB
         same=1
         for f in "${TMP}"/ptc_out_nocache.*; do
             ext="${f##*ptc_out_nocache}"; cmp -s "${f}" "${TMP}/ptc_codec_r_${w}${ext}" || same=0

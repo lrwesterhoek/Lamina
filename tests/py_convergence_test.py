@@ -18,7 +18,7 @@ import numpy as np
 from _harness import REPO, Skip, check, data_root, setup, summary
 
 _FIGS_TMP = setup("convergence_figs_")
-os.environ.setdefault("DTFE_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
+os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
 
 
 N, BOX, SIGMA = 64, 64.0, 2.0

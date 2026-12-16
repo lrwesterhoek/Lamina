@@ -11,12 +11,12 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 precision_require "${DTFE_BIN}"
 [ -x "${DTFE_BIN}" ] || { echo "FAIL: ${DTFE_BIN} is not built"; exit 1; }
 SNAP="demo/z0_64.gadget"
 [ -f "$SNAP" ] || { echo "FAIL: $SNAP is missing (it is tracked in the repository)"; exit 1; }
-TMP="${DTFE_TEST_TMP}/dtfe_mc_average_check"
+TMP="${LAMINA_TEST_TMP}/dtfe_mc_average_check"
 mkdir -p "$TMP"
 OBJ="$DTFE_OBJ"
 GPU=0
@@ -93,7 +93,7 @@ done
 
 "$PY" - "$TMP" "$GPU" "$A6" "$A7" "$A8" <<'PYEOF'
 import numpy as np, os, sys
-REAL = np.dtype(os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+REAL = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 tmp, gpu = sys.argv[1], sys.argv[2] == "1"
 fails = 0
 def check(tag, ok, msg):

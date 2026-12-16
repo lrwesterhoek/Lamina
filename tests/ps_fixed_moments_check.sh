@@ -7,7 +7,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 precision_require "${PS_BIN}"
 [ -x "${PS_BIN}" ] || { echo "FAIL: ${PS_BIN} is not built"; exit 1; }
 OBJ="$PS_OBJ"
@@ -15,7 +15,7 @@ GPU=0                                                     # any one GPU backend 
 if [ -d "$OBJ" ] && [ ! -f "$OBJ/.gpu_mode_off" ]; then
     [ -n "$(gpu_backend_of "$OBJ")" ] && GPU=1
 fi
-TMP="${DTFE_TEST_TMP}/ps_fixed_moments_check"
+TMP="${LAMINA_TEST_TMP}/ps_fixed_moments_check"
 mkdir -p "$TMP"
 SNAP="$TMP/waves32.hdf5"
 [ -f "$SNAP" ] || "$PY" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "$SNAP" --n 32 --box 100 --amplitude-factor 1.8 \
@@ -43,10 +43,10 @@ for v in $VARIANTS; do
         GPUOK=1 run "$TMP/g1_$v" env PS_GPU_CHUNK=2000 "${PS_BIN}" "$SNAP" "$TMP/g1_$v" "${C[@]}" ${O[@]+"${O[@]}"} --gpu
         GPUOK=1 run "$TMP/g2_$v" env PS_GPU_CHUNK=25000 "${PS_BIN}" "$SNAP" "$TMP/g2_$v" "${C[@]}" ${O[@]+"${O[@]}"} --gpu
     fi
-    run "$TMP/c1_$v" env DTFE_DEPOSIT_THREADS=1 "${PS_BIN}" "$SNAP" "$TMP/c1_$v" "${C[@]}" ${O[@]+"${O[@]}"}
+    run "$TMP/c1_$v" env LAMINA_DEPOSIT_THREADS=1 "${PS_BIN}" "$SNAP" "$TMP/c1_$v" "${C[@]}" ${O[@]+"${O[@]}"}
     if ! precision_double; then
-        run "$TMP/c6_$v" env DTFE_DEPOSIT_THREADS=6 DTFE_DEPOSIT_SLABS=0 "${PS_BIN}" "$SNAP" "$TMP/c6_$v" "${C[@]}" ${O[@]+"${O[@]}"}
-        run "$TMP/s6_$v" env DTFE_DEPOSIT_THREADS=6 DTFE_DEPOSIT_SLABS=1 "${PS_BIN}" "$SNAP" "$TMP/s6_$v" "${C[@]}" ${O[@]+"${O[@]}"}
+        run "$TMP/c6_$v" env LAMINA_DEPOSIT_THREADS=6 LAMINA_DEPOSIT_SLABS=0 "${PS_BIN}" "$SNAP" "$TMP/c6_$v" "${C[@]}" ${O[@]+"${O[@]}"}
+        run "$TMP/s6_$v" env LAMINA_DEPOSIT_THREADS=6 LAMINA_DEPOSIT_SLABS=1 "${PS_BIN}" "$SNAP" "$TMP/s6_$v" "${C[@]}" ${O[@]+"${O[@]}"}
     fi
 done
 P=(--partition 2 2 2 --max-concurrent 1)
@@ -56,30 +56,30 @@ if [ "$GPU" = 1 ]; then
     GPUOK=1 run "$TMP/pg2" "${PS_BIN}" "$SNAP" "$TMP/pg2" "${C[@]}" "${P[@]}" --gpu
 fi
 if ! precision_double; then
-    run "$TMP/pc1" env DTFE_DEPOSIT_THREADS=1 "${PS_BIN}" "$SNAP" "$TMP/pc1" "${C[@]}" "${P[@]}"
-    run "$TMP/pc6" env DTFE_DEPOSIT_THREADS=6 DTFE_DEPOSIT_SLABS=0 "${PS_BIN}" "$SNAP" "$TMP/pc6" "${C[@]}" "${P[@]}"
+    run "$TMP/pc1" env LAMINA_DEPOSIT_THREADS=1 "${PS_BIN}" "$SNAP" "$TMP/pc1" "${C[@]}" "${P[@]}"
+    run "$TMP/pc6" env LAMINA_DEPOSIT_THREADS=6 LAMINA_DEPOSIT_SLABS=0 "${PS_BIN}" "$SNAP" "$TMP/pc6" "${C[@]}" "${P[@]}"
 fi
 N5=0
 if ! precision_double; then
     N5=1
-    echo ">> F5: the non-finite guard (DTFE_TEST_NAN_SHARE=50: about one tetrahedron in 50 with a NaN mass)"
-    run "$TMP/n_cpu" env DTFE_TEST_NAN_SHARE=50 "${PS_BIN}" "$SNAP" "$TMP/n_cpu" "${C[@]}"
+    echo ">> F5: the non-finite guard (LAMINA_TEST_NAN_SHARE=50: about one tetrahedron in 50 with a NaN mass)"
+    run "$TMP/n_cpu" env LAMINA_TEST_NAN_SHARE=50 "${PS_BIN}" "$SNAP" "$TMP/n_cpu" "${C[@]}"
     if [ "$GPU" = 1 ]; then
-        GPUOK=1 run "$TMP/n_gpu" env DTFE_TEST_NAN_SHARE=50 "${PS_BIN}" "$SNAP" "$TMP/n_gpu" "${C[@]}" --gpu
+        GPUOK=1 run "$TMP/n_gpu" env LAMINA_TEST_NAN_SHARE=50 "${PS_BIN}" "$SNAP" "$TMP/n_gpu" "${C[@]}" --gpu
     fi
 fi
 F6=0
 if ! precision_double; then
     F6=1
-    echo ">> F6: the bound walk's sums (DTFE_TEST_FX_BOUNDS=1) at 1, 3 and 6 threads, exact with the face sums"
+    echo ">> F6: the bound walk's sums (LAMINA_TEST_FX_BOUNDS=1) at 1, 3 and 6 threads, exact with the face sums"
     FW=(--exact --face-gradient)
     WIN=(--grid-window 0.01 99.99 0.01 99.99 50.1 53.0)
     for t in 1 3 6; do
-        run "$TMP/w$t" env DTFE_DEPOSIT_THREADS=$t DTFE_DEPOSIT_SLABS=0 DTFE_TEST_FX_BOUNDS=1 \
+        run "$TMP/w$t" env LAMINA_DEPOSIT_THREADS=$t LAMINA_DEPOSIT_SLABS=0 LAMINA_TEST_FX_BOUNDS=1 \
             "${PS_BIN}" "$SNAP" "$TMP/w$t" "${C[@]}" "${FW[@]}"
     done
     for t in 1 6; do
-        run "$TMP/ww$t" env DTFE_DEPOSIT_THREADS=$t DTFE_DEPOSIT_SLABS=0 DTFE_TEST_FX_BOUNDS=1 \
+        run "$TMP/ww$t" env LAMINA_DEPOSIT_THREADS=$t LAMINA_DEPOSIT_SLABS=0 LAMINA_TEST_FX_BOUNDS=1 \
             "${PS_BIN}" "$SNAP" "$TMP/ww$t" "${C[@]}" "${FW[@]}" "${WIN[@]}"
     done
 fi
@@ -92,8 +92,8 @@ if ! precision_double && [ -x ./PS-DTFE-2d ]; then
     if [ "$D2" = 1 ]; then
         echo ">> 2D: 1 vs 6 CPU threads"
         C2=(--grid 32 --periodic --input-format 105 --mpc-unit 1 --verbose 2 --field density_a velocity_a dispersion_a gradient_a --subsamples 2)
-        run "$TMP/d2_1" env DTFE_DEPOSIT_THREADS=1 ./PS-DTFE-2d "$SNAP2" "$TMP/d2_1" "${C2[@]}"
-        run "$TMP/d2_6" env DTFE_DEPOSIT_THREADS=6 DTFE_DEPOSIT_SLABS=0 ./PS-DTFE-2d "$SNAP2" "$TMP/d2_6" "${C2[@]}"
+        run "$TMP/d2_1" env LAMINA_DEPOSIT_THREADS=1 ./PS-DTFE-2d "$SNAP2" "$TMP/d2_1" "${C2[@]}"
+        run "$TMP/d2_6" env LAMINA_DEPOSIT_THREADS=6 LAMINA_DEPOSIT_SLABS=0 ./PS-DTFE-2d "$SNAP2" "$TMP/d2_6" "${C2[@]}"
     fi
 fi
 
@@ -101,8 +101,8 @@ GPU="$GPU" D2="$D2" N5="$N5" F6="$F6" VARIANTS="$VARIANTS" "$PY" - "$TMP" <<'PYE
 import numpy as np, os, re, sys
 from pathlib import Path
 tmp = Path(sys.argv[1]); fails = 0
-REAL = np.dtype(os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
-double = os.environ.get("DTFE_TEST_PRECISION") == "double"
+REAL = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
+double = os.environ.get("LAMINA_TEST_PRECISION") == "double"
 gpu = os.environ.get("GPU") == "1"
 nchecks = 0
 def check(tag, ok, msg):
@@ -145,7 +145,7 @@ if os.environ.get("N5") == "1":
         check("F5", den.size > 0 and bool(np.isfinite(den).all()), f"{run}: '.a_den' finite everywhere ({den.size} cells)")
     clean = [r for r in (["c1_samp"] + (["g1_samp"] if gpu else [])) if DROP.search((tmp / f"{r}.log").read_text(errors="replace"))]
     check("F5", not clean, "runs without the hook report no dropped share" + (f" -- they do: {clean}" if clean else ""))
-WALK = re.compile(r"^DTFE_TEST_FX_BOUNDS: bound walk on (\d+) thread\(s\), (\d+ blocks; sums .*)$", re.M)
+WALK = re.compile(r"^LAMINA_TEST_FX_BOUNDS: bound walk on (\d+) thread\(s\), (\d+ blocks; sums .*)$", re.M)
 if os.environ.get("F6") == "1":
     for what, runs in (("whole box", ("w1", "w3", "w6")), ("--grid-window", ("ww1", "ww6"))):
         walks = {r: WALK.findall((tmp / f"{r}.log").read_text(errors="replace")) for r in runs}

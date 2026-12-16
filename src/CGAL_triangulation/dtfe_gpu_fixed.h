@@ -94,7 +94,7 @@ inline bool batchFixedScales(const std::vector<float>& verts, const std::vector<
 // Work items (default): every tetrahedron becomes max(1, ceil(cnt / itemSamples)) threads, so none loops over more
 // than itemSamples = 48 samples (up to maxNN = 10000 would trip the GPU watchdog), and the per-thread cell cache
 // (2 slots, kernel depositAveraged1Items2) merges the per-sample atomics per distinct cell.
-// DTFE_GPU_ITEMS=0 runs the per-tet kernel for A/B comparisons.
+// LAMINA_GPU_ITEMS=0 runs the per-tet kernel for A/B comparisons.
 struct DTFEGpuKnobs
 {
     bool     useItems    = true;
@@ -106,7 +106,7 @@ inline DTFEGpuKnobs dtfeGpuKnobs(bool itemsOk)
 {
     DTFEGpuKnobs k;
     k.useItems = itemsOk;
-    k.useItems = k.useItems && Env::flag("DTFE_GPU_ITEMS", true);
+    k.useItems = k.useItems && Env::flag("LAMINA_GPU_ITEMS", true);
     return k;
 }
 
@@ -116,7 +116,7 @@ inline DTFEGpuKnobs dtfeGpuKnobs(bool itemsOk)
 // (P.fixedSum = 2), each grid in the run's unit 2^-units.K[g] below its share cap (fixed_units.h RunUnits: global,
 // so every split rounds every share alike); a grid without one takes batchFixedScales' own unit. A sampled batch,
 // or a run without units, uses 64-bit words from its own bound (1), or float atomics (0). Returns the exact kernel's
-// item size (exactCells = 16). DTFE_TEST_RUN_UNIT_SHIFT=n makes the run-wide units 2^n finer.
+// item size (exactCells = 16). LAMINA_TEST_RUN_UNIT_SHIFT=n makes the run-wide units 2^n finer.
 template <class Params>
 inline uint32_t dtfeBatchParams(Params& P, DTFEGpuKnobs const& k, const std::vector<float>& verts,
                                 const std::vector<float>& dens, const std::vector<float>& vels,
@@ -245,7 +245,7 @@ inline void dtfeGpuInitGrids(DTFEGpuGrids& out, size_t nCell, bool fDen, bool fV
     out.scalar_grad.assign(fSGrad ? nCell * 3 : 0, 0.f);
 }
 
-// The batch's timing line (DTFE_GPU_TIMING), from the host's Batch and Stats.
+// The batch's timing line (LAMINA_GPU_TIMING), from the host's Batch and Stats.
 template <class Batch, class Stats>
 inline void dtfeLogBatch(const char* backend, const Batch& b, const Stats& st, double runSec)
 {

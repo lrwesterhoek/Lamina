@@ -1,6 +1,6 @@
 // The job tabs: the tab bar, the data panel every tab shares (data root, simulation, snapshots), and the Data, Grids,
 // Custom snapshot, Pipeline and Plots tabs with their option groups; each tab's job (jobs.h) kept in step with its
-// widgets, and the run panel's checks, commands and estimate for the active tab. The Qt port of python/gui/app.py's
+// widgets, and the run panel's checks, commands and estimate for the active tab. The Qt port of tests/reference/gui/app.py's
 // left pane: app_tabs.py (TabsMixin), app_specs.py (SpecsMixin) and the window's refresh.
 #pragma once
 #include <functional>

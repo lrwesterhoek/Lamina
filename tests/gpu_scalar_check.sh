@@ -6,14 +6,14 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 precision_require "${DTFE_BIN}" "${PS_BIN}"
 for b in DTFE PS-DTFE; do [ -x "./$b" ] || { echo "FAIL: ./$b is not built"; exit 1; }; done
 OBJS="$DTFE_OBJ $PS_OBJ"
 for d in ${OBJS}; do
     if [ ! -d "$d" ] || [ -f "$d/.gpu_mode_off" ]; then echo "SKIP: $d carries no GPU stamp (build with METAL=1)"; exit 0; fi
 done
-TMP="${DTFE_TEST_TMP}/gpu_scalar_check"
+TMP="${LAMINA_TEST_TMP}/gpu_scalar_check"
 mkdir -p "$TMP"
 SNAP="$TMP/waves.hdf5"
 [ -f "$SNAP" ] || "$PY" tests/generate_ps_test_data.py --out "$SNAP" --n 32 --box 100 --amplitude-factor 1.8 \
@@ -31,7 +31,7 @@ G=32
 FIELDS=(--field density_a velocity_a gradient_a scalar_a scalarGradient_a --scalar-dataset Phi)
 # the kernel's gradient is what this suite compares: the deposit's own route (the face gradient is the standard
 # binary's default, and PS-DTFE's for its exact run below.
-export DTFE_FACE_GRADIENT=0
+export LAMINA_FACE_GRADIENT=0
 # one domain for both runs: on <= 8 cores the time-aware tuner splits the CPU reference, and a split sampled deposit
 # differs from one domain by ~4e-3, which would fail this suite on Linux
 COMMON=(--grid $G --periodic --input-format 105 --mpc-unit 1 --verbose 1 --partition 1 1 1 "${FIELDS[@]}")
@@ -42,7 +42,7 @@ echo ">> DTFE: CPU, GPU item kernel, GPU per-tet kernel"
 # COMMON names no mode, since the PS runs below share it (their '--subsamples 2' selects the sampled deposit)
 "${DTFE_BIN}" "$SNAP" "$TMP/d_cpu" "${COMMON[@]}" --sampled > "$TMP/d_cpu.log" 2>&1 || { echo "FAIL: DTFE cpu"; exit 1; }
 run "$TMP/d_gpu"  "${DTFE_BIN}" "$SNAP" "$TMP/d_gpu" "${COMMON[@]}" --sampled --gpu
-run "$TMP/d_tet"  env DTFE_GPU_ITEMS=0 "${DTFE_BIN}" "$SNAP" "$TMP/d_tet" "${COMMON[@]}" --sampled --gpu
+run "$TMP/d_tet"  env LAMINA_GPU_ITEMS=0 "${DTFE_BIN}" "$SNAP" "$TMP/d_tet" "${COMMON[@]}" --sampled --gpu
 echo ">> PS-DTFE: CPU and GPU, sampled (nSub 2) and exact"
 "${PS_BIN}" "$SNAP" "$TMP/p_cpu" "${COMMON[@]}" --subsamples 2 > "$TMP/p_cpu.log" 2>&1 || { echo "FAIL: PS-DTFE cpu"; exit 1; }
 run "$TMP/p_gpu" "${PS_BIN}" "$SNAP" "$TMP/p_gpu" "${COMMON[@]}" --subsamples 2 --gpu
@@ -50,7 +50,7 @@ run "$TMP/p_gpu" "${PS_BIN}" "$SNAP" "$TMP/p_gpu" "${COMMON[@]}" --subsamples 2 
 run "$TMP/e_gpu" "${PS_BIN}" "$SNAP" "$TMP/e_gpu" "${COMMON[@]}" --exact --gpu
 "$PY" - "$TMP" <<'PYEOF'
 import numpy as np, sys
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 from pathlib import Path
 tmp = Path(sys.argv[1]); fails = 0
 GRAD = ("a_scalarGrad", "a_velGrad")

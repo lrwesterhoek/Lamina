@@ -13,8 +13,8 @@ from ps_test_helpers import binary as test_binary, require, REAL, DOUBLE, PRECIS
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
-# the suites' temp root, as the shell suites use it: $DTFE_TEST_TMP, else ${TMPDIR:-/tmp}/dtfe-tests
-TMP = os.path.join(os.environ.get("DTFE_TEST_TMP") or os.path.join(os.environ.get("TMPDIR") or "/tmp", "dtfe-tests"),
+# the suites' temp root, as the shell suites use it: $LAMINA_TEST_TMP, else ${TMPDIR:-/tmp}/dtfe-tests
+TMP = os.path.join(os.environ.get("LAMINA_TEST_TMP") or os.path.join(os.environ.get("TMPDIR") or "/tmp", "dtfe-tests"),
                    "ps_nonperiodic_test")
 
 N = 48

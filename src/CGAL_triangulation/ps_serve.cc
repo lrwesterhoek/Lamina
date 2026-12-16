@@ -1101,7 +1101,7 @@ static void compositeResidentSet(User_options const &userOptions, size_t const n
 {
     // which cached partitions may be in memory at once: --serve-resident N, else as many as fit in the auto-tune memory budget
     // (their tessellations plus the cell indexes that exist; counting an index for every partition would keep fewer resident than
-    // fit). DTFE_SERVE_BUDGET_GB overrides the budget (tests).
+    // fit). LAMINA_SERVE_BUDGET_GB overrides the budget (tests).
     g_serve.comp.byBytes = false;
     if ( userOptions.serveResident > 0 )
         g_serve.comp.maxResident = size_t( userOptions.serveResident );
@@ -1109,7 +1109,7 @@ static void compositeResidentSet(User_options const &userOptions, size_t const n
     {
         std::string why;
         double budget = autoTuneBudget( autoTunePhysicalRAM(), why );
-        if ( double const v = Env::real( "DTFE_SERVE_BUDGET_GB", 0. ); v > 0. )
+        if ( double const v = Env::real( "LAMINA_SERVE_BUDGET_GB", 0. ); v > 0. )
             budget = v * 1.e9;
         g_serve.comp.byBytes = true;
         g_serve.comp.budgetBytes = budget;

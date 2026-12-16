@@ -6,11 +6,11 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 precision_require "${PS_BIN}"
 [ -x "${PS_BIN}" ] || { echo "FAIL: ${PS_BIN} is not built"; exit 1; }
 BIN="$(cd "$(dirname "${PS_BIN}")" && pwd)/$(basename "${PS_BIN}")"
-TMP="${DTFE_TEST_TMP}/ps_resume_check"
+TMP="${LAMINA_TEST_TMP}/ps_resume_check"
 rm -rf "$TMP"; mkdir -p "$TMP"
 TMP="$(cd "$TMP" && pwd -P)"
 SNAP="$TMP/waves.hdf5"
@@ -30,7 +30,7 @@ check "C1 the run checkpointed and removed '<output>.runlog.checkpoint' after wr
 grep -a "checkpoints: " "$TMP/ref.log" | sed 's/^/   /'
 
 echo ">> C2: killed after 20 partitions"
-OMP_NUM_THREADS=4 DTFE_TEST_EXIT_AFTER_PARTITIONS=20 "$BIN" "$SNAP" "$TMP/k" "${C[@]}" --verbose 2 --max-concurrent 4 --ps-merge index-order \
+OMP_NUM_THREADS=4 LAMINA_TEST_EXIT_AFTER_PARTITIONS=20 "$BIN" "$SNAP" "$TMP/k" "${C[@]}" --verbose 2 --max-concurrent 4 --ps-merge index-order \
     > "$TMP/k.log" 2>&1; rc=$?
 CK="$TMP/k.runlog.checkpoint"
 n="$(merged_count "$CK" 2>/dev/null || echo 0)"
@@ -62,7 +62,7 @@ echo ">> C5: --resume with nothing to resume"
 check "C5 refused: nothing to resume" $?
 
 echo ">> C6: killed while merging in completion order, then resumed"
-OMP_NUM_THREADS=4 DTFE_TEST_EXIT_AFTER_PARTITIONS=25 "$BIN" "$SNAP" "$TMP/u" "${C[@]}" --verbose 2 --max-concurrent 4 \
+OMP_NUM_THREADS=4 LAMINA_TEST_EXIT_AFTER_PARTITIONS=25 "$BIN" "$SNAP" "$TMP/u" "${C[@]}" --verbose 2 --max-concurrent 4 \
     --ps-merge completion-order > "$TMP/u.log" 2>&1; rc1=$?
 # (the resume keeps the flag, as run_ps_dtfe.sh PS_MERGE=completion-order would: --resume merges in index order over it)
 OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/u" "${C[@]}" --verbose 2 --max-concurrent 4 --ps-merge completion-order --resume \
@@ -71,7 +71,7 @@ OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/u" "${C[@]}" --verbose 2 --max-concurrent
 check "C6 killed (137), resumed (0), checkpoint removed" $?
 "$PY" - "$TMP/ref" "$TMP/u" <<'PYEOF'
 import numpy as np, os, sys
-REAL = np.dtype(os.environ.get("DTFE_TEST_REAL", "float32"))
+REAL = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))
 worst = 0.
 for e in ("den", "a_den", "a_vel"):
     a, b = (np.fromfile(f"{p}.{e}", dtype=REAL).astype(np.float64) for p in sys.argv[1:3])
@@ -86,7 +86,7 @@ check "C6 the grids equal the reference to float rounding (no partition lost or 
 echo ">> C7: --scratch-dir holds the checkpoint"
 SCR="$TMP/scratch"; mkdir -p "$SCR"
 SCK="$(source scripts/config.sh && ps_checkpoint_dir "$TMP/s" "$SCR")"
-OMP_NUM_THREADS=4 DTFE_TEST_EXIT_AFTER_PARTITIONS=10 "$BIN" "$SNAP" "$TMP/s" "${C[@]}" --verbose 2 --max-concurrent 4 --ps-merge index-order \
+OMP_NUM_THREADS=4 LAMINA_TEST_EXIT_AFTER_PARTITIONS=10 "$BIN" "$SNAP" "$TMP/s" "${C[@]}" --verbose 2 --max-concurrent 4 --ps-merge index-order \
     --scratch-dir "$SCR" > "$TMP/s.log" 2>&1; rc1=$?
 [ "$rc1" = 137 ] && [ -s "$SCK/checkpoint" ] && [ ! -e "$TMP/s.runlog.checkpoint" ]
 check "C7 the checkpoint is in the scratch folder, where config.sh ps_checkpoint_dir says ($(basename "$SCK"))" $?
@@ -95,7 +95,7 @@ OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/s" "${C[@]}" --verbose 2 --max-concurrent
 check "C7 resumed from the scratch folder: byte-identical, checkpoint removed" $?
 
 echo ">> C9: no room for a checkpoint"
-OMP_NUM_THREADS=4 DTFE_TEST_CHECKPOINT_FREE_BYTES=1000000 "$BIN" "$SNAP" "$TMP/room" "${C[@]}" --verbose 2 --max-concurrent 4 \
+OMP_NUM_THREADS=4 LAMINA_TEST_CHECKPOINT_FREE_BYTES=1000000 "$BIN" "$SNAP" "$TMP/room" "${C[@]}" --verbose 2 --max-concurrent 4 \
     --ps-merge index-order > "$TMP/room.log" 2>&1; rc=$?
 [ "$rc" = 0 ] && grep -q "checkpoint could not be written (only 0 GB free" "$TMP/room.log" \
     && ! grep -q "checkpoints: [0-9]* written" "$TMP/room.log" && [ ! -e "$TMP/room.runlog.checkpoint" ] \
@@ -104,14 +104,14 @@ check "C9 warned, wrote no checkpoint, and the outputs are the reference's" $?
 
 echo ">> C10: auto-tuned split (no --partition), killed, resumed"
 A=(--grid 48 --periodic --input-format 105 --mpc-unit 1 --verbose 2 --field density velocity density_a velocity_a)
-AT=(env OMP_NUM_THREADS=4 DTFE_RAM_GB=0.05 DTFE_AUTO_MINN=1000)
+AT=(env OMP_NUM_THREADS=4 LAMINA_RAM_GB=0.05 LAMINA_AUTO_MINN=1000)
 "${AT[@]}" "$BIN" "$SNAP" "$TMP/aref" "${A[@]}" > "$TMP/aref.log" 2>&1 || { echo "FAIL: aref (see $TMP/aref.log)"; exit 1; }
-"${AT[@]}" DTFE_TEST_EXIT_AFTER_PARTITIONS=50 "$BIN" "$SNAP" "$TMP/a" "${A[@]}" > "$TMP/a1.log" 2>&1; rc1=$?
+"${AT[@]}" LAMINA_TEST_EXIT_AFTER_PARTITIONS=50 "$BIN" "$SNAP" "$TMP/a" "${A[@]}" > "$TMP/a1.log" 2>&1; rc1=$?
 splitof() { grep -a -m1 'Lagrangian-space partitioning with' "$1" | sed 's/.*partitions \[//; s/\].*//'; }
 split="$(splitof "$TMP/aref.log")"
-# the resume sees a big machine (DTFE_RAM_GB=64): left alone the auto-tuner would pick 2 2 2 there and the key
+# the resume sees a big machine (LAMINA_RAM_GB=64): left alone the auto-tuner would pick 2 2 2 there and the key
 # would refuse; adopting the checkpoint's split, it only tunes --max-concurrent
-env OMP_NUM_THREADS=4 DTFE_RAM_GB=64 DTFE_AUTO_MINN=1000 "$BIN" "$SNAP" "$TMP/a" "${A[@]}" --resume > "$TMP/a2.log" 2>&1; rc2=$?
+env OMP_NUM_THREADS=4 LAMINA_RAM_GB=64 LAMINA_AUTO_MINN=1000 "$BIN" "$SNAP" "$TMP/a" "${A[@]}" --resume > "$TMP/a2.log" 2>&1; rc2=$?
 [ "$rc1" = 137 ] && [ "$rc2" = 0 ] && [ -n "$split" ] && grep -q "AUTO-TUNE: .* -> --partition" "$TMP/aref.log" \
     && grep -q -- "--resume: the partition split \[.*\] is the checkpoint's" "$TMP/a2.log" \
     && [ "$(splitof "$TMP/a2.log")" = "$split" ] \
@@ -124,7 +124,7 @@ if [ "$(mcof "$TMP/aref.log")" = 1 ] && [ "$(mcof "$TMP/a1.log")" = 1 ] && [ "$(
 else
     "$PY" - "$TMP/aref" "$TMP/a" <<'PYEOF'
 import numpy as np, os, sys
-REAL = np.dtype(os.environ.get("DTFE_TEST_REAL", "float32"))
+REAL = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))
 worst = 0.
 for e in ("den", "a_den", "a_vel"):
     a, b = (np.fromfile(f"{p}.{e}", dtype=REAL).astype(np.float64) for p in sys.argv[1:3])
@@ -139,7 +139,7 @@ fi
 echo ">> C11: '--interlace' is not checkpointed, and '--resume' refuses it"
 # both interlace passes (the second on a half-cell-shifted grid) would share ONE checkpoint and key, so a resume
 # would mix the shifted and unshifted grids: a killed interlaced run leaves nothing to resume from.
-OMP_NUM_THREADS=4 DTFE_TEST_EXIT_AFTER_PARTITIONS=5 "$BIN" "$SNAP" "$TMP/il" "${C[@]}" --verbose 2 --max-concurrent 4 \
+OMP_NUM_THREADS=4 LAMINA_TEST_EXIT_AFTER_PARTITIONS=5 "$BIN" "$SNAP" "$TMP/il" "${C[@]}" --verbose 2 --max-concurrent 4 \
     --interlace > "$TMP/il.log" 2>&1; rc1=$?
 "$BIN" "$SNAP" "$TMP/il" "${C[@]}" --verbose 2 --max-concurrent 4 --interlace --resume > "$TMP/il2.log" 2>&1; rc2=$?
 [ "$rc1" = 137 ] && [ ! -e "$TMP/il.runlog.checkpoint" ] && grep -q "no checkpoints: an '--interlace' run" "$TMP/il.log" \
@@ -153,13 +153,13 @@ check "C11 a whole --interlace run (both passes) writes no checkpoint (exit $rc)
 
 echo ">> C12: a run killed without ever writing a checkpoint leaves no checkpoint folder"
 # a folder made before the room check would outlive the kill empty, and run_ps_dtfe.sh would resume from it
-OMP_NUM_THREADS=4 DTFE_TEST_CHECKPOINT_FREE_BYTES=1000000 DTFE_TEST_EXIT_AFTER_PARTITIONS=10 "$BIN" "$SNAP" "$TMP/nr" \
+OMP_NUM_THREADS=4 LAMINA_TEST_CHECKPOINT_FREE_BYTES=1000000 LAMINA_TEST_EXIT_AFTER_PARTITIONS=10 "$BIN" "$SNAP" "$TMP/nr" \
     "${C[@]}" --verbose 2 --max-concurrent 4 > "$TMP/nr.log" 2>&1; rc=$?
 [ "$rc" = 137 ] && grep -q "checkpoint could not be written (only 0 GB free" "$TMP/nr.log" && [ ! -e "$TMP/nr.runlog.checkpoint" ]
 check "C12 killed (exit $rc) with no room for a checkpoint: no '<output>.runlog.checkpoint' folder left" $?
 
 echo ">> C13: a checkpoint of another binary (a rebuild) is refused"
-OMP_NUM_THREADS=4 DTFE_TEST_EXIT_AFTER_PARTITIONS=5 "$BIN" "$SNAP" "$TMP/rb" "${C[@]}" --verbose 2 --max-concurrent 4 \
+OMP_NUM_THREADS=4 LAMINA_TEST_EXIT_AFTER_PARTITIONS=5 "$BIN" "$SNAP" "$TMP/rb" "${C[@]}" --verbose 2 --max-concurrent 4 \
     > "$TMP/rb.log" 2>&1; rc1=$?
 # the killed run's checkpoint as an older build would have left it: its 'binary=' key line rewritten
 "$PY" - "$TMP/rb.runlog.checkpoint/checkpoint" <<'PYEOF'
@@ -173,9 +173,9 @@ PYEOF
 rcp=$?
 "$BIN" "$SNAP" "$TMP/rb" "${C[@]}" --verbose 2 --max-concurrent 4 --resume > "$TMP/rb2.log" 2>&1; rc2=$?
 [ "$rc1" = 137 ] && [ "$rcp" = 0 ] && [ "$rc2" != 0 ] && grep -q "'--resume' refused" "$TMP/rb2.log" \
-    && grep -q "checkpoint: binary=an-older-build" "$TMP/rb2.log" && grep -q "run_ps_dtfe.sh: DTFE_RESUME=0" "$TMP/rb2.log" \
+    && grep -q "checkpoint: binary=an-older-build" "$TMP/rb2.log" && grep -q "run_ps_dtfe.sh: LAMINA_RESUME=0" "$TMP/rb2.log" \
     && [ -s "$TMP/rb.runlog.checkpoint/checkpoint" ]
-check "C13 refused, naming the 'binary=' line and DTFE_RESUME=0 (run_ps_dtfe.sh's knob); the checkpoint is kept" $?
+check "C13 refused, naming the 'binary=' line and LAMINA_RESUME=0 (run_ps_dtfe.sh's knob); the checkpoint is kept" $?
 rm -rf "$TMP/rb.runlog.checkpoint"
 
 echo ">> C14: outputs that could not be put in place keep the checkpoint"
@@ -193,7 +193,7 @@ X_LET=(-g48 -p -i 105 --mpc-unit 1 -f density velocity density_a velocity_a disp
        --max-concurrent 4 --ps-merge index-order --exact --lambda-th 0.3)
 X_NEW=("${C[@]}" --verbose 2 --max-concurrent 4 --ps-merge index-order --exact --lambda-th 0.3)
 OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/xref" "${X_NEW[@]}" > "$TMP/xref.log" 2>&1 || { echo "FAIL: xref (see $TMP/xref.log)"; exit 1; }
-OMP_NUM_THREADS=4 DTFE_TEST_EXIT_AFTER_PARTITIONS=20 "$BIN" "$SNAP" "$TMP/x" "${X_LET[@]}" > "$TMP/x1.log" 2>&1; rc1=$?
+OMP_NUM_THREADS=4 LAMINA_TEST_EXIT_AFTER_PARTITIONS=20 "$BIN" "$SNAP" "$TMP/x" "${X_LET[@]}" > "$TMP/x1.log" 2>&1; rc1=$?
 nx="$(merged_count "$TMP/x.runlog.checkpoint" 2>/dev/null || echo 0)"
 [ "${nx:-0}" -gt 0 ] || no_checkpoint_why "$TMP/x1.log" "$TMP"
 OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/x" "${X_NEW[@]}" --resume > "$TMP/x2.log" 2>&1; rc2=$?
@@ -208,7 +208,7 @@ if [ ! -d "$OBJ" ] || [ -f "$OBJ/.gpu_mode_off" ] || [ ! -f "$OBJ/.gpu_mode_meta
 else
     G=("${C[@]}" --verbose 2 --max-concurrent 1 --ps-merge index-order --gpu)
     "$BIN" "$SNAP" "$TMP/gref" "${G[@]}" > "$TMP/gref.log" 2>&1 || { echo "FAIL: gref (see $TMP/gref.log)"; exit 1; }
-    DTFE_TEST_EXIT_AFTER_PARTITIONS=12 "$BIN" "$SNAP" "$TMP/g" "${G[@]}" > "$TMP/g1.log" 2>&1; rc1=$?
+    LAMINA_TEST_EXIT_AFTER_PARTITIONS=12 "$BIN" "$SNAP" "$TMP/g" "${G[@]}" > "$TMP/g1.log" 2>&1; rc1=$?
     "$BIN" "$SNAP" "$TMP/g" "${G[@]}" --resume > "$TMP/g2.log" 2>&1; rc2=$?
     [ "$rc1" = 137 ] && [ "$rc2" = 0 ] && grep -q -- "--resume: 12 of 64" "$TMP/g2.log" \
         && ! grep -q "ran on the CPU instead" "$TMP/gref.log" "$TMP/g1.log" "$TMP/g2.log"

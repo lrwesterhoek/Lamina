@@ -7,6 +7,9 @@
 #include <cstdio>
 #include <limits>
 #include <map>
+#include <mutex>
+
+#include <fftw3.h>
 
 #include "ndfilter.h"
 #include "npstats.h"
@@ -54,24 +57,37 @@ const std::array<uint8_t, 768>& lut(const std::string& cmap) {
     return grey;
 }
 
-std::vector<double> scaled(const std::vector<double>& values, bool log, bool floor_others) {
-    std::vector<double> d = values;
-    if (!log) return d;
+std::vector<double> scaled(std::vector<double> values, bool log, bool floor_others) {
+    if (!log) return values;
+    const int64_t n = int64_t(values.size());
+    std::vector<double>& d = values;           // (in place: each value read before it is written)
+    const double* in = values.data();
+    double* out = d.data();
     if (!floor_others) {
-        for (double& v : d) v = v > 0 ? std::log10(v) : std::numeric_limits<double>::quiet_NaN();
+#pragma omp parallel for schedule(static) if (n > (1 << 16))
+        for (int64_t i = 0; i < n; i++) out[i] = in[i] > 0 ? std::log10(in[i]) : std::numeric_limits<double>::quiet_NaN();
         return d;
     }
     double floor = std::numeric_limits<double>::infinity();
     bool any = false;
-    for (double v : d)
-        if (v > 0) {
+#pragma omp parallel for schedule(static) reduction(min : floor) reduction(|| : any) if (n > (1 << 16))
+    for (int64_t i = 0; i < n; i++)
+        if (in[i] > 0) {
             any = true;
-            floor = std::min(floor, v);
+            floor = std::min(floor, in[i]);
         }
     if (!any) floor = 1.0;
-    for (double& v : d) {
+    // (OpenMP starts each thread's minimum at the largest finite double, not +inf: when the only positive values are
+    // +inf the floor must stay +inf, as the serial loop and Python give)
+    if (floor == std::numeric_limits<double>::max() && std::none_of(in, in + n, [](double v) {
+            return v == std::numeric_limits<double>::max();
+        }))
+        floor = std::numeric_limits<double>::infinity();
+#pragma omp parallel for schedule(static) if (n > (1 << 16))
+    for (int64_t i = 0; i < n; i++) {
+        double v = in[i];
         if (!(v > 0)) v = std::isnan(v) ? v : floor;
-        v = std::log10(v);
+        out[i] = std::log10(v);
     }
     return d;
 }
@@ -82,9 +98,8 @@ std::pair<double, double> range_of(const std::vector<double>& data, double clip_
     for (double v : data)
         if (std::isfinite(v)) finite.push_back(v);
     double vmin = 0.0, vmax = 1.0;
-    if (!finite.empty()) {
-        std::vector<double> f = finite;
-        const auto p = np_percentiles(f, {clip_lo, clip_hi});
+    if (!finite.empty()) {                      // (reordered: the largest magnitude below needs no order)
+        const auto p = np_percentiles(finite, {clip_lo, clip_hi});
         vmin = p[0];
         vmax = p[1];
     }
@@ -106,13 +121,13 @@ std::pair<double, double> value_range(const std::vector<double>& values, bool lo
     return range_of(scaled(values, log, !nodata), clip_lo, clip_hi, symmetric);
 }
 
-Colored colorize(const std::vector<double>& values, const std::string& cmap, bool log, double clip_lo, double clip_hi,
+Colored colorize(std::vector<double> values, const std::string& cmap, bool log, double clip_lo, double clip_hi,
                  bool symmetric, std::optional<std::pair<double, double>> vrange, bool nodata) {
     if (cmap == kWebCmap) {
         log = symmetric = false;
         vrange = std::pair<double, double>{kWebRange[0], kWebRange[1]};
     }
-    const std::vector<double> data = scaled(values, log, !nodata);
+    const std::vector<double> data = scaled(std::move(values), log, !nodata);
     double vmin, vmax;
     if (vrange) {
         vmin = vrange->first;
@@ -133,24 +148,116 @@ Colored colorize(const std::vector<double>& values, const std::string& cmap, boo
     c.vmax = vmax;
     c.rgb.resize(data.size() * 3);
     const double span = vmax - vmin;
-    for (size_t i = 0; i < data.size(); i++) {
-        if (nodata && std::isnan(data[i])) {
-            for (int q = 0; q < 3; q++) c.rgb[3 * i + size_t(q)] = kNoDataRgb[size_t(q)];
-            c.nodata++;
+    const int64_t n = int64_t(data.size());
+    int64_t nodata_n = 0;
+    uint8_t* rgb = c.rgb.data();
+#pragma omp parallel for schedule(static) reduction(+ : nodata_n) if (n > (1 << 16))
+    for (int64_t i = 0; i < n; i++) {
+        if (nodata && std::isnan(data[size_t(i)])) {
+            for (int q = 0; q < 3; q++) rgb[3 * i + q] = kNoDataRgb[size_t(q)];
+            nodata_n++;
             continue;
         }
-        double x = (data[i] - vmin) / span * 255.0;
+        double x = (data[size_t(i)] - vmin) / span * 255.0;
         x = std::isnan(x) ? x : std::min(std::max(x, 0.0), 255.0);
         const size_t k = std::isfinite(x) ? size_t(uint8_t(x)) : 0;
-        c.rgb[3 * i] = t[3 * k];
-        c.rgb[3 * i + 1] = t[3 * k + 1];
-        c.rgb[3 * i + 2] = t[3 * k + 2];
+        rgb[3 * i] = t[3 * k];
+        rgb[3 * i + 1] = t[3 * k + 1];
+        rgb[3 * i + 2] = t[3 * k + 2];
     }
+    c.nodata = nodata_n;
     return c;
 }
 
 void smooth(Plane& p, double sigma, bool wrap) {
     if (sigma > 0) gaussian_filter(p, sigma, wrap ? Edge::wrap : Edge::reflect);
+}
+
+void smooth2(Plane& p, double sigma_rows, double sigma_cols, bool wrap) {
+    if (sigma_rows == sigma_cols) return smooth(p, sigma_rows, wrap);
+    gaussian_filter_axes(p, {sigma_rows, sigma_cols, 0.0}, wrap ? Edge::wrap : Edge::reflect);
+}
+
+namespace {
+int64_t fft_size(int64_t n) {                  // the smallest 2^a 3^b 5^c 7^d >= n
+    for (int64_t m = std::max<int64_t>(1, n);; m++) {
+        int64_t r = m;
+        for (int64_t f : {2, 3, 5, 7})
+            while (r % f == 0) r /= f;
+        if (r == 1) return m;
+    }
+}
+
+void gauss_axis_fft(Plane& p, int axis, double sigma, Edge edge) {
+    const std::vector<double> w = gaussian_weights(sigma);
+    const int64_t lw = int64_t(w.size()) / 2;
+    const int64_t n = axis == 0 ? p.n0 : p.n1, lines = axis == 0 ? p.n1 : p.n0;
+    const int64_t stride = axis == 0 ? p.n1 : 1, step = axis == 0 ? 1 : p.n1;   // along a line; between lines
+    const int64_t L = n + 2 * lw, M = fft_size(L), H = M / 2 + 1;
+    static std::once_flag safe;
+    std::call_once(safe, [] { fftw_make_planner_thread_safe(); });
+    double* probe = fftw_alloc_real(size_t(M));
+    fftw_complex* kspec = fftw_alloc_complex(size_t(H));
+    fftw_plan fwd = fftw_plan_dft_r2c_1d(int(M), probe, kspec, FFTW_ESTIMATE);
+    fftw_plan inv = fftw_plan_dft_c2r_1d(int(M), kspec, probe, FFTW_ESTIMATE);
+    // the kernel, centred on index 0 of the circle: its spectrum (real: it is symmetric), with the inverse's 1/M
+    std::fill(probe, probe + M, 0.0);
+    for (int64_t j = -lw; j <= lw; j++) probe[(j + M) % M] = w[size_t(j + lw)];
+    fftw_execute_dft_r2c(fwd, probe, kspec);
+    std::vector<double> K(static_cast<size_t>(H));
+    for (int64_t f = 0; f < H; f++) K[size_t(f)] = kspec[f][0] / double(M);
+    fftw_free(kspec);
+    fftw_free(probe);
+    const bool fma = scipy_fma();
+#pragma omp parallel
+    {
+        double* x = fftw_alloc_real(size_t(M));
+        fftw_complex* spec = fftw_alloc_complex(size_t(H));
+        std::vector<double> y(static_cast<size_t>(n));
+#pragma omp for schedule(static)
+        for (int64_t line = 0; line < lines; line++) {
+            double* v = p.v.data() + line * step;
+            bool finite = true;
+            for (int64_t t = 0; t < L; t++) {               // the line with its edge extension, then zeros
+                const double a = v[extend_index(t - lw, n, edge) * stride];
+                finite = finite && std::isfinite(a);
+                x[t] = a;
+            }
+            if (!finite) {                                   // scipy's sums (a NaN stays within 4 sigma)
+                if (fma) detail::corr_sym_rows<true>(x + lw, 1, n, w.data(), lw, y.data());
+                else detail::corr_sym_rows<false>(x + lw, 1, n, w.data(), lw, y.data());
+                for (int64_t i = 0; i < n; i++) v[i * stride] = y[size_t(i)];
+                continue;
+            }
+            std::fill(x + L, x + M, 0.0);
+            fftw_execute_dft_r2c(fwd, x, spec);
+            for (int64_t f = 0; f < H; f++) spec[f][0] *= K[size_t(f)], spec[f][1] *= K[size_t(f)];
+            fftw_execute_dft_c2r(inv, spec, x);
+            for (int64_t i = 0; i < n; i++) v[i * stride] = x[i + lw];
+        }
+        fftw_free(spec);
+        fftw_free(x);
+    }
+    fftw_destroy_plan(fwd);
+    fftw_destroy_plan(inv);
+}
+}  // namespace
+
+void smooth2_fft(Plane& p, double sigma_rows, double sigma_cols, bool wrap, double fft_above) {
+    if (!(fft_above > 0) || (!(sigma_rows > fft_above) && !(sigma_cols > fft_above)))
+        return smooth2(p, sigma_rows, sigma_cols, wrap);
+    const Edge edge = wrap ? Edge::wrap : Edge::reflect;
+    const double s[2] = {sigma_rows, sigma_cols};
+    for (int axis = 0; axis < 2; axis++) {                // axis 0 first, as scipy
+        if (!(s[axis] > 0) || (axis == 0 ? p.n0 : p.n1) < 1) continue;
+        if (s[axis] > fft_above) {
+            gauss_axis_fft(p, axis, s[axis], edge);
+        } else {
+            std::array<double, 3> one{0.0, 0.0, 0.0};
+            one[size_t(axis)] = s[axis];
+            gaussian_filter_axes(p, one, edge);
+        }
+    }
 }
 
 namespace {
@@ -175,27 +282,50 @@ Taps taps(int64_t n, int64_t tn) {
 }  // namespace
 
 std::vector<uint8_t> area_downscale(const std::vector<uint8_t>& rgb, int64_t w, int64_t h, int64_t tw, int64_t th) {
-    if (tw <= 0 || th <= 0 || w <= 0 || h <= 0 || tw > w || th > h || rgb.size() != size_t(w * h * 3))
+    if (rgb.size() != size_t(w * h * 3))
+        throw std::runtime_error("area_downscale: a picture of " + std::to_string(w) + " x " + std::to_string(h) +
+                                 " cannot shrink to " + std::to_string(tw) + " x " + std::to_string(th));
+    return area_downscale(rgb.data(), 3 * w, 0, 0, w, h, tw, th);
+}
+
+// (each output row on its own, in parallel: its source rows shrunk along x, then summed over its taps in their order --
+// every value the same sums as before, without a whole picture of doubles in between)
+std::vector<uint8_t> area_downscale(const uint8_t* rgb, int64_t stride, int64_t x0, int64_t y0, int64_t w, int64_t h,
+                                    int64_t tw, int64_t th) {
+    if (tw <= 0 || th <= 0 || w <= 0 || h <= 0 || tw > w || th > h)
         throw std::runtime_error("area_downscale: a picture of " + std::to_string(w) + " x " + std::to_string(h) +
                                  " cannot shrink to " + std::to_string(tw) + " x " + std::to_string(th));
     const Taps tx = taps(w, tw), ty = taps(h, th);
-    std::vector<double> rows(size_t(h * tw * 3), 0.0);       // each source row shrunk along x
-    for (int64_t y = 0; y < h; y++)
-        for (int64_t x = 0; x < tw; x++)
-            for (size_t k = 0; k < tx.w[size_t(x)].size(); k++) {
-                const double wt = tx.w[size_t(x)][k];
-                const size_t src = size_t((y * w + tx.start[size_t(x)] + int64_t(k)) * 3);
-                for (int c = 0; c < 3; c++) rows[size_t((y * tw + x) * 3 + c)] += wt * double(rgb[src + size_t(c)]);
-            }
     std::vector<uint8_t> out(size_t(tw * th * 3));
-    for (int64_t y = 0; y < th; y++)
-        for (int64_t x = 0; x < tw; x++)
-            for (int c = 0; c < 3; c++) {
-                double v = 0;
-                for (size_t k = 0; k < ty.w[size_t(y)].size(); k++)
-                    v += ty.w[size_t(y)][k] * rows[size_t(((ty.start[size_t(y)] + int64_t(k)) * tw + x) * 3 + c)];
-                out[size_t((y * tw + x) * 3 + c)] = uint8_t(std::min(255.0, std::max(0.0, std::nearbyint(v))));
+#pragma omp parallel
+    {
+        std::vector<double> row(size_t(tw * 3)), acc(size_t(tw * 3));
+#pragma omp for schedule(static)
+        for (int64_t y = 0; y < th; y++) {
+            std::fill(acc.begin(), acc.end(), 0.0);
+            for (size_t k = 0; k < ty.w[size_t(y)].size(); k++) {
+                const int64_t sy = ty.start[size_t(y)] + int64_t(k);
+                const uint8_t* src = rgb + (y0 + sy) * stride + x0 * 3;
+                for (int64_t x = 0; x < tw; x++) {
+                    double r = 0, g = 0, b = 0;
+                    const std::vector<double>& wx = tx.w[size_t(x)];
+                    const uint8_t* s0 = src + tx.start[size_t(x)] * 3;
+                    for (size_t j = 0; j < wx.size(); j++) {
+                        const double wt = wx[j];
+                        r += wt * double(s0[3 * j]);
+                        g += wt * double(s0[3 * j + 1]);
+                        b += wt * double(s0[3 * j + 2]);
+                    }
+                    row[size_t(3 * x)] = r, row[size_t(3 * x + 1)] = g, row[size_t(3 * x + 2)] = b;
+                }
+                const double wy = ty.w[size_t(y)][k];
+                for (int64_t q = 0; q < tw * 3; q++) acc[size_t(q)] += wy * row[size_t(q)];
             }
+            uint8_t* o = out.data() + y * tw * 3;
+            for (int64_t q = 0; q < tw * 3; q++)
+                o[q] = uint8_t(std::min(255.0, std::max(0.0, std::nearbyint(acc[size_t(q)]))));
+        }
+    }
     return out;
 }
 

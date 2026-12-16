@@ -21,8 +21,8 @@ import numpy as np
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_export_", paths=("python", "tests"), mpl_agg=True))
-os.environ.setdefault("DTFE_SIM", "TNG50-4-Dark")
-os.environ.pop("DTFE_VOID_GATE", None)
+os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
+os.environ.pop("LAMINA_VOID_GATE", None)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 N, BOX, Z = 64, 128.0, 0.5
 CELL = BOX / N

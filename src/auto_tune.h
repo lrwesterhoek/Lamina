@@ -2,11 +2,11 @@
    machine (RAM, cores); it fills only values the user did NOT give. The peak-memory model is calibrated on measured
    runs and deliberately errs HIGH. Budget (autoTuneBudget): 60% of RAM, capped at what other programs leave free less 4 GB. */
 
-/* Environment overrides (tests, unusual machines): DTFE_RAM_GB physical RAM in GB (skips the live free-memory term);
-   DTFE_MEM_FRACTION share of RAM for the budget (default 0.60; 0.1..0.95); DTFE_MEM_BUDGET_GB the budget itself, still
-   capped by the free memory less the headroom unless DTFE_RAM_GB simulates a machine; DTFE_FREE_GB the free memory the
-   other programs leave (the gate and the cap read it instead of the OS); DTFE_AUTO_MINN minimum particle count before
-   auto-partitioning (default 2e6); DTFE_CACHED_PARTITION_GB the most the PS memory gate books per partition in flight when
+/* Environment overrides (tests, unusual machines): LAMINA_RAM_GB physical RAM in GB (skips the live free-memory term);
+   LAMINA_MEM_FRACTION share of RAM for the budget (default 0.60; 0.1..0.95); LAMINA_MEM_BUDGET_GB the budget itself, still
+   capped by the free memory less the headroom unless LAMINA_RAM_GB simulates a machine; LAMINA_FREE_GB the free memory the
+   other programs leave (the gate and the cap read it instead of the OS); LAMINA_AUTO_MINN minimum particle count before
+   auto-partitioning (default 2e6); LAMINA_CACHED_PARTITION_GB the most the PS memory gate books per partition in flight when
    every partition a --grid-window run needs is cached (dtfe/ps_partitioned_run.cc). */
 
 /* The tuner's interface: machine queries (RAM, free memory, budget, cores), the report, the partition memory gate and
@@ -50,10 +50,10 @@
 // and the partition memory gate waits while the free memory minus this is below one partition's need
 constexpr double kAutoTuneHeadroom = 4.e9;
 
-// Physical RAM in bytes (DTFE_RAM_GB env overrides; 8 GB fallback if the query fails).
+// Physical RAM in bytes (LAMINA_RAM_GB env overrides; 8 GB fallback if the query fails).
 inline double autoTunePhysicalRAM()
 {
-    if ( double const v = Env::real( "DTFE_RAM_GB", 0. ); v > 0. )
+    if ( double const v = Env::real( "LAMINA_RAM_GB", 0. ); v > 0. )
         return v * 1.e9;
 #ifdef __APPLE__
     int64_t mem = 0;
@@ -78,12 +78,12 @@ inline double psDepositThreadBytes()
 }
 
 // Bytes free for NEW allocations right now (what every program, this one included, leaves free);
-// < 0 when the OS cannot tell. DTFE_FREE_GB overrides it (tests).
+// < 0 when the OS cannot tell. LAMINA_FREE_GB overrides it (tests).
 //   macOS: RAM minus Activity Monitor's "Memory Used" (app memory = anonymous - purgeable,
 //          + wired + compressed); Linux: MemAvailable. File cache counts as free: it is dropped.
 inline double autoTuneSystemFree(double *ownBytes = nullptr)
 {
-    if ( double const v = Env::real( "DTFE_FREE_GB", 0. ); v > 0. )
+    if ( double const v = Env::real( "LAMINA_FREE_GB", 0. ); v > 0. )
     {
         if ( ownBytes ) *ownBytes = 0.;
         return v * 1.e9;
@@ -159,7 +159,7 @@ inline double autoTuneFreeForRun()
     return free < 0. ? -1. : free + own;
 }
 
-// The live free-memory figure behind a budget it did not cut: '' on a simulated machine (DTFE_RAM_GB,
+// The live free-memory figure behind a budget it did not cut: '' on a simulated machine (LAMINA_RAM_GB,
 // the tests: their lines stay fixed), else what the other programs leave free and the headroom, or that the OS
 // did not say. A budget the free memory cuts says so itself.
 inline std::string autoTuneFreeNote(bool simulated, double freeForRun, double headroom)
@@ -177,13 +177,13 @@ inline std::string autoTuneFreeNote(bool simulated, double freeForRun, double he
 inline double autoTuneBudget(double ramBytes, std::string &why)
 {
     char buf[256];
-    bool const simulated = Env::real( "DTFE_RAM_GB", 0. ) > 0.;
+    bool const simulated = Env::real( "LAMINA_RAM_GB", 0. ) > 0.;
     double const headroom = kAutoTuneHeadroom;
     {
-        double const v = Env::real( "DTFE_MEM_BUDGET_GB", 0. );
+        double const v = Env::real( "LAMINA_MEM_BUDGET_GB", 0. );
         if ( v > 0. )
         {
-            snprintf( buf, sizeof(buf), "%.3g GB set by DTFE_MEM_BUDGET_GB", v );
+            snprintf( buf, sizeof(buf), "%.3g GB set by LAMINA_MEM_BUDGET_GB", v );
             why = buf;
             // ... but never more than the other programs leave free minus the headroom. Only a cut of more than 0.5 GB
             // counts (44 GB free less 4 against 40 asked is the same budget)
@@ -191,7 +191,7 @@ inline double autoTuneBudget(double ramBytes, std::string &why)
             if ( freeForRun > 0. and freeForRun - headroom < v * 1.e9 - 0.5e9 )
             {
                 double const capped = std::max( freeForRun - headroom, std::min( v * 1.e9, 1.e9 ) );
-                snprintf( buf, sizeof(buf), "%.3g GB: DTFE_MEM_BUDGET_GB asks %.3g GB, but the other programs leave "
+                snprintf( buf, sizeof(buf), "%.3g GB: LAMINA_MEM_BUDGET_GB asks %.3g GB, but the other programs leave "
                           "%.3g GB free, minus %.3g GB headroom", capped/1.e9, v, freeForRun/1.e9, headroom/1.e9 );
                 why = buf;
                 return capped;
@@ -202,11 +202,11 @@ inline double autoTuneBudget(double ramBytes, std::string &why)
     }
     double frac = 0.60;
     bool fracSet = false;
-    if ( double const v = Env::real( "DTFE_MEM_FRACTION", frac ); v >= 0.1 and v <= 0.95 )
+    if ( double const v = Env::real( "LAMINA_MEM_FRACTION", frac ); v >= 0.1 and v <= 0.95 )
         { fracSet = v != frac; frac = v; }
     double budget = frac * ramBytes;
     snprintf( buf, sizeof(buf), "%.3g GB = %.0f%% of %.3g GB RAM%s", budget/1.e9, 100.*frac, ramBytes/1.e9,
-              fracSet ? " (DTFE_MEM_FRACTION)" : "" );
+              fracSet ? " (LAMINA_MEM_FRACTION)" : "" );
     why = buf;
     double const freeForRun = simulated ? -1. : autoTuneFreeForRun();
     if ( freeForRun > 0. and freeForRun - headroom < budget )
@@ -298,8 +298,8 @@ AutoTuneReport autoTunePartitioning(User_options &u,
                                     std::vector<Particle_data> const *particles = nullptr);
 
 /* '--gpu-share auto' (PS-DTFE; DTFE.cpp psResolveGpuShare, before the plan): the per mille of a partitioned '--gpu' run's
-   exact deposits that run on the GPU, the rest on the free cores. In performance (single build, no DTFE_MASS_AUDIT,
-   from DTFE_AUTO_MINN particles, >= 4 start-up threads N0): 50*lround(20/(1 + rho (N0 - 1.8))) clamped to [500, 1000]
+   exact deposits that run on the GPU, the rest on the free cores. In performance (single build, no LAMINA_MASS_AUDIT,
+   from LAMINA_AUTO_MINN particles, >= 4 start-up threads N0): 50*lround(20/(1 + rho (N0 - 1.8))) clamped to [500, 1000]
    (rho 0.09, fitted on the 10-core M1 Max); else 1000. everyMode ('--gpu-share mixed') applies the model in gentle and
    balanced too, on the mode's own threads. 'why' says which rule decided, beginning with the run mode. */
 long autoTuneGpuShare(User_options const &u, double nParticles, std::string &why, bool everyMode);

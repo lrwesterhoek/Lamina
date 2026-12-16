@@ -7,14 +7,14 @@ drivers read must be documented somewhere a user looks.
      add_argument / add_list_arg / add_*_arg call, make_parser's snap_option, a test of sys.argv), or one a test
      declares the same way for its own command line. A comment, a help text, a log reader or a command that
      passes the flag to a program is no evidence; FOREIGN names the flags of other programs the documents quote;
-  B) every DTFE_* name in them is READ by the code (src/, scripts/, python/, the Makefile) or by a test itself: a
+  B) every LAMINA_* name in them is READ by the code (src/, scripts/, python/, the Makefile) or by a test itself: a
      script's '${NAME' or '$NAME', the Makefile's '$(NAME)', a python os.environ / getenv read, a C++ Env:: or
      getenv read or macro test (env_reads); a comment, an 'unset', a pop, an assignment or a string that only
      names the variable is no read;
   C) the drivers' knob table (KNOB_DOC, docs/tng.md): each knob it names is read by the code (B's reads), and
      where the table gives a plain value as the default it equals the scripts' 'VAR="${VAR:-default}"'
      (scripts/config.sh / run_ps_dtfe.sh / run_dtfe.sh);
-  D) the other way round: every knob of the drivers and the pipeline, and every DTFE_* variable that
+  D) the other way round: every knob of the drivers and the pipeline, and every LAMINA_* variable that
      scripts/config.sh or python/dtfelib/config.py reads, is named in one of the documents or in a script's --help
      header (the comment block a script's --help prints);
   E) every variable the documents set as 'NAME=value' (a knob, an environment or a make variable) is read by
@@ -49,7 +49,7 @@ TESTS = ("tests/**/*.py", "tests/**/*.sh")
 # a flag: '--' right after a non-word character and right before a letter. A document may use ' -- ' as a dash,
 # so the letter after the dashes is what tells a flag from punctuation.
 FLAG_RE = re.compile(r"(?<![\w-])--[A-Za-z][A-Za-z0-9_-]*[A-Za-z0-9]")
-DTFE_RE = re.compile(r"\bDTFE_[A-Z0-9_]*[A-Z0-9]\b")
+LAMINA_RE = re.compile(r"\bLAMINA_[A-Z0-9_]*[A-Z0-9]\b")
 
 # flags of other programs the docs quote (xcode-select's, python -m venv's), and the one binary option kept in camelCase
 # on purpose: its 'redshiftSpace=' line is in every tessellation cache and globals record, whose text a later run
@@ -124,7 +124,7 @@ def shell_arms(code):
 def declared_flags(texts):
     """Every option name the code DECLARES: an entry of the binaries' option table (src/user_options.cc and
     ./lamina's: src/analysis/lamina_main.cc and its tool_*.cc, a line
-    '("grid,g", ...)': the names have no dashes there), a script's case arm (shell_arms), a python parser's names
+    '("grid,g", ...)': the names have no dashes there), lamina-app's (src/app/app_main.cc: 'a == "--setup"'), a script's case arm (shell_arms), a python parser's names
     (the literal names before the first keyword of an add_argument / add_list_arg / add_*_arg call, make_parser's
     snap_option) and a python test of its own command line ('"--smoke" in sys.argv'). A comment, a help text, a log
     reader, a test of a command built for a program ('"--gpu" in argv') or a command that passes the flag to a
@@ -134,6 +134,8 @@ def declared_flags(texts):
         code = code_lines(name, text)
         if name.endswith(("user_options.cc", "analysis/lamina_main.cc")) or re.search(r"analysis/tool_\w+\.cc$", name):
             flags.update("--" + m for m in re.findall(r'^\s*\(\s*"([A-Za-z][\w-]*)(?:,\w)?"\s*,', code, re.M))
+        elif name.endswith("app/app_main.cc"):            # lamina-app's own parser: 'a == "--setup"'
+            flags.update(re.findall(r'\ba == "(--[A-Za-z][\w-]*)"', code))
         elif name.endswith(".sh"):
             flags |= shell_arms(code)
         elif name.endswith(".py"):
@@ -148,8 +150,8 @@ def declared_flags(texts):
 def env_reads(texts):
     """The variables the code READS: a script's expansion ('${NAME', '$NAME'), the Makefile's ('$(NAME)', '${NAME}',
     'ifdef NAME'), a python os.environ / getenv read, a C++ or Metal Env:: or getenv read and a macro test ('#ifdef
-    NAME', 'defined(NAME)'). A read may go through a constant that holds the name (python 'NAME_ENV = "DTFE_X"',
-    C++ 'char const *const OFF = "DTFE_X"') or, in C++, a function that hands its 'char const *' parameter to an
+    NAME', 'defined(NAME)'). A read may go through a constant that holds the name (python 'NAME_ENV = "LAMINA_X"',
+    C++ 'char const *const OFF = "LAMINA_X"') or, in C++, a function that hands its 'char const *' parameter to an
     Env:: read. A comment, an 'unset', a pop, an assignment or a string that only names the variable is no read."""
     names, consts, via_const, wrappers, calls = set(), {}, set(), set(), []
     q = r"""["']([A-Za-z_]\w*)["']"""
@@ -319,11 +321,11 @@ def main():
         check(not miss and text, f"{d}: {len(set(FLAG_RE.findall(text)))} flags, none unknown"
               + (f" -- unknown: {' '.join(miss)}" if miss else ""))
 
-    print("(B) every DTFE_* name in the docs is read by the code")
+    print("(B) every LAMINA_* name in the docs is read by the code")
     for d, text in docs.items():
-        names = set(DTFE_RE.findall(text))
+        names = set(LAMINA_RE.findall(text))
         miss = unread(names, reads | test_reads)
-        check(not miss, f"{d}: {len(names)} DTFE_* names, all read"
+        check(not miss, f"{d}: {len(names)} LAMINA_* names, all read"
               + (f" -- not read: {' '.join(miss)}" if miss else ""))
 
     print(f"(C) the knob table of {KNOB_DOC} against the drivers")
@@ -347,10 +349,10 @@ def main():
     miss = sorted(k for k in knobs if not re.search(r"\b" + k + r"\b", documented))
     check(not miss, f"{len(knobs)} driver knobs, each in a document or a script's --help"
           + (f" -- undocumented: {' '.join(miss)}" if miss else ""))
-    env = set(re.findall(r"\$\{(DTFE_[A-Z0-9_]+)", read("scripts/config.sh")))
-    env |= set(re.findall(r"""(?:environ(?:\.get)?\(|environ\[|getenv\()\s*["'](DTFE_[A-Z0-9_]+)""", read("python/dtfelib/config.py")))
+    env = set(re.findall(r"\$\{(LAMINA_[A-Z0-9_]+)", read("scripts/config.sh")))
+    env |= set(re.findall(r"""(?:environ(?:\.get)?\(|environ\[|getenv\()\s*["'](LAMINA_[A-Z0-9_]+)""", read("python/dtfelib/config.py")))
     miss = sorted(e for e in env if not re.search(r"\b" + e + r"\b", documented))
-    check(not miss, f"{len(env)} DTFE_* variables of scripts/config.sh and python/dtfelib/config.py, each documented"
+    check(not miss, f"{len(env)} LAMINA_* variables of scripts/config.sh and python/dtfelib/config.py, each documented"
           + (f" -- undocumented: {' '.join(miss)}" if miss else ""))
 
     print("(E) every NAME=value the docs set is read by the code")
@@ -422,24 +424,24 @@ def main():
           f"text is none, so a document naming a removed option fails ({sorted(decl)} {unknown_flags(doc, decl)})")
     # (B, C, E) a variable that only a comment, an 'unset', a pop, an assignment or a help text names is not read
     reads = env_reads([
-        ("scripts/a.sh", 'g="${GRID_KNOB:-512}"\n[ "$DTFE_READ_A" = 1 ]\n# ${DTFE_GONE_A} ${GONE_KNOB}\n'
-                         'unset DTFE_GONE_B\n'),
-        ("python/b.py", 'os.environ.get("DTFE_READ_B")\nNAME_ENV = "DTFE_READ_C"\nv = env.get(NAME_ENV, "")\n'
-                        'env.pop("DTFE_GONE_C", None)\nos.environ["DTFE_GONE_D"] = "1"\nh = "set DTFE_GONE_E"\n'),
-        ("src/c.h", 'bool a = Env::flag( "DTFE_READ_D" );\nstatic char const *const OFF = "DTFE_READ_E";\n'
+        ("scripts/a.sh", 'g="${GRID_KNOB:-512}"\n[ "$LAMINA_READ_A" = 1 ]\n# ${LAMINA_GONE_A} ${GONE_KNOB}\n'
+                         'unset LAMINA_GONE_B\n'),
+        ("python/b.py", 'os.environ.get("LAMINA_READ_B")\nNAME_ENV = "LAMINA_READ_C"\nv = env.get(NAME_ENV, "")\n'
+                        'env.pop("LAMINA_GONE_C", None)\nos.environ["LAMINA_GONE_D"] = "1"\nh = "set LAMINA_GONE_E"\n'),
+        ("src/c.h", 'bool a = Env::flag( "LAMINA_READ_D" );\nstatic char const *const OFF = "LAMINA_READ_E";\n'
                     'bool off = not Env::flag( OFF, true );\n'
                     'inline long team(char const *env) { return Env::integer( env, 0 ); }\n'
-                    'long n = team( "DTFE_READ_F" );\n// Env::flag( "DTFE_GONE_F" )\n#ifndef MACRO_READ\n#endif\n'),
+                    'long n = team( "LAMINA_READ_F" );\n// Env::flag( "LAMINA_GONE_F" )\n#ifndef MACRO_READ\n#endif\n'),
         ("Makefile", 'ifeq ($(MAKE_READ),1)\nendif\n# $(MAKE_GONE)\n')])
-    want = {"GRID_KNOB", "DTFE_READ_A", "DTFE_READ_B", "DTFE_READ_C", "DTFE_READ_D", "DTFE_READ_E", "DTFE_READ_F",
+    want = {"GRID_KNOB", "LAMINA_READ_A", "LAMINA_READ_B", "LAMINA_READ_C", "LAMINA_READ_D", "LAMINA_READ_E", "LAMINA_READ_F",
             "MACRO_READ", "MAKE_READ"}
-    doc = ("Set DTFE_GONE_A=1 or DTFE_READ_A=1: `GONE_KNOB=1 GRID_KNOB=8 ./scripts/run_ps_dtfe.sh`, make MAKE_READ=1.\n"
+    doc = ("Set LAMINA_GONE_A=1 or LAMINA_READ_A=1: `GONE_KNOB=1 GRID_KNOB=8 ./scripts/run_ps_dtfe.sh`, make MAKE_READ=1.\n"
            "SIMDIR=/data/sim\nls $SIMDIR\n")
     gone_knobs = unread([n for names, _ in knob_table(fake.replace("`PARTITION`", "`GONE_KNOB`")) for n in names],
                         reads | {"FIELDS", "OUTPUT_PREFIX", "LAMBDA_TH", "GRID_SIZE"})
     check(want <= reads and not [n for n in reads if "GONE" in n]
-          and unread(DTFE_RE.findall(doc), reads) == ["DTFE_GONE_A"]
-          and unread(assigned_knobs(doc), reads) == ["DTFE_GONE_A", "GONE_KNOB"] and gone_knobs == ["GONE_KNOB"],
+          and unread(LAMINA_RE.findall(doc), reads) == ["LAMINA_GONE_A"]
+          and unread(assigned_knobs(doc), reads) == ["GONE_KNOB", "LAMINA_GONE_A"] and gone_knobs == ["GONE_KNOB"],
           f"(B, C, E) reads only: expansions, os.environ and Env:: reads (through a constant or a wrapper too), macro "
           f"and make tests; a comment, an 'unset', a pop, an assignment or a string is none, so a document or the "
           f"knob table naming a variable nothing reads fails, and a document's own shell variable is left out "

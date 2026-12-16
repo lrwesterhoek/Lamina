@@ -22,7 +22,7 @@ import numpy as np
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_void_halos_", paths=("python", "python/plot", "tests"), mpl_agg=True))
-os.environ.pop("DTFE_VOID_GATE", None)
+os.environ.pop("LAMINA_VOID_GATE", None)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 N, BOX, Z, H = 64, 64.0, 0.5, 0.6774
 DATA = TMP / "data"
@@ -372,7 +372,7 @@ def t_script():
     if not LAMINA.is_file():
         raise Skip("lamina is not built")
     out = TMP / "figs"
-    env = dict(os.environ, DTFE_DATA_ROOT=str(DATA), DTFE_SIM="HALO-Dark", LAMINA_BIN=str(LAMINA))
+    env = dict(os.environ, LAMINA_DATA_ROOT=str(DATA), LAMINA_SIM="HALO-Dark", LAMINA_BIN=str(LAMINA))
     p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_void_halos.py"), "--sim", "HALO-Dark", "--snaps",
                         str(SNAP), "67", "--smooth-mpc", SMOOTH, "--out", str(out), "--n-boot", "20", "--randoms", "2"],
                        capture_output=True, text=True, timeout=900, env=env, cwd=str(REPO))

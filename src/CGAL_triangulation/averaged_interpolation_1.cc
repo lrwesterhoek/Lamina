@@ -380,10 +380,10 @@ inline Pvector<Real,noScalarComp> averageScalar(Cell &cell)
 
 // The threads of the CPU average, exact and Monte-Carlo alike: every core when this triangulation is the only one being
 // processed, else the cores left per sub-domain of DTFE_parallel's OpenMP team, so the two levels never oversubscribe
-// (thread_count.h). DTFE_DEPOSIT_THREADS pins it, as for the PS deposit.
+// (thread_count.h). LAMINA_DEPOSIT_THREADS pins it, as for the PS deposit.
 static int exactAverageThreads()
 {
-    return coresPerTeam( "DTFE_DEPOSIT_THREADS" );
+    return coresPerTeam( "LAMINA_DEPOSIT_THREADS" );
 }
 
 // The output grids of the '_a' fields (pointers into Quantities), for the phases that zero, fill and normalize them.
@@ -461,7 +461,7 @@ static inline bool avg1GpuUsable(User_options &userOptions, Field &field, size_t
     }
 #endif
     // the single-cell fast path ships 32-bit flat grid indices to the GPU: the cap is gpuCellCap (gpu_host.h: 2^32
-    // cells; the test hook DTFE_TEST_GPU_CELL_CAP lowers it)
+    // cells; the test hook LAMINA_TEST_GPU_CELL_CAP lowers it)
     if ( tryMetal and gridSize >= gpuCellCap() )
     {
         MESSAGE::Warning warning( userOptions.verboseLevel );
@@ -537,7 +537,7 @@ static inline void avg1MortonOrder(Avg1GpuCtx &c, int const threads)
             order[t] = std::make_pair( tetKeys[t], uint32_t(t) ); } );
     std::vector<uint32_t>().swap( tetKeys );
     avg1ParallelSort( order, nTh );
-    if ( Env::flag( { "DTFE_GPU_TIMING" } ) )
+    if ( Env::flag( { "LAMINA_GPU_TIMING" } ) )
     {   // how many distinct base cells the 32 consecutive work items of a SIMD group touch
         // (16-sample items; a lower bound on the cell sharing a SIMD-group reduction could use)
         size_t lane = 0, distinct = 0, groups = 0, sumDistinct = 0; uint32_t last = ~0u;
@@ -658,7 +658,7 @@ static inline bool avg1GpuDispatch(Avg1GpuCtx &c, Avg1Grids const &grids, std::v
     return metalDeposited;
 }
 #else
-// Warns once that an asked GPU ('--gpu' or DTFE_GPU: gpuRequest) needs a GPU build of this binary; the pass runs on
+// Warns once that an asked GPU ('--gpu' or LAMINA_GPU: gpuRequest) needs a GPU build of this binary; the pass runs on
 // the CPU. (The program never picks the GPU in such a build: user_options.cc GPU_PATH_BUILT names this guard's builds;
 // MY_SCALAR, a source switch it cannot see, is the exception, and a picked GPU takes the CPU without a word here.)
 static inline void avg1NoGpuWarning(User_options &userOptions)
@@ -945,8 +945,8 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
             tv[v].xyz[d] = vertexMatrix[v-1][d];
     if ( determinant(vertexMatrix) < 0. )   // r3d wants positive orientation
     { r3d_rvec3 const tmp = tv[1]; tv[1] = tv[2]; tv[2] = tmp; }
-    // each cell's volume and centroid from the faces in projection (exact_proj.h); DTFE_TEST_EXACT_R3D=1: r3d's clipping
-    static bool const projL = Env::integer( "DTFE_TEST_EXACT_R3D", 0 ) == 0;
+    // each cell's volume and centroid from the faces in projection (exact_proj.h); LAMINA_TEST_EXACT_R3D=1: r3d's clipping
+    static bool const projL = Env::integer( "LAMINA_TEST_EXACT_R3D", 0 ) == 0;
     r3d_poly tetPoly;
     if ( !projL ) r3d_init_tet(&tetPoly, tv);
 
@@ -1344,7 +1344,7 @@ static void avg1ForBlocks(int const threads, size_t const nBlocks, Work const &w
    Sums: gridSize x 9 ([j*3+i] = dv_j/dx_i). words (not null): fixed-point words at the face unit 2^-K (RU_FACE), each
    flux ONE integer added below the plane and subtracted above (a NaN or a flux beyond wordCap is dropped and counted:
    AVG1_FACE_DROP_SLOT); else acc, double sums. Threads own contiguous x ranges over a walk-order pre-pass: bit-identical
-   at any thread count. degenerate collects the cells of zeroed-inverse tetrahedra (DTFE_FACE_CHECK skips them). */
+   at any thread count. degenerate collects the cells of zeroed-inverse tetrahedra (LAMINA_FACE_CHECK skips them). */
 static int const AVG1_FACE_DROP_SLOT = 5;   // the guard's slot of the face pass (0..4: the deposits' grids; DTFE.cpp)
 
 static void avg1FacePass( DT &dt, GridFrame const &F, Bbox &fullBox, size_t *nGrid, int const nT,
@@ -1708,9 +1708,9 @@ void interpolateGrid_averaged_1(DT &dt,
     // --face-gradient (the default): the face pass at the end supplies the velocity gradient and
     // overwrites the deposit's, so the deposits -- the CPU loops and the GPU kernels, which read this 'field' --
     // skip their per-tetrahedron gradient (9 of the 13 components of a velocity run; the gradient's share of
-    // the deposit). DTFE_FACE_CHECK=1 keeps it: the check compares the two. The grids were zeroed above with
+    // the deposit). LAMINA_FACE_CHECK=1 keeps it: the check compares the two. The grids were zeroed above with
     // the full field; the flag is restored before the face pass, whose output avg1Normalize then divides.
-    bool const faceSuppliesGradient = userOptions.faceGradient and field.velocity_gradient and not Env::flag( "DTFE_FACE_CHECK" );
+    bool const faceSuppliesGradient = userOptions.faceGradient and field.velocity_gradient and not Env::flag( "LAMINA_FACE_CHECK" );
     if ( faceSuppliesGradient ) field.velocity_gradient = false;
 #endif
 
@@ -1763,12 +1763,12 @@ void interpolateGrid_averaged_1(DT &dt,
 
 #if NO_DIM==3 && defined(VELOCITY) && !defined(MY_SCALAR)
     // --face-gradient: the face pass (avg1FacePass) and its sums. With the GPU deposit it runs beside the device call
-    // (Avg1FaceBeside), otherwise after the deposit, below; DTFE_FACE_CHECK compares its sums with the deposit's
+    // (Avg1FaceBeside), otherwise after the deposit, below; LAMINA_FACE_CHECK compares its sums with the deposit's
     // gradient, so there it runs after the deposit too. The sums: the run-wide words at the face unit (fixed_units.h
     // RU_FACE), whatever the deposit -- exact, Monte-Carlo or GPU -- so every route gives the same face gradient
     // (avg1RunWords: the single build); otherwise the double sums.
     bool const faceOn = userOptions.faceGradient and ( field.velocity_gradient or faceSuppliesGradient );
-    bool const faceCheck = Env::flag( "DTFE_FACE_CHECK" );
+    bool const faceCheck = Env::flag( "LAMINA_FACE_CHECK" );
     RunUnits const &ru = userOptions.runUnits;
     bool const faceOnWords = avg1RunWords( userOptions ) and ru.has( RU_FACE );
     std::vector<double> faceAcc;
@@ -1906,7 +1906,7 @@ void interpolateGrid_averaged_1(DT &dt,
             else
                 for (int v=0; v<NO_DIM+1; ++v)
                     r.dens[v] = float(mc.v[v]->info().density());
-            // DTFE_TEST_NAN_SHARE (ps_deposit_params.h): this tetrahedron's vertex densities NaN, so the
+            // LAMINA_TEST_NAN_SHARE (ps_deposit_params.h): this tetrahedron's vertex densities NaN, so the
             // kernel's density shares of it are NaN and the non-finite guard drops and counts them
             if ( fixedShareTestNanEvery() and fixedShareTestNan( double(mc.v[0]->point()[0]), double(mc.v[0]->point()[1]),
                                                                  double(mc.v[0]->point()[2]) ) )
@@ -2354,7 +2354,7 @@ void interpolateGrid_averaged_1(DT &dt,
         incompleteCells.insert( incompleteCells.end(), incF[size_t(th)].begin(), incF[size_t(th)].end() );
     }
 #endif
-    // the run-wide words into the Real grids, before the face pass (whose DTFE_FACE_CHECK reads the deposit's
+    // the run-wide words into the Real grids, before the face pass (whose LAMINA_FACE_CHECK reads the deposit's
     // gradient): the threads' carry lists summed, then every component rounded once (fixed_units.h fxToReal) and
     // assigned (the loop added nothing to these grids). The words are freed here.
     if ( wordsOn )
@@ -2384,7 +2384,7 @@ void interpolateGrid_averaged_1(DT &dt,
 
 #if NO_DIM==3 && defined(VELOCITY) && !defined(MY_SCALAR)
     // --face-gradient: the velocity gradient's cell integrals from the faces (avg1FacePass) replace the deposit's;
-    // DTFE_FACE_CHECK=1 first compares them (one 'FACE-CHECK' line on stderr per call, i.e. per sub-domain)
+    // LAMINA_FACE_CHECK=1 first compares them (one 'FACE-CHECK' line on stderr per call, i.e. per sub-domain)
     if ( faceSuppliesGradient ) field.velocity_gradient = true;   // (the deposits skipped it; see the top)
     if ( faceOn )
     {

@@ -1,0 +1,1298 @@
+#include "explore_grid_ui.h"
+
+#include <QAbstractItemView>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QHBoxLayout>
+#include <QHeaderView>
+#include <QLabel>
+#include <QProgressBar>
+#include <QPushButton>
+#include <QSignalBlocker>
+#include <QSpinBox>
+#include <QTimer>
+#include <QTableWidget>
+#include <QVBoxLayout>
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <filesystem>
+#include <map>
+#include <set>
+#include <tuple>
+
+#include "../analysis/explore_contours.h"
+#include "../analysis/explore_hires.h"
+#include "../analysis/explore_slice.h"
+#include "../analysis/explore_view.h"
+#include "explore_zoom_ui.h"
+
+namespace lamina::app {
+
+namespace ex = lamina::explore;
+namespace ct = lamina::explore::contours;
+namespace json = boost::json;
+
+namespace {
+QString qs(const std::string& s) { return QString::fromStdString(s); }
+std::string ss(const QString& s) { return s.toStdString(); }
+template <class... A>
+std::string fmt(const char* f, A... a) {
+    char b[512];
+    std::snprintf(b, sizeof b, f, a...);
+    return b;
+}
+
+const std::pair<int, int> kLayouts[] = {{1, 2}, {2, 1}, {2, 2}, {1, 3}, {3, 1}, {2, 3}, {3, 2}, {3, 3}};
+const char* const kCols[] = {"Simulation", "Redshift", "Type", "Field", "Component"};
+enum { C_SIM, C_SNAP, C_TYPE, C_FLD, C_CMP };
+const char* const kMergeTip =
+    "The panels touch, with shared axes and their colour bars in one column at the right. No gaps, tick labels only "
+    "on the outer panels: a compact figure for the paper. Needs panels from boxes of one size; one colour range per "
+    "field is then implied";
+
+std::string group_of(const ex::OutputSet& o) { return ex::output_group(o); }
+bool by_run(const std::string& g) { return g == ex::kGroupCustom || g == ex::kGroupOpened; }
+// the Redshift menu's key: the snapshot number in a simulation, else the folder
+std::string snap_key(const ex::OutputSet& o) {
+    if (!o.sim.empty()) return o.snap ? fmt("%09lld", (long long)*o.snap) : "~" + o.dir;
+    return o.dir;
+}
+std::string base(const std::string& p) { return std::filesystem::path(p).filename().string(); }
+// grids.type_order
+std::tuple<std::string, bool, bool, std::string> type_order(const ex::OutputSet& o, const std::string& pref) {
+    const std::string lab = o.estimator_label();
+    const std::string def = lab == "PS-DTFE" ? "ps_output" : "output";
+    return {lab, o.prefix != def, o.prefix != pref, o.prefix};
+}
+
+// ---- grid_differences / panel_label
+struct Diff {
+    std::set<std::string> outs, sims, quantities;
+    bool by_prefix = false;
+};
+std::string quantity(const GridPanelSpec& p, const std::string& gradient) {
+    return p.out->field_key(p.field) + "|" + p.component + "|" + p.out->gradient_family(p.field, gradient);
+}
+std::string who(const ex::OutputSet& o) { return o.sim.empty() ? base(o.dir) : o.sim; }
+std::string when(const ex::OutputSet& o) {
+    if (o.redshift) return fmt("z = %.2f", *o.redshift);
+    const auto k = o.title.find(" · ");
+    return k == std::string::npos ? "" : o.title.substr(k + 3);
+}
+Diff differences(const std::vector<std::optional<GridPanelSpec>>& ps, const std::string& gradient) {
+    Diff d;
+    std::set<std::string> moments, types;
+    for (const auto& p : ps) {
+        if (!p) continue;
+        d.outs.insert(p->out->root);
+        d.sims.insert(who(*p->out));
+        d.quantities.insert(quantity(*p, gradient));
+        moments.insert(who(*p->out) + "|" + when(*p->out));
+        types.insert(p->out->type_label());
+    }
+    d.by_prefix = d.outs.size() > moments.size() || types.size() > 1;
+    return d;
+}
+std::string panel_label(const GridPanelSpec& p, const Diff& d, const std::string& gradient) {
+    const ex::OutputSet& o = *p.out;
+    const std::string w = who(o), t = when(o);
+    const std::string tag = d.by_prefix ? " · " + o.type_label() : "";
+    std::vector<std::string> parts;
+    if (d.outs.size() > 1) parts.push_back((d.sims.size() > 1 ? w + " · " : "") + (t.empty() ? w : t) + tag);
+    if (d.quantities.size() > 1)
+        parts.push_back(o.field_label(p.field, o.gradient_family(p.field, gradient)) + ex::component_suffix(p.component));
+    std::string s;
+    for (const auto& x : parts) s += (s.empty() ? "" : "\n") + x;
+    return s.empty() ? (t.empty() ? w : t) : s;
+}
+}  // namespace
+
+int64_t grid_index(const ex::OutputSet& o, int axis, double position, double rel) {
+    if (o.dim == 2) return 0;
+    if (o.box) {
+        const double lo = o.lo()[size_t(axis)], len = o.length()[size_t(axis)];
+        if (position >= lo && position < lo + len)
+            return std::clamp<int64_t>(int64_t(std::floor((position - lo) / (len / double(o.n)))), 0, o.n - 1);
+    }
+    return std::clamp<int64_t>(int64_t(std::llround(rel * double(o.n - 1))), 0, o.n - 1);
+}
+
+// ------------------------------------------------------------------------------------------------- the picture
+namespace {
+std::array<int, 2> rest_of(int axis, int dim) {
+    if (dim == 2) return {0, 1};
+    std::array<int, 2> r{0, 1};
+    for (int a = 0, j = 0; a < 3; a++)
+        if (a != axis && j < 2) r[size_t(j++)] = a;
+    return r;
+}
+// a hi-res panel at least twice the tile: its block means by the whole factor first, so the tile shows the plane's
+// mean, not every n-th pixel (explore_grid._shrink; the partial edge blocks averaged as the map's are: choice 44; a
+// mask's maximum). 'img' rows x cols.
+void shrink(std::vector<double>& img, int64_t& rows, int64_t& cols, int T, bool mask) {
+    const int64_t f = std::min(rows, cols) / std::max(1, T);
+    if (f < 2) return;
+    const int64_t R = (rows + f - 1) / f, C = (cols + f - 1) / f;
+    std::vector<double> out(size_t(R * C));
+    for (int64_t i = 0; i < R; i++)
+        for (int64_t j = 0; j < C; j++) {
+            double s = 0, mx = -INFINITY;
+            int64_t n = 0;
+            for (int64_t a = i * f; a < std::min(rows, (i + 1) * f); a++)
+                for (int64_t b = j * f; b < std::min(cols, (j + 1) * f); b++) {
+                    const double v = img[size_t(a * cols + b)];
+                    if (std::isnan(v)) continue;
+                    s += v, mx = std::max(mx, v), n++;
+                }
+            out[size_t(i * C + j)] = n == 0 ? NAN : mask ? mx : s / double(n);
+        }
+    img = std::move(out);
+    rows = R, cols = C;
+}
+}  // namespace
+
+GridResult make_grid(const GridRequest& q) {
+    GridResult r;
+    r.req = q;
+    struct Item {
+        GridPanelSpec p;
+        int64_t idx = 0, n0 = 0, n1 = 0;
+        std::vector<double> plane, img;     // plane: n0 x n1 (rows the first rest axis); img: the picture, y up
+        double lo = 0, hi = 1;
+        bool log = false, sym = false, finite = false, hires = false, whole = true;
+        std::string key;
+        std::array<double, 4> ext{0, 1, 0, 1};     // the panel's extent (Mpc; cells without a box)
+        std::array<int, 2> rest{0, 1};
+        int step = -1;                      // the nested zoom's step
+        std::string shown;
+        ex::Square region = ex::kZoomFull;
+        std::optional<ex::Cells> cells;
+    };
+    const auto& z = q.zoom;
+    const bool evaluate = z && z->kind != "view";
+    std::vector<std::optional<Item>> items;
+    std::vector<ex::Square> regions;        // (nested zoom) each step's region, in fractions of its box
+    for (size_t k = 0; k < q.panels.size(); k++) {
+        const auto& p = q.panels[k];
+        if (!p) {
+            if (z)                          // an empty step: the square it would show, for the steps after it
+                regions.push_back(k == 0     ? ex::kZoomFull
+                                  : evaluate ? z->regions.at(k)
+                                             : ex::zoom_region(regions.back(), z->rel.at(k).value_or(ex::kZoomDefault)).region);
+            items.emplace_back();
+            continue;
+        }
+        Item it;
+        it.p = *p;
+        const ex::OutputSet& o = *p->out;
+        const int axis = o.dim == 2 ? 2 : q.axis;
+        it.idx = grid_index(o, q.axis, q.position, q.rel);
+        it.rest = rest_of(axis, o.dim);
+        {
+            const auto lo = o.lo(), len = o.length();
+            for (int j = 0; j < 2; j++) {
+                const int a = it.rest[size_t(j)];
+                it.ext[size_t(2 * j)] = o.box ? lo[size_t(a)] : 0.0;
+                it.ext[size_t(2 * j + 1)] = it.ext[size_t(2 * j)] + (o.box ? len[size_t(a)] : double(o.n));
+            }
+        }
+        if (p->hires && o.dim == 3) {       // the map's hi-res slice stack, as the map shows it (smoothed in 2D, in Mpc)
+            try {
+                ex::HiresPlane h = ex::stack_plane(p->hires->data, p->hires->k, p->field, p->component, axis);
+                const ex::HiresGeom& g = h.geom;
+                const double c0 = (g.e0[1] - g.e0[0]) / double(std::max<int64_t>(1, h.plane.n0));
+                const double c1 = (g.e1[1] - g.e1[0]) / double(std::max<int64_t>(1, h.plane.n1));
+                if (q.smooth_mpc > 0 && c0 > 0 && c1 > 0) {
+                    const auto lo = o.lo(), len = o.length();
+                    auto whole = [&](int a, const std::array<double, 2>& e) {
+                        const double L = len[size_t(a)];
+                        return o.box && std::abs(e[0] - lo[size_t(a)]) < 1e-6 * L &&
+                               std::abs(e[1] - lo[size_t(a)] - L) < 1e-6 * L;
+                    };
+                    ex::smooth2_fft(h.plane, q.smooth_mpc / c0, q.smooth_mpc / c1,
+                                    o.wraps() && whole(g.rest[0], g.e0) && whole(g.rest[1], g.e1), ex::kSmoothFftAbove);
+                }
+                it.n0 = h.plane.n0, it.n1 = h.plane.n1;
+                it.plane = std::move(h.plane.v);
+                it.ext = {g.e0[0], g.e0[1], g.e1[0], g.e1[1]};
+                it.hires = true;
+                it.whole = false;
+            } catch (const std::exception&) {
+                it.hires = false;           // a slice not written, a stack gone: the grid's slice
+            }
+        }
+        if (!it.hires) {
+            const double cell = o.box ? o.length()[0] / double(o.n) : 1.0;
+            const double sigma = q.smooth_mpc > 0 ? q.smooth_mpc / cell : 0.0;
+            ex::Plane pl = ex::map_plane(o, p->field, axis, it.idx, p->component, q.gradient, sigma, q.smooth3d);
+            it.n0 = pl.n0, it.n1 = pl.n1;
+            it.plane = std::move(pl.v);
+        }
+        if (z) {                            // the square of the step before, in whole cells of this plane
+            it.step = int(k);
+            if (k == 0) {
+                it.region = ex::kZoomFull;
+                it.cells = ex::Cells{0, it.n0, 0, it.n1};
+                regions.push_back(it.region);
+            } else if (evaluate) {          // the square as dragged: evaluated, or sampled until it is
+                const ex::Square reg = z->regions.at(k);
+                if (p->evaluated) {
+                    const GridEvaluated& ev = *p->evaluated;
+                    it.plane = ev.plane;
+                    it.n0 = ev.n0, it.n1 = ev.n1;
+                    it.shown = ev.kind;
+                    it.ext = ev.ext;
+                    it.region = ev.region;
+                } else {
+                    const int res = std::min(z->res, 1024);
+                    it.plane = ex::sample_region(it.plane, it.n0, it.n1, reg, res);
+                    it.n0 = it.n1 = res;
+                    it.shown = p->zoom_wait ? "pending" : "magnified";
+                    it.region = reg;
+                }
+                it.whole = false;
+                regions.push_back(reg);
+            } else {
+                const auto st = ex::zoom_region(regions.back(), z->rel.at(k).value_or(ex::kZoomDefault),
+                                                std::array<int64_t, 2>{it.n0, it.n1});
+                it.region = st.region;
+                it.cells = st.cells;
+                const auto c = *st.cells;
+                std::vector<double> crop(size_t((c[1] - c[0]) * (c[3] - c[2])));
+                for (int64_t i = c[0]; i < c[1]; i++)
+                    for (int64_t j = c[2]; j < c[3]; j++)
+                        crop[size_t((i - c[0]) * (c[3] - c[2]) + (j - c[2]))] = it.plane[size_t(i * it.n1 + j)];
+                it.plane = std::move(crop);
+                it.n0 = c[1] - c[0], it.n1 = c[3] - c[2];
+                it.whole = false;
+                regions.push_back(st.region);
+            }
+            if (!p->evaluated || k == 0) {  // the square's own extent (its axes in a saved figure, its voids)
+                const auto e = it.ext;
+                const double w0 = e[1] - e[0], w1 = e[3] - e[2];
+                const auto& u = regions.back();
+                it.ext = {e[0] + u[0] * w0, e[0] + u[1] * w0, e[2] + u[2] * w1, e[2] + u[3] * w1};
+            }
+        }
+        it.img.resize(it.plane.size());
+        for (int64_t y = 0; y < it.n1; y++)
+            for (int64_t x = 0; x < it.n0; x++)
+                it.img[size_t(y * it.n0 + x)] = it.plane[size_t(x * it.n1 + (it.n1 - 1 - y))];
+        const bool web = p->cmap == ex::kWebCmap;
+        it.log = p->log && !web;
+        it.sym = o.diverging(p->field, p->component) && !it.log && !web;
+        if (web) {
+            it.lo = ex::kWebRange[0], it.hi = ex::kWebRange[1];
+        } else {
+            std::tie(it.lo, it.hi) = ex::value_range(it.img, it.log, q.clip, 100.0 - q.clip, it.sym, true);
+        }
+        for (double v : it.img) it.finite = it.finite || (std::isfinite(v) && (!it.log || v > 0));
+        it.key = quantity(*p, q.gradient);
+        items.push_back(std::move(it));
+    }
+    if (z) {                                // the steps into their cells: everything after works in reading order
+        std::vector<std::optional<Item>> placed(items.size());
+        for (size_t k = 0; k < items.size(); k++) placed[size_t(z->order.at(k))] = std::move(items[k]);
+        items = std::move(placed);
+    }
+    // choice 27: panels of one quantity share one range, made from all their values pooled and clipped once
+    if (q.shared || q.merged) {
+        std::map<std::string, std::vector<Item*>> groups;
+        for (auto& it : items)
+            if (it) groups[it->key].push_back(&*it);
+        for (auto& [k, its] : groups) {
+            if (its[0]->p.cmap == ex::kWebCmap) continue;
+            std::vector<double> pool;
+            for (Item* i : its)
+                if (i->finite || its.size() == 1) pool.insert(pool.end(), i->img.begin(), i->img.end());
+            if (pool.empty())
+                for (Item* i : its) pool.insert(pool.end(), i->img.begin(), i->img.end());
+            const auto [lo, hi] = ex::value_range(pool, its[0]->log, q.clip, 100.0 - q.clip, its[0]->sym, true);
+            for (Item* i : its) i->lo = lo, i->hi = hi;
+        }
+    }
+    // the tiles: every panel coloured, resampled to one tile size (nearest), thin white gaps unless merged (a nested
+    // zoom's: room for its lines)
+    int64_t big = 0;
+    for (const auto& it : items)
+        if (it) big = std::max({big, it->n0, it->n1});
+    // a small grid's tiles enlarged by a whole factor to at least 256 pixels (the gaps then stay thin on screen)
+    const int64_t up = q.enlarge && big > 0 && big < 256 ? (255 + big) / big : 1;
+    const int T = int(std::min<int64_t>(big * up, q.max_tile));
+    const int gap = ex::grid_gap(z.has_value(), q.merged, T);
+    const int W = q.cols * T + gap * (q.cols - 1), H = q.rows * T + gap * (q.rows - 1);
+    r.rgb.assign(size_t(W) * size_t(H) * 3, 255);
+    r.w = W, r.h = H, r.tile = T, r.gap = gap;
+    std::vector<std::optional<GridPanelSpec>> specs;
+    for (const auto& it : items) specs.push_back(it ? std::optional<GridPanelSpec>(it->p) : std::nullopt);
+    const Diff diff = differences(specs, q.gradient);
+    int64_t nodata = 0;
+    for (size_t k = 0; k < items.size(); k++) {
+        const int row = int(k) / q.cols, col = int(k) % q.cols;
+        const int y0 = row * (T + gap), x0 = col * (T + gap);
+        if (!items[k]) {
+            for (int y = 0; y < T; y++)
+                for (int x = 0; x < T; x++)
+                    for (int c = 0; c < 3; c++) r.rgb[(size_t(y0 + y) * size_t(W) + size_t(x0 + x)) * 3 + size_t(c)] = 238;
+            r.panels.emplace_back();
+            r.save.emplace_back();
+            continue;
+        }
+        Item& it = *items[k];
+        const ex::OutputSet& o = *it.p.out;
+        std::vector<double> src = it.img;
+        int64_t sh = it.n1, sw = it.n0;      // the picture's rows (y) and columns (x)
+        if (it.hires) shrink(src, sh, sw, T, it.p.field == "caustic");   // a 4096^2 plane on a 1024 tile: its block means
+        std::vector<double> sub(size_t(T) * size_t(T));
+        for (int y = 0; y < T; y++) {
+            const int64_t sy = int64_t(y) * sh / T;
+            for (int x = 0; x < T; x++) sub[size_t(y) * size_t(T) + size_t(x)] = src[size_t(sy * sw + int64_t(x) * sw / T)];
+        }
+        const auto c = ex::colorize(sub, it.p.cmap, it.log, q.clip, 100.0 - q.clip, it.sym,
+                                    std::pair<double, double>{it.lo, it.hi}, true);
+        nodata += c.nodata;
+        for (int y = 0; y < T; y++)
+            std::copy_n(c.rgb.begin() + std::ptrdiff_t(size_t(y) * size_t(T) * 3), size_t(T) * 3,
+                        r.rgb.begin() + std::ptrdiff_t((size_t(y0 + y) * size_t(W) + size_t(x0)) * 3));
+        std::string label = panel_label(it.p, diff, q.gradient);
+        std::string saved_label = label;
+        if (z) {                             // the step's number (its row in the table), its magnification
+            label = std::to_string(it.step + 1) + " · " + label;
+            if (it.step > 0) {
+                label += ex::zoom_label_tail(it.region, it.shown, true);
+                saved_label += ex::zoom_label_tail(it.region, it.shown, false);
+            }
+        }
+        r.labels.push_back({double(x0), double(y0), qs(label)});
+        GridPanelInfo info{it.p.out->root, it.p.field, it.p.component, it.idx, it.p.out->n, it.lo, it.hi, it.log};
+        info.hires = it.hires;
+        info.n0 = it.n0, info.n1 = it.n1;
+        info.step = it.step;
+        info.zoom_shown = it.shown;
+        if (z) info.region = it.region;
+        if (it.cells) info.cells = std::array<int64_t, 4>{(*it.cells)[0], (*it.cells)[1], (*it.cells)[2], (*it.cells)[3]};
+        // its voids (explore_grid.panel_overlay): over its tile, clipped to it
+        std::optional<ex::Overlay> mpc_voids;
+        if (it.p.voids && o.dim == 3) {
+            const int axis = q.axis;
+            const double pos = o.lo()[size_t(axis)] + (double(it.idx) + 0.5) * o.length()[size_t(axis)] / double(o.n);
+            const double half = 0.5 * o.length()[size_t(axis)] / double(o.n);
+            const auto& e = it.ext;
+            const ex::Overlay ov = ex::void_overlay(it.p.voids.get(), axis, pos, it.rest, {e[0], e[2]}, {e[1], e[3]},
+                                                    double(T), double(T), half, it.p.voids->periodic);
+            const QRectF clip(x0, y0, T, T);
+            for (const auto& c : ov.circles) r.voids.outlines.push_back({x0 + c.x, y0 + c.y, c.rx, c.ry, 0.0, false, clip});
+            for (const auto& c : ov.ellipses)
+                r.voids.outlines.push_back({x0 + c.x, y0 + c.y, c.rx, c.ry, c.angle, false, clip});
+            for (const auto& c : ov.dashed) r.voids.outlines.push_back({x0 + c.x, y0 + c.y, c.rx, c.ry, 0.0, true, clip});
+            for (const auto& m : ov.marks) r.voids.marks.push_back({x0 + m.x, y0 + m.y, m.own, clip});
+            info.voids = int(ov.circles.size() + ov.ellipses.size() + ov.dashed.size());
+            mpc_voids = ex::void_overlay(it.p.voids.get(), axis, pos, it.rest, {e[0], e[2]}, {e[1], e[3]}, e[1] - e[0],
+                                         e[3] - e[2], half, it.p.voids->periodic);
+        }
+        r.panels.push_back(info);
+        r.shown++;
+        {                                    // what Save figure draws of this panel
+            GridSavePanel sp;
+            sp.n0 = it.n0, sp.n1 = it.n1, sp.n = o.n;
+            sp.values.resize(it.plane.size());
+            for (int64_t iy = 0; iy < it.n1; iy++)
+                for (int64_t ix = 0; ix < it.n0; ix++)
+                    sp.values[size_t(iy * it.n0 + ix)] = it.plane[size_t(ix * it.n1 + iy)];
+            sp.lo = it.lo, sp.hi = it.hi, sp.log = it.log, sp.cmap = it.p.cmap, sp.dim = o.dim;
+            sp.names = {std::string(1, "xyz"[it.rest[0]]), std::string(1, "xyz"[it.rest[1]])};
+            sp.box = bool(o.box);
+            sp.ext = it.ext;
+            sp.corner = {it.ext[0], it.ext[2]};
+            sp.length = {it.ext[1] - it.ext[0], it.ext[3] - it.ext[2]};
+            const std::string fam = o.gradient_family(it.p.field, q.gradient);
+            const std::string flabel = o.field_label(it.p.field, fam), ctext = ex::component_suffix(it.p.component);
+            const std::string tw = when(o);
+            sp.title = flabel + ctext + "\n" + who(o) + (tw.empty() ? "" : " · " + tw) +
+                       (diff.by_prefix ? " · " + o.type_label() : "");
+            sp.label = saved_label;
+            sp.quantity = it.key;
+            sp.bar_label = ex::colourbar_label(flabel, it.p.field, it.p.component, it.log);
+            const std::string unit = ex::field_unit(it.p.field);
+            const bool comp = !(it.p.component == "value" || it.p.component.empty());
+            sp.bar_label_merged = std::string(it.log ? "log₁₀ " : "") + flabel + (comp ? "\n" + it.p.component : "") +
+                                  (unit.empty() ? "" : " [" + unit + "]");
+            sp.hubble = o.hubble();
+            sp.x0 = x0, sp.y0 = y0;
+            sp.contours_begin = r.contours.size();
+            sp.voids = std::move(mpc_voids);
+            sp.step = it.step;
+            sp.zoom_shown = it.shown;
+            sp.region = it.region;
+            r.save.push_back(std::move(sp));
+        }
+        if (q.contours) {                    // each panel's lines on its final range, scaled to its tile
+            ct::TraceOptions t;
+            t.target = T;
+            t.periodic = it.p.out->wraps() && it.whole;
+            t.diverging = it.sym;
+            t.min_px = 6.0;
+            if (auto m = ct::map_lines(it.plane, it.n0, it.n1, it.p.field, it.lo, it.hi, it.log, it.p.cmap, false,
+                                       q.detail, t)) {
+                const auto il = ct::image_lines(*m, double(T) / double(it.n0), double(T) / double(it.n1));
+                for (size_t lv = 0; lv < il.size(); lv++) {
+                    const auto& cc = m->colours[lv];
+                    ContourLayer L;
+                    L.colour = QColor::fromRgbF(float(cc[0]), float(cc[1]), float(cc[2]));
+                    L.width_pt = m->styles[lv].width;
+                    L.dashed = m->styles[lv].dashed;
+                    for (const auto& ln : il[lv]) {
+                        if (ln.pts.empty()) continue;
+                        L.path.moveTo(x0 + ln.pts[0][0], y0 + ln.pts[0][1]);
+                        for (size_t i = 1; i < ln.pts.size(); i++) L.path.lineTo(x0 + ln.pts[i][0], y0 + ln.pts[i][1]);
+                        if (ln.closed) L.path.closeSubpath();
+                    }
+                    r.contours.push_back(std::move(L));
+                    r.save.back()->levels.push_back(m->levels[lv]);
+                }
+                const double s0 = double(T) / double(it.n0), s1 = double(T) / double(it.n1);
+                for (const auto& l : m->labels) {
+                    const auto& cc = m->colours[l.level];
+                    r.save.back()->labels.push_back({x0 + (l.i + 0.5) * s0, y0 + (double(it.n1) - l.j - 0.5) * s1,
+                                                     l.angle, qs(l.text),
+                                                     QColor::fromRgbF(float(cc[0]), float(cc[1]), float(cc[2])),
+                                                     m->levels[l.level]});
+                }
+            }
+        }
+        r.save.back()->contours_end = r.contours.size();
+    }
+    if (z) {                                 // the squares and the lines to the panels that show them
+        std::vector<std::optional<ex::Square>> regs(items.size());
+        for (size_t k = 0; k < items.size(); k++)
+            if (items[k]) regs[k] = items[k]->region;
+        r.links = ex::grid_zoom_links(z->order, q.cols, T, gap, regs);
+        r.pairs = ex::zoom_pairs(z->order, q.cols, regs);
+    }
+    // the saved figure's title (explore_grid.grid_suptitle): merged or a nested zoom, what every panel shares and the
+    // slice; else the slice alone ('' for 2D panels)
+    {
+        int pdim = 3;
+        for (const auto& it : items)
+            if (it) {
+                pdim = it->p.out->dim;
+                break;
+            }
+        const std::string where = q.position_text.empty() ? "" : " (" + q.position_text + ")";
+        const std::string slice_text =
+            pdim == 3 ? fmt("slice normal to %c at %.0f%% of the box", "xyz"[q.axis], 100 * q.rel) + where : "";
+        if (!q.merged && !z) {
+            r.save_title = slice_text;
+        } else {
+            std::vector<std::string> head;
+            if (diff.quantities.size() == 1)
+                for (const auto& it : items)
+                    if (it) {
+                        const ex::OutputSet& o = *it->p.out;
+                        head.push_back(o.field_label(it->p.field, o.gradient_family(it->p.field, q.gradient)) +
+                                       ex::component_suffix(it->p.component));
+                        break;
+                    }
+            if (diff.sims.size() == 1) head.push_back(*diff.sims.begin());
+            if (!slice_text.empty()) head.push_back(slice_text);
+            for (const auto& h : head) r.save_title += (r.save_title.empty() ? "" : "   ·   ") + h;
+        }
+    }
+    // one quantity, one range: its colour bar under the picture, as the single map has
+    if (diff.quantities.size() == 1 && (q.shared || q.merged || diff.outs.size() == 1)) {
+        for (const auto& it : items)
+            if (it) {
+                const ex::OutputSet& o = *it->p.out;
+                r.bar = true;
+                r.bar_cmap = it->p.cmap;
+                r.bar_lo = it->lo, r.bar_hi = it->hi;
+                r.bar_log = it->log;
+                r.bar_label = ex::colourbar_label(o.field_label(it->p.field, o.gradient_family(it->p.field, q.gradient)),
+                                                  it->p.field, it->p.component, it->log);
+                r.bar_nodata = nodata;
+                break;
+            }
+    }
+    return r;
+}
+
+// ------------------------------------------------------------------------------------------------- the panel
+GridPanel::GridPanel(QVBoxLayout* v, QWidget* owner, std::function<GridContext()> context)
+    : QObject(owner), context_(std::move(context)) {
+    auto* note = new QLabel(QString::fromUtf8(
+        "Several maps as one figure: a field at several redshifts, or several fields of one snapshot. Every panel "
+        "shows the slice through this map's place in the box (the cell of its own grid that holds it), with its range "
+        "clip and smoothing; panels of one field share a colour range."));
+    note->setWordWrap(true);
+    note->setStyleSheet("color: gray");
+    v->addWidget(note);
+    auto* lrow = new QHBoxLayout;
+    lrow->addWidget(new QLabel("Layout"));
+    layout_ = new QComboBox;
+    for (const auto& [r, c] : kLayouts) layout_->addItem(qs(fmt("%d × %d", r, c)), qs(fmt("%dx%d", r, c)));
+    layout_->setToolTip("Rows × columns of the figure");
+    lrow->addWidget(layout_);
+    lrow->addWidget(new QLabel(QString::fromUtf8("rows × columns")));
+    lrow->addStretch(1);
+    v->addLayout(lrow);
+    table_ = new QTableWidget(0, 5);
+    QStringList heads;
+    for (const char* h : kCols) heads << h;
+    table_->setHorizontalHeaderLabels(heads);
+    table_->verticalHeader()->setVisible(false);
+    table_->verticalHeader()->setDefaultSectionSize(26);
+    table_->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    table_->horizontalHeader()->setSectionResizeMode(C_CMP, QHeaderView::ResizeToContents);
+    table_->setSelectionMode(QAbstractItemView::NoSelection);
+    table_->setMaximumHeight(9 * 26 + 30);
+    table_->setToolTip("One row per panel, in reading order: the simulation, its snapshot by redshift, which of that "
+                       "snapshot's outputs (DTFE, PS-DTFE, another prefix), the field and the component. A row "
+                       "without a simulation leaves that panel blank. A row keeps its output type across redshifts "
+                       "when the snapshot has it.");
+    v->addWidget(table_);
+    auto* frow = new QHBoxLayout;
+    fill_z_ = new QPushButton("This field across redshifts");
+    fill_z_->setToolTip("Fill the panels with the map's field at this simulation's snapshots: the latest ones that "
+                        "have it, oldest first");
+    fill_f_ = new QPushButton("This snapshot across fields");
+    fill_f_->setToolTip("Fill the panels with this output's fields, starting at the map's field");
+    fill_t_ = new QPushButton("This snapshot across outputs");
+    fill_t_->setToolTip("Fill the panels with the map's field from every output of this snapshot: the standard DTFE "
+                        "and the phase-space runs side by side");
+    for (auto* b : {fill_z_, fill_f_, fill_t_}) frow->addWidget(b);
+    frow->addStretch(1);
+    v->addLayout(frow);
+    auto* brow = new QHBoxLayout;
+    toggle_ = new QPushButton("Show the grid");
+    toggle_->setCheckable(true);
+    toggle_->setToolTip("Compose the panels and show the figure in place of the map (another output or field on the "
+                        "map brings the map back; the slice, the colours and the smoothing apply to every panel)");
+    brow->addWidget(toggle_);
+    save_ = new QPushButton("Save figure…");
+    save_->setToolTip("Write the composed figure as the Save options say (Options… to change)");
+    connect(save_, &QPushButton::clicked, this, [this] {
+        if (on_save) on_save();
+    });
+    brow->addWidget(save_);
+    options_ = new QPushButton("Options…");
+    options_->setToolTip("The Save options (the same as the map's): title, panel titles, axes, colour bars, margins, "
+                         "dpi, width, full resolution, format");
+    connect(options_, &QPushButton::clicked, this, [this] {
+        if (on_options) on_options();
+    });
+    brow->addWidget(options_);
+    shared_ = new QCheckBox("one colour range per field");
+    shared_->setChecked(true);
+    shared_->setToolTip("Panels showing the same field share vmin/vmax: all their values pooled and clipped once, so "
+                        "the colours compare; unticked, every panel is stretched on its own");
+    brow->addWidget(shared_);
+    merge_ = new QCheckBox("merge the axes: one colour bar");
+    merge_->setToolTip(kMergeTip);
+    brow->addWidget(merge_);
+    brow->addStretch(1);
+    v->addLayout(brow);
+    build_zoom(v);
+    state_ = new QLabel;
+    state_->setWordWrap(true);
+    state_->setStyleSheet("color: gray");
+    v->addWidget(state_);
+
+    connect(layout_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
+        sync_rows();
+        const GridContext c = context_();
+        if (zoom_on() && c.current) {            // the nested zoom's new steps: the map too
+            const auto [rows, cols] = dims();
+            const bool hold = hold_;
+            hold_ = true;
+            for (int i = 0; i < rows * cols; i++)
+                if (!row(i)) set_row(i, c.current, c.field, c.component);
+            hold_ = hold;
+            update_merge();
+        }
+        zoom_header();
+        if (shown_) show(true);
+    });
+    connect(fill_z_, &QPushButton::clicked, this, [this] { fill("redshifts"); });
+    connect(fill_f_, &QPushButton::clicked, this, [this] { fill("fields"); });
+    connect(fill_t_, &QPushButton::clicked, this, [this] { fill("types"); });
+    connect(toggle_, &QPushButton::toggled, this, [this](bool on) { show(on); });
+    connect(shared_, &QCheckBox::toggled, this, [this] {
+        if (shown_) show(true);
+    });
+    connect(merge_, &QCheckBox::toggled, this, [this] {
+        update_merge();
+        if (shown_) show(true);
+    });
+    thread_ = std::thread([this] { loop(); });
+}
+
+GridPanel::~GridPanel() {
+    if (gz_exact_ && gz_thread_.joinable()) {    // a square's exact run going: ended, not waited for
+        gz_exact_->cancel = true;
+        gz_exact_->kill();
+    }
+    if (gz_point_cancel_) *gz_point_cancel_ = true;
+    gz_join();
+    {
+        std::lock_guard<std::mutex> l(m_);
+        stop_ = true;
+    }
+    cv_.notify_all();
+    thread_.join();
+}
+
+QWidget* GridPanel::widget(const std::string& name) const {
+    const std::map<std::string, QWidget*> w{{"grid_layout", layout_}, {"grid_toggle", toggle_},
+                                            {"grid_shared", shared_}, {"grid_merge", merge_},
+                                            {"grid_fill_z", fill_z_}, {"grid_fill_f", fill_f_},
+                                            {"grid_fill_t", fill_t_},   {"grid_save", save_},
+                                            {"grid_options", options_}, {"grid_zoom", zoom_tick_},
+                                            {"grid_zoom_reset", zoom_reset_}, {"grid_zoom_kind", zoom_kind_},
+                                            {"grid_zoom_res", zoom_res_}, {"grid_zoom_run", zoom_run_},
+                                            {"grid_zoom_cancel", zoom_cancel_}};
+    auto it = w.find(name);
+    return it == w.end() ? nullptr : it->second;
+}
+
+QComboBox* GridPanel::cell(int row, int col) const {
+    return row < table_->rowCount() ? qobject_cast<QComboBox*>(table_->cellWidget(row, col)) : nullptr;
+}
+
+std::pair<int, int> GridPanel::dims() const {
+    const QString d = layout_->currentData().toString();
+    const auto parts = d.split('x');
+    return {parts.value(0).toInt(), parts.value(1).toInt()};
+}
+
+std::shared_ptr<const ex::OutputSet> GridPanel::by_root(const std::string& root) const {
+    for (const auto& o : outputs_)
+        if (o->root == root) return o;
+    return nullptr;
+}
+
+// ---- the table
+void GridPanel::make_row(int i) {
+    table_->insertRow(i);
+    for (int c = 0; c < 5; c++) {
+        auto* w = new QComboBox;
+        w->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        w->setMinimumContentsLength(c < C_FLD ? 6 : 8);
+        table_->setCellWidget(i, c, w);
+    }
+    connect(cell(i, C_SIM), qOverload<int>(&QComboBox::currentIndexChanged), this, [this, i] { row_snaps(i); });
+    connect(cell(i, C_SNAP), qOverload<int>(&QComboBox::currentIndexChanged), this, [this, i] { row_types(i); });
+    connect(cell(i, C_TYPE), qOverload<int>(&QComboBox::currentIndexChanged), this, [this, i] {
+        if (auto o = by_root(ss(cell(i, C_TYPE)->currentData().toString())))
+            type_pref_[i] = {o->prefix, o->estimator_label(), o->root};
+        row_fields(i, true);
+    });
+    connect(cell(i, C_FLD), qOverload<int>(&QComboBox::currentIndexChanged), this, [this, i] { row_components(i, false); });
+    connect(cell(i, C_CMP), qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { row_edited(); });
+}
+
+void GridPanel::sync_rows() {
+    const GridContext c = context_();
+    outputs_ = c.outputs;
+    const auto [rows, cols] = dims();
+    const int want = rows * cols;
+    while (table_->rowCount() < want) make_row(table_->rowCount());
+    const bool hold = hold_;
+    hold_ = true;
+    for (int i = 0; i < table_->rowCount(); i++) {
+        table_->setRowHidden(i, i >= want);
+        row_sims(i, ss(cell(i, C_TYPE)->currentData().toString()));
+    }
+    hold_ = hold;
+    update_merge();
+}
+
+void GridPanel::row_sims(int i, const std::string& keep_root) {
+    QComboBox* sim = cell(i, C_SIM);
+    std::string keep = ss(sim->currentData().toString());
+    if (auto kept = by_root(keep_root)) keep = group_of(*kept);
+    std::vector<std::string> sims;
+    std::set<std::string> groups;
+    for (const auto& o : outputs_) {
+        if (o->sim.empty()) groups.insert(group_of(*o));
+        else if (std::find(sims.begin(), sims.end(), o->sim) == sims.end()) sims.push_back(o->sim);
+    }
+    std::sort(sims.begin(), sims.end(), ex::sim_less);
+    {
+        const QSignalBlocker bl(sim);
+        sim->clear();
+        sim->addItem(QString::fromUtf8("—"), "");
+        for (const auto& s : sims) sim->addItem(qs(s), qs(s));
+        for (const char* g : {ex::kGroupCustom, ex::kGroupOpened})
+            if (groups.count(g)) sim->addItem(g, g);
+        const int j = keep.empty() ? 0 : sim->findData(qs(keep));
+        sim->setCurrentIndex(j >= 0 ? j : 0);
+    }
+    row_snaps(i, keep_root);
+}
+
+void GridPanel::row_snaps(int i, const std::string& keep_root) {
+    QComboBox *sim = cell(i, C_SIM), *snap = cell(i, C_SNAP);
+    const std::string grp = ss(sim->currentData().toString());
+    auto kept = by_root(keep_root);
+    const std::string want = kept ? snap_key(*kept) : ss(snap->currentData().toString());
+    std::map<std::string, std::shared_ptr<const ex::OutputSet>> first;
+    for (const auto& o : outputs_)
+        if (!grp.empty() && group_of(*o) == grp) first.emplace(snap_key(*o), o);
+    {
+        const QSignalBlocker bl(snap);
+        snap->clear();
+        std::map<std::string, int> names;
+        for (const auto& [k, o] : first) names[base(o->dir)]++;
+        for (const auto& [k, o] : first) {
+            std::string text;
+            if (by_run(grp)) {
+                text = names[base(o->dir)] > 1 ? o->dir : base(o->dir);
+            } else {
+                text = (o->redshift ? fmt("z = %.2f ", *o->redshift) : std::string()) +
+                       (o->snap ? fmt("(%03lld)", (long long)*o->snap) : "(" + base(o->dir) + ")");
+            }
+            snap->addItem(qs(text), qs(k));
+            snap->setItemData(snap->count() - 1, qs(o->dir), Qt::ToolTipRole);
+        }
+        int j = want.empty() ? -1 : snap->findData(qs(want));
+        if (j < 0) j = snap->count() - 1;      // the default: the newest snapshot (today)
+        snap->setCurrentIndex(j);
+        snap->setEnabled(snap->count() > 0);
+    }
+    row_types(i, keep_root);
+}
+
+void GridPanel::row_types(int i, const std::string& keep_root) {
+    QComboBox *sim = cell(i, C_SIM), *snap = cell(i, C_SNAP), *typ = cell(i, C_TYPE);
+    const std::string grp = ss(sim->currentData().toString()), key = ss(snap->currentData().toString());
+    std::array<std::string, 3> prev{"", "", ss(typ->currentData().toString())};
+    if (auto it = type_pref_.find(i); it != type_pref_.end()) prev = it->second;
+    std::vector<std::shared_ptr<const ex::OutputSet>> outs;
+    for (const auto& o : outputs_)
+        if (!grp.empty() && !key.empty() && group_of(*o) == grp && snap_key(*o) == key) outs.push_back(o);
+    const std::string pref = context_().pref_prefix;
+    std::stable_sort(outs.begin(), outs.end(),
+                     [&](const auto& a, const auto& b) { return type_order(*a, pref) < type_order(*b, pref); });
+    std::vector<std::string> labels;
+    std::map<std::string, int> dup;
+    for (const auto& o : outs) dup[o->type_label()]++;
+    for (const auto& o : outs)
+        labels.push_back(dup[o->type_label()] > 1 ? o->type_label() + " (" + base(o->dir) + ")" : o->type_label());
+    {
+        const QSignalBlocker bl(typ);
+        typ->clear();
+        for (size_t k = 0; k < outs.size(); k++) {
+            typ->addItem(qs(labels[k]), qs(outs[k]->root));
+            typ->setItemData(typ->count() - 1, qs(outs[k]->root + ".*"), Qt::ToolTipRole);
+        }
+        int j = keep_root.empty() ? -1 : typ->findData(qs(keep_root));
+        if (j < 0 && !prev[2].empty()) j = typ->findData(qs(prev[2]));
+        auto find = [&](auto pred) {
+            for (size_t k = 0; k < outs.size(); k++)
+                if (pred(*outs[k])) return int(k);
+            return -1;
+        };
+        if (j < 0 && !prev[0].empty() && !prev[1].empty())
+            j = find([&](const ex::OutputSet& o) { return o.prefix == prev[0] && o.estimator_label() == prev[1]; });
+        if (j < 0 && !prev[1].empty()) j = find([&](const ex::OutputSet& o) { return o.estimator_label() == prev[1]; });
+        if (j < 0 && !prev[0].empty()) j = find([&](const ex::OutputSet& o) { return o.prefix == prev[0]; });
+        if (j < 0 && !outs.empty()) {           // explore._preferred_prefix
+            j = find([&](const ex::OutputSet& o) { return o.prefix == pref; });
+            if (j < 0) j = find([&](const ex::OutputSet& o) { return o.prefix == "ps_output"; });
+            if (j < 0) j = find([&](const ex::OutputSet& o) { return o.prefix.rfind("ps", 0) == 0; });
+            if (j < 0) j = 0;
+        }
+        typ->setCurrentIndex(j);
+        typ->setEnabled(typ->count() > 1);
+    }
+    row_fields(i, true);
+}
+
+void GridPanel::row_fields(int i, bool keep_field) {
+    QComboBox* fld = cell(i, C_FLD);
+    auto o = by_root(ss(cell(i, C_TYPE)->currentData().toString()));
+    const QString keep = keep_field ? fld->currentData().toString() : QString();
+    {
+        const QSignalBlocker bl(fld);
+        fld->clear();
+        if (o)
+            for (const auto& name : o->field_names()) fld->addItem(qs(o->field_label(name)), qs(name));
+        const int j = keep.isEmpty() ? -1 : fld->findData(keep);
+        fld->setCurrentIndex(j >= 0 ? j : 0);
+        fld->setEnabled(o != nullptr);
+    }
+    row_components(i, keep_field);
+}
+
+void GridPanel::row_components(int i, bool keep_component) {
+    QComboBox* cmp = cell(i, C_CMP);
+    auto o = by_root(ss(cell(i, C_TYPE)->currentData().toString()));
+    const std::string name = ss(cell(i, C_FLD)->currentData().toString());
+    const QString keep = keep_component ? cmp->currentText() : QString();
+    {
+        const QSignalBlocker bl(cmp);
+        cmp->clear();
+        if (o && !name.empty())
+            for (const auto& c : ex::components(name, o->ncomp(name), o->dim)) cmp->addItem(qs(c));
+        if (!keep.isEmpty() && cmp->findText(keep) >= 0) cmp->setCurrentText(keep);
+        cmp->setEnabled(cmp->count() > 1);
+    }
+    for (int c = 0; c < 5; c++) {
+        QComboBox* w = cell(i, c);
+        QString tip = w->currentText();
+        if (c == C_TYPE && !w->currentData().toString().isEmpty()) tip += "\n" + w->currentData().toString() + ".*";
+        w->setToolTip(tip);
+    }
+    row_edited();
+}
+
+void GridPanel::row_edited() {
+    if (hold_) return;
+    update_merge();
+    if (shown_) show(true);
+}
+
+std::optional<GridPanelSpec> GridPanel::row(int i) const {
+    auto o = by_root(ss(cell(i, C_TYPE)->currentData().toString()));
+    const std::string f = ss(cell(i, C_FLD)->currentData().toString());
+    if (!o || f.empty()) return std::nullopt;
+    GridPanelSpec p;
+    p.out = o;
+    p.field = f;
+    p.component = cell(i, C_CMP)->currentText().isEmpty() ? "value" : ss(cell(i, C_CMP)->currentText());
+    return p;
+}
+
+void GridPanel::set_row(int i, std::shared_ptr<const ex::OutputSet> o, const std::string& field,
+                        const std::string& component) {
+    const bool hold = hold_;
+    hold_ = true;
+    if (o) type_pref_[i] = {o->prefix, o->estimator_label(), o->root};
+    else type_pref_.erase(i);
+    {
+        QComboBox* sim = cell(i, C_SIM);
+        const QSignalBlocker bl(sim);
+        const int j = o ? sim->findData(qs(group_of(*o))) : 0;
+        sim->setCurrentIndex(j >= 0 ? j : 0);
+    }
+    row_snaps(i, o ? o->root : "");
+    QComboBox *fld = cell(i, C_FLD), *cmp = cell(i, C_CMP);
+    if (!field.empty() && fld->findData(qs(field)) >= 0) {
+        {
+            const QSignalBlocker bl(fld);
+            fld->setCurrentIndex(fld->findData(qs(field)));
+        }
+        row_components(i, false);
+    }
+    if (!component.empty() && cmp->findText(qs(component)) >= 0) {
+        const QSignalBlocker bl(cmp);
+        cmp->setCurrentText(qs(component));
+    }
+    hold_ = hold;
+}
+
+void GridPanel::fill(const std::string& mode) {
+    const GridContext c = context_();
+    const auto& o = c.current;
+    if (!o || c.field.empty()) return;
+    outputs_ = c.outputs;
+    const auto [rows, cols] = dims();
+    const size_t n = size_t(rows * cols);
+    struct Plan {
+        std::shared_ptr<const ex::OutputSet> o;
+        std::string field, component;
+    };
+    std::vector<Plan> plan;
+    auto has = [](const ex::OutputSet& x, const std::string& f) {
+        const auto names = x.field_names();
+        return std::find(names.begin(), names.end(), f) != names.end();
+    };
+    if (mode == "redshifts") {
+        std::vector<std::shared_ptr<const ex::OutputSet>> sims, same;
+        for (const auto& x : outputs_)
+            if (group_of(*x) == group_of(*o) && has(*x, c.field)) sims.push_back(x);
+        for (const auto& x : sims)
+            if ((o->sim.empty() ? x->dir == o->dir : x->prefix == o->prefix) &&
+                x->estimator_label() == o->estimator_label())
+                same.push_back(x);
+        if (same.size() > 1) sims = same;
+        std::stable_sort(sims.begin(), sims.end(), [](const auto& a, const auto& b) {
+            const int64_t ka = a->sim.empty() ? 0 : a->snap.value_or(-1), kb = b->sim.empty() ? 0 : b->snap.value_or(-1);
+            return std::tie(ka, a->root) < std::tie(kb, b->root);
+        });
+        const size_t from = sims.size() > n ? sims.size() - n : 0;
+        for (size_t k = from; k < sims.size(); k++) plan.push_back({sims[k], c.field, c.component});
+    } else if (mode == "fields") {
+        auto fields = o->field_names();
+        auto it = std::find(fields.begin(), fields.end(), c.field);
+        if (it != fields.end()) std::rotate(fields.begin(), it, fields.end());
+        for (size_t k = 0; k < std::min(n, fields.size()); k++) plan.push_back({o, fields[k], ""});
+    } else if (mode == "types") {
+        std::vector<std::shared_ptr<const ex::OutputSet>> outs;
+        for (const auto& x : outputs_)
+            if (group_of(*x) == group_of(*o) && snap_key(*x) == snap_key(*o) && has(*x, c.field)) outs.push_back(x);
+        auto order = [&](const auto& a, const auto& b) {
+            return type_order(*a, c.pref_prefix) < type_order(*b, c.pref_prefix);
+        };
+        std::stable_sort(outs.begin(), outs.end(), order);
+        std::vector<std::shared_ptr<const ex::OutputSet>> pick;
+        for (const auto& x : outs)
+            if (x->root == o->root) pick.push_back(x);
+        for (const auto& x : outs)
+            if (x->estimator_label() != o->estimator_label()) {
+                pick.push_back(x);
+                break;
+            }
+        for (const auto& x : outs)
+            if (std::find(pick.begin(), pick.end(), x) == pick.end()) pick.push_back(x);
+        if (pick.size() > n) pick.resize(n);
+        std::stable_sort(pick.begin(), pick.end(), order);
+        for (const auto& x : pick) plan.push_back({x, c.field, c.component});
+    } else {
+        for (size_t k = 0; k < n; k++) plan.push_back({o, c.field, c.component});
+    }
+    const bool hold = hold_;
+    hold_ = true;
+    for (size_t i = 0; i < n; i++) {
+        if (i < plan.size()) set_row(int(i), plan[i].o, plan[i].field, plan[i].component);
+        else set_row(int(i), nullptr);
+    }
+    hold_ = hold;
+    update_merge();
+    if (shown_) show(true);
+}
+
+bool GridPanel::merge_applicable() const {
+    const int axis = context_().axis;
+    std::set<std::vector<double>> boxes;
+    const auto [rows, cols] = dims();
+    for (int i = 0; i < rows * cols; i++) {
+        auto p = row(i);
+        if (!p) continue;
+        const ex::OutputSet& o = *p->out;
+        std::array<int, 2> rest{0, 1};
+        if (o.dim == 3)
+            for (int a = 0, k = 0; a < 3; a++)
+                if (a != axis) rest[size_t(k++)] = a;
+        const auto lo = o.lo(), len = o.length();
+        std::vector<double> b{double(o.dim)};
+        for (int r : rest) b.push_back(std::round(lo[size_t(r)] * 1e6) / 1e6);
+        for (int r : rest) b.push_back(std::round(len[size_t(r)] * 1e6) / 1e6);
+        boxes.insert(b);
+    }
+    return boxes.size() == 1;
+}
+
+void GridPanel::update_merge() {
+    // not with the nested zoom: its panels show different squares, apart for the lines
+    const bool zoom = zoom_on();
+    const bool ok = merge_applicable() && !zoom;
+    merge_->setEnabled(ok);
+    merge_->setToolTip(ok     ? QString(kMergeTip)
+                       : zoom ? QString("Greyed out: the nested zoom's panels show different parts of the box, apart "
+                                        "for its lines. ") + kMergeTip
+                              : QString("Greyed out: the panels come from boxes of different sizes. ") + kMergeTip);
+    const bool merged = ok && merge_->isChecked();
+    shared_->setEnabled(!merged);
+    const QSignalBlocker bl(shared_);
+    if (merged && !shared_user_) {             // forced on while merged; the user's own choice comes back after
+        shared_user_ = shared_->isChecked();
+        shared_->setChecked(true);
+    } else if (!merged && shared_user_) {
+        shared_->setChecked(*shared_user_);
+        shared_user_.reset();
+    }
+}
+
+// ---- showing it
+std::optional<GridRequest> GridPanel::request() const {
+    const GridContext c = context_();
+    if (!c.current) return std::nullopt;
+    GridRequest q;
+    const auto [rows, cols] = dims();
+    bool any = false;
+    for (int i = 0; i < rows * cols; i++) {
+        auto p = row(i);
+        if (p) {
+            const bool same = p->field == c.field && p->out->field_key(p->field) == c.current->field_key(c.field);
+            if (same) {
+                p->cmap = c.cmap;
+                p->log = c.log;
+            } else {
+                const auto comps = ex::components(p->field, p->out->ncomp(p->field), p->out->dim);
+                p->cmap = p->out->diverging(p->field, comps.empty() ? "" : comps[0]) ? "RdBu_r"
+                          : ex::is_web_field(p->field)                              ? ex::kWebCmap
+                          : p->field == "density" || p->field == "dispersion"      ? "magma"
+                                                                                    : "viridis";
+                p->log = p->out->log_default(p->field);
+            }
+            // a panel of the map's own output shows the map's slice stack at its cell, for a field the stack holds
+            // (explore_grid._grid_hires); any other panel the grid's slice
+            if (!c.stack.empty() && c.current->dim == 3 && p->out->root == c.current->root) {
+                try {
+                    const auto st = ex::open_stack(c.stack);
+                    const std::string held = ex::stack_field_of(p->field);
+                    if (!held.empty() && st->has(held)) p->hires = GridHires{c.stack, c.stack_k};
+                } catch (const std::exception&) {
+                }
+            }
+            if (panel_voids) p->voids = panel_voids(p->out);
+            any = true;
+        }
+        q.panels.push_back(p);
+    }
+    if (!any) return std::nullopt;
+    q.rows = rows, q.cols = cols;
+    q.axis = c.axis;
+    const ex::OutputSet& cur = *c.current;
+    // (a stack shown: 'index' is the grid's cell holding the stack's plane, 'at' the plane's own place)
+    q.rel = cur.n <= 1 || cur.dim == 2 ? 0.5 : double(c.index) / double(cur.n - 1);
+    q.position = cur.dim == 3 ? cur.lo()[size_t(c.axis)] + (double(c.index) + 0.5) * cur.length()[size_t(c.axis)] /
+                                                               double(cur.n)
+                              : 0.0;
+    if (!c.stack.empty() && cur.dim == 3) q.at = c.stack_pos;
+    q.clip = c.clip;
+    q.smooth_mpc = c.smooth_mpc;
+    q.gradient = c.gradient;
+    // in 3D only when every panel of the map's field can be (else all in 2D: one colour range, one smoothing)
+    q.smooth3d = c.smooth3d;
+    if (q.smooth3d)
+        for (const auto& p : q.panels)
+            if (p && p->field == c.field && !ex::smooth3d_why(*p->out, p->field, c.gradient).empty()) q.smooth3d = false;
+    q.shared = shared_->isChecked();
+    q.zoom = zoom_request(rows, cols, q.axis);
+    q.merged = merge_->isChecked() && merge_->isEnabled() && !q.zoom;
+    q.contours = c.contours;
+    q.detail = c.detail;
+    q.position_text = c.position;
+    return q;
+}
+
+void GridPanel::show(bool on) {
+    if (hold_) return;
+    if (!on) {
+        if (shown_) leave();
+        return;
+    }
+    const GridContext c = context_();
+    if (!c.current) {
+        const QSignalBlocker bl(toggle_);
+        toggle_->setChecked(false);
+        return;
+    }
+    outputs_ = c.outputs;
+    if (!shown_) {
+        bool any = false;
+        const auto [rows, cols] = dims();
+        for (int i = 0; i < rows * cols && !any; i++) any = row(i).has_value();
+        if (!any) {
+            fill("map");             // turned on with nothing chosen: the map in every panel
+        }
+    }
+    if (zoom_on()) {                             // another slice axis is another plane: its squares start over
+        const auto [rows, cols] = dims();
+        zoom_rels(rows * cols, c.axis);
+    }
+    auto q = request();
+    if (!q) {
+        state_->setText(QString::fromUtf8(
+            "⚠ no panel has an output (use a Fill button, or choose outputs in the table)"));
+        if (shown_) {
+            leave();
+        } else {
+            const QSignalBlocker bl(toggle_);
+            toggle_->setChecked(false);
+        }
+        return;
+    }
+    if (!shown_) {
+        shown_ = true;
+        const QSignalBlocker bl(toggle_);
+        toggle_->setChecked(true);
+        toggle_->setText("Back to the map");
+    }
+    const bool evaluate = q->zoom && q->zoom->kind != "view";
+    if (evaluate) gz_attach(*q);                 // the squares' evaluations kept, or their jobs
+    const size_t skipped = gz_skip_.size();
+    gz_schedule(*q);                            // the nested zoom's squares to evaluate (point values, exact runs)
+    if (evaluate && gz_skip_.size() != skipped) {   // one could not start (no snapshot, declined): said, not 'evaluating'
+        gz_attach(*q);
+        gz_schedule(*q);
+    }
+    submit(*q);
+}
+
+void GridPanel::refresh() {
+    if (shown_) show(true);
+}
+
+void GridPanel::leave() {
+    shown_ = false;
+    gz_queue_.clear();                           // (a square's run going ends in memory: the grid shows it again)
+    gz_update_state();
+    {
+        const QSignalBlocker bl(toggle_);
+        toggle_->setChecked(false);
+        toggle_->setText("Show the grid");
+    }
+    serial_++;                                   // a picture in flight is not shown
+    if (on_leave) on_leave();
+}
+
+void GridPanel::submit(GridRequest q) {
+    q.serial = ++serial_;
+    {
+        std::lock_guard<std::mutex> l(m_);
+        pending_ = std::move(q);
+    }
+    busy_ = true;
+    cv_.notify_all();
+}
+
+void GridPanel::loop() {
+    for (;;) {
+        GridRequest q;
+        {
+            std::unique_lock<std::mutex> l(m_);
+            cv_.wait(l, [this] { return stop_ || pending_; });
+            if (stop_) return;
+            q = std::move(*pending_);
+            pending_.reset();
+        }
+        auto r = std::make_shared<GridResult>();
+        try {
+            *r = make_grid(q);
+        } catch (const std::exception& e) {
+            r->req = q;
+            r->error = e.what();
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [this, r] {
+                bool more;
+                {
+                    std::lock_guard<std::mutex> l(m_);
+                    more = pending_.has_value();
+                }
+                if (r->req.serial != serial_) {          // a newer one follows (or the grid was left)
+                    busy_ = more;
+                    return;
+                }
+                busy_ = more;
+                if (!shown_) return;
+                if (!r->error.empty()) {
+                    state_->setText(qs("⚠ could not compose the grid: " + r->error));
+                    leave();
+                    return;
+                }
+                last_ = r;
+                const int n = r->shown;
+                int hires = 0;
+                std::string hi_text;
+                for (const auto& p : r->panels)
+                    if (p && p->hires) hires++;
+                if (hires) {
+                    for (const auto& p : r->req.panels)
+                        if (p && p->hires) {
+                            try {
+                                const auto st = ex::open_stack(p->hires->data);
+                                const std::string what =
+                                    fmt("%lld×%lld ", (long long)st->nu, (long long)st->nv) + ex::stack_kind(*st);
+                                hi_text = hires < n ? fmt("; %d on the hi-res slice (", hires) + what + ")"
+                                                    : "; on the hi-res slice (" + what + ")";
+                            } catch (const std::exception&) {
+                            }
+                            break;
+                        }
+                }
+                state_->setText(qs(fmt("%d panel%s", n, n == 1 ? "" : "s") +
+                                   (r->req.position_text.empty() ? "" : " at " + r->req.position_text) + hi_text +
+                                   (r->req.zoom ? "; drag a square on a panel and the next one shows it" : "") +
+                                   "; ← → step the slice for every panel, the slider and the colours apply too"));
+                if (on_result) on_result(r);
+            },
+            Qt::QueuedConnection);
+    }
+}
+
+json::object GridPanel::dump() const {
+    json::object d;
+    d["shown"] = shown_;
+    d["busy"] = busy_;
+    d["layout"] = ss(layout_->currentData().toString());
+    d["state"] = ss(state_->text());
+    d["shared"] = shared_->isChecked();
+    d["merge"] = merge_->isChecked();
+    d["merge_enabled"] = merge_->isEnabled();
+    d["zoom"] = zoom_on();
+    d["zoom_kind"] = ss(zoom_kind_->currentData().toString());
+    d["zoom_rel"] = [&] {
+        json::object o;
+        for (const auto& [k, v] : zoom_rel_) o[std::to_string(k)] = json::array{v[0], v[1], v[2], v[3]};
+        return o;
+    }();
+    d["zoom_queue"] = int64_t(gz_queue_.size());
+    d["zoom_running"] = gz_running_ ? json::value(gz_running_->job.step) : json::value(nullptr);
+    d["zoom_kept"] = int64_t(gz_store_.size());
+    d["zoom_text"] = gz_text_;
+    d["zoom_time"] = ss(zoom_time_->text());
+    json::array rows;
+    const auto [nr, nc] = dims();
+    for (int i = 0; i < nr * nc && i < table_->rowCount(); i++) {
+        json::array r;
+        for (int c = 0; c < 5; c++) r.push_back(json::value(ss(cell(i, c)->currentText())));
+        r.push_back(json::value(ss(cell(i, C_TYPE)->currentData().toString())));
+        rows.push_back(r);
+    }
+    d["rows"] = rows;
+    json::array sims;                             // the first row's Simulation menu
+    if (table_->rowCount() > 0)
+        for (int k = 0; k < cell(0, C_SIM)->count(); k++) sims.emplace_back(ss(cell(0, C_SIM)->itemText(k)));
+    d["sims"] = sims;
+    if (last_ && shown_) {
+        const GridResult& r = *last_;
+        json::array panels;
+        for (const auto& p : r.panels) {
+            if (!p) {
+                panels.push_back(nullptr);
+                continue;
+            }
+            json::object o{{"root", p->root},   {"field", p->field}, {"component", p->component},
+                           {"index", p->index}, {"n", p->n},         {"lo", p->lo},
+                           {"hi", p->hi},       {"log", p->log},     {"hires", p->hires},
+                           {"n0", p->n0},       {"n1", p->n1},       {"voids", p->voids},
+                           {"step", p->step},   {"zoom_shown", p->zoom_shown}};
+            if (p->region) o["region"] = json::array{(*p->region)[0], (*p->region)[1], (*p->region)[2], (*p->region)[3]};
+            if (p->cells) o["cells"] = json::array{(*p->cells)[0], (*p->cells)[1], (*p->cells)[2], (*p->cells)[3]};
+            panels.push_back(o);
+        }
+        d["panels"] = panels;
+        d["size"] = json::array{r.w, r.h, r.tile, r.gap};
+        json::array labels;
+        for (const auto& l : r.labels) labels.push_back(json::value(ss(l.text)));
+        d["labels"] = labels;
+        d["bar"] = r.bar ? json::value(json::array{r.bar_lo, r.bar_hi, json::value(r.bar_label)}) : json::value(nullptr);
+        d["contour_layers"] = int64_t(r.contours.size());
+        d["void_outlines"] = int64_t(r.voids.outlines.size());
+        d["void_marks"] = int64_t(r.voids.marks.size());
+        if (r.links) {
+            json::array rects, lines;
+            for (const auto& x : r.links->rects) rects.push_back(json::array{x[0], x[1], x[2], x[3]});
+            for (const auto& x : r.links->lines) lines.push_back(json::array{x[0], x[1], x[2], x[3]});
+            d["links"] = json::object{{"rects", rects}, {"lines", lines}, {"T", r.links->T}, {"gap", r.links->gap}};
+        }
+        // the picture's pixels at each tile's centre (tests: the colours of the shown values)
+        json::array centres;
+        for (int k = 0; k < r.req.rows * r.req.cols; k++) {
+            const int x = (k % r.req.cols) * (r.tile + r.gap) + r.tile / 2, y = (k / r.req.cols) * (r.tile + r.gap) + r.tile / 2;
+            const size_t o = (size_t(y) * size_t(r.w) + size_t(x)) * 3;
+            centres.push_back(json::array{r.rgb[o], r.rgb[o + 1], r.rgb[o + 2]});
+        }
+        d["centres"] = centres;
+    }
+    return d;
+}
+
+}  // namespace lamina::app

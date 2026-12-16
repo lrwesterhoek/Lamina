@@ -32,7 +32,7 @@ def discover_snaps(sim: str, data_root=None):
 def main() -> int:
     p = new_parser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--data-root", type=Path, default=None,
-                   help="the folder that holds the simulations (default: DTFE_DATA_ROOT; one of the two is needed)")
+                   help="the folder that holds the simulations (default: LAMINA_DATA_ROOT; one of the two is needed)")
     add_list_arg(p, "--sims", required=True, metavar="SIM",
                  help="the simulations, space-separated, or 'all' for every one with snapshots on disk (required)")
     add_list_arg(p, "--snaps", kind=int, default=None, metavar="N",

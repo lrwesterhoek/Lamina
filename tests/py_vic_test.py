@@ -316,7 +316,7 @@ def t_tng100_criteria():
             "k = g['kept']\n"
             "print(len(e['vic']), *[float(e['vic_' + c].mean()) for c in classify.CRITERIA],\n"
             "      float(g['vic_velocity'][k].mean()), float(np.nanmean(g['v_shell_norm'][k])))\n")
-    env = dict(os.environ, DTFE_SIM="TNG100-3-Dark")
+    env = dict(os.environ, LAMINA_SIM="TNG100-3-Dark")
     r = subprocess.run([sys.executable, "-c", code], cwd=str(REPO), env=env, capture_output=True, text=True, timeout=900)
     assert r.returncode == 0, r.stderr[-800:]
     n, fv, fs, fr, f_null, v_null = r.stdout.split()[-6:]

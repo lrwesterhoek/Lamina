@@ -1,6 +1,6 @@
 """Shared command-line interface for analysis/plot scripts.
 
-Every script gains the same flags (--sim or DTFE_SIM, --snap, --estimator, --smooth, ...); make_fieldset() returns a
+Every script gains the same flags (--sim or LAMINA_SIM, --snap, --estimator, --smooth, ...); make_fieldset() returns a
 ready FieldSet plus the parsed args; extra= adds script-specific flags."""
 
 from __future__ import annotations
@@ -12,18 +12,18 @@ from pathlib import Path
 
 from .io import FieldSet
 
-# Same environment variables as the shell side (config.sh): DTFE_DATA_ROOT / DTFE_SIM. Neither has a default: the data
+# Same environment variables as the shell side (config.sh): LAMINA_DATA_ROOT / LAMINA_SIM. Neither has a default: the data
 # root is read where data is needed (require_data_root), never at import, so every module imports without it.
 # sim_dir() resolves both layouts under it: flat <root>/<sim>, or per family <root>/TNG100/TNG100-3-Dark.
-NO_DATA_ROOT = "no data root: set DTFE_DATA_ROOT to the folder that holds the simulations"
+NO_DATA_ROOT = "no data root: set LAMINA_DATA_ROOT to the folder that holds the simulations"
 
 
 class NoSimulation(ValueError):
-    """No simulation was named: there is no default, a run gives --sim NAME or DTFE_SIM=NAME."""
+    """No simulation was named: there is no default, a run gives --sim NAME or LAMINA_SIM=NAME."""
 
 
 class NoDataRoot(ValueError):
-    """No data root was named: there is no default, a run sets DTFE_DATA_ROOT (or gives a script's --data-root)."""
+    """No data root was named: there is no default, a run sets LAMINA_DATA_ROOT (or gives a script's --data-root)."""
 
 
 _data_root_override = None          # use_data_root(): a script's --data-root for every helper of this process
@@ -31,21 +31,21 @@ _data_root_override = None          # use_data_root(): a script's --data-root fo
 
 def require_data_root(root=None) -> Path:
     """The folder that holds the simulations: 'root' when given, else the one use_data_root() set for this process,
-    else $DTFE_DATA_ROOT (~ expanded). There is no default; without any of them this raises NoDataRoot."""
+    else $LAMINA_DATA_ROOT (~ expanded). There is no default; without any of them this raises NoDataRoot."""
     if root:
         return Path(root).expanduser()
     if _data_root_override is not None:
         return _data_root_override
-    env = os.environ.get("DTFE_DATA_ROOT")
+    env = os.environ.get("LAMINA_DATA_ROOT")
     if env:
         return Path(env).expanduser()
     raise NoDataRoot(NO_DATA_ROOT)
 
 
 def require_sim(sim: str | None = None) -> str:
-    """The simulation to work on: 'sim' when given, else $DTFE_SIM. There is no default; without either this raises
+    """The simulation to work on: 'sim' when given, else $LAMINA_SIM. There is no default; without either this raises
     NoSimulation, naming both ways to give one and the simulations found under the data root (when one is set)."""
-    sim = sim or os.environ.get("DTFE_SIM")
+    sim = sim or os.environ.get("LAMINA_SIM")
     if sim:
         return sim
     try:
@@ -53,13 +53,13 @@ def require_sim(sim: str | None = None) -> str:
         found = find_sims(root) if root.is_dir() else []
     except (NoDataRoot, OSError):
         root, found = None, []
-    raise NoSimulation("no simulation given: pass --sim NAME or set DTFE_SIM=NAME"
+    raise NoSimulation("no simulation given: pass --sim NAME or set LAMINA_SIM=NAME"
                        + (f" (under {root}: {', '.join(found)})" if found else ""))
 
 
-# Where every figure goes (config.LOCAL_FIGURES_ROOT): DTFE_FIGURES_ROOT, else python/figures (git-ignored).
+# Where every figure goes (config.LOCAL_FIGURES_ROOT): LAMINA_FIGURES_ROOT, else python/figures (git-ignored).
 # Not derived from the data root, so the launcher and its scripts look in the same place.
-FIGURES_ROOT = Path(os.environ.get("DTFE_FIGURES_ROOT") or Path(__file__).resolve().parents[1] / "figures")
+FIGURES_ROOT = Path(os.environ.get("LAMINA_FIGURES_ROOT") or Path(__file__).resolve().parents[1] / "figures")
 DEFAULT_SNAP = 99
 
 
@@ -102,7 +102,7 @@ def snapshot_ladder(sim: str, root=None, require=None) -> list[int]:
 
 def use_data_root(root) -> Path | None:
     """Make `root` this process's data root, for every dtfelib helper not handed a root explicitly.
-    require_data_root() reads it at call time. None clears it: DTFE_DATA_ROOT applies again.
+    require_data_root() reads it at call time. None clears it: LAMINA_DATA_ROOT applies again.
     Returns the root now in force, None when none is."""
     global _data_root_override
     _data_root_override = Path(root).expanduser() if root else None
@@ -180,21 +180,21 @@ def choice_type(flag: str, choices, internal: dict | None = None):
 # The void scripts' smoothing length fixed in Mpc, from the environment (the flag is --smooth-mpc). One reader
 # -- config.py at import, the cache inventory --, and the name for whoever strips it from a child's environment (the
 # Explore void outlines, plot_void_crossbox's workers: their smoothing is the command line's, never the shell's).
-SMOOTH_MPC_ENV = "DTFE_SMOOTH_MPC"
+SMOOTH_MPC_ENV = "LAMINA_SMOOTH_MPC"
 SMOOTH_MPC_ENV_NAMES = (SMOOTH_MPC_ENV,)     # that one name as a tuple (the Explore void outlines strip each)
 
 
 def smooth_mpc_env(environ=None) -> str:
-    """The smoothing in Mpc the environment fixes, as text: DTFE_SMOOTH_MPC; '' when it is not set (an empty value
+    """The smoothing in Mpc the environment fixes, as text: LAMINA_SMOOTH_MPC; '' when it is not set (an empty value
     is unset)."""
     env = os.environ if environ is None else environ
     return env.get(SMOOTH_MPC_ENV, "")
 
 
 def add_sim_arg(parser: argparse.ArgumentParser, help: str | None = None) -> argparse.Action:
-    """Register '--sim NAME' the way every script takes it: required unless DTFE_SIM is set, which is then its
+    """Register '--sim NAME' the way every script takes it: required unless LAMINA_SIM is set, which is then its
     default (require_sim's rule: there is no default simulation). Returns the action."""
-    env_sim = os.environ.get("DTFE_SIM")
+    env_sim = os.environ.get("LAMINA_SIM")
     return parser.add_argument("--sim", default=env_sim, required=not env_sim, help=help)
 
 
@@ -215,8 +215,8 @@ def make_parser(description: str = "", snap_default: int | None = DEFAULT_SNAP,
     snapshot means something more particular (always args.snap). No abbreviation is guessed (new_parser)."""
     p = new_parser(description=description)
     p.add_argument("--data-root", type=Path, default=None,
-                   help="the folder that holds the simulations (default: DTFE_DATA_ROOT; one of the two is needed)")
-    add_sim_arg(p, help="simulation name (required unless DTFE_SIM is set; there is no default)")
+                   help="the folder that holds the simulations (default: LAMINA_DATA_ROOT; one of the two is needed)")
+    add_sim_arg(p, help="simulation name (required unless LAMINA_SIM is set; there is no default)")
     p.add_argument(snap_option, dest="snap", type=int, default=snap_default,
                    help=snap_help if snap_help is not None else f"snapshot number (default {snap_default})")
     add_estimator_arg(p)

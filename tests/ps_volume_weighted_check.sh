@@ -8,12 +8,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 
 N="${N:-24}"; GRID="${GRID:-48}"; BOX="${BOX:-100.0}"
 BIN="${PS_BIN}"
 precision_require "${BIN}" "${DTFE_BIN}"
-TMP="${DTFE_TEST_TMP}"
+TMP="${LAMINA_TEST_TMP}"
 SNAP_PAN="${TMP}/pvw_input_pancake.hdf5"
 # the header line of every PS-DTFE run (src/user_options.cc printOptions), character for character
 VM_LINE=$'\t velocity moments       : volume-weighted (the dispersion mass-weighted)'
@@ -90,7 +90,7 @@ import os
 import sys
 
 import numpy as np
-REAL = np.dtype(os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+REAL = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
 tmp, grid, gpu = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 h_low, h_rule, h_std, h_seen = sys.argv[4], sys.argv[5] == "1", sys.argv[6] == "1", sys.argv[7].strip()

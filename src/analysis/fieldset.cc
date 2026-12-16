@@ -1,4 +1,5 @@
 #include "fieldset.h"
+#include "../env_knobs.h"
 
 #include <algorithm>
 #include <cmath>
@@ -277,9 +278,9 @@ static std::string expand_user(const std::string& p) {
 }
 
 std::string require_data_root() {
-    const char* env = std::getenv("DTFE_DATA_ROOT");
+    const char* env = ::Env::value("LAMINA_DATA_ROOT");
     if (env && *env) return py_path(expand_user(env));
-    fail("no data root: set DTFE_DATA_ROOT to the folder that holds the simulations");
+    fail("no data root: set LAMINA_DATA_ROOT to the folder that holds the simulations");
 }
 
 std::string sim_dir(const std::string& sim) {
@@ -299,7 +300,7 @@ std::string snapdir_path(const std::string& sim, int snap) {
 
 std::string require_sim(const std::string& sim) {
     if (!sim.empty()) return sim;
-    const char* env = std::getenv("DTFE_SIM");
+    const char* env = ::Env::value("LAMINA_SIM");
     if (env && *env) return env;
     // the simulations under the data root (dtfelib.cli.find_sims): folders, flat or one level down, that hold a snapdir
     std::string listed;
@@ -330,7 +331,7 @@ std::string require_sim(const std::string& sim) {
         if (!listed.empty()) listed = " (under " + root + ": " + listed + ")";
     } catch (const std::exception&) {
     }
-    fail("no simulation given: pass --sim NAME or set DTFE_SIM=NAME" + listed);
+    fail("no simulation given: pass --sim NAME or set LAMINA_SIM=NAME" + listed);
 }
 
 SnapshotMeta read_snapshot_meta(const std::string& combined) {

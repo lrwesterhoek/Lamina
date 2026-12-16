@@ -78,10 +78,10 @@ def run_one(target, tmp):
     import matplotlib
     matplotlib.use('Agg')
 
-    # The data-root/simulation sandbox comes from the DTFE_DATA_ROOT / DTFE_SIM env vars set by the parent.
+    # The data-root/simulation sandbox comes from the LAMINA_DATA_ROOT / LAMINA_SIM env vars set by the parent.
     # Patch here only what has no environment hook.
     from dtfelib import config
-    assert config.SIMULATION == SIM, "selftest child must run with DTFE_SIM set"
+    assert config.SIMULATION == SIM, "selftest child must run with LAMINA_SIM set"
     config.FIELD_RESOLUTION = N
     config.CELL_SIZE = config.BOX_SIZE / N
     config.SMOOTHING_SIGMA_CELLS = 3.0
@@ -123,8 +123,8 @@ def main():
 
         # sandbox: dtfelib.cli / config resolve the data root and simulation from these
         child_env = {**os.environ,
-                     'DTFE_DATA_ROOT': str(tmp / 'output'),
-                     'DTFE_SIM': SIM}
+                     'LAMINA_DATA_ROOT': str(tmp / 'output'),
+                     'LAMINA_SIM': SIM}
 
         # per-target wall-clock cap: a hung or runaway script is killed and reported
         # instead of stalling the whole selftest (SELFTEST_TIMEOUT overrides, seconds)

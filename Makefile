@@ -429,7 +429,7 @@ BUILD_TIME := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 BUILD_INFO_FLAGS = -DDTFE_BUILD_REV='"$(BUILD_REV)"' -DDTFE_BUILD_TIME='"$(BUILD_TIME)"'
 
 # (every header these include goes with them: message.h reads env_knobs.h, user_options.h run_mode.h and fixed_units.h)
-HEADERS_1 = DTFE.h define.h user_options.h particle_data.h quantities.h Pvector.h math_functions.h  message.h box.h miscellaneous.h interpolations.h env_knobs.h run_mode.h fixed_units.h
+HEADERS_1 = DTFE.h define.h user_options.h particle_data.h quantities.h Pvector.h math_functions.h  message.h box.h miscellaneous.h interpolations.h env_knobs.h env_legacy.h run_mode.h fixed_units.h
 HEADERS_2 = $(addprefix CGAL_triangulation/, CGAL_include_2D.h CGAL_include_3D.h vertexData.h particle_data_traits.h)
 
 # Make's built-in rules are off: every object and binary here has its own rule, and make must never fall back on
@@ -569,7 +569,7 @@ library-build: set_directories set_directories_2 copy_headers $(LIBRARY_OBJS) $(
 # C++20, separate from the DTFE objects. -ffp-contract=off with every compiler: the smoothing and the sums keep
 # numpy/scipy's own rounding, so 'lamina voids --python' rebuilds the Python pipeline's catalogues.
 LAMINA_OBJ_DIR = ./o_lamina
-LAMINA_NAMES = lamina_main voids extrema spectral catalogue_io grid_input json_impl util fieldset pointstack tool_coarse tool_columns tool_plane h5util tool_merge tool_meanfield tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_convergence tool_fate tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_webstreams tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos tool_slices tool_export tool_run runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_job critical tool_critical jobrun jobqueue launcher_text jobs_find jobs_setup explore_data explore_view explore_slice explore_voids explore_contours explore_flow tool_explore
+LAMINA_NAMES = lamina_main voids extrema spectral catalogue_io grid_input json_impl util fieldset pointstack tool_coarse tool_columns tool_plane h5util tool_merge tool_meanfield tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_convergence tool_fate tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_webstreams tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos tool_slices tool_export tool_run runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_job critical tool_critical jobrun jobqueue launcher_text jobs_find jobs_setup explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_view3d tess_cache tool_explore
 LAMINA_OBJS = $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(LAMINA_NAMES)))
 LAMINA_OPENMP = $(if $(filter macos,$(PLATFORM)),-fopenmp=libomp,-fopenmp)
 LAMINA_FLAGS = $(if $(filter debug,$(BUILD_MODE)),-O0 -g3,-O3 -DNDEBUG) -std=c++20 $(LAMINA_OPENMP) -ffp-contract=off \
@@ -592,8 +592,8 @@ $(LAMINA_OBJ_DIR):
 # Built on lamina's library objects. Qt comes from pkg-config (Homebrew: brew install qt; Debian/Ubuntu:
 # qt6-base-dev). No moc: the app's classes use lambdas and plain callbacks, not Qt's signal macros.
 APP_OBJ_DIR = ./o_app
-APP_NAMES = app_main runs_tab running_tab run_panel widgets widget_dump job_tabs job_tabs_build job_tabs_specs job_tabs_advanced job_tabs_check figures_tab setup_dialog explore_canvas explore_tab
-APP_LAMINA = runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot jobrun jobqueue launcher_text jobs_find jobs_setup h5util util proc json_impl explore_data explore_view explore_slice explore_contours explore_voids explore_flow fieldset npstats pointstack
+APP_NAMES = app_main app_icon runs_tab running_tab run_panel widgets widget_dump job_tabs job_tabs_build job_tabs_specs job_tabs_advanced job_tabs_check figures_tab setup_dialog explore_canvas explore_tab explore_voids_ui explore_critical_ui explore_flow_ui explore_grid_ui explore_nested_ui explore_save explore_zoom_ui explore_server_ui volume_rhi volume_check view3d_ui explore_3d_ui
+APP_LAMINA = runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot jobrun jobqueue launcher_text jobs_find jobs_setup h5util util proc json_impl explore_data explore_view explore_slice explore_contours explore_voids explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_meanfield spectral tess_cache query_client fieldset npstats pointstack
 APP_OBJS = $(addprefix $(APP_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(APP_NAMES)))
 QT_PKG = Qt6Widgets
 QT_PKG_CONFIG = pkg-config
@@ -601,8 +601,33 @@ ifeq ($(PLATFORM),macos)
     # Homebrew's Qt, whichever pkg-config comes first on PATH (MacPorts' searches only /opt/local)
     QT_PKG_CONFIG = PKG_CONFIG_PATH="$(BREW_PREFIX)/opt/qt/lib/pkgconfig:$(BREW_PREFIX)/lib/pkgconfig:$$PKG_CONFIG_PATH" pkg-config
 endif
-QT_CFLAGS = $(shell $(QT_PKG_CONFIG) --cflags $(QT_PKG) 2>/dev/null)
-QT_LIBS = $(shell $(QT_PKG_CONFIG) --libs $(QT_PKG) 2>/dev/null)
+# The 3D view's GPU ray-march (src/app/volume_rhi.cc) uses Qt's RHI: its headers sit in QtGui's versioned folder
+# (QtGui/<version>/QtGui/rhi, CMake's Qt6::GuiPrivate) and the shaders are compiled at start by Qt Shader Tools. A Qt
+# without them (before 6.6, or no qtshadertools) builds the app with the CPU's ray-march only (said once by make).
+QT_VER := $(shell $(QT_PKG_CONFIG) --modversion Qt6Gui 2>/dev/null)
+QT_INC_DIRS := $(patsubst -I%,%,$(filter -I%,$(shell $(QT_PKG_CONFIG) --cflags Qt6Gui Qt6ShaderTools 2>/dev/null)))
+# (an include folder, or a macOS framework's -I folder whose headers sit under Headers/)
+QT_RHI_DIR := $(firstword $(foreach d,$(QT_INC_DIRS),$(foreach h,$(d) $(d)/Headers,$(if $(wildcard $(h)/$(QT_VER)/QtGui/rhi/qrhi.h),$(h)/$(QT_VER)/QtGui))))
+QT_BAKER_DIR := $(firstword $(foreach d,$(QT_INC_DIRS),$(foreach h,$(d) $(d)/Headers,$(if $(wildcard $(h)/$(QT_VER)/QtShaderTools/rhi/qshaderbaker.h),$(h)/$(QT_VER)/QtShaderTools))))
+ifneq ($(and $(QT_RHI_DIR),$(QT_BAKER_DIR)),)
+    QT_PKG += Qt6ShaderTools
+    QT_RHI_FLAGS = -I$(QT_RHI_DIR) -I$(QT_BAKER_DIR)
+else
+    QT_RHI_FLAGS = -DLAMINA_NO_RHI
+    ifneq ($(QT_VER),)
+        ifneq ($(filter lamina-app,$(MAKECMDGOALS)),)
+            $(warning Qt $(QT_VER): no QtGui/$(QT_VER)/QtGui/rhi or QtShaderTools headers found: lamina-app draws 3D volumes on the CPU only)
+        endif
+    endif
+endif
+QT_CFLAGS = $(shell $(QT_PKG_CONFIG) --cflags $(QT_PKG) 2>/dev/null) $(QT_RHI_FLAGS)
+QT_LIBS_PKG = $(shell $(QT_PKG_CONFIG) --libs $(QT_PKG) 2>/dev/null)
+QT_LIBS = $(QT_LIBS_PKG)
+ifneq ($(PLATFORM),macos)
+    # a Qt outside the system's library folders (conda, a Qt installer): found at run time without LD_LIBRARY_PATH
+    comma := ,
+    QT_LIBS = $(QT_LIBS_PKG) $(patsubst -L%,-Wl$(comma)-rpath$(comma)%,$(filter -L%,$(QT_LIBS_PKG)))
+endif
 
 lamina-app$(EXE_EXT): $(APP_OBJS) $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(APP_LAMINA)))
 	@[ -n "$(QT_LIBS)" ] || { echo ">> lamina-app needs Qt 6 (pkg-config $(QT_PKG)): brew install qt / apt install qt6-base-dev"; exit 1; }
@@ -626,9 +651,9 @@ clean:
 .PHONY: check
 check:
 	@for b in DTFE PS-DTFE; do [ -x ./$$b ] || { echo ">> make check: ./$$b is not built (make DTFE PS-DTFE)"; exit 1; }; done
-	@. scripts/h5py_python.sh && env -u DTFE_TEST_REFERENCE_DIR -u DTFE_TEST_PRECISION "$$(h5py_python)" tests/run_tests.py
-	@env -u DTFE_TEST_PRECISION tests/dtfe_mc_average_check.sh --no-build
-	@env -u DTFE_TEST_PRECISION tests/ps_smoke_test.sh --no-build
+	@. scripts/h5py_python.sh && env -u LAMINA_TEST_REFERENCE_DIR -u LAMINA_TEST_PRECISION "$$(h5py_python)" tests/run_tests.py
+	@env -u LAMINA_TEST_PRECISION tests/dtfe_mc_average_check.sh --no-build
+	@env -u LAMINA_TEST_PRECISION tests/ps_smoke_test.sh --no-build
 	@echo ">> make check PASSED: tests/run_tests.py, tests/dtfe_mc_average_check.sh, tests/ps_smoke_test.sh"
 
 # ---- deps-check: verify the required headers/libraries exist before a long compile dies with a cryptic error,

@@ -109,8 +109,8 @@ install_macos() {
     print_info "Installing DTFE dependencies..."
 
     # fftw: T-web tidal-tensor FFT; llvm + libomp: the Makefile prefers Homebrew clang++
-    # (Apple's clang has no bundled OpenMP runtime, so a plain CLT setup fails on -fopenmp)
-    PACKAGES=(gsl boost cgal tbb mpfr hdf5 gmp fftw libdeflate llvm libomp)
+    # (Apple's clang has no bundled OpenMP runtime, so a plain CLT setup fails on -fopenmp); qt: the app (lamina-app)
+    PACKAGES=(gsl boost cgal tbb mpfr hdf5 gmp fftw libdeflate llvm libomp qt)
     
     for package in "${PACKAGES[@]}"; do
         if brew list "$package" &> /dev/null; then
@@ -142,7 +142,8 @@ install_ubuntu_debian() {
         libhdf5-dev \
         libgmp-dev \
         libfftw3-dev \
-        libdeflate-dev
+        libdeflate-dev \
+        qt6-base-dev qt6-base-private-dev qt6-shadertools-dev libvulkan-dev
     
     print_success "All dependencies installed successfully!"
 }
@@ -173,7 +174,8 @@ install_fedora_rhel() {
         mpfr-devel \
         hdf5-devel \
         gmp-devel \
-        fftw-devel
+        fftw-devel \
+        qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtshadertools-devel
     
     print_success "All dependencies installed successfully!"
 }
@@ -195,7 +197,8 @@ install_arch() {
         hdf5 \
         gmp \
         fftw \
-        libdeflate
+        libdeflate \
+        qt6-base qt6-shadertools
     
     print_success "All dependencies installed successfully!"
 }
@@ -214,7 +217,8 @@ install_opensuse() {
         hdf5-devel \
         gmp-devel \
         fftw3-devel \
-        libdeflate-devel
+        libdeflate-devel \
+        qt6-base-devel qt6-base-private-devel qt6-shadertools-devel
     
     print_success "All dependencies installed successfully!"
 }

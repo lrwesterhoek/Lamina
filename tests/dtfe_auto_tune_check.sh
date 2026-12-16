@@ -2,22 +2,22 @@
 # The STANDARD-DTFE auto-tuner (src/auto_tune.h): the report, the counted split, the thread plan and the memory model
 # of the production '--exact' runs, on synthetic crossed waves and the repository's binaries. The tuner replays the run's own
 # split on a count grid, since a box-average particle count per thread under-counts a dense partition's padded vertices.
-# Usage: tests/dtfe_auto_tune_check.sh [--no-build]     (DTFE_TEST_TMP, DTFE_TEST_PRECISION=double as the others)
+# Usage: tests/dtfe_auto_tune_check.sh [--no-build]     (LAMINA_TEST_TMP, LAMINA_TEST_PRECISION=double as the others)
 
 set -euo pipefail
-unset DTFE_TRIANGULATION_THREADS   # the insert's own switch moves the plans: the suite sets none
-unset DTFE_TEST_TUNE_UNIFORM    # (M sets it where it checks it)
+unset LAMINA_TRIANGULATION_THREADS   # the insert's own switch moves the plans: the suite sets none
+unset LAMINA_TEST_TUNE_UNIFORM    # (M sets it where it checks it)
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 
 BIN="${DTFE_BIN}"
 precision_require "${BIN}"
 # The thread count is pinned to a 10-core machine's (as ps_auto_tune_check.sh H1 does): the tuner plans with every
 export OMP_NUM_THREADS=10
-TMP="${DTFE_TEST_TMP}/dtfe_auto_tune"; mkdir -p "${TMP}"
+TMP="${LAMINA_TEST_TMP}/dtfe_auto_tune"; mkdir -p "${TMP}"
 N="${N:-64}"; BOX="${BOX:-100.0}"
 SNAP="${TMP}/dat_crossed${N}.hdf5"
 
@@ -45,13 +45,13 @@ field() { sed -n "s/^AUTO-TUNE-REPORT .* $1=\([0-9.]*\) .*/\1/p; s/^AUTO-TUNE-RE
 # ---------- (A) the report ----------
 echo ">> A: --auto-tune-report on the standard binary"
 rm -f "${TMP}"/da_a.*
-rc=0; env DTFE_RAM_GB=64 "${BIN}" "${SNAP}" "${TMP}/da_a" --grid 64 "${COMMON[@]}" --field density_a velocity_a \
+rc=0; env LAMINA_RAM_GB=64 "${BIN}" "${SNAP}" "${TMP}/da_a" --grid 64 "${COMMON[@]}" --field density_a velocity_a \
     --auto-tune-report > "${TMP}/da_a_log.txt" 2>&1 || rc=$?
 check_ok "A exits 0 (${rc})" "$([ "${rc}" = "0" ] && echo 1 || echo 0)"
 check_ok "A prints exactly one valid report line (not 'unsupported')" \
       "$([ "$(grep -cE "${REPORT_RE}" "${TMP}/da_a_log.txt")" = "1" ] && ! grep -q 'unsupported' "${TMP}/da_a_log.txt" && echo 1 || echo 0)"
 check_ok "A nothing is written next to the output root" "$([ -z "$(ls "${TMP}" | grep '^da_a\.')" ] && echo 1 || echo 0)"
-env DTFE_RAM_GB=64 "${BIN}" "${SNAP}" "${TMP}/da_a" --grid 64 "${COMMON[@]}" --field density_a \
+env LAMINA_RAM_GB=64 "${BIN}" "${SNAP}" "${TMP}/da_a" --grid 64 "${COMMON[@]}" --field density_a \
     --partition 2 2 2 --max-concurrent 3 --auto-tune-report > "${TMP}/da_a2_log.txt" 2>&1 || true
 agrep "A a hand-set split and thread count are reported as given" "^AUTO-TUNE-REPORT partition=2 mc=3 " "${TMP}/da_a2_log.txt"
 
@@ -59,7 +59,7 @@ agrep "A a hand-set split and thread count are reported as given" "^AUTO-TUNE-RE
 echo ">> B/C: the counted padded vertices against the run's 'Thread i had' lines"
 compare_counts() {  # $1 = tag, $2 = split, $3 = threads; prints the checks
     local tag="$1" split="$2" mc="$3"
-    env DTFE_AUTO_TUNE_DEBUG=1 DTFE_RAM_GB=64 "${BIN}" "${SNAP}" "${TMP}/da_${tag}" --grid 48 "${COMMON[@]}" \
+    env LAMINA_AUTO_TUNE_DEBUG=1 LAMINA_RAM_GB=64 "${BIN}" "${SNAP}" "${TMP}/da_${tag}" --grid 48 "${COMMON[@]}" \
         --field density_a --partition ${split} --max-concurrent "${mc}" --auto-tune-report > "${TMP}/da_${tag}_rep.txt" 2>&1 || true
     "${BIN}" "${SNAP}" "${TMP}/da_${tag}" --grid 48 "${COMMON[@]}" --field density_a --partition ${split} \
         --max-concurrent "${mc}" --verbose 2 > "${TMP}/da_${tag}_run.txt" 2>&1 || true
@@ -102,7 +102,7 @@ rm -f "${TMP}"/da_b*.a_den "${TMP}"/da_b*badGridPoints*
 
 # ---------- (D) a user's --max-concurrent ----------
 echo ">> D: a user's --max-concurrent is planned with"
-env DTFE_RAM_GB=64 "${BIN}" "${SNAP}" "${TMP}/da_d" --grid 48 "${COMMON[@]}" --field density_a --max-concurrent 2 \
+env LAMINA_RAM_GB=64 "${BIN}" "${SNAP}" "${TMP}/da_d" --grid 48 "${COMMON[@]}" --field density_a --max-concurrent 2 \
     --auto-tune-report > "${TMP}/da_d.txt" 2>&1 || true
 agrep "D '--max-concurrent 2' with the split left to the tuner: reported mc=2" "^AUTO-TUNE-REPORT partition=[0-9]+ mc=2 " "${TMP}/da_d.txt"
 
@@ -111,7 +111,7 @@ echo ">> E: predicted vs measured peak on real runs (128^3, the production field
 FIELDS=(density_a velocity_a gradient_a divergence_a shear_a vorticity_a tweb_a vweb_a)
 run_e() {  # $1 = tag, rest = extra args
     local tag="$1"; shift
-    env DTFE_RAM_GB=64 DTFE_FREE_GB=1000 "${BIN}" "${SNAP}" "${TMP}/da_${tag}" --grid 128 "${COMMON[@]}" --field "${FIELDS[@]}" \
+    env LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000 "${BIN}" "${SNAP}" "${TMP}/da_${tag}" --grid 128 "${COMMON[@]}" --field "${FIELDS[@]}" \
         --lambda-th 0.3 --partition 2 2 2 "$@" > "${TMP}/da_${tag}.txt" 2>&1 || true
     "${PY}" - "${TMP}/da_${tag}.txt" <<'PYEOF'
 import re, sys
@@ -136,7 +136,7 @@ fi
 
 # ---------- (F) the tuner only chooses ----------
 echo ">> F: an auto-tuned run equals the same split given by hand"
-env DTFE_RAM_GB=1.2 DTFE_FREE_GB=1000 "${BIN}" "${SNAP}" "${TMP}/da_f_auto" --grid 48 "${COMMON[@]}" --field density_a velocity_a \
+env LAMINA_RAM_GB=1.2 LAMINA_FREE_GB=1000 "${BIN}" "${SNAP}" "${TMP}/da_f_auto" --grid 48 "${COMMON[@]}" --field density_a velocity_a \
     > "${TMP}/da_f_auto.txt" 2>&1 || true
 fsplit="$(sed -n 's/.*AUTO-TUNE: .* -> --partition \([0-9 ]*\), \([0-9]*\) thread(s).*/\1|\2/p' "${TMP}/da_f_auto.txt" | head -1)"
 if [ -n "${fsplit}" ]; then
@@ -152,7 +152,7 @@ rm -f "${TMP}"/da_f_*.a_* "${TMP}"/da_f_*badGridPoints*
 
 # ---------- (G) a tight machine ----------
 echo ">> G: a split that fits a simulated small machine"
-env DTFE_RAM_GB=1.2 "${BIN}" "${SNAP}" "${TMP}/da_g" --grid 96 "${COMMON[@]}" --field density_a velocity_a gradient_a \
+env LAMINA_RAM_GB=1.2 "${BIN}" "${SNAP}" "${TMP}/da_g" --grid 96 "${COMMON[@]}" --field density_a velocity_a gradient_a \
     --auto-tune-report > "${TMP}/da_g.txt" 2>&1 || true
 agrep "G the plan fits its budget (over_budget=0) with a split" "^AUTO-TUNE-REPORT partition=[2-6] mc=[0-9]+ .*over_budget=0$" "${TMP}/da_g.txt"
 agrep "G ... and the AUTO-TUNE line names the busiest partition's padded vertices" \
@@ -162,10 +162,10 @@ if ! precision_double; then
     SNAPG="${TMP}/dat_crossed128_g.hdf5"
     "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${SNAPG}" --n 128 --box "${BOX}" --crossed-waves \
         --amplitude-factor 3.0 >/dev/null
-    # gplan <tag> <env ...> -- <options ...>: the predicted_gb of one report (DTFE_RAM_GB=64 unless the env sets it)
+    # gplan <tag> <env ...> -- <options ...>: the predicted_gb of one report (LAMINA_RAM_GB=64 unless the env sets it)
     gplan() {
         local tag="$1"; shift
-        local envs=(DTFE_RAM_GB=64)
+        local envs=(LAMINA_RAM_GB=64)
         while [ "$1" != "--" ]; do envs+=("$1"); shift; done
         shift
         env "${envs[@]}" "${BIN}" "$@" > "${TMP}/da_g2_${tag}.txt" 2>&1 || true
@@ -173,14 +173,14 @@ if ! precision_double; then
     }
     GR=("${SNAPG}" "${TMP}/da_g2" --grid 48 "${COMMON[@]}" --field density_a velocity_a gradient_a --auto-tune-report
         --exact --face-gradient --no-overlap)
-    q22="$(gplan c22 DTFE_GPU=0 -- "${GR[@]}" --partition 2 2 2 --max-concurrent 2)"
-    q210="$(gplan c210 DTFE_GPU=0 -- "${GR[@]}" --partition 2 2 2 --max-concurrent 10)"
-    q310="$(gplan c310 DTFE_GPU=0 -- "${GR[@]}" --partition 3 3 3 --max-concurrent 10)"
+    q22="$(gplan c22 LAMINA_GPU=0 -- "${GR[@]}" --partition 2 2 2 --max-concurrent 2)"
+    q210="$(gplan c210 LAMINA_GPU=0 -- "${GR[@]}" --partition 2 2 2 --max-concurrent 10)"
+    q310="$(gplan c310 LAMINA_GPU=0 -- "${GR[@]}" --partition 3 3 3 --max-concurrent 10)"
     gr="$(awk -v a="${q22:-0}" -v b="${q210:-0}" -v c="${q310:-0}" 'BEGIN{m = (a > c ? a : c);
         if (a > 0 && c > 0 && b - m >= 0.1) printf "%.4f", (m + b) / 2 / 0.6}')"
     if [ -n "${gr}" ]; then
         gbud="$(awk -v r="${gr}" 'BEGIN{printf "%.2f", 0.6*r}')"
-        env DTFE_GPU=0 DTFE_RAM_GB="${gr}" "${BIN}" "${GR[@]}" > "${TMP}/da_g2_cm.txt" 2>&1 || true
+        env LAMINA_GPU=0 LAMINA_RAM_GB="${gr}" "${BIN}" "${GR[@]}" > "${TMP}/da_g2_cm.txt" 2>&1 || true
         check_ok "G1 the CPU deposit at a budget of ${gbud} GB (2^3 x 2: ${q22} GB, 3^3 x 10: ${q310} GB, 2^3 x 10: ${q210} GB): the plan is 3^3 x 10 threads within it, the most threads at the coarsest split that holds them" \
               "$(grep -Eq '^AUTO-TUNE-REPORT partition=3 mc=10 .*over_budget=0$' "${TMP}/da_g2_cm.txt" && echo 1 || echo 0)"
     else
@@ -197,7 +197,7 @@ if ! precision_double; then
             if (a > 0 && m > 0 && m - a >= 0.1) printf "%.4f", (a + m) / 2 / 0.6}')"
         if [ -n "${gg}" ]; then
             gbud="$(awk -v r="${gg}" 'BEGIN{printf "%.2f", 0.6*r}')"
-            env DTFE_RAM_GB="${gg}" "${BIN}" "${GR[@]}" --gpu > "${TMP}/da_g2_gm.txt" 2>&1 || true
+            env LAMINA_RAM_GB="${gg}" "${BIN}" "${GR[@]}" --gpu > "${TMP}/da_g2_gm.txt" 2>&1 || true
             check_ok "G2 the GPU deposit at a budget of ${gbud} GB (2^3 x 1: ${q21} GB; one domain x 1/2/4/10: ${q11}/${q12}/${q14}/${q110} GB): the plan is 2^3 x 1, one tessellation per partition at the coarsest split that holds it" \
                   "$(grep -Eq '^AUTO-TUNE-REPORT partition=2 mc=1 .*over_budget=0$' "${TMP}/da_g2_gm.txt" && echo 1 || echo 0)"
         else
@@ -218,7 +218,7 @@ if [ -x "${BIN2D}" ]; then
     SNAP2D="${TMP}/dat_crossed2d.hdf5"
     "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${SNAP2D}" --n 512 --box "${BOX}" --dim 2 --crossed-waves \
         --amplitude-factor 3.0 >/dev/null
-    env DTFE_AUTO_TUNE_DEBUG=1 DTFE_RAM_GB=64 "${BIN2D}" "${SNAP2D}" "${TMP}/da_h" --grid 128 "${COMMON[@]}" --field density_a \
+    env LAMINA_AUTO_TUNE_DEBUG=1 LAMINA_RAM_GB=64 "${BIN2D}" "${SNAP2D}" "${TMP}/da_h" --grid 128 "${COMMON[@]}" --field density_a \
         --partition 3 3 --max-concurrent 4 --auto-tune-report > "${TMP}/da_h_rep.txt" 2>&1 || true
     "${BIN2D}" "${SNAP2D}" "${TMP}/da_h" --grid 128 "${COMMON[@]}" --field density_a --partition 3 3 --max-concurrent 4 \
         --verbose 2 > "${TMP}/da_h_run.txt" 2>&1 || true
@@ -247,8 +247,8 @@ np.stack([X.ravel(), Y.ravel(), np.full(X.size, 0.5 * float(sys.argv[2]))], 1).a
 PYEOF
 IR=("${SNAP}" "${TMP}/da_i" --grid 192 "${COMMON[@]}" --field density_a velocity_a gradient_a --partition 2 2 2
     --auto-tune-report)
-env DTFE_RAM_GB=64 "${BIN}" "${IR[@]}" --max-concurrent 1 > "${TMP}/da_i0.txt" 2>&1 || true
-env DTFE_RAM_GB=64 DTFE_AUTO_PTS_N=4194304 DTFE_AUTO_PTS_VEL_GRAD=1 "${BIN}" "${IR[@]}" --max-concurrent 1 \
+env LAMINA_RAM_GB=64 "${BIN}" "${IR[@]}" --max-concurrent 1 > "${TMP}/da_i0.txt" 2>&1 || true
+env LAMINA_RAM_GB=64 LAMINA_AUTO_PTS_N=4194304 LAMINA_AUTO_PTS_VEL_GRAD=1 "${BIN}" "${IR[@]}" --max-concurrent 1 \
     --sample-points "${TMP}/da_i_plane.bin" > "${TMP}/da_i1.txt" 2>&1 || true
 p1="$(field pts_gb "${TMP}/da_i1.txt")"; f0="$(field fixed_gb "${TMP}/da_i0.txt")"; f1="$(field fixed_gb "${TMP}/da_i1.txt")"
 ok="$(awk -v p="${p1:-0}" -v a="${f0:-0}" -v b="${f1:-0}" 'BEGIN{print (p > 1.362 && p < 1.372 && b - a > p - 0.02 && b - a < p + 0.02) ? 1 : 0}')"
@@ -258,9 +258,9 @@ s0="$(field snapshot_gb "${TMP}/da_i0.txt")"; l0="$(field lookahead_gb "${TMP}/d
 check_ok "I2/I3 a CPU run counts no GPU snapshot and no look-ahead (${s0:-?}, ${l0:-?})" \
       "$([ "${s0}" = "0.000" ] && [ "${l0}" = "0.000" ] && echo 1 || echo 0)"
 if [ "${GPU}" = 1 ]; then
-    env DTFE_RAM_GB=64 "${BIN}" "${IR[@]}" --max-concurrent 2 --gpu > "${TMP}/da_i2.txt" 2>&1 || true
-    env DTFE_RAM_GB=64 "${BIN}" "${IR[@]}" --max-concurrent 2 --gpu --no-overlap > "${TMP}/da_i4.txt" 2>&1 || true
-    env DTFE_RAM_GB=64 "${BIN}" "${IR[@]}" --max-concurrent 2 --gpu --sampled > "${TMP}/da_i3.txt" 2>&1 || true
+    env LAMINA_RAM_GB=64 "${BIN}" "${IR[@]}" --max-concurrent 2 --gpu > "${TMP}/da_i2.txt" 2>&1 || true
+    env LAMINA_RAM_GB=64 "${BIN}" "${IR[@]}" --max-concurrent 2 --gpu --no-overlap > "${TMP}/da_i4.txt" 2>&1 || true
+    env LAMINA_RAM_GB=64 "${BIN}" "${IR[@]}" --max-concurrent 2 --gpu --sampled > "${TMP}/da_i3.txt" 2>&1 || true
     s2="$(field snapshot_gb "${TMP}/da_i2.txt")"; s3="$(field snapshot_gb "${TMP}/da_i3.txt")"
     # the exact average's run-wide 128-bit words: 16 B of snapshot per 4 B grid component, the sampled average's
     # 64-bit words 8 B (the GB carry three decimals: a few per cent of play)
@@ -270,9 +270,9 @@ if [ "${GPU}" = 1 ]; then
     q2="$(field predicted_gb "${TMP}/da_i2.txt")"; q4="$(field predicted_gb "${TMP}/da_i4.txt")"
     check_ok "I3 --gpu over 8 partitions: the look-ahead (${l2:-?} GB) is in predicted_gb (${q4:-?} -> ${q2:-?}); none with --no-overlap (${l4:-?})" \
           "$(awk -v l="${l2:-0}" -v m="${l4:-1}" -v a="${q4:-0}" -v b="${q2:-0}" 'BEGIN{d = b - a - l; print (l > 0.01 && m == 0 && d > -0.011 && d < 0.011) ? 1 : 0}')"
-    # a budget between the plan without the look-ahead and the plan with it (the budget is 60% of DTFE_RAM_GB)
+    # a budget between the plan without the look-ahead and the plan with it (the budget is 60% of LAMINA_RAM_GB)
     ram="$(awk -v a="${q4:-0}" -v l="${l2:-0}" 'BEGIN{printf "%.4f", (a + l / 2.) / 0.6}')"
-    env DTFE_RAM_GB="${ram}" "${BIN}" "${IR[@]}" --max-concurrent 2 --gpu > "${TMP}/da_i5.txt" 2>&1 || true
+    env LAMINA_RAM_GB="${ram}" "${BIN}" "${IR[@]}" --max-concurrent 2 --gpu > "${TMP}/da_i5.txt" 2>&1 || true
     check_ok "I4 a budget that holds the plan (${q4:-?} GB) but not its look-ahead: switched off, said, over_budget=0" \
           "$(grep -q 'look-ahead off for this run' "${TMP}/da_i5.txt" && grep -Eq 'lookahead_gb=0.000 over_budget=0$' "${TMP}/da_i5.txt" \
              && echo 1 || echo 0)"
@@ -288,15 +288,15 @@ if grep -aq "parallel, TBB" "${BIN}" && [ "${NCPU}" -ge 4 ]; then
     JR=("${SNAP}" "${TMP}/da_j" --grid 192 "${COMMON[@]}" --field density_a velocity_a gradient_a --partition 2 2 2
         --auto-tune-report --no-overlap)
     for t in 1 2; do
-        env DTFE_GPU=0 DTFE_RAM_GB=64 DTFE_AUTO_TUNE_DEBUG=1 "${BIN}" "${JR[@]}" --max-concurrent "${t}" > "${TMP}/da_j${t}.txt" 2>&1 || true
-        env DTFE_GPU=0 DTFE_RAM_GB=64 DTFE_AUTO_TUNE_DEBUG=1 "${BIN}" "${JR[@]}" --max-concurrent "${t}" --parallel-triangulation \
+        env LAMINA_GPU=0 LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${JR[@]}" --max-concurrent "${t}" > "${TMP}/da_j${t}.txt" 2>&1 || true
+        env LAMINA_GPU=0 LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${JR[@]}" --max-concurrent "${t}" --parallel-triangulation \
             > "${TMP}/da_j${t}f.txt" 2>&1 || true
     done
     # one tessellation on a 32^3 grid, whose deposit phase is smaller than the insert's copies
     JC=("${SNAP}" "${TMP}/da_j" --grid 32 "${COMMON[@]}" --field density_a velocity_a gradient_a --partition 2 2 2
         --auto-tune-report --max-concurrent 1 --no-overlap)
-    env DTFE_GPU=0 DTFE_RAM_GB=64 DTFE_AUTO_TUNE_DEBUG=1 "${BIN}" "${JC[@]}" > "${TMP}/da_jc.txt" 2>&1 || true
-    env DTFE_GPU=0 DTFE_RAM_GB=64 DTFE_AUTO_TUNE_DEBUG=1 "${BIN}" "${JC[@]}" --parallel-triangulation > "${TMP}/da_jcf.txt" 2>&1 || true
+    env LAMINA_GPU=0 LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${JC[@]}" > "${TMP}/da_jc.txt" 2>&1 || true
+    env LAMINA_GPU=0 LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${JC[@]}" --parallel-triangulation > "${TMP}/da_jcf.txt" 2>&1 || true
     busiest() { sed -n 's/^AUTO-TUNE-DEBUG standard: .* busiest partition [0-9]* of [0-9]*: \([0-9]*\) padded vertices.*/\1/p' "$1" | head -1; }
     # per padded vertex the parallel insert's transient less the sequential insert's particle copy.
     if precision_double; then jbase=24; jslope=104; else jbase=36; jslope=80; fi
@@ -325,9 +325,9 @@ echo ">> K: a look-ahead the parallel insert's copies leave no room for"
 if [ "${GPU}" = 1 ] && grep -aq "parallel, TBB" "${BIN}" && [ "${NCPU}" -ge 4 ]; then
     KR=("${SNAP}" "${TMP}/da_k" --grid 192 "${COMMON[@]}" --field density_a velocity_a gradient_a --partition 2 2 2 --gpu
         --auto-tune-report)
-    k_rep() {  # $1 = tag, $2 = DTFE_RAM_GB, then options
+    k_rep() {  # $1 = tag, $2 = LAMINA_RAM_GB, then options
         local tag="$1" ram="$2"; shift 2
-        env DTFE_RAM_GB="${ram}" "${BIN}" "${KR[@]}" "$@" > "${TMP}/da_k_${tag}.txt" 2>&1 || true
+        env LAMINA_RAM_GB="${ram}" "${BIN}" "${KR[@]}" "$@" > "${TMP}/da_k_${tag}.txt" 2>&1 || true
     }
     # K1, a team of 2 on 128^3 particles (on 64^3 the forced insert moves the look-ahead too little to show in the report)
     SNAPK="${TMP}/dat_crossed128_k.hdf5"
@@ -335,9 +335,9 @@ if [ "${GPU}" = 1 ] && grep -aq "parallel, TBB" "${BIN}" && [ "${NCPU}" -ge 4 ];
         --amplitude-factor 3.0 >/dev/null
     KR1=("${SNAPK}" "${TMP}/da_k" --grid 192 "${COMMON[@]}" --field density_a velocity_a gradient_a --partition 2 2 2
          --gpu --auto-tune-report --max-concurrent 2)
-    k1_rep() {  # $1 = tag, $2 = DTFE_RAM_GB, then options
+    k1_rep() {  # $1 = tag, $2 = LAMINA_RAM_GB, then options
         local tag="$1" ram="$2"; shift 2
-        env DTFE_RAM_GB="${ram}" "${BIN}" "${KR1[@]}" "$@" > "${TMP}/da_k_${tag}.txt" 2>&1 || true
+        env LAMINA_RAM_GB="${ram}" "${BIN}" "${KR1[@]}" "$@" > "${TMP}/da_k_${tag}.txt" 2>&1 || true
     }
     k1_rep b2 64 --no-overlap --parallel-triangulation
     k1_rep p0 64
@@ -391,21 +391,21 @@ echo ">> L: the GPU deposit runs a given split with one tessellation per partiti
 if [ "${GPU}" = 1 ]; then
     LR=("${SNAP}" "${TMP}/da_l" --grid 192 "${COMMON[@]}" --field density_a velocity_a gradient_a --partition 2 2 2 --gpu
         --auto-tune-report)
-    env DTFE_RAM_GB=64 "${BIN}" "${LR[@]}" --max-concurrent 1 > "${TMP}/da_l1.txt" 2>&1 || true
-    env DTFE_RAM_GB=64 "${BIN}" "${LR[@]}" > "${TMP}/da_la.txt" 2>&1 || true
+    env LAMINA_RAM_GB=64 "${BIN}" "${LR[@]}" --max-concurrent 1 > "${TMP}/da_l1.txt" 2>&1 || true
+    env LAMINA_RAM_GB=64 "${BIN}" "${LR[@]}" > "${TMP}/da_la.txt" 2>&1 || true
     a1="$(field predicted_gb "${TMP}/da_l1.txt")"; l1="$(field lookahead_gb "${TMP}/da_l1.txt")"
     r1="$(grep -E "${REPORT_RE}" "${TMP}/da_l1.txt" | head -1 | sed 's/ mc=[0-9]* / mc=X /' || true)"
     ra="$(grep -E "${REPORT_RE}" "${TMP}/da_la.txt" | head -1 | sed 's/ mc=[0-9]* / mc=X /' || true)"
     check_ok "L1 the tuner's threads: mc=1 with its look-ahead (${l1:-?} GB), the '--max-concurrent 1' plan" \
           "$(grep -Eq '^AUTO-TUNE-REPORT partition=2 mc=1 .*over_budget=0$' "${TMP}/da_la.txt" && [ -n "${r1}" ] \
              && [ "${ra}" = "${r1}" ] && awk -v l="${l1:-0}" 'BEGIN{exit !(l > 0)}' && echo 1 || echo 0)"
-    # half way between the plan without its look-ahead and with it (60% of DTFE_RAM_GB)
+    # half way between the plan without its look-ahead and with it (60% of LAMINA_RAM_GB)
     lr="$(awk -v a="${a1:-0}" -v l="${l1:-0}" 'BEGIN{if (a > 0 && l > 0.04) printf "%.4f", (a - l/2)/0.6}')"
     if [ -n "${lr}" ]; then
         lbud="$(awk -v r="${lr}" 'BEGIN{printf "%.2f", 0.6*r}')"
-        env DTFE_RAM_GB="${lr}" "${BIN}" "${LR[@]}" > "${TMP}/da_lp.txt" 2>&1 || true
-        env DTFE_RAM_GB="${lr}" "${BIN}" "${LR[@]}" --run-mode gentle > "${TMP}/da_lg.txt" 2>&1 || true
-        env DTFE_RAM_GB="${lr}" "${BIN}" "${LR[@]}" --run-mode balanced > "${TMP}/da_lb.txt" 2>&1 || true
+        env LAMINA_RAM_GB="${lr}" "${BIN}" "${LR[@]}" > "${TMP}/da_lp.txt" 2>&1 || true
+        env LAMINA_RAM_GB="${lr}" "${BIN}" "${LR[@]}" --run-mode gentle > "${TMP}/da_lg.txt" 2>&1 || true
+        env LAMINA_RAM_GB="${lr}" "${BIN}" "${LR[@]}" --run-mode balanced > "${TMP}/da_lb.txt" 2>&1 || true
         rp="$(grep -E "${REPORT_RE}" "${TMP}/da_lp.txt" | head -1 || true)"
         check_ok "L2 performance at a budget of ${lbud} GB (with its look-ahead ${a1:-?} GB): mc=1, the look-ahead off (said)" \
               "$(grep -Eq '^AUTO-TUNE-REPORT partition=2 mc=1 .*lookahead_gb=0.000 over_budget=0$' "${TMP}/da_lp.txt" \
@@ -428,12 +428,12 @@ MR=("${SNAP}" "${TMP}/da_m" --grid 192 "${COMMON[@]}" --field density_a velocity
     --auto-tune-report)
 if [ "${GPU}" = 1 ]; then MR+=(--gpu); fi   # (the GPU snapshot and the look-ahead follow the team too)
 for t in 4 5; do
-    env DTFE_RAM_GB=64 DTFE_TEST_TUNE_UNIFORM=1 DTFE_AUTO_TUNE_DEBUG=1 "${BIN}" "${MR[@]}" --max-concurrent "${t}" \
+    env LAMINA_RAM_GB=64 LAMINA_TEST_TUNE_UNIFORM=1 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${MR[@]}" --max-concurrent "${t}" \
         > "${TMP}/da_m${t}.txt" 2>&1 || true
 done
 m4="$(grep -E "${REPORT_RE}" "${TMP}/da_m4.txt" | head -1 | sed 's/ mc=[0-9]* / /' || true)"
 m5="$(grep -E "${REPORT_RE}" "${TMP}/da_m5.txt" | head -1 | sed 's/ mc=[0-9]* / /' || true)"
-check_ok "M1 the uniform count (DTFE_TEST_TUNE_UNIFORM=1) plans '--max-concurrent 5' as the team of 4 it runs: the report of '--max-concurrent 4' but its mc" \
+check_ok "M1 the uniform count (LAMINA_TEST_TUNE_UNIFORM=1) plans '--max-concurrent 5' as the team of 4 it runs: the report of '--max-concurrent 4' but its mc" \
       "$(grep -q '^AUTO-TUNE-DEBUG standard: uniform' "${TMP}/da_m5.txt" && [ -n "${m4}" ] && [ "${m4}" = "${m5}" ] && echo 1 || echo 0)"
 # 64^3 particles over 2^3 partitions, each of the 2 x 2 x 1 sub-boxes padded by 10 spacings of 64 per side:
 # N^3/8 x (1 + 2 x 10/N x 2 x 2)^2 x (1 + 2 x 10/N x 2): 269568 at N=64 (the isotropic 4^(1/3) of before: 259067)
@@ -448,8 +448,8 @@ echo ">> N: the zero fill of the largest scratch-backed grid at start-up (--scra
 NSC="${TMP}/da_n_scratch"; mkdir -p "${NSC}"
 NR=("${SNAP}" "${TMP}/da_n" --grid 384 "${COMMON[@]}" --field density_a velocity_a divergence_a --partition 4 4 4
     --max-concurrent 1 --auto-tune-report)
-env DTFE_RAM_GB=64 "${BIN}" "${NR[@]}" --scratch-dir "${NSC}" > "${TMP}/da_n1.txt" 2>&1 || true
-env DTFE_RAM_GB=64 "${BIN}" "${NR[@]}" > "${TMP}/da_n0.txt" 2>&1 || true
+env LAMINA_RAM_GB=64 "${BIN}" "${NR[@]}" --scratch-dir "${NSC}" > "${TMP}/da_n1.txt" 2>&1 || true
+env LAMINA_RAM_GB=64 "${BIN}" "${NR[@]}" > "${TMP}/da_n0.txt" 2>&1 || true
 pn="$(field predicted_gb "${TMP}/da_n1.txt")"
 # the particles (36 B a particle, 72 in the double build), the density, velocity and gradient grids (1, 3 and 9
 # components) each on the heap under 1 GB and file-backed from it, the largest file-backed one zero-filled
@@ -479,11 +479,11 @@ check_ok "N3 --scratch-dir: after the loop the derived divergence on the heap be
       "$(awk -v a="${nf:-0}" -v e="${fexp}" 'BEGIN{d = a - e; exit !(d > -0.011 && d < 0.011)}' && echo 1 || echo 0)"
 NA=("${SNAP}" "${TMP}/da_n" --grid 128 "${COMMON[@]}" --field density_a velocity_a gradient_a divergence_a shear_a
     vorticity_a tweb_a vweb_a --lambda-th 0.3 --partition 2 2 2 --max-concurrent 1 --auto-tune-report)
-env DTFE_RAM_GB=64 DTFE_SCRATCH_MIN_GB=1000 "${BIN}" "${NA[@]}" --scratch-dir "${NSC}" > "${TMP}/da_n4s.txt" 2>&1 || true
-env DTFE_RAM_GB=64 "${BIN}" "${NA[@]}" > "${TMP}/da_n4.txt" 2>&1 || true
+env LAMINA_RAM_GB=64 LAMINA_SCRATCH_MIN_GB=1000 "${BIN}" "${NA[@]}" --scratch-dir "${NSC}" > "${TMP}/da_n4s.txt" 2>&1 || true
+env LAMINA_RAM_GB=64 "${BIN}" "${NA[@]}" > "${TMP}/da_n4.txt" 2>&1 || true
 r4s="$(grep -E "${REPORT_RE}" "${TMP}/da_n4s.txt" | head -1 || true)"
 r4="$(grep -E "${REPORT_RE}" "${TMP}/da_n4.txt" | head -1 || true)"
-check_ok "N4 --scratch-dir with no allocation at the threshold (DTFE_SCRATCH_MIN_GB=1000): the report without it" \
+check_ok "N4 --scratch-dir with no allocation at the threshold (LAMINA_SCRATCH_MIN_GB=1000): the report without it" \
       "$([ -n "${r4}" ] && [ "${r4}" = "${r4s}" ] && echo 1 || echo 0)"
 rm -rf "${TMP}"/da_n*
 
@@ -509,9 +509,9 @@ PYEOF
     for a in plain approx; do
         na=()
         if [ "${a}" = approx ]; then na=(--approx-phase-space-density); fi
-        env DTFE_RAM_GB=64 DTFE_AUTO_TUNE_DEBUG=1 "${BIN}" "${NR[@]}" --exact ${na[@]+"${na[@]}"} \
+        env LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${NR[@]}" --exact ${na[@]+"${na[@]}"} \
             > "${TMP}/da_n_${a}.txt" 2>&1 || true
-        env DTFE_RAM_GB=64 DTFE_AUTO_TUNE_DEBUG=1 "${BIN}" "${NR[@]}" --sampled ${na[@]+"${na[@]}"} \
+        env LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1 "${BIN}" "${NR[@]}" --sampled ${na[@]+"${na[@]}"} \
             > "${TMP}/da_n_${a}_sampled.txt" 2>&1 || true
     done
     n1="$(on_top "${TMP}/da_n_plain.txt")"; n1s="$(on_top "${TMP}/da_n_plain_sampled.txt")"

@@ -132,7 +132,7 @@ def provenance(products, n_voids: int, frame, cat=None) -> dict:
         "cut_min_axis_cells": float(config.ELLIPSOID_CUT_RULES["min_axis_cells"]),
         "cut_max_axis_sigma": float(config.ELLIPSOID_CUT_RULES["max_axis_sigma"]),
         "cut_max_axis_box_frac": float(config.ELLIPSOID_CUT_RULES["max_axis_box_frac"]),
-        "void_gate": pipeline.void_gate(),             # DTFE_VOID_GATE: 'none' drops the max-axis clause
+        "void_gate": pipeline.void_gate(),             # LAMINA_VOID_GATE: 'none' drops the max-axis clause
         # how R_v was measured (pipeline.r_v_settings): shells every step sigma out to max sigma (or L/2), dirs each
         "r_v_step_sigma": float(rv[0]),
         "r_v_max_sigma": float(rv[1]),

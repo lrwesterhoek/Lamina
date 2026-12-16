@@ -335,7 +335,7 @@
      "kind": "bool",
      "default": false,
      "choices": [],
-     "help": "also the size function at fixed radius: the raw -0.8 radius of the distinct voids from catalogues at the smoothings beside, against the Vdn model over the radii where every smoothing is complete, at z = 0, 0.5, 1 and 2 (void_population/<sim>/gatenone). Its own step, run UNGATED (DTFE_VOID_GATE=none, shown in the command): the ellipsoid gate cuts the large voids differently at each smoothing",
+     "help": "also the size function at fixed radius: the raw -0.8 radius of the distinct voids from catalogues at the smoothings beside, against the Vdn model over the radii where every smoothing is complete, at z = 0, 0.5, 1 and 2 (void_population/<sim>/gatenone). Its own step, run UNGATED (LAMINA_VOID_GATE=none, shown in the command): the ellipsoid gate cuts the large voids differently at each smoothing",
      "limits": [],
      "row": "Fixed R"
     },
@@ -664,9 +664,9 @@
   {
    "key": "voidcat",
    "title": "Void catalogue build",
-   "script": "gui/void_cache.py",
+   "script": "lamina voids",
    "per": "snapshot",
-   "about": "Builds the void catalogue of each selected snapshot's grids into the analysis cache (about a minute and 10 GB at 512 cubed; refused when the memory is not free), so the void figures and the Explore outlines need not. The estimator and grid prefix are this tab's.",
+   "about": "Builds the void catalogue of each selected snapshot's grids with lamina voids into lamina's cache, where the command line finds it too (block-averaged first when the memory is not free), as the Runs tab's Build void catalogue, so Explore's outlines need not wait for it. The estimator and grid prefix are this tab's.",
    "output": "(no figures)",
    "common": false,
    "opts": []

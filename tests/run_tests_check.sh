@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The suites' own skip / fail contract (SKIP exits 0 unless DTFE_TEST_REQUIRED=1), run on copies beside stand-in binaries.
+# The suites' own skip / fail contract (SKIP exits 0 unless LAMINA_TEST_REQUIRED=1), run on copies beside stand-in binaries.
 # Cases R1-R5 and D1 print their own labels.
 # Usage: tests/run_tests_check.sh [--no-build]   (--no-build is accepted and ignored: nothing is built)
 set -uo pipefail
@@ -10,7 +10,7 @@ source "${SCRIPT_DIR}/lib.sh"   # PY: the python with numpy and h5py
 # (no precision.sh: the cases set the precision themselves) a missing ./DTFE is a skip, or a failure when required
 # (skip_or_fail, tests/lib.sh)
 [ -x ./DTFE ] || skip_or_fail "./DTFE is not built (make DTFE)"
-TMP="${DTFE_TEST_TMP:-${TMPDIR:-/tmp}/dtfe-tests}/run_tests_check"
+TMP="${LAMINA_TEST_TMP:-${TMPDIR:-/tmp}/dtfe-tests}/run_tests_check"
 rm -rf "$TMP"; mkdir -p "$TMP/rt/tests" "$TMP/dc/tests" "$TMP/dc/scripts"
 
 fails=0
@@ -38,18 +38,18 @@ chmod +x "$TMP/rt/DTFE"
 rt() {
     local log="$1" ref="$2"; shift 2
     local rc=0
-    env -u DTFE_TEST_PRECISION -u DTFE_TEST_REQUIRED -u STUB_HELP REAL_DTFE="$ROOT/DTFE" \
-        DTFE_TEST_REFERENCE_DIR="$ref" "$@" "$PY" "$TMP/rt/tests/run_tests.py" > "$log" 2>&1 || rc=$?
+    env -u LAMINA_TEST_PRECISION -u LAMINA_TEST_REQUIRED -u STUB_HELP REAL_DTFE="$ROOT/DTFE" \
+        LAMINA_TEST_REFERENCE_DIR="$ref" "$@" "$PY" "$TMP/rt/tests/run_tests.py" > "$log" 2>&1 || rc=$?
     echo "$rc"
 }
 fresh() { mktemp -d "$TMP/ref.XXXXXX"; }
 
 echo ">> R1: --full-help exits 3"
 for req in 0 1; do
-    rc=$(rt "$TMP/r1_$req.log" "$(fresh)" STUB_HELP=fail DTFE_TEST_REQUIRED=$req)
+    rc=$(rt "$TMP/r1_$req.log" "$(fresh)" STUB_HELP=fail LAMINA_TEST_REQUIRED=$req)
     check_rc "$([ "$rc" = "1" ] && [ "$(count "$TMP/r1_$req.log" '^  FAIL  exact_average_(lattice|convergence) -- DTFE --full-help exited with 3$')" = "2" ] \
              && [ "$(count "$TMP/r1_$req.log" '^  FAIL ')" = "2" ] && echo 0 || echo 1)" \
-          "DTFE_TEST_REQUIRED=$req: both exact-average tests FAIL (--full-help exited with 3), nothing else does, exit 1 ($rc)"
+          "LAMINA_TEST_REQUIRED=$req: both exact-average tests FAIL (--full-help exited with 3), nothing else does, exit 1 ($rc)"
 done
 echo ">> R2: --full-help without --sampled"
 rc=$(rt "$TMP/r2_0.log" "$(fresh)" STUB_HELP=noflag)
@@ -57,17 +57,17 @@ check_rc "$([ "$rc" = "0" ] && [ "$(count "$TMP/r2_0.log" '^  SKIP  exact_averag
          && [ "$(count "$TMP/r2_0.log" '^  FAIL ')" = "0" ] && echo 0 || echo 1)" \
       "both exact-average tests SKIP (DTFE has no --sampled), no failure, exit 0 ($rc)"
 check_rc "$(has01 "$TMP/r2_0.log" '^Results: [0-9]+/[0-9]+ passed, 3 skipped$')" "... the Results line counts them (and the regression's) as skipped"
-rc=$(rt "$TMP/r2_1.log" "$(fresh)" STUB_HELP=noflag DTFE_TEST_REQUIRED=1)
-check_rc "$([ "$rc" = "1" ] && [ "$(count "$TMP/r2_1.log" '^  FAIL  exact_average_(lattice|convergence) -- DTFE_TEST_REQUIRED=1, but DTFE has no --sampled$')" = "2" ] \
-         && echo 0 || echo 1)" "DTFE_TEST_REQUIRED=1: both FAIL instead, exit 1 ($rc)"
-echo ">> R3: no regression reference (a fresh DTFE_TEST_REFERENCE_DIR)"
+rc=$(rt "$TMP/r2_1.log" "$(fresh)" STUB_HELP=noflag LAMINA_TEST_REQUIRED=1)
+check_rc "$([ "$rc" = "1" ] && [ "$(count "$TMP/r2_1.log" '^  FAIL  exact_average_(lattice|convergence) -- LAMINA_TEST_REQUIRED=1, but DTFE has no --sampled$')" = "2" ] \
+         && echo 0 || echo 1)" "LAMINA_TEST_REQUIRED=1: both FAIL instead, exit 1 ($rc)"
+echo ">> R3: no regression reference (a fresh LAMINA_TEST_REFERENCE_DIR)"
 ref="$(fresh)"
-rc=$(rt "$TMP/r3.log" "$ref" DTFE_TEST_REQUIRED=1)
+rc=$(rt "$TMP/r3.log" "$ref" LAMINA_TEST_REQUIRED=1)
 check_rc "$([ "$rc" = "0" ] && [ "$(has01 "$TMP/r3.log" "^  SKIP  regression -- no reference in ")" = "0" ] \
          && [ "$(count "$TMP/r3.log" '^  FAIL ')" = "0" ] && echo 0 || echo 1)" \
-      "the regression is a SKIP and the run exits 0 even under DTFE_TEST_REQUIRED=1 ($rc)"
+      "the regression is a SKIP and the run exits 0 even under LAMINA_TEST_REQUIRED=1 ($rc)"
 check_rc "$(has01 "$TMP/r3.log" '^Results: ([0-9]+)/[0-9]+ passed, 1 skipped$')" "... the Results line says '1 skipped'"
-rc=$(rt "$TMP/r3b.log" "$ref" DTFE_TEST_REQUIRED=1)
+rc=$(rt "$TMP/r3b.log" "$ref" LAMINA_TEST_REQUIRED=1)
 check_rc "$([ "$rc" = "0" ] && [ -s "$ref/regression_periodic.txt" ] && [ "$(has01 "$TMP/r3b.log" '^  PASS  regression$')" = "0" ] \
          && [ "$(has01 "$TMP/r3b.log" 'skipped')" = "1" ] && echo 0 || echo 1)" \
       "... it wrote a reference, and the next run compares against it: PASS, nothing skipped ($rc)"
@@ -93,26 +93,26 @@ if [ -s "$STORED" ]; then
 else
     check_rc 1 "the stored reference $STORED exists"
 fi
-echo ">> R4: DTFE_TEST_PRECISION=double without ./DTFE-double"
-rc=$(rt "$TMP/r4_0.log" "$(fresh)" DTFE_TEST_PRECISION=double)
+echo ">> R4: LAMINA_TEST_PRECISION=double without ./DTFE-double"
+rc=$(rt "$TMP/r4_0.log" "$(fresh)" LAMINA_TEST_PRECISION=double)
 check_rc "$([ "$rc" = "0" ] && [ "$(has01 "$TMP/r4_0.log" '^SKIP: .*DTFE-double is not built')" = "0" ] && echo 0 || echo 1)" "SKIP: and exit 0 ($rc)"
-rc=$(rt "$TMP/r4_1.log" "$(fresh)" DTFE_TEST_PRECISION=double DTFE_TEST_REQUIRED=1)
+rc=$(rt "$TMP/r4_1.log" "$(fresh)" LAMINA_TEST_PRECISION=double LAMINA_TEST_REQUIRED=1)
 check_rc "$([ "$rc" = "1" ] && [ "$(has01 "$TMP/r4_1.log" '^FAIL \(required\): .*DTFE-double is not built')" = "0" ] && echo 0 || echo 1)" \
-      "DTFE_TEST_REQUIRED=1: FAIL (required): and exit 1 ($rc)"
+      "LAMINA_TEST_REQUIRED=1: FAIL (required): and exit 1 ($rc)"
 
 echo ">> D1: ps_double_check.sh beside ./DTFE and ./PS-DTFE only"
 # the suite and what it sources (tests/lib.sh: skip_or_fail; lib.sh sources scripts/h5py_python.sh)
 cp tests/ps_double_check.sh tests/lib.sh "$TMP/dc/tests/"; cp scripts/h5py_python.sh "$TMP/dc/scripts/"
 printf '#!/bin/sh\nexit 0\n' > "$TMP/dc/DTFE"; cp "$TMP/dc/DTFE" "$TMP/dc/PS-DTFE"; chmod +x "$TMP/dc/DTFE" "$TMP/dc/PS-DTFE"
 for req in 0 1; do
-    rc=0; env -u DTFE_TEST_PRECISION DTFE_TEST_REQUIRED=$req DTFE_TEST_TMP="$TMP/dc_tmp" bash "$TMP/dc/tests/ps_double_check.sh" --no-build \
+    rc=0; env -u LAMINA_TEST_PRECISION LAMINA_TEST_REQUIRED=$req LAMINA_TEST_TMP="$TMP/dc_tmp" bash "$TMP/dc/tests/ps_double_check.sh" --no-build \
         > "$TMP/d1_$req.out" 2> "$TMP/d1_$req.err" || rc=$?
     if [ "$req" = "0" ]; then
         check_rc "$([ "$rc" = "0" ] && [ "$(has01 "$TMP/d1_0.out" '^SKIP: \./DTFE-double is not built')" = "0" ] && echo 0 || echo 1)" "SKIP: and exit 0 ($rc)"
     else
         check_rc "$([ "$rc" = "1" ] && [ "$(has01 "$TMP/d1_1.err" '^FAIL \(required\): \./DTFE-double is not built')" = "0" ] \
                  && [ "$(has01 "$TMP/d1_1.out" 'SKIP')" = "1" ] && echo 0 || echo 1)" \
-              "DTFE_TEST_REQUIRED=1: FAIL (required): on stderr, no SKIP, exit 1 ($rc)"
+              "LAMINA_TEST_REQUIRED=1: FAIL (required): on stderr, no SKIP, exit 1 ($rc)"
     fi
 done
 check_rc "$([ ! -e "$TMP/dc_tmp/double_check/waves.hdf5" ] && echo 0 || echo 1)" "... it stops before generating any data"

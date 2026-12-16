@@ -19,7 +19,7 @@ ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
 source "${SCRIPT_DIR}/precision.sh"
 
-TMP="${DTFE_TEST_TMP}/pointeval_stack"
+TMP="${LAMINA_TEST_TMP}/pointeval_stack"
 rm -rf "${TMP}"
 mkdir -p "${TMP}"
 CACHE="$(mktemp -d "${TMPDIR:-/tmp}/dtfe-stack-tess.XXXXXX")"   # a local, non-synced volume, as the cache needs
@@ -100,10 +100,10 @@ rcp2=$?
 set -e
 echo ">> E6: stream counts above the cap (lowered to 1: the waves' 3-stream cells) kept exactly"
 set +e
-DTFE_STACK_STREAMS_CAP=1 "${TOOL[@]}" --method exact --nu 64 --slices 32 --fields density streams \
+LAMINA_STACK_STREAMS_CAP=1 "${TOOL[@]}" --method exact --nu 64 --slices 32 --fields density streams \
     --slices-per-run 8 -o "${TMP}/C" > "${TMP}/E6.log" 2>&1
 rc6=$?
-DTFE_STACK_STREAMS_CAP=1 "${TOOL[@]}" --nu 64 --slices 32 --partition 2 --max-slices 2 -o "${TMP}/Q" \
+LAMINA_STACK_STREAMS_CAP=1 "${TOOL[@]}" --nu 64 --slices 32 --partition 2 --max-slices 2 -o "${TMP}/Q" \
     > "${TMP}/E6q.log" 2>&1
 rc6q=$?
 set -e
@@ -122,7 +122,7 @@ import numpy as np
 sys.path.insert(0, "python")
 from dtfelib.pointstack import PointStack
 tmp = Path(sys.argv[1])
-real = np.float64 if __import__("os").environ.get("DTFE_TEST_REAL") == "float64" else np.float32
+real = np.float64 if __import__("os").environ.get("LAMINA_TEST_REAL") == "float64" else np.float32
 fails = 0
 def ok(label, cond):
     global fails

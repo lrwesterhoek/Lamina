@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # PS-DTFE arbitrary-point evaluation (--sample-points) correctness check.
 #   A uniform box   B pancake against the nSub=1 deposit   C partition split   D ragged --ps-per-stream layout   E text vs binary input
-#   F --ps-per-stream-ids   G --pts-den-grad   H --pts-vel-grad   I packed records (DTFE_PTS_FULL_RECORDS=1)
+#   F --ps-per-stream-ids   G --pts-den-grad   H --pts-vel-grad   I packed records (LAMINA_PTS_FULL_RECORDS=1)
 # Usage: tests/ps_point_eval_check.sh [--no-build]   (needs numpy and h5py)
 
 set -euo pipefail
@@ -10,12 +10,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 
 N="${N:-24}"; GRID="${GRID:-48}"; BOX="${BOX:-100.0}"
 BIN="${PS_BIN}"
 precision_require "${BIN}"
-TMP="${DTFE_TEST_TMP}"
+TMP="${LAMINA_TEST_TMP}"
 # input/point file names must NOT share a prefix with the output roots (rm -f "<root>".*)
 SNAP_UNI="${TMP}/ppe_input_uniform.hdf5"
 SNAP_PAN="${TMP}/ppe_input_pancake.hdf5"
@@ -98,7 +98,7 @@ if grep -q -- '--ps-per-stream-ids' <<<"${FULL_HELP}"; then
     done
     echo "   OK"
 else
-    [ "${DTFE_TEST_REQUIRED:-0}" = "1" ] && { echo "FAIL (required): this PS-DTFE has no --ps-per-stream-ids" >&2; exit 1; }
+    [ "${LAMINA_TEST_REQUIRED:-0}" = "1" ] && { echo "FAIL (required): this PS-DTFE has no --ps-per-stream-ids" >&2; exit 1; }
     echo ">> (F) skipped: this PS-DTFE binary has no --ps-per-stream-ids"
 fi
 
@@ -149,7 +149,7 @@ PY
     echo ">> run 10: jitter-free pancake, serial, FD probe points"
     run "${TMP}/ppe_grad_fd" "${SNAP_PAN0}" --periodic --sample-points "${PTS_FD}"
 else
-    [ "${DTFE_TEST_REQUIRED:-0}" = "1" ] && { echo "FAIL (required): this PS-DTFE has no --pts-den-grad" >&2; exit 1; }
+    [ "${LAMINA_TEST_REQUIRED:-0}" = "1" ] && { echo "FAIL (required): this PS-DTFE has no --pts-den-grad" >&2; exit 1; }
     echo ">> (G) skipped: this PS-DTFE binary has no --pts-den-grad"
 fi
 
@@ -173,10 +173,10 @@ else
 fi
 
 if [ "${HAVE_IDS}" = "1" ] && [ "${HAVE_VELGRAD}" = "1" ]; then
-    echo ">> (I) packed per-point records == every member stored (DTFE_PTS_FULL_RECORDS=1)"
+    echo ">> (I) packed per-point records == every member stored (LAMINA_PTS_FULL_RECORDS=1)"
     for opts in "" "--ps-per-stream-ids --pts-den-grad --pts-vel-grad"; do
         run "${TMP}/ppe_pack" "${SNAP_PAN}" --periodic --partition 2 2 2 --sample-points "${PTS_BIN}" ${opts}
-        DTFE_PTS_FULL_RECORDS=1 run "${TMP}/ppe_full" "${SNAP_PAN}" --periodic --partition 2 2 2 \
+        LAMINA_PTS_FULL_RECORDS=1 run "${TMP}/ppe_full" "${SNAP_PAN}" --periodic --partition 2 2 2 \
             --sample-points "${PTS_BIN}" ${opts}
         n=0
         for f in "${TMP}"/ppe_full.pts_*; do
@@ -195,7 +195,7 @@ echo ">> checking the numbers ..."
 "${PY}" - "${TMP}" "${GRID}" "${HAVE_IDS}" "${HAVE_GRAD}" "${HAVE_VELGRAD}" <<'PY'
 import sys
 import numpy as np
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
 tmp, grid = sys.argv[1], int(sys.argv[2])
 have_ids = len(sys.argv) > 3 and sys.argv[3] == "1"

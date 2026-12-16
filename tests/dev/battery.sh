@@ -1,39 +1,35 @@
 #!/usr/bin/env bash
 # The local battery (macOS, Apple Silicon): CI's stages plus what CI cannot run -- the Metal GPU suites, single and
 # double precision -- and the Python suites under CI's numpy 1.26 / matplotlib 3.6 (Ubuntu 24.04's versions), with
-# no simulation data (DTFE_DATA_ROOT points at an empty folder, as on CI). Stages: see --list.
+# no simulation data (LAMINA_DATA_ROOT points at an empty folder, as on CI). Stages: see --list.
 # It builds the three binary pairs first (METAL=1, METAL=1 DOUBLE=1, DIM=2) and runs on this checkout; do not edit
 # the tree while it runs (the summary says if it changed).
 # split_bytes_check, ps_auto_tune_check and ps_scratch_check run only inside ci_core. ci_core and ci_double go on
 # past a failing step (CI_KEEP_GOING=1) and name every failed step at the end of their logs.
 #
-# Usage: tests/dev/battery.sh <scratch dir> [--ci-python PATH] [--gui-python PATH] [--only NAME,NAME...] [--list]
+# Usage: tests/dev/battery.sh <scratch dir> [--ci-python PATH] [--only NAME,NAME...] [--list]
 #   <scratch dir>   logs (<scratch>/battery/<stage>.log and SUMMARY.txt), the suites' temporary files and the
 #                   empty data root; any folder (a /tmp folder is fine: nothing in it is needed afterwards)
-#   --ci-python     python with CI's package versions for the '*_np126' stages (default $DTFE_CI_PYTHON, else
+#   --ci-python     python with CI's package versions for the '*_np126' stages (default $LAMINA_CI_PYTHON, else
 #                   ~/.venvs/dtfe-ci/bin/python); tests/dev/make_ci_venv.sh makes one
-#   --gui-python    python with PySide6 for the 'ci_gui' stage (default $DTFE_GUI_PYTHON, else
-#                   ~/.venvs/dtfe-gui/bin/python)
 #   --only          run only these stages (names as --list prints them; a name --list does not print selects nothing)
 #   --list          print the stage names and exit
 # Exit 0 when every stage that ran passed and the tree did not change during the run.
 set -uo pipefail
-unset DTFE_EXACT_AVERAGE   # the '_a' average's pin: an export from the caller's shell would steer every stage's runs
-unset DTFE_FACE_GRADIENT  # the gradient route's pin: both binaries read it, so an export would steer every PS stage too
+unset LAMINA_EXACT_AVERAGE   # the '_a' average's pin: an export from the caller's shell would steer every stage's runs
+unset LAMINA_FACE_GRADIENT  # the gradient route's pin: both binaries read it, so an export would steer every PS stage too
 # the run mode and the device, as tests/lib.sh pins them for the suites that source it; exported here, they reach
 # the direct python runs below too. A suite that tests the defaults unsets them itself
-export DTFE_RUN_MODE=performance
-export DTFE_GPU=0
+export LAMINA_RUN_MODE=performance
+export LAMINA_GPU=0
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 usage() { awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "${BASH_SOURCE[0]}"; exit 2; }
 
 SCRATCH=""; ONLY=""; LIST=0
-CI_PY="${DTFE_CI_PYTHON:-$HOME/.venvs/dtfe-ci/bin/python}"
-GUI_PY="${DTFE_GUI_PYTHON:-$HOME/.venvs/dtfe-gui/bin/python}"
+CI_PY="${LAMINA_CI_PYTHON:-$HOME/.venvs/dtfe-ci/bin/python}"
 while [ $# -gt 0 ]; do
     case "$1" in
         --ci-python)  [ $# -ge 2 ] || usage; CI_PY="$2"; shift 2 ;;
-        --gui-python) [ $# -ge 2 ] || usage; GUI_PY="$2"; shift 2 ;;
         --only)       [ $# -ge 2 ] || usage; ONLY=",$2,"; shift 2 ;;
         --list)       LIST=1; shift ;;
         -h|--help)    usage ;;
@@ -44,11 +40,10 @@ done
 
 PY_SUITES="dtfelib:py_dtfelib_test void_core:py_void_core_test profiles:py_profiles_test population:py_population_test
            environment:py_environment_test fate:py_fate_test convergence:py_convergence_test sizefn:py_size_function_test
-           vic:py_vic_test meanfield:py_meanfield_test gui_explore:py_gui_explore_test gui_app2:py_gui_app2_test
-           runspec:py_gui_runspec_test"
+           vic:py_vic_test meanfield:py_meanfield_test"
 selected() { [ -z "$ONLY" ] || [[ "$ONLY" == *",$1,"* ]]; }
 if [ "$LIST" = 1 ]; then
-    for s in build build_d build_2d ci_core ci_double ci_2d ci_gui dtfe_metal gpu_scalar gpu_mass gpu_retry dtfe_gpu_retry \
+    for s in build build_d build_2d ci_core ci_double ci_2d dtfe_metal gpu_scalar gpu_mass gpu_retry dtfe_gpu_retry \
              padding_d gpu_mass_d auto_tune_d gpu_retry_d; do echo "$s"; done
     for t in $PY_SUITES; do echo "${t%%:*}_np126"; done
     exit 0
@@ -58,18 +53,14 @@ mkdir -p "$SCRATCH" && SCRATCH="$(cd "$SCRATCH" && pwd)" || exit 2
 
 # the pythons the selected stages need, checked before an hour of running
 need_ci=0; for t in $PY_SUITES; do selected "${t%%:*}_np126" && need_ci=1; done
-if [ "$need_ci" = 1 ] && ! "$CI_PY" -c "import numpy, scipy, h5py, matplotlib, PySide6" 2>/dev/null; then
-    echo "no CI-like python at $CI_PY (numpy, scipy, h5py, matplotlib, PySide6): make one with"
+if [ "$need_ci" = 1 ] && ! "$CI_PY" -c "import numpy, scipy, h5py, matplotlib" 2>/dev/null; then
+    echo "no CI-like python at $CI_PY (numpy, scipy, h5py, matplotlib): make one with"
     echo "    tests/dev/make_ci_venv.sh            (or pass --ci-python PATH, or --only without the *_np126 stages)"
-    exit 2
-fi
-if selected ci_gui && ! "$GUI_PY" -c "import PySide6" 2>/dev/null; then
-    echo "no python with PySide6 at $GUI_PY for the ci_gui stage: pass --gui-python PATH (or leave ci_gui out with --only)"
     exit 2
 fi
 
 L="$SCRATCH/battery"; mkdir -p "$L"
-export DTFE_TEST_TMP="$SCRATCH/battery-tmp"; mkdir -p "$DTFE_TEST_TMP"
+export LAMINA_TEST_TMP="$SCRATCH/battery-tmp"; mkdir -p "$LAMINA_TEST_TMP"
 export MPLBACKEND=Agg
 ER="$SCRATCH/emptyroot"; mkdir -p "$ER"
 cd "$ROOT" || exit 2
@@ -100,18 +91,17 @@ run build_2d    make "$J" DTFE PS-DTFE DIM=2
 run ci_core     env CI_KEEP_GOING=1 tests/ci_suite.sh core
 run ci_double   env CI_KEEP_GOING=1 tests/ci_suite.sh double
 run ci_2d       tests/ci_suite.sh 2d
-run ci_gui      env DTFE_GUI_PYTHON="$GUI_PY" tests/ci_suite.sh gui
 run dtfe_metal  tests/dtfe_metal_check.sh --no-build
 run gpu_scalar  tests/gpu_scalar_check.sh --no-build
 run gpu_mass    tests/gpu_mass_check.sh --no-build
 run gpu_retry   tests/gpu_retry_check.sh --no-build
 run dtfe_gpu_retry tests/dtfe_gpu_retry_check.sh --no-build
-run padding_d   env DTFE_TEST_PRECISION=double tests/ps_partition_padding_check.sh --no-build
-run gpu_mass_d  env DTFE_TEST_PRECISION=double tests/gpu_mass_check.sh --no-build
-run auto_tune_d env DTFE_TEST_PRECISION=double tests/ps_auto_tune_check.sh --no-build
-run gpu_retry_d env DTFE_TEST_PRECISION=double tests/gpu_retry_check.sh --no-build
+run padding_d   env LAMINA_TEST_PRECISION=double tests/ps_partition_padding_check.sh --no-build
+run gpu_mass_d  env LAMINA_TEST_PRECISION=double tests/gpu_mass_check.sh --no-build
+run auto_tune_d env LAMINA_TEST_PRECISION=double tests/ps_auto_tune_check.sh --no-build
+run gpu_retry_d env LAMINA_TEST_PRECISION=double tests/gpu_retry_check.sh --no-build
 for t in $PY_SUITES; do
-    run "${t%%:*}_np126" env DTFE_DATA_ROOT="$ER" "$CI_PY" "tests/${t#*:}.py"
+    run "${t%%:*}_np126" env LAMINA_DATA_ROOT="$ER" "$CI_PY" "tests/${t#*:}.py"
 done
 
 tree_ok=1; [ "$(fingerprint)" = "$tree0" ] || tree_ok=0

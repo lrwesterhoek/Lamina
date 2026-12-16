@@ -8,7 +8,7 @@
     python3 analyze.py voids --sim SIM [--only ...]   # the void-population scripts (VOID_SCRIPTS) for the simulation
     python3 analyze.py cache [--prune [--yes]]        # the cache namespaces, sizes, and which no current setting reaches
 
-The simulation is --sim NAME or DTFE_SIM (there is no default), the data root --data-root or DTFE_DATA_ROOT; the
+The simulation is --sim NAME or LAMINA_SIM (there is no default), the data root --data-root or LAMINA_DATA_ROOT; the
 snapshots are --snaps.
 
 Phase 1 builds what the core scripts read once per snapshot: lamina's void catalogue and field table ('lamina
@@ -17,7 +17,7 @@ Another smoothing or footprint builds its own files. Without snapshot ids, compu
 where the snapdir exists.
 
 'voids' runs VOID_SCRIPTS with --sim; a script not in python/plot is skipped with a note.
-DTFE_SMOOTH_MPC is allowed there.
+LAMINA_SMOOTH_MPC is allowed there.
 
 'cache' lists the cache namespaces with their sizes and whether the current code can still reach them. '--prune'
 is a dry run; only '--prune --yes' deletes. '--keep-mpc' / '--keep-cells' count more smoothings as current.
@@ -36,10 +36,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 
 def _early_env(argv) -> None:
-    """--sim NAME / --data-root DIR into DTFE_SIM / DTFE_DATA_ROOT BEFORE config is imported: config reads the
+    """--sim NAME / --data-root DIR into LAMINA_SIM / LAMINA_DATA_ROOT BEFORE config is imported: config reads the
     simulation's box at import, and every step this driver starts (the compute subprocess, the plot scripts) takes
     them from the environment. The parser below registers both, so they show in --help and are checked there."""
-    for flag, var in (("--sim", "DTFE_SIM"), ("--data-root", "DTFE_DATA_ROOT")):
+    for flag, var in (("--sim", "LAMINA_SIM"), ("--data-root", "LAMINA_DATA_ROOT")):
         for i, tok in enumerate(argv):
             if tok == "--":
                 break
@@ -242,7 +242,7 @@ def export(snaps, out_dir=None, formats=("csv", "hdf5")):
     if absent:
         print(f"Not on disk, left out: {', '.join(absent)}")
     out = Path(out_dir).expanduser() if out_dir else \
-        Path(config.figures_path("void_catalog")) / config.SIMULATION / pipeline.smoothing_tag()   # DTFE_SMOOTH_MPC: own folder
+        Path(config.figures_path("void_catalog")) / config.SIMULATION / pipeline.smoothing_tag()   # LAMINA_SMOOTH_MPC: own folder
     print(f"Export: void catalogues of {len(snaps)} snapshot(s) of {config.SIMULATION} -> {out}")
     print(f"  sigma = {config.SMOOTHING_SIGMA_CELLS} cells, footprint = {config.FOOTPRINT_SIZE}; lamina's catalogue rules")
     failed, unknown, written = [], [], []
@@ -320,9 +320,9 @@ def main():
     parser.add_argument('mode', nargs='?', default='all',
                         choices=['check', 'compute', 'plot', 'all', 'export', 'voids', 'cache'])
     parser.add_argument('--sim', default=None,
-                        help="the simulation (default DTFE_SIM; one of the two is needed, except for 'cache')")
+                        help="the simulation (default LAMINA_SIM; one of the two is needed, except for 'cache')")
     parser.add_argument('--data-root', default=None,
-                        help="the folder that holds the simulations (default DTFE_DATA_ROOT)")
+                        help="the folder that holds the simulations (default LAMINA_DATA_ROOT)")
     add_list_arg(parser, '--snaps', default=[], metavar='SNAP',
                  help="snapshots for 'compute' and 'export', e.g. --snaps 099 050 (default: config's ladder where the "
                       "snapdir exists)")
@@ -339,12 +339,12 @@ def main():
                              "cache folder for every later run; a DRY RUN without --yes")
     parser.add_argument('--keep-mpc', type=float, nargs='*', default=[], metavar='MPC',
                         help=f"'cache': more smoothings in Mpc to count as current (besides {list(CACHE_SMOOTHING_MPC)} "
-                             "and DTFE_SMOOTH_MPC)")
+                             "and LAMINA_SMOOTH_MPC)")
     parser.add_argument('--keep-cells', type=float, nargs='*', default=[], metavar='CELLS',
                         help="'cache': more smoothings in cells (footprint 11) to count as current")
     args = parser.parse_args()
     if args.mode != 'cache' and not config.SIMULATION:      # the cache modes span every simulation
-        parser.error("no simulation given: pass --sim NAME or set DTFE_SIM=NAME (e.g. python3 analyze.py "
+        parser.error("no simulation given: pass --sim NAME or set LAMINA_SIM=NAME (e.g. python3 analyze.py "
                      f"{args.mode} --sim TNG100-3-Dark); there is no default simulation")
     if args.yes and not (args.mode == 'cache' and (args.prune or args.move)):
         parser.error("--yes goes with 'cache --prune' or 'cache --move' only")
@@ -392,15 +392,15 @@ def main():
         sys.exit(f"refused: {e}")
     if gate != 'ellipsoid' and args.mode in ('plot', 'all'):
         # checked apart from the smoothing: smoothing_tag() carries 'gatenone' too, and the smoothing
-        # refusal below would blame DTFE_SMOOTH_MPC at the production smoothing. 'compute' stays allowed: its caches (the
+        # refusal below would blame LAMINA_SMOOTH_MPC at the production smoothing. 'compute' stays allowed: its caches (the
         # void catalogue keeps the production gate, gate_view is never saved; slices, limits) do not depend on it
-        sys.exit(f"refused: DTFE_VOID_GATE={os.environ.get('DTFE_VOID_GATE', '')!r} (void gate '{gate}', not the "
+        sys.exit(f"refused: LAMINA_VOID_GATE={os.environ.get('LAMINA_VOID_GATE', '')!r} (void gate '{gate}', not the "
                  f"production 'ellipsoid'): '{args.mode}' writes the core figures under their production names. "
-                 f"Unset DTFE_VOID_GATE; it is for the void scripts (they tag their outputs 'gate{gate}').")
+                 f"Unset LAMINA_VOID_GATE; it is for the void scripts (they tag their outputs 'gate{gate}').")
     sig0, fp0 = config.PRODUCTION_SMOOTHING
     if (float(config.SMOOTHING_SIGMA_CELLS), int(config.FOOTPRINT_SIZE)) != (float(sig0), int(fp0)):
         # the core scripts save under the PRODUCTION names: a left-over
-        # DTFE_SMOOTH_MPC would overwrite them with another smoothing's figures and void_shape_table.txt (the same
+        # LAMINA_SMOOTH_MPC would overwrite them with another smoothing's figures and void_shape_table.txt (the same
         # test as smoothing_tag()'s smoothing part)
         sys.exit(f"refused: the smoothing is {config.SMOOTHING_SIGMA_CELLS:g} cells / footprint {config.FOOTPRINT_SIZE} "
                  f"({SMOOTH_MPC_ENV}={os.environ.get(SMOOTH_MPC_ENV, '')!r}), not the production "

@@ -8,12 +8,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 
 N="${N:-32}"; GRID="${GRID:-64}"; BOX="${BOX:-100.0}"; D="${D:-2}"
 BIN="${PS_BIN}"
 precision_require "${BIN}"
-TMP="${DTFE_TEST_TMP}"
+TMP="${LAMINA_TEST_TMP}"
 SNAP_PAN="${TMP}/phr_input_pancake.hdf5"
 SNAP_CRW="${TMP}/phr_input_crossed.hdf5"
 NPROC="$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)"
@@ -86,7 +86,7 @@ echo ">> checking the numbers ..."
 "${PY}" - "${TMP}" "${GRID}" "${GPU_BUILT}" "${REL_PAN}" "${REL_CRW}" "${REL_GPU}" <<'PY'
 import sys
 import numpy as np
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
 tmp, grid, gpu, rel_pan, rel_crw, rel_gpu = (sys.argv[1], int(sys.argv[2]), int(sys.argv[3]),
                                              int(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6]))
@@ -158,7 +158,7 @@ if gpu:
     sf = load(f"{tmp}/phr_pan_rel", ".streams")
     eq = float((sf == sg).mean())
     mrel = float(np.abs(df - dg).mean() / (np.abs(df).max() + 1e-30))
-    if _os.environ.get("DTFE_TEST_PRECISION") == "double":
+    if _os.environ.get("LAMINA_TEST_PRECISION") == "double":
         # the double build gives the float GPU kernels float copies of its double tetrahedra (ps_double_check D5),
         # so exact equality is a single-build contract
         check("D GPU streams match CPU (double build: float kernel geometry)", eq >= 1 - 1e-4,

@@ -177,11 +177,11 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
             recWrap[d]  = exactFrame.periodic ? exactFrame.canonLd[d] : 0.;
         }
         // THE EXTRACTION WALK: every finite cell through the deposit's filters into the per-tet records. It runs on the partition's
-        // team (psDepositThreads(); DTFE_WALK_THREADS=n pins it, 1 = one thread): the cells go in chunks of 16 of the bound blocks
+        // team (psDepositThreads(); LAMINA_WALK_THREADS=n pins it, 1 = one thread): the cells go in chunks of 16 of the bound blocks
         // (4096 cells, in the iterator's order) claimed by the threads; a chunk's records are made by one thread in the cells'
         // order and the chunks are joined in order, so the arrays, the per-block bound sums (gpuBoundPart: a chunk holds whole
         // blocks), the flipped flags (set-only, atomically) and the lazy degrees are the same at every thread count. The mass
-        // audit (DTFE_MASS_AUDIT) keeps one thread: its sums run in the cells' order.
+        // audit (LAMINA_MASS_AUDIT) keeps one thread: its sums run in the cells' order.
         struct PSWalkOut
         {
             std::vector<float> verts, vels, masses, dens, scal;
@@ -221,7 +221,7 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
             if ( fixedShareTestNanEvery() && fixedShareTestNan( double(cell->vertex(0)->point()[0]), double(cell->vertex(0)->point()[1]),
                                                                 double(cell->vertex(0)->point()[NO_DIM-1]) ) )
             {
-                tm = std::numeric_limits<float>::quiet_NaN();   // DTFE_TEST_NAN_SHARE (ps_deposit_params.h)
+                tm = std::numeric_limits<float>::quiet_NaN();   // LAMINA_TEST_NAN_SHARE (ps_deposit_params.h)
                 nanHooked = true;
             }
             if ( fxBoundsWanted ) fx.tetBound( cell, geo, ( !nanHooked && tmD > 0. ) ? tmD : 0., gpuBoundPart[cellOrd / 256] );
@@ -312,7 +312,7 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
             }
 
         };
-        int walkThreads = int( Env::integer( "DTFE_WALK_THREADS", 0 ) );
+        int walkThreads = int( Env::integer( "LAMINA_WALK_THREADS", 0 ) );
         if ( walkThreads <= 0 ) walkThreads = psDepositThreads();
         if ( massAudit ) walkThreads = 1;
         lap( PS_PH_SETUP );
@@ -413,9 +413,9 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
             }
             nReleased += nRel;
         }
-        // DTFE_TEST_WALK=1: self-check of a walk on more than one thread: the walk again on one thread (into fresh block
+        // LAMINA_TEST_WALK=1: self-check of a walk on more than one thread: the walk again on one thread (into fresh block
         // sums; the flags and degrees are already set and stay as they are), compared byte for byte with the threaded one
-        if ( walkThreads > 1 && Env::flag( "DTFE_TEST_WALK" ) )
+        if ( walkThreads > 1 && Env::flag( "LAMINA_TEST_WALK" ) )
         {
             std::vector<PSFixedBounds> const threadedBounds = gpuBoundPart;
             for (PSFixedBounds &b : gpuBoundPart) b = PSFixedBounds();
@@ -435,7 +435,7 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
             int const bad = int( !same( o.verts, tetVerts ) ) + int( !same( o.vels, tetVels ) ) + int( !same( o.scal, tetScal ) )
                           + int( !same( o.masses, tetMasses ) ) + int( !same( o.dens, tetDens ) ) + int( !same( o.ord, tetOrd ) )
                           + int( !releasedSame ) + int( !boundsSame );
-            std::fprintf( stderr, "DTFE_TEST_WALK: %d threads, %zu tets, %zu released: %d of 8 record sets differ from one thread's\n",
+            std::fprintf( stderr, "LAMINA_TEST_WALK: %d threads, %zu tets, %zu released: %d of 8 record sets differ from one thread's\n",
                           walkThreads, tetMasses.size(), releasedTets.size(), bad );
         }
         lap( PS_PH_EXTRACT );

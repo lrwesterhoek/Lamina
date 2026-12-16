@@ -18,7 +18,7 @@ import numpy as np
 from _harness import REPO, Skip, check, data_root, setup, summary
 
 _FIGS_TMP = setup("population_figs_")
-os.environ.setdefault("DTFE_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
+os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
 
 
 _trapz = getattr(np, "trapezoid", None) or np.trapz
@@ -289,18 +289,18 @@ def t_analyze_void_scripts():
 
 
 def t_analyze_gate_refusal():
-    """'analyze.py plot' under DTFE_VOID_GATE=none at the production smoothing is refused for the GATE, by name
-    (smoothing_tag() carries 'gatenone'; DTFE_SMOOTH_MPC, which is not set, is not blamed)."""
+    """'analyze.py plot' under LAMINA_VOID_GATE=none at the production smoothing is refused for the GATE, by name
+    (smoothing_tag() carries 'gatenone'; LAMINA_SMOOTH_MPC, which is not set, is not blamed)."""
     import subprocess
-    env = {k: v for k, v in os.environ.items() if k != "DTFE_SMOOTH_MPC"}
-    env.update(DTFE_SIM="TNG50-3-Dark", DTFE_VOID_GATE="none", DTFE_CACHE_DIR=tempfile.mkdtemp(prefix="analyze_gate_cache_"))
+    env = {k: v for k, v in os.environ.items() if k != "LAMINA_SMOOTH_MPC"}
+    env.update(LAMINA_SIM="TNG50-3-Dark", LAMINA_VOID_GATE="none", LAMINA_ANALYSIS_CACHE=tempfile.mkdtemp(prefix="analyze_gate_cache_"))
     try:
         pr = subprocess.run([sys.executable, str(REPO / "python" / "analyze.py"), "plot"], env=env,
                             capture_output=True, text=True, timeout=120)
     finally:
-        shutil.rmtree(env["DTFE_CACHE_DIR"], ignore_errors=True)
+        shutil.rmtree(env["LAMINA_ANALYSIS_CACHE"], ignore_errors=True)
     assert pr.returncode != 0, (pr.returncode, pr.stdout[-400:])
-    assert "refused: DTFE_VOID_GATE='none'" in pr.stderr and "DTFE_SMOOTH_MPC" not in pr.stderr, pr.stderr[-400:]
+    assert "refused: LAMINA_VOID_GATE='none'" in pr.stderr and "LAMINA_SMOOTH_MPC" not in pr.stderr, pr.stderr[-400:]
 
 
 # ---------------------------------------------------------------- data-backed
@@ -312,8 +312,8 @@ def t_tng100_size_function():
     sim = "TNG100-3-Dark"
     if not (cli.sim_dir(sim, data_root()) / "snapdir_099").is_dir():
         raise Skip(f"no {sim} snapdir_099 under {data_root()}")
-    if os.environ.get("DTFE_SIM") != sim:
-        raise Skip("the TNG100 frame needs DTFE_SIM=TNG100-3-Dark (run the data tier with it set)")
+    if os.environ.get("LAMINA_SIM") != sim:
+        raise Skip("the TNG100 frame needs LAMINA_SIM=TNG100-3-Dark (run the data tier with it set)")
     import plot_void_population as pop
     work = Path(tempfile.mkdtemp(prefix="pop_tng100_"))
     try:
@@ -337,8 +337,8 @@ def t_tng100_size_smooth():
     sim = "TNG100-3-Dark"
     if not (cli.sim_dir(sim, data_root()) / "snapdir_099").is_dir():
         raise Skip(f"no {sim} snapdir_099 under {data_root()}")
-    if os.environ.get("DTFE_SIM") != sim:
-        raise Skip("the TNG100 frame needs DTFE_SIM=TNG100-3-Dark (run the data tier with it set)")
+    if os.environ.get("LAMINA_SIM") != sim:
+        raise Skip("the TNG100 frame needs LAMINA_SIM=TNG100-3-Dark (run the data tier with it set)")
     import plot_void_population as pop
     work = Path(tempfile.mkdtemp(prefix="pop_tng100_ss_"))
     try:
@@ -415,7 +415,7 @@ def main():
     check("catalog.output_tag == the population / fixed-R / environment tag rules it replaces, over estimators, "
           "prefixes, mixed snapshots and --keep-overlaps", t_output_tag)
     check("analyze.py: VOID_SCRIPTS registered, a missing script skipped with a note", t_analyze_void_scripts)
-    check("analyze.py: DTFE_VOID_GATE=none refuses 'plot' for the gate, not the smoothing", t_analyze_gate_refusal)
+    check("analyze.py: LAMINA_VOID_GATE=none refuses 'plot' for the gate, not the smoothing", t_analyze_gate_refusal)
     print("data-backed:")
     check("TNG100-3-Dark z=0: size-function sample and measured/Vdn at the median R_v", t_tng100_size_function)
     check("TNG100-3-Dark z=0, 1: the --size-smooth catalogue's delta08 fraction and measured/Vdn", t_tng100_size_smooth)

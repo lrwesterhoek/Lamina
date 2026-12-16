@@ -3,11 +3,12 @@
 
 # The '_a' average's pin (both binaries and the drivers read it): an export from the caller's shell would steer
 # every run that names no '--exact' / '--sampled'.
-unset DTFE_EXACT_AVERAGE
+source "$(dirname "${BASH_SOURCE[0]}")/../scripts/legacy_env.sh"   # DTFE_* settings from before the rename
+unset LAMINA_EXACT_AVERAGE
 # The run mode and the device: the suites' runs were written for the programs' earlier defaults (performance, and the
 # CPU unless '--gpu'), so both are pinned here, which also overrides a login export.
-export DTFE_RUN_MODE=performance
-export DTFE_GPU=0
+export LAMINA_RUN_MODE=performance
+export LAMINA_GPU=0
 
 # A python with numpy and a WORKING h5py: $PYTHON, else the probe in scripts/h5py_python.sh.
 source "$(dirname "${BASH_SOURCE[0]}")/../scripts/h5py_python.sh"
@@ -38,7 +39,7 @@ require_gpu_backend() {
 
 # A suite that cannot run (a binary or a feature missing) exits 0 with a SKIP line.
 skip_or_fail() {
-    if [ "${DTFE_TEST_REQUIRED:-0}" = "1" ]; then echo "FAIL (required): $*" >&2; exit 1; fi
+    if [ "${LAMINA_TEST_REQUIRED:-0}" = "1" ]; then echo "FAIL (required): $*" >&2; exit 1; fi
     echo "SKIP: $*"; exit 0
 }
 

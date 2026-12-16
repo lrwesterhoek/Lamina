@@ -1,5 +1,5 @@
 """How the Explore tab draws a plane, in C++ (src/analysis/explore_view.cc, `lamina explore view`) against the
-launcher's python/gui/grids.py: the colour tables, the log scale and the colour range from percentiles (NaN, the
+launcher's tests/reference/gui/grids.py: the colour tables, the log scale and the colour range from percentiles (NaN, the
 infinities, zeros and negatives, symmetric maps, fixed ranges, the web classes), the colours themselves, the periodic
 2D smoothing, and the round ticks of the axes and the colour bar with their labels.
 Usage:  python3 tests/py_lamina_explore_view_test.py      (exit 0 = pass; needs ./lamina)"""
@@ -14,7 +14,7 @@ import numpy as np
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_explore_view_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_view_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 
 import grids as G  # noqa: E402

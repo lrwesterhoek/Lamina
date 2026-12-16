@@ -25,11 +25,11 @@ import numpy as np
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_track_", paths=("python", "python/plot", "tests"), mpl_agg=True))
-os.environ.setdefault("DTFE_SIM", "TNG50-4-Dark")
-os.environ.pop("DTFE_VOID_GATE", None)
+os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
+os.environ.pop("LAMINA_VOID_GATE", None)
 os.environ["LAMINA_CACHE_DIR"] = str(TMP / "cache")
-os.environ["DTFE_CACHE_DIR"] = str(TMP / "pycache")
-os.environ["DTFE_FIGURES_ROOT"] = str(TMP / "figures")
+os.environ["LAMINA_ANALYSIS_CACHE"] = str(TMP / "pycache")
+os.environ["LAMINA_FIGURES_ROOT"] = str(TMP / "figures")
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 N, BOX, H = 48, 48.0, 0.6774
 SIGMA = 2.0                                   # Mpc = cells

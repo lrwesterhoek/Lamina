@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # PS-DTFE: a split run (--partition 3 3 3) against one domain, every output grid within a bound of the grid's peak.
 #   M1 CPU, both field sets   M2 GPU builds only: the same with '--gpu', no pass falls back to the CPU
-# Usage: tests/ps_split_merge_check.sh [--no-build]   (DTFE_TEST_PRECISION=double for the double build)
+# Usage: tests/ps_split_merge_check.sh [--no-build]   (LAMINA_TEST_PRECISION=double for the double build)
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,14 +12,14 @@ build_target "${1:-}" PS-DTFE o_ps
 
 BIN="${PS_BIN}"
 precision_require "${BIN}"
-TMP="${DTFE_TEST_TMP}/ps_split_merge_check"
+TMP="${LAMINA_TEST_TMP}/ps_split_merge_check"
 rm -rf "${TMP}"; mkdir -p "${TMP}"
 # <bound of every grid> <bound of the exact deposit's touch count '.tetTouch'>
 if precision_double; then LIM=1e-9; LIM_T=1e-9; else LIM=1e-5; LIM_T=3e-3; fi
-unset DTFE_TEST_EXIT_AFTER_PARTITIONS DTFE_TEST_DELAY_PARTITION DTFE_CHECKPOINT
+unset LAMINA_TEST_EXIT_AFTER_PARTITIONS LAMINA_TEST_DELAY_PARTITION LAMINA_CHECKPOINT
 
 echo "============================================================"
-echo " PS-DTFE: a split run against the one domain   (${DTFE_TEST_PRECISION})"
+echo " PS-DTFE: a split run against the one domain   (${LAMINA_TEST_PRECISION})"
 echo "============================================================"
 SNAP="${TMP}/waves.hdf5"
 "${PY}" tests/generate_ps_test_data.py --out "${SNAP}" --n 40 --box 100 --amplitude-factor 1.8 \
@@ -36,7 +36,7 @@ PYEOF
 table() {
     "${PY}" - "$1" "$2" "${LIM}" "${LIM_T}" <<'PYEOF'
 import glob, numpy as np, os, sys
-REAL = np.dtype(os.environ.get("DTFE_TEST_REAL", "float32"))
+REAL = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))
 a, b, lim_all, lim_t = sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4])
 bad, n = 0, 0
 print(f"    {'grid':<16} {'max|d|/peak':>12} {'cells equal':>12}")

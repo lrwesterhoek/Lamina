@@ -12,9 +12,9 @@ if [ "${1:-}" != "--no-build" ]; then
     make PS-DTFE DTFE DIM=2 -j4 >/dev/null || { echo "FAIL: the 2D build"; exit 1; }
 fi
 # (this suite does not source precision.sh: the 2D pair is its own) a missing pair is a skip, or a failure when
-# the stage requires it (DTFE_TEST_REQUIRED=1, ci_suite.sh's 2d stage after building it): skip_or_fail, tests/lib.sh
+# the stage requires it (LAMINA_TEST_REQUIRED=1, ci_suite.sh's 2d stage after building it): skip_or_fail, tests/lib.sh
 for b in ./PS-DTFE-2d ./DTFE-2d; do [ -x "$b" ] || skip_or_fail "$b is not built (make PS-DTFE DTFE DIM=2)"; done
-TMP="${DTFE_TEST_TMP:-${TMPDIR:-/tmp}/dtfe-tests}/ps_2d"
+TMP="${LAMINA_TEST_TMP:-${TMPDIR:-/tmp}/dtfe-tests}/ps_2d"
 mkdir -p "$TMP"
 CACHE="$TMP/pan_cache"; rm -rf "$CACHE"; mkdir -p "$CACHE"
 GEN() { "$PY" tests/generate_ps_test_data.py --dim 2 "$@" >/dev/null || { echo "FAIL data gen $*"; exit 1; }; }
@@ -111,7 +111,7 @@ RS=(--input-format 105 --mpc-unit 1 --periodic --grid 48 --partition 2 2 --max-c
 rm -rf "$TMP"/rs_ref.* "$TMP"/rs.*
 RUN "$TMP/rs_ref" env OMP_NUM_THREADS=2 ./DTFE-2d "$TMP/crw.hdf5" "$TMP/rs_ref" "${RS[@]}"
 # (the shell's own 'Killed: 9' line is not output)
-{ env OMP_NUM_THREADS=2 DTFE_TEST_EXIT_AFTER_PARTITIONS=2 ./DTFE-2d "$TMP/crw.hdf5" "$TMP/rs" "${RS[@]}" \
+{ env OMP_NUM_THREADS=2 LAMINA_TEST_EXIT_AFTER_PARTITIONS=2 ./DTFE-2d "$TMP/crw.hdf5" "$TMP/rs" "${RS[@]}" \
     > "$TMP/rs_killed.log" 2>&1; } 2>/dev/null
 rk=$?
 nk="$(merged_count "$TMP/rs.runlog.checkpoint" 2>/dev/null)"
@@ -120,10 +120,10 @@ rr=$?
 rs_said=0; grep -q -- "--resume: 2 of " "$TMP/rs.log" && rs_said=1
 rs_same=0; [ ! -e "$TMP/rs.runlog.checkpoint" ] && same "$TMP/rs_ref" "$TMP/rs" && rs_same=1
 echo "$rk ${nk:-0} $rr $rs_said $rs_same" > "$TMP/rscheck.txt"
-# the device with nothing given (DTFE_GPU unset: the program picks; every other run here has tests/lib.sh's DTFE_GPU=0)
-echo ">> the device line with DTFE_GPU unset"
-RUN "$TMP/dv_ps"  env -u DTFE_GPU ./PS-DTFE-2d "$TMP/pan.hdf5" "$TMP/dv_ps"  --grid 32 --periodic --mpc-unit 1 --verbose 2 --field density_a
-RUN "$TMP/dv_std" env -u DTFE_GPU ./DTFE-2d    "$TMP/pan.hdf5" "$TMP/dv_std" --grid 32 --periodic --mpc-unit 1 --verbose 2 --field density_a
+# the device with nothing given (LAMINA_GPU unset: the program picks; every other run here has tests/lib.sh's LAMINA_GPU=0)
+echo ">> the device line with LAMINA_GPU unset"
+RUN "$TMP/dv_ps"  env -u LAMINA_GPU ./PS-DTFE-2d "$TMP/pan.hdf5" "$TMP/dv_ps"  --grid 32 --periodic --mpc-unit 1 --verbose 2 --field density_a
+RUN "$TMP/dv_std" env -u LAMINA_GPU ./DTFE-2d    "$TMP/pan.hdf5" "$TMP/dv_std" --grid 32 --periodic --mpc-unit 1 --verbose 2 --field density_a
 "$PY" - "$TMP" "$G" "$ROOT" <<'PYEOF'
 import numpy as np, sys
 from pathlib import Path
@@ -388,7 +388,7 @@ check("RS DTFE-2d '--average-method 2' killed and resumed",
       f"{rs_same == '1'}")
 
 # DV: the 2D builds have no GPU path: with nothing given the header's device line says so, and under tests/lib.sh's
-# DTFE_GPU=0 (the other runs) it names the pin; neither warns about the GPU
+# LAMINA_GPU=0 (the other runs) it names the pin; neither warns about the GPU
 import re
 def device(name):
     lines = re.findall(r"^\s*(?:'_a' interpolation|PS deposit) *: (.*)$", (tmp / f"{name}.log").read_text(errors="replace"), re.M)
@@ -396,8 +396,8 @@ def device(name):
 for b, nothing, pinned in (("PS-DTFE-2d", "dv_ps", "pan_s"), ("DTFE-2d", "dv_std", "std")):
     got, pin = device(nothing), device(pinned)
     warned = "requested but this binary was built without GPU support" in (tmp / f"{nothing}.log").read_text(errors="replace")
-    check(f"DV {b} device line", got == "CPU (this binary was built without GPU support)" and pin == "CPU (DTFE_GPU=0)"
-          and not warned, f"nothing given: '{got}', DTFE_GPU=0: '{pin}'{', a GPU warning' if warned else ''}")
+    check(f"DV {b} device line", got == "CPU (this binary was built without GPU support)" and pin == "CPU (LAMINA_GPU=0)"
+          and not warned, f"nothing given: '{got}', LAMINA_GPU=0: '{pin}'{', a GPU warning' if warned else ''}")
 
 # D: the standard 2D build
 sd = np.fromfile(tmp / "std.a_den", np.float32)

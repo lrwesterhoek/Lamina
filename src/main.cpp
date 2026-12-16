@@ -136,7 +136,7 @@ int main( int argc, char *argv[] )
         {
             MESSAGE::Warning warning( userOptions.verboseLevel );
             warning << "The output folder '" << outDir << "' cannot be written now. The run goes on; at the end it waits "
-                    << "for the folder (DTFE_OUTPUT_WAIT seconds, default 300) and otherwise writes the results to a "
+                    << "for the folder (LAMINA_OUTPUT_WAIT seconds, default 300) and otherwise writes the results to a "
                     << "rescue folder under $TMPDIR/dtfe-rescue.\n" << MESSAGE::EndWarning;
         }
     }

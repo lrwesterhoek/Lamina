@@ -1,4 +1,4 @@
-// The data side of the Explore tab (python/gui/grids.py), no Qt. See explore_data.h.
+// The data side of the Explore tab (tests/reference/gui/grids.py), no Qt. See explore_data.h.
 #include "explore_data.h"
 
 #include <sys/stat.h>
@@ -24,7 +24,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// generated from python/gui/grids.py (FIELD_LABELS, FIELD_HELP, FIELD_UNITS)
+// generated from tests/reference/gui/grids.py (FIELD_LABELS, FIELD_HELP, FIELD_UNITS)
 const std::vector<std::pair<std::string, std::string>> kLabels = {
     {"density", "density ρ/ρ̄"},
     {"streams", "stream count"},
@@ -855,6 +855,52 @@ std::optional<double> custom_redshift(const json::object& s) {
     const auto t = number(s.if_contains("input_type"));
     if (truthy(s.if_contains("input_type")) && t && int64_t(*t) != 105) return std::nullopt;
     return header_attr(runlog::expand_user(std::string(f->as_string())), "Redshift");
+}
+
+std::string output_group(const OutputSet& o) {
+    if (!o.sim.empty()) return o.sim;
+    return o.group.empty() ? std::string(kGroupCustom) : o.group;
+}
+
+std::string output_root_of(const std::string& file) {
+    const std::string dir = parent_of(file), name = name_of(file);
+    auto ends = [&](const std::string& tail) {
+        return name.size() > tail.size() && name.compare(name.size() - tail.size(), tail.size(), tail) == 0;
+    };
+    if (ends(".gui.json")) return dir + "/" + name.substr(0, name.size() - 9);
+    for (const auto& f : fields())
+        for (const std::string& sfx : {"." + std::string("a_") + f.suffix, "." + f.suffix})
+            if (ends(sfx)) return dir + "/" + name.substr(0, name.size() - sfx.size());
+    return dir + "/" + stem(name);               // (no grid suffix has a dot)
+}
+
+std::vector<std::string> output_roots_in(const std::string& folder) {
+    std::set<std::string> roots;
+    std::error_code ec;
+    for (const auto& e : std::filesystem::directory_iterator(runlog::expand_user(folder), ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        const std::string name = e.path().filename().string();
+        for (const auto& f : fields()) {
+            bool hit = false;
+            for (const std::string& sfx : {"." + std::string("a_") + f.suffix, "." + f.suffix})
+                if (name.size() > sfx.size() && name.compare(name.size() - sfx.size(), sfx.size(), sfx) == 0) {
+                    roots.insert(e.path().parent_path().string() + "/" + name.substr(0, name.size() - sfx.size()));
+                    hit = true;
+                    break;
+                }
+            if (hit) break;
+        }
+    }
+    return {roots.begin(), roots.end()};
+}
+
+std::shared_ptr<OutputSet> opened_output(const std::string& root) {
+    const json::object s = sidecar(root).value_or(json::object{});
+    auto o = std::make_shared<OutputSet>(root, custom_box(s), custom_redshift(s),
+                                         "opened · " + name_of(parent_of(root)) + "/" + name_of(root),
+                                         dim_of(s.if_contains("dim")));
+    o->group = kGroupOpened;
+    return o;
 }
 
 std::vector<std::pair<std::string, std::shared_ptr<OutputSet>>> find_outputs(const std::string& data_root,

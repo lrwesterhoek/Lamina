@@ -140,7 +140,7 @@ static inline void psNormalizeMoments(PSPassCtx const &passCtx, PSGridsCtx const
     }
 }
 
-// DTFE_MASS_AUDIT: the pass's audit line and the run's totals (a template: the audit and gridSum are the pass's types).
+// LAMINA_MASS_AUDIT: the pass's audit line and the run's totals (a template: the audit and gridSum are the pass's types).
 template <class MassAudit, class GridSum>
 static inline void psMassAuditLine(PSPassCtx const &passCtx, bool const massAudit, MassAudit &audit,
                                    GridSum const &gridSum, Real const cellVolume, double const auditGridPre)

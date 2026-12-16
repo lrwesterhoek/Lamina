@@ -21,8 +21,8 @@ import numpy as np
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_analysis_", paths=("python", "python/plot"), mpl_agg=True))
-os.environ.setdefault("DTFE_SIM", "TNG50-4-Dark")
-os.environ.pop("DTFE_VOID_GATE", None)
+os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
+os.environ.pop("LAMINA_VOID_GATE", None)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 N, SIGMA, FOOTPRINT, BOX, Z = 96, 3.0, 5, 96.0, 0.5
 SNAP = TMP / "SIM" / "snapdir_050"
@@ -114,7 +114,7 @@ class Products:
 
 
 def patched():
-    """The frame checks of a real snapshot (DTFE_SIM's table) do not apply to the synthetic box."""
+    """The frame checks of a real snapshot (LAMINA_SIM's table) do not apply to the synthetic box."""
     from dtfelib import catalog
     catalog.frame_of = lambda products: (BOX / N, BOX, N, "header")
     catalog.assert_frame = lambda cat, cell: None

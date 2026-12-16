@@ -1,5 +1,5 @@
 /* Out-of-core backing for the full-grid accumulators (--scratch-dir): scratch_alloc.cc replaces the global operator
- * new/delete; once armed, an allocation >= the threshold (1 GB, DTFE_SCRATCH_MIN_GB) comes from an mmap'ed, unlinked
+ * new/delete; once armed, an allocation >= the threshold (1 GB, LAMINA_SCRATCH_MIN_GB) comes from an mmap'ed, unlinked
  * file (reclaimed at exit, crashes included), so std::vector code and arithmetic are unchanged. Only the binaries
  * link the real hook (libDTFE gets scratch_alloc_stub.o, whose scratchArm() refuses). The directory must be LOCAL. */
 

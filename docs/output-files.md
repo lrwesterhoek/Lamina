@@ -47,6 +47,12 @@ attributes of the file; a run that changes the grids makes `./lamina voids` buil
 Python pipeline's catalogue. Explore draws both, and the figure scripts take their voids from it (the void
 statistics through the `lamina` tables, the shape and field scripts through `dtfelib.lamina.voids_of`).
 
+Where the grids' folder is not writable, and for every catalogue the app builds (Explore's outlines, the Runs tab's
+*Build void catalogue*, the Plots tab's *Void catalogue build*), the file goes in lamina's cache instead
+(`$LAMINA_CACHE_DIR/voids`, else `~/Library/Caches/lamina/voids` on macOS, `~/.cache/lamina/voids` on Linux), named
+by the output and a hash of its path. Both sides read both places, so a catalogue is built once: `./lamina voids`
+reads a matching one in the cache before writing beside the grids, and the app reads one beside the grids.
+
 The field figure scripts (`plot_PDF_CDF`, `plot_eigenvalues`, `plot_ellipses_contour_3D`,
 `plot_tidal_correlation`) read `<output root>.fields.h5` (`_s<sigma>Mpc` in the name at another smoothing), which
 `./lamina fields` writes next to the grids (`analyze.py compute` builds it): the smoothed contrast's critical points
@@ -78,6 +84,6 @@ the cube, smoothed at the void catalogue's length in Mpc.
 ## Writing and progress
 
 Every output is written as `<file>.part.<pid>` and the set is renamed into place after the last file. If the output
-folder is gone by then, the program waits `DTFE_OUTPUT_WAIT` seconds, writes the set to `$TMPDIR/dtfe-rescue/`,
+folder is gone by then, the program waits `LAMINA_OUTPUT_WAIT` seconds, writes the set to `$TMPDIR/dtfe-rescue/`,
 prints the `mv` command that puts it in place and exits with status 3. While a run goes it keeps
 `<output root>.runlog.progress`, a small JSON file with the phase, the time left and the memory.

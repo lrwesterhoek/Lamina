@@ -6,7 +6,7 @@ import re
 import subprocess
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]   # (frozen copy under tests/reference/gui)
 
 # the production fields: the drivers' default (runspec.DEFAULT_FIELDS; tests/py_gui_runspec_test.py checks it)
 _PRODUCTION = ["density_a", "velocity_a", "divergence_a", "shear_a"]

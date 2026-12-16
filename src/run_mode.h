@@ -1,4 +1,4 @@
-/* The process-wide RUN MODE (--run-mode gentle | balanced | performance, or DTFE_RUN_MODE), set at the end of
+/* The process-wide RUN MODE (--run-mode gentle | balanced | performance, or LAMINA_RUN_MODE), set at the end of
    readOptions before any thread exists: thread budget, GPU deposit buffer target, PS-DTFE exact item cap. The thread
    helpers return the unlimited value unless the mode LOWERED the budget; defaults are performance's. Plain C++17. */
 #ifndef DTFE_RUN_MODE_H

@@ -133,8 +133,8 @@ void pipesInit(Ctx& c, Pipes& p)
         }
     }
     p.ready = true;
-    // DTFE_GPU_TIMING=1: what the compile cost and how the device groups each pipeline's threads
-    if (Env::flag({"DTFE_GPU_TIMING"}))
+    // LAMINA_GPU_TIMING=1: what the compile cost and how the device groups each pipeline's threads
+    if (Env::flag({"LAMINA_GPU_TIMING"}))
     {
         fprintf(stderr, "PS-DTFE Metal: pipelines compiled in %.3f s\n",
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -180,7 +180,7 @@ std::string gpuDeviceName()
 
 // ---- chunk-level checkpoints and the cause-aware retry policy ----
 // Every pass snapshots the buffers its kernel writes (grids, the exact items' sumW, the per-tet masses the kernel negates
-// when it defers a tet) at its start and every DTFE_GPU_CHECKPOINT_CHUNKS chunks; a failed buffer (which may have deposited
+// when it defers a tet) at its start and every LAMINA_GPU_CHECKPOINT_CHUNKS chunks; a failed buffer (which may have deposited
 // part of its atomics) restores the last snapshot and continues from its chunk. The policy and its pass loop, gpuRunPass, live
 // in gpu_metal_retry.h, shared with the standard-DTFE host; psGpuDepositFields' runChunked runs each pass through it.
 namespace {
@@ -403,10 +403,10 @@ bool psGpuDepositFields(std::vector<float>& verts,
                           double massExtra, PSFixedUnits const& fxUnits,
                           PSGpuGrids& out, std::vector<uint32_t>& deferred, std::string& err)
 {
-    // DTFE_GPU_TIMING=1: one line per kernel run (threads, buffers, GPU-busy and wall seconds),
+    // LAMINA_GPU_TIMING=1: one line per kernel run (threads, buffers, GPU-busy and wall seconds),
     // and per partition where its call went, before and in its hold of the GPU (PSGpuPhaseTimes: timed always,
     // printed only then)
-    bool const timing = Env::flag({"DTFE_GPU_TIMING"});
+    bool const timing = Env::flag({"LAMINA_GPU_TIMING"});
     PSGpuPhaseTimes ph;
     auto tPh = std::chrono::steady_clock::now();
     Ctx& c = ctx();
@@ -447,9 +447,9 @@ bool psGpuDepositFields(std::vector<float>& verts,
 
     // --exact: split the work below the tet (depositExactItems), items of blockCells cells of a tet's window (psExactItemBounds)
     // in the compact map psBuildExactItemMap, following the caller's cost order so a SIMD group's threads do similar work.
-    // DTFE_GPU_ITEMS=0 keeps the one-thread-per-tet kernel (A/B).
+    // LAMINA_GPU_ITEMS=0 keeps the one-thread-per-tet kernel (A/B).
     bool useItems = fExact;
-    useItems = useItems && Env::flag("DTFE_GPU_ITEMS", true);
+    useItems = useItems && Env::flag("LAMINA_GPU_ITEMS", true);
     MTL::Buffer* bItems = nullptr;
     MTL::Buffer* bSumW  = nullptr;
     size_t nItems = 0;
@@ -458,7 +458,7 @@ bool psGpuDepositFields(std::vector<float>& verts,
     psHostExactItemMap(PSHostItemsArgs{ c, verts, P, nGrid, nTetTotal, periodic, windowMode, timing, useItems,
                                         blockCells, bItems, nItems, ph });
 
-    auto const tAsk = std::chrono::steady_clock::now();   // DTFE_GPU_TIMING: the wait for the queue, and its hold
+    auto const tAsk = std::chrono::steady_clock::now();   // LAMINA_GPU_TIMING: the wait for the queue, and its hold
     // From here to the return this thread sleeps: first in the queue for the GPU, then in each buffer's waitUntilCompleted. Its
     // core is lent to the core pool for that time (thread_count.h), so CPU work that follows the free cores (the sub-grid merge,
     // the normalization, the deposit teams of a '--gpu-share' run) can take it. A claim on the pool never changes a result.
@@ -671,7 +671,7 @@ bool psGpuDepositFields(std::vector<float>& verts,
     // from a larger cloud) run in place with every other tet's mass masked to 0, 4 B per tet instead of a record copy.
     auto runLeftovers = [&]() -> bool
     {
-        auto tL = std::chrono::steady_clock::now();   // (DTFE_GPU_TIMING: this lambda's own host work, not its kernels)
+        auto tL = std::chrono::steady_clock::now();   // (LAMINA_GPU_TIMING: this lambda's own host work, not its kernels)
         float* mb = static_cast<float*>(bM->contents());
         float const* sw = static_cast<float const*>(bSumW->contents());
         int64_t const* swx = static_cast<int64_t const*>(bSumW->contents());   // (sumWFixed: the words, little-endian)

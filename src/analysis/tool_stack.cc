@@ -36,12 +36,15 @@
 
 #include "cli.h"
 #include "fieldset.h"
+#include "jobs.h"
 #include "numpy_ops.h"
 #include "pointstack.h"
 #include "proc.h"
+#include "tess_cache.h"
 #include "query_client.h"
 #include "tools.h"
 #include "util.h"
+#include "../env_knobs.h"
 
 extern char** environ;
 
@@ -64,7 +67,7 @@ const std::map<std::string, int64_t> kExactCellBytes{{"density", 86}, {"streams"
 constexpr double kExactMemoryShare = 0.30;
 constexpr int64_t kExactMaxSlicesPerRun = 64;
 // --method exact: partitions in flight per run, what the program's memory gate books for each once they all come from
-// the cache (DTFE_CACHED_PARTITION_GB), and the RAM where an early-finished partition waits for the ordered merge
+// the cache (LAMINA_CACHED_PARTITION_GB), and the RAM where an early-finished partition waits for the ordered merge
 constexpr int kExactMaxConcurrent = 3;
 constexpr double kExactCachedPartitionGb = 6.0;
 constexpr double kExactMergeParkGb = 8.0;
@@ -97,7 +100,7 @@ const std::vector<std::string> kDefaultFields{"density", "streams", "caustic"};
 
 int64_t streams_cap() {
     int64_t cap = kStreamsMax;
-    if (const char* e = std::getenv("DTFE_STACK_STREAMS_CAP")) {
+    if (const char* e = ::Env::value("LAMINA_STACK_STREAMS_CAP")) {
         try {
             cap = std::min<int64_t>(cap, std::stoll(e));
         } catch (...) {
@@ -408,85 +411,8 @@ int64_t exact_slices_per_run(const Args& a, const std::vector<std::string>& fiel
 }
 
 // The partition split already in the tessellation cache for this snapshot (the most complete set), as the launcher's
-// exact zoom picks it (python/gui/grids.py cached_partition_sets), or none.
-std::optional<std::array<int, 3>> cached_split(const std::string& cache, const std::string& combined, const std::string& ics) {
-    const std::string d = expanduser(cache);
-    if (!is_dir(d)) return std::nullopt;
-    std::vector<std::string> names;
-    std::error_code ec;
-    for (const auto& e : fs::directory_iterator(d, ec)) {
-        const std::string n = e.path().filename().string();
-        if (starts_with(n, "tess_") && ends_with(n, ".tess")) names.push_back(n);
-    }
-    std::sort(names.begin(), names.end());
-    const std::string want_input = canonical_path(combined) + " " + cache_file_stamp(combined);
-    const std::string want_lag = ics.empty() ? "" : canonical_path(ics) + " ";
-    std::vector<std::pair<std::array<int, 3>, int>> sets;      // in order of first appearance
-    for (const auto& n : names) {
-        std::ifstream in(path_join(d, n), std::ios::binary);
-        char magic[8];
-        if (!in.read(magic, 8) || std::memcmp(magic, "DTFETESS", 8) != 0) continue;
-        uint32_t len = 0;
-        if (!in.read(reinterpret_cast<char*>(&len), 4) || !(len > 0 && len < (1u << 20))) continue;
-        std::string desc(len, '\0');
-        if (!in.read(desc.data(), len)) continue;
-        char marker[8];
-        if (!in.read(marker, 8) || std::memcmp(marker, "DTFECHK1", 8) != 0) continue;
-        std::map<std::string, std::string> fl;
-        std::istringstream ss(desc);
-        std::string line;
-        while (std::getline(ss, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            const size_t eq = line.find('=');
-            const std::string key = line.substr(0, eq);
-            const std::string val = eq == std::string::npos ? "" : line.substr(eq + 1);
-            if (!key.empty() && !fl.count(key)) fl[key] = val;
-        }
-        if (fl["format"] != "3" || fl["input"] != want_input) continue;
-        if (!want_lag.empty() && !starts_with(fl["lagrange"], want_lag)) continue;
-        std::string per = fl.count("periodic") ? fl["periodic"] : "1";
-        per.erase(0, per.find_first_not_of(" \t\n"));
-        per.erase(per.find_last_not_of(" \t\n") + 1);
-        if (per != "1") continue;
-        const std::string part = fl["partition"];
-        const size_t sp = part.find(' ');
-        if (sp == std::string::npos) continue;
-        const std::string on = part.substr(0, sp);
-        std::string triple = part.substr(sp + 1);
-        triple = triple.substr(0, triple.find(' '));
-        while (!triple.empty() && triple.front() == ',') triple.erase(0, 1);
-        while (!triple.empty() && triple.back() == ',') triple.pop_back();
-        std::vector<int> nums;
-        bool bad = false;
-        std::stringstream ts(triple);
-        std::string tok;
-        while (std::getline(ts, tok, ',')) {
-            if (tok.empty()) continue;
-            try {
-                size_t used = 0;
-                nums.push_back(std::stoi(tok, &used));
-                if (used != tok.size()) bad = true;
-            } catch (...) {
-                bad = true;
-            }
-        }
-        if (bad || on != "1" || nums.size() != 3) continue;
-        const std::array<int, 3> t{nums[0], nums[1], nums[2]};
-        auto it = std::find_if(sets.begin(), sets.end(), [&](const auto& s) { return s.first == t; });
-        if (it == sets.end()) sets.push_back({t, 1});
-        else it->second++;
-    }
-    if (sets.empty()) return std::nullopt;
-    // max over (share of the split cached, partitions cached); the first such set wins a tie
-    size_t best = 0;
-    auto key = [&](size_t i) {
-        const auto& t = sets[i].first;
-        return std::make_pair(double(sets[i].second) / double(int64_t(t[0]) * t[1] * t[2]), sets[i].second);
-    };
-    for (size_t i = 1; i < sets.size(); i++)
-        if (key(i) > key(best)) best = i;
-    return sets[best].first;
-}
+// exact zoom picks it (tests/reference/gui/grids.py cached_partition_sets), or none.
+
 
 std::vector<std::vector<int64_t>> runs_of(const std::vector<int64_t>& todo, int64_t k) {
     std::vector<std::vector<int64_t>> out;
@@ -511,13 +437,7 @@ std::string favor_text(const Args& a) {
 std::string default_cache(const std::string& near) {
     if (is_dir(near) && canonical_path(near).find("Mobile Documents") == std::string::npos && access(near.c_str(), W_OK) == 0)
         return path_join(near, ".dtfe-tessellation-cache");
-    const char* h = std::getenv("HOME");
-    const std::string home = h ? h : "/";
-#ifdef __APPLE__
-    return path_join(home, "Library/Caches/DTFE/tessellations");
-#else
-    return path_join(home, ".cache/DTFE/tessellations");
-#endif
+    return path_join(jobs::local_cache_dir(), "tessellations");     // the old ~/Library/Caches/DTFE while it exists
 }
 
 std::string revision() {
@@ -667,7 +587,7 @@ private:
 // ---------------------------------------------------------------------------------------------- --method point
 std::string find_ps_binary() {
     std::vector<std::string> cands;
-    if (const char* d = std::getenv("DTFE_BIN_DIR"); d && *d) cands.push_back(path_join(d, "PS-DTFE"));
+    if (const char* d = ::Env::value("LAMINA_BIN_DIR"); d && *d) cands.push_back(path_join(d, "PS-DTFE"));
     cands.push_back(path_join(repo_root(), "PS-DTFE"));
     for (const auto& c : cands)
         if (is_file(c) && access(c.c_str(), X_OK) == 0) return c;
@@ -676,7 +596,7 @@ std::string find_ps_binary() {
     std::string looked;
     for (const auto& c : cands) looked += c + ", ";
     throw std::runtime_error("cannot find the 'PS-DTFE' executable. Build it ('scripts/install.sh', or 'make PS-DTFE'), or "
-                             "point DTFE_BIN_DIR at the directory holding it. Looked in: " + looked + "and $PATH.");
+                             "point LAMINA_BIN_DIR at the directory holding it. Looked in: " + looked + "and $PATH.");
 }
 
 int run_point(const Args& a, const std::string& combined, const std::string& ics, const Header& head, const Geometry& geo,
@@ -1110,11 +1030,11 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
             names.insert(k);
         }
     };
-    if (a.cached_partition_gb > 0) setdefault("DTFE_CACHED_PARTITION_GB", g(a.cached_partition_gb));
+    if (a.cached_partition_gb > 0) setdefault("LAMINA_CACHED_PARTITION_GB", g(a.cached_partition_gb));
     log("Favor: " + favor_text(a));
     if (a.max_concurrent != 1) {
-        setdefault("DTFE_MERGE_STAGE_GB", g(kExactMergeParkGb));
-        setdefault("DTFE_MERGE_SPILL", "0");
+        setdefault("LAMINA_MERGE_STAGE_GB", g(kExactMergeParkGb));
+        setdefault("LAMINA_MERGE_SPILL", "0");
     }
     SliceWriter wr(out, fields, geo, todo.size(), log, cap);
     const std::string split_file = path_join(out, "gpu_split.json");
@@ -1373,11 +1293,11 @@ bool parse_args(int argc, char** argv, Args& a, int& rc) {
         "pixel centre, through the query server; --method exact: the exact AVERAGE over every pixel's cell, by windowed "
         "PS-DTFE runs. Resumable: the same command goes on at the first unfinished slice. A folder holding another stack is "
         "never overwritten (exit 3). A finished stack's void catalogue is built at the end.\n\n"
-        "  DTFE_SIM=TNG100-3-Dark lamina stack --snap 99 --nu 4096 --slices 512 --estimate\n"
-        "  DTFE_SIM=TNG100-3-Dark lamina stack --snap 99 --method exact --grid 2048\n\nOptions");
+        "  LAMINA_SIM=TNG100-3-Dark lamina stack --snap 99 --nu 4096 --slices 512 --estimate\n"
+        "  LAMINA_SIM=TNG100-3-Dark lamina stack --snap 99 --method exact --grid 2048\n\nOptions");
     std::string grid_s;
     opts.add_options()("help,h", "this help")
-        ("sim", po::value(&a.sim), "simulation under DTFE_DATA_ROOT (default DTFE_SIM); needs --snap")
+        ("sim", po::value(&a.sim), "simulation under LAMINA_DATA_ROOT (default LAMINA_SIM); needs --snap")
         ("combined", po::value(&a.combined), "an explicit combined_*.hdf5 snapshot instead of --sim/--snap")
         ("snap", po::value<int>(), "snapshot number (with --sim)")
         ("method", po::value(&a.method), "point (the default): the fields AT every pixel centre, through the query server; "
@@ -1494,7 +1414,7 @@ int stack_main(Args& a) {
         } catch (const std::exception& e) {
             die(e.what());
         }
-        if (!a.snap) die("--snap is required with --sim / DTFE_SIM");
+        if (!a.snap) die("--snap is required with --sim / LAMINA_SIM");
         try {
             snapdir = py_path(snapdir_path(sim, *a.snap));
             near = py_path(require_data_root());

@@ -14,6 +14,7 @@
 #include "jobs_detail.h"
 #include "proc.h"
 #include "util.h"
+#include "../env_knobs.h"
 
 namespace lamina::jobs {
 
@@ -86,7 +87,7 @@ std::string find_analysis_python() {
     // the launcher's rule: the python3 on PATH, then its own interpreter (the GUI venv scripts/install.sh makes),
     // whichever finds the packages first; else the python3 on PATH, so the setup check names what is missing
     const std::string path_py = which("python3");
-    const char* venv_env = std::getenv("DTFE_GUI_VENV");
+    const char* venv_env = ::Env::value("LAMINA_GUI_VENV");
     const std::string venv = expanded(venv_env && *venv_env ? std::string(venv_env) : "~/.venvs/dtfe-gui") +
                              "/bin/python3";
     std::vector<std::string> seen;
@@ -138,12 +139,8 @@ bool in_icloud(const std::string& path) {
 }
 
 std::string local_cache_dir() {
-#ifdef __APPLE__
-    return runlog::expand_user("~") + "/Library/Caches/DTFE";
-#else
-    const char* x = std::getenv("XDG_CACHE_HOME");
-    return expanded(x && *x ? std::string(x) : std::string("~/.cache")) + "/dtfe";
-#endif
+    const std::string old = legacy_cache_dir();
+    return old.empty() ? cache_root() : old;
 }
 
 std::optional<std::string> icloud_cache_offer() {

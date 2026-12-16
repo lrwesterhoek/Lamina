@@ -11,6 +11,7 @@
 #include "jobs.h"
 #include "jobs_detail.h"
 #include "util.h"
+#include "../env_knobs.h"
 
 namespace lamina::jobs {
 
@@ -140,6 +141,11 @@ const FigureTable& figure_table() {
     return table;
 }
 
+bool is_lamina(const FigureSet& fs) { return fs.script.rfind("lamina ", 0) == 0; }
+std::string script_file(const FigureSet& fs) {
+    return is_lamina(fs) ? places().repo + "/lamina" : places().repo + "/python/" + fs.script;
+}
+
 bool has_outputs(const std::string& snapdir, const std::string& prefix, const std::string& estimator) {
     if (estimator == "ps") return exists(join(snapdir, prefix + ".a_den")) || exists(join(snapdir, prefix + ".den"));
     return exists(join(snapdir, "output.a_den")) || exists(join(snapdir, "output.den")) ||
@@ -168,7 +174,7 @@ std::vector<std::string> plane_sidecars(const std::string& sim_path) {
 
 // ------------------------------------------------------------------------------------------------ the Plots job
 PlotSpec::PlotSpec() {
-    const char* r = std::getenv("DTFE_DATA_ROOT");
+    const char* r = ::Env::value("LAMINA_DATA_ROOT");
     data_root = r ? r : "";
     figures_root_ = figures_root();
 }
@@ -353,7 +359,7 @@ Step PlotSpec::fixed_r_step(const std::vector<std::string>& base, const Env& env
         for (const double v : *mpc) a.push_back(g_text(v));
     }
     Env e = env;
-    e.set("DTFE_VOID_GATE", "none");
+    e.set("LAMINA_VOID_GATE", "none");
     return Step{name_of(base[1]) + " size function at fixed R", a, e, "", ""};
 }
 
@@ -374,9 +380,9 @@ std::vector<Step> PlotSpec::steps() const {
     for (const auto& fs : t.sets) {
         const std::string& key = fs.key;
         if (std::find(sets.begin(), sets.end(), key) == sets.end()) continue;
-        const std::string script = places().repo + "/python/" + fs.script;
+        const std::string script = script_file(fs);
         const std::vector<std::string> base = {py, script};
-        const std::string name = name_of(fs.script);
+        const std::string name = is_lamina(fs) ? fs.script : name_of(fs.script);
         if (key == "fields" || key == "web") {
             std::vector<std::string> extra;
             if (key == "fields" && truthy(opt(key, "pointeval_only"))) extra.push_back("--pointeval-only");
@@ -462,9 +468,14 @@ std::vector<Step> PlotSpec::steps() const {
         } else if (key == "voidevol" || key == "voidenv" || key == "voidfate" || key == "voidconv") {
             out.push_back(Step{name, cat(cat(cat(base, {"--sim", sim}), common_args()), script_args(key)), env, "", ""});
         } else if (key == "voidcat") {
+            // lamina voids into lamina's cache (void_cache_dir), as the Runs tab's Build void catalogue (the launcher's
+            // void_cache.py built the old Python catalogue, which no figure or Explore reads any more)
             for (const auto n : snaps) {
-                auto a = cat(base, {"build", "--sim", sim, "--snap", std::to_string(n), "--estimator", snap_estimator(n)});
-                if (!prefix.empty()) a.insert(a.end(), {"--prefix", prefix});
+                const std::string sd = join(sim_path(), "snapdir_" + snap3(n));
+                std::vector<std::string> a{script_file(fs), "voids"};
+                if (!prefix.empty()) a.push_back(join(sd, prefix));
+                else a.insert(a.end(), {sd, "--estimator", snap_estimator(n)});
+                a.insert(a.end(), {"--cache-dir", void_cache_dir()});
                 out.push_back(Step{"void catalogue snap " + snap3(n), a, env, "", ""});
             }
         } else if (key == "halotrack") {
@@ -541,7 +552,7 @@ Problems PlotSpec::problems() const {
     std::vector<std::string> absent;
     for (const auto& k : sets) {
         const FigureSet* fs = t.find(k);
-        if (!is_file(places().repo + "/python/" + fs->script)) absent.push_back(name_of(fs->script));
+        if (!is_file(script_file(*fs))) absent.push_back(is_lamina(*fs) ? "lamina (make lamina)" : name_of(fs->script));
     }
     if (!absent.empty()) out.emplace_back("error", "not in this checkout: " + joined(absent, ", "));
     bool grid_sets = false;

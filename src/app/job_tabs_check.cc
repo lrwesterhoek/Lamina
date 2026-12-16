@@ -1,7 +1,7 @@
 // The memory check: asking the binary's own auto-tuner what the Grids, Custom snapshot or Pipeline settings need per
 // snapshot (run_ps_dtfe.sh / run_dtfe.sh AUTO_TUNE_REPORT=1, or the binary's --auto-tune-report for a custom
 // snapshot), one process per pass; the reports kept in mem_results for the checks, the 'Runs on' line and the
-// Pipeline's plan. The Qt port of python/gui/app_check.py (CheckMixin).
+// Pipeline's plan. The Qt port of tests/reference/gui/app_check.py (CheckMixin).
 #include <csignal>
 #include <deque>
 #include <set>

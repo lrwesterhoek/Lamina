@@ -61,7 +61,7 @@ int gpuRetryCause(GpuFault f, long code, std::string const& desc)
 }
 
 // The dispatch pace, kept across partitions once escalated (the batches of dtfe_metal_host.cc share it). It steps
-// back one notch (buffers x4, gaps /3, toward the run mode's base, gpuPace) after every DTFE_GPU_PACE_RECOVER_SEC
+// back one notch (buffers x4, gaps /3, toward the run mode's base, gpuPace) after every LAMINA_GPU_PACE_RECOVER_SEC
 // (default 90) s of GPU work without a fault of ours, counted in GPU work, not wall time. An innocent victim neither
 // escalates nor resets the clean count. Guarded by the host's ctxMutex (touched only inside psGpuDepositFields or
 // runBatch, whose callers hold it).
@@ -108,7 +108,7 @@ GpuPace& gpuPace()
     return p;
 }
 
-// The test hook DTFE_GPU_FAULT_AT=<k>[:<kind>]: the k-th command buffer of the PROCESS (1-based, over every pass and
+// The test hook LAMINA_GPU_FAULT_AT=<k>[:<kind>]: the k-th command buffer of the PROCESS (1-based, over every pass and
 // partition; real failures are not counted) runs to completion, its atomics deposited (the worst case), and is then
 // reported as failed, so only a correct restore keeps the grids exact. Kinds: 'innocent' (default), 'timeout', 'oom',
 // 'persist' (every buffer from the k-th on fails as an innocent victim: the CPU must take the partition). One-shot
@@ -118,7 +118,7 @@ GpuFaultHook& gpuFaultHook()
 {
     static GpuFaultHook h = [] {
         GpuFaultHook r;
-        if (const char* env = Env::value("DTFE_GPU_FAULT_AT"))
+        if (const char* env = Env::value("LAMINA_GPU_FAULT_AT"))
         {
             r.at = atol(env);
             if (const char* colon = strchr(env, ':')) r.kind = colon + 1;
@@ -138,9 +138,9 @@ bool gpuFaultInjected(std::string& desc, long& code)
     if (h.count < h.at || (h.fired && !persist)) return false;
     h.fired = true;
     code = 0;
-    if (h.kind == "timeout")  { desc = "injected fault (DTFE_GPU_FAULT_AT): Impacting Interactivity"; code = long(MTL::CommandBufferErrorTimeout); }
-    else if (h.kind == "oom") { desc = "injected fault (DTFE_GPU_FAULT_AT): out of memory"; code = long(MTL::CommandBufferErrorOutOfMemory); }
-    else desc = std::string("injected fault (DTFE_GPU_FAULT_AT") + (persist ? ", persistent" : "") + "): Innocent Victim";
+    if (h.kind == "timeout")  { desc = "injected fault (LAMINA_GPU_FAULT_AT): Impacting Interactivity"; code = long(MTL::CommandBufferErrorTimeout); }
+    else if (h.kind == "oom") { desc = "injected fault (LAMINA_GPU_FAULT_AT): out of memory"; code = long(MTL::CommandBufferErrorOutOfMemory); }
+    else desc = std::string("injected fault (LAMINA_GPU_FAULT_AT") + (persist ? ", persistent" : "") + "): Innocent Victim";
     return true;
 }
 
@@ -241,8 +241,8 @@ struct GpuPassSpec
     bool                       ckOn = false;     // a pass-start snapshot is held (without one the first failure gives up)
     std::vector<MTL::Buffer*> const* ckBufs = nullptr;   // the buffers a periodic checkpoint copies ...
     std::vector<bool>          ckMask;           // ... but those known zero (GpuSnapshot::take)
-    long                       ckChunks = -1;    // DTFE_GPU_CHECKPOINT_CHUNKS (-1: every ~10 s of GPU work)
-    double                     paceRecoverSec = 90.;   // DTFE_GPU_PACE_RECOVER_SEC
+    long                       ckChunks = -1;    // LAMINA_GPU_CHECKPOINT_CHUNKS (-1: every ~10 s of GPU work)
+    double                     paceRecoverSec = 90.;   // LAMINA_GPU_PACE_RECOVER_SEC
     uint32_t*                  badW = nullptr;   // [FX_DROP_SLOTS]: the guard's counter words, zeroed per buffer
     // out
     size_t submitted = 0, buffers = 0;   // command buffers committed, and those of them that succeeded
@@ -250,7 +250,7 @@ struct GpuPassSpec
 };
 
 // The loop: serialized command buffers of 'chunk' threads, each retargeted toward the pace's buffer length and
-// followed by its idle gap, with a periodic checkpoint every DTFE_GPU_CHECKPOINT_CHUNKS buffers. A failed buffer (it
+// followed by its idle gap, with a periodic checkpoint every LAMINA_GPU_CHECKPOINT_CHUNKS buffers. A failed buffer (it
 // may have deposited part of its atomics) gives up (false, run.lastErr set) on a fatal cause, without a snapshot,
 // or after GPU_MAX_FAILS_SAME_CHUNK / GPU_MAX_FAILS_TOTAL failures; else it escalates the pace, shrinks the chunk,
 // calls restore() (grids back to the snapshot, returns the first thread to redo) and escalate() (the host's part).

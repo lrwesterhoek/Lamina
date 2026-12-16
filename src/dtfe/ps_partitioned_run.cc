@@ -25,13 +25,13 @@ static Real psCloseOutMoments(DTFE_State &state, Quantities *uQuantities, Quanti
     return cellVolume;
 }
 
-// Normalizes the summed moments once, over all partitions; DTFE_MASS_AUDIT=1 reports the run's mass closure.
+// Normalizes the summed moments once, over all partitions; LAMINA_MASS_AUDIT=1 reports the run's mass closure.
 static void psNormalizeMoments(DTFE_State &state, Quantities *uQuantities, Quantities *aQuantities,
                                double &auditInputMass)
 {
     Real const cellVolume = psCloseOutMoments( state, uQuantities, aQuantities );
 
-    // DTFE_MASS_AUDIT=1, (h): the merged grid against the passes' sums and the input mass, per pass kind
+    // LAMINA_MASS_AUDIT=1, (h): the merged grid against the passes' sums and the input mass, per pass kind
     if ( PSMassAudit::on() )
         for (int k = 0; k < 2; ++k)
         {
@@ -108,7 +108,7 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     PSPartitionPlan plan;
     plan.init( state, lagBoxGlobal, hasLagrangianPeriodicCopies, message );
 
-    // DTFE_MASS_AUDIT=1: the input mass (the global array holds the originals only here; it is freed
+    // LAMINA_MASS_AUDIT=1: the input mass (the global array holds the originals only here; it is freed
     // before the merge is normalized) and fresh run totals (ps_mass_audit.h)
     double auditInputMass = 0.;
     if ( PSMassAudit::on() )
@@ -176,7 +176,7 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
 #ifdef OPEN_MP
     if ( userOptions.psDynamicConcurrency and state.options.psPartitionBytes > 0. and not state.options.psSpeedSplit )
     {
-        bool const orderFree = std::is_same<Real, float>::value and not Env::flag( "DTFE_MASS_AUDIT" );
+        bool const orderFree = std::is_same<Real, float>::value and not Env::flag( "LAMINA_MASS_AUDIT" );
         int const capShare = state.options.psInFlightCap;   // the lane share's limit (0: none)
         int const most = std::min( totalPartitions, capShare > 0 ? std::min( capShare, dtfeOmpMax() ) : dtfeOmpMax() );
         // one more than the plan's: each its own lane, and what one partition at a time holds once (psOnceBytes: the GPU
@@ -190,11 +190,11 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
                           and dynStartFree - kAutoTuneHeadroom - reserve >= need
                           and ( state.options.psBudgetBytes <= 0.
                                 or dynStartOwn + need + reserve <= state.options.psBudgetBytes );
-        if ( Env::flag( "DTFE_AUTO_TUNE_DEBUG" ) )   // the start check's terms (tests/run_mode_check.sh reads them)
+        if ( Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )   // the start check's terms (tests/run_mode_check.sh reads them)
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS dynamic start: partition %.0f B, once %.0f B, reserve %.0f B, "
                           "free %.3f GB, own %.3f GB, budget %.3f GB\n", state.options.psPartitionBytes, once, reserve,
                           dynStartFree/1.e9, dynStartOwn/1.e9, state.options.psBudgetBytes/1.e9 );
-        if ( not orderFree ) dynamicWhyNot = "the double build's sums or DTFE_MASS_AUDIT's per-thread tallies would follow the count";
+        if ( not orderFree ) dynamicWhyNot = "the double build's sums or LAMINA_MASS_AUDIT's per-thread tallies would follow the count";
         else if ( most <= psFloor )
             dynamicWhyNot = ( capShare > 0 and capShare < std::min( totalPartitions, dtfeOmpMax() ) )
                             ? "the memory model's lane share holds for no more partitions in flight than the plan's"
@@ -226,16 +226,16 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     int nSkipped = 0;
     psWindowSkips( state, plan, partitionOptions, totalPartitions, message, skipPartition, nSkipped );
     psReadDeferredParticles( state, userOptions, plan, partitionOptions, totalPartitions, message, skipPartition );
-    // DTFE_CACHED_PARTITION_GB=X: a --grid-window run whose every partition comes from the tessellation cache (the
+    // LAMINA_CACHED_PARTITION_GB=X: a --grid-window run whose every partition comes from the tessellation cache (the
     // snapshot not read) books at most X GB per partition in flight in the memory gate and the staged merge, instead of
     // the tuner's lane, which is a BUILD's. On TNG100-3-Dark 2048^3 32-slice windows the gate booked 24.3 GB a partition
     // and so ran one at a time, while three in flight took 30 GB of footprint in all (lamina stack sets it for its
     // exact stacks). A run that builds or reads anything keeps the tuner's booking, and so does one it books lower.
     if ( state.options.psParticlesDeferred and state.options.psPartitionBytes > 0. )
-        if ( double const gb = Env::real( "DTFE_CACHED_PARTITION_GB", 0. ); gb > 0. and gb * 1.e9 < state.options.psPartitionBytes )
+        if ( double const gb = Env::real( "LAMINA_CACHED_PARTITION_GB", 0. ); gb > 0. and gb * 1.e9 < state.options.psPartitionBytes )
         {
             message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " memory gate: " << gb
-                    << " GB per cached partition in flight (DTFE_CACHED_PARTITION_GB), not the tuner's "
+                    << " GB per cached partition in flight (LAMINA_CACHED_PARTITION_GB), not the tuner's "
                     << std::round( state.options.psPartitionBytes/1.e7 )/100. << " GB, which is a build's.\n" << MESSAGE::Flush;
             state.options.psPartitionBytes = gb * 1.e9;
         }
@@ -262,16 +262,16 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     runProgressPhase( "partitions", 0, progress.toProcess );
     // THE ORDERED MERGE (default of every split): the full grids receive partition 0, 1, 2 ..., exactly the adds of a '--max-concurrent 1'
     // run, byte-identical; '--ps-merge completion-order' adds as they finish (the last bits vary). STAGING: a partition finishing before
-    // its turn parks its sub-grids, in RAM while the free memory less 4 GB holds it (DTFE_MERGE_STAGE_GB=X caps it; 0 = never park), else
+    // its turn parks its sub-grids, in RAM while the free memory less 4 GB holds it (LAMINA_MERGE_STAGE_GB=X caps it; 0 = never park), else
     // SPILLED to an unlinked file (ps_merge_spill.h; --scratch-dir, else $TMPDIR, while the volume keeps 2 GB free), else it waits holding
-    // its thread; the turn's partition merges every staged one after it, in index order. DTFE_MERGE_SPILL=0 switches the spill off, =1 spills all.
+    // its thread; the turn's partition merges every staged one after it, in index order. LAMINA_MERGE_SPILL=0 switches the spill off, =1 spills all.
     PSMergeStaging merge( state.options, psConcurrency );
     if ( dynamicConc ) merge.parkFloor = psFloor;   // (parkWhere: the partitions beyond the plan's shrink its RAM room)
-    // test hook: DTFE_TEST_DELAY_PARTITION=i:s holds partition i for s seconds before its merge, so the partitions
+    // test hook: LAMINA_TEST_DELAY_PARTITION=i:s holds partition i for s seconds before its merge, so the partitions
     // after it finish first and the staging is certain to happen (tests/ps_runtime_check.sh R7)
     int delayPartition = -1;
     double delaySeconds = 0.;
-    if ( char const *hook = Env::value( "DTFE_TEST_DELAY_PARTITION" ) )
+    if ( char const *hook = Env::value( "LAMINA_TEST_DELAY_PARTITION" ) )
         if ( std::sscanf( hook, "%d:%lf", &delayPartition, &delaySeconds ) != 2 ) delayPartition = -1;
     PSLoopCtx loop{ state, userOptions, uQuantities, aQuantities, message, totalPartitions, plan, psConcurrency,
                     skipPartition, progress, merge };
@@ -315,7 +315,7 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     // never of timing or skips, so a rerun or resume deposits every partition on the same device (a CPU partition takes the GPU fallback's path,
     // same fixed-point units). A resolved share below 1000 is in the checkpoint key (settingsKey): a resume with another is refused.
     // '--gpu-share list:...' (psGpuListSet) names the GPU's partitions instead; '--gpu-share live' (psGpuLive) has no rule: the deposit
-    // takes the GPU while fewer than DTFE_GPU_SLOTS partitions are on it (gpuLiveTake below), so the timing decides.
+    // takes the GPU while fewer than LAMINA_GPU_SLOTS partitions are on it (gpuLiveTake below), so the timing decides.
     long const psGpuShare = state.options.psGpuShareMille;
     bool const gpuLive = state.options.psGpuLive, gpuListed = state.options.psGpuListSet;
     std::vector<char> gpuListed_( size_t( totalPartitions ), 0 );
@@ -327,7 +327,7 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
         return ( long(pi) + 1 ) * psGpuShare / 1000 == long(pi) * psGpuShare / 1000;
     };
     // the live split: the GPU's slots, the partitions on it now; and every split's record (the run log's 'partition deposit seconds')
-    int const gpuSlots = int( std::max( 1L, Env::integer( "DTFE_GPU_SLOTS", 2 ) ) );
+    int const gpuSlots = int( std::max( 1L, Env::integer( "LAMINA_GPU_SLOTS", 2 ) ) );
     std::mutex gpuLiveMutex;
     int gpuLiveBusy = 0;
     std::vector<signed char> partDevice( size_t( totalPartitions ), -1 );   // 1 the GPU, 0 the CPU, -1 no deposit
@@ -335,9 +335,9 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     std::vector<size_t> partTets( size_t( totalPartitions ), 0 );   // --grid-window: its tets in the window (psWindowTetsTaken)
     bool const windowRun = state.options.psWindowOn;
     // --grid-window: each partition's sub-grid is the part of the window its occupancy map reaches (psOccupancyWindowCrop: the
-    // same bytes, less to allocate, deposit into, normalize and merge); DTFE_TEST_NO_WINDOW_CROP=1 keeps the whole window,
+    // same bytes, less to allocate, deposit into, normalize and merge); LAMINA_TEST_NO_WINDOW_CROP=1 keeps the whole window,
     // the tests' reference
-    bool const windowCrop = windowRun and Env::integer( "DTFE_TEST_NO_WINDOW_CROP", 0 ) == 0;
+    bool const windowCrop = windowRun and Env::integer( "LAMINA_TEST_NO_WINDOW_CROP", 0 ) == 0;
     std::vector<double> partCropShare( size_t( totalPartitions ), -1. );   // its sub-grid's cells / the window's (-1 no deposit)
     bool splitReport = false;   // a GPU exact run whose partitions may deposit on both
 #if defined(PS_GPU) && NO_DIM==3   // (a build without the GPU deposit has no partition on the GPU to report)
@@ -347,7 +347,7 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
         if ( gpuLive )
             message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " GPU split live ("
                     << state.options.psGpuShareSource << "): a partition deposits on the GPU while fewer than " << gpuSlots
-                    << " are on it (DTFE_GPU_SLOTS), else on the CPU with r3d clipping; the split follows the timing, so a "
+                    << " are on it (LAMINA_GPU_SLOTS), else on the CPU with r3d clipping; the split follows the timing, so a "
                     << "rerun's grids differ at float rounding (the split is logged at the end as a 'list:' value that "
                     << "replays it).\n" << MESSAGE::Flush;
         else if ( psGpuShare < 1000 or gpuListed )

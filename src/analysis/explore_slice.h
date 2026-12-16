@@ -1,8 +1,9 @@
-// One plane of a run's grids as the Explore map shows it (python/gui/grids.py OutputSet.slice and friends, no Qt): the
+// One plane of a run's grids as the Explore map shows it (tests/reference/gui/grids.py OutputSet.slice and friends, no Qt): the
 // stored grid's plane read off the file (whole cubes kept in a cache within a memory budget), its component in
 // peculiar km/s, the exact fold flag, the mean-field velocity derivatives computed from the velocity grid, the 2D
 // smoothing, and the arrows of a vector field.
 #pragma once
+#include <atomic>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -17,9 +18,103 @@
 namespace lamina::explore {
 
 // ---- the cube cache (grids.cached_cube): whole grid files kept in memory, least recently used dropped first
-int64_t cube_budget();                    // DTFE_GUI_CUBE_GB, else a quarter of the RAM (1.5 GB .. 16 GiB)
+// A whole grid file in memory (raw bytes as stored). Luuk's choice of 16 Dec: the file is mapped read-only and read
+// through once, so the system's file cache holds its pages and no private copy is made (grids.py read it into an
+// array: the file cache and the copy, twice the memory). A page that can no longer be read (the disk went away) is
+// zeros instead of a crash (SIGBUS), and lost() says so; bytes made in memory (a computed field) are kept as they are.
+class CubeBytes {
+public:
+    explicit CubeBytes(std::vector<char> v);
+    CubeBytes(std::shared_ptr<const std::vector<char>> v);
+    ~CubeBytes();
+    CubeBytes(const CubeBytes&) = delete;
+    CubeBytes& operator=(const CubeBytes&) = delete;
+    // the first 'nbytes' of the file mapped (none read yet); null when it cannot be mapped. Throws when the file is
+    // shorter than that or cannot be opened.
+    static std::shared_ptr<CubeBytes> map(const std::string& path, int64_t nbytes);
+    const char* data() const { return p_; }
+    size_t size() const { return n_; }
+    bool mapped() const { return slot_ >= 0; }
+    bool lost() const;
+
+private:
+    CubeBytes() = default;
+    std::vector<char> own_;
+    std::shared_ptr<const std::vector<char>> shared_;
+    const char* p_ = nullptr;
+    size_t n_ = 0, len_ = 0;
+    int slot_ = -1;
+};
+// while one lives on a thread, a map is being made there: background whole-grid loads (load_full) pause between their
+// chunks so the map's own reads go first, at most 30 s in all per file (a map that waits for such a load lets it go
+// on meanwhile). reads_done(): this thread's maps have read what they need (the rest is computing), loads go on.
+// Pause: this thread waits on another one (that may wait on a load): its holds let the loads go on meanwhile
+struct ForegroundRead {
+    ForegroundRead();
+    ~ForegroundRead();
+    ForegroundRead(const ForegroundRead&) = delete;
+    ForegroundRead& operator=(const ForegroundRead&) = delete;
+    static void reads_done();
+    struct Pause {
+        Pause();
+        ~Pause();
+        Pause(const Pause&) = delete;
+        Pause& operator=(const Pause&) = delete;
+    private:
+        int n_ = 0;
+    };
+};
+int64_t cube_budget();                    // LAMINA_GUI_CUBE_GB, else a quarter of the RAM (1.5 GB .. 16 GiB)
+int64_t cube_eager_bytes();               // a z-plane of a file up to this size reads it whole (2 GB, at most the budget)
 void cap_cubes(bool on);                  // a job runs: at most 1 GB kept
 int64_t drop_cubes();                     // empties the cache; the bytes freed
+// the cube cache's copy of a grid file (raw bytes as stored), without reading it; null when not kept
+std::shared_ptr<const CubeBytes> kept_cube(const std::string& path);
+// tests: the cube cache's grid of a file read whole now (null: larger than the budget)
+std::shared_ptr<const CubeBytes> read_cube(const std::string& path, int64_t nbytes);
+
+// ---- whole grids loaded in the background (grids.full_load_plan / load_full). A map's x-plane is one block of its
+// file; its y- and z-planes are a pass over all of it unless the grid is in memory. So once a map is shown, Explore
+// loads its grid whole in the background: the files themselves into the cube cache (mapped and read through) where
+// they fit in three quarters of the budget, else the map's component for every cell (float32 n^3), computed in one
+// pass and kept in the same budget. A z-plane asked for while that load runs waits for it rather than reading the
+// file a second time.
+struct FullLoadPlan {
+    std::string key;                      // the load's identity: 'cube|<first file>' or 'component|<file>|field|comp'
+    std::vector<std::string> keys;        // every key a z-plane may wait on
+    std::string kind;                     // 'cube' | 'component'
+    std::vector<std::string> names;       // the grid files (fields) it reads
+    int64_t bytes = 0;                    // read
+    std::string label;                    // the field's label
+    std::shared_ptr<const OutputSet> output;
+    std::string field, component;
+};
+struct LoadProgress {
+    std::atomic<bool> cancel{false};
+    std::atomic<int64_t> done{0}, total{0};
+};
+struct LoadCancelled : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+// what load_full loads so that every plane of a map is quick; nullopt for a 2D output, a coarse copy, a mean field
+// computed from the velocity, grids small enough to be read whole when a plane asks, grids kept already, or no room
+std::optional<FullLoadPlan> full_load_plan(const std::shared_ptr<const OutputSet>& o, const std::string& name,
+                                           const std::string& component, const std::string& gradient = "stored");
+// register a load about to start (before any plane can ask): a z-plane of its grid then waits for it; end_loading
+// when it ends either way (load_full does)
+void begin_loading(const FullLoadPlan& plan, const std::shared_ptr<LoadProgress>& progress);
+void end_loading(const FullLoadPlan& plan);
+// load what the plan planned, reporting to 'progress' and stopping on its cancel (LoadCancelled; nothing partly
+// read kept); end_loading when done either way
+void load_full(const FullLoadPlan& plan, LoadProgress& progress);
+// is a load of this key registered (running or about to)?
+bool loading(const std::string& key);
+// the map's values of 'name' and 'component' for every cell (float32 n^3) when load_full made them and the cache keeps
+// them; 'wait': first wait for such a load that runs
+std::shared_ptr<const std::vector<float>> component_cube(const OutputSet& o, const std::string& name,
+                                                         const std::string& component, bool wait = false);
+// a file's identity for cache keys: 'canonical path|mtime ns|size'; nullopt when it is missing
+std::optional<std::string> file_identity(const std::string& path);
 
 // A field's plane as stored, widened to double: rows x cols x ncomp, components last (a 2D grid: the whole grid);
 // throws std::runtime_error when the file cannot be read or the index is outside the grid
@@ -51,7 +146,8 @@ std::shared_ptr<const OutputSet> preview_output(const std::shared_ptr<const Outp
                                                 const std::vector<int>& levels = kCoarseLevels);
 // is the full plane quick to read (not a z-plane pass over a large file that no cache holds)?
 bool plane_ready(const OutputSet& o, const std::string& name, int axis, int64_t index,
-                 const std::string& gradient = "stored", int64_t min_bytes = kPreviewMinBytes);
+                 const std::string& gradient = "stored", int64_t min_bytes = kPreviewMinBytes,
+                 const std::string& component = "");
 
 // ---- the map smoothed in 3D (the whole cube, as the void catalogue smooths it)
 constexpr double kSmooth3dChunk = 32e6;
@@ -77,6 +173,10 @@ struct Smooth3DRefused : std::runtime_error {
 // One plane of a field as the map shows it: rows = the first remaining axis (a 2D grid: the whole grid, rows = x)
 Plane slice(const OutputSet& o, const std::string& name, int axis = 2, std::optional<int64_t> index = std::nullopt,
             const std::string& component = "norm", const std::string& gradient = "stored");
+// slice() of each of 'indices' along one axis; a mean-field derivative's planes found in one pass over the velocity
+// grid (as many at a time as a quarter of the cube budget holds), with the numbers slice() gives
+std::vector<Plane> slices(const OutputSet& o, const std::string& name, int axis, const std::vector<int64_t>& indices,
+                          const std::string& component = "norm", const std::string& gradient = "stored");
 // ... smoothed in 2D, or with 'smooth3d' the plane of the cube smoothed in 3D (grids.map_plane); the smoothing wraps
 // at the edges of a whole periodic box (OutputSet::wraps) and mirrors elsewhere; 'wrap' overrides that
 Plane map_plane(const OutputSet& o, const std::string& name, int axis, int64_t index, const std::string& component,

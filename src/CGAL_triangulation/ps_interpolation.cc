@@ -181,7 +181,7 @@ static size_t const PS_NOT_IN_WINDOW = size_t(-1);
 #include "exact_sweep.h"
 #include "exact_proj.h"
 #endif
-#include "ps_cpu_profile.h"   // DTFE_CPU_PROFILE: the deposit loop's counters, in every dimension
+#include "ps_cpu_profile.h"   // LAMINA_CPU_PROFILE: the deposit loop's counters, in every dimension
 
 #include "tessellation_cache.h"
 
@@ -276,7 +276,7 @@ void interpolateGrid_phaseSpace(DT &dt,
                              windowMode, subOrigin, subDims, noTotalCellsFile, cellOrd };
     psSubgridBox( passCtx, psKeptCells );
     size_t subTotal = 1; for (int d = 0; d < NO_DIM; ++d) subTotal *= subDims[d];
-    if ( Env::flag( "DTFE_AUTO_TUNE_DEBUG" ) )   // the sub-grid the planner's span estimate books
+    if ( Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )   // the sub-grid the planner's span estimate books
     {
         std::fprintf( stderr, "AUTO-TUNE-DEBUG sub-grid:" );
         for (int d = 0; d < NO_DIM; ++d) std::fprintf( stderr, " %zu", subDims[d] );
@@ -366,7 +366,7 @@ void interpolateGrid_phaseSpace(DT &dt,
     bool const fxMomWanted = std::is_same<Real, float>::value;
     PSFxWords fxg[PS_FX_CPU_N];    // grid g's words (EMPTY = its Real accumulator is in use) and their unit
 
-    // DTFE_MASS_AUDIT=1 (ps_mass_audit.h): what this pass should deposit, counted before it in one extra filter pass: (a) owned
+    // LAMINA_MASS_AUDIT=1 (ps_mass_audit.h): what this pass should deposit, counted before it in one extra filter pass: (a) owned
     // vertices, (c) degree 0, (b) tets passing the filter with ownership and their mass, (d) owned tets the drop filters reject.
     bool const massAudit = PSMassAudit::on();
     struct MassAudit
@@ -566,12 +566,12 @@ void interpolateGrid_phaseSpace(DT &dt,
             fullDegreePass();
             degreesLazy = false;
         }
-        else psDebugDegreesCheck( passCtx, degreesLazy, true );   // (DTFE_TEST_DEGREES: the walk's lazy degrees)
+        else psDebugDegreesCheck( passCtx, degreesLazy, true );   // (LAMINA_TEST_DEGREES: the walk's lazy degrees)
     }
 
     // The per-cell scatter. The CPU deposit runs on nDepThreads threads (capped by the memory of their private accumulators):
     // thread t takes every T-th block of 256 cells into its own copies, summed in thread order (deterministic for a given thread
-    // count; DTFE_DEPOSIT_THREADS pins it). Shared by all threads: the single build's fixed-point mass and moment words, and in
+    // count; LAMINA_DEPOSIT_THREADS pins it). Shared by all threads: the single build's fixed-point mass and moment words, and in
     // every build the stream count, flags and caustic mask (relaxed atomics). GPU-deferred cells and --ps-caustic-cusps (CGAL's
     // incident_cells marks visited cells: not re-entrant) stay on one thread; after a GPU deposit only deferredOrd runs here.
     struct DepositThread
@@ -595,10 +595,10 @@ void interpolateGrid_phaseSpace(DT &dt,
         std::vector<double> exMom, exW;
         std::vector<int> flipPieces, flipZ;   // psMarkFlippedNear: a folded tet's pieces (raw cells), the columns' z ranges
         size_t nDegenerateInverse = 0, nReleased = 0;
-        // DTFE_MASS_AUDIT=1: the mass of the tets this thread deposits (once per tet) and of the shares it writes
+        // LAMINA_MASS_AUDIT=1: the mass of the tets this thread deposits (once per tet) and of the shares it writes
         double auditTets = 0., auditShares = 0.;
         size_t auditNTets = 0;
-        PSCpuProfile::Acc prof;   // DTFE_CPU_PROFILE (ps_cpu_profile.h)
+        PSCpuProfile::Acc prof;   // LAMINA_CPU_PROFILE (ps_cpu_profile.h)
     };
     // bytes of one private copy of every Real accumulator (grids standing in as shared fixed-point words are EMPTY): the
     // default single build copies NOTHING; only float sums (the double build, a grid without a unit) cost a copy per thread.
@@ -614,8 +614,8 @@ void interpolateGrid_phaseSpace(DT &dt,
     int nDepThreads = 1;
     // SLAB MODE. When private copies would cut the threads below what the cores allow, each thread instead OWNS a slab of local
     // x planes and writes only its cells straight into the real arrays, walking the slab's tets in the loop's order: every
-    // cell gets its contributions in the single-threaded order, bit-identical to DTFE_DEPOSIT_THREADS=1 at ANY thread count.
-    // A tet straddling k slabs is classified k times, so slabs are several tet extents wide. DTFE_DEPOSIT_SLABS=1 forces the
+    // cell gets its contributions in the single-threaded order, bit-identical to LAMINA_DEPOSIT_THREADS=1 at ANY thread count.
+    // A tet straddling k slabs is classified k times, so slabs are several tet extents wide. LAMINA_DEPOSIT_SLABS=1 forces the
     // mode (the tests), 0 forbids it.
     bool slabMode = false;
     int nSlabs = 0;
@@ -699,7 +699,7 @@ void interpolateGrid_phaseSpace(DT &dt,
         // and scalar means (velBar), the second moments for the dispersion
         int const exMomOrderL = fVDispL ? 2 : ( needVelValuesL || fScalL ) ? 1 : 0;
         bool const auditL = massAudit;
-        // DTFE_CPU_PROFILE=1 (ps_cpu_profile.h): this thread's counts and 1-in-8 timed stages
+        // LAMINA_CPU_PROFILE=1 (ps_cpu_profile.h): this thread's counts and 1-in-8 timed stages
         PSCpuProfile::Acc *const profL = PSCpuProfile::on() ? &TH.prof : nullptr;
         unsigned long profK = 0;
         double const profT0 = profL ? PSCpuProfile::now() : 0.;
@@ -731,7 +731,7 @@ void interpolateGrid_phaseSpace(DT &dt,
         PSFxSink fxSinkL[PS_FX_CPU_N];
         for (int g = 0; g < PS_FX_CPU_N; ++g) { fxSinkL[g] = fxg[g].sink( th ); fxWL[g] = fxSinkL[g].w; }
         bool const dwOffL = massFxOn;
-        // the exact deposit's cell volumes and moments from the faces in projection (exact_proj.h; DTFE_TEST_EXACT_R3D=1:
+        // the exact deposit's cell volumes and moments from the faces in projection (exact_proj.h; LAMINA_TEST_EXACT_R3D=1:
         // r3d's clipping, the tests' reference)
         bool const projVolL = NO_DIM == 3 && PSCpuProfile::projVolumes();
         int64_t const *const massPfL = ( fDenL && massFxL ) ? massSinkL.w : nullptr;
@@ -858,7 +858,7 @@ void interpolateGrid_phaseSpace(DT &dt,
                 tetMass = Real( tetMassD );
                 if ( fixedShareTestNanEvery() && fixedShareTestNan( double(cell->vertex(0)->point()[0]), double(cell->vertex(0)->point()[1]),
                                                                     double(cell->vertex(0)->point()[NO_DIM-1]) ) )
-                {   // DTFE_TEST_NAN_SHARE (ps_deposit_params.h)
+                {   // LAMINA_TEST_NAN_SHARE (ps_deposit_params.h)
                     tetMass = std::numeric_limits<Real>::quiet_NaN();
                     tetMassD = std::numeric_limits<double>::quiet_NaN();
                 }

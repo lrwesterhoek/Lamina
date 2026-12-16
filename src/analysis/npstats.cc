@@ -189,8 +189,23 @@ std::vector<double> np_percentiles(std::vector<double>& v, const std::vector<dou
     if (v.empty()) return std::vector<double>(q.size(), nan);
     for (double x : v)
         if (std::isnan(x)) return std::vector<double>(q.size(), nan);
-    std::sort(v.begin(), v.end());
     const int64_t n = int64_t(v.size());
+    // only the sorted places the percentiles read are put in place (selection: the same values as a whole sort, in
+    // linear time -- a 4096^2 map's colour range sorted 16 million values)
+    std::vector<int64_t> need;
+    for (double qq : q) {
+        const double vi = double(n - 1) * (qq / 100.0);
+        if (vi >= double(n - 1)) need.push_back(n - 1);
+        else if (vi < 0) need.push_back(0);
+        else need.push_back(int64_t(std::floor(vi))), need.push_back(int64_t(std::floor(vi)) + 1);
+    }
+    std::sort(need.begin(), need.end());
+    need.erase(std::unique(need.begin(), need.end()), need.end());
+    int64_t from = 0;                       // everything before 'from' is in place and no larger than what follows
+    for (int64_t k : need) {
+        std::nth_element(v.begin() + from, v.begin() + k, v.end());
+        from = k + 1;
+    }
     for (double qq : q) {
         const double vi = double(n - 1) * (qq / 100.0);   // (n - 1) * quantiles
         if (vi >= double(n - 1)) {

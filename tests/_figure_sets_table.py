@@ -35,7 +35,7 @@ def text(rs) -> str:
 if __name__ == "__main__":
     if sys.argv[1:] != ["--write"]:
         raise SystemExit(__doc__)
-    sys.path[:0] = [str(REPO / "python"), str(REPO / "python" / "gui")]
+    sys.path[:0] = [str(REPO / "python"), str(REPO / "tests" / "reference" / "gui")]
     import runspec
     TABLE.write_text(text(runspec), encoding="utf-8")
     print(f"wrote {TABLE}")

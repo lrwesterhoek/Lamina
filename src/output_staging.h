@@ -1,6 +1,6 @@
 /* Crash-safe outputs: each file is written as '<file>.part.<pid>' and the whole set is renamed into place only
    once every file is written (outputStageCommit). A missing or read-only output folder is waited for
-   (DTFE_OUTPUT_WAIT s), then the set goes to $TMPDIR/dtfe-rescue (exit 3). Header-only; before outputStageBegin() paths pass unchanged. */
+   (LAMINA_OUTPUT_WAIT s), then the set goes to $TMPDIR/dtfe-rescue (exit 3). Header-only; before outputStageBegin() paths pass unchanged. */
 #ifndef OUTPUT_STAGING_H
 #define OUTPUT_STAGING_H
 
@@ -152,10 +152,10 @@ inline void outputStageBegin(std::string const &outputFilename)
     s.outDir = outputStageDirOf( outputFilename );
     if ( outputStageDirWritable( s.outDir ) ) return;
     double waitSec = 300.;
-    waitSec = std::max( 0., Env::real( "DTFE_OUTPUT_WAIT", waitSec ) );
+    waitSec = std::max( 0., Env::real( "LAMINA_OUTPUT_WAIT", waitSec ) );
     if ( waitSec > 0. )
         std::fprintf( stderr, "The output folder '%s' cannot be written now (an unmounted disk?); waiting up to %.0f s "
-                      "for it (DTFE_OUTPUT_WAIT) ...\n", s.outDir.c_str(), waitSec );
+                      "for it (LAMINA_OUTPUT_WAIT) ...\n", s.outDir.c_str(), waitSec );
     auto const t0 = std::chrono::steady_clock::now();
     while ( std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() < waitSec )
     {

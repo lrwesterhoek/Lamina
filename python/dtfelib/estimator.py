@@ -36,7 +36,7 @@ _ERROR = b"DTFEERR1"
 def find_binary(phase_space: bool = True, precision: str = "single", dim: int = 3) -> Path:
     """Locates the DTFE / PS-DTFE executable (precision 'double': DTFE-double / PS-DTFE-double, built by
     'make DTFE PS-DTFE DOUBLE=1'; dim 2: DTFE-2d / PS-DTFE-2d, 'make DTFE PS-DTFE DIM=2'):
-    $DTFE_BIN_DIR, then the repository root this package lives in (python/dtfelib -> ../..), then $PATH."""
+    $LAMINA_BIN_DIR, then the repository root this package lives in (python/dtfelib -> ../..), then $PATH."""
     if precision not in ("single", "double"):
         raise ValueError(f"precision must be 'single' or 'double', not {precision!r}")
     if dim not in (2, 3):
@@ -44,8 +44,8 @@ def find_binary(phase_space: bool = True, precision: str = "single", dim: int = 
     name = (("PS-DTFE" if phase_space else "DTFE") + ("-2d" if dim == 2 else "")
             + ("-double" if precision == "double" else ""))
     candidates = []
-    if os.environ.get("DTFE_BIN_DIR"):
-        candidates.append(Path(os.environ["DTFE_BIN_DIR"]) / name)
+    if os.environ.get("LAMINA_BIN_DIR"):
+        candidates.append(Path(os.environ["LAMINA_BIN_DIR"]) / name)
     candidates.append(Path(__file__).resolve().parents[2] / name)
     for c in candidates:
         if c.is_file() and os.access(c, os.X_OK):
@@ -55,7 +55,7 @@ def find_binary(phase_space: bool = True, precision: str = "single", dim: int = 
         return Path(found)
     raise FileNotFoundError(
         f"cannot find the '{name}' executable. Build it ('scripts/install.sh', or "
-        f"'make {name}'), or point DTFE_BIN_DIR at the directory holding it. Looked in: "
+        f"'make {name}'), or point LAMINA_BIN_DIR at the directory holding it. Looked in: "
         + ", ".join(str(c) for c in candidates) + ", and $PATH.")
 
 
@@ -128,7 +128,7 @@ class Estimator:
     progress           the server writes plain progress lines to its log ('--serve-progress'), for a launcher.
     log_path           write the server's log to this file instead, at the 'verbose' level.
     env                environment variables set for the binary on top of this process's own, e.g.
-                       {"DTFE_GPU": "0"}.
+                       {"LAMINA_GPU": "0"}.
     """
 
     def __init__(self, snapshot, *, phase_space: bool = True, periodic: bool = True,

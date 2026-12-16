@@ -1,4 +1,4 @@
-"""lamina job grids (src/analysis/jobs.cc) against the launcher's Python (python/gui/runspec.py), which the Qt app
+"""lamina job grids (src/analysis/jobs.cc) against the launcher's Python (tests/reference/gui/runspec.py), which the Qt app
 replaces: the same Grids job worked out from the same saved settings.
   * random: a few hundred random Grids jobs (every field of the Grids tab, Advanced overrides in and out of range,
     unknown keys, missing folders, paths with spaces and '~') under a temp data root: the settings as kept, the memory
@@ -17,9 +17,9 @@ from pathlib import Path
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_jobs_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_jobs_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
-os.environ.pop("DTFE_DATA_ROOT", None)        # a job without a data_root key keeps '' on both sides
+os.environ.pop("LAMINA_DATA_ROOT", None)        # a job without a data_root key keeps '' on both sides
 NOW = "2026-01-02 03:04"
 
 import runspec as rs  # noqa: E402

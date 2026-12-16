@@ -198,7 +198,7 @@ static void dtfePartitionedRun(DTFE_State &state, vector<Sample_point> &samples,
        particle selection and the triangulations of all its thread sub-boxes while the GPU idles. So partition k+1 is prepared on a team of
        CPU threads while k is interpolated, at most one ahead, built exactly as without it (dtfePrepareSubdomains) and merged in index order:
        every output is byte-identical (tests/dtfe_resume_check.sh D14). The free memory less 4 GB is checked against the auto-tuner's booked
-       figure (without a plan, stdLookAheadBytes), else the partition is prepared in turn. '--no-overlap' off; DTFE_OVERLAP=1 forces it on a CPU run. */
+       figure (without a plan, stdLookAheadBytes), else the partition is prepared in turn. '--no-overlap' off; LAMINA_OVERLAP=1 forces it on a CPU run. */
     bool gpuDeposit = false;
 #if defined(DTFE_GPU) && NO_DIM==3 && !defined(PHASE_SPACE)
     gpuDeposit = state.options.useMetal and state.options.method==1 and state.options.aField.selected()
@@ -209,7 +209,7 @@ static void dtfePartitionedRun(DTFE_State &state, vector<Sample_point> &samples,
     std::function<double(int)> aheadBytes = [](int) { return 0.; };
 #ifndef PHASE_SPACE
     {
-        int const overlapEnv = Env::tristate( "DTFE_OVERLAP" );   // 1 forces the look-ahead, 0 bans it
+        int const overlapEnv = Env::tristate( "LAMINA_OVERLAP" );   // 1 forces the look-ahead, 0 bans it
         bool const overlapForced = overlapEnv == 1;
         bool const overlapBanned = overlapEnv == 0;
         overlap = toCompute.size() > 1 and state.options.DTFE and not state.options.stdNoOverlap
@@ -259,7 +259,7 @@ static void dtfePartitionedRun(DTFE_State &state, vector<Sample_point> &samples,
     {
         message << MESSAGE::cBold() << "DTFE:" << MESSAGE::cReset() << " look-ahead on: partition k+1 is "
                 << "triangulated on CPU threads while partition k is interpolated"
-                << ( gpuDeposit ? " on the GPU" : " (DTFE_OVERLAP=1)" ) << " (~" << std::round( aheadBytesMax/1.e7 )/100.
+                << ( gpuDeposit ? " on the GPU" : " (LAMINA_OVERLAP=1)" ) << " (~" << std::round( aheadBytesMax/1.e7 )/100.
                 << " GB more in memory; '--no-overlap' switches it off).\n" << MESSAGE::Flush;
 
         // the partitions this process computes, each next one prepared ahead when the memory holds its own count;

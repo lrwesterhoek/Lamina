@@ -12,9 +12,9 @@
 # (not the device, run mode, GPU share, split or build); FORCE=1 recomputes everything. The plane file is made once
 # per simulation and remade, making every snapshot stale, when its geometry changes. The .pts_* files stay on disk:
 # they are the input of every figure.
-# Knobs (environment; docs/tng.md's pipeline table): DTFE_DATA_ROOT and SIMS (both required), SNAPS, NU, AXIS, CENTER,
-# PLANES, THICKNESS, SUPERSAMPLE, PLANE_WINDOW, PTS_VEL_GRAD, FORCE, PYTHON; the others (GRID_SIZE, FIELDS, DTFE_GPU,
-# DTFE_EXACT_AVERAGE, DTFE_RUN_MODE, ...) go on to run_ps_dtfe.sh.
+# Knobs (environment; docs/tng.md's pipeline table): LAMINA_DATA_ROOT and SIMS (both required), SNAPS, NU, AXIS, CENTER,
+# PLANES, THICKNESS, SUPERSAMPLE, PLANE_WINDOW, PTS_VEL_GRAD, FORCE, PYTHON; the others (GRID_SIZE, FIELDS, LAMINA_GPU,
+# LAMINA_EXACT_AVERAGE, LAMINA_RUN_MODE, ...) go on to run_ps_dtfe.sh.
 
 set -uo pipefail   # no -e: a failed simulation is said and the batch goes on (config.sh, 'Strictness')
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -72,9 +72,9 @@ if [ -n "${PLANE_WINDOW}" ]; then
     fi
     plane_args+=(--plane-window "${w_u0}" "${w_u1}" "${w_v0}" "${w_v1}")
 fi
-# The deposit run_ps_dtfe.sh will run, by its own rule (config.sh average_resolve): DTFE_EXACT_AVERAGE when given,
-# else the sampled one when SUBSAMPLES is set, else the exact one. Handed on as DTFE_EXACT_AVERAGE (env_args below).
-_caller_exact="${DTFE_EXACT_AVERAGE:-}"
+# The deposit run_ps_dtfe.sh will run, by its own rule (config.sh average_resolve): LAMINA_EXACT_AVERAGE when given,
+# else the sampled one when SUBSAMPLES is set, else the exact one. Handed on as LAMINA_EXACT_AVERAGE (env_args below).
+_caller_exact="${LAMINA_EXACT_AVERAGE:-}"
 average_resolve
 
 if [ ! -x "${REPO_ROOT}/lamina" ]; then
@@ -94,7 +94,7 @@ if [ "${SIMS}" = "all" ]; then
     done
 fi
 echo "Simulations:${SIMS}"
-echo "Slice: axis ${AXIS}, ${NU} px, centre ${CENTER:-box/2}, planes ${PLANES}$([ "${PLANES}" != "1" ] && echo " over ${THICKNESS} Mpc"), ${SUPERSAMPLE}x${SUPERSAMPLE} sub-samples${PLANE_WINDOW:+, window ${PLANE_WINDOW}}   Grid: ${GRID_SIZE}^3   GPU: $(device_given)   deposit: $([ "${DTFE_EXACT_AVERAGE}" = "1" ] && echo exact || echo sampled) (${average_src})   vel-grad: ${PTS_VEL_GRAD}   force: ${FORCE}"
+echo "Slice: axis ${AXIS}, ${NU} px, centre ${CENTER:-box/2}, planes ${PLANES}$([ "${PLANES}" != "1" ] && echo " over ${THICKNESS} Mpc"), ${SUPERSAMPLE}x${SUPERSAMPLE} sub-samples${PLANE_WINDOW:+, window ${PLANE_WINDOW}}   Grid: ${GRID_SIZE}^3   GPU: $(device_given)   deposit: $([ "${LAMINA_EXACT_AVERAGE}" = "1" ] && echo exact || echo sampled) (${average_src})   vel-grad: ${PTS_VEL_GRAD}   force: ${FORCE}"
 echo "Run mode: $(run_mode_given)"   # (GPU: and Run mode: as given, config.sh device_given; each run log says what ran)
 
 run() { echo "+ $*"; [ "${DRY_RUN}" = "1" ] || "$@"; }
@@ -131,7 +131,7 @@ run_settings() {
 
 # older_log <run log>: the log has no header 'run mode' line ('\t run mode               : balanced (...)',
 # src/user_options.cc); its command may spell options in names run_settings does not read. The launcher's
-# Pipeline tab predicts with the same test: python/gui/results.py, older_log.
+# Pipeline tab predicts with the same test: tests/reference/gui/results.py, older_log.
 older_log() {
     local pat='^[[:blank:]]*run mode[[:blank:]]+:[[:blank:]]+(gentle|balanced|performance)([^[:alnum:]_]|$)'
     ! grep -a -q -E -e "${pat}" "$1"
@@ -232,8 +232,8 @@ print(int(s.get("planes", 1)) * int(s["nv"]) * int(s["nu"]) * int(s.get("supersa
     fi
 
     # ---- grids + point evaluation, one triangulation per snapshot ------------------------
-    # run_ps_dtfe.sh's deposit (DTFE_EXACT_AVERAGE) is the one resolved above; the other options reach it through the environment
-    env_args=(SAMPLE_POINTS="${plane}.bin" PTS_VEL_GRAD="${PTS_VEL_GRAD}" DTFE_EXACT_AVERAGE="${DTFE_EXACT_AVERAGE}")
+    # run_ps_dtfe.sh's deposit (LAMINA_EXACT_AVERAGE) is the one resolved above; the other options reach it through the environment
+    env_args=(SAMPLE_POINTS="${plane}.bin" PTS_VEL_GRAD="${PTS_VEL_GRAD}" LAMINA_EXACT_AVERAGE="${LAMINA_EXACT_AVERAGE}")
     [ -n "${FIELDS:-}" ] && env_args+=(FIELDS="${FIELDS}")
     # The settings this batch would run each snapshot with, asked from run_ps_dtfe.sh itself (DRY_RUN=1: reads,
     # runs and writes nothing), so the comparison below cannot drift from what it runs.
@@ -307,7 +307,7 @@ if [ "${n_found}" -eq 0 ]; then
     if [ ! -d "${DATA_ROOT}" ]; then
         echo "   That folder does not exist: is the data drive mounted?"
     else
-        echo "   Check SIMS and SNAPS, and the data root (DTFE_DATA_ROOT)."
+        echo "   Check SIMS and SNAPS, and the data root (LAMINA_DATA_ROOT)."
     fi
     overall_rc=1
 fi

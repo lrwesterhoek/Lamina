@@ -239,7 +239,7 @@ RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, QWi
         if (const auto* r = selected(); r && on_explore) on_explore((std::filesystem::path(r->path).parent_path() / r->prefix).string());
     });
     b_voids_ = new QPushButton("Build void catalogue");
-    b_voids_->setToolTip("Queue a job that builds this run's void catalogue (lamina voids) into the analysis cache, for "
+    b_voids_->setToolTip("Queue a job that builds this run's void catalogue (lamina voids) into lamina's cache, for "
                          "the void figures and the Explore outlines");
     connect(b_voids_, &QPushButton::clicked, this, [this] {
         if (const auto* r = selected(); r && on_build_voids) on_build_voids(*r);
@@ -263,6 +263,7 @@ void RunsTab::reload_now() {
     records_ = rl::scan_runs(data_root_(), extra_dirs_());
     fill();
     start_void_status();
+    if (on_rescanned) on_rescanned();
 }
 
 // whether each run's catalogue is there, in a thread (a newer scan's answer wins)
@@ -317,6 +318,7 @@ void RunsTab::reload() {
                 self->records_ = std::move(recs);
                 self->fill();
                 self->start_void_status();
+                if (self->on_rescanned) self->on_rescanned();
             },
             Qt::QueuedConnection);
     }).detach();

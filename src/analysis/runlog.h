@@ -1,6 +1,6 @@
 // What earlier runs left on disk, read back from their run logs: the Runs browser's records, the settings and notes
 // of each run, time estimates from earlier runs and the likely cause of a failure. The launcher's Python reader
-// (python/gui/results.py) does the same until the Qt app replaces it; tests/py_lamina_runs_test.py holds the two
+// (tests/reference/gui/results.py) does the same until the Qt app replaces it; tests/py_lamina_runs_test.py holds the two
 // to the same answers. 'lamina runs' prints these records.
 //
 // Text is read as Python reads it there: UTF-8 with U+FFFD for bytes that are not, '\r\n' and '\r' as line ends, and
@@ -30,7 +30,7 @@ inline constexpr const char* kLockSuffix = ".runlog.lock";
 inline constexpr const char* kCheckpointSuffix = ".runlog.checkpoint";
 // The launcher's start-over control, as the notes name it.
 inline constexpr const char* kStartOverHint =
-    "'Start over' on the Grids or Pipeline tab (DTFE_RESUME=0, both run scripts)";
+    "'Start over' on the Grids or Pipeline tab (LAMINA_RESUME=0, both run scripts)";
 
 // ---- text as Python's str and json modules handle it
 bool py_space(char c);

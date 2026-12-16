@@ -13,6 +13,7 @@
 #include "runlog.h"
 #include "tools.h"
 #include "util.h"
+#include "../env_knobs.h"
 
 namespace lamina {
 
@@ -27,7 +28,7 @@ const char* kUsage =
     "       lamina runs now [--root DIR] [--dir DIR]... [--json]\n\n"
     "What earlier runs left on disk, read back from their run logs, as the launcher's Runs browser shows them.\n\n"
     "  scan      every run under the data root (<family>/<sim>/snapdir_NNN or <sim>/snapdir_NNN; --root, else\n"
-    "            $DTFE_DATA_ROOT) and in each --dir (custom-snapshot outputs), one per output name, newest first\n"
+    "            $LAMINA_DATA_ROOT) and in each --dir (custom-snapshot outputs), one per output name, newest first\n"
     "  log       one run log ('.runlog', '.runlog.failed' or '.runlog.partial')\n"
     "  diagnose  the likely causes of a failed run, from the end of its log (stdin for '-' or none) and its exit codes\n"
     "  now       the DTFE / PS-DTFE runs going on this machine (wherever they were started) with their progress, the\n"
@@ -82,7 +83,7 @@ int cmd_scan(int argc, char** argv) {
     }
     std::string root;
     if (vm.count("root")) root = vm["root"].as<std::string>();
-    else if (const char* e = std::getenv("DTFE_DATA_ROOT")) root = e;
+    else if (const char* e = ::Env::value("LAMINA_DATA_ROOT")) root = e;
     const auto dirs = vm.count("dir") ? vm["dir"].as<std::vector<std::string>>() : std::vector<std::string>{};
     const auto recs = rl::scan_runs(root, dirs);
     if (vm["json"].as<bool>()) {
@@ -158,7 +159,7 @@ namespace mc = machine;
 std::pair<std::string, std::vector<std::string>> root_and_dirs(const po::variables_map& vm) {
     std::string root;
     if (vm.count("root")) root = vm["root"].as<std::string>();
-    else if (const char* e = std::getenv("DTFE_DATA_ROOT")) root = e;
+    else if (const char* e = ::Env::value("LAMINA_DATA_ROOT")) root = e;
     return {root, vm.count("dir") ? vm["dir"].as<std::vector<std::string>>() : std::vector<std::string>{}};
 }
 

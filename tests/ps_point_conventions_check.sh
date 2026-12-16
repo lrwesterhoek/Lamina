@@ -8,12 +8,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 
 N="${N:-32}"; GRID="${GRID:-32}"; BOX="${BOX:-100.0}"; ALPHA="${ALPHA:-0.1645}"; AMP="${AMP:-0.4}"
 BIN="${PS_BIN}"
 precision_require "${BIN}"
-TMP="${DTFE_TEST_TMP}/ps_point_conventions"; rm -rf "${TMP}"; mkdir -p "${TMP}"
+TMP="${LAMINA_TEST_TMP}/ps_point_conventions"; rm -rf "${TMP}"; mkdir -p "${TMP}"
 
 echo "============================================================"
 echo " PS-DTFE point conventions check   N=${N}^3  grid=${GRID}^3  alpha=${ALPHA}"
@@ -104,7 +104,7 @@ PYTHONPATH="${ROOT}/python${PYTHONPATH:+:${PYTHONPATH}}" \
 "${PY}" - "${TMP}" "${GRID}" "${ALPHA}" "${AMP}" "${BOX}" "${BIN}" <<'PY'
 import os, sys
 import numpy as np
-REAL = np.dtype(os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+REAL = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 tmp, g, alpha, amp, box, binary = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4]), float(sys.argv[5]), sys.argv[6]
 fails = []
 

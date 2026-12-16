@@ -1,6 +1,7 @@
 #include "query_client.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
@@ -8,6 +9,7 @@
 #include <filesystem>
 #include <unistd.h>
 
+#include "h5util.h"
 #include "util.h"
 
 namespace fs = std::filesystem;
@@ -88,28 +90,45 @@ std::string join(const std::vector<std::string>& v) {
 
 }  // namespace
 
-QueryServer::QueryServer(const QueryServerOptions& o) {
-    workdir_ = make_workdir();
-    std::vector<std::string>& cmd = command;
-    cmd = {o.binary, o.snapshot, workdir_ + "/serve", "--serve", "--input-format", std::to_string(o.input_type),
+std::vector<std::string> server_command(const QueryServerOptions& o, const std::string& workdir) {
+    std::vector<std::string> cmd{o.binary, o.snapshot, workdir + "/serve", "--serve", "--input-format", std::to_string(o.input_type),
            "--verbose", std::to_string(o.verbose)};
     if (!o.run_mode.empty()) cmd.insert(cmd.end(), {"--run-mode", o.run_mode});
     if (o.periodic) cmd.push_back("--periodic");
     if (!o.mpc_unit.empty()) cmd.insert(cmd.end(), {"--mpc-unit", o.mpc_unit});
     if (!o.lagrangian_input.empty()) cmd.insert(cmd.end(), {"--ps-lagrangian-input", o.lagrangian_input});
+    if (o.per_stream) cmd.push_back("--ps-per-stream");
+    if (o.per_stream_ids) cmd.push_back("--ps-per-stream-ids");
+    if (o.density_gradient) cmd.push_back("--pts-den-grad");
     if (o.velocity_gradient) cmd.push_back("--pts-vel-grad");
     if (o.caustics) cmd.push_back("--ps-caustics");
+    if (!o.scalar_dataset.empty()) cmd.insert(cmd.end(), {"--scalar-dataset", o.scalar_dataset});
+    if (o.scalars || !o.scalar_dataset.empty()) cmd.push_back("--pts-scalar");
+    if (o.lagrangian_positions) cmd.push_back("--ps-per-stream-lagrangian");
     if (!o.tessellation_cache.empty()) cmd.insert(cmd.end(), {"--tessellation-cache", o.tessellation_cache});
-    if (o.flat_mesh && !o.tessellation_cache.empty()) cmd.push_back("--flat-mesh");
-    if (o.partition > 0) {
+    if (!o.partitions.empty()) {
         cmd.push_back("--partition");
-        for (int a = 0; a < 3; a++) cmd.push_back(std::to_string(o.partition));
+        for (int v : o.partitions) cmd.push_back(std::to_string(v));
+    } else if (o.partition > 0) {
+        cmd.push_back("--partition");
+        for (int a = 0; a < o.dim; a++) cmd.push_back(std::to_string(o.partition));
     }
+    if (o.resident >= 0) cmd.insert(cmd.end(), {"--serve-resident", std::to_string(o.resident)});
+    // (dtfelib's order: --flat-mesh after the partition and the resident count)
+    if (o.flat_mesh && !o.tessellation_cache.empty()) cmd.push_back("--flat-mesh");
+    if (o.max_concurrent >= 0) cmd.insert(cmd.end(), {"--max-concurrent", std::to_string(o.max_concurrent)});
     if (o.progress) cmd.push_back("--serve-progress");
     const bool has_padding = std::any_of(o.options.begin(), o.options.end(),
                                          [](const std::string& s) { return s == "--padding" || s == "--padding-mpc"; });
-    if (!o.padding.empty() && !has_padding) cmd.insert(cmd.end(), {"--padding", o.padding});
+    const std::string padding = !o.padding.empty() ? o.padding : o.phase_space ? std::string() : std::string("15");
+    if (!padding.empty() && !has_padding) cmd.insert(cmd.end(), {"--padding", padding});
     cmd.insert(cmd.end(), o.options.begin(), o.options.end());
+    return cmd;
+}
+
+QueryServer::QueryServer(const QueryServerOptions& o) {
+    workdir_ = make_workdir();
+    command = server_command(o, workdir_);
 
     try {
         if (!o.log_path.empty()) {
@@ -119,7 +138,8 @@ QueryServer::QueryServer(const QueryServerOptions& o) {
                                          o.log_path + "'");
         }
         ChildSpec spec;
-        spec.argv = cmd;
+        spec.argv = command;
+        spec.env = o.env;
         spec.pipe_stdin = spec.pipe_stdout = true;
         spec.stderr_fd = log_fd_;
         spec.stderr_devnull = log_fd_ < 0 && o.verbose <= 0;
@@ -132,6 +152,9 @@ QueryServer::QueryServer(const QueryServerOptions& o) {
         throw;
     }
     closed_ = false;
+    dim = o.dim;
+    phase_space = o.phase_space;
+    if (o.on_spawn) o.on_spawn(int(proc_.pid()));
     try {
         std::string magic(8, '\0');
         size_t got = 0;
@@ -150,14 +173,32 @@ QueryServer::QueryServer(const QueryServerOptions& o) {
         flags = a[0];
         n_scalar = a[1];
         n_vertices = nvert;
-        const int dim = flags & F_DIM2 ? 2 : 3;
-        read_or_fail(region, size_t(16 * dim), "closed its output unexpectedly");
+        const int d = flags & F_DIM2 ? 2 : 3;
+        read_or_fail(region, size_t(16 * d), "closed its output unexpectedly");
         read_or_fail(a, 8, "closed its output unexpectedly");
         n_partitions = a[0];
         resident = a[1];
         const std::string name = fs::path(o.binary).filename().string();
-        if (dim != 3) throw std::runtime_error(name + " is a 2D build: a stack needs a 3D one");
-        if (!(flags & F_PS)) throw std::runtime_error(name + " is not a PS-DTFE binary");
+        if (o.dim == 3 && o.phase_space) {        // the stack tool's words
+            if (d != 3) throw std::runtime_error(name + " is a 2D build: a stack needs a 3D one");
+            if (!(flags & F_PS)) throw std::runtime_error(name + " is not a PS-DTFE binary");
+        }
+        if (d != o.dim)
+            throw std::runtime_error(name + " is a " + std::to_string(d) + "D build: pass dim=" + std::to_string(d) +
+                                     " to the Estimator");
+        if (bool(flags & F_PS) != o.phase_space)
+            throw std::runtime_error(name + " is not a " + std::string(o.phase_space ? "PS-DTFE" : "standard DTFE") +
+                                     " binary");
+        if (o.peculiar) {                         // Estimator._read_scale_factor: the header's Time
+            try {
+                h5::quiet();
+                h5::Id f = h5::open_file(o.snapshot);
+                h5::Id hd = h5::open_group(f, "Header");
+                scale_factor = h5::attr_doubles(hd, "Time").at(0);
+            } catch (...) {
+                scale_factor = 1.0;
+            }
+        }
     } catch (...) {
         close();
         throw;
@@ -266,6 +307,84 @@ void QueryServer::query(uint64_t n, const std::function<void(uint64_t, uint64_t,
     }
     if (flags & F_LAGRANGIAN) skip(3 * 8 * R);
 }
+
+PointFields QueryServer::evaluate(const std::vector<double>& pts) {
+    const int d = dim;
+    const uint64_t n = pts.size() / uint64_t(d);
+    PointFields out;
+    out.dim = d;
+    out.n = n;
+    if (n == 0) return out;
+    if (closed_) throw std::runtime_error("the Estimator is closed");
+    {
+        bool ok = proc_.write_all(&n, 8);
+        for (uint64_t i0 = 0; ok && i0 < n; i0 += kChunk) {
+            const uint64_t c = std::min(kChunk, n - i0);
+            ok = proc_.write_all(pts.data() + i0 * uint64_t(d), size_t(8 * uint64_t(d) * c));
+        }
+        if (!ok) throw failure("is not accepting requests");
+    }
+    std::string magic(8, '\0');
+    read_or_fail(magic.data(), 8, "closed its output unexpectedly");
+    if (magic == kError) {
+        uint64_t len = 0;
+        read_or_fail(&len, 8, "closed its output unexpectedly");
+        std::string text(size_t(len), '\0');
+        read_or_fail(text.data(), size_t(len), "closed its output unexpectedly");
+        throw std::runtime_error("DTFE server rejected the request: " + text);
+    }
+    if (magic != kReply) throw failure("sent a corrupt reply header " + py_bytes_repr(magic));
+    uint64_t nr[2];
+    read_or_fail(nr, 16, "closed its output unexpectedly");
+    if (nr[0] != n) throw failure("answered " + std::to_string(nr[0]) + " points for a request of " + std::to_string(n));
+    const uint64_t R = nr[1];
+    const uint64_t nd = uint64_t(d * (d + 1) / 2);
+    auto arr = [&](auto& v, uint64_t count) {
+        v.resize(size_t(count));
+        if (count) read_or_fail(v.data(), size_t(count * sizeof(v[0])), "closed its output mid-reply");
+    };
+    arr(out.density, n);
+    arr(out.velocity, uint64_t(d) * n);
+    arr(out.dispersion, nd * n);
+    arr(out.streams, n);
+    const uint32_t f = flags;
+    if (f & F_CAUSTIC) arr(out.caustic, n), out.has_caustic = true;
+    if (f & F_DEN_GRAD) arr(out.density_gradient, uint64_t(d) * n), out.has_density_gradient = true;
+    if (f & F_VEL_GRAD) arr(out.velocity_gradient, uint64_t(d * d) * n), out.has_velocity_gradient = true;
+    if (f & F_PER_STREAM) {
+        out.per_stream = true;
+        arr(out.offsets, n + 1);
+        std::vector<double> rec;
+        arr(rec, uint64_t(1 + d) * R);
+        out.stream_density.resize(size_t(R));
+        out.stream_velocity.resize(size_t(R * uint64_t(d)));
+        for (uint64_t r = 0; r < R; r++) {
+            out.stream_density[size_t(r)] = rec[size_t(r * uint64_t(1 + d))];
+            for (int c = 0; c < d; c++) out.stream_velocity[size_t(r * uint64_t(d) + uint64_t(c))] = rec[size_t(r * uint64_t(1 + d) + 1 + uint64_t(c))];
+        }
+        if (f & F_IDS) arr(out.stream_ids, uint64_t(d + 1) * R), out.has_ids = true;
+        if (f & F_DEN_GRAD) arr(out.stream_density_gradient, uint64_t(d) * R);
+    }
+    if (f & F_SCALAR) {
+        out.has_scalar = true;
+        out.n_scalar = n_scalar;
+        arr(out.scalar, uint64_t(n_scalar) * n);
+        if (f & F_PER_STREAM) arr(out.stream_scalar, uint64_t(n_scalar) * R);
+    }
+    if (f & F_LAGRANGIAN) arr(out.stream_lagrangian, uint64_t(d) * R), out.has_lagrangian = true;
+    if (scale_factor != 1.0) {
+        const double s = std::sqrt(scale_factor);
+        for (double& v : out.velocity) v *= s;
+        for (double& v : out.dispersion) v *= scale_factor;
+        for (double& v : out.velocity_gradient) v *= s;
+        for (double& v : out.stream_velocity) v *= s;
+    }
+    return out;
+}
+
+bool QueryServer::running() { return !closed_ && proc_.running(); }
+
+int QueryServer::pid() const { return int(proc_.pid()); }
 
 void QueryServer::close() {
     if (closed_) return;

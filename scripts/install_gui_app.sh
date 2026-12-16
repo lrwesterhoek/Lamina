@@ -10,36 +10,47 @@
 #   scripts/install_gui_app.sh --no-desktop  no Desktop shortcut
 #   scripts/install_gui_app.sh --remove      take both away again (macOS: the app goes to the Trash)
 #
-# The app only starts scripts/gui.sh of THIS repository, so it needs the GUI's PySide6 environment
-# (scripts/install.sh sets it up) and must be re-made if the repository moves. The launcher reads PATH and the
-# DTFE settings (DTFE_*, TNG_API_KEY, PYTHON) from the user's login shell, so the GUI runs the same python3, wget
-# and data root as the terminal. Its output goes to ~/Library/Logs/Lamina.log. Re-running replaces the app it
-# made before (and only that), and takes away an app it made under the name "DTFE Launcher".
+#   scripts/install_gui_app.sh --no-register macOS: leave Launch Services alone (a test copy; LAMINA_APP_BUNDLE puts
+#                                            the app's own bundle elsewhere, LAMINA_GUI_VENV the old host it removes)
+#   scripts/install_gui_app.sh --standalone  macOS: also copy Qt into the app (macdeployqt), so it runs without
+#                                            Homebrew's Qt; then a rebuilt lamina-app is not picked up until this
+#                                            script runs again
+#
+# The app is the Qt app lamina-app of THIS repository (built here when missing: make lamina lamina-app, Qt 6) and must
+# be re-made if the repository moves. The launcher reads PATH and the settings (DTFE_*, LAMINA_*, TNG_API_KEY, PYTHON)
+# from the user's login shell, so the app runs the same python3, wget and data root as the terminal. Its output goes
+# to ~/Library/Logs/Lamina.log. Re-running replaces the app it made before (and only that), and takes away an app it
+# made under the name "DTFE Launcher" and the Python launcher's host bundle (~/.venvs/dtfe-gui/Lamina.app).
 #
 # macOS privacy protection: an app started from Finder may not read iCloud Drive or an external drive until it
 # is given access, and macOS refuses without asking. Give it Full Disk Access once (System Settings > Privacy &
 # Security > Full Disk Access > +); the launcher explains this and opens that pane when it is refused.
 # macOS gives that access to the PROCESS that is the app, so the bundle's executable is a small compiled program
-# that stays alive as the parent of everything the GUI starts (a shell script would be /bin/bash to macOS).
-# The bundle is ad-hoc signed and rebuilt byte-identically, so the access survives re-running this script.
+# that stays alive as the parent of everything the app starts (a shell script would be /bin/bash to macOS).
+# The bundle is ad-hoc signed and rebuilt byte-identically (launcher.sh only hands over to scripts/gui.sh, so it does
+# not change with the app), so the access survives re-running this script.
 #
-# The GUI itself runs in a second, small bundle next to its PySide6 environment (~/.venvs/dtfe-gui/Lamina.app):
-# an executable that embeds the environment's Python, so the Dock and Cmd-Tab say "Lamina", not "Python".
-# Started directly it hands over to the real app above. Built for framework Pythons (Homebrew, python.org);
-# scripts/gui.sh falls back to the plain interpreter when it is missing.
+# The app itself runs in a second bundle, ~/Library/Application Support/Lamina/Lamina.app, holding a copy of
+# lamina-app (scripts/gui.sh refreshes it after a rebuild), so the Dock and Cmd-Tab say "Lamina" with its icon. It
+# lives outside the first bundle so the first one's signature, and with it the access, stays the same.
 
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "$REPO/scripts/legacy_env.sh"   # DTFE_* settings from before the rename (DTFE_GUI_VENV ...)
 NAME="Lamina"
 OLD_NAME="DTFE Launcher"     # the apps this script made under that name are taken away (same identifiers)
 BUNDLE_ID="local.dtfe.launcher"
 APPS_DIR=""
 DESKTOP=1
 REMOVE=0
+STANDALONE=0
+REGISTER=1
 while [ $# -gt 0 ]; do
     case "$1" in
         --apps-dir)   shift; APPS_DIR="${1:?--apps-dir needs a directory}" ;;
         --no-desktop) DESKTOP=0 ;;
+        --standalone) STANDALONE=1 ;;
+        --no-register) REGISTER=0 ;;
         --remove)     REMOVE=1 ;;
         -h|--help)    sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
         *) echo "unknown option '$1' (see --help)" >&2; exit 1 ;;
@@ -47,11 +58,13 @@ while [ $# -gt 0 ]; do
     shift
 done
 
-VENV="${DTFE_GUI_VENV:-$HOME/.venvs/dtfe-gui}"
-GUI_PY="${DTFE_GUI_PYTHON:-$VENV/bin/python}"
-need_gui_python() {
-    "$GUI_PY" -c "import PySide6" >/dev/null 2>&1 \
-        || { echo "PySide6 is not set up in $GUI_PY -- run scripts/install.sh first" >&2; exit 1; }
+OLD_VENV="${LAMINA_GUI_VENV:-$HOME/.venvs/dtfe-gui}"   # the Python launcher's environment (its host bundle goes)
+need_app() {   # ./lamina-app (and ./lamina, which its jobs run), built when missing
+    if [ ! -x "$REPO/lamina-app" ] || [ ! -x "$REPO/lamina" ]; then
+        echo "building lamina and lamina-app ..."
+        make -C "$REPO" lamina lamina-app -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)" \
+            || { echo "could not build lamina-app (it needs Qt 6: brew install qt / apt-get install qt6-base-dev)" >&2; exit 1; }
+    fi
 }
 
 # ================================================================== Linux: a .desktop entry
@@ -63,15 +76,15 @@ if [ "$(uname -s)" != "Darwin" ]; then
         rm -f "$ENTRY" "$DESK" "$APPS/dtfe-launcher.png"
         echo "removed the $NAME entries"; exit 0
     fi
-    need_gui_python
+    need_app
     mkdir -p "$APPS"
-    "$GUI_PY" "$REPO/python/gui/make_icon.py" "$APPS/dtfe-launcher.png"
+    QT_QPA_PLATFORM=offscreen "$REPO/lamina-app" --make-icon "$APPS/dtfe-launcher.png"
     cat > "$ENTRY" <<EOF
 [Desktop Entry]
 Type=Application
 Name=$NAME
 Comment=Run DTFE / PS-DTFE, the pipeline and the figures
-Exec=env "DTFE_GUI_ICON=$APPS/dtfe-launcher.png" "$REPO/scripts/gui.sh"
+Exec="$REPO/scripts/gui.sh"
 Path=$REPO
 Icon=$APPS/dtfe-launcher.png
 Terminal=false
@@ -96,7 +109,8 @@ LINK="$HOME/Desktop/$NAME.app"
 LSREGISTER=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
 
 HOST_ID="local.dtfe.launcher.gui"
-HOST_APP="$VENV/$NAME.app"
+HOST_APP="${LAMINA_APP_BUNDLE:-$HOME/Library/Application Support/Lamina/$NAME.app}"
+OLD_HOST_APP="$OLD_VENV/$NAME.app"          # the Python launcher's host (an embedded Python; same identifier)
 ours() {   # an app bundle this script made (never touch someone else's app of the same name)
     [ -f "$1/Contents/Info.plist" ] \
         && [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$1/Contents/Info.plist" 2>/dev/null)" = "${2:-$BUNDLE_ID}" ]
@@ -107,12 +121,13 @@ to_trash() {
     mv "$1" "$dest"
 }
 remove_old_name() {   # the app, shortcut and GUI host this script made under OLD_NAME
-    [ -L "$HOME/Desktop/$OLD_NAME.app" ] && rm "$HOME/Desktop/$OLD_NAME.app" && echo "removed the Desktop shortcut to $OLD_NAME"
+    [ "$DESKTOP" -eq 1 ] && [ -L "$HOME/Desktop/$OLD_NAME.app" ] && rm "$HOME/Desktop/$OLD_NAME.app" && echo "removed the Desktop shortcut to $OLD_NAME"
     if ours "$APPS_DIR/$OLD_NAME.app"; then
         "$LSREGISTER" -u "$APPS_DIR/$OLD_NAME.app" >/dev/null 2>&1 || true
         to_trash "$APPS_DIR/$OLD_NAME.app" && echo "moved $APPS_DIR/$OLD_NAME.app to the Trash"
     fi
-    if ours "$VENV/$OLD_NAME.app" "$HOST_ID"; then rm -rf "$VENV/$OLD_NAME.app" && echo "removed the GUI host $VENV/$OLD_NAME.app"; fi
+    if ours "$OLD_VENV/$OLD_NAME.app" "$HOST_ID"; then rm -rf "$OLD_VENV/$OLD_NAME.app" && echo "removed the GUI host $OLD_VENV/$OLD_NAME.app"; fi
+    if ours "$OLD_HOST_APP" "$HOST_ID"; then rm -rf "$OLD_HOST_APP" && echo "removed the Python launcher's host $OLD_HOST_APP"; fi
 }
 
 if [ "$REMOVE" -eq 1 ]; then
@@ -123,12 +138,15 @@ if [ "$REMOVE" -eq 1 ]; then
     else
         echo "no $NAME.app of ours in $APPS_DIR"
     fi
-    if ours "$HOST_APP" "$HOST_ID"; then rm -rf "$HOST_APP" && echo "removed the GUI host $HOST_APP"; fi
+    if ours "$HOST_APP" "$HOST_ID"; then
+        "$LSREGISTER" -u "$HOST_APP" >/dev/null 2>&1 || true
+        rm -rf "$HOST_APP" && echo "removed the app's bundle $HOST_APP"
+    fi
     remove_old_name
     exit 0
 fi
 
-need_gui_python
+need_app
 remove_old_name
 if [ -e "$APP" ] && ! ours "$APP"; then
     echo "$APP exists and was not made by this script; not replacing it" >&2
@@ -140,7 +158,7 @@ trap 'rm -rf "$BUILD"' EXIT
 B="$BUILD/$NAME.app/Contents"
 mkdir -p "$B/MacOS" "$B/Resources"
 
-"$GUI_PY" "$REPO/python/gui/make_icon.py" "$B/Resources/AppIcon.png" --iconset "$BUILD/AppIcon.iconset"
+QT_QPA_PLATFORM=offscreen "$REPO/lamina-app" --make-icon "$B/Resources/AppIcon.png" --iconset "$BUILD/AppIcon.iconset"
 iconutil -c icns "$BUILD/AppIcon.iconset" -o "$B/Resources/AppIcon.icns"
 
 cat > "$B/Info.plist" <<EOF
@@ -195,7 +213,7 @@ if ! head -c 1 "$REPO/scripts/gui.sh" >/dev/null 2>&1; then
     settings_alert "macOS has not given Lamina access to the repository ($REPO) -- iCloud Drive and external drives are protected. In System Settings > Privacy & Security > Full Disk Access, add Lamina (the + button, then Applications) and switch it on, then open Lamina again."
     exit 1
 fi
-# Finder starts apps with a bare PATH: take PATH and the DTFE settings from the login shell (capped at 15 s so a
+# Finder starts apps with a bare PATH: take PATH and the settings from the login shell (capped at 15 s so a
 # profile that waits for input cannot hang it).
 SH="${SHELL:-/bin/zsh}"
 ENVFILE="$(mktemp -t dtfe-launcher-env)"
@@ -205,18 +223,13 @@ for _ in $(seq 150); do kill -0 "$pid" 2>/dev/null || break; sleep 0.1; done
 kill "$pid" 2>/dev/null
 while IFS= read -r line; do
     case "$line" in
-        PATH=*|DTFE_*=*|TNG_API_KEY=*|PYTHON=*) export "$line" ;;
+        PATH=*|DTFE_*=*|LAMINA_*=*|TNG_API_KEY=*|PYTHON=*) export "$line" ;;
     esac
 done < "$ENVFILE"
 rm -f "$ENVFILE"
 export PATH="$PATH:/opt/homebrew/bin:/usr/local/bin"      # in case the profile sets neither
-export DTFE_GUI_ICON="$(cd "$(dirname "$0")" && pwd)/AppIcon.png"
-VENV="${DTFE_GUI_VENV:-$HOME/.venvs/dtfe-gui}"
-if ! "${DTFE_GUI_PYTHON:-$VENV/bin/python}" -c "import PySide6" >/dev/null 2>&1; then
-    alert "The GUI's PySide6 environment ($VENV) is missing. Run scripts/install.sh in the DTFE repository."
-    exit 1
-fi
 cd "$REPO"
+# everything about the app itself is in scripts/gui.sh (this file stays the same, and so does the app's signature)
 exec "$REPO/scripts/gui.sh" "$@" >> "$LOG" 2>&1
 EOF
 } > "$B/Resources/launcher.sh"
@@ -310,62 +323,61 @@ codesign --force --sign - "$BUILD/$NAME.app" >/dev/null 2>&1 || echo "note: coul
 # register it for Spotlight / Launchpad
 if [ -e "$APP" ]; then rm -rf "$APP"; fi
 mv "$BUILD/$NAME.app" "$APP"
-"$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
+[ "$REGISTER" -eq 0 ] || "$LSREGISTER" -f "$APP" >/dev/null 2>&1 || true
 echo "installed: $APP"
 echo "first launch: give it Full Disk Access (System Settings > Privacy & Security) -- macOS"
 echo "protects iCloud Drive and external drives, and refuses instead of asking for this app"
 
-# ---- the GUI host (see the header): the process the GUI runs in, named by our bundle
-if [ "$GUI_PY" = "$VENV/bin/python" ]; then
-    FWPREFIX="$("$GUI_PY" -c 'import sysconfig; print(sysconfig.get_config_var("PYTHONFRAMEWORKPREFIX") or "")')"
-    PYINC="$("$GUI_PY" -c 'import sysconfig; print(sysconfig.get_config_var("INCLUDEPY") or "")')"
-    if [ -z "$FWPREFIX" ] || [ ! -f "$PYINC/Python.h" ]; then
-        echo "note: $GUI_PY is not a framework Python; the Dock and Cmd-Tab will say Python"
-    elif [ -e "$HOST_APP" ] && ! ours "$HOST_APP" "$HOST_ID"; then
-        echo "note: $HOST_APP exists and was not made by this script; GUI host left out" >&2
-    else
-        HB="$BUILD/host/$NAME.app"
-        mkdir -p "$HB/Contents/MacOS" "$HB/Contents/Resources"
-        cp "$APP/Contents/Resources/AppIcon.icns" "$HB/Contents/Resources/"
-        sed -e "s|<string>$BUNDLE_ID</string>|<string>$HOST_ID</string>|" \
-            -e '/<key>LSUIElement<\/key>/d' "$APP/Contents/Info.plist" > "$HB/Contents/Info.plist"
-        plutil -lint "$HB/Contents/Info.plist" >/dev/null
-        # the two paths as C string literals (they contain spaces; json quoting is valid C here)
-        "$GUI_PY" -c 'import json, sys
-print("#define VENV_PYTHON", json.dumps(sys.argv[1], ensure_ascii=False))
-print("#define OUTER_APP", json.dumps(sys.argv[2], ensure_ascii=False))' "$GUI_PY" "$APP" > "$BUILD/host_paths.h"
-        cat > "$BUILD/host.c" <<'EOF'
-/* The GUI's process: the environment's Python, embedded, inside a bundle of our own, so that
-   macOS names it "Lamina" (Dock, Cmd-Tab, menu bar). Made by scripts/install_gui_app.sh. */
-#include <Python.h>
-#include <stdlib.h>
-#include <string.h>
-#include <unistd.h>
-#include "host_paths.h"
-
-int main(int argc, char **argv) {
-    if (argc < 2 || strncmp(argv[1], "-psn_", 5) == 0) {
-        /* started as an app (e.g. kept in the Dock): go through the real one, which sets up the
-           environment and holds the file access */
-        execl("/usr/bin/open", "open", "-a", OUTER_APP, (char *)NULL);
-        return 1;
-    }
-    /* be the GUI environment's interpreter, exactly as its bin/python would be (CPython's own
-       mechanism on macOS; it removes the variable again, so child processes do not see it) */
-    setenv("__PYVENV_LAUNCHER__", VENV_PYTHON, 1);
-    return Py_BytesMain(argc, argv);
-}
-EOF
-        cc -O2 -Wall -Wextra -I"$PYINC" -I"$BUILD" -F"$FWPREFIX" -framework Python \
-            -o "$HB/Contents/MacOS/$NAME" "$BUILD/host.c"
-        codesign --force --sign - "$HB" >/dev/null 2>&1 || true
-        if "$HB/Contents/MacOS/$NAME" -c "import PySide6" >/dev/null 2>&1; then
-            rm -rf "$HOST_APP"
-            mv "$HB" "$HOST_APP"
-            echo "GUI host: $HOST_APP (the Dock and Cmd-Tab say $NAME)"
-        else
-            echo "note: the GUI host could not import PySide6; left out (the Dock will say Python)" >&2
+# ---- the app's own bundle (see the header): the process the app runs in, named and drawn by this bundle
+if [ -e "$HOST_APP" ] && ! ours "$HOST_APP" "$HOST_ID"; then
+    echo "note: $HOST_APP exists and was not made by this script; left as it is (the Dock will say lamina-app)" >&2
+else
+    HB="$BUILD/host/$NAME.app"
+    mkdir -p "$HB/Contents/MacOS" "$HB/Contents/Resources"
+    cp "$APP/Contents/Resources/AppIcon.icns" "$HB/Contents/Resources/"
+    cp "$REPO/lamina-app" "$HB/Contents/MacOS/lamina-app"
+    printf '%s\n' "$REPO" > "$HB/Contents/Resources/repo-path"      # lamina-app's checkout without LAMINA_REPO
+    sed -e "s|<string>$BUNDLE_ID</string>|<string>$HOST_ID</string>|" \
+        -e '/<key>CFBundleExecutable<\/key>/s|<string>[^<]*</string>|<string>lamina-app</string>|' \
+        -e '/<key>LSUIElement<\/key>/d' "$APP/Contents/Info.plist" > "$HB/Contents/Info.plist"
+    plutil -lint "$HB/Contents/Info.plist" >/dev/null
+    if [ "$STANDALONE" -eq 1 ]; then
+        # Qt's frameworks and plugins into the bundle, then what macdeployqt misses (libraries loaded through
+        # @rpath, e.g. boost's libboost_container) and without the plugins the app never uses (bundle_fixup.py);
+        # gui.sh then leaves its copy of lamina-app alone
+        DEPLOY="$(command -v macdeployqt || true)"
+        [ -n "$DEPLOY" ] || DEPLOY="$(brew --prefix qt 2>/dev/null)/bin/macdeployqt"
+        if [ ! -x "$DEPLOY" ]; then
+            echo "error: --standalone needs macdeployqt (brew install qt)" >&2
+            exit 1
         fi
+        BREW_LIB="$(brew --prefix 2>/dev/null)/lib"
+        DEPLOY_LOG="$BUILD/macdeployqt.log"
+        "$DEPLOY" "$HB" -libpath="$BREW_LIB" >"$DEPLOY_LOG" 2>&1 || true   # (it exits 0 on its own errors)
+        if ! python3 "$REPO/scripts/bundle_fixup.py" "$HB" "$BREW_LIB"; then
+            echo "error: the standalone bundle is not complete; macdeployqt said:" >&2
+            grep -i "error" "$DEPLOY_LOG" | head -20 >&2
+            exit 1
+        fi
+        : > "$HB/Contents/Resources/standalone"
+    fi
+    codesign --force --deep --sign - "$HB" >/dev/null 2>&1 || true
+    if [ "$STANDALONE" -eq 1 ]; then
+        if ! out="$(QT_QPA_PLATFORM=offscreen "$HB/Contents/MacOS/lamina-app" --help 2>&1)"; then
+            echo "error: the standalone bundle's lamina-app does not start:" >&2
+            printf '%s\n' "$out" | tail -8 >&2
+            exit 1
+        fi
+        echo "standalone: Qt and the libraries it needs copied into the app ($(du -sh "$HB" | cut -f1))"
+    fi
+    if "$HB/Contents/MacOS/lamina-app" --help >/dev/null 2>&1; then
+        mkdir -p "$(dirname "$HOST_APP")"
+        rm -rf "$HOST_APP"
+        mv "$HB" "$HOST_APP"
+        [ "$REGISTER" -eq 0 ] || "$LSREGISTER" -f "$HOST_APP" >/dev/null 2>&1 || true
+        echo "app bundle: $HOST_APP (the Dock and Cmd-Tab say $NAME)"
+    else
+        echo "note: the bundle's lamina-app does not start; left out (scripts/gui.sh runs ./lamina-app)" >&2
     fi
 fi
 

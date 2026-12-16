@@ -77,7 +77,7 @@ def run(argv, side, env, repeat=1):
     """Run argv 'repeat' times in ROOT with LAMINA_RUN=side; returns [(exit code, stdout+stderr)] and moves ROOT to
     TMP/<side-name>."""
     e = {k: v for k, v in os.environ.items() if not k.startswith(("DTFE_", "LAMINA_"))}
-    e.update({"DTFE_DATA_ROOT": str(ROOT), "LAMINA_RUN": side, "LAMINA_BIN": str(LAMINA), "THREADS": "2",
+    e.update({"LAMINA_DATA_ROOT": str(ROOT), "LAMINA_RUN": side, "LAMINA_BIN": str(LAMINA), "THREADS": "2",
               "OMP_NUM_THREADS": "2", "SPACE_CHECK": "0", "PYTHON": sys.executable})
     e.update(env)
     out = []

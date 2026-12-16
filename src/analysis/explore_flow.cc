@@ -1,4 +1,4 @@
-// Explore's flow lines: python/gui/flow.py in C++, in the same order of arithmetic (see explore_flow.h).
+// Explore's flow lines: tests/reference/gui/flow.py in C++, in the same order of arithmetic (see explore_flow.h).
 #include "explore_flow.h"
 
 #include <algorithm>
@@ -18,6 +18,7 @@
 #include <unistd.h>
 
 #include "explore_slice.h"
+#include "h5util.h"
 #include "numpy_ops.h"
 #include "pointstack.h"
 #include "util.h"
@@ -261,8 +262,8 @@ struct MemoKey {
         return path == o.path && size == o.size && mtime == o.mtime && m == o.m && z == o.z && mass == o.mass;
     }
 };
-std::mutex memo_mu;
-std::list<std::pair<MemoKey, std::shared_ptr<const FlowGrid>>> memo;   // oldest first
+std::mutex& memo_mu = *new std::mutex;   // (never destroyed: a thread may still use it at exit)
+std::list<std::pair<MemoKey, std::shared_ptr<const FlowGrid>>>& memo = *new std::list<std::pair<MemoKey, std::shared_ptr<const FlowGrid>>>;   // oldest first
 
 bool allclose(const std::vector<double>& a, const std::vector<double>& b) {
     for (size_t i = 0; i < a.size() && i < b.size(); i++)
@@ -393,14 +394,7 @@ Source flow_source(const std::shared_ptr<const OutputSet>& o) {
 
 std::string cache_dir() {
     if (!settings().cache_dir.empty()) return settings().cache_dir;
-    const char* home = std::getenv("HOME");
-    const std::string base = std::string(home ? home : ".") +
-#ifdef __APPLE__
-                             "/Library/Caches";
-#else
-                             "/.cache";
-#endif
-    return base + "/DTFE/flow";
+    return cache_root() + "/flow";            // lamina's cache (LAMINA_CACHE_DIR, else the platform's), as the voids
 }
 
 int64_t flow_memo_bytes() {
@@ -1078,6 +1072,214 @@ Head head(const Line& line) {
     return {line.back()[0], line.back()[1], dx, dy, pairwise_sum<double>(len.data(), int64_t(len.size()))};
 }
 
+// ---------------------------------------------------------------------- the particles' own paths
+namespace {
+// splitmix64's finaliser: the particles' sample order (a hash of the ID, the same on every machine)
+uint64_t mix64(uint64_t z) {
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
+std::string file_name(const std::string& p) { return p.substr(p.find_last_of('/') + 1); }
+double wrap_mod(double x, double L) {          // x into [0, L)
+    const double r = std::fmod(x, L);
+    return r < 0 ? r + L : r;
+}
+struct PFile {
+    h5::Id file, pos, ids, vel;
+    int64_t n = 0;
+    double box = 0;                            // the file's own BoxSize (its coordinates' unit)
+    explicit PFile(const std::string& path) {
+        file = h5::open_file(path);
+        box = h5::attr_doubles(h5::open_group(file, "Header"), "BoxSize").at(0);
+        pos = h5::open_dataset(file, "PartType1/Coordinates");
+        ids = h5::open_dataset(file, "PartType1/ParticleIDs");
+        if (h5::exists(file, "PartType1/Velocities")) vel = h5::open_dataset(file, "PartType1/Velocities");
+        n = int64_t(h5::shape_of(ids).rows());
+        if (!(box > 0)) throw std::runtime_error(path + ": no positive Header BoxSize");
+    }
+    bool has_vel() const { return vel.ok(); }
+};
+struct Picked {
+    uint64_t key, id;
+    int64_t row;
+    std::array<double, 3> x;                  // Mpc, shifted into the window
+};
+}  // namespace
+
+std::string particles_why(const OutputSet& o) {
+    const auto f = o.snapshot_file();
+    if (!f) return "no snapshot file (combined_NNN.hdf5) beside the grids";
+    try {
+        h5::quiet();
+        const h5::Id file = h5::open_file(*f);
+        if (!h5::exists(file, "PartType1/Coordinates") || !h5::exists(file, "PartType1/ParticleIDs"))
+            return file_name(*f) + " holds no PartType1 coordinates and IDs";
+    } catch (const std::exception& e) {
+        return file_name(*f) + ": " + e.what();
+    }
+    return "";
+}
+
+Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& snaps, const Cosmology& c, int axis,
+                     std::array<int, 2> rest, double position, double half_width, std::array<double, 2> lo,
+                     std::array<double, 2> hi, int count, Progress* prog, int64_t chunk) {
+    if (shown.dim != 3) throw std::invalid_argument("particle paths are drawn on 3D outputs");
+    if (snaps.size() < 2) throw std::invalid_argument("particle paths need the snapshot files of both ends");
+    if (chunk <= 0) chunk = std::max<int64_t>(1, settings().particle_chunk);
+    const std::vector<double> blo = shown.lo(), blen = shown.length();
+    const double a_shown = shown.redshift ? 1.0 / (1.0 + *shown.redshift) : 1.0;
+    size_t at = 0;                             // the snapshot shown: the one nearest in a
+    for (size_t i = 0; i < snaps.size(); i++)
+        if (std::fabs(snaps[i].a - a_shown) < std::fabs(snaps[at].a - a_shown)) at = i;
+    if (!(half_width > 0)) half_width = 0.5 * blen[size_t(axis)] / double(std::max<int64_t>(shown.n, 1));
+    const size_t want = size_t(std::max(1, count) * std::max(1, count));
+
+    // 1. the particles on the slice at the snapshot shown: the 'want' smallest keys among those inside
+    say(prog, "finding the particles on the slice in " + file_name(snaps[at].file));
+    std::vector<Picked> heap;                  // a max-heap on key
+    auto cmp = [](const Picked& a, const Picked& b) { return a.key < b.key; };
+    {
+        const PFile pf(snaps[at].file);
+        std::vector<uint64_t> id;
+        std::vector<double> xyz;
+        for (int64_t r0 = 0; r0 < pf.n; r0 += chunk) {
+            check(prog);
+            const int64_t m = std::min(chunk, pf.n - r0);
+            id.resize(size_t(m));
+            xyz.resize(size_t(m) * 3);
+            h5::read_rows(pf.ids, hsize_t(r0), hsize_t(m), H5T_NATIVE_UINT64, id.data());
+            h5::read_rows(pf.pos, hsize_t(r0), hsize_t(m), H5T_NATIVE_DOUBLE, xyz.data());
+            for (int64_t i = 0; i < m; i++) {
+                std::array<double, 3> x;
+                for (int q = 0; q < 3; q++)
+                    x[size_t(q)] = blo[size_t(q)] + wrap_mod(xyz[size_t(i) * 3 + size_t(q)] / pf.box, 1.0) * blen[size_t(q)];
+                const double L = blen[size_t(axis)];
+                const double off = wrap_mod(x[size_t(axis)] - position + 0.5 * L, L) - 0.5 * L;
+                if (std::fabs(off) > half_width) continue;
+                bool inside = true;
+                for (int j = 0; j < 2 && inside; j++) {
+                    const size_t q = size_t(rest[size_t(j)]);
+                    const double v = lo[size_t(j)] + wrap_mod(x[q] - lo[size_t(j)], blen[q]);
+                    if (v > hi[size_t(j)]) inside = false;
+                    x[q] = v;
+                }
+                if (!inside) continue;
+                x[size_t(axis)] = position + off;
+                const Picked p{mix64(id[size_t(i)]), id[size_t(i)], r0 + i, x};
+                if (heap.size() < want) {
+                    heap.push_back(p);
+                    std::push_heap(heap.begin(), heap.end(), cmp);
+                } else if (p.key < heap.front().key) {
+                    std::pop_heap(heap.begin(), heap.end(), cmp);
+                    heap.back() = p;
+                    std::push_heap(heap.begin(), heap.end(), cmp);
+                }
+            }
+        }
+    }
+    if (heap.empty()) throw std::invalid_argument("no particle of " + file_name(snaps[at].file) + " on this slice");
+    std::sort(heap.begin(), heap.end(), [](const Picked& a, const Picked& b) { return a.id < b.id; });
+    const size_t k = heap.size();
+    std::vector<uint64_t> ids(k);
+    for (size_t i = 0; i < k; i++) ids[i] = heap[i].id;
+
+    // 2. each snapshot: the rows of those IDs, their positions (fractions of the box) and velocities (km/s, peculiar)
+    const size_t S = snaps.size();
+    std::vector<double> fr(S * k * 3, std::nan("")), vp(S * k * 3, 0.0);
+    std::vector<char> found(S * k, 0), has_v(S, 0);
+    for (size_t s = 0; s < S; s++) {
+        say(prog, "following " + std::to_string(k) + " particles: " + file_name(snaps[s].file) + " (" +
+                      std::to_string(s + 1) + " of " + std::to_string(S) + ")");
+        const PFile pf(snaps[s].file);
+        std::vector<int64_t> rows(k, -1);
+        if (s == at) {
+            for (size_t i = 0; i < k; i++) rows[i] = heap[i].row;
+        } else {
+            std::vector<uint64_t> id;
+            for (int64_t r0 = 0; r0 < pf.n; r0 += chunk) {
+                check(prog);
+                const int64_t m = std::min(chunk, pf.n - r0);
+                id.resize(size_t(m));
+                h5::read_rows(pf.ids, hsize_t(r0), hsize_t(m), H5T_NATIVE_UINT64, id.data());
+                // (the IDs are unique: each slot of rows is written by one row at most)
+#pragma omp parallel for schedule(static)
+                for (int64_t i = 0; i < m; i++) {
+                    const auto it = std::lower_bound(ids.begin(), ids.end(), id[size_t(i)]);
+                    if (it != ids.end() && *it == id[size_t(i)]) rows[size_t(it - ids.begin())] = r0 + i;
+                }
+            }
+        }
+        has_v[s] = pf.has_vel();
+        const double sa = std::sqrt(snaps[s].a);
+        for (size_t i = 0; i < k; i++) {
+            if (rows[i] < 0) continue;
+            double x[3], v[3] = {0, 0, 0};
+            h5::read_rows(pf.pos, hsize_t(rows[i]), 1, H5T_NATIVE_DOUBLE, x);
+            if (has_v[s]) h5::read_rows(pf.vel, hsize_t(rows[i]), 1, H5T_NATIVE_DOUBLE, v);
+            for (int q = 0; q < 3; q++) {
+                fr[(s * k + i) * 3 + size_t(q)] = wrap_mod(x[q] / pf.box, 1.0);
+                vp[(s * k + i) * 3 + size_t(q)] = v[q] * sa;          // TNG stores sqrt(a) times the peculiar velocity
+            }
+            found[s * k + i] = 1;
+        }
+    }
+
+    // 3. per particle: its knots in a (unwrapped across the periodic box from the snapshot shown outwards), the cubic
+    // Hermite curve through them
+    std::vector<size_t> order(S);
+    for (size_t s = 0; s < S; s++) order[s] = s;
+    std::sort(order.begin(), order.end(), [&](size_t x, size_t y) { return snaps[x].a < snaps[y].a; });
+    const double a_lo = snaps[order.front()].a, a_hi = snaps[order.back()].a;
+    const int P = kPathPoints;
+    std::vector<double> samples(static_cast<size_t>(P));
+    for (int t = 0; t < P; t++) samples[size_t(t)] = a_lo + (a_hi - a_lo) * t / (P - 1);
+    Paths out;
+    out.d = 3;
+    out.p = P;
+    for (size_t i = 0; i < k; i++) {
+        bool all = true;
+        for (size_t s = 0; s < S; s++) all = all && found[s * k + i];
+        if (!all) continue;                    // (a particle missing from a snapshot: none in a TNG dark-matter run)
+        std::vector<std::array<double, 3>> X(S), M(S);
+        for (size_t j = 0; j < S; j++) {
+            const size_t s = order[j];
+            const double hr = hubble_rate(snaps[s].a, c);
+            for (int q = 0; q < 3; q++) {
+                X[j][size_t(q)] = blo[size_t(q)] + fr[(s * k + i) * 3 + size_t(q)] * blen[size_t(q)];
+                M[j][size_t(q)] = vp[(s * k + i) * 3 + size_t(q)] / (snaps[s].a * snaps[s].a * hr);   // dx/da, Mpc
+            }
+        }
+        size_t j0 = 0;
+        while (order[j0] != at) j0++;
+        X[j0] = heap[i].x;                     // the shown position as picked (in the window)
+        for (size_t j = j0 + 1; j < S; j++)
+            for (size_t q = 0; q < 3; q++) X[j][q] -= blen[q] * std::nearbyint((X[j][q] - X[j - 1][q]) / blen[q]);
+        for (size_t j = j0; j-- > 0;)
+            for (size_t q = 0; q < 3; q++) X[j][q] -= blen[q] * std::nearbyint((X[j][q] - X[j + 1][q]) / blen[q]);
+        // a snapshot without velocities: the slope from its neighbours (finite differences)
+        for (size_t j = 0; j < S; j++) {
+            if (has_v[order[j]]) continue;
+            const size_t l = j ? j - 1 : j, r = j + 1 < S ? j + 1 : j;
+            const double da = snaps[order[r]].a - snaps[order[l]].a;
+            for (size_t q = 0; q < 3; q++) M[j][q] = da > 0 ? (X[r][q] - X[l][q]) / da : 0.0;
+        }
+        size_t j = 0;
+        for (int t = 0; t < P; t++) {
+            const double a = samples[size_t(t)];
+            while (j + 2 < S && a > snaps[order[j + 1]].a) j++;
+            const double a0 = snaps[order[j]].a, a1 = snaps[order[j + 1]].a, h = a1 - a0;
+            const double u = h > 0 ? std::clamp((a - a0) / h, 0.0, 1.0) : 0.0;
+            const double h00 = (1 + 2 * u) * (1 - u) * (1 - u), h10 = u * (1 - u) * (1 - u), h01 = u * u * (3 - 2 * u),
+                         h11 = u * u * (u - 1);
+            for (size_t q = 0; q < 3; q++)
+                out.x.push_back(h00 * X[j][q] + h10 * h * M[j][q] + h01 * X[j + 1][q] + h11 * h * M[j + 1][q]);
+        }
+        out.k++;
+    }
+    return out;
+}
+
 namespace {
 
 double median(std::vector<double> v) {
@@ -1138,33 +1340,53 @@ Result compute(const Request& req) {
         const double z_now = *o->redshift, z_other = *req.other->redshift;
         const Outputs run = between(req.chain, z_now, z_other);
         if (run.size() < 2) throw std::invalid_argument("no other snapshot of this simulation to run the lines to");
-        std::vector<std::shared_ptr<const FlowGrid>> grids;
-        for (size_t i = 0; i < run.size(); i++) {
-            say(prog, "reading the velocity at z = " + fixed2(*run[i]->redshift) + " (" + std::to_string(i + 1) +
-                          " of " + std::to_string(run.size()) + ")");
-            grids.push_back(flow_grid(run[i], prog));
-            check(prog);
-        }
-        say(prog, "carrying the matter through " + std::to_string(run.size()) + " snapshots");
-        const Flow flow(grids, cosmology(*o));
         const double a_now = 1.0 / (1.0 + z_now), a_other = 1.0 / (1.0 + z_other);
         Paths ends;
-        // the snapshot the seeds sit in: the one shown
-        std::shared_ptr<const FlowGrid> seed_grid = grids[0];
-        for (const auto& g : grids)
-            if (std::fabs(g->a - a_now) < std::fabs(seed_grid->a - a_now)) seed_grid = g;
-        if (req.mode == "path") {
-            const auto seeds2 = req.seeding == "area"
-                                    ? seed_points(req.lo, req.hi, req.count)
-                                    : mass_seed_points(*seed_grid, req.axis, req.position, req.rest, req.lo, req.hi,
-                                                       req.count);
-            ends = path_lines(flow, lift(seeds2, flow.d, req.axis, req.rest, req.position), a_now, a_other,
-                              kPathPoints, prog);
+        if (req.mode == "particles") {
+            // the snapshots' own particles: every snapshot between with a particle file (both ends must have one)
+            std::vector<ParticleSnap> snaps;
+            for (const auto& b : run) {
+                const auto f = b->snapshot_file();
+                const std::string why = particles_why(*b);
+                const bool end = b == run.front() || b == run.back();
+                if (f && why.empty()) snaps.push_back({*f, 1.0 / (1.0 + *b->redshift)});
+                else if (end)
+                    throw std::invalid_argument("no particle paths: at z = " + fixed2(*b->redshift) + ", " +
+                                                (why.empty() ? std::string("no snapshot file") : why));
+            }
+            ends = particle_paths(*o, snaps, cosmology(*o), req.axis, req.rest, req.position, req.half_width,
+                                  req.lo, req.hi, req.count, prog);
+            for (const auto& sn : snaps) res.grids.push_back(file_name(sn.file));
+            res.snapshots = int(snaps.size());
         } else {
-            const auto seeds2 = seed_points(req.lo, req.hi, std::max(3, (req.count + 1) / 2), 1);
-            ends = streak_lines(flow, lift(seeds2, flow.d, req.axis, req.rest, req.position),
-                                std::min(a_now, a_other), std::max(a_now, a_other), kReleases, prog);
-            res.dots = seeds2;
+            std::vector<std::shared_ptr<const FlowGrid>> grids;
+            for (size_t i = 0; i < run.size(); i++) {
+                say(prog, "reading the velocity at z = " + fixed2(*run[i]->redshift) + " (" + std::to_string(i + 1) +
+                              " of " + std::to_string(run.size()) + ")");
+                grids.push_back(flow_grid(run[i], prog));
+                check(prog);
+            }
+            say(prog, "carrying the matter through " + std::to_string(run.size()) + " snapshots");
+            const Flow flow(grids, cosmology(*o));
+            // the snapshot the seeds sit in: the one shown
+            std::shared_ptr<const FlowGrid> seed_grid = grids[0];
+            for (const auto& g : grids)
+                if (std::fabs(g->a - a_now) < std::fabs(seed_grid->a - a_now)) seed_grid = g;
+            if (req.mode == "path") {
+                const auto seeds2 = req.seeding == "area"
+                                        ? seed_points(req.lo, req.hi, req.count)
+                                        : mass_seed_points(*seed_grid, req.axis, req.position, req.rest, req.lo,
+                                                           req.hi, req.count);
+                ends = path_lines(flow, lift(seeds2, flow.d, req.axis, req.rest, req.position), a_now, a_other,
+                                  kPathPoints, prog);
+            } else {
+                const auto seeds2 = seed_points(req.lo, req.hi, std::max(3, (req.count + 1) / 2), 1);
+                ends = streak_lines(flow, lift(seeds2, flow.d, req.axis, req.rest, req.position),
+                                    std::min(a_now, a_other), std::max(a_now, a_other), kReleases, prog);
+                res.dots = seeds2;
+            }
+            for (const auto& g : grids) res.grids.push_back(g->source);
+            res.snapshots = int(run.size());
         }
         project(ends, req.axis, req.rest, res.lines, res.heads);
         if (ends.d == 3)
@@ -1173,8 +1395,6 @@ Result compute(const Request& req) {
                 for (int64_t t = 0; t < ends.p; t++) off[t] = ends.x[(i * ends.p + t) * 3 + req.axis] - req.position;
                 res.across.push_back(std::move(off));
             }
-        for (const auto& g : grids) res.grids.push_back(g->source);
-        res.snapshots = int(run.size());
         res.z = {std::max(z_now, z_other), std::min(z_now, z_other)};
         res.z_other = z_other;
         std::vector<double> moved, out;
@@ -1204,7 +1424,7 @@ std::vector<Pt> to_fractions(const Line& pts, Pt lo, Pt hi) {
 
 std::vector<Band> bands(const std::vector<Line>& lines, const std::string& mode, Pt lo, Pt hi, int n) {
     double a0 = 0.85, a1 = 0.85;
-    if (mode == "path") {
+    if (mode == "path" || mode == "particles") {
         a0 = 0.2;
         a1 = 1.0;
     } else if (mode == "streak") {

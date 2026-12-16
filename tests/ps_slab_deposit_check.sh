@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# PS-DTFE slab-mode CPU deposit (DTFE_DEPOSIT_SLABS=1): every output file byte-identical to DTFE_DEPOSIT_THREADS=1,
+# PS-DTFE slab-mode CPU deposit (LAMINA_DEPOSIT_SLABS=1): every output file byte-identical to LAMINA_DEPOSIT_THREADS=1,
 # for every deposit variant.
 # Usage: tests/ps_slab_deposit_check.sh [--no-build]
 
@@ -8,12 +8,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 
 N="${N:-20}"; GRID="${GRID:-40}"; BOX="${BOX:-100.0}"
 BIN="${PS_BIN}"
 precision_require "${BIN}"
-TMP="${DTFE_TEST_TMP}"
+TMP="${LAMINA_TEST_TMP}"
 SNAP="${TMP}/psl_crossed.hdf5"
 SNAP_NP="${TMP}/psl_clump.hdf5"
 SNAP_2D="${TMP}/psl_2d.hdf5"
@@ -42,8 +42,8 @@ case_() {
     rm -f "${a}".* "${b}".* "${a}"_* "${b}"_*
     local common=( --grid "${GRID}" --input-format 105 --mpc-unit 1 --verbose "${VERBOSE:-2}" "$@" )
     set +e
-    DTFE_DEPOSIT_THREADS=1 "${bin}" "${snap}" "${a}" "${common[@]}" > "${a}.log" 2>&1; local ra=$?
-    env DTFE_DEPOSIT_SLABS=1 ${NSLABS:+DTFE_DEPOSIT_NSLABS=${NSLABS}} "${bin}" "${snap}" "${b}" "${common[@]}" > "${b}.log" 2>&1; local rb=$?
+    LAMINA_DEPOSIT_THREADS=1 "${bin}" "${snap}" "${a}" "${common[@]}" > "${a}.log" 2>&1; local ra=$?
+    env LAMINA_DEPOSIT_SLABS=1 ${NSLABS:+LAMINA_DEPOSIT_NSLABS=${NSLABS}} "${bin}" "${snap}" "${b}" "${common[@]}" > "${b}.log" 2>&1; local rb=$?
     set -e
     if [ "$ra" -ne 0 ] || [ "$rb" -ne 0 ]; then
         check_yes 0 "${name}: both runs exit 0 (serial $ra, slab $rb; ${a}.log / ${b}.log)"; return

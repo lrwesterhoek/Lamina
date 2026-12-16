@@ -13,7 +13,7 @@ precision_require "${BIN}"
 if [ "${1:-}" != "--no-build" ] && ! precision_double; then
     make PS-DTFE $(cat o_ps/.build_mode 2>/dev/null || true) >/dev/null
 fi
-TMP="${DTFE_TEST_TMP}/serve_split"; rm -rf "$TMP"; mkdir -p "$TMP"
+TMP="${LAMINA_TEST_TMP}/serve_split"; rm -rf "$TMP"; mkdir -p "$TMP"
 echo "============================================================"
 echo " composite server split check"
 echo "============================================================"
@@ -25,7 +25,7 @@ seed() {   # seed <cache> <snapshot> <n> [args]: a grid run with --partition n n
         --tessellation-cache "$1" "${@:4}" > "$TMP/seed.log" 2>&1
 }
 serve() {  # serve <cache>: the auto split of a.hdf5's server; prints "<n> <reason> | <partitions built>"
-    DTFE_MEM_BUDGET_GB=0.075 "$BIN" "$TMP/a.hdf5" "$TMP/srv" "${COMMON[@]}" --serve --tessellation-cache "$1" \
+    LAMINA_MEM_BUDGET_GB=0.075 "$BIN" "$TMP/a.hdf5" "$TMP/srv" "${COMMON[@]}" --serve --tessellation-cache "$1" \
         < /dev/null > "$TMP/srv.log" 2>&1
     local line; line="$(grep -a -F 'AUTO-TUNE (serve)' "$TMP/srv.log")"
     local n; n="$(sed -n 's/.*composite of \([0-9]*\)^3 partitions.*/\1/p' <<<"$line")"

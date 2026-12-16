@@ -6,12 +6,12 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 precision_require "$PS_BIN"
 [ -x "$PS_BIN" ] || { echo "FAIL: $PS_BIN is not built"; exit 1; }
 OBJ_PS="$PS_OBJ"     # the build whose GPU mode counts
 GPU=0; [ -d $OBJ_PS ] && [ ! -f $OBJ_PS/.gpu_mode_off ] && ls $OBJ_PS/.gpu_mode_* >/dev/null 2>&1 && GPU=1
-TMP="${DTFE_TEST_TMP}/window_check"
+TMP="${LAMINA_TEST_TMP}/window_check"
 mkdir -p "$TMP"
 SNAP="$TMP/waves.hdf5"
 [ -f "$SNAP" ] || "$PY" tests/generate_ps_test_data.py --out "$SNAP" --n 32 --box 100 --seed 9 --crossed-waves >/dev/null || { echo "FAIL data gen"; exit 1; }
@@ -48,7 +48,7 @@ for mode in sampled exact; do
         run "$TMP/${mode}_winhrgpu" "$PS_BIN" "$SNAP" "$TMP/${mode}_winhrgpu" --grid $G "${BASE[@]}" "${EXTRA[@]}" --ps-halo-release 2 "${WA[@]}" --gpu
         # --ps-vertex-mass on the GPU computes the vertex degrees lazily for the window's tetrahedra:
         # the self-check compares every one with the full pass
-        DTFE_TEST_DEGREES=1 "$PS_BIN" "$SNAP" "$TMP/${mode}_degchk" --grid $G "${BASE[@]}" "${EXTRA[@]}" "${WA[@]}" \
+        LAMINA_TEST_DEGREES=1 "$PS_BIN" "$SNAP" "$TMP/${mode}_degchk" --grid $G "${BASE[@]}" "${EXTRA[@]}" "${WA[@]}" \
             --gpu --ps-vertex-mass > "$TMP/${mode}_degchk.log" 2>&1 \
             || { echo "FAIL: the lazy-degree self-check failed (see $TMP/${mode}_degchk.log)"; exit 1; }
         nchk=$(grep -c "differ" "$TMP/${mode}_degchk.log"); nbad=$(grep "differ" "$TMP/${mode}_degchk.log" | grep -vc ", 0 differ")
@@ -64,7 +64,7 @@ RW=(--input-format 105 --mpc-unit 1 --periodic --grid $G --partition 2 2 2 --max
 rm -rf "$TMP"/winres_ref.* "$TMP"/winres.*
 run "$TMP/winres_ref" env OMP_NUM_THREADS=2 "$PS_BIN" "$SNAP" "$TMP/winres_ref" "${RW[@]}"
 # (the shell's own 'Killed: 9' line is not output)
-{ env OMP_NUM_THREADS=2 DTFE_TEST_EXIT_AFTER_PARTITIONS=2 "$PS_BIN" "$SNAP" "$TMP/winres" "${RW[@]}" \
+{ env OMP_NUM_THREADS=2 LAMINA_TEST_EXIT_AFTER_PARTITIONS=2 "$PS_BIN" "$SNAP" "$TMP/winres" "${RW[@]}" \
     > "$TMP/winres_killed.log" 2>&1; } 2>/dev/null
 rk=$?
 nk="$(merged_count "$TMP/winres.runlog.checkpoint" 2>/dev/null)"
@@ -171,21 +171,21 @@ for f in den vel velDisp streams hidden_streams caustic; do
     cmp -s "$TMP/vm_nocache.$f" "$TMP/vm_cached.$f" || { echo "  FAIL .$f differs with vertex masses + volume weights when partitions are skipped"; exit 1; }
 done
 echo "  PASS with --ps-vertex-mass: $(skipped "$TMP/vm_cached.log") skipped, identical grids"
-# DTFE_CACHED_PARTITION_GB: a run whose partitions all come from the cache books at most that much per partition in flight
+# LAMINA_CACHED_PARTITION_GB: a run whose partitions all come from the cache books at most that much per partition in flight
 # in the memory gate (the tuner's lane is a build's). The free memory pinned just above the headroom: the small booking
 # admits every partition (no wait), a larger one leaves the tuner's, a run that reads the snapshot ignores it; same bytes
 GATE=(--grid $G --periodic --mpc-unit 1 --field density velocity --ps-caustics --per-tet-gradient --exact "${PART[@]}" "${WA[@]}"
       --max-concurrent 2 --verbose 2)
-run "$TMP/gate_tuner" env DTFE_FREE_GB=4.02 "$PS_BIN" "$SNAP" "$TMP/gate_tuner" "${GATE[@]}" --tessellation-cache "$CACHE"
-run "$TMP/gate_small" env DTFE_FREE_GB=4.02 DTFE_CACHED_PARTITION_GB=0.005 "$PS_BIN" "$SNAP" "$TMP/gate_small" "${GATE[@]}" --tessellation-cache "$CACHE"
-run "$TMP/gate_large" env DTFE_FREE_GB=4.02 DTFE_CACHED_PARTITION_GB=1000 "$PS_BIN" "$SNAP" "$TMP/gate_large" "${GATE[@]}" --tessellation-cache "$CACHE"
-run "$TMP/gate_read"  env DTFE_FREE_GB=4.02 DTFE_CACHED_PARTITION_GB=0.005 "$PS_BIN" "$SNAP" "$TMP/gate_read" "${GATE[@]}"
+run "$TMP/gate_tuner" env LAMINA_FREE_GB=4.02 "$PS_BIN" "$SNAP" "$TMP/gate_tuner" "${GATE[@]}" --tessellation-cache "$CACHE"
+run "$TMP/gate_small" env LAMINA_FREE_GB=4.02 LAMINA_CACHED_PARTITION_GB=0.005 "$PS_BIN" "$SNAP" "$TMP/gate_small" "${GATE[@]}" --tessellation-cache "$CACHE"
+run "$TMP/gate_large" env LAMINA_FREE_GB=4.02 LAMINA_CACHED_PARTITION_GB=1000 "$PS_BIN" "$SNAP" "$TMP/gate_large" "${GATE[@]}" --tessellation-cache "$CACHE"
+run "$TMP/gate_read"  env LAMINA_FREE_GB=4.02 LAMINA_CACHED_PARTITION_GB=0.005 "$PS_BIN" "$SNAP" "$TMP/gate_read" "${GATE[@]}"
 gw() { grep -c "PS-DTFE memory gate: partition [0-9]* waits" "$1"; }
 grep -q "memory gate: 0.005 GB per cached partition in flight" "$TMP/gate_small.log" && [ "$(gw "$TMP/gate_small.log")" = 0 ] \
-    && echo "  PASS DTFE_CACHED_PARTITION_GB=0.005: the gate books it for the cached partitions and none waits (tuner's booking: $(gw "$TMP/gate_tuner.log") waits)" \
-    || { echo "  FAIL DTFE_CACHED_PARTITION_GB=0.005 (see $TMP/gate_small.log)"; exit 1; }
+    && echo "  PASS LAMINA_CACHED_PARTITION_GB=0.005: the gate books it for the cached partitions and none waits (tuner's booking: $(gw "$TMP/gate_tuner.log") waits)" \
+    || { echo "  FAIL LAMINA_CACHED_PARTITION_GB=0.005 (see $TMP/gate_small.log)"; exit 1; }
 if grep -q "per cached partition in flight" "$TMP/gate_large.log" "$TMP/gate_read.log" "$TMP/gate_tuner.log"; then
-    echo "  FAIL DTFE_CACHED_PARTITION_GB raised the booking, applied to a run that read the snapshot, or showed unset"; exit 1
+    echo "  FAIL LAMINA_CACHED_PARTITION_GB raised the booking, applied to a run that read the snapshot, or showed unset"; exit 1
 fi
 echo "  PASS ... a larger value keeps the tuner's booking, and a run that reads the snapshot keeps it too"
 for f in den vel streams caustic; do
@@ -194,16 +194,16 @@ for f in den vel streams caustic; do
     done
 done
 echo "  PASS ... with identical grids"
-# The GPU split (GPU builds): the extraction walk on 4 threads makes the 1 thread's records (DTFE_TEST_WALK compares them byte
+# The GPU split (GPU builds): the extraction walk on 4 threads makes the 1 thread's records (LAMINA_TEST_WALK compares them byte
 # for byte) and grids; '--gpu-share live' gives the free device each partition and logs the 'list:' value that replays it byte
 # for byte; a live run killed after 2 partitions resumes with the checkpoint's live split
 if [ $GPU = 1 ]; then
     SPLIT=(--grid $G --periodic --mpc-unit 1 --field density velocity --ps-caustics --per-tet-gradient --exact "${PART[@]}" "${WA[@]}"
            --gpu --run-mode performance)
-    run "$TMP/walk1" env DTFE_WALK_THREADS=1 "$PS_BIN" "$SNAP" "$TMP/walk1" "${SPLIT[@]}" --max-concurrent 2 --gpu-share 1 --ps-vertex-mass
-    run "$TMP/walk4" env DTFE_WALK_THREADS=4 DTFE_TEST_WALK=1 "$PS_BIN" "$SNAP" "$TMP/walk4" "${SPLIT[@]}" --max-concurrent 2 --gpu-share 1 --ps-vertex-mass
+    run "$TMP/walk1" env LAMINA_WALK_THREADS=1 "$PS_BIN" "$SNAP" "$TMP/walk1" "${SPLIT[@]}" --max-concurrent 2 --gpu-share 1 --ps-vertex-mass
+    run "$TMP/walk4" env LAMINA_WALK_THREADS=4 LAMINA_TEST_WALK=1 "$PS_BIN" "$SNAP" "$TMP/walk4" "${SPLIT[@]}" --max-concurrent 2 --gpu-share 1 --ps-vertex-mass
     grep -q "using the CPU deposit\|deposit unavailable" "$TMP/walk4.log" && { echo "  FAIL the walk check fell back to the CPU"; exit 1; }
-    nw=$(grep -c "DTFE_TEST_WALK:" "$TMP/walk4.log"); nwb=$(grep "DTFE_TEST_WALK:" "$TMP/walk4.log" | grep -vc ": 0 of 8")
+    nw=$(grep -c "LAMINA_TEST_WALK:" "$TMP/walk4.log"); nwb=$(grep "LAMINA_TEST_WALK:" "$TMP/walk4.log" | grep -vc ": 0 of 8")
     [ "$nw" -ge 1 ] && [ "$nwb" = 0 ] && echo "  PASS the extraction walk on 4 threads makes the 1 thread's records ($nw partition passes checked)" \
         || { echo "  FAIL the threaded walk's records ($nw checks, $nwb differ; see $TMP/walk4.log)"; exit 1; }
     for f in den vel streams caustic; do
@@ -221,7 +221,7 @@ if [ $GPU = 1 ]; then
     done
     echo "  PASS '--gpu-share $L' replays the live run byte for byte"
     rm -rf "$TMP"/liveres.*
-    { env OMP_NUM_THREADS=2 DTFE_TEST_EXIT_AFTER_PARTITIONS=2 "$PS_BIN" "$SNAP" "$TMP/liveres" "${SPLIT[@]}" --max-concurrent 2 \
+    { env OMP_NUM_THREADS=2 LAMINA_TEST_EXIT_AFTER_PARTITIONS=2 "$PS_BIN" "$SNAP" "$TMP/liveres" "${SPLIT[@]}" --max-concurrent 2 \
         --gpu-share live > "$TMP/liveres_killed.log" 2>&1; } 2>/dev/null
     run "$TMP/liveres" env OMP_NUM_THREADS=2 "$PS_BIN" "$SNAP" "$TMP/liveres" "${SPLIT[@]}" --max-concurrent 2 --resume
     grep -q "the GPU split (live) is the checkpoint's" "$TMP/liveres.log" && grep -q -- "--resume: 2 of " "$TMP/liveres.log" \
@@ -265,7 +265,7 @@ run "$TMP/wide" "$PS_BIN" "$SNAP" "$TMP/wide" --grid $G "${BASE[@]}" --subsample
 [ "$(skipped "$TMP/wide.log")" = 0 ] && echo "  PASS a window across the box skips no partition" || { echo "  FAIL the wide window skipped $(skipped "$TMP/wide.log")"; exit 1; }
 # a partition's grid is cropped to the part of the window its occupancy map reaches (psOccupancyWindowCrop): a stack-shaped
 # window (the whole plane, three cells deep) over 4x4x4 cached partitions, and a seam window: the same bytes as the whole
-# window (DTFE_TEST_NO_WINDOW_CROP=1), every tet reaching the window inside the crop (DTFE_TEST_CHECK_WINDOW_CROP's own walk)
+# window (LAMINA_TEST_NO_WINDOW_CROP=1), every tet reaching the window inside the crop (LAMINA_TEST_CHECK_WINDOW_CROP's own walk)
 echo ">> each partition's grid cropped to its occupancy footprint in the window: the same bytes as the whole window"
 CACHE4="$CACHE_ROOT/p444"; mkdir -p "$CACHE4"
 P4=(--partition 4 4 4)
@@ -280,13 +280,13 @@ for dev in "${CROPDEV[@]}"; do
              "sampled_wrap:--subsamples 2 --ps-halo-release 2:87.5 112.5 0 100 90 110"; do
         IFS=: read -r tag opts box <<< "$v"; read -r -a O <<< "$opts"; read -r -a WC <<< "$box"
         t="crop_${tag}_$dev"
-        run "$TMP/${t}_on"  env DTFE_TEST_CHECK_WINDOW_CROP=1 "$PS_BIN" "$SNAP" "$TMP/${t}_on" --grid $G "${BASE[@]}" "${O[@]}" "${P4[@]}" \
+        run "$TMP/${t}_on"  env LAMINA_TEST_CHECK_WINDOW_CROP=1 "$PS_BIN" "$SNAP" "$TMP/${t}_on" --grid $G "${BASE[@]}" "${O[@]}" "${P4[@]}" \
             --tessellation-cache "$CACHE4" --grid-window "${WC[@]}" ${D[@]+"${D[@]}"}
-        run "$TMP/${t}_off" env DTFE_TEST_NO_WINDOW_CROP=1 "$PS_BIN" "$SNAP" "$TMP/${t}_off" --grid $G "${BASE[@]}" "${O[@]}" "${P4[@]}" \
+        run "$TMP/${t}_off" env LAMINA_TEST_NO_WINDOW_CROP=1 "$PS_BIN" "$SNAP" "$TMP/${t}_off" --grid $G "${BASE[@]}" "${O[@]}" "${P4[@]}" \
             --tessellation-cache "$CACHE4" --grid-window "${WC[@]}" ${D[@]+"${D[@]}"}
         [ $dev = gpu ] && grep -q "using the CPU deposit\|deposit unavailable" "$TMP/${t}_on.log" && { echo "FAIL: the GPU crop run fell back to the CPU"; exit 1; }
         c=$(cropped "$TMP/${t}_on.log")
-        nchk=$(grep -ac "DTFE_TEST_CHECK_WINDOW_CROP: crop" "$TMP/${t}_on.log"); nbad=$(grep -a "DTFE_TEST_CHECK_WINDOW_CROP: crop" "$TMP/${t}_on.log" | grep -vc " 0 of them outside")
+        nchk=$(grep -ac "LAMINA_TEST_CHECK_WINDOW_CROP: crop" "$TMP/${t}_on.log"); nbad=$(grep -a "LAMINA_TEST_CHECK_WINDOW_CROP: crop" "$TMP/${t}_on.log" | grep -vc " 0 of them outside")
         [ -n "$c" ] && [ "${c%% *}" -gt 0 ] && [ "$nchk" -gt 0 ] && [ "$nbad" = 0 ] \
             || { echo "  FAIL $tag ($dev): crops '$c', $nchk self-checks, $nbad with tets outside the crop (see $TMP/${t}_on.log)"; exit 1; }
         nf=0
@@ -314,7 +314,7 @@ if [ $GPU = 1 ]; then
     run "$TMP/fine_gpu" "$PS_BIN" "$SNAP" "$TMP/fine_gpu" "${FW[@]}" --gpu
     "$PY" - "$TMP" <<'PYEOF2' || exit 1
 import numpy as np, sys
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 t = sys.argv[1]; bad = 0
 for f in ("den", "vel", "velDisp"):
     a = np.fromfile(f"{t}/fine_cpu.{f}", REAL).astype(float); b = np.fromfile(f"{t}/fine_gpu.{f}", REAL).astype(float)
@@ -326,7 +326,7 @@ fi
 
 "$PY" - "$TMP" "$G" "$GPU" <<'PYEOF'
 import numpy as np, sys
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 from pathlib import Path
 tmp = Path(sys.argv[1]); G = int(sys.argv[2]); gpu = sys.argv[3] == "1"
 fails = 0

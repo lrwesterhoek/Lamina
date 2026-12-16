@@ -1,6 +1,9 @@
 """dtfelib: load DTFE / PS-DTFE outputs (FieldSet, PointPlane), query a live tessellation (Estimator), and the
 analysis behind the figure scripts. The command-line helpers the scripts share are in dtfelib.cli."""
 
+from . import _legacy_env
+_legacy_env.sync()      # LAMINA_* and their old DTFE_* names agree before any module reads them
+
 from .io import FieldSet, FIELDS, STREAM_TOL, SnapshotMeta, PointPlane
 try:
     from . import pointeval  # noqa: F401  (figure rendering for --sample-points)

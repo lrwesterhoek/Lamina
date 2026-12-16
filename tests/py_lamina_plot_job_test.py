@@ -1,4 +1,4 @@
-"""lamina job plots (src/analysis/jobs_plot.cc, figure_sets.json) against the launcher's Python (python/gui/runspec_plot.py
+"""lamina job plots (src/analysis/jobs_plot.cc, figure_sets.json) against the launcher's Python (tests/reference/gui/runspec_plot.py
 and runspec.py's FIGURE_SETS), which the Qt app replaces: the same Plots job worked out from the same saved settings.
   * the table: src/analysis/figure_sets.json is what runspec's FIGURE_SETS, VOID_HALO_OPTS and constants say now
     (tests/_figure_sets_table.py --write regenerates it), and 'lamina job figure-sets' prints it;
@@ -18,14 +18,18 @@ from pathlib import Path
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_plotjob_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_plotjob_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
-os.environ.pop("DTFE_DATA_ROOT", None)
+os.environ.pop("LAMINA_DATA_ROOT", None)
 NOW = "2026-01-02 03:04"
 
 import runspec as rs  # noqa: E402
 import runspec_plot as rp  # noqa: E402
 import _figure_sets_table as FT  # noqa: E402
+
+import _reference_patches  # noqa: E402
+
+_reference_patches.apply(TMP)
 
 ROOT = TMP / "data root"
 SIM = "TNG50-3-Dark"

@@ -28,12 +28,12 @@ std::string gpuDeviceName();
 // The cells per pass the GPU kernels number: 2^32 (32-bit cell indices). A pass whose own grid holds this many cells
 // or more deposits on the CPU with a warning and a counted fall-back (ps_interpolation.cc psGpuEligible,
 // averaged_interpolation_1.cc avg1GpuUsable); the planner's own cap is auto_tune.cc kGpuCellCap. The test hook
-// DTFE_TEST_GPU_CELL_CAP=<n> lowers it to n cells (1..2^32), read once, so a small grid reaches both guards
+// LAMINA_TEST_GPU_CELL_CAP=<n> lowers it to n cells (1..2^32), read once, so a small grid reaches both guards
 // (tests/defaults_check.sh G); the warnings still name 2^32.
 inline size_t gpuCellCap()
 {
     static size_t const cap = [] {
-        long const v = Env::integer("DTFE_TEST_GPU_CELL_CAP", 0);
+        long const v = Env::integer("LAMINA_TEST_GPU_CELL_CAP", 0);
         return v >= 1 && int64_t(v) <= (int64_t(1) << 32) ? size_t(v) : size_t(1) << 32;
     }();
     return cap;
@@ -70,7 +70,7 @@ struct PSGpuGrids
     std::vector<int64_t>  fx[PS_FX_N];
     float                 fxScale[PS_FX_N] = {};
     bool                  dispwIsMass = false;
-    // DTFE_MASS_AUDIT=1 (ps_mass_audit.h) only, else -1: the fixed-point mass grid's exact total and the
+    // LAMINA_MASS_AUDIT=1 (ps_mass_audit.h) only, else -1: the fixed-point mass grid's exact total and the
     // (float) masses of the tets the kernel deferred, summed by the host before it converts/frees them
     double auditFixedTotal = -1., auditDeferredMass = -1.;
 };
@@ -235,7 +235,7 @@ inline PSGpuPlan psGpuPlan(const size_t subDims[3], bool fVel, bool fDisp, bool 
     p.scalBytes  = gridBytes4(PS_FX_SCAL, 1);
     p.sgBytes    = gridBytes4(PS_FX_SG, 3);
     double totalMass = massExtra > 0. ? massExtra : 0.;
-    // (a non-finite mass -- bad input, or the DTFE_TEST_NAN_SHARE hook -- is left out of the unit: its shares are
+    // (a non-finite mass -- bad input, or the LAMINA_TEST_NAN_SHARE hook -- is left out of the unit: its shares are
     // the non-finite guard's to drop and count, not a reason to lose the whole grid's fixed point)
     for (float const mt : masses) if (std::isfinite(mt)) totalMass += double(mt);
     if (fxUnits.massTotal > 0.) totalMass = fxUnits.massTotal;   // (a --grid-window pass: the caller's total)
@@ -408,7 +408,7 @@ inline size_t psHostFirstChunk(bool const fExact, double const paceTargetSec, si
     return baseChunk;
 }
 
-// The chunk checkpoints' settings (DTFE_GPU_CHECKPOINT_CHUNKS, DTFE_GPU_PACE_RECOVER_SEC).
+// The chunk checkpoints' settings (LAMINA_GPU_CHECKPOINT_CHUNKS, LAMINA_GPU_PACE_RECOVER_SEC).
 struct PSHostCkEnv
 {
     long   ckChunks;
@@ -418,19 +418,19 @@ struct PSHostCkEnv
 // Reads how often a pass checkpoints and after how much clean GPU work an escalated pace steps back.
 inline PSHostCkEnv psHostCheckpointEnv()
 {
-    // DTFE_GPU_CHECKPOINT_CHUNKS=<n>: a checkpoint every n command buffers (0 = only the pass-start snapshot). Unset:
+    // LAMINA_GPU_CHECKPOINT_CHUNKS=<n>: a checkpoint every n command buffers (0 = only the pass-start snapshot). Unset:
     // every ~10 s of GPU work (n = 10 s / the current buffer target). A checkpoint copies the accumulator grids into
     // ONE spare host copy, allocated at the first checkpoint and freed before the deposit lets go of the GPU.
     long ckChunks = -1;
-    if (Env::isSet("DTFE_GPU_CHECKPOINT_CHUNKS")) ckChunks = std::max(0L, Env::integer("DTFE_GPU_CHECKPOINT_CHUNKS", 0));
-    // DTFE_GPU_PACE_RECOVER_SEC=<s>: the clean GPU work after which an escalated pace steps back (GpuPace)
+    if (Env::isSet("LAMINA_GPU_CHECKPOINT_CHUNKS")) ckChunks = std::max(0L, Env::integer("LAMINA_GPU_CHECKPOINT_CHUNKS", 0));
+    // LAMINA_GPU_PACE_RECOVER_SEC=<s>: the clean GPU work after which an escalated pace steps back (GpuPace)
     double paceRecoverSec = 90.;
-    if (double const v = Env::real("DTFE_GPU_PACE_RECOVER_SEC", -1.); v >= 0.) paceRecoverSec = v;
+    if (double const v = Env::real("LAMINA_GPU_PACE_RECOVER_SEC", -1.); v >= 0.) paceRecoverSec = v;
     return PSHostCkEnv{ ckChunks, paceRecoverSec };
 }
 
 // Reports the passes' failed command buffers and the checkpoints (after any failure, else under
-// DTFE_GPU_TIMING). backend: "Metal"; unit: what failed, "buffer"; snap: the host's GpuSnapshot (gpu_metal_retry.h).
+// LAMINA_GPU_TIMING). backend: "Metal"; unit: what failed, "buffer"; snap: the host's GpuSnapshot (gpu_metal_retry.h).
 template <class Snapshot>
 inline void psHostReportPasses(char const* backend, char const* unit, bool const success, int const nFailed,
                                int const nResumedCk, Snapshot const& snap, bool const timing)
@@ -445,7 +445,7 @@ inline void psHostReportPasses(char const* backend, char const* unit, bool const
                 snap.bytes / 1.e6, snap.sec);
 }
 
-// DTFE_GPU_TIMING=1: where a psGpuDepositFields call spends its time, phase by phase, in seconds (both hosts). The
+// LAMINA_GPU_TIMING=1: where a psGpuDepositFields call spends its time, phase by phase, in seconds (both hosts). The
 // call prepares before it takes the host's ctxMutex (device, plan, bounds, fill), then holds the GPU (uploads, kernels,
 // gaps, leftovers, copyBack, releases); the GPU idles in all of the hold but 'kernels'. The checkpoints' copies are
 // GpuSnapshot::sec; the rest of the hold (encoding, guard-counter reads, failed buffers) is reported as 'other'.
@@ -463,7 +463,7 @@ struct PSGpuPhaseTimes
     }
 };
 
-// One line per partition (DTFE_GPU_TIMING): the phases before and in a hold of 'held' seconds, with snapSec = the
+// One line per partition (LAMINA_GPU_TIMING): the phases before and in a hold of 'held' seconds, with snapSec = the
 // checkpoints' copies (in the hold).
 inline void psGpuReportPhases(char const* backend, int const partition, PSGpuPhaseTimes const& t, double const snapSec,
                               double const held)

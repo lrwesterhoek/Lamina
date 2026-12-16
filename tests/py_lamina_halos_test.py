@@ -25,7 +25,7 @@ import numpy as np
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_halos_", paths=("python", "python/plot", "tests"), mpl_agg=True))
-os.environ["DTFE_FIGURES_ROOT"] = str(TMP / "figures")
+os.environ["LAMINA_FIGURES_ROOT"] = str(TMP / "figures")
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 H = 0.6774
 BOX_H = 20000.0                               # ckpc/h

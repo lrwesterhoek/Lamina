@@ -15,6 +15,7 @@
 #include "jobs_detail.h"
 #include "proc.h"
 #include "util.h"
+#include "../env_knobs.h"
 
 namespace lamina::jobs {
 
@@ -24,7 +25,7 @@ using runlog::py_strip;
 
 // ------------------------------------------------------------------------------------------------ shared helpers
 std::string figures_root() {
-    const char* e = std::getenv("DTFE_FIGURES_ROOT");
+    const char* e = ::Env::value("LAMINA_FIGURES_ROOT");
     return py_path(e && *e ? std::string(e) : places().repo + "/python/figures");
 }
 
@@ -42,8 +43,8 @@ std::vector<std::string> words(const std::string& text) {
 
 Env plot_env(const std::string& data_root, const std::string& sim) {
     Env e;
-    e.set("DTFE_DATA_ROOT", data_root);
-    e.set("DTFE_SIM", sim);
+    e.set("LAMINA_DATA_ROOT", data_root);
+    e.set("LAMINA_SIM", sim);
     e.set("MPLBACKEND", "Agg");
     return e;
 }
@@ -221,7 +222,7 @@ std::optional<double> centre_value(const std::string& text) { return runlog::py_
 
 // ------------------------------------------------------------------------------------------------ the Pipeline job
 PipelineSpec::PipelineSpec() {
-    const char* r = std::getenv("DTFE_DATA_ROOT");
+    const char* r = ::Env::value("LAMINA_DATA_ROOT");
     data_root = r ? r : "";
     fields = kDefaultFields;
     figures_root_ = figures_root();
@@ -420,8 +421,8 @@ Step PipelineSpec::check_step(const std::string& sim, const std::vector<int64_t>
     if (is_file(bin) && is_file(pj) && match != std::optional<bool>(false)) {
         env.set("SAMPLE_POINTS", bin);
     } else {
-        env.set("DTFE_AUTO_PTS_N", std::to_string(plane_points(n)));
-        env.set("DTFE_AUTO_PTS_VEL_GRAD", vel_grad ? "1" : "0");
+        env.set("LAMINA_AUTO_PTS_N", std::to_string(plane_points(n)));
+        env.set("LAMINA_AUTO_PTS_VEL_GRAD", vel_grad ? "1" : "0");
     }
     return Step{"memory check " + sim + " " + std::to_string(n) + "^2", argv, env, "", ""};
 }
@@ -565,7 +566,7 @@ Problems PipelineSpec::problems() const {
 std::pair<std::vector<std::string>, Env> PipelineSpec::command() const {
     const QualityMode m = mode();
     Env env;
-    env.set("DTFE_DATA_ROOT", data_root);
+    env.set("LAMINA_DATA_ROOT", data_root);
     env.set("SIMS", joined(sims, " "));
     env.set("NU", std::to_string(nu));
     env.set("AXIS", axis);
@@ -578,7 +579,7 @@ std::pair<std::vector<std::string>, Env> PipelineSpec::command() const {
     env.set("PS_CAUSTICS", caustics ? "1" : "0");
     env.set("PS_CAUSTIC_CUSPS", caustic_cusps ? "1" : "0");
     env.set("FACE_GRADIENT", face_gradient_env(*this));
-    env.set("DTFE_FACE_GRADIENT", "");
+    env.set("LAMINA_FACE_GRADIENT", "");
     env.set("SCALAR_DATASET", "");
     env.update(ps_exact_env(m.deposit == "exact"));
     env.update(ps_run_env(*this));
@@ -600,7 +601,7 @@ std::pair<std::vector<std::string>, Env> PipelineSpec::command() const {
     if (fields != kDefaultFields) env.set("FIELDS", joined(fields, " "));
     if (output_prefix != "ps_output") env.set("OUTPUT_PREFIX", output_prefix);
     const int64_t part = job_partition(*this), conc = job_concurrency(*this);
-    if (job_precision(*this) == "double") env.set("DTFE_PRECISION", "double");
+    if (job_precision(*this) == "double") env.set("LAMINA_PRECISION", "double");
     if (part > 0) env.set("PARTITION", std::to_string(part) + " " + std::to_string(part) + " " + std::to_string(part));
     if (conc > 0) env.set("MAX_CONCURRENT", std::to_string(conc));
     if (!scratch_dir.empty()) env.set("SCRATCH_DIR", expanded(scratch_dir));

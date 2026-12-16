@@ -279,7 +279,7 @@ int run_plane(int argc, char** argv) {
         "N x 3 ('<stem>.bin'), plus the geometry ('<stem>.json'). Planes sit at the midpoints of equal layers of the "
         "slab. Coordinates are in the binary's box system (header lengths / --mpc-unit).\n\nOptions");
     opts.add_options()("help,h", "this help")
-        ("sim", po::value(&sim), "simulation name (under DTFE_DATA_ROOT); needs --snap")
+        ("sim", po::value(&sim), "simulation name (under LAMINA_DATA_ROOT); needs --snap")
         ("snap", po::value<int>(), "snapshot number (with --sim)")
         ("combined", po::value(&combined), "explicit combined_*.hdf5 snapshot path")
         ("mpc-unit", po::value(&a.mpc_unit), "input length units per box unit, the binary's --mpc-unit (default 1000)")
@@ -361,7 +361,7 @@ int run_plane(int argc, char** argv) {
         return same ? 0 : kSameAsDiffers;
     }
     try {
-        // DTFE_SIM names the simulation only when neither --sim nor --combined is given
+        // LAMINA_SIM names the simulation only when neither --sim nor --combined is given
         if (sim.empty() && combined.empty()) sim = require_sim("");
     } catch (const std::exception& e) {
         std::cerr << "lamina plane: error: one of --sim / --combined is required; " << e.what() << std::endl;

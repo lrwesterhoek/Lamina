@@ -7,7 +7,7 @@ pipeline's products.voids(): on a synthetic snapshot folder (lognormal density, 
     float32 transform's rounding (lamina's default rules take it in double);
   * reused while grid and settings match (the path read from either progress line), and another smoothing
     (sigma_cells, as plot_smoothing_comparison asks) gives pipeline.build_void_catalog's minima at that smoothing;
-  * DTFE_VOID_GATE=none reaches lamina as --gate none (its own file);
+  * LAMINA_VOID_GATE=none reaches lamina as --gate none (its own file);
   * plot_contour_filter's per-snapshot numbers come out of the lamina catalogue; a snapshot without grids is skipped.
 The field table ('lamina fields', dtfelib.lamina.fields_of) against the Python products it replaces:
   * the critical points (pipeline.find_critical_points): the same cells and values, the contrast's mean and spread
@@ -27,11 +27,11 @@ import numpy as np
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_fields_", paths=("python", "python/plot"), mpl_agg=True))
-os.environ.setdefault("DTFE_SIM", "TNG50-4-Dark")
-os.environ.pop("DTFE_VOID_GATE", None)
+os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
+os.environ.pop("LAMINA_VOID_GATE", None)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 os.environ["LAMINA_CACHE_DIR"] = str(TMP / "cache")
-os.environ["DTFE_CACHE_DIR"] = str(TMP / "pycache")      # the Python products' caches: never the real cache folder
+os.environ["LAMINA_ANALYSIS_CACHE"] = str(TMP / "pycache")      # the Python products' caches: never the real cache folder
 N, SIGMA, FOOTPRINT, BOX, Z = 64, 3.0, 5, 64.0, 0.5
 SNAP = TMP / "SIM" / "snapdir_050"
 
@@ -149,7 +149,7 @@ def t_other_smoothing():
 def t_gate_none():
     need_lamina()
     from dtfelib import lamina, config
-    config.VOID_GATE = "none"                # what DTFE_VOID_GATE=none sets
+    config.VOID_GATE = "none"                # what LAMINA_VOID_GATE=none sets
     try:
         seen = []
         cat = lamina.voids_of(products(), say=seen.append)
@@ -303,7 +303,7 @@ for name, fn in (("voids_of reads lamina's catalogue as the Python catalogue's d
                  ("the same minima, contrasts and flags as products.voids(); eigenvalues to rounding", t_as_python),
                  ("reused while grid and settings match; the file named by either progress line", t_reuse_and_paths),
                  ("another smoothing (plot_smoothing_comparison) gives build_void_catalog's minima", t_other_smoothing),
-                 ("DTFE_VOID_GATE=none reaches lamina as --gate none", t_gate_none),
+                 ("LAMINA_VOID_GATE=none reaches lamina as --gate none", t_gate_none),
                  ("plot_contour_filter's numbers from the lamina catalogue; no grids: skipped", t_script_numbers),
                  ("lamina fields: the critical points, eigenvalue slices, contrast and potential slices and the "
                   "potential's maxima of the Python products, to rounding", t_fields_as_python),

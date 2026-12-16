@@ -1,4 +1,4 @@
-"""lamina job pipeline (src/analysis/jobs_pipeline.cc) against the launcher's Python (python/gui/runspec_pipeline.py),
+"""lamina job pipeline (src/analysis/jobs_pipeline.cc) against the launcher's Python (tests/reference/gui/runspec_pipeline.py),
 which the Qt app replaces: the same Pipeline job worked out from the same saved settings.
   * random: a few hundred random Pipeline jobs (plane size, axis, centre, slab, window, sub-samples, render options,
     the adaptive plan, Advanced overrides, missing folders and odd text) under a temp data root: the settings as kept,
@@ -19,9 +19,9 @@ from pathlib import Path
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_pjob_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_pjob_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
-os.environ.pop("DTFE_DATA_ROOT", None)
+os.environ.pop("LAMINA_DATA_ROOT", None)
 NOW = "2026-01-02 03:04"
 
 import runspec as rs  # noqa: E402
@@ -208,7 +208,7 @@ def random_spec(rng):
         d["render_smooth_derivatives"] = pick([10.0, 0.0, 4.0, -2.0])
     if rng.random() < 0.3:
         d["figures_root"] = pick([str(rs.REPO_ROOT / "python" / "figures"), str(TMP / "figs"), str(TMP / "figs") + "/",
-                                  os.environ["DTFE_FIGURES_ROOT"]])
+                                  os.environ["LAMINA_FIGURES_ROOT"]])
     if rng.random() < 0.4:
         sims = d.get("sims", [])
         d["plan"] = {s: {f"{n:03d}": pick([64, 128, 1024]) for n in rng.sample([4, 17, 33, 99], rng.randrange(0, 4))}

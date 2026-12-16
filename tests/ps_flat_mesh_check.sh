@@ -15,7 +15,7 @@ ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
 source "${SCRIPT_DIR}/precision.sh"
 
-TMP="${DTFE_TEST_TMP}"
+TMP="${LAMINA_TEST_TMP}"
 # tessellation caches (and so the flat meshes) must live on a LOCAL, non-synced volume
 WORK="$(mktemp -d "${TMPDIR:-/tmp}/dtfe-flat.XXXXXX")"
 trap 'rm -rf "${WORK}"' EXIT
@@ -38,7 +38,7 @@ with h5py.File(sys.argv[1], "r+") as f:     # a scalar per particle, for --pts-s
     f["PartType1"].create_dataset("Potential", data=(np.sin(x[:, 0] / 7) + np.cos(x[:, 1] / 5) * x[:, 2] / 50).astype(np.float32))
 PY
 
-PYTHONPATH="${ROOT}/python${PYTHONPATH:+:${PYTHONPATH}}" "${PY}" - "${SNAP}" "${WORK}" "${PS_BIN}" "${DTFE_BIN}" "${DTFE_TEST_PRECISION}" <<'PY'
+PYTHONPATH="${ROOT}/python${PYTHONPATH:+:${PYTHONPATH}}" "${PY}" - "${SNAP}" "${WORK}" "${PS_BIN}" "${DTFE_BIN}" "${LAMINA_TEST_PRECISION}" <<'PY'
 import glob, os, shutil, subprocess, sys
 import numpy as np
 from dtfelib import Estimator as _Estimator

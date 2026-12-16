@@ -70,9 +70,9 @@ static inline void psSubgridBox(PSPassCtx const &passCtx, size_t &psKeptCells)
     // only, so the pass's tests against "the window" (this box) take the same tets and cells
     if ( windowMode && userOptions.psWindowCropOn )
         for (int d = 0; d < NO_DIM; ++d) { subOrigin[d] = userOptions.psWindowCropLo[d]; subDims[d] = userOptions.psWindowCropDims[d]; }
-    // DTFE_TEST_CHECK_WINDOW_CROP=1: checks that claim on every owned tet, its cell span widened by a cell each side (either
+    // LAMINA_TEST_CHECK_WINDOW_CROP=1: checks that claim on every owned tet, its cell span widened by a cell each side (either
     // deposit's rounding, the sampled ring): on each axis, every window cell of a span that reaches the window lies in the crop
-    if ( windowMode && userOptions.psWindowCropOn && Env::flag( "DTFE_TEST_CHECK_WINDOW_CROP" ) )
+    if ( windowMode && userOptions.psWindowCropOn && Env::flag( "LAMINA_TEST_CHECK_WINDOW_CROP" ) )
     {
         bool const periodic = userOptions.periodic;
         std::vector<char> inWin[NO_DIM], inCrop[NO_DIM];
@@ -122,13 +122,13 @@ static inline void psSubgridBox(PSPassCtx const &passCtx, size_t &psKeptCells)
             }
             if ( bad ) ++nBad;
         }
-        std::fprintf( stderr, "DTFE_TEST_CHECK_WINDOW_CROP: crop" );
+        std::fprintf( stderr, "LAMINA_TEST_CHECK_WINDOW_CROP: crop" );
         for (int d = 0; d < NO_DIM; ++d) std::fprintf( stderr, " [%zu+%zu)", subOrigin[d], subDims[d] );
         std::fprintf( stderr, " of window" );
         for (int d = 0; d < NO_DIM; ++d) std::fprintf( stderr, " [%zu+%zu)", userOptions.psWindowLo[d], userOptions.psWindowDims[d] );
         std::fprintf( stderr, ": %zu tets reach the window, %zu of them outside the crop\n", nReach, nBad );
         if ( nBad > 0 )
-            throwError( "DTFE_TEST_CHECK_WINDOW_CROP: " + std::to_string( nBad ) + " tetrahedra reach the window outside the "
+            throwError( "LAMINA_TEST_CHECK_WINDOW_CROP: " + std::to_string( nBad ) + " tetrahedra reach the window outside the "
                         "partition's crop (psOccupancyWindowCrop)." );
     }
 }
@@ -154,7 +154,7 @@ static inline void psSamplePositions(PSPassCtx const &passCtx, double (&gridLenD
     }
 }
 
-// DTFE_MASS_AUDIT: counts what the pass should deposit, before it deposits (a template: the audit is the pass's type).
+// LAMINA_MASS_AUDIT: counts what the pass should deposit, before it deposits (a template: the audit is the pass's type).
 template <class MassAudit, class FullDegreePass>
 static inline void psMassAuditCount(PSPassCtx const &passCtx, bool const massAudit, bool const psVertexMass,
                                     bool &degreesLazy, FullDegreePass const &fullDegreePass, MassAudit &audit)
@@ -164,7 +164,7 @@ static inline void psMassAuditCount(PSPassCtx const &passCtx, bool const massAud
     Box &boxCoordinates = passCtx.boxCoordinates;
     if ( massAudit )
     {
-        if ( degreesLazy ) { fullDegreePass(); degreesLazy = false; }   // the same counts (DTFE_TEST_DEGREES)
+        if ( degreesLazy ) { fullDegreePass(); degreesLazy = false; }   // the same counts (LAMINA_TEST_DEGREES)
         Box &own = userOptions.lagrangianRegion;
         bool const ownsAll = own.isNullBox();
         auto owned = [&](double const (&p)[NO_DIM]) -> bool   // psFilterCell's half-open ownership test
@@ -217,7 +217,7 @@ static inline void psMassAuditCount(PSPassCtx const &passCtx, bool const massAud
             }
             if ( !dummy && owned(cen) ) { audit.dropped += lagMass; ++audit.nDropped; }
         }
-        // DTFE_MASS_AUDIT=2 on one domain: the per-particle closure -- a particle's shares over the kept tets
+        // LAMINA_MASS_AUDIT=2 on one domain: the per-particle closure -- a particle's shares over the kept tets
         // of ALL its copies (periodic images) must add up to its weight; the worst offenders are listed
         if ( PSMassAudit::level() >= 2 && PSMassAudit::partition < 0 && psVertexMass )
         {
@@ -336,7 +336,7 @@ static inline void psGpuEligible(PSPassCtx const &passCtx, size_t const subTotal
     // are LARGER than 2^32 the wrapped index stays in bounds: atomics would land in the wrong cells silently. Fall back to the
     // CPU instead (as the standard-DTFE guard in averaged_interpolation_1.cc). Checked on subTotal, the PARTITION's sub-box
     // (a finer --partition can bring a big grid back under it); the cap is gpuCellCap (gpu_host.h: 2^32; the test hook
-    // DTFE_TEST_GPU_CELL_CAP lowers it).
+    // LAMINA_TEST_GPU_CELL_CAP lowers it).
     if ( tryMetal and noTotalCells > size_t(UINT32_MAX) )
     {   // the deferred tets are mapped back to their cells through 32-bit finite-cell ordinals
         MESSAGE::Warning warning( userOptions.verboseLevel );
@@ -358,13 +358,13 @@ static inline void psGpuEligible(PSPassCtx const &passCtx, size_t const subTotal
 }
 #endif
 
-// DTFE_TEST_DEGREES: checks the lazily computed vertex degrees of a GPU --grid-window pass against the full pass.
+// LAMINA_TEST_DEGREES: checks the lazily computed vertex degrees of a GPU --grid-window pass against the full pass.
 static inline void psDebugDegreesCheck(PSPassCtx const &passCtx, bool const degreesLazy, bool const metalDeposited)
 {
     DT &dt = passCtx.dt;
     User_options &userOptions = passCtx.userOptions;
     Box &boxCoordinates = passCtx.boxCoordinates;
-    if ( degreesLazy && metalDeposited && Env::flag( "DTFE_TEST_DEGREES" ) )
+    if ( degreesLazy && metalDeposited && Env::flag( "LAMINA_TEST_DEGREES" ) )
     {   // self-check of the lazy degrees: every vertex the extraction computed must carry the full pass's count
         std::unordered_map<void const*, int32_t> full;
         size_t degDropped = 0;
@@ -384,27 +384,27 @@ static inline void psDebugDegreesCheck(PSPassCtx const &passCtx, bool const degr
             auto const it = full.find( &*vit );
             if ( lazy != ( it == full.end() ? 0 : it->second ) ) ++bad;
         }
-        std::fprintf( stderr, "DTFE_TEST_DEGREES: %zu lazy vertex degrees checked against the full pass, %zu differ\n", checked, bad );
-        if ( bad ) throwError( "DTFE_TEST_DEGREES: the lazy vertex degrees differ from the full pass." );
+        std::fprintf( stderr, "LAMINA_TEST_DEGREES: %zu lazy vertex degrees checked against the full pass, %zu differ\n", checked, bad );
+        if ( bad ) throwError( "LAMINA_TEST_DEGREES: the lazy vertex degrees differ from the full pass." );
     }
 }
 
 // Whether the bounds of the GPU extraction (fx.gpuBounds) stand in for the bound walk's after a GPU deposit: only where the two
-// are the same words. Both take the tet mass in double; the two are checked equal (DTFE_TEST_FX_BOUNDS) in a single build only,
-// so only there; and under the NaN test hook (DTFE_TEST_NAN_SHARE) the extraction's bound leaves the hooked tets' mass out
+// are the same words. Both take the tet mass in double; the two are checked equal (LAMINA_TEST_FX_BOUNDS) in a single build only,
+// so only there; and under the NaN test hook (LAMINA_TEST_NAN_SHARE) the extraction's bound leaves the hooked tets' mass out
 // while the walk keeps it.
 static inline bool psFxBoundsFromGpu(bool const metalDeposited, PSFxState const &fx)
 {
     return metalDeposited && fx.gpuBoundsValid && std::is_same<Real, float>::value && fixedShareTestNanEvery() == 0;
 }
 
-// DTFE_TEST_FX_BOUNDS: checks the bounds taken over from the GPU extraction (psFxBoundsFromGpu) against the bound
+// LAMINA_TEST_FX_BOUNDS: checks the bounds taken over from the GPU extraction (psFxBoundsFromGpu) against the bound
 // walk's, word for word (the moment grids' bounds and the 3 face bounds), and stops the run on a difference. Only
 // where they are used: a pass with face sums (--face-gradient) after a GPU deposit.
 static inline void psDebugFxBoundsCheck(PSPassCtx const &passCtx, PSFxState const &fx, bool const metalDeposited,
                                         bool const psVertexMass)
 {
-    if ( !fx.face || !psFxBoundsFromGpu( metalDeposited, fx ) || !Env::flag( "DTFE_TEST_FX_BOUNDS" ) ) return;
+    if ( !fx.face || !psFxBoundsFromGpu( metalDeposited, fx ) || !Env::flag( "LAMINA_TEST_FX_BOUNDS" ) ) return;
     PSFixedBounds const walk = psFxBoundWalk( passCtx, fx, psVertexMass );
     PSFixedBounds const &gpu = fx.gpuBounds;
     int bad = 0;
@@ -412,9 +412,9 @@ static inline void psDebugFxBoundsCheck(PSPassCtx const &passCtx, PSFxState cons
     bad += std::memcmp( &walk.faceS, &gpu.faceS, sizeof(double) ) != 0;
     bad += std::memcmp( &walk.faceN, &gpu.faceN, sizeof(double) ) != 0;
     bad += std::memcmp( &walk.faceP, &gpu.faceP, sizeof(double) ) != 0;
-    std::fprintf( stderr, "DTFE_TEST_FX_BOUNDS: %d bounds of the GPU extraction checked against the bound walk, %d differ\n",
+    std::fprintf( stderr, "LAMINA_TEST_FX_BOUNDS: %d bounds of the GPU extraction checked against the bound walk, %d differ\n",
                   PS_FX_CPU_N + 3, bad );
-    if ( bad ) throwError( "DTFE_TEST_FX_BOUNDS: the GPU extraction's bounds differ from the bound walk's." );
+    if ( bad ) throwError( "LAMINA_TEST_FX_BOUNDS: the GPU extraction's bounds differ from the bound walk's." );
 }
 
 // The three units alone (S, N, P), the rule psFaceUnits applies: false when a bound gives none.

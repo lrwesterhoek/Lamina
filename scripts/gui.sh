@@ -1,39 +1,42 @@
 #!/usr/bin/env bash
-# Lamina's graphical launcher (python/gui/app.py, PySide6): the drivers, the plot scripts and Explore.
+# Lamina's desktop app (lamina-app, Qt 6): the job tabs, the run queue, Runs, the figures and Explore.
 #
 #   scripts/gui.sh            open the window
 #   scripts/gui.sh --setup    open the first-run setup dialog again
-#   scripts/gui.sh --smoke    build the window, print what its jobs would use, and quit
-#   scripts/gui.sh --help     this text
+#   scripts/gui.sh --help     this text (lamina-app --help: the app's own options)
 #
-# Uses DTFE_GUI_PYTHON if set, else the venv scripts/install.sh sets up (~/.venvs/dtfe-gui, or
-# DTFE_GUI_VENV), else python3. Set up once with scripts/install.sh, or by hand:
-#   python3 -m venv ~/.venvs/dtfe-gui --system-site-packages   # keeps numpy/h5py from the system
-#   ~/.venvs/dtfe-gui/bin/pip install PySide6
+# Builds ./lamina and ./lamina-app first when either is missing (make lamina lamina-app; Qt 6 from pkg-config:
+# brew install qt / apt-get install qt6-base-dev). On macOS, when scripts/install_gui_app.sh has made the app, it runs
+# inside that app's bundle (~/Library/Application Support/Lamina/Lamina.app) so the Dock and Cmd-Tab say "Lamina",
+# copying a rebuilt ./lamina-app into the bundle first.
 
 set -euo pipefail
 case "${1:-}" in
     -h|--help) sed -n '2,/^$/p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
 esac
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+source "${REPO_ROOT}/scripts/legacy_env.sh"   # DTFE_* settings from before the rename
+cd "${REPO_ROOT}"
+export LAMINA_REPO="${REPO_ROOT}"
 
-PY="${DTFE_GUI_PYTHON:-}"
-if [ -z "${PY}" ]; then
-    VENV="${DTFE_GUI_VENV:-${HOME}/.venvs/dtfe-gui}"
-    if [ -x "${VENV}/bin/python" ]; then PY="${VENV}/bin/python"; else PY=python3; fi
+if [ ! -x ./lamina-app ] || [ ! -x ./lamina ]; then
+    echo "building lamina and lamina-app (first start) ..." >&2
+    if ! make lamina lamina-app -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)" >&2; then
+        echo "the build failed (see above). The app needs Qt 6: brew install qt / apt-get install qt6-base-dev" >&2
+        exit 1
+    fi
 fi
-# macOS: run inside the GUI host bundle scripts/install_gui_app.sh puts next to the venv, so the Dock and menu bar
-# say "Lamina"; the plain interpreter is the fallback when the host is missing or cannot import PySide6
-HOST="${VENV:-}/Lamina.app/Contents/MacOS/Lamina"
-if [ "$(uname -s)" = "Darwin" ] && [ -n "${VENV:-}" ] && [ "${PY}" = "${VENV}/bin/python" ] \
-   && [ -x "${HOST}" ] && "${HOST}" -c "import PySide6" 2>/dev/null; then
-    exec "${HOST}" "${REPO_ROOT}/python/gui/app.py" "$@"
+
+HOST_APP="${LAMINA_APP_BUNDLE:-${HOME}/Library/Application Support/Lamina/Lamina.app}"
+HOST="${HOST_APP}/Contents/MacOS/lamina-app"
+if [ "$(uname -s)" = "Darwin" ] && [ -x "${HOST}" ]; then
+    # the bundle runs a copy (an executable outside its bundle would be named by its file, not the bundle):
+    # refreshed whenever ./lamina-app was rebuilt, unless the bundle carries its own Qt (install_gui_app.sh
+    # --standalone: its copy is linked against that Qt, and a fresh build would load a second one)
+    if [ ! -e "${HOST_APP}/Contents/Resources/standalone" ] && ! cmp -s ./lamina-app "${HOST}"; then
+        cp ./lamina-app "${HOST}.new" && mv -f "${HOST}.new" "${HOST}"
+        codesign --force --sign - "${HOST_APP}" >/dev/null 2>&1 || true
+    fi
+    exec "${HOST}" "$@"
 fi
-if ! "${PY}" -c "import PySide6" 2>/dev/null; then
-    echo "PySide6 is not available to ${PY}. Set it up once with scripts/install.sh --no-deps" >&2
-    echo "(which also rebuilds), or by hand:" >&2
-    echo "  python3 -m venv ~/.venvs/dtfe-gui --system-site-packages" >&2
-    echo "  ~/.venvs/dtfe-gui/bin/pip install PySide6" >&2
-    exit 1
-fi
-exec "${PY}" "${REPO_ROOT}/python/gui/app.py" "$@"
+exec ./lamina-app "$@"

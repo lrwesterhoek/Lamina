@@ -5,7 +5,7 @@
 #
 # Install it EDITABLE: dtfelib.find_binary() then locates ./DTFE and ./PS-DTFE in the
 # repository root it lives in. A regular (non-editable) install works too, with the binaries
-# found through $DTFE_BIN_DIR or $PATH instead.
+# found through $LAMINA_BIN_DIR or $PATH instead.
 
 [build-system]
 requires = ["setuptools>=64"]

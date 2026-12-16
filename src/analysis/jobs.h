@@ -1,6 +1,6 @@
 // The launcher's run jobs: what a Grids job (and, through the same base, the Pipeline and Custom jobs) asks for, the
 // checks before it runs, and the commands it runs (run_ps_dtfe.sh / run_dtfe.sh or 'lamina stack' with the driver
-// knobs pinned). The Qt app's run tabs build on these. The launcher's Python (python/gui/runspec.py) does the same
+// knobs pinned). The Qt app's run tabs build on these. The launcher's Python (tests/reference/gui/runspec.py) does the same
 // until the Qt app replaces it; tests/py_lamina_jobs_test.py holds the two to the same answers.
 #pragma once
 #include <cstdint>
@@ -277,7 +277,7 @@ inline const char* const kPipelineRenderKeys[] = {"render", "render_fields", "re
 inline const char* const kPipelineOnlyKeys[] = {"SIMS",       "SNAPS",       "NU",           "AXIS",
                                                 "CENTER",     "PLANES",      "THICKNESS",    "SUPERSAMPLE",
                                                 "PLANE_WINDOW", "GRID_SIZE", "FORCE",        "DRY_RUN", "PYTHON"};
-std::string figures_root();                        // dtfelib.cli.FIGURES_ROOT: $DTFE_FIGURES_ROOT, else python/figures
+std::string figures_root();                        // dtfelib.cli.FIGURES_ROOT: $LAMINA_FIGURES_ROOT, else python/figures
 std::string analysis_python();                     // the Python the commands name (places().python, else python3)
 std::vector<std::string> words(const std::string& text);   // a typed list: commas and spaces alike
 Env plot_env(const std::string& data_root, const std::string& sim);
@@ -431,7 +431,7 @@ inline const char* const kTwoDBinaries[] = {"PS-DTFE-2d", "DTFE-2d"};
 std::vector<std::string> cache_move_command(const std::string& folder);    // analyze.py cache --move FOLDER --yes
 void save_api_key(const std::string& key, const std::string& path = "");   // 0600; throws (invalid_argument: empty)
 bool in_icloud(const std::string& path);
-std::string local_cache_dir();                    // ~/Library/Caches/DTFE (macOS), $XDG_CACHE_HOME/dtfe or ~/.cache/dtfe
+std::string local_cache_dir();                    // the Python launcher's cache folder while it exists, else cache_root()
 std::optional<std::string> icloud_cache_offer();  // local_cache_dir when the repository AND the cache are in iCloud
 bool api_key_available();                         // $TNG_API_KEY, or a readable key file
 std::vector<std::string> tng_simulations();       // every TNG run the launcher knows, -Dark twin first
@@ -492,6 +492,9 @@ struct FigureSet {
     std::vector<FigureOpt> opts;
     bool has_opt(const std::string& k) const;
 };
+// a figure set's program: python/<script>, or ./lamina for a script 'lamina <command>' (the void catalogue build)
+bool is_lamina(const FigureSet& fs);
+std::string script_file(const FigureSet& fs);
 struct FigureTable {
     std::vector<FigureSet> sets;
     std::vector<FigureOpt> void_halo_opts;
@@ -518,10 +521,14 @@ std::vector<SnapInfo> snapshots(const std::string& sim_path, const std::function
                                 const std::string& prefix = "ps_output", const std::string& estimator = "ps");
 std::vector<std::string> planes(const std::string& sim_path);      // --sample-points files ('*plane*.bin')
 bool sim_less(const std::string& a, const std::string& b);         // natural order: TNG50 < TNG100 < TNG300
-// the analysis caches' folder (config.CACHE_DIR): DTFE_CACHE_DIR, else the one line of ~/.config/dtfe/cache_dir
-// ($XDG_CONFIG_HOME's), else python/cache; Explore's lamina catalogues go in its 'lamina' folder
+// the analysis caches' folder (config.CACHE_DIR): LAMINA_ANALYSIS_CACHE, else the one line of ~/.config/lamina/cache_dir (old ~/.config/dtfe/cache_dir still read)
+// ($XDG_CONFIG_HOME's), else python/cache
 std::string analysis_cache_dir();
+// where the app keeps void catalogues: lamina's own (cache_root()/voids), the folder `lamina voids` writes to when the
+// grids' folder is not writable and reads when it is, so one catalogue serves the app and the command line
 std::string void_cache_dir();
+// lamina's cache root (LAMINA_CACHE_DIR, else the platform's): the critical points go in its 'critical' folder
+std::string lamina_cache_dir();
 // figure files (.png .pdf .jpg .jpeg .svg, any case) under the roots, newest first, resolved, with their mtime;
 // since: only those modified at/after it (runspec.figures)
 std::vector<std::pair<std::string, double>> figures(const std::vector<std::string>& roots,

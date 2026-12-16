@@ -71,10 +71,10 @@ struct TetBoxSAT
 
 // Threads for one partition's CPU deposit: every core when this is the only triangulation being
 // processed; inside the partitioned loop (an OpenMP team of concurrent partitions) the cores left
-// per partition, so the two levels never oversubscribe (thread_count.h). DTFE_DEPOSIT_THREADS pins it.
+// per partition, so the two levels never oversubscribe (thread_count.h). LAMINA_DEPOSIT_THREADS pins it.
 static int psDepositThreads()
 {
-    return coresPerTeam( "DTFE_DEPOSIT_THREADS" );
+    return coresPerTeam( "LAMINA_DEPOSIT_THREADS" );
 }
 
 // The samples of a straddling tetrahedron BEYOND a non-periodic grid, counted for the sampled deposit's share m / (in + beyond).
