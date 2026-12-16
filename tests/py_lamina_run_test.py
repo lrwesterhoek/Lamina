@@ -22,11 +22,11 @@ LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 ROOT = TMP / "data root (x)"
 
 # every knob the drivers read: cleared, so the caller's environment never leaks into a case
-KNOBS = """DTFE_DATA_ROOT DTFE_SIM GRID_SIZE PADDING SPACE_CHECK PARTITION MAX_CONCURRENT SUBSAMPLES THREADS SCRATCH_DIR
-SAMPLE_POINTS PTS_VEL_GRAD GPU_SHARE PS_MERGE DTFE_RESUME AUTO_TUNE_REPORT PS_VERTEX_MASS PS_CAUSTICS PS_CAUSTIC_CUSPS
-PS_MASS_FLUX PS_STREAM_AVERAGE COARSE_GRIDS VOIDS TESSELLATION_CACHE DTFE_EXACT_AVERAGE FACE_GRADIENT
+KNOBS = """LAMINA_DATA_ROOT LAMINA_SIM GRID_SIZE PADDING SPACE_CHECK PARTITION MAX_CONCURRENT SUBSAMPLES THREADS SCRATCH_DIR
+SAMPLE_POINTS PTS_VEL_GRAD GPU_SHARE PS_MERGE LAMINA_RESUME AUTO_TUNE_REPORT PS_VERTEX_MASS PS_CAUSTICS PS_CAUSTIC_CUSPS
+PS_MASS_FLUX PS_STREAM_AVERAGE COARSE_GRIDS VOIDS TESSELLATION_CACHE LAMINA_EXACT_AVERAGE FACE_GRADIENT
 PARALLEL_TRIANGULATION PS_LAGRANGIAN_PADDING PS_LAGRANGIAN_INPUT OUTPUT_PREFIX DRY_RUN FIELDS SCALAR_DATASET LAMBDA_TH
-DTFE_PRECISION DTFE_GPU DTFE_RUN_MODE OMP_NUM_THREADS CLICOLOR_FORCE SLURM_JOB_ID PBS_JOBID LAMINA_REPO LAMINA_RUN
+LAMINA_PRECISION LAMINA_GPU LAMINA_RUN_MODE OMP_NUM_THREADS CLICOLOR_FORCE SLURM_JOB_ID PBS_JOBID LAMINA_REPO LAMINA_RUN
 LAMINA_BIN""".split()
 
 
@@ -83,7 +83,7 @@ SCRIPTS = {"ps": "scripts/run_ps_dtfe.sh", "dtfe": "scripts/run_dtfe.sh"}
 
 def run_both(driver, env, args, cwd=REPO, script=None):
     base = {k: v for k, v in os.environ.items() if k not in KNOBS}
-    base.update({"DTFE_DATA_ROOT": str(ROOT)})
+    base.update({"LAMINA_DATA_ROOT": str(ROOT)})
     base.update(env)
     base = {k: v for k, v in base.items() if v is not None}
     script = script or SCRIPTS[driver]
@@ -122,7 +122,7 @@ for drv in ("ps", "dtfe"):
                   "HASIC", "99"], "long options, --name=value, -d")
     same(drv, D, ["--sim=HASIC", "--sampled", "-n", "3", "--run-mode", "gentle", "99"], "--sampled -n, --run-mode")
     same(drv, D, ["-s", "HASIC", "--run-mode=auto", "--", "99"], "--run-mode=auto, --")
-    same(drv, {**D, "DTFE_SIM": "FAM-1-Dark"}, ["99", "50"], "DTFE_SIM, the family layout, own positions")
+    same(drv, {**D, "LAMINA_SIM": "FAM-1-Dark"}, ["99", "50"], "LAMINA_SIM, the family layout, own positions")
     same(drv, D, ["-s", "HASIC", "-e", "--sampled", "99"], "-e and --sampled refused", rc=1)
     same(drv, D, ["-s", "HASIC", "-x", "99"], "an unknown letter", rc=1)
     same(drv, D, ["-s", "HASIC", "-g"], "a letter without its value", rc=1)
@@ -131,9 +131,9 @@ for drv in ("ps", "dtfe"):
     same(drv, D, ["--gpu=1", "99"], "a value for a switch", rc=1)
     same(drv, D, ["-s", "HASIC", "x9"], "a snapshot that is not a number", rc=2)
     same(drv, D, ["99"], "no simulation", rc=2)
-    same(drv, {**D, "DTFE_DATA_ROOT": None}, ["-s", "HASIC", "99"], "no data root", rc=2)
-    same(drv, {**D, "DTFE_DATA_ROOT": None}, ["-d", str(ROOT / "HASIC"), "-s", "HASIC", "99"], "-d without a data root")
-    same(drv, {**D, "DTFE_DATA_ROOT": str(TMP / "unmounted")}, ["-s", "HASIC", "99"], "an unmounted data root", rc=2)
+    same(drv, {**D, "LAMINA_DATA_ROOT": None}, ["-s", "HASIC", "99"], "no data root", rc=2)
+    same(drv, {**D, "LAMINA_DATA_ROOT": None}, ["-d", str(ROOT / "HASIC"), "-s", "HASIC", "99"], "-d without a data root")
+    same(drv, {**D, "LAMINA_DATA_ROOT": str(TMP / "unmounted")}, ["-s", "HASIC", "99"], "an unmounted data root", rc=2)
     same(drv, D, ["-s", "NOSUCH", "99"], "a simulation with no snapshots", rc=1)
     same(drv, D, ["--help"], "--help", rc=0)
     same(drv, D, ["-h", "-s", "x"], "-h", rc=0)
@@ -145,11 +145,11 @@ for drv in ("ps", "dtfe"):
     # the knobs
     for env, label in (
             ({"SUBSAMPLES": "2"}, "a SUBSAMPLES count selects the sampled average"),
-            ({"DTFE_EXACT_AVERAGE": "0"}, "DTFE_EXACT_AVERAGE=0"),
-            ({"DTFE_EXACT_AVERAGE": "AUTO", "SUBSAMPLES": "2"}, "DTFE_EXACT_AVERAGE=auto with a count"),
-            ({"DTFE_EXACT_AVERAGE": "yes", "SUBSAMPLES": "2"}, "an exact average beside a count: the note"),
-            ({"DTFE_RUN_MODE": "performance", "THREADS": "3"}, "DTFE_RUN_MODE, THREADS"),
-            ({"OMP_NUM_THREADS": "2", "DTFE_GPU": "0"}, "OMP_NUM_THREADS, DTFE_GPU"),
+            ({"LAMINA_EXACT_AVERAGE": "0"}, "LAMINA_EXACT_AVERAGE=0"),
+            ({"LAMINA_EXACT_AVERAGE": "AUTO", "SUBSAMPLES": "2"}, "LAMINA_EXACT_AVERAGE=auto with a count"),
+            ({"LAMINA_EXACT_AVERAGE": "yes", "SUBSAMPLES": "2"}, "an exact average beside a count: the note"),
+            ({"LAMINA_RUN_MODE": "performance", "THREADS": "3"}, "LAMINA_RUN_MODE, THREADS"),
+            ({"OMP_NUM_THREADS": "2", "LAMINA_GPU": "0"}, "OMP_NUM_THREADS, LAMINA_GPU"),
             ({"FACE_GRADIENT": "1"}, "FACE_GRADIENT=1"),
             ({"FACE_GRADIENT": "off"}, "FACE_GRADIENT=off"),
             ({"PARTITION": " 2  2 2", "MAX_CONCURRENT": "3", "GRID_SIZE": "24", "PADDING": "20", "LAMBDA_TH": "0.5"},
@@ -163,14 +163,14 @@ for drv in ("ps", "dtfe"):
             ({"FIELDS": "scalar_a"}, "a scalar field without SCALAR_DATASET"),
             ({"FIELDS": "density_a -x"}, "an option in FIELDS"),
             ({"SCALAR_DATASET": "a/b"}, "a SCALAR_DATASET with a slash"),
-            ({"DTFE_PRECISION": "triple"}, "DTFE_PRECISION=triple"),
-            ({"DTFE_PRECISION": "double"}, "DTFE_PRECISION=double"),
-            ({"DRY_RUN": "yes", "DTFE_RESUME": "1"}, "DRY_RUN=yes")):
+            ({"LAMINA_PRECISION": "triple"}, "LAMINA_PRECISION=triple"),
+            ({"LAMINA_PRECISION": "double"}, "LAMINA_PRECISION=double"),
+            ({"DRY_RUN": "yes", "LAMINA_RESUME": "1"}, "DRY_RUN=yes")):
         same(drv, {**D, **env}, ["-s", "HASIC", "-g", "16", "99"], label)
     assert not (TMP / "tess cache").exists(), "a dry run made the tessellation cache"
     # the resume checkpoint, beside the outputs and in a scratch folder
     same(drv, D, ["-s", "RES", "99"], "a killed run's checkpoint: --resume", must=["Resuming"])
-    same(drv, {**D, "DTFE_RESUME": "false"}, ["-s", "RES", "99"], "DTFE_RESUME=false starts over", must=["Note"])
+    same(drv, {**D, "LAMINA_RESUME": "false"}, ["-s", "RES", "99"], "LAMINA_RESUME=false starts over", must=["Note"])
     same(drv, {**D, "AUTO_TUNE_REPORT": "on"}, ["-s", "RES", "99"], "a report never resumes")
     same(drv, {**D, "SCRATCH_DIR": str(SCR) + "//"}, ["-s", "SCR", "99"], "a checkpoint in the scratch folder",
          must=["Resuming"])
@@ -182,7 +182,7 @@ for env, label in (
           "PS_LAGRANGIAN_PADDING": "0"}, "the face-gradient and triangulation knobs"),
         ({"GPU_SHARE": "mixed", "PS_MERGE": "completion-order"}, "GPU_SHARE, PS_MERGE"),
         ({"PS_MERGE": "staged"}, "a PS_MERGE that does not exist"),
-        ({"FACE_GRADIENT": "1", "DTFE_EXACT_AVERAGE": "0"}, "FACE_GRADIENT=1 with the sampled deposit"),
+        ({"FACE_GRADIENT": "1", "LAMINA_EXACT_AVERAGE": "0"}, "FACE_GRADIENT=1 with the sampled deposit"),
         ({"FACE_GRADIENT": "1", "SUBSAMPLES": "2"}, "FACE_GRADIENT=1 with a count alone"),
         ({"OUTPUT_PREFIX": "ps_sampled"}, "OUTPUT_PREFIX"),
         ({"PS_LAGRANGIAN_INPUT": ""}, "PS_LAGRANGIAN_INPUT= forces the snapshot's own positions"),
@@ -208,7 +208,7 @@ def t_dry_run_option():
     if not LAMINA.is_file():
         raise Skip("not built")
     env = {k: v for k, v in os.environ.items() if k not in KNOBS}
-    env["DTFE_DATA_ROOT"] = str(ROOT)
+    env["LAMINA_DATA_ROOT"] = str(ROOT)
     p = subprocess.run([str(LAMINA), "run", "dtfe", "--dry-run", "-s", "HASIC", "99"], cwd=REPO, env=env,
                        capture_output=True, text=True, timeout=60)
     assert p.returncode == 0 and "DRY RUN -- would run" in p.stdout, (p.returncode, p.stderr)
@@ -226,7 +226,7 @@ def t_hand_over():
     if not LAMINA.is_file():
         raise Skip("not built")
     env = {k: v for k, v in os.environ.items() if k not in KNOBS}
-    env.update({"DTFE_DATA_ROOT": str(ROOT), "DRY_RUN": "1"})
+    env.update({"LAMINA_DATA_ROOT": str(ROOT), "DRY_RUN": "1"})
     none = str(TMP / "none")
     for script in ("scripts/run_ps_dtfe.sh", "scripts/run_dtfe.sh"):
         for args in (["-s", "HASIC", "-g", "16", "99"], ["-s", "HASIC", "--dry-run", "99"], ["--as", "x", "99"],

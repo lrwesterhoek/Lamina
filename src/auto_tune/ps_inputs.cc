@@ -224,10 +224,10 @@ inline void autoTunePSPointStreams(User_options &u, double const N, size_t const
         int patches = 0;
         // the estimate is made on the points' own slab -- their bounding box, widened by one mean particle
         // spacing per side -- not the whole box: the heavy tail sits in a few haloes a plane misses. A points set
-        // that fills the box gets the box mean. DTFE_AUTO_PTS_BOXMEAN=1 forces the box-wide estimate.
+        // that fills the box gets the box mean. LAMINA_AUTO_PTS_BOXMEAN=1 forces the box-wide estimate.
         double rLo[3], rHi[3];
         bool haveRegion = false;
-        if ( not Env::flag( "DTFE_AUTO_PTS_BOXMEAN" ) and NO_DIM == 3 )
+        if ( not Env::flag( "LAMINA_AUTO_PTS_BOXMEAN" ) and NO_DIM == 3 )
         {
             double pLo[NO_DIM], pHi[NO_DIM], bLo[NO_DIM], bLen[NO_DIM];
             for (int d=0; d<NO_DIM; ++d) { bLo[d] = boxLo[d]; bLen[d] = boxLen[d]; }

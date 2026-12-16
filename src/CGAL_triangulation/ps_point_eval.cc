@@ -155,10 +155,10 @@ inline bool pointInTet(uint32_t p, Real const eulerPos[NO_DIM+1][NO_DIM],
 
 // Threads for one triangulation's point evaluation: every core when this is the only triangulation being processed; inside the
 // partitioned PS loop the cores left per partition, so the two levels never oversubscribe (thread_count.h). std::thread, as
-// a nested OpenMP region is disabled by default. DTFE_PTS_THREADS pins it.
+// a nested OpenMP region is disabled by default. LAMINA_PTS_THREADS pins it.
 inline int pointEvalThreads()
 {
-    return coresPerTeam( "DTFE_PTS_THREADS" );
+    return coresPerTeam( "LAMINA_PTS_THREADS" );
 }
 
 // Runs work(cell, hits) over every finite cell of dt (or only g_pe.cellList when the server narrowed a request) with nThreads
@@ -540,7 +540,7 @@ void setQueryRecords()
     std::vector< std::vector<unsigned char> >().swap( g_pe.ctx.recBlocks );
     std::vector<int>().swap( g_pe.ctx.recBlockPart );
     g_pe.ctx.nRecs = 0;
-    if ( Env::flag( "DTFE_PTS_FULL_RECORDS" ) )     // test switch: store every member, unpacked
+    if ( Env::flag( "LAMINA_PTS_FULL_RECORDS" ) )     // test switch: store every member, unpacked
         g_pe.ctx.layout.init( true, true, true, true, true );   // packing (tests/ps_point_eval_check.sh compares)
     else
         g_pe.ctx.layout.init( g_pe.ctx.ptsDenGrad, g_pe.ctx.ptsVelGrad, g_pe.ctx.perStreamIds, g_pe.ctx.ptsScalar, g_pe.ctx.ptsLagrangian );
@@ -1555,7 +1555,7 @@ bool psPointEvalLoadPartitions(std::string const &dir, std::string const &keyHas
         {
             why = "'" + path + "' holds " + std::to_string( points ) + " points with " + std::to_string( entry ) + "-byte "
                   "entries, this run " + std::to_string( g_pe.ctx.nPoints ) + " and " + std::to_string( E ) + " (another sample-point "
-                  "file or record layout, e.g. DTFE_PTS_FULL_RECORDS)";
+                  "file or record layout, e.g. LAMINA_PTS_FULL_RECORDS)";
             return false;
         }
         long long const start = (long long)in.tellg();

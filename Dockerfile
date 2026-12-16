@@ -12,7 +12,8 @@ FROM ubuntu:24.04 AS build
 ENV DEBIAN_FRONTEND=noninteractive
 
 # the documented dependency set (docs/building.md): GSL, Boost, CGAL (+GMP/MPFR),
-# HDF5, FFTW, libdeflate (optional, the cache's codec), plus python3 with numpy/h5py for the test battery
+# HDF5, FFTW, libdeflate (optional, the cache's codec), Qt 6 for the app (lamina-app), plus python3 with
+# numpy/h5py for the test battery
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         make \
@@ -31,6 +32,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-h5py \
         python3-scipy \
         python3-matplotlib \
+        qt6-base-dev \
+        libgl-dev \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 

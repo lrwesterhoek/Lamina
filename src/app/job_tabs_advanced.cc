@@ -1,7 +1,7 @@
 // The opt-in Advanced settings of the run tabs (Grids, Custom snapshot, Pipeline): the View menu's switch, off by
 // default, and while it is on a folded group 'Advanced' on each run tab after the tab's own groups, a row per override
 // key the tab's job takes, and a grey 'Advanced: ...' line under the tab's 'Runs on' line. The Qt port of
-// python/gui/app_advanced.py (AdvancedMixin).
+// tests/reference/gui/app_advanced.py (AdvancedMixin).
 #include <algorithm>
 #include <cstdio>
 
@@ -59,7 +59,7 @@ std::pair<std::string, std::string> advanced_tip(const std::string& key) {
                 "Automatic: the program's auto-tuner plans it for the memory budget.",
                 ""};
     if (key == "mem_budget_gb")
-        return {"The memory the auto-tuner plans the partitions and concurrency for (DTFE_MEM_BUDGET_GB).\n"
+        return {"The memory the auto-tuner plans the partitions and concurrency for (LAMINA_MEM_BUDGET_GB).\n"
                 "Automatic: what is free when the run starts.",
                 "Set it lower to leave room for other work, higher when you know the memory will be free (it "
                 "may swap)."};

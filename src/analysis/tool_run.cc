@@ -54,6 +54,7 @@ extern char** environ;
 #include "proc.h"
 #include "tools.h"
 #include "util.h"
+#include "../env_knobs.h"
 
 namespace lamina {
 
@@ -66,8 +67,8 @@ struct Stop {
 void out(const std::string& s) { std::cout << s << '\n' << std::flush; }
 void err(const std::string& s) { std::cerr << s << '\n' << std::flush; }
 
-std::string env(const char* k) {
-    const char* v = std::getenv(k);
+std::string env(const char* k) {      // (a renamed DTFE_* variable under its old name too: env_knobs.h)
+    const char* v = ::Env::value(k);
     return v ? v : "";
 }
 std::string envd(const char* k, const std::string& d) {  // "${K:-d}"
@@ -502,11 +503,11 @@ bool integer_ge(const std::string& v, long long bound) {  // [ "$v" -ge bound ] 
 // The drivers' headers (line 2 to the first blank line, '# ' stripped), for --help without --as
 const char* kHeaderPs =
     "Batch-run PS-DTFE over TNG snapshots: each particle needs its position and its initial (Lagrangian) position\n"
-    "(Gadget HDF5: the snapshot's own or combined_ics.hdf5). Needs DTFE_DATA_ROOT (or -d, one simulation's folder) and\n"
-    "the simulation (-s or DTFE_SIM); the knobs are run_ps_dtfe.sh's (docs/tng.md's knob table).\n";
+    "(Gadget HDF5: the snapshot's own or combined_ics.hdf5). Needs LAMINA_DATA_ROOT (or -d, one simulation's folder) and\n"
+    "the simulation (-s or LAMINA_SIM); the knobs are run_ps_dtfe.sh's (docs/tng.md's knob table).\n";
 const char* kHeaderDtfe =
-    "Batch-run standard DTFE over TNG snapshots. Needs DTFE_DATA_ROOT (or -d, one simulation's folder) and the\n"
-    "simulation (-s or DTFE_SIM); the knobs are run_dtfe.sh's (docs/tng.md's knob table).\n";
+    "Batch-run standard DTFE over TNG snapshots. Needs LAMINA_DATA_ROOT (or -d, one simulation's folder) and the\n"
+    "simulation (-s or LAMINA_SIM); the knobs are run_dtfe.sh's (docs/tng.md's knob table).\n";
 
 struct Driver {
     bool ps = true;
@@ -518,10 +519,10 @@ struct Driver {
     std::vector<std::string> SNAPSHOTS{"99"};
     // the drivers'
     std::string PARTITION, MAX_CONCURRENT, SUBSAMPLES, THREADS, SCRATCH_DIR, SAMPLE_POINTS, PTS_VEL_GRAD, GPU_SHARE,
-        PS_MERGE, DTFE_RESUME, AUTO_TUNE_REPORT, PS_VERTEX_MASS, PS_CAUSTICS, PS_CAUSTIC_CUSPS, PS_MASS_FLUX,
-        PS_STREAM_AVERAGE, COARSE_GRIDS, VOIDS, TESSELLATION_CACHE, caller_exact, DTFE_EXACT_AVERAGE, FACE_GRADIENT,
+        PS_MERGE, LAMINA_RESUME, AUTO_TUNE_REPORT, PS_VERTEX_MASS, PS_CAUSTICS, PS_CAUSTIC_CUSPS, PS_MASS_FLUX,
+        PS_STREAM_AVERAGE, COARSE_GRIDS, VOIDS, TESSELLATION_CACHE, caller_exact, LAMINA_EXACT_AVERAGE, FACE_GRADIENT,
         DATA_DIR, PARALLEL_TRIANGULATION, PS_LAGRANGIAN_PADDING, OUTPUT_PREFIX, DRY_RUN, FIELDS, SCALAR_DATASET,
-        LAMBDA_TH, DTFE_PRECISION, PS_LAGRANGIAN_INPUT, BIN, DTFE_GPU, OMP;
+        LAMBDA_TH, LAMINA_PRECISION, PS_LAGRANGIAN_INPUT, BIN, DTFE_GPU, OMP;
     std::string MPC_UNIT = "1000";
     std::vector<std::string> scalar_args, run_mode_args;
     std::string avg_flag, average_src;
@@ -639,7 +640,7 @@ struct Driver {
             avg_flag = "both";
         } else {
             avg_flag = f;
-            DTFE_EXACT_AVERAGE = c == 'e' ? "1" : "0";
+            LAMINA_EXACT_AVERAGE = c == 'e' ? "1" : "0";
         }
     }
 
@@ -693,7 +694,7 @@ struct Driver {
                 case 'm':
                     gpu_flag = true;
                     DTFE_GPU = "1";
-                    setenv("DTFE_GPU", "1", 1);
+                    setenv("LAMINA_GPU", "1", 1);
                     break;
                 case 'e':
                 case 'S': average_option(c); break;
@@ -704,12 +705,12 @@ struct Driver {
             }
         }
         if (DATA_DIR.empty() && DATA_ROOT.empty()) {
-            err("Error: no data root: set DTFE_DATA_ROOT to the folder that holds the simulations (e.g. "
-                "DTFE_DATA_ROOT=~/IllustrisTNG).");
+            err("Error: no data root: set LAMINA_DATA_ROOT to the folder that holds the simulations (e.g. "
+                "LAMINA_DATA_ROOT=~/IllustrisTNG).");
             throw Stop{2};
         }
         if (SIMULATION.empty()) {
-            err("Error: no simulation given: pass -s SIMULATION (or set DTFE_SIM), e.g. -s TNG100-3-Dark.");
+            err("Error: no simulation given: pass -s SIMULATION (or set LAMINA_SIM), e.g. -s TNG100-3-Dark.");
             throw Stop{2};
         }
         return ind;
@@ -726,18 +727,18 @@ struct Driver {
         } else if (!avg_flag.empty()) {
             average_src = avg_flag;
         } else if (!caller_exact.empty()) {
-            knob_bool(DTFE_EXACT_AVERAGE);
-            average_src = "DTFE_EXACT_AVERAGE=" + DTFE_EXACT_AVERAGE;
+            knob_bool(LAMINA_EXACT_AVERAGE);
+            average_src = "LAMINA_EXACT_AVERAGE=" + LAMINA_EXACT_AVERAGE;
         } else if (!SUBSAMPLES.empty()) {
-            DTFE_EXACT_AVERAGE = "0";
+            LAMINA_EXACT_AVERAGE = "0";
             average_src = "SUBSAMPLES=" + SUBSAMPLES;
         } else {
-            DTFE_EXACT_AVERAGE = "1";
+            LAMINA_EXACT_AVERAGE = "1";
             average_src = "the default";
         }
-        if (!what.empty() && DTFE_EXACT_AVERAGE == "1" && !SUBSAMPLES.empty())
+        if (!what.empty() && LAMINA_EXACT_AVERAGE == "1" && !SUBSAMPLES.empty())
             out("Note: SUBSAMPLES=" + SUBSAMPLES + " is ignored: " + average_src + " asks for the exact " + what +
-                ", which the driver runs without a count (--sampled or DTFE_EXACT_AVERAGE=0 runs the sampled one with "
+                ", which the driver runs without a count (--sampled or LAMINA_EXACT_AVERAGE=0 runs the sampled one with "
                 "it)");
     }
 
@@ -803,20 +804,20 @@ struct Driver {
         if (!(dir == root || dir.rfind(root + "/", 0) == 0)) root = dir_name(dir);
         if (is_dir(root)) return;
         err("Error: the data folder '" + root + "' does not exist: is the data disk mounted?");
-        err("       Set DTFE_DATA_ROOT (or -d DATA_DIR) to where the snapshots are.");
+        err("       Set LAMINA_DATA_ROOT (or -d DATA_DIR) to where the snapshots are.");
         throw Stop{2};
     }
 
     // config.sh driver_binary
     void driver_binary(const std::string& name) {
-        if (DTFE_PRECISION == "single") BIN = "./" + name;
-        else if (DTFE_PRECISION == "double") BIN = "./" + name + "-double";
+        if (LAMINA_PRECISION == "single") BIN = "./" + name;
+        else if (LAMINA_PRECISION == "double") BIN = "./" + name + "-double";
         else {
-            err("Error: DTFE_PRECISION must be 'single' or 'double' (got '" + DTFE_PRECISION + "').");
+            err("Error: LAMINA_PRECISION must be 'single' or 'double' (got '" + LAMINA_PRECISION + "').");
             throw Stop{1};
         }
         if (!is_exec(BIN)) {
-            if (DTFE_PRECISION == "double")
+            if (LAMINA_PRECISION == "double")
                 err("Error: " + BIN + " not found. Build the double-precision pair with 'make DTFE PS-DTFE DOUBLE=1' "
                     "(add METAL=1 on Apple Silicon), or let the launcher's Setup do it.");
             else
@@ -827,25 +828,25 @@ struct Driver {
 
     std::string device_given() const {
         if (gpu_flag) return "the GPU (-m)";
-        if (!DTFE_GPU.empty()) return "DTFE_GPU=" + DTFE_GPU;
+        if (!DTFE_GPU.empty()) return "LAMINA_GPU=" + DTFE_GPU;
         return "the program's pick";
     }
     std::string run_mode_given() const {
         if (!run_mode_args.empty()) return run_mode_args[0] + " " + run_mode_args[1];
-        const std::string m = env("DTFE_RUN_MODE");
-        if (!m.empty()) return "DTFE_RUN_MODE=" + m;
+        const std::string m = env("LAMINA_RUN_MODE");
+        if (!m.empty()) return "LAMINA_RUN_MODE=" + m;
         return "the program's default";
     }
 
     std::vector<std::string> resume_args_for(const std::string& root) const {
         const std::string ck = checkpoint_dir(root, SCRATCH_DIR);
         if (AUTO_TUNE_REPORT != "1" && is_file(ck + "/checkpoint")) {
-            if (DTFE_RESUME == "0") {
+            if (LAMINA_RESUME == "0") {
                 out("  Note: a killed run's checkpoint is in " + ck +
-                    "; DTFE_RESUME=0, so this run starts over and replaces it.");
+                    "; LAMINA_RESUME=0, so this run starts over and replaces it.");
             } else {
                 out("  Resuming: a killed run's checkpoint is in " + ck +
-                    "; passing --resume, only the missing partitions are computed (DTFE_RESUME=0 starts over).");
+                    "; passing --resume, only the missing partitions are computed (LAMINA_RESUME=0 starts over).");
                 return {"--resume"};
             }
         }
@@ -1025,7 +1026,7 @@ struct Driver {
     }
     // snapshot_preflight: room for the grids, then the lock (held in live_lock)
     bool preflight(const std::string& input_dir, const std::string& run_log) {
-        const int64_t bpv = DTFE_PRECISION == "double" ? 8 : 4;
+        const int64_t bpv = LAMINA_PRECISION == "double" ? 8 : 4;
         const std::string g0 = GRID_SIZE.substr(0, GRID_SIZE.find(' '));
         const int64_t need = expected_output_bytes(std::strtoll(g0.c_str(), nullptr, 10), bpv, words(FIELDS));
         if (!space_ok(input_dir, need)) {
@@ -1213,7 +1214,7 @@ struct Driver {
         PTS_VEL_GRAD = envd("PTS_VEL_GRAD", "0");
         GPU_SHARE = envd("GPU_SHARE", "auto");
         PS_MERGE = envd("PS_MERGE", "index-order");
-        DTFE_RESUME = envd("DTFE_RESUME", "1");
+        LAMINA_RESUME = envd("LAMINA_RESUME", "1");
         AUTO_TUNE_REPORT = envd("AUTO_TUNE_REPORT", "0");
         PS_VERTEX_MASS = envd("PS_VERTEX_MASS", "1");
         PS_CAUSTICS = envd("PS_CAUSTICS", "1");
@@ -1223,8 +1224,8 @@ struct Driver {
         COARSE_GRIDS = envd("COARSE_GRIDS", "1");
         VOIDS = envd("VOIDS", "1");
         TESSELLATION_CACHE = env("TESSELLATION_CACHE");
-        caller_exact = env("DTFE_EXACT_AVERAGE");
-        DTFE_EXACT_AVERAGE = envd("DTFE_EXACT_AVERAGE", "1");
+        caller_exact = env("LAMINA_EXACT_AVERAGE");
+        LAMINA_EXACT_AVERAGE = envd("LAMINA_EXACT_AVERAGE", "1");
         FACE_GRADIENT = env("FACE_GRADIENT");
         PARALLEL_TRIANGULATION = envd("PARALLEL_TRIANGULATION", "0");
         PS_LAGRANGIAN_PADDING = env("PS_LAGRANGIAN_PADDING");
@@ -1233,9 +1234,9 @@ struct Driver {
         help_version(args.empty() ? "" : args[0]);
 
         DRY_RUN = envd("DRY_RUN", "0");
-        for (std::string* k : {&DRY_RUN, &AUTO_TUNE_REPORT, &PTS_VEL_GRAD, &DTFE_RESUME, &PS_VERTEX_MASS, &PS_CAUSTICS,
+        for (std::string* k : {&DRY_RUN, &AUTO_TUNE_REPORT, &PTS_VEL_GRAD, &LAMINA_RESUME, &PS_VERTEX_MASS, &PS_CAUSTICS,
                                &PS_CAUSTIC_CUSPS, &PS_MASS_FLUX, &PS_STREAM_AVERAGE, &COARSE_GRIDS, &VOIDS,
-                               &DTFE_EXACT_AVERAGE, &FACE_GRADIENT, &PARALLEL_TRIANGULATION})
+                               &LAMINA_EXACT_AVERAGE, &FACE_GRADIENT, &PARALLEL_TRIANGULATION})
             knob_bool(*k);
         const size_t first = options(args);
         average_resolve("deposit");
@@ -1253,9 +1254,9 @@ struct Driver {
         SCALAR_DATASET = env("SCALAR_DATASET");
         scalar_dataset_resolve();
         if (chdir(repo.c_str()) != 0) throw Stop{1};
-        DTFE_PRECISION = envd("DTFE_PRECISION", "single");
+        LAMINA_PRECISION = envd("LAMINA_PRECISION", "single");
         driver_binary("PS-DTFE");
-        if (FACE_GRADIENT == "1" && DTFE_EXACT_AVERAGE != "1") {
+        if (FACE_GRADIENT == "1" && LAMINA_EXACT_AVERAGE != "1") {
             err("Error: FACE_GRADIENT=1 needs the exact deposit (the default): " + average_src +
                 " asks for the sampled one.");
             throw Stop{2};
@@ -1272,7 +1273,7 @@ struct Driver {
             "]   Fields: " + FIELDS);
         if (!SCALAR_DATASET.empty())
             out("Particle value gridded as the scalar: " + SCALAR_DATASET + " (--scalar-dataset)");
-        if (DTFE_EXACT_AVERAGE == "1")
+        if (LAMINA_EXACT_AVERAGE == "1")
             out("Cell averages: exact deposit (--exact; " + average_src + ")");
         else
             out("Cell averages: sampled deposit, nSub^3 sub-points per cell (--sampled" +
@@ -1308,7 +1309,7 @@ struct Driver {
                 }
                 tess = {"--tessellation-cache", TESSELLATION_CACHE};
             }
-            if (DTFE_EXACT_AVERAGE != "1") {
+            if (LAMINA_EXACT_AVERAGE != "1") {
                 exact = {"--sampled"};
                 if (!SUBSAMPLES.empty()) add(exact, {"--subsamples", SUBSAMPLES});
             }
@@ -1431,7 +1432,7 @@ struct Driver {
                     }
                 if (!budget.empty())
                     out("  Peak memory: " + peak + " auto-tune budget " + budget +
-                        " GB (DTFE_MEM_BUDGET_GB or MAX_CONCURRENT=1 caps it further)");
+                        " GB (LAMINA_MEM_BUDGET_GB or MAX_CONCURRENT=1 caps it further)");
                 else
                     out("  Peak memory: " + peak + " partition and concurrency set by hand, so no auto-tune budget applied");
             }
@@ -1463,20 +1464,20 @@ struct Driver {
         PADDING = CALLER_PADDING.empty() ? "15" : CALLER_PADDING;
         PARTITION = env("PARTITION");
         MAX_CONCURRENT = env("MAX_CONCURRENT");
-        caller_exact = env("DTFE_EXACT_AVERAGE");
-        DTFE_EXACT_AVERAGE = envd("DTFE_EXACT_AVERAGE", "1");
+        caller_exact = env("LAMINA_EXACT_AVERAGE");
+        LAMINA_EXACT_AVERAGE = envd("LAMINA_EXACT_AVERAGE", "1");
         SUBSAMPLES = env("SUBSAMPLES");
         THREADS = env("THREADS");
         FACE_GRADIENT = env("FACE_GRADIENT");
         DRY_RUN = envd("DRY_RUN", "0");
         AUTO_TUNE_REPORT = envd("AUTO_TUNE_REPORT", "0");
-        DTFE_PRECISION = envd("DTFE_PRECISION", "single");
+        LAMINA_PRECISION = envd("LAMINA_PRECISION", "single");
         SCRATCH_DIR = env("SCRATCH_DIR");
         SAMPLE_POINTS = env("SAMPLE_POINTS");
         PTS_VEL_GRAD = envd("PTS_VEL_GRAD", "0");
         TESSELLATION_CACHE = env("TESSELLATION_CACHE");
         LAMBDA_TH = envd("LAMBDA_TH", "0.3");
-        DTFE_RESUME = envd("DTFE_RESUME", "1");
+        LAMINA_RESUME = envd("LAMINA_RESUME", "1");
         OUTPUT_PREFIX = envd("OUTPUT_PREFIX", "output");
         FIELDS = envd("FIELDS", "density_a velocity_a divergence_a shear_a");
         if ((" " + FIELDS + " ").find(" dispersion") != std::string::npos) {
@@ -1495,8 +1496,8 @@ struct Driver {
         }
         SCALAR_DATASET = env("SCALAR_DATASET");
         VOIDS = envd("VOIDS", "1");
-        for (std::string* k : {&DTFE_EXACT_AVERAGE, &FACE_GRADIENT, &DRY_RUN, &AUTO_TUNE_REPORT, &PTS_VEL_GRAD,
-                               &DTFE_RESUME, &VOIDS})
+        for (std::string* k : {&LAMINA_EXACT_AVERAGE, &FACE_GRADIENT, &DRY_RUN, &AUTO_TUNE_REPORT, &PTS_VEL_GRAD,
+                               &LAMINA_RESUME, &VOIDS})
             knob_bool(*k);
 
         help_version(args.empty() ? "" : args[0]);
@@ -1531,7 +1532,7 @@ struct Driver {
         out("Grid size: " + GRID_SIZE + "   Fields: " + FIELDS + "   Output prefix: " + OUTPUT_PREFIX);
         if (!SCALAR_DATASET.empty())
             out("Particle value gridded as the scalar: " + SCALAR_DATASET + " (--scalar-dataset)");
-        if (DTFE_EXACT_AVERAGE == "1")
+        if (LAMINA_EXACT_AVERAGE == "1")
             out("Cell averages: exact (--exact; " + average_src + ")");
         else
             out("Cell averages: sampled, Monte-Carlo sample means (--sampled" +
@@ -1558,7 +1559,7 @@ struct Driver {
                 continue;
             }
             std::vector<std::string> exact{"--exact"}, part, scratch, sp, tess, report;
-            if (DTFE_EXACT_AVERAGE != "1") {
+            if (LAMINA_EXACT_AVERAGE != "1") {
                 exact = {"--sampled"};
                 if (!SUBSAMPLES.empty()) add(exact, {"--subsamples", SUBSAMPLES});
             }
@@ -2086,10 +2087,10 @@ struct Pipeline {
             return 2;
         }
         // config.sh, then require_data_root
-        d.DATA_ROOT = env("DTFE_DATA_ROOT");
+        d.DATA_ROOT = env("LAMINA_DATA_ROOT");
         if (d.DATA_ROOT.empty()) {
-            err("Error: no data root: set DTFE_DATA_ROOT to the folder that holds the simulations (e.g. "
-                "DTFE_DATA_ROOT=~/IllustrisTNG).");
+            err("Error: no data root: set LAMINA_DATA_ROOT to the folder that holds the simulations (e.g. "
+                "LAMINA_DATA_ROOT=~/IllustrisTNG).");
             return 2;
         }
         const std::string NU = envd("NU", "8192"), AXIS = envd("AXIS", "z"), CENTER = env("CENTER");
@@ -2121,8 +2122,8 @@ struct Pipeline {
             }
             plane_args.insert(plane_args.end(), {"--plane-window", w[0], w[1], w[2], w[3]});
         }
-        d.caller_exact = env("DTFE_EXACT_AVERAGE");
-        d.DTFE_EXACT_AVERAGE = env("DTFE_EXACT_AVERAGE");
+        d.caller_exact = env("LAMINA_EXACT_AVERAGE");
+        d.LAMINA_EXACT_AVERAGE = env("LAMINA_EXACT_AVERAGE");
         d.SUBSAMPLES = env("SUBSAMPLES");
         d.average_resolve("");
         const std::string lamina_bin = d.repo + "/lamina";
@@ -2156,7 +2157,7 @@ struct Pipeline {
             PLANES + (PLANES != "1" ? chomp(" over " + THICKNESS + " Mpc") : "") + ", " + SUPERSAMPLE + "x" +
             SUPERSAMPLE + " sub-samples" + (PLANE_WINDOW.empty() ? "" : ", window " + PLANE_WINDOW) + "   Grid: " +
             GRID_SIZE + "^3   GPU: " + d.device_given() +
-            "   deposit: " + (d.DTFE_EXACT_AVERAGE == "1" ? "exact" : "sampled") + " (" + d.average_src +
+            "   deposit: " + (d.LAMINA_EXACT_AVERAGE == "1" ? "exact" : "sampled") + " (" + d.average_src +
             ")   vel-grad: " + PTS_VEL_GRAD + "   force: " + FORCE);
         say("Run mode: " + d.run_mode_given());
 
@@ -2235,7 +2236,7 @@ struct Pipeline {
 
             // ---- grids + point evaluation, one triangulation per snapshot
             std::vector<std::string> env_args = {"SAMPLE_POINTS=" + plane + ".bin", "PTS_VEL_GRAD=" + PTS_VEL_GRAD,
-                                                 "DTFE_EXACT_AVERAGE=" + d.DTFE_EXACT_AVERAGE};
+                                                 "LAMINA_EXACT_AVERAGE=" + d.LAMINA_EXACT_AVERAGE};
             if (!env("FIELDS").empty()) env_args.push_back("FIELDS=" + env("FIELDS"));
             // the settings each snapshot would run with, from run_ps_dtfe.sh's own dry run
             std::vector<std::pair<std::string, std::string>> planned;
@@ -2349,7 +2350,7 @@ struct Pipeline {
                 (!no_space.empty() ? join_words(words(SIMS)) : std::string("any simulation")) + " under '" +
                 d.DATA_ROOT + "'");
             if (!is_dir(d.DATA_ROOT)) say("   That folder does not exist: is the data drive mounted?");
-            else say("   Check SIMS and SNAPS, and the data root (DTFE_DATA_ROOT).");
+            else say("   Check SIMS and SNAPS, and the data root (LAMINA_DATA_ROOT).");
             overall_rc = 1;
         }
         say(overall_rc == 0 ? "ALL DONE (compute). Render figures with: python3 python/plot/plot_pointeval.py"
@@ -2404,12 +2405,12 @@ int run_run(int argc, char** argv) {
     }
     const std::string self = self_exe_path();
     d.repo = env("LAMINA_REPO").empty() ? (self.empty() ? std::string(".") : dir_name(self)) : env("LAMINA_REPO");
-    d.DATA_ROOT = env("DTFE_DATA_ROOT");
-    d.SIMULATION = env("DTFE_SIM");
+    d.DATA_ROOT = env("LAMINA_DATA_ROOT");
+    d.SIMULATION = env("LAMINA_SIM");
     d.CALLER_PADDING = env("PADDING");
     d.GRID_SIZE = envd("GRID_SIZE", "512");
     d.PADDING = envd("PADDING", "50");
-    d.DTFE_GPU = env("DTFE_GPU");
+    d.DTFE_GPU = env("LAMINA_GPU");
     d.SPACE_CHECK = envd("SPACE_CHECK", "1");
     knob_bool(d.SPACE_CHECK);
     const std::vector<std::string> rest(a.begin() + long(i), a.end());

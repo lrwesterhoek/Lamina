@@ -1,10 +1,12 @@
 // lamina explore: the Explore tab's data side (explore_data.h) without the app, for scripts and for the tests that
-// hold it to the launcher's python/gui/grids.py (tests/py_lamina_explore_data_test.py).
+// hold it to the launcher's tests/reference/gui/grids.py (tests/py_lamina_explore_data_test.py).
 //   lamina explore outputs [--root DIR] [--dir DIR]...    every run with grids, and what each run's grids are
 //   lamina explore fields                                 the field tables (labels, help, units, components)
 //   lamina explore view < requests.json                   colours, ranges, smoothing and ticks of given values
 //   lamina explore slice [--root DIR] [--dir DIR]... < requests.json   map planes and arrows of the runs found there
 //   lamina explore voids < requests.json                  a void catalogue's outlines on given slices, picks, texts
+#include <filesystem>
+#include <fstream>
 #include <cmath>
 #include <iostream>
 #include <iterator>
@@ -16,6 +18,12 @@
 
 #include "explore_contours.h"
 #include "explore_flow.h"
+#include "explore_zoom.h"
+#include "explore_server.h"
+#include "explore_hires.h"
+#include "explore_nested.h"
+#include "query_client.h"
+#include "tess_cache.h"
 #include "explore_data.h"
 #include "explore_slice.h"
 #include "explore_voids.h"
@@ -25,6 +33,9 @@
 
 namespace lamina {
 
+int view3d_tool();      // tool_view3d.cc
+int volume_tool(const std::vector<std::pair<std::string, std::shared_ptr<explore::OutputSet>>>& outs);
+
 namespace {
 
 namespace ex = explore;
@@ -32,7 +43,9 @@ namespace json = boost::json;
 
 const char* kUsage =
     "usage: lamina explore outputs [--root DIR] [--dir DIR]... | lamina explore fields | lamina explore view\n"
-    "       lamina explore slice|flow [--root DIR] [--dir DIR]... < requests.json | lamina explore voids < requests.json\n\n"
+    "       lamina explore slice|flow|zoom|server|hires|volume [--root DIR] [--dir DIR]... < requests.json | lamina explore voids|tess|view3d|nested < requests.json\n\n"
+    "'tess': per request {op (cost | sets | state | globals | occupancy | touches), cache, snapshot, lagrangian,\n"
+    "periodic, phase_space, ram, path, bits, region, window} the tessellation cache read without the binary.\n"
     "'outputs': every run with grids under the data root's TNG layout (DIR/SIM/snapdir_NNN/ or DIR/GROUP/SIM/\n"
     "snapdir_NNN/) and in each custom-snapshot output folder, as one JSON list: its menu title, files, dimension,\n"
     "cells, precision, box, redshift, the fields a map can show (stored and derived), the estimator, and per field its\n"
@@ -44,9 +57,89 @@ const char* kUsage =
     "file), slices [{axis, position, lo, hi, n0, n1, half, shape, dashed, radius, rmin, rmax, field, picks}], scale}\n"
     "the drawn ellipsoids, samples, each slice's outlines (pixels and Mpc), extrema, picks and the inspector's texts.\n"
     "'flow': per request {op (compute | series | grid | steps | seeds | mass_seeds), output, mode (stream | path |\n"
-    "streak), other (the other end's run), axis, rest, position, lo, hi (the window, Mpc), count, weighting (mass |\n"
-    "volume), seeding (mass | area)} the flow lines over the slice: lines, arrowheads, per-point flow across the\n"
-    "slice and speed (or offset from it), opacity bands; or the pieces they are made of.";
+    "streak | particles), other (the other end's run), axis, rest, position, lo, hi (the window, Mpc), count, weighting\n"
+    "(mass | volume), seeding (mass | area), half_width (particles: the slab's half width, Mpc), particle_chunk} the\n"
+    "flow lines over the slice (particles: the paths of the slab's dark matter particles, matched by ID): lines, arrowheads, per-point flow across the\n"
+    "slice and speed (or offset from it), opacity bands; or the pieces they are made of. 'server': per request {op (plan\n"
+    "| points | zoom | failure | progress), output, repo, snapshot, ics, cache_dir, partition, points, axis, index,\n"
+    "thickness, rest, a0, a1, res, sub, fields} the tessellation server's command and Source line, the fields at points\n"
+    "with their click readouts, a point zoom's planes, why a load failed, a build's progress line. 'hires': per request\n"
+    "{op (pts_list | pts_plane | stack_list | stack_plane | stack_pos | stack_range), output, sidecar, data (a stack\n"
+    "menu entry), roots, k, pos, index, field, component, axis, central, max_side, python, out (a file for the plane's\n"
+    "float64 values)} the Hi-res slice menu's planes and stacks, a plane's values, geometry and title, a stack's places.\n"
+    "'nested': per request {op (order | square | region | sample | regions | gap | links | label), rows, cols, rect,\n"
+    "parent, rel, shape, plane, n0, n1, region, res, rels, zoom, merged, T, gap, regions, shown, numbered} the figure\n"
+    "grid's nested zoom geometry.";
+
+// ---- 'nested': the figure grid's nested zoom geometry (explore_nested.h)
+ex::Square square_of(const json::value& v) {
+    const auto& a = v.as_array();
+    return {json_num(a.at(0)), json_num(a.at(1)), json_num(a.at(2)), json_num(a.at(3))};
+}
+json::array square_json(const ex::Square& s) { return json::array{s[0], s[1], s[2], s[3]}; }
+std::vector<std::optional<ex::Square>> squares_of(const json::value& v) {
+    std::vector<std::optional<ex::Square>> out;
+    for (const auto& x : v.as_array()) out.push_back(x.is_null() ? std::nullopt : std::optional<ex::Square>(square_of(x)));
+    return out;
+}
+
+json::value nested_one(const json::object& r) {
+    try {
+        const std::string op = json_str(r.at("op"));
+        if (op == "order") {
+            json::array a;
+            for (int k : ex::zoom_order(int(json_int(r.at("rows"))), int(json_int(r.at("cols"))))) a.emplace_back(k);
+            return a;
+        }
+        if (op == "square") {
+            const ex::Square q = square_of(r.at("rect"));
+            return square_json(ex::zoom_square(q[0], q[1], q[2], q[3]));
+        }
+        if (op == "region") {
+            std::optional<std::array<int64_t, 2>> shape;
+            if (const auto* s = r.if_contains("shape"); s && !s->is_null())
+                shape = std::array<int64_t, 2>{json_int(s->as_array().at(0)), json_int(s->as_array().at(1))};
+            const auto st = ex::zoom_region(square_of(r.at("parent")), square_of(r.at("rel")), shape);
+            json::object o{{"region", square_json(st.region)}};
+            if (st.cells) o["cells"] = json::array{(*st.cells)[0], (*st.cells)[1], (*st.cells)[2], (*st.cells)[3]};
+            else o["cells"] = nullptr;
+            return o;
+        }
+        if (op == "sample") {
+            std::vector<double> plane;
+            for (const auto& x : r.at("plane").as_array()) plane.push_back(json_num(x));
+            const auto v = ex::sample_region(plane, json_int(r.at("n0")), json_int(r.at("n1")), square_of(r.at("region")),
+                                             int(json_int(r.at("res"))));
+            json::array a;
+            for (double x : v) a.emplace_back(x);
+            return a;
+        }
+        if (op == "regions") {
+            json::array a;
+            for (const auto& s : ex::zoom_regions(squares_of(r.at("rels")))) a.push_back(square_json(s));
+            return a;
+        }
+        if (op == "gap")
+            return ex::grid_gap(r.at("zoom").as_bool(), r.at("merged").as_bool(), int(json_int(r.at("T"))));
+        if (op == "links") {
+            std::vector<int> order;
+            for (const auto& x : r.at("order").as_array()) order.push_back(int(json_int(x)));
+            const auto L = ex::grid_zoom_links(order, int(json_int(r.at("cols"))), int(json_int(r.at("T"))),
+                                               int(json_int(r.at("gap"))), squares_of(r.at("regions")));
+            json::array rects, lines, tiles;
+            for (const auto& x : L.rects) rects.push_back(json::array{x[0], x[1], x[2], x[3]});
+            for (const auto& x : L.lines) lines.push_back(json::array{x[0], x[1], x[2], x[3]});
+            for (const auto& x : L.tiles) tiles.push_back(json::array{x[0], x[1], x[2], x[3]});
+            return json::object{{"rects", rects}, {"lines", lines}, {"tiles", tiles}, {"T", L.T}, {"gap", L.gap}};
+        }
+        if (op == "label")
+            return json::string(ex::zoom_label_tail(square_of(r.at("region")), json_str(r.at("shown")),
+                                                    r.at("numbered").as_bool()));
+        return json::object{{"error", "unknown op " + op}};
+    } catch (const std::exception& e) {
+        return json::object{{"error", e.what()}};
+    }
+}
 
 json::value opt_num(const std::optional<double>& v) { return v ? json::value(*v) : json::value(nullptr); }
 
@@ -311,6 +404,7 @@ json::value flow_one(const std::vector<std::pair<std::string, std::shared_ptr<ex
     st.cache_min_bytes = int64_t(num("cache_min_bytes", double(512 << 20)));
     st.cache_dir = text("cache_dir", "");
     st.mass_weighted = text("weighting", "mass") != "volume";
+    st.particle_chunk = int64_t(num("particle_chunk", 4e6));
     const std::string op = text("op", "compute");
     auto pt = [&](const char* k) {
         const auto v = nums_in(r.if_contains(k));
@@ -354,6 +448,7 @@ json::value flow_one(const std::vector<std::pair<std::string, std::shared_ptr<ex
         q.hi = pt("hi");
         q.count = int(num("count", 12));
         q.seeding = text("seeding", "mass");
+        q.half_width = num("half_width", 0);
         if (op == "mass_seeds") {
             const auto g = fl::flow_grid(o);
             const auto sd = fl::mass_seed_points(*g, q.axis, q.position, q.rest, q.lo, q.hi, q.count,
@@ -403,6 +498,273 @@ json::value flow_one(const std::vector<std::pair<std::string, std::shared_ptr<ex
 }
 
 
+// an exact zoom (explore_zoom.h): {output, axis, index, thickness, rest, a0, a1, res, fields: [[name, component]],
+// snapshot, ics, cache_dir, repo, run (false: the plan alone)} -> {cmd, grid, e0, e1, i0, k, note, planes}
+// the tessellation cache as grids.py reads it (server_cost, cached_partition_sets, tessellation_state, ...)
+json::value tess_one(const json::object& r) {
+    auto text = [&](const char* k) {
+        const json::value* v = r.if_contains(k);
+        return v && v->is_string() ? std::string(v->as_string()) : std::string();
+    };
+    std::optional<bool> periodic;
+    if (const json::value* v = r.if_contains("periodic"); v && v->is_bool()) periodic = v->as_bool();
+    const bool ps = !r.if_contains("phase_space") || r.at("phase_space").as_bool();
+    const std::string op = text("op");
+    if (op == "cost") {
+        const double ram = r.if_contains("ram") ? num_in(r.at("ram")) : 0.0;
+        const auto c = server_cost(text("snapshot"), ps, ram);
+        if (!c) return nullptr;
+        return json::object{{"particles", c->particles}, {"single_gb", c->single_gb}, {"budget_gb", c->budget_gb},
+                            {"split", c->split}, {"cache_gb", c->cache_gb}};
+    }
+    if (op == "sets") {
+        json::object out;
+        for (const auto& [split, parts] : cached_partition_sets(text("cache"), text("snapshot"), text("lagrangian"), periodic)) {
+            std::string key;
+            for (int v : split) key += (key.empty() ? "" : ",") + std::to_string(v);
+            json::array ps_;
+            for (const auto& p : parts) {
+                json::array reg;
+                for (double v : p.region) reg.emplace_back(v);
+                ps_.push_back(json::object{{"tess", p.tess}, {"occ", p.occ.empty() ? json::value(nullptr) : json::value(p.occ)},
+                                           {"bytes", p.bytes}, {"region", reg}, {"periodic", p.periodic}});
+            }
+            out[key] = ps_;
+        }
+        return out;
+    }
+    if (op == "state") {
+        const auto st = tessellation_state(text("cache"), text("snapshot"), text("lagrangian"), periodic, ps);
+        json::array split;
+        for (int v : st.split) split.emplace_back(v);
+        return json::object{{"split", st.split.empty() ? json::value(nullptr) : json::value(split)},
+                            {"parts", st.parts}, {"built", st.built}, {"flat", st.flat}, {"bytes", st.bytes},
+                            {"complete", st.complete}, {"ready", st.ready}};
+    }
+    if (op == "globals") return globals_recorded(text("cache"), text("snapshot"), text("lagrangian"));
+    if (op == "occupancy") {
+        const auto o = read_occupancy(text("path"));
+        if (!o) return nullptr;
+        json::array on;
+        for (size_t i = 0; i < o->bits.size(); i++)
+            if (o->bits[i]) on.emplace_back(int64_t(i));
+        return json::object{{"vertices", o->vertices}, {"on", on}};
+    }
+    if (op == "touches") {
+        std::vector<bool> bits(size_t(kOccN) * kOccN * kOccN, false);
+        for (const auto& v : r.at("on").as_array()) bits[size_t(num_in(v))] = true;
+        std::vector<double> region;
+        for (const auto& v : r.at("region").as_array()) region.push_back(num_in(v));
+        std::array<std::array<double, 2>, 3> w{};
+        const auto& wa = r.at("window").as_array();
+        for (size_t d = 0; d < 3; d++) w[d] = {num_in(wa[d].as_array()[0]), num_in(wa[d].as_array()[1])};
+        return occupancy_touches(bits, region, periodic.value_or(true), w);
+    }
+    return json::object{{"error", "no such op: " + op}};
+}
+
+json::value zoom_one(const std::vector<std::pair<std::string, std::shared_ptr<ex::OutputSet>>>& outs,
+                     const json::object& r) {
+    auto text = [&](const char* k) {
+        const json::value* v = r.if_contains(k);
+        return v && v->is_string() ? std::string(v->as_string()) : std::string();
+    };
+    auto pair = [&](const char* k) {
+        const auto& a = r.at(k).as_array();
+        return std::array<double, 2>{num_in(a[0]), num_in(a[1])};
+    };
+    std::shared_ptr<const ex::OutputSet> o;
+    for (const auto& [t, p] : outs)
+        if (p->root == text("output")) o = p;
+    if (!o) return json::object{{"error", "no such output: " + text("output")}};
+    ex::ZoomRegion z;
+    z.axis = int(num_in(r.at("axis")));
+    z.index = int64_t(num_in(r.at("index")));
+    if (const json::value* v = r.if_contains("thickness")) z.thickness = int64_t(num_in(*v));
+    if (const json::value* v = r.if_contains("rest")) z.rest = {int(num_in(v->as_array()[0])), int(num_in(v->as_array()[1]))};
+    z.a0 = pair("a0"), z.a1 = pair("a1");
+    z.res = int(num_in(r.at("res")));
+    ex::PlanOptions po;
+    po.repo = text("repo");
+    po.snapshot = text("snapshot"), po.ics = text("ics"), po.cache_dir = text("cache_dir");
+    if (const json::value* v = r.if_contains("server_partitions")) po.server_partitions = int(num_in(*v));
+    const bool go = !r.if_contains("run") || r.at("run").as_bool();
+    po.make_dir = go;
+    const ex::ExactPlan plan = ex::exact_zoom_plan(*o, z, po);
+    json::array cmd, grid;
+    for (const auto& c : plan.cmd) cmd.emplace_back(c);
+    for (auto g : plan.grid) grid.emplace_back(g);
+    json::object out{{"cmd", cmd}, {"grid", grid}, {"note", plan.note}, {"e0", json::array{plan.e0[0], plan.e0[1]}},
+                     {"e1", json::array{plan.e1[0], plan.e1[1]}}, {"i0", plan.i0}, {"k", plan.k}, {"ps", plan.ps},
+                     {"cells", json::array{ex::zoom_cells(z)[0], ex::zoom_cells(z)[1]}}};
+    if (plan.partition) out["partition"] = json::array{(*plan.partition)[0], (*plan.partition)[1], (*plan.partition)[2]};
+    if (const auto e = ex::exact_zoom_estimate(plan, r.if_contains("ram") ? num_in(r.at("ram")) : 0.0))
+        out["estimate"] = json::object{{"seconds", e->seconds}, {"n_total", e->n_total}, {"n_skip", e->n_skip},
+                                       {"n_load", e->n_load}, {"n_build", e->n_build}, {"new_gb", e->new_gb},
+                                       {"particles", e->particles}, {"cache_dir", e->cache_dir}, {"split", e->split},
+                                       {"read_skipped", e->read_skipped}, {"text", ex::exact_confirm_text(*e)}};
+    if (!go || plan.cmd.empty()) return out;
+    json::array planes;
+    try {
+        ex::ExactRun run;
+        json::array said;
+        ex::run_exact(plan, run, [&](const std::string& s) { said.emplace_back(s); });
+        out["progress"] = said;
+        const ex::ZoomFields f = ex::load_exact_fields(plan.root, plan.grid, o->redshift);
+        json::array have;
+        for (const auto& [k, v] : f.data) have.emplace_back(k);
+        out["fields"] = have;
+        if (const json::value* fl = r.if_contains("fields"))
+            for (const auto& e : fl->as_array()) {
+                const std::string name(e.as_array()[0].as_string()), comp(e.as_array()[1].as_string());
+                const auto pl = ex::zoom_plane(f, name, comp, z.axis, z.index - plan.i0);
+                if (!pl) {
+                    planes.emplace_back(nullptr);
+                    continue;
+                }
+                json::array v;
+                for (double x : pl->v) v.push_back(std::isfinite(x) ? json::value(x) : json::value(nullptr));
+                planes.push_back(json::object{{"name", name}, {"component", comp}, {"n0", pl->n0}, {"n1", pl->n1}, {"plane", v}});
+            }
+    } catch (const std::exception& e) {
+        out["error"] = e.what();
+    }
+    std::error_code ec;
+    std::filesystem::remove_all(plan.out_dir, ec);
+    out["planes"] = planes;
+    return out;
+}
+
+// 'server': the tessellation server of an output (explore_server.h): op plan | points | zoom | failure | progress
+json::value server_one(const std::vector<std::pair<std::string, std::shared_ptr<ex::OutputSet>>>& outs,
+                       const json::object& r) {
+    auto text = [&](const char* k) {
+        const json::value* v = r.if_contains(k);
+        return v && v->is_string() ? std::string(v->as_string()) : std::string();
+    };
+    const std::string op = text("op");
+    if (op == "failure") return json::object{{"reason", ex::failure_reason(text("text"))}};
+    if (op == "progress")
+        return json::object{{"line", ex::build_progress(text("log"), num_in(r.at("elapsed")),
+                                                        r.if_contains("ready") && r.at("ready").as_bool())}};
+    std::shared_ptr<const ex::OutputSet> o;
+    for (const auto& [t, p] : outs)
+        if (p->root == text("output")) o = p;
+    if (!o) return json::object{{"error", "no such output: " + text("output")}};
+    ex::ServerInputs in;
+    in.repo = text("repo"), in.snapshot = text("snapshot"), in.ics = text("ics"), in.cache_dir = text("cache_dir");
+    if (const json::value* v = r.if_contains("partition")) in.partition = int(num_in(*v));
+    if (const json::value* v = r.if_contains("flat_mesh")) in.flat_mesh = v->as_bool();
+    const ex::ServerPlan plan = ex::server_plan(*o, in);
+    const double ram = r.if_contains("ram") ? num_in(r.at("ram")) : 0.0;
+    json::array cmd;
+    for (const auto& c : server_command(plan.opts, "WORK")) cmd.emplace_back(c);
+    json::object out{{"ok", plan.ok()}, {"problem", plan.problem}, {"cache_dir", plan.cache_dir}, {"cmd", cmd},
+                     {"text", ex::tessellation_text(plan, ram)}, {"quick", ex::tess_quick(plan, ram)}};
+    if (op == "plan" || !plan.ok()) return out;
+    auto arr = [](const auto& v) {
+        json::array a;
+        for (auto x : v) a.emplace_back(x);
+        return a;
+    };
+    try {
+        std::filesystem::create_directories(plan.cache_dir);      // (ServerMixin.start_server makes it)
+        QueryServerOptions qo = plan.options();
+        const std::string log = text("log");
+        if (!log.empty()) qo.log_path = log;
+        QueryServer s(qo);
+        out["loaded"] = ex::loaded_text(s, qo.flat_mesh);
+        out["scale_factor"] = s.scale_factor;
+        if (op == "points") {
+            std::vector<double> pts;
+            for (const auto& p : r.at("points").as_array())
+                for (const auto& c : p.as_array()) pts.push_back(num_in(c));
+            const PointFields f = s.evaluate(pts);
+            out["density"] = arr(f.density), out["velocity"] = arr(f.velocity), out["dispersion"] = arr(f.dispersion);
+            out["streams"] = arr(f.streams);
+            if (f.has_caustic) out["caustic"] = arr(f.caustic);
+            if (f.has_velocity_gradient) out["velocity_gradient"] = arr(f.velocity_gradient);
+            if (f.per_stream) {
+                out["offsets"] = arr(f.offsets), out["stream_density"] = arr(f.stream_density);
+                out["stream_velocity"] = arr(f.stream_velocity);
+            }
+            if (f.has_lagrangian) out["stream_lagrangian"] = arr(f.stream_lagrangian);
+            json::array clicks;
+            const size_t d = size_t(s.dim);
+            std::vector<uint64_t> picks;          // the click readout of the first 8 points and of 4 more with streams > 1
+            for (uint64_t i = 0, multi = 0; i < f.n && (i < 8 || multi < 4); i++)
+                if (i < 8 || (f.streams[i] > 1 && multi++ < 4)) picks.push_back(i);
+            for (const uint64_t i : picks) {
+                PointFields one;
+                one.n = 1, one.dim = f.dim;
+                one.density = {f.density[i]};
+                one.velocity.assign(f.velocity.begin() + long(i * d), f.velocity.begin() + long((i + 1) * d));
+                const size_t nd = d * (d + 1) / 2;
+                one.dispersion.assign(f.dispersion.begin() + long(i * nd), f.dispersion.begin() + long((i + 1) * nd));
+                one.streams = {f.streams[i]};
+                one.has_caustic = f.has_caustic;
+                if (f.has_caustic) one.caustic = {f.caustic[i]};
+                one.per_stream = f.per_stream, one.has_lagrangian = f.has_lagrangian;
+                if (f.per_stream) {
+                    const uint64_t a = f.offsets[i], b = f.offsets[i + 1];
+                    one.offsets = {0, b - a};
+                    one.stream_density.assign(f.stream_density.begin() + long(a), f.stream_density.begin() + long(b));
+                    one.stream_velocity.assign(f.stream_velocity.begin() + long(a * d), f.stream_velocity.begin() + long(b * d));
+                    if (f.has_lagrangian)
+                        one.stream_lagrangian.assign(f.stream_lagrangian.begin() + long(a * d),
+                                                     f.stream_lagrangian.begin() + long(b * d));
+                }
+                const std::vector<double> x(pts.begin() + long(i * d), pts.begin() + long((i + 1) * d));
+                const ex::ClickAnswer c = ex::click_answer(x, one);
+                json::array rows;
+                for (const auto& row : c.rows) rows.push_back(arr(row));
+                clicks.push_back(json::object{{"index", i}, {"title", c.title}, {"rows", rows}});
+            }
+            out["clicks"] = clicks;
+        } else if (op == "zoom") {
+            ex::ZoomRegion z;
+            z.axis = int(num_in(r.at("axis")));
+            z.index = int64_t(num_in(r.at("index")));
+            if (const json::value* v = r.if_contains("thickness")) z.thickness = int64_t(num_in(*v));
+            if (const json::value* v = r.if_contains("rest")) z.rest = {int(num_in(v->as_array()[0])), int(num_in(v->as_array()[1]))};
+            z.a0 = {num_in(r.at("a0").as_array()[0]), num_in(r.at("a0").as_array()[1])};
+            z.a1 = {num_in(r.at("a1").as_array()[0]), num_in(r.at("a1").as_array()[1])};
+            z.res = int(num_in(r.at("res")));
+            const int sub = r.if_contains("sub") ? int(num_in(r.at("sub"))) : 2;
+            const ex::PointZoomPlan zp = ex::point_zoom_plan(*o, z, sub);
+            out["n0"] = zp.n0, out["n1"] = zp.n1, out["k"] = zp.k, out["i0"] = zp.i0, out["sub"] = zp.sub;
+            out["e0"] = arr(zp.e0), out["e1"] = arr(zp.e1), out["along"] = arr(zp.along);
+            out["thinned"] = zp.thinned, out["note"] = zp.note;
+            json::array said;
+            const ex::ZoomFields f = ex::point_zoom_eval(zp, s, [&](uint64_t a, uint64_t b) {
+                said.push_back(json::array{a, b});
+                return true;
+            });
+            out["progress"] = said;
+            json::array planes;
+            if (const json::value* fl = r.if_contains("fields"))
+                for (const auto& e : fl->as_array()) {
+                    const std::string name(e.as_array()[0].as_string()), comp(e.as_array()[1].as_string());
+                    const auto pl = ex::zoom_plane(f, name, comp, z.axis, z.index - zp.i0);
+                    if (!pl) {
+                        planes.emplace_back(nullptr);
+                        continue;
+                    }
+                    json::array v;
+                    for (double x : pl->v) v.push_back(std::isfinite(x) ? json::value(x) : json::value(nullptr));
+                    planes.push_back(json::object{{"name", name}, {"component", comp}, {"n0", pl->n0}, {"n1", pl->n1},
+                                                  {"plane", v}});
+                }
+            out["planes"] = planes;
+        }
+        s.close();
+    } catch (const std::exception& e) {
+        out["error"] = e.what();
+        out["reason"] = ex::failure_reason(e.what());
+    }
+    return out;
+}
+
 json::value slice_one(const std::vector<std::pair<std::string, std::shared_ptr<ex::OutputSet>>>& outs,
                       const json::object& r) {
     auto text = [&](const char* k, const char* d) {
@@ -435,6 +797,68 @@ json::value slice_one(const std::vector<std::pair<std::string, std::shared_ptr<e
         return std::string(v->as_string());
     };
     try {
+        if (const json::value* fl = r.if_contains("full_load")) {    // the whole grid in the background (tests)
+            const auto plan = ex::full_load_plan(o, name, comp, grad);
+            json::object res;
+            if (!plan) {
+                res["plan"] = nullptr;
+                return res;
+            }
+            json::array names;
+            for (const auto& nm : plan->names) names.emplace_back(nm);
+            res["plan"] = json::object{{"kind", plan->kind}, {"key", plan->key}, {"bytes", plan->bytes},
+                                       {"names", names}, {"label", plan->label}};
+            auto prog = std::make_shared<ex::LoadProgress>();
+            ex::begin_loading(*plan, prog);
+            res["registered"] = ex::loading(plan->key);
+            if (fl->is_object() && fl->as_object().contains("cancel")) prog->cancel = true;
+            try {
+                ex::load_full(*plan, *prog);
+                res["ran"] = true;
+            } catch (const ex::LoadCancelled&) {
+                res["cancelled"] = true;
+            } catch (const std::exception& e) {
+                res["error"] = e.what();
+            }
+            res["loading"] = ex::loading(plan->key);
+            res["done"] = prog->done.load();
+            res["total"] = prog->total.load();
+            bool kept = true, mapped = true;
+            if (plan->kind == "cube") {
+                for (const auto& nm : plan->names) {
+                    const auto c = ex::kept_cube(o->file(nm)->path);
+                    kept = kept && c;
+                    mapped = mapped && c && c->mapped();
+                }
+            } else {
+                kept = ex::component_cube(*o, name, comp) != nullptr;
+                mapped = false;
+            }
+            res["kept"] = kept;
+            res["mapped"] = mapped;
+            res["ready"] = ex::plane_ready(*o, name, 2, o->n / 2, grad, ex::kPreviewMinBytes, comp);
+            return res;
+        }
+        if (r.contains("lost_check")) {   // a grid file cut short under its mapping: zeros and an error, no crash
+            const std::string path = text("lost_check", "");
+            const std::string tmp = std::filesystem::temp_directory_path().string();
+            if (path.rfind(tmp, 0) != 0) return json::object{{"error", "only a file under " + tmp}};
+            const int64_t nb = int64_t(std::filesystem::file_size(path));
+            const auto c = ex::read_cube(path, nb);
+            if (!c) return json::object{{"error", "not kept"}};
+            const bool was = c->lost();
+            std::filesystem::resize_file(path, uint64_t(nb / 4));
+            double sum = 0;
+            for (int64_t i = nb / 2; i < nb; i += 512) sum += double(static_cast<unsigned char>(c->data()[i]));
+            json::object res{{"mapped", c->mapped()}, {"lost_before", was}, {"lost", c->lost()}, {"tail_sum", sum}};
+            try {
+                (void)ex::slice(*o, name, 2, 0, comp, grad);
+                res["read"] = "ok";
+            } catch (const std::exception& e) {
+                res["read"] = e.what();
+            }
+            return res;
+        }
         if (r.contains("why")) {        // the 3D smoothing's answers, and how quick the plane is
             std::vector<int> levels;
             for (double v : nums_in(r.if_contains("levels"))) levels.push_back(int(v));
@@ -625,6 +1049,94 @@ json::value voids_one(const json::object& r) {
 
 }  // namespace
 
+// 'hires': the hi-res slices and slice stacks (explore_hires.h)
+json::value hires_one(const std::vector<std::pair<std::string, std::shared_ptr<ex::OutputSet>>>& outs,
+                      const json::object& r) {
+    auto text = [&](const char* k) {
+        const json::value* v = r.if_contains(k);
+        return v && v->is_string() ? std::string(v->as_string()) : std::string();
+    };
+    auto flag = [&](const char* k) {
+        const json::value* v = r.if_contains(k);
+        return v && v->is_bool() && v->as_bool();
+    };
+    auto integer = [&](const char* k, int64_t d) {
+        const json::value* v = r.if_contains(k);
+        return v && v->is_number() ? int64_t(num_in(*v)) : d;
+    };
+    const std::string op = text("op");
+    std::shared_ptr<const ex::OutputSet> o;
+    for (const auto& [t, p] : outs)
+        if (p->root == text("output")) o = p;
+    auto geom = [](const ex::HiresGeom& g) {
+        return json::object{{"axis", g.axis}, {"rest", json::array{g.rest[0], g.rest[1]}},
+                            {"e0", json::array{g.e0[0], g.e0[1]}}, {"e1", json::array{g.e1[0], g.e1[1]}},
+                            {"n0", g.n0}, {"n1", g.n1}, {"center", g.center}, {"factor", g.factor},
+                            {"planes", g.planes}, {"slab", g.slab}, {"stack", g.stack}, {"slice", g.slice},
+                            {"slices", g.slices}, {"nu", g.nu}, {"nv", g.nv}, {"cut", g.cut}, {"aspect", g.aspect()},
+                            {"where", ex::hires_where(g)}, {"stem", ex::hires_stem(g)}};
+    };
+    auto plane_out = [&](const ex::HiresPlane& h) {
+        json::object out{{"n0", h.plane.n0}, {"n1", h.plane.n1}, {"geom", geom(h.geom)}};
+        const std::string path = text("out");
+        if (!path.empty()) {
+            std::ofstream f(path, std::ios::binary);
+            f.write(reinterpret_cast<const char*>(h.plane.v.data()), std::streamsize(h.plane.v.size() * sizeof(double)));
+        }
+        return out;
+    };
+    std::vector<std::string> roots;
+    if (const json::value* v = r.if_contains("roots"))
+        for (const auto& x : v->as_array()) roots.emplace_back(x.as_string());
+    try {
+        if (op == "pts_list") {
+            if (!o) return json::object{{"error", "no such output: " + text("output")}};
+            json::array a;
+            for (const auto& e : ex::find_pts_planes(*o, flag("python")))
+                a.push_back(json::object{{"label", e.label}, {"sidecar", e.sidecar}, {"named", e.named}, {"stale", e.stale}});
+            const auto pf = ex::pts_points_file(*o);
+            return json::object{{"planes", a}, {"points_file", pf ? json::value(*pf) : json::value(nullptr)}};
+        }
+        if (op == "pts_plane") {
+            if (!o) return json::object{{"error", "no such output: " + text("output")}};
+            return plane_out(ex::pts_plane(*o, text("sidecar"), text("field"), text("component"), flag("central"),
+                                           integer("max_side", ex::kHiresMaxSide), flag("python")));
+        }
+        if (op == "stack_list") {
+            if (!o) return json::object{{"error", "no such output: " + text("output")}};
+            json::array a;
+            for (const auto& [label, data] : ex::stack_entries(*o, roots)) a.push_back(json::array{label, data});
+            return json::object{{"stacks", a}};
+        }
+        const std::string data = text("data");
+        if (op == "stack_plane")
+            return plane_out(ex::stack_plane(data, integer("k", 0), text("field"), text("component"),
+                                             int(integer("axis", ex::stack_axis_of(data))),
+                                             integer("max_side", ex::kHiresMaxSide), flag("python")));
+        if (op == "stack_range") {
+            const json::value* c = r.if_contains("clip");
+            const auto v = ex::stack_range(data, text("field"), text("component"), flag("log"),
+                                           c ? num_in(*c) : 1.0, flag("symmetric"));
+            return json::object{{"range", v ? json::value(json::array{v->first, v->second}) : json::value(nullptr)}};
+        }
+        if (op == "stack_pos") {
+            const int a = int(integer("axis", ex::stack_axis_of(data)));
+            const int64_t k = integer("k", 0);
+            json::object out{{"axis_of", ex::stack_axis_of(data)}, {"cells", ex::stack_cells(data, a)},
+                             {"position", ex::stack_position(data, k, a)}, {"fraction", ex::stack_fraction(data, k, a)}};
+            if (const json::value* p = r.if_contains("pos")) out["index_at"] = ex::stack_index_at(data, num_in(*p), a);
+            if (o) {
+                out["grid_index"] = ex::stack_grid_index(*o, data, k, a);
+                out["stack_index"] = ex::stack_index_for(*o, data, integer("index", 0), a);
+            }
+            return out;
+        }
+    } catch (const std::exception& e) {
+        return json::object{{"error", e.what()}};
+    }
+    return json::object{{"error", "unknown op '" + op + "'"}};
+}
+
 int run_explore(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << kUsage << std::endl;
@@ -672,6 +1184,23 @@ int run_explore(int argc, char** argv) {
         std::cout << py_json_dumps(out) << std::endl;
         return 0;
     }
+    if (what == "tess") {
+        const std::string text{std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>()};
+        const json::value req = parse_json(text);
+        json::array out;
+        for (const auto& r : req.as_array()) out.push_back(tess_one(r.as_object()));
+        std::cout << py_json_dumps(out) << std::endl;
+        return 0;
+    }
+    if (what == "view3d") return view3d_tool();
+    if (what == "nested") {
+        const std::string text{std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>()};
+        const json::value req = parse_json(text);
+        json::array out;
+        for (const auto& r : req.as_array()) out.push_back(nested_one(r.as_object()));
+        std::cout << py_json_dumps(out) << std::endl;
+        return 0;
+    }
     if (what == "voids") {
         const std::string text{std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>()};
         const json::value req = parse_json(text);
@@ -680,7 +1209,8 @@ int run_explore(int argc, char** argv) {
         std::cout << py_json_dumps(out) << std::endl;
         return 0;
     }
-    if (what != "outputs" && what != "slice" && what != "flow") {
+    if (what != "outputs" && what != "slice" && what != "flow" && what != "zoom" && what != "server" &&
+        what != "hires" && what != "volume") {
         std::cerr << kUsage << std::endl;
         return 2;
     }
@@ -701,6 +1231,28 @@ int run_explore(int argc, char** argv) {
         const std::string text{std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>()};
         const json::value req = parse_json(text);
         for (const auto& r : req.as_array()) out.push_back(flow_one(outs, r.as_object()));
+        std::cout << py_json_dumps(out) << std::endl;
+        return 0;
+    }
+    if (what == "server") {
+        const std::string text{std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>()};
+        const json::value req = parse_json(text);
+        for (const auto& r : req.as_array()) out.push_back(server_one(outs, r.as_object()));
+        std::cout << py_json_dumps(out) << std::endl;
+        return 0;
+    }
+    if (what == "volume") return volume_tool(outs);
+    if (what == "hires") {
+        const std::string text{std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>()};
+        const json::value req = parse_json(text);
+        for (const auto& r : req.as_array()) out.push_back(hires_one(outs, r.as_object()));
+        std::cout << py_json_dumps(out) << std::endl;
+        return 0;
+    }
+    if (what == "zoom") {
+        const std::string text{std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>()};
+        const json::value req = parse_json(text);
+        for (const auto& r : req.as_array()) out.push_back(zoom_one(outs, r.as_object()));
         std::cout << py_json_dumps(out) << std::endl;
         return 0;
     }

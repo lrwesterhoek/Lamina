@@ -1,4 +1,4 @@
-"""lamina job data (src/analysis/jobs_data.cc) against the launcher's Python (python/gui/runspec_data.py), which the Qt
+"""lamina job data (src/analysis/jobs_data.cc) against the launcher's Python (tests/reference/gui/runspec_data.py), which the Qt
 app replaces: the same Data job (downloads and merges) worked out from the same saved settings over the same disk.
   * random: a few hundred random Data jobs over a temp data root whose snapshots, group catalogues, merger trees and
     initial conditions are raw chunks, merged, half merged (a stopped merge's '.partial') or missing, with and
@@ -14,13 +14,13 @@ from pathlib import Path
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_djob_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_djob_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 HOME = TMP / "home"
 HOME.mkdir()
 os.environ["HOME"] = str(HOME)            # the API key file (~/.tng_api_key) both sides look for
 os.environ.pop("TNG_API_KEY", None)
-os.environ.pop("DTFE_DATA_ROOT", None)
+os.environ.pop("LAMINA_DATA_ROOT", None)
 
 import runspec as rs  # noqa: E402
 import runspec_data as rd  # noqa: E402

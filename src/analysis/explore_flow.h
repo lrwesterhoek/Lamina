@@ -1,4 +1,4 @@
-// Explore's flow lines (python/gui/flow.py, reviewed): where the matter on a slice streams, at one snapshot
+// Explore's flow lines (tests/reference/gui/flow.py, reviewed): where the matter on a slice streams, at one snapshot
 // (evenly spaced streamlines) and across the redshifts of one simulation (path lines, streaklines), from the outputs'
 // velocity grids averaged to a flow grid of at most 256 cells a side -- by mass where a density grid is beside them
 // (flow.py averaged by volume). Path lines start at seeds placed by mass (or flow.py's even lattice); every line
@@ -22,10 +22,11 @@ struct Settings {
     int64_t flow_n = 256;                 // FLOW_N: the flow grid's cells a side at most
     int64_t slab_bytes = 256 << 20;       // SLAB_BYTES: a full grid is averaged this many bytes of x-layers at a time
     int64_t cache_min_bytes = 512 << 20;  // CACHE_MIN_BYTES: a flow grid averaged from a grid this big is kept on disk
-    std::string cache_dir;                // CACHE_DIR: '' = the user cache (~/Library/Caches/DTFE/flow, as Python)
+    std::string cache_dir;                // '' = lamina's cache: cache_root()/flow (util.h)
     // The flow grid's velocity over a block: the matter's, sum(rho v) / sum(rho) (true), or the plain volume mean
     // (false: flow.py's rule; its cached grids are then shared)
     bool mass_weighted = true;
+    int64_t particle_chunk = 4'000'000;   // particle paths: the particles read at a time
 };
 Settings& settings();
 
@@ -153,9 +154,24 @@ private:
     unsigned __int128 state_ = 0, inc_ = 0;
 };
 
+// ---- the particles' own paths: the snapshot files' dark-matter particles (PartType1) that sit on the slice at the
+// snapshot shown, found again by their IDs in every snapshot between (each one's combined_NNN.hdf5), the curve between
+// two snapshots the cubic in a through both positions with the velocities' dx/da = v / (a^2 H) as its slopes. The
+// particles: count^2 of those within half_width of the slice over the window (by mass, as matter is; the same ones
+// every time: the smallest of a hash of their IDs). Missing snapshot files in between are passed over; both ends
+// must have one. Paths earliest first, as path_lines.
+struct ParticleSnap {
+    std::string file;
+    double a = 1;
+};
+std::string particles_why(const OutputSet& o);   // '' when its snapshot file holds PartType1 coordinates and IDs
+Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& snaps, const Cosmology& c, int axis,
+                     std::array<int, 2> rest, double position, double half_width, std::array<double, 2> lo,
+                     std::array<double, 2> hi, int count, Progress* prog = nullptr, int64_t chunk = 0);
+
 // ---- a request
 struct Request {
-    std::string mode;                     // stream | path | streak
+    std::string mode;                     // stream | path | streak | particles
     std::shared_ptr<const OutputSet> output, other;
     Outputs chain;
     int axis = 2;
@@ -164,6 +180,7 @@ struct Request {
     Pt lo{}, hi{};
     int count = 12;
     std::string seeding = "mass";         // path lines' seeds: mass | area (flow.py's even lattice)
+    double half_width = 0;                // particle paths: the slab's half width in Mpc (0: half a grid cell)
     Progress* progress = nullptr;
 };
 struct Result {

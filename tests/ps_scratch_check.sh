@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # --scratch-dir (out-of-core mmap accumulators, src/scratch_alloc.cc): outputs must be bit-identical to an in-RAM run.
-# DTFE_SCRATCH_MIN_GB is set tiny so small grids use the route. Portable to Linux; B (GPU) SKIPs on a CPU build.
+# LAMINA_SCRATCH_MIN_GB is set tiny so small grids use the route. Portable to Linux; B (GPU) SKIPs on a CPU build.
 #   C no leftover files in the scratch folder   D an iCloud path and a missing folder are rejected   S staged-merge spill
 # Usage: tests/ps_scratch_check.sh [--no-build]
 
@@ -13,7 +13,7 @@ cd "${ROOT}"
 
 N="${N:-64}"; BOX="${BOX:-100.0}"
 BIN="./PS-DTFE"
-TMP="${DTFE_TEST_TMP:-${TMPDIR:-/tmp}/dtfe-tests}"; mkdir -p "${TMP}"
+TMP="${LAMINA_TEST_TMP:-${TMPDIR:-/tmp}/dtfe-tests}"; mkdir -p "${TMP}"
 SNAP="${TMP}/scr_input_pancake.hdf5"
 # a LOCAL temp folder on either system (not /private/tmp: macOS only). TMPDIR on a Mac is
 # /var/folders/..., local and never under iCloud, which the binary would refuse (section D)
@@ -59,13 +59,13 @@ compare_outputs() {  # $1 = ref root, $2 = scratch root, $3 = label
 echo ">> A: bit-identity, partitioned (mc=1) + unpartitioned"
 "${BIN}" "${SNAP}" "${TMP}/scr_p_ref" "${BASEARGS[@]}" --partition 2 2 2 --max-concurrent 1 \
     > "${TMP}/scr_p_ref.log" 2>&1
-DTFE_SCRATCH_MIN_GB=0.0001 "${BIN}" "${SNAP}" "${TMP}/scr_p_mm" "${BASEARGS[@]}" \
+LAMINA_SCRATCH_MIN_GB=0.0001 "${BIN}" "${SNAP}" "${TMP}/scr_p_mm" "${BASEARGS[@]}" \
     --partition 2 2 2 --max-concurrent 1 --scratch-dir "${SC}" > "${TMP}/scr_p_mm.log" 2>&1 \
     && check_ok "A scratch partitioned run exits 0" 1 || check_ok "A scratch partitioned run exits 0" 0
 compare_outputs "${TMP}/scr_p_ref" "${TMP}/scr_p_mm" "A partitioned"
 
 "${BIN}" "${SNAP}" "${TMP}/scr_u_ref" "${BASEARGS[@]}" > "${TMP}/scr_u_ref.log" 2>&1
-DTFE_SCRATCH_MIN_GB=0.0001 "${BIN}" "${SNAP}" "${TMP}/scr_u_mm" "${BASEARGS[@]}" \
+LAMINA_SCRATCH_MIN_GB=0.0001 "${BIN}" "${SNAP}" "${TMP}/scr_u_mm" "${BASEARGS[@]}" \
     --scratch-dir "${SC}" > "${TMP}/scr_u_mm.log" 2>&1
 compare_outputs "${TMP}/scr_u_ref" "${TMP}/scr_u_mm" "A unpartitioned"
 if grep -q "SCRATCH:" "${TMP}/scr_p_mm.log"; then check_ok "A arming banner printed" 1; else check_ok "A arming banner printed" 0; fi
@@ -86,7 +86,7 @@ if [ "${GPU_BUILT}" -eq 1 ]; then
     echo ">> B: GPU deposit path (exact fixed-point sums: bit-identity)"
     "${BIN}" "${SNAP}" "${TMP}/scr_g_ref" "${BASEARGS[@]}" --gpu --partition 2 2 2 \
         --max-concurrent 1 > "${TMP}/scr_g_ref.log" 2>&1
-    DTFE_SCRATCH_MIN_GB=0.0001 "${BIN}" "${SNAP}" "${TMP}/scr_g_mm" "${BASEARGS[@]}" --gpu \
+    LAMINA_SCRATCH_MIN_GB=0.0001 "${BIN}" "${SNAP}" "${TMP}/scr_g_mm" "${BASEARGS[@]}" --gpu \
         --partition 2 2 2 --max-concurrent 1 --scratch-dir "${SC}" > "${TMP}/scr_g_mm.log" 2>&1
     # a CPU fallback in one run of the pair (GPU contention) breaks the identity for another reason: say so
     if grep -q "using the CPU deposit\|deposit unavailable\|ran on the CPU instead" "${TMP}/scr_g_ref.log" "${TMP}/scr_g_mm.log"; then
@@ -100,9 +100,9 @@ else
 fi
 
 # ---------- (S) the staged ordered merge's spill into the scratch folder ----------
-# four partitions in flight, partition 0 held back, parked ones SPILLED (DTFE_MERGE_SPILL=1); byte-identical to A's mc=1 run
+# four partitions in flight, partition 0 held back, parked ones SPILLED (LAMINA_MERGE_SPILL=1); byte-identical to A's mc=1 run
 echo ">> S: the ordered merge's spill to the scratch folder (4 in flight, mmap'ed sub-grids)"
-DTFE_MERGE_SPILL=1 DTFE_TEST_DELAY_PARTITION=0:2 DTFE_SCRATCH_MIN_GB=0.0001 OMP_NUM_THREADS=4 "${BIN}" "${SNAP}" \
+LAMINA_MERGE_SPILL=1 LAMINA_TEST_DELAY_PARTITION=0:2 LAMINA_SCRATCH_MIN_GB=0.0001 OMP_NUM_THREADS=4 "${BIN}" "${SNAP}" \
     "${TMP}/scr_s_mm" "${BASEARGS[@]}" --partition 2 2 2 --max-concurrent 4 --scratch-dir "${SC}" \
     > "${TMP}/scr_s_mm.log" 2>&1 && check_ok "S spilling scratch run exits 0" 1 || check_ok "S spilling scratch run exits 0" 0
 NSP="$(sed -n 's/.*ordered merge: .* \([0-9]*\) spilled to disk.*/\1/p' "${TMP}/scr_s_mm.log")"

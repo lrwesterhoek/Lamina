@@ -1,4 +1,5 @@
-# Three jobs: build-and-test (Linux CPU build of all three binary pairs: single, DOUBLE=1, DIM=2, and the battery
+# Three jobs: build-and-test (Linux CPU build of all three binary pairs: single, DOUBLE=1, DIM=2, lamina and the
+# Qt app lamina-app, and the battery
 # of tests/ci_suite.sh, the same list the Dockerfile runs), old-python (every .py parses under Python 3.10, the oldest
 # pyproject supports) and compile-variants (no TBB, no libdeflate, 'make library' and the demo/examples program).
 # The Metal GPU path is macOS-only and validated locally. The C++ jobs share compiler output through ccache
@@ -30,12 +31,15 @@ jobs:
 
       - name: Install dependencies
         run: |
+          # the runner image's Microsoft package source answers 403 at times and fails apt-get update; nothing here needs it
+          sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential libgsl-dev libcgal-dev libtbb-dev \
             libboost-dev libboost-thread-dev libboost-filesystem-dev libboost-program-options-dev \
             libmpfr-dev libhdf5-dev libgmp-dev libfftw3-dev libdeflate-dev \
-            python3 python3-numpy python3-h5py python3-scipy python3-matplotlib ccache
+            python3 python3-numpy python3-h5py python3-scipy python3-matplotlib ccache \
+            qt6-base-dev libgl-dev libxkbcommon0 libfontconfig1 libdbus-1-3 libegl1
           echo "/usr/lib/ccache" >> "$GITHUB_PATH"
           echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"   # what the cache step saves (~ is not expanded in env:)
 
@@ -54,20 +58,8 @@ jobs:
       - name: Test battery (single precision)
         run: tests/ci_suite.sh core
 
-      # The GUI (python/gui): a job-spec test and an end-to-end test that drives the real window offscreen (the Data
-      # tab through a fake wget). Needs PySide6 (in a venv: Ubuntu's python refuses pip), Qt's offscreen libraries
-      # and matplotlib + scipy. DTFE_GUI_TEST_REQUIRED=1 (set by ci_suite.sh) turns a missing PySide6 into a failure.
-      - name: GUI job specifications + end-to-end (PySide6, offscreen)
-        run: |
-          sudo apt-get install -y --no-install-recommends \
-            python3-venv python3-matplotlib python3-scipy \
-            libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3 libglib2.0-0t64
-          python3 -m venv --system-site-packages "$RUNNER_TEMP/gui-venv"
-          "$RUNNER_TEMP/gui-venv/bin/pip" install --quiet PySide6
-          DTFE_GUI_PYTHON="$RUNNER_TEMP/gui-venv/bin/python" tests/ci_suite.sh gui
-
       # the double pair against the single pair, then the program-running suites against the double pair
-      # (DTFE_TEST_PRECISION=double; tests/precision.sh), except those that read no precision
+      # (LAMINA_TEST_PRECISION=double; tests/precision.sh), except those that read no precision
       - name: Test battery (double precision)
         run: tests/ci_suite.sh double
 
@@ -105,6 +97,8 @@ jobs:
       # deliberately WITHOUT libtbb-dev and libdeflate-dev: the build must not need them
       - name: Install dependencies (no TBB, no libdeflate)
         run: |
+          # the runner image's Microsoft package source answers 403 at times and fails apt-get update; nothing here needs it
+          sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential libgsl-dev libcgal-dev \

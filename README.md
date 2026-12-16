@@ -16,7 +16,7 @@ at any set of points. It has two estimators, both built on Delaunay tessellation
 
 Around the two programs: exact cell averages, the T-web and V-web, zoom regions and point evaluation, GPU deposits
 (Metal, Apple Silicon), an automatic split of large boxes to fit the memory, resumable runs, a tessellation cache,
-batch drivers for IllustrisTNG snapshots, the Python package `dtfelib` and a graphical launcher.
+batch drivers for IllustrisTNG snapshots, the Python package `dtfelib` and a desktop app.
 
 The programs read any Gadget (binary or HDF5) or text particle file. The batch drivers, the figure scripts in
 `python/plot/` and the void analysis (voids from the density minima, their profiles, size function and fate) are
@@ -30,7 +30,7 @@ written for the IllustrisTNG dark-matter runs, the worked example throughout; se
 
 You need macOS or Linux, a C++20 compiler with OpenMP, and GSL, Boost, CGAL, MPFR, GMP, HDF5 and FFTW. One script
 installs what is missing, builds both programs (with the GPU path on Apple Silicon) and `./lamina` (voids, slice
-stacks and the other analysis tools), and sets up `dtfelib` and the launcher:
+stacks and the other analysis tools) and the app `./lamina-app`, and sets up `dtfelib`:
 
 ```bash
 ./scripts/install.sh
@@ -77,13 +77,13 @@ python3 tests/generate_ps_test_data.py --out waves.hdf5 --crossed-waves
 
 `./PS-DTFE -h` lists the common options and `--full-help` all of them.
 
-## The launcher
+## The app
 
 ```bash
-scripts/gui.sh
+scripts/gui.sh                    # or Lamina in Applications, after scripts/install_gui_app.sh
 ```
 
-The launcher downloads and merges IllustrisTNG data, runs either program on a TNG snapshot or any snapshot file,
+The app (`./lamina-app`, Qt 6) downloads and merges IllustrisTNG data, runs either program on a TNG snapshot or any snapshot file,
 and shows the grids as maps and in 3D. Each run shows the commands it stands for and can export them as a bash
 script or a SLURM job. Its first start asks for the data folder and offers a demo run.
 
@@ -96,7 +96,7 @@ script or a SLURM job. Its first start asks for the data folder and offers a dem
 | [docs/output-files.md](docs/output-files.md) | Every output file and its format |
 | [docs/environment.md](docs/environment.md) | The programs' environment variables |
 | [docs/tng.md](docs/tng.md) | IllustrisTNG: download, batch drivers, pipeline, slice stacks |
-| [docs/launcher.md](docs/launcher.md) | The launcher, Explore, `dtfelib` and the analysis scripts |
+| [docs/launcher.md](docs/launcher.md) | The app, Explore, `dtfelib` and the analysis scripts |
 | [docs/developing.md](docs/developing.md) | Tests, conventions and developer switches |
 
 ## Tests

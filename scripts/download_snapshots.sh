@@ -17,8 +17,8 @@
 # Usage:
 #   ./download_snapshots.sh [-k API_KEY] [-c|-t|-i] [-d SIM_DIR] [-s SIMULATION] [snapshot ...]
 # Long forms: --api-key, --groupcats, --trees, --ics, --sim-dir, --sim (the names 'lamina merge' and the drivers use).
-# DTFE_DATA_ROOT, the folder that holds the simulations, is required unless -d names the simulation's folder, and so
-# is the simulation (-s or DTFE_SIM); the files land in the simulation's folder under it (config.sh sim_dir) or in -d.
+# LAMINA_DATA_ROOT, the folder that holds the simulations, is required unless -d names the simulation's folder, and so
+# is the simulation (-s or LAMINA_SIM); the files land in the simulation's folder under it (config.sh sim_dir) or in -d.
 #
 # Examples:
 #   ./download_snapshots.sh -c -s TNG50-3-Dark            # groupcats for the default ladder

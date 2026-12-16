@@ -17,7 +17,7 @@ import numpy as np
 from _harness import FAIL, PASS, REPO, SKIP, Skip, check, data_root, setup
 
 _FIGS_TMP = setup("profiles_figs_", paths=("python",))
-os.environ.setdefault("DTFE_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
+os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
 
 
 # ---------------------------------------------------------------- synthetic: the pieces
@@ -294,14 +294,14 @@ def t_help_text():
     """The launcher-facing help has no '--' outside flag names (the house rule for shown text)."""
     out = subprocess.run([sys.executable, str(REPO / "python" / "plot" / "plot_void_profile_evolution.py"), "--help"],
                          capture_output=True, text=True, timeout=120,
-                         env={**os.environ, "DTFE_FIGURES_ROOT": _FIGS_TMP})
+                         env={**os.environ, "LAMINA_FIGURES_ROOT": _FIGS_TMP})
     assert out.returncode == 0, out.stderr[-400:]
     assert " -- " not in out.stdout and "--rv-range" in out.stdout and "--replot" in out.stdout, out.stdout[-400:]
 
 
 # ---------------------------------------------------------------- data-backed
 def t_tng100_z0():
-    """The script on TNG100-3-Dark z = 0 under DTFE_DATA_ROOT (into a temp folder): voids profiled, fits converged,
+    """The script on TNG100-3-Dark z = 0 under LAMINA_DATA_ROOT (into a temp folder): voids profiled, fits converged,
     the interior single-stream fractions between 0 and 1 with r < 0.5 R_v at least as single-stream as r < R_v."""
     from dtfelib import cli
     sim = "TNG100-3-Dark"
@@ -310,7 +310,7 @@ def t_tng100_z0():
         raise Skip(f"{snapdir} not on disk")
     tmp = Path(tempfile.mkdtemp(prefix="profiles_tng_"))
     try:
-        env = {**os.environ, "DTFE_SIM": sim, "DTFE_FIGURES_ROOT": str(tmp), "MPLBACKEND": "Agg"}
+        env = {**os.environ, "LAMINA_SIM": sim, "LAMINA_FIGURES_ROOT": str(tmp), "MPLBACKEND": "Agg"}
         out = subprocess.run([sys.executable, str(REPO / "python" / "plot" / "plot_void_profile_evolution.py"),
                               "--sim", sim, "--snaps", "99", "--out", str(tmp / "o"), "--n-boot", "50"],
                              capture_output=True, text=True, timeout=1200, env=env)
@@ -337,7 +337,7 @@ def main():
     check("plot_void_profile_evolution.py on two synthetic snapshots: files, per-snapshot caches, single-stream box and interior fractions exact, strict JSON, --replot without grids gives the same tables, the _deep tag", t_script_synthetic)
     check("plot_void_profile_evolution.py --help: no ' -- ' in the shown text", t_help_text)
     print("data-backed:")
-    check("TNG100-3-Dark z = 0 (DTFE_DATA_ROOT): fits, interior single-stream fractions ordered", t_tng100_z0)
+    check("TNG100-3-Dark z = 0 (LAMINA_DATA_ROOT): fits, interior single-stream fractions ordered", t_tng100_z0)
     print("-" * 60)
     print(f"RESULT: {len(PASS)} passed, {len(FAIL)} failed")
     if SKIP:

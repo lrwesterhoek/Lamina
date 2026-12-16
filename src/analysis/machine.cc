@@ -16,6 +16,7 @@
 #include <sstream>
 
 #include "util.h"
+#include "../env_knobs.h"
 
 namespace lamina::machine {
 
@@ -139,9 +140,10 @@ std::vector<std::string> path_parts(const std::string& p) {
     return out;
 }
 
-std::mutex g_cache_mutex;
+// (never destroyed: the app polls on detached threads that may still use them at exit)
+std::mutex& g_cache_mutex = *new std::mutex;
 double g_cache_time = -1e9;
-Processes g_cache;
+Processes& g_cache = *new Processes;
 
 double monotonic_s() {
     return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -473,7 +475,7 @@ json::object Memory::to_json() const {
 
 Memory memory_status() {
     Memory out;
-    if (const char* e = std::getenv("DTFE_FREE_GB"); e && *e)
+    if (const char* e = ::Env::value("LAMINA_FREE_GB"); e && *e)
         out.free_gb = runlog::py_float(json::value(e));
 #ifdef __APPLE__
     {

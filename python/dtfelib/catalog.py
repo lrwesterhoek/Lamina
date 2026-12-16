@@ -52,11 +52,11 @@ def frame_of(products) -> tuple[float, float, int, str]:
 
 def assert_frame(cat, cell_mpc: float) -> None:
     """Refuse a catalogue dict whose own frame (pipeline.catalog_cell_mpc: its 'cell_mpc', else recovered
-    from positions / cell indices) is not 'cell_mpc': built under another DTFE_SIM. SnapshotProducts.voids
+    from positions / cell indices) is not 'cell_mpc': built under another LAMINA_SIM. SnapshotProducts.voids
     rebuilds such a cache itself; this guards a dict handed in from elsewhere."""
     if not pipeline.catalog_frame_ok(cat, cell_mpc):
         raise ValueError(f"the catalogue's frame is {pipeline.catalog_cell_mpc(cat):.5g} Mpc per cell, the snapshot's "
-                         f"{cell_mpc:.5g}: built under another DTFE_SIM; load it through SnapshotProducts.voids(), "
+                         f"{cell_mpc:.5g}: built under another LAMINA_SIM; load it through SnapshotProducts.voids(), "
                          f"which re-derives its fits in this frame")
 
 

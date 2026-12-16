@@ -65,7 +65,7 @@ struct PSLayoutCtx
     int &nDepThreads;
     bool &slabMode;
     bool &dynamicTeam;   // blocks claimed from one counter (PSBlockClaim); nDepThreads is then the team's most threads
-    bool &teamGrows;     // ... and the team follows the free cores (else pinned by DTFE_DEPOSIT_THREADS)
+    bool &teamGrows;     // ... and the team follows the free cores (else pinned by LAMINA_DEPOSIT_THREADS)
     int &nSlabs;
     std::vector<long> &slabXLo, &slabXHi;
     std::vector< std::vector<uint32_t> > &slabTetLists;
@@ -77,7 +77,7 @@ struct PSLayoutCtx
 // each claimed whole from one shared counter by whichever thread is free, the team grown by its first thread whenever the core
 // pool (CorePool) has a free core. Only where every accumulator is shared and order-free (integer fixed-point words, counts,
 // flags, masks; relaxed atomics, no private copies): the sums do not depend on which thread deposits which block, so the grids
-// are those of DTFE_DEPOSIT_THREADS=1 byte for byte. The block index holds each block's first cell; one walk builds it.
+// are those of LAMINA_DEPOSIT_THREADS=1 byte for byte. The block index holds each block's first cell; one walk builds it.
 template <class CellIt>
 struct PSBlockClaim
 {
@@ -123,7 +123,7 @@ struct PSKeptList
     bool valid = false;         // built
     std::vector<Cell_handle> cells;
     size_t nDegenerate = 0;     // cells the filter dropped as non-invertible past the cull (the loop's own count)
-    double walkSec = 0.;        // the walk's wall time (DTFE_CPU_PROFILE)
+    double walkSec = 0.;        // the walk's wall time (LAMINA_CPU_PROFILE)
     // the loop's early-cull constants (psEarlyWindowOut)
     Real boxL[2*NO_DIM], dxL[NO_DIM];
     size_t nGridL[NO_DIM], subOriginL[NO_DIM], subDimsL[NO_DIM];

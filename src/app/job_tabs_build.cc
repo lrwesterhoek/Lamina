@@ -1,4 +1,4 @@
-// The job tabs' widgets (job_tabs.h): the data panel and the five tabs, as python/gui/app_tabs.py builds them.
+// The job tabs' widgets (job_tabs.h): the data panel and the five tabs, as tests/reference/gui/app_tabs.py builds them.
 #include <QAbstractItemView>
 #include <QButtonGroup>
 #include <QCheckBox>
@@ -293,7 +293,7 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
         auto* start_over = new QCheckBox("Start over: do not resume a killed run's checkpoint");
         set_tip(start_over,
                 "Ticked, the run starts from the beginning and replaces the checkpoint of a killed run\n"
-                "(DTFE_RESUME=0, both run scripts).",
+                "(LAMINA_RESUME=0, both run scripts).",
                 "A partitioned run that was killed keeps a checkpoint of its finished partitions, and the next run of "
                 "the same job continues from it. Starting over is needed when the settings changed since, as the "
                 "program then refuses to resume.");
@@ -856,7 +856,7 @@ QWidget* JobTabs::figure_page(const jobs::FigureSet& fs) {
     f->setContentsMargins(kGroupMargin, kGroupMargin, kGroupMargin, kGroupMargin);
     auto* about = new QLabel(qs(fs.about));
     about->setWordWrap(true);
-    about->setToolTip(qs("python/" + fs.script + ", " + tx::per_text(fs.per) + "\n→  " +
+    about->setToolTip(qs((jobs::is_lamina(fs) ? "" : "python/") + fs.script + ", " + tx::per_text(fs.per) + "\n→  " +
                          jobs::detail::join(jobs::figures_root(), fs.output)));
     f->addRow(about);
     std::vector<std::pair<std::string, QHBoxLayout*>> rows;

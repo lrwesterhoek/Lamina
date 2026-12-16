@@ -10,23 +10,23 @@ import tempfile
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PROJECT_DIR = os.path.dirname(SCRIPT_DIR)
-# DTFE_TEST_PRECISION=double runs the suite against ./DTFE-double (tests/precision.sh): its binary grid
+# LAMINA_TEST_PRECISION=double runs the suite against ./DTFE-double (tests/precision.sh): its binary grid
 # outputs are float64; the text outputs most tests read are precision-free
-PRECISION = os.environ.get("DTFE_TEST_PRECISION", "single")
+PRECISION = os.environ.get("LAMINA_TEST_PRECISION", "single")
 DTFE_BIN = os.path.join(PROJECT_DIR, "DTFE-double" if PRECISION == "double" else "DTFE")
 # The run mode and the device, as tests/lib.sh pins them for the shell suites: these tests were written for the
 # program's earlier defaults (performance, and the CPU unless '--gpu'). Started by hand, the suite sets them here; a
 # value the caller set (tests/ci_suite.sh exports lib.sh's) is kept.
-os.environ.setdefault("DTFE_RUN_MODE", "performance")
-os.environ.setdefault("DTFE_GPU", "0")
-# DTFE_TEST_REFERENCE_DIR: where the regression reference lives (default tests/reference, which CI uses too:
+os.environ.setdefault("LAMINA_RUN_MODE", "performance")
+os.environ.setdefault("LAMINA_GPU", "0")
+# LAMINA_TEST_REFERENCE_DIR: where the regression reference lives (default tests/reference, which CI uses too:
 # see test_regression). A folder without one gets a reference written from the run, and the
 # regression is then a SKIP, never a pass: it compared nothing (tests/run_tests_check.sh R3)
-REFERENCE_DIR = os.environ.get("DTFE_TEST_REFERENCE_DIR") or os.path.join(SCRIPT_DIR, "reference")
-# DTFE_TEST_REQUIRED=1 (ci_suite.sh's double stage, after building the pair): a missing binary or
+REFERENCE_DIR = os.environ.get("LAMINA_TEST_REFERENCE_DIR") or os.path.join(SCRIPT_DIR, "reference")
+# LAMINA_TEST_REQUIRED=1 (ci_suite.sh's double stage, after building the pair): a missing binary or
 # feature is a FAILURE, as with tests/lib.sh's skip_or_fail -- a green stage that ran no
 # assertion is worth nothing
-REQUIRED = os.environ.get("DTFE_TEST_REQUIRED") == "1"
+REQUIRED = os.environ.get("LAMINA_TEST_REQUIRED") == "1"
 
 VERBOSE = False
 PASSED = 0
@@ -109,11 +109,11 @@ def report(name, success, msg=""):
 
 def skip(name, msg, required=True):
     """A test that did not run: counted and said (not just dropped out of the count,
-    or printed CREATED). required: a missing binary or feature, which DTFE_TEST_REQUIRED=1 makes a
+    or printed CREATED). required: a missing binary or feature, which LAMINA_TEST_REQUIRED=1 makes a
     failure; False for what no build provides (the regression's reference in a fresh folder)."""
     global SKIPPED
     if required and REQUIRED:
-        report(name, False, f"DTFE_TEST_REQUIRED=1, but {msg}")
+        report(name, False, f"LAMINA_TEST_REQUIRED=1, but {msg}")
         return
     SKIPPED += 1
     print(f"  SKIP  {name} -- {msg}")
@@ -606,8 +606,8 @@ def test_regression(tmpdir, update_ref=False):
             print(f"  UPDATED  {name} (reference file written)")
         else:
             # a reference made from the run under test compares nothing: a SKIP, not a silent drop from the
-            # count. Never a failure under DTFE_TEST_REQUIRED=1: no build can supply the reference. (CI and
-            # Docker compare with the stored one; this is a fresh DTFE_TEST_REFERENCE_DIR.)
+            # count. Never a failure under LAMINA_TEST_REQUIRED=1: no build can supply the reference. (CI and
+            # Docker compare with the stored one; this is a fresh LAMINA_TEST_REFERENCE_DIR.)
             skip(name, f"no reference in {REFERENCE_DIR}: one was written from this run, nothing compared",
                  required=False)
         return
@@ -1005,7 +1005,7 @@ def main():
     VERBOSE = args.verbose
 
     if not os.path.isfile(DTFE_BIN) and PRECISION == "double":
-        # a skip, unless the stage built the pair and requires it (DTFE_TEST_REQUIRED=1)
+        # a skip, unless the stage built the pair and requires it (LAMINA_TEST_REQUIRED=1)
         print(("FAIL (required): " if REQUIRED else "SKIP: ")
               + f"{DTFE_BIN} is not built (make DTFE PS-DTFE DOUBLE=1 builds the double pair)")
         sys.exit(1 if REQUIRED else 0)

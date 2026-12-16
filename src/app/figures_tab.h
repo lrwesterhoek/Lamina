@@ -1,5 +1,5 @@
 // The Figures tab: the figures under the figures root that the last run wrote, or all of them, with a preview. The Qt
-// port of python/gui/app_widgets.py's FigureBrowser.
+// port of tests/reference/gui/app_widgets.py's FigureBrowser.
 #pragma once
 #include <functional>
 #include <optional>

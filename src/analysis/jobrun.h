@@ -2,7 +2,7 @@
 // into the run panel's texts (status, snapshot count, progress bar, ETA, clock), the log (progress fragments taken
 // out), the run log beside the outputs ('<log>.partial', put in place when the step ends: the run-log contract) and
 // the finish (what failed, the failure banner's diagnoses). The Qt app starts the processes and shows the texts;
-// python/gui/app_run.py (RunMixin) does the same until the app replaces it, and tests/py_lamina_jobrun_test.py holds
+// tests/reference/gui/app_run.py (RunMixin) does the same until the app replaces it, and tests/py_lamina_jobrun_test.py holds
 // the two to the same log and texts.
 #pragma once
 #include <cstdint>

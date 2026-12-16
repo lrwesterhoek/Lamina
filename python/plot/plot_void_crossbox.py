@@ -52,7 +52,7 @@ def grf_shapes(delta_min, z, sigma_mpc):
 
 def sigma_tag(sigma_mpc: float) -> str:
     """'s2.1625Mpc': the sigma in file names, six significant digits as pipeline.smoothing_tag (whose footprint part
-    differs per box: it is in each box's .npz instead). A non-default void gate (DTFE_VOID_GATE, inherited by the per-box
+    differs per box: it is in each box's .npz instead). A non-default void gate (LAMINA_VOID_GATE, inherited by the per-box
     workers) adds '_gatenone', as pipeline.smoothing_tag does, so it never overwrites the gated products."""
     gate = str(getattr(config, "VOID_GATE", "ellipsoid") or "ellipsoid").strip().lower()
     return f"s{float(sigma_mpc):.6g}Mpc" + ("" if gate == "ellipsoid" else f"_gate{gate}")
@@ -63,7 +63,7 @@ def worker_path(out_dir: Path, sim: str, method: str, sigma_mpc: float) -> Path:
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# the worker: ONE box, in a process whose config frame is that box's (DTFE_SIM)
+# the worker: ONE box, in a process whose config frame is that box's (LAMINA_SIM)
 # ---------------------------------------------------------------------------------------------------------------
 
 def measure(sim, method="ps", prefix=None, data_root=None, zs=DEFAULT_Z, rv_range_sigma=DEFAULT_RV_RANGE,
@@ -191,8 +191,8 @@ def worker_main(argv):
     p.add_argument("--n-boot", type=int, default=200)
     a = p.parse_args(argv)
     from dtfelib import pipeline
-    if os.environ.get("DTFE_SIM", a.sim) != a.sim:
-        raise SystemExit(f"the worker for {a.sim} runs under DTFE_SIM={os.environ['DTFE_SIM']}: config's frame is not its")
+    if os.environ.get("LAMINA_SIM", a.sim) != a.sim:
+        raise SystemExit(f"the worker for {a.sim} runs under LAMINA_SIM={os.environ['LAMINA_SIM']}: config's frame is not its")
     pipeline.apply_smoothing_args(a, f"crossbox {a.sim}")
     res = measure(a.sim, a.method, a.prefix, a.data_root, a.z, a.rv_range, a.points, a.n_boot)
     a.worker.parent.mkdir(parents=True, exist_ok=True)
@@ -202,14 +202,14 @@ def worker_main(argv):
 
 
 def run_worker(sim, args, path) -> int:
-    """One box in its own process (DTFE_SIM=sim), its log passed through; the exit code."""
+    """One box in its own process (LAMINA_SIM=sim), its log passed through; the exit code."""
     cmd = [sys.executable, str(Path(__file__).resolve()), "--worker", str(path), "--sim", sim, "--estimator", args.method,
            "--smooth-mpc", repr(float(args.smooth_mpc)), "--redshifts", *[repr(float(z)) for z in args.z],
            "--rv-range", *[repr(float(r)) for r in args.rv_range], "--n-boot", str(args.n_boot)]
     for flag, val in (("--prefix", args.prefix), ("--data-root", args.data_root), ("--points", args.points)):
         if val is not None:
             cmd += [flag, str(val)]
-    env = dict(os.environ, DTFE_SIM=sim)
+    env = dict(os.environ, LAMINA_SIM=sim)
     env.pop(SMOOTH_MPC_ENV, None)                 # the sigma is --smooth-mpc's, whatever the shell exports
     print(f"\n=== {sim}")
     return subprocess.call(cmd, env=env)
@@ -415,7 +415,7 @@ def main(argv=None):
     add_estimator_arg(p, choices=("ps", "dtfe"), default="ps", help="the field estimator (default ps)")
     p.add_argument("--prefix", default=None, help="a grid set's output prefix (default the method's)")
     p.add_argument("--data-root", type=Path, default=None,
-                   help="the folder that holds the simulations (default: DTFE_DATA_ROOT)")
+                   help="the folder that holds the simulations (default: LAMINA_DATA_ROOT)")
     p.add_argument("--smooth-mpc", type=float, default=DEFAULT_SIGMA_MPC, metavar="MPC",
                    help=f"the common smoothing length in Mpc (default {DEFAULT_SIGMA_MPC}: 10.0002 TNG100-3-Dark cells, "
                         "just above its production 10 cells = 2.16245 Mpc)")

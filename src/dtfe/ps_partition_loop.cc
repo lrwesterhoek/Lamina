@@ -37,10 +37,10 @@ struct PSMergeStaging
     double stagedBytes = 0., stagedPeakBytes = 0.;
     size_t stagedPeakCount = 0, stagedRamCount = 0;   // parked in RAM: at most / now
     int nStaged = 0, nWaitedTurn = 0;                  // parked (RAM or disk); waited for their turn instead
-    double stageCapBytes = -1.;                 // DTFE_MERGE_STAGE_GB: a fixed cap; < 0 = the free-memory rule
+    double stageCapBytes = -1.;                 // LAMINA_MERGE_STAGE_GB: a fixed cap; < 0 = the free-memory rule
     bool staging = false;
     bool gateGuards = false;                    // the memory gate guards every start (parkWhere)
-    int spillMode = 0;                          // DTFE_MERGE_SPILL: -1 off, 1 every parked partition, 0 the rule
+    int spillMode = 0;                          // LAMINA_MERGE_SPILL: -1 off, 1 every parked partition, 0 the rule
     std::string spillWhy;
     std::string spillDir;
     bool spillUsable = false;
@@ -62,19 +62,19 @@ struct PSMergeStaging
     PSMergeStaging(User_options const &o, int const psConcurrency) : options( o )
     {
         orderedMerge = o.psOrderedMerge;
-        if ( Env::isSet( "DTFE_MERGE_STAGE_GB" ) )
-            stageCapBytes = std::max( 0., Env::real( "DTFE_MERGE_STAGE_GB", 0. ) ) * 1.e9;
+        if ( Env::isSet( "LAMINA_MERGE_STAGE_GB" ) )
+            stageCapBytes = std::max( 0., Env::real( "LAMINA_MERGE_STAGE_GB", 0. ) ) * 1.e9;
         staging = orderedMerge and psConcurrency > 1 and stageCapBytes != 0.;
         // may a partition of 'bytes' be staged now? (under mergeMutex) The gate guards every start when it has an
         // estimate and the partitions are gated (the omp loop: not the speed split, unless asked for)
         gateGuards = psConcurrency > 1 and o.psPartitionBytes > 0.
                      and ( not o.psSpeedSplit or o.psOrderedMergeFlag );
-        // the spill (psPartitionedRun's comment): DTFE_MERGE_SPILL=0 off, =1 every parked partition, unset the rule
-        int const spillEnv = Env::tristate( "DTFE_MERGE_SPILL" );
+        // the spill (psPartitionedRun's comment): LAMINA_MERGE_SPILL=0 off, =1 every parked partition, unset the rule
+        int const spillEnv = Env::tristate( "LAMINA_MERGE_SPILL" );
         spillMode = spillEnv == 0 ? -1 : spillEnv == 1 ? 1 : 0;
         spillDir = PSMergeSpill::folder( o.scratchDir, spillWhy );
         spillUsable = staging and spillMode >= 0 and spillWhy.empty();
-        if ( spillMode < 0 ) spillWhy = "DTFE_MERGE_SPILL=0";
+        if ( spillMode < 0 ) spillWhy = "LAMINA_MERGE_SPILL=0";
     }
 
     // the bytes a partition's sub-grids hold (every accumulator, as the checkpoint counts them)
@@ -186,17 +186,17 @@ static void psReportMergeMode(PSLoopCtx &c)
                 << "(bit-reproducible sums); "
                 << ( staging ? ( stageCapBytes > 0. ? "one finished before its turn waits in memory, up to "
                                  + std::to_string( int( std::round( stageCapBytes / 1.e9 ) ) ) + " GB in all "
-                                 "(DTFE_MERGE_STAGE_GB), while its thread goes on"
+                                 "(LAMINA_MERGE_STAGE_GB), while its thread goes on"
                                  : gateGuards ? std::string( "one finished before its turn waits in memory and its "
                                  "thread goes on (the memory gate admits the next partition)" )
                                    + parkRoomText
                                  : std::string( "one finished before its turn waits in memory, while the free memory "
                                  "allows, and its thread goes on" ) )
-                             : std::string( "one finished before its turn waits for it (DTFE_MERGE_STAGE_GB=0)" ) )
+                             : std::string( "one finished before its turn waits for it (LAMINA_MERGE_STAGE_GB=0)" ) )
                 << ( not staging ? std::string()
                      : spillUsable ? std::string( spillMode > 0 ? "; every one with sub-grids is spilled to disk"
                                                                 : "; when the memory cannot hold it, spilled to disk" )
-                                     + " in '" + spillDir + "'" + ( spillMode > 0 ? " (DTFE_MERGE_SPILL=1)" : "" )
+                                     + " in '" + spillDir + "'" + ( spillMode > 0 ? " (LAMINA_MERGE_SPILL=1)" : "" )
                      : "; no spill to disk (" + spillWhy + ")" )
                 << ( state.options.psCompletionOrderMergeFlag ? "; --resume overrides --ps-merge completion-order" : "" )
                 << ".\n" << MESSAGE::Flush;
@@ -416,12 +416,12 @@ static void psRunPartitionLoop(PSLoopCtx &c, PartitionMemoryGate &memoryGate, Pr
     // prepared on a CPU thread while k deposits (runLookAhead, DTFE.cpp): same particles, same sequential insert, merge in index
     // order, so the outputs are byte-identical (tests/ps_runtime_check.sh). It holds one more partition's particles + tessellation:
     // the free memory is checked first (the auto-tuner counts it too), else the partition is prepared in turn. '--no-overlap' switches
-    // it off; DTFE_OVERLAP=1 forces it on a CPU deposit too (the byte-identity check without a GPU), DTFE_OVERLAP=0 switches it off.
+    // it off; LAMINA_OVERLAP=1 forces it on a CPU deposit too (the byte-identity check without a GPU), LAMINA_OVERLAP=0 switches it off.
     bool gpuDeposit = false;
 #if defined(PS_GPU) && NO_DIM==3
     gpuDeposit = state.options.psUseMetal;
 #endif
-    int const overlapEnv = Env::tristate( "DTFE_OVERLAP" );   // 1 forces the look-ahead, 0 bans it
+    int const overlapEnv = Env::tristate( "LAMINA_OVERLAP" );   // 1 forces the look-ahead, 0 bans it
     bool const overlapForced = overlapEnv == 1;
     bool const overlapBanned = overlapEnv == 0;
     bool overlap = psConcurrency == 1 and toProcess > 1 and not state.options.psNoOverlap
@@ -456,7 +456,7 @@ static void psRunPartitionLoop(PSLoopCtx &c, PartitionMemoryGate &memoryGate, Pr
     {
         message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " look-ahead on: partition k+1 is "
                 << "tessellated on a CPU thread while partition k deposits"
-                << ( gpuDeposit ? " on the GPU" : " (DTFE_OVERLAP=1)" )
+                << ( gpuDeposit ? " on the GPU" : " (LAMINA_OVERLAP=1)" )
                 << ( state.options.psGpuShareMille < 1000
                      ? " (and on the CPU for the GPU share's other partitions)" : "" )
                 << " (~" << std::round( aheadBytes/1.e7 )/100.

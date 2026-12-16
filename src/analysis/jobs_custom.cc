@@ -472,7 +472,7 @@ Env CustomSpec::run_env() const {
     const Env opts = run_option_env(*this);
     for (const auto& [k, v] : opts.items())
         if (k != "TESSELLATION_CACHE") env.set(k, v);
-    env.set("DTFE_FACE_GRADIENT", "");
+    env.set("LAMINA_FACE_GRADIENT", "");
     env.update(gpu_pin_env(mode().gpu));
     return env;
 }

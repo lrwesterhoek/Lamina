@@ -22,10 +22,10 @@ for a in "$@"; do
         *) echo "unknown option $a"; exit 2 ;;
     esac
 done
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 precision_require "${DTFE_BIN}"
 [ -x "${DTFE_BIN}" ] || { echo "FAIL: ${DTFE_BIN} is not built"; exit 1; }
-TMP="${DTFE_TEST_TMP}/dtfe_sampling_check"
+TMP="${LAMINA_TEST_TMP}/dtfe_sampling_check"
 rm -rf "$TMP"; mkdir -p "$TMP"
 REF="tests/reference/sampling_golden.txt"
 SEED=4242
@@ -104,7 +104,7 @@ if precision_double; then
 elif [ -z "$LIB" ]; then
     USER_WHY="no libDTFE (make library builds it)"
 else
-    DRV="$(cd "${DTFE_TEST_TMP}" && pwd)/dtfe_user_sampling"   # absolute: make runs in demo/examples
+    DRV="$(cd "${LAMINA_TEST_TMP}" && pwd)/dtfe_user_sampling"   # absolute: make runs in demo/examples
     if [ ! -x "$DRV" ] || [ "$DRV" -ot "$LIB" ] || [ "$DRV" -ot tests/dtfe_user_sampling.cpp ]; then
         echo ">> building the user-sampling driver against $LIB (demo/examples/Makefile's flags)"
         make -s -C demo/examples -f Makefile -f ../../tests/dtfe_user_sampling.mk USER_SAMPLING_BIN="$DRV" "$DRV" \
@@ -134,7 +134,7 @@ sys.path.insert(0, os.path.join(os.getcwd(), "tests"))
 from dtfe_sampling_helpers import A, B, REGION, GRID, NS, CONE, cone_centres, user_samples, SLAB_REGION, SLAB_GRID, \
     grid_centres
 tmp, user_ok, update, ref_path = sys.argv[1], sys.argv[2] == "1", sys.argv[3] == "1", sys.argv[4]
-REAL = np.dtype(os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+REAL = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 fails = 0
 def check(tag, ok, msg):
     global fails

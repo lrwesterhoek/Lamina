@@ -83,7 +83,7 @@ def track_table(args, work):
         opts += ["--sel-factor", repr(args.sel_factor), "--match-factor", repr(args.match_factor),
                  "--min-mass", repr(args.min_mass), "--max-tracers", args.max_tracers, "--min-tracers", args.min_tracers]
     else:
-        chunk = os.environ.get("DTFE_FATE_CHUNK")
+        chunk = os.environ.get("LAMINA_FATE_CHUNK")
         opts += (["--exclusive"] if args.exclusive else []) + (["--chunk", int(chunk)] if chunk else [])
     try:
         lamina.run("track", *paths, *est, "-o", path, *opts, *lamina.catalogue_args(), say=print)

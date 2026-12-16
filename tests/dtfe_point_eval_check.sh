@@ -12,12 +12,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 
 N="${N:-24}"; GRID="${GRID:-48}"; BOX="${BOX:-100.0}"
 BIN="${DTFE_BIN}"; PSBIN="${PS_BIN}"
 precision_require "${BIN}" "${PSBIN}"
-TMP="${DTFE_TEST_TMP}"
+TMP="${LAMINA_TEST_TMP}"
 SNAP_UNI="${TMP}/dpe_input_uniform.hdf5"
 SNAP_PAN="${TMP}/dpe_input_pancake.hdf5"
 SNAP_PAN0="${TMP}/dpe_input_pancake0.hdf5"

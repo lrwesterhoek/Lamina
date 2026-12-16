@@ -4,7 +4,7 @@
 
 /* Written atomically ('.tmp.<pid>' then rename). Removed on success and by the atexit handler on an error (throwError
    ends in exit(), which skips main()'s destructors); a leftover means a live or killed run, or phase 'rescued' (exit 3:
-   outputs not where the launcher looks). Off for '--serve', '--auto-tune-report' and DTFE_PROGRESS=0. Header-only. */
+   outputs not where the launcher looks). Off for '--serve', '--auto-tune-report' and LAMINA_PROGRESS=0. Header-only. */
 #ifndef RUN_PROGRESS_H
 #define RUN_PROGRESS_H
 
@@ -229,7 +229,7 @@ inline void runProgressInit(User_options const &u)
     RunProgress &p = runProgressState();   // constructed BEFORE the handler is registered, so destroyed after it runs
     std::lock_guard<std::mutex> lock( p.m );
     p.on = not u.outputFilename.empty() and not u.psServe and not u.autoTuneReport
-           and Env::flag( "DTFE_PROGRESS", true );   // DTFE_PROGRESS=0 writes none
+           and Env::flag( "LAMINA_PROGRESS", true );   // LAMINA_PROGRESS=0 writes none
     p.path = u.outputFilename + ".runlog.progress";
     p.start = std::chrono::steady_clock::now();
     static bool registered = false;

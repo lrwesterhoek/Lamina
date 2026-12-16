@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # The PS-DTFE mass grid is exact on the CPU too: CPU shares go into the same fixed-point words as the GPU's.
-#   X4  DTFE_MASS_AUDIT=1: every pass gained all its shares (skipped without the audit)   X6  the audit only observes
+#   X4  LAMINA_MASS_AUDIT=1: every pass gained all its shares (skipped without the audit)   X6  the audit only observes
 # Usage: tests/ps_mass_exact_check.sh [--no-build]   (GPU halves SKIP on a CPU build)
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 precision_require "${PS_BIN}"
 if [ "${1:-}" != "--no-build" ] && ! precision_double; then
     echo ">> building PS-DTFE ..."
@@ -18,7 +18,7 @@ GPU=0                                                     # any one GPU backend 
 if [ -d "$OBJ" ] && [ ! -f "$OBJ/.gpu_mode_off" ]; then
     [ -n "$(gpu_backend_of "$OBJ")" ] && GPU=1
 fi
-TMP="${DTFE_TEST_TMP}/ps_mass_exact_check"
+TMP="${LAMINA_TEST_TMP}/ps_mass_exact_check"
 rm -rf "$TMP"; mkdir -p "$TMP"   # (X4 reads every log in the folder: none of an earlier run)
 LAT="$TMP/lattice32.hdf5"; PAN="$TMP/pancake64.hdf5"; CW="$TMP/crossed32.hdf5"
 "$PY" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "$LAT" --n 32 --amplitude-factor 0.5 --jitter-frac 0 >/dev/null \
@@ -38,7 +38,7 @@ run() {
     while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do envs+=("$1"); shift; done
     shift
     rm -f "$TMP/$tag".*
-    env DTFE_MASS_AUDIT=1 ${envs[@]+"${envs[@]}"} "${PS_BIN}" "$snap" "$TMP/$tag" --periodic --input-format 105 --mpc-unit 1 --verbose 2 \
+    env LAMINA_MASS_AUDIT=1 ${envs[@]+"${envs[@]}"} "${PS_BIN}" "$snap" "$TMP/$tag" --periodic --input-format 105 --mpc-unit 1 --verbose 2 \
         --field density_a velocity_a "$@" > "$TMP/$tag.log" 2>&1 || { echo "FAIL: $tag exited non-zero (see $TMP/$tag.log)"; exit 1; }
     case " $* " in
         *" --gpu "*)
@@ -56,24 +56,24 @@ run lat_cpu_p1 "$LAT" -- "${L[@]}" --partition 1 1 1
 run lat_cpu_p2 "$LAT" -- "${L[@]}" --partition 2 2 2
 if [ "$GPU" = 1 ]; then
     echo ">> X1 lattice, GPU (and its deferred tets on 1 and 4 CPU threads: X3)"
-    run lat_gpu_p1 "$LAT" DTFE_DEPOSIT_THREADS=4 -- "${L[@]}" --partition 1 1 1 --gpu
-    run lat_gpu_p1_t1 "$LAT" DTFE_DEPOSIT_THREADS=1 -- "${L[@]}" --partition 1 1 1 --gpu
+    run lat_gpu_p1 "$LAT" LAMINA_DEPOSIT_THREADS=4 -- "${L[@]}" --partition 1 1 1 --gpu
+    run lat_gpu_p1_t1 "$LAT" LAMINA_DEPOSIT_THREADS=1 -- "${L[@]}" --partition 1 1 1 --gpu
     run lat_gpu_p2 "$LAT" -- "${L[@]}" --partition 2 2 2 --gpu
     run lat_gpu_rel "$LAT" -- "${L[@]}" --partition 1 1 1 --gpu --ps-halo-release 1.2
-    run lat_gpu_p1_na "$LAT" DTFE_DEPOSIT_THREADS=4 DTFE_MASS_AUDIT=0 -- "${L[@]}" --partition 1 1 1 --gpu
+    run lat_gpu_p1_na "$LAT" LAMINA_DEPOSIT_THREADS=4 LAMINA_MASS_AUDIT=0 -- "${L[@]}" --partition 1 1 1 --gpu
 fi
 echo ">> X2/X3 pancake (heavy accumulation), CPU on 1 thread, 4 (copy mode) and 4 (slab mode)"
-run pan_t1 "$PAN" DTFE_DEPOSIT_THREADS=1 -- "${P[@]}"
-run pan_t4c "$PAN" DTFE_DEPOSIT_THREADS=4 DTFE_DEPOSIT_SLABS=0 -- "${P[@]}"
-run pan_t4s "$PAN" DTFE_DEPOSIT_THREADS=4 DTFE_DEPOSIT_SLABS=1 -- "${P[@]}"
-run pan_t4c_na "$PAN" DTFE_DEPOSIT_THREADS=4 DTFE_DEPOSIT_SLABS=0 DTFE_MASS_AUDIT=0 -- "${P[@]}"
+run pan_t1 "$PAN" LAMINA_DEPOSIT_THREADS=1 -- "${P[@]}"
+run pan_t4c "$PAN" LAMINA_DEPOSIT_THREADS=4 LAMINA_DEPOSIT_SLABS=0 -- "${P[@]}"
+run pan_t4s "$PAN" LAMINA_DEPOSIT_THREADS=4 LAMINA_DEPOSIT_SLABS=1 -- "${P[@]}"
+run pan_t4c_na "$PAN" LAMINA_DEPOSIT_THREADS=4 LAMINA_DEPOSIT_SLABS=0 LAMINA_MASS_AUDIT=0 -- "${P[@]}"
 echo ">> X7 crossed waves with caustics, copy mode on 1, 4 and 10 threads (shared counts and flags)"
 for t in 1 4 10; do
-    run "cw_t$t" "$CW" DTFE_DEPOSIT_THREADS=$t DTFE_DEPOSIT_SLABS=0 DTFE_MASS_AUDIT=0 -- \
+    run "cw_t$t" "$CW" LAMINA_DEPOSIT_THREADS=$t LAMINA_DEPOSIT_SLABS=0 LAMINA_MASS_AUDIT=0 -- \
         --grid 64 --subsamples 2 --ps-caustics --partition 1 1 1
 done
 
-"$PY" - "$TMP" "$GPU" "${DTFE_TEST_PRECISION}" <<'PYEOF'
+"$PY" - "$TMP" "$GPU" "${LAMINA_TEST_PRECISION}" <<'PYEOF'
 import re, sys
 import numpy as np
 from pathlib import Path
@@ -125,7 +125,7 @@ if gpu:
     slab4 = s4 is not None and t4 is not None and int(s4.group(1)) == t4
     check("X3", t1 == 1 and t4 is not None and t4 > 1 and slab4, f"the deferred tets ran on {t1} thread(s) and on {t4} "
           f"({'slab mode' if slab4 else 'NOT slab mode'}); want 1, and more than 1 in slab mode")
-    same("lat_gpu_p1_na", "lat_gpu_p1", "lattice, GPU, DTFE_MASS_AUDIT=0 vs 1", "X6")
+    same("lat_gpu_p1_na", "lat_gpu_p1", "lattice, GPU, LAMINA_MASS_AUDIT=0 vs 1", "X6")
 else:
     print("  SKIP X1/X3 GPU halves: no GPU build")
 mean_ok("pan_t1", "pancake, CPU, 1 thread")
@@ -133,7 +133,7 @@ slab = re.search(r"CPU deposit in SLAB mode: (\d+) threads", (tmp / "pan_t4s.log
 check("X3", slab is not None and int(slab.group(1)) > 1, f"the slab run used slab mode ({slab.group(1) if slab else 'NOT'} threads)")
 same("pan_t1", "pan_t4c", "pancake, CPU, 1 thread vs 4 (copy mode)")
 same("pan_t1", "pan_t4s", "pancake, CPU, 1 thread vs 4 (slab mode)")
-same("pan_t4c_na", "pan_t4c", "pancake, CPU, 4 threads (copy mode), DTFE_MASS_AUDIT=0 vs 1", "X6")
+same("pan_t4c_na", "pan_t4c", "pancake, CPU, 4 threads (copy mode), LAMINA_MASS_AUDIT=0 vs 1", "X6")
 
 # X7: the copy mode on 1/4/10 threads, its counts and flags shared -- the thread count from the log, every file cmp'ed
 SHARED = {".a_streams", ".a_hidden_streams", ".caustic", ".causticClass"}   # integer counts, flags, masks
@@ -173,17 +173,17 @@ for f in sorted(tmp.glob("*.log")):
         if g and v: rows.append((f.stem, float(g.group(1)), float(v.group(1))))
         else: cut.append(f.stem)
 if cut:
-    check("X4", False, f"every DTFE_MASS_AUDIT line parses: {len(cut)} of {len(rows) + len(cut)} do not "
+    check("X4", False, f"every LAMINA_MASS_AUDIT line parses: {len(cut)} of {len(rows) + len(cut)} do not "
           f"({' '.join(sorted(set(cut)))}: cut by another thread's output?)")
 if rows:
     gs = [(t, g) for t, g, _ in rows]; gt = [(t, v) for t, _, v in rows]
     wg = max(gs, key=lambda p: abs(p[1])); wt = max(gt, key=lambda p: abs(p[1]))
     check("X4", (abs(wg[1]) < 1e-9) if double else all(v == 0. for _, v in gs),
-          f"DTFE_MASS_AUDIT: gained/shares-1 over {len(rows)} passes: worst {wg[1]:.1e} ({wg[0]}; "
+          f"LAMINA_MASS_AUDIT: gained/shares-1 over {len(rows)} passes: worst {wg[1]:.1e} ({wg[0]}; "
           f"{'< 1e-9' if double else 'must be exactly 0'})")
-    check("X4", abs(wt[1]) < 1e-7, f"DTFE_MASS_AUDIT: grid/tets-1 worst {wt[1]:+.1e} ({wt[0]}; |.| < 1e-7)")
+    check("X4", abs(wt[1]) < 1e-7, f"LAMINA_MASS_AUDIT: grid/tets-1 worst {wt[1]:+.1e} ({wt[0]}; |.| < 1e-7)")
 elif not cut:
-    print("  SKIP X4: this binary prints no DTFE_MASS_AUDIT lines")
+    print("  SKIP X4: this binary prints no LAMINA_MASS_AUDIT lines")
 print("RESULT:", "PASS  (the mass grid is exact and thread-independent on the CPU, and after a GPU deposit)"
       if not fails else f"FAIL ({fails} check(s))")
 sys.exit(1 if fails else 0)

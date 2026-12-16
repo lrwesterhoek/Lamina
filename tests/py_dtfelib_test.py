@@ -14,8 +14,8 @@ from _harness import Skip, check as _check, setup, summary
 
 # the figure root is inherited by the scripts run in fresh interpreters
 setup("dtfelib_figs_", paths=("python",), mpl_agg=False)
-os.environ.setdefault("DTFE_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
-DATA_BACKED = False     # main() sets it before the tier that needs DTFE_DATA_ROOT's data: only THERE is a missing file a skip
+os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
+DATA_BACKED = False     # main() sets it before the tier that needs LAMINA_DATA_ROOT's data: only THERE is a missing file a skip
 
 
 def check(name, fn):
@@ -655,7 +655,7 @@ def t_velocity_scale():
 def t_outofcore_loading():
     """load(mode=...), load_slice, iter_slabs and field_stats: the auto-tuned out-of-core
     layer must reproduce the eager path EXACTLY (scaling included) and pick ram-vs-memmap
-    from the budget (made deterministic here via the DTFE_PY_RAM_GB override)."""
+    from the budget (made deterministic here via the LAMINA_PY_RAM_GB override)."""
     import os
     import shutil
     import tempfile
@@ -668,7 +668,7 @@ def t_outofcore_loading():
     rng = np.random.default_rng(31)
     n = 16
     d = Path(tempfile.mkdtemp(prefix="dtfelib_ooc_"))
-    saved = {k: os.environ.get(k) for k in ("DTFE_PY_RAM_GB", "DTFE_PY_LOAD_FRAC")}
+    saved = {k: os.environ.get(k) for k in ("LAMINA_PY_RAM_GB", "LAMINA_PY_LOAD_FRAC")}
     try:
         np.abs(rng.normal(1, 0.2, (n, n, n))).astype(np.float32).tofile(d / "ps_output.den")
         rng.normal(0, 100, (n, n, n, 3)).astype(np.float32).tofile(d / "ps_output.vel")
@@ -686,9 +686,9 @@ def t_outofcore_loading():
         ref_den = fs.load("density", mode="ram")
 
         # --- auto picks ram under a huge budget, memmap under a tiny one ---
-        os.environ["DTFE_PY_RAM_GB"] = "1000"
+        os.environ["LAMINA_PY_RAM_GB"] = "1000"
         assert not isinstance(fs.load("density"), np.memmap), "huge budget must load eagerly"
-        os.environ["DTFE_PY_RAM_GB"] = "0.0000001"
+        os.environ["LAMINA_PY_RAM_GB"] = "0.0000001"
         mm = fs.load("density")                              # density has no u-units factor
         assert isinstance(mm, np.memmap), "tiny budget must return a memmap"
         assert np.array_equal(np.array(mm), ref_den), "memmap content must equal eager load"
@@ -789,7 +789,7 @@ def t_estimator_env():
         real = E.subprocess.Popen
         E.subprocess.Popen = popen
         try:
-            for env in (None, {"DTFE_GPU": 1}):
+            for env in (None, {"LAMINA_GPU": 1}):
                 try:
                     E.Estimator(snap, binary=fake, env=env)
                 except Started:
@@ -800,7 +800,7 @@ def t_estimator_env():
         (c0, e0), (c1, e1) = seen
         # (the command's third word is the server's own temporary folder, new each time)
         assert c0[:2] + c0[3:] == c1[:2] + c1[3:] and "--gpu" not in c1, (c0, c1)
-        assert e0 is None and e1 == dict(os.environ, DTFE_GPU="1"), (e0, e1 and e1.get("DTFE_GPU"))
+        assert e0 is None and e1 == dict(os.environ, LAMINA_GPU="1"), (e0, e1 and e1.get("LAMINA_GPU"))
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
@@ -1146,21 +1146,21 @@ def _t_void_catalog_export_body(d, cat, n_voids, n, _Prod, catalog, pipeline, co
             else:
                 assert abs(float(got) - float(v)) <= 1e-9 * max(1.0, abs(float(v))), (k, got, v)
     # the frame guard: the header's box over the grid must be config's cell. Header rounding (BoxSize in kpc) is no
-    # mismatch; a box 1.3 x off refuses naming DTFE_SIM, plus the grid when the grid is not config's; the right box
-    # on another grid refuses naming FIELD_RESOLUTION ('DTFE_SIM=' alone cannot be acted on there)
+    # mismatch; a box 1.3 x off refuses naming LAMINA_SIM, plus the grid when the grid is not config's; the right box
+    # on another grid refuses naming FIELD_RESOLUTION ('LAMINA_SIM=' alone cannot be acted on there)
     fr = catalog.frame_of(_Prod(config.BOX_SIZE, config.FIELD_RESOLUTION))
     assert fr[2:] == (config.FIELD_RESOLUTION, "header") and abs(fr[0] - config.CELL_SIZE) <= 1e-12 * config.CELL_SIZE, fr
     assert catalog.frame_of(_Prod(config.CELL_SIZE * n * (1 + 1e-8)))[2:] == (n, "header")
     for box, grid, must, mustnot in (
-            (config.CELL_SIZE * n * 1.3, n, ("run with DTFE_SIM=SYN", f"config.FIELD_RESOLUTION = {n}"), ()),
-            (config.BOX_SIZE * 1.3, config.FIELD_RESOLUTION, ("run with DTFE_SIM=SYN",), ("FIELD_RESOLUTION",)),
+            (config.CELL_SIZE * n * 1.3, n, ("run with LAMINA_SIM=SYN", f"config.FIELD_RESOLUTION = {n}"), ()),
+            (config.BOX_SIZE * 1.3, config.FIELD_RESOLUTION, ("run with LAMINA_SIM=SYN",), ("FIELD_RESOLUTION",)),
             (config.BOX_SIZE, 2 * config.FIELD_RESOLUTION, ("FIELD_RESOLUTION", f"config.FIELD_RESOLUTION = {2 * config.FIELD_RESOLUTION}"), ())):
         try:
             catalog.frame_of(_Prod(box, grid))
             raise AssertionError(f"box {box:g} / {grid} must refuse")
         except ValueError as e:
             assert all(s in str(e) for s in must) and not any(s in str(e) for s in mustnot), (box, grid, str(e))
-    # with DTFE_SIM already the snapshot's simulation, 'run with DTFE_SIM=<that same sim>' is no advice: the hint
+    # with LAMINA_SIM already the snapshot's simulation, 'run with LAMINA_SIM=<that same sim>' is no advice: the hint
     # is picked by cause -- the grid, else the header's box against config's
     for box, grid, must in ((config.BOX_SIZE, 2 * config.FIELD_RESOLUTION, "set config.FIELD_RESOLUTION"),
                             (config.BOX_SIZE * 1.3, config.FIELD_RESOLUTION, "is not config.BOX_SIZE")):
@@ -1170,7 +1170,7 @@ def _t_void_catalog_export_body(d, cat, n_voids, n, _Prod, catalog, pipeline, co
             catalog.frame_of(q)
             raise AssertionError(f"box {box:g} / {grid} under the right sim must refuse")
         except ValueError as e:
-            assert must in str(e) and "run with DTFE_SIM=" not in str(e), str(e)
+            assert must in str(e) and "run with LAMINA_SIM=" not in str(e), str(e)
     try:
         R.export_voids(_Prod(config.BOX_SIZE, 2 * config.FIELD_RESOLUTION), d / "grid", formats=("csv",))
         raise AssertionError("the export of a grid not config's must refuse")
@@ -1210,7 +1210,7 @@ def _t_void_catalog_export_body(d, cat, n_voids, n, _Prod, catalog, pipeline, co
         R.export_voids(_Stale(config.CELL_SIZE * n), d, formats=("csv",), stem="stale")
         raise AssertionError("a stale-frame catalogue must refuse")
     except ValueError as e:
-        assert "another DTFE_SIM" in str(e), str(e)
+        assert "another LAMINA_SIM" in str(e), str(e)
     assert not (d / "stale.csv").exists()
     # a second redshift is a second file (the suffix is appended, never with_suffix), unknown formats refuse
     p2 = R.export_voids(_Prod(config.CELL_SIZE * n), d, formats=("csv",), stem="voids_z0.00")
@@ -1325,7 +1325,7 @@ def t_void_cache_frame():
         before = path.read_bytes()
         p.box_factor = 1.3
         e = refused("a header that disagrees with config.CELL_SIZE must refuse")
-        assert "run with DTFE_SIM=SYN" in e and f"config.FIELD_RESOLUTION = {n}" in e, e
+        assert "run with LAMINA_SIM=SYN" in e and f"config.FIELD_RESOLUTION = {n}" in e, e
         assert path.read_bytes() == before, "the refused load rewrote the cache"
         # ... over a FRESH one (this frame, current records: a cache hit) too -- once rewritten into config's frame a
         # cache is fresh on every later load, and the voids() consumers without a frame check of their own rely on this
@@ -1490,7 +1490,7 @@ def t_export_driver():
         for fmt, want in (("csv", [both[0]]), ("hdf5", [both[1]]), ("both", both)):
             code, text, files = run(None, root / f"fmt_{fmt}", argv=["--snaps", k0, "--out", str(root / f"fmt_{fmt}"), "--format", fmt])
             assert code == 0 and files == want, (fmt, code, files, text[-400:])
-        # no --out: figures/void_catalog/<the DTFE_SIM simulation>/
+        # no --out: figures/void_catalog/<the LAMINA_SIM simulation>/
         code, text, files = run([k0], None, look=Path(config.LOCAL_FIGURES_ROOT) / "void_catalog" / config.SIMULATION)
         assert code == 0 and files == both, (code, files, text[-400:])
     finally:
@@ -1672,7 +1672,7 @@ def t_void_profiles():
     config.CACHE_DIR = Path(tempfile.mkdtemp(prefix="dtfe_vprof_"))
     try:
         # the cuts in CELLS (a fresh dict, never the live one mutated): rows 1-3 (6-11 cells) resolved, row 0 (200
-        # cells) not, whatever DTFE_SIM or a retune of the Mpc cuts says
+        # cells) not, whatever LAMINA_SIM or a retune of the Mpc cuts says
         config.ELLIPSOID_CUT_RULES = {"min_axis_cells": 0.5, "max_axis_sigma": 20.0 / config.SMOOTHING_SIGMA_CELLS,
                                       "max_axis_box_frac": 0.5, "max_axis_ratio": 10.0}
         config.DEEP_VOID_THRESHOLD = -0.5
@@ -2006,8 +2006,8 @@ def t_void_crossbox_outlines():
         # ---- the launcher's void outlines: config already in the grid's frame (adopt: nothing changes); the
         # production set (no prefix) reads the catalogue the analysis cached above, so even ~no free memory is
         # enough, while a prefix of its own needs a build, which the memory guard refuses then
-        old_free = os.environ.get("DTFE_FREE_GB")
-        os.environ["DTFE_FREE_GB"] = "0.001"
+        old_free = os.environ.get("LAMINA_FREE_GB")
+        os.environ["LAMINA_FREE_GB"] = "0.001"
         try:
             with redirect_stdout(_io.StringIO()):
                 o = vo.outlines("SYN", 99, None, data, "ps")
@@ -2018,9 +2018,9 @@ def t_void_crossbox_outlines():
                     refused = str(e)
         finally:
             if old_free is None:
-                os.environ.pop("DTFE_FREE_GB", None)
+                os.environ.pop("LAMINA_FREE_GB", None)
             else:
-                os.environ["DTFE_FREE_GB"] = old_free
+                os.environ["LAMINA_FREE_GB"] = old_free
         assert "not cached" in refused and "64^3" in refused, refused
         json.dumps(o, allow_nan=False)                      # strict JSON: NaN radii are null
         cat = pipeline.products(99, sim="SYN", method="ps", data_root=data)
@@ -2503,14 +2503,14 @@ def t_caustic_crossed_waves():
     import json, os
     from dtfelib import skeleton as sk
     from dtfelib.io import CAUSTIC_CUSP, CAUSTIC_SWALLOWTAIL
-    roots = [Path(os.environ["DTFE_TEST_TMP"])] if os.environ.get("DTFE_TEST_TMP") else []
+    roots = [Path(os.environ["LAMINA_TEST_TMP"])] if os.environ.get("LAMINA_TEST_TMP") else []
     roots += [Path(os.environ.get("TMPDIR") or "/tmp") / "dtfe-tests"]
 
     def find(name, suffixes):
         return next((r / name for r in roots if all((r / (name + s)).is_file() for s in suffixes)), None)
 
     def grid(fx, suffix):
-        # float32 by default, float64 under tests/precision.sh (DTFE_TEST_REAL): the cube tells them apart
+        # float32 by default, float64 under tests/precision.sh (LAMINA_TEST_REAL): the cube tells them apart
         raw = Path(str(fx) + suffix).read_bytes()
         for dt in (np.float32, np.float64):
             a = np.frombuffer(raw, dtype=dt) if len(raw) % np.dtype(dt).itemsize == 0 else np.zeros(0)
@@ -3356,7 +3356,7 @@ def t_pointeval_supersample_and_estimator():
 
 def t_halo_tracking_grid_set():
     """plot_halo_tracking.py's --data-root reaches the trees, catalogues and grids ('lamina halos' is given it, not
-    DTFE_DATA_ROOT's). Which grid set the environment comes from (--prefix, --raw, --estimator, --ps-gradient):
+    LAMINA_DATA_ROOT's). Which grid set the environment comes from (--prefix, --raw, --estimator, --ps-gradient):
     tests/py_lamina_halos_test.py, against the script's own add_environment."""
     import shutil, tempfile
     from dtfelib import lamina as _lam
@@ -3372,7 +3372,7 @@ def t_halo_tracking_grid_set():
         other = root / "other root"
         other.mkdir()
         rc, log = _run_py([plot / "plot_halo_tracking.py", "--data-root", data, "--sim", "SYN", "--start-snap", "50"],
-                          env_extra={"DTFE_DATA_ROOT": str(other)})
+                          env_extra={"LAMINA_DATA_ROOT": str(other)})
         assert rc != 0 and f"found under {data / 'SYN'}" in log and str(other) not in log, log[-800:]
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -3395,7 +3395,7 @@ def t_evolution_summaries_this_run():
             "Theoretical slope = -99.00 km/s/Mpc\nLinear regime slope = -77.00 km/s/Mpc\n"
             "Difference from theory = -22.2%\nLinear-regime Pearson r = 0.5000\nResidual RMS (linear regime) = 1.00\n")
         rc, log = _run_py([plot / "plot_velDiv_den.py", "--sim", "SYN", "--data-root", data],
-                          env_extra={"DTFE_FIGURES_ROOT": str(figs)}, timeout=600)
+                          env_extra={"LAMINA_FIGURES_ROOT": str(figs)}, timeout=600)
         evo = figs / "veldiv_density_analysis" / "evolution_data.txt"
         assert rc == 0 and evo.is_file(), (rc, log[-2000:])
         rows = [l.split()[0] for l in evo.read_text().splitlines()[4:] if l.strip()]
@@ -3426,7 +3426,7 @@ m.process_snapshot, m.save_figure = fake, spy
 m.main()
 print("RESULT " + json.dumps(seen))
 """
-        rc, log = _run_py(["-c", drv, Path(plot).parent, plot], env_extra={"DTFE_FIGURES_ROOT": str(figs), "DTFE_DATA_ROOT": str(data)})
+        rc, log = _run_py(["-c", drv, Path(plot).parent, plot], env_extra={"LAMINA_FIGURES_ROOT": str(figs), "LAMINA_DATA_ROOT": str(data)})
         line = [l for l in log.splitlines() if l.startswith("RESULT ")]
         assert rc == 0 and line, log[-1500:]
         import json
@@ -3440,7 +3440,7 @@ print("RESULT " + json.dumps(seen))
 
 def t_science_fixes():
     """save_figure makes the figure's folder under a figure root with a space and no 'figures' in its path (any
-    DTFE_FIGURES_ROOT); the ellipsoid cuts are rules turned into Mpc at CALL time (10 sigma, L/2, 1 cell); a cache
+    LAMINA_FIGURES_ROOT); the ellipsoid cuts are rules turned into Mpc at CALL time (10 sigma, L/2, 1 cell); a cache
     older than its density grid is rebuilt; the profile bins are in smoothing lengths, closed at the wrap cap L/6."""
     import os as _os, tempfile as _tf
     from matplotlib.figure import Figure
@@ -3557,7 +3557,7 @@ def t_science_fixes():
 def t_void_radius_and_physical_smoothing():
     """The measured void radius R_v (where the spherically averaged smoothed delta around the minimum first rises to
     0) on an analytic field, an overdense minimum and the periodic wrap; distinct voids deepest first (and across
-    the box edge); the smoothing in Mpc -- set_smoothing and DTFE_SMOOTH_MPC."""
+    the box edge); the smoothing in Mpc -- set_smoothing and LAMINA_SMOOTH_MPC."""
     import os as _os, subprocess as _sp, sys as _sys
     from dtfelib import config
     from dtfelib import pipeline
@@ -3612,16 +3612,16 @@ def t_void_radius_and_physical_smoothing():
         assert pipeline.smoothing_tag() == ""                     # the production smoothing: the default names
     finally:
         config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE, config.SMOOTHING_SIGMA_MPC = old
-    # DTFE_SMOOTH_MPC at import (the module-level copies and analyze.py follow), in a fresh interpreter per box
+    # LAMINA_SMOOTH_MPC at import (the module-level copies and analyze.py follow), in a fresh interpreter per box
     py = Path(__file__).resolve().parents[1] / "python"
     probe = "from dtfelib import config; print(config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE, round(config.SMOOTHING_SIGMA_MPC, 6))"
     for sim, sig, want in (("TNG300-3-Dark", "2.1625", (2.1625 / (302.62769412459404 / 512), 5)),
                            ("TNG50-4-Dark", str(10 * 51.668142899320934 / 512), (10.0, 11))):
-        env = dict(_os.environ, DTFE_SIM=sim, DTFE_SMOOTH_MPC=sig)
+        env = dict(_os.environ, LAMINA_SIM=sim, LAMINA_SMOOTH_MPC=sig)
         out = _sp.run([_sys.executable, "-c", probe], cwd=py, env=env, capture_output=True, text=True).stdout.split()
         assert len(out) == 3 and abs(float(out[0]) - want[0]) < 1e-6 and int(out[1]) == want[1], (sim, out)
     # the core figures (saved under their production names) are safe from it: analyze.py compute/plot/all refuse
-    env = dict(_os.environ, DTFE_SIM="TNG100-3-Dark", DTFE_SMOOTH_MPC="5.0")
+    env = dict(_os.environ, LAMINA_SIM="TNG100-3-Dark", LAMINA_SMOOTH_MPC="5.0")
     r = _sp.run([_sys.executable, "analyze.py", "plot"], cwd=py, env=env, capture_output=True, text=True)
     assert r.returncode != 0 and "refused" in (r.stderr + r.stdout), (r.returncode, r.stderr[-300:])
 
@@ -3792,14 +3792,14 @@ def t_cache_atomic():
             vo.main(["--sim", "SYN", "--snap", "99"])
             raise AssertionError("void_outlines.main ran in a config imported for another simulation")
         except SystemExit as e:
-            assert str(e.code).startswith("run with DTFE_SIM=SYN: ") and "imported for TNG50-4-Dark" in str(e.code), e.code
+            assert str(e.code).startswith("run with LAMINA_SIM=SYN: ") and "imported for TNG50-4-Dark" in str(e.code), e.code
         # ... and one imported with no simulation at all has no box either: refused, said so
         config.SIMULATION = None
         try:
             vo.main(["--sim", "SYN", "--snap", "99"])
             raise AssertionError("void_outlines.main ran in a config imported with no simulation")
         except SystemExit as e:
-            assert str(e.code).startswith("run with DTFE_SIM=SYN: ") and "imported with no DTFE_SIM" in str(e.code) \
+            assert str(e.code).startswith("run with LAMINA_SIM=SYN: ") and "imported with no LAMINA_SIM" in str(e.code) \
                 and "None" not in str(e.code), e.code
         config.SIMULATION = "SYN"
         try:
@@ -3822,7 +3822,7 @@ import os, sys
 py = sys.argv[1]
 sys.path[:0] = [py, os.path.join(py, "tools")]
 if os.environ.get("FIRST_SIM"):
-    os.environ["DTFE_SIM"] = os.environ["FIRST_SIM"]
+    os.environ["LAMINA_SIM"] = os.environ["FIRST_SIM"]
     from dtfelib import config
 import void_outlines as vo
 def probe(*a, **k):
@@ -3834,15 +3834,15 @@ vo.main(sys.argv[2:])
 
 
 def t_void_outlines_sim():
-    """tools/void_outlines.py: --sim names the simulation config reads the box for, with DTFE_SIM unset or naming
+    """tools/void_outlines.py: --sim names the simulation config reads the box for, with LAMINA_SIM unset or naming
     another one (the tool sets it before config is imported; the run then fails on the missing grids, not on the
-    environment); a process that imported config for another simulation first is refused, naming DTFE_SIM."""
+    environment); a process that imported config for another simulation first is refused, naming LAMINA_SIM."""
     import subprocess, sys as _sys
     py = Path(__file__).resolve().parent.parent / "python"
     root = Path(tempfile.mkdtemp(prefix="dtfe_vo_sim_"))
     try:
-        base = {k: v for k, v in os.environ.items() if k not in ("DTFE_SIM", "FIRST_SIM")}
-        base["DTFE_DATA_ROOT"] = str(root)
+        base = {k: v for k, v in os.environ.items() if k not in ("LAMINA_SIM", "FIRST_SIM")}
+        base["LAMINA_DATA_ROOT"] = str(root)
         argv = ["--sim", "TNG100-3-Dark", "--snap", "99"]
 
         def run(cmd, **env):
@@ -3850,14 +3850,14 @@ def t_void_outlines_sim():
             return r.returncode, r.stderr
 
         box = f"{110.71744906997343:.4f}"
-        for env in ({}, {"DTFE_SIM": "TNG50-4-Dark"}):
+        for env in ({}, {"LAMINA_SIM": "TNG50-4-Dark"}):
             code, err = run([_sys.executable, "-c", _VOID_OUTLINES_SIM_DRIVER, str(py)] + argv, **env)
             assert code == 1 and f"no void catalogue for TNG100-3-Dark snapshot 99: probe TNG100-3-Dark {box}" in err \
-                and "run with DTFE_SIM" not in err, (env, code, err[-600:])
+                and "run with LAMINA_SIM" not in err, (env, code, err[-600:])
         code, err = run([_sys.executable, "-c", _VOID_OUTLINES_SIM_DRIVER, str(py)] + argv, FIRST_SIM="TNG50-4-Dark")
-        assert code == 1 and "run with DTFE_SIM=TNG100-3-Dark: " in err and "imported for TNG50-4-Dark" in err \
+        assert code == 1 and "run with LAMINA_SIM=TNG100-3-Dark: " in err and "imported for TNG50-4-Dark" in err \
             and "probe" not in err, (code, err[-600:])
-        # the script itself, as the launcher runs it but without DTFE_SIM: the grids are missing, said cleanly
+        # the script itself, as the launcher runs it but without LAMINA_SIM: the grids are missing, said cleanly
         code, err = run([_sys.executable, str(py / "tools" / "void_outlines.py")] + argv)
         assert code == 1 and err.strip().startswith("no void catalogue for TNG100-3-Dark snapshot 99: ") \
             and str(root / "TNG100-3-Dark") in err and "Traceback" not in err, (code, err[-600:])
@@ -3867,12 +3867,6 @@ def t_void_outlines_sim():
         assert code == 1 and len(err.strip().splitlines()) == 1 \
             and err.startswith("no void catalogue for TYPO snapshot 99: ") and "unknown simulation 'TYPO'" in err, \
             (code, err[-600:])
-        # gui/void_cache.py build, the launcher's catalogue job: --sim names the simulation the same way
-        for env in ({}, {"DTFE_SIM": "TNG50-4-Dark"}):
-            code, err = run([_sys.executable, str(py / "gui" / "void_cache.py"), "build"] + argv, **env)
-            assert code == 1 and err.strip().startswith("no void catalogue for TNG100-3-Dark snapshot 99: ") \
-                and str(root / "TNG100-3-Dark") in err and "run with DTFE_SIM" not in err \
-                and "Traceback" not in err, (env, code, err[-600:])
     finally:
         shutil.rmtree(root, ignore_errors=True)
 
@@ -4105,7 +4099,7 @@ def t_cache_prune():
     keys = ("SMOOTHING_SIGMA_CELLS", "FOOTPRINT_SIZE", "FIELD_RESOLUTION", "VOID_EIGENVALUE_CRITERION",
             "GRADIENT_THRESHOLD", "SMOOTHING_SIGMA_MPC")
     old = {k: getattr(config, k) for k in keys}
-    old_env = {k: os.environ.pop(k, None) for k in ("DTFE_SMOOTH_MPC",)}
+    old_env = {k: os.environ.pop(k, None) for k in ("LAMINA_SMOOTH_MPC",)}
     try:
         config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE, config.FIELD_RESOLUTION = 10.0, 11, 512
         config.VOID_EIGENVALUE_CRITERION, config.GRADIENT_THRESHOLD = "trace", 0.1
@@ -4165,11 +4159,11 @@ def main():
     print("=" * 60)
     print("synthetic:")
     check("figures_path under the figure root at call time, save_figure there only; analyze.py plot: the caller's environment, a closing line naming the figure root (synthetic)", t_figures_path_and_analyze_plot)
-    check("the measured void radius R_v (analytic, periodic, overdense), distinct voids deepest first, the smoothing in Mpc (set_smoothing, DTFE_SMOOTH_MPC, footprint) and its 10-cell anchor (synthetic)", t_void_radius_and_physical_smoothing)
+    check("the measured void radius R_v (analytic, periodic, overdense), distinct voids deepest first, the smoothing in Mpc (set_smoothing, LAMINA_SMOOTH_MPC, footprint) and its 10-cell anchor (synthetic)", t_void_radius_and_physical_smoothing)
     check("distinct_mask's claims from every resolved void (a no-R_v void blocks, an unresolved one never), snapshot_stats' counts add up, void_profiles 'deep' = the de-duplication within it (synthetic)", t_distinct_claims)
     check("save_figure under a root without 'figures' in its path; the cuts are 10 sigma / L/2 / 1 cell at CALL time; a cache older than its grid is rebuilt; profile bins in sigma (synthetic)", t_science_fixes)
     check("_save_npz whole or not at all (an interrupted save leaves the old file, no temp); a cut / empty / non-zip cache is rebuilt with one write; void_outlines' clean exit on a damaged member (synthetic)", t_cache_atomic)
-    check("tools/void_outlines.py and gui/void_cache.py build: --sim names config's simulation (DTFE_SIM unset or another), a config imported for another one refused, an unknown one a one-line exit (fresh interpreters)", t_void_outlines_sim)
+    check("tools/void_outlines.py: --sim names config's simulation (LAMINA_SIM unset or another), a config imported for another one refused, an unknown one a one-line exit (fresh interpreters)", t_void_outlines_sim)
     check("cross-epoch limits store: a subset run keeps the series' maxima (synthetic)", t_limits_store)
     check("map ranges: symmetric about 0, log range of an empty slice (synthetic)", t_map_limits)
     check("the Python catalogue's export (tests/_export_ref.py, the reference lamina export is held to): every column against its source, units read back, CSV parse, provenance key by key, the frame guard's hint by cause, no header = FileNotFoundError (synthetic)", t_void_catalog_export)
@@ -4207,7 +4201,7 @@ def main():
           "for bit at 256^3 (synthetic)", t_threaded_critical_points)
     check("FieldSet caustic loader (synthetic)", t_caustic_field_loader)
     check("Estimator: a phase-space server's command with the defaults (synthetic)", t_estimator_command)
-    check("Estimator: env reaches the binary over this environment (DTFE_GPU, as the launcher pins its server), none "
+    check("Estimator: env reaches the binary over this environment (LAMINA_GPU, as the launcher pins its server), none "
           "leaves it as it is; the command the same (synthetic)", t_estimator_env)
     check("velocity_single_stream float-streams + hidden-streams mask (synthetic)", t_velocity_single_stream_float_mask)
     check("FieldSet velocity_scale u-units conversion (synthetic)", t_velocity_scale)

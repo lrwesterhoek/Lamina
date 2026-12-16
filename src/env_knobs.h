@@ -1,26 +1,32 @@
 /* The environment variables the binaries read (docs/environment.md and docs/developing.md list them). Every read goes through these
    helpers, so one rule holds: an EMPTY value is an unset one; a flag is off for 0, false, no, off (any case), else on;
-   a tristate (DTFE_FACE_GRADIENT, DTFE_EXACT_AVERAGE, DTFE_GPU) is -1 while unset or auto, else the flag (the
+   a tristate (LAMINA_FACE_GRADIENT, LAMINA_EXACT_AVERAGE, LAMINA_GPU) is -1 while unset or auto, else the flag (the
    command-line flags beat it); a number is read by std::atol / std::atof and range-checked by the caller.
-   Plain C++17 with no other project header. */
+   Plain C++17; its only project header is env_legacy.h (the old DTFE_* names). */
 #ifndef DTFE_ENV_KNOBS_H
 #define DTFE_ENV_KNOBS_H
 
 #include <cstdlib>
 #include <string>
 
+#include "env_legacy.h"
+
 namespace Env
 {
 
-// a set, non-empty value of one variable, else nullptr
+// a set, non-empty value of one variable, else nullptr; a variable renamed from DTFE_* (env_legacy.h) is read under
+// its old name when the new one is not set
 inline char const *own(char const *k)
 {
     if ( k == nullptr ) return nullptr;
     char const *v = std::getenv( k );
+    if ( v != nullptr and v[0] != '\0' ) return v;
+    char const *old = legacyName( k );
+    v = old != nullptr ? std::getenv( old ) : nullptr;
     return v != nullptr and v[0] != '\0' ? v : nullptr;
 }
 
-// a variable's name, made from a 'char const *': a read site passes "DTFE_GPU" or {"DTFE_GPU"}
+// a variable's name, made from a 'char const *': a read site passes "LAMINA_GPU" or {"LAMINA_GPU"}
 struct Name
 {
     char const *name;

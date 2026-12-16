@@ -1,5 +1,5 @@
 // Lamina's desktop app (Qt 6, C++): the launcher's screens, ported one by one from the PySide6 launcher
-// (python/gui). It holds no analysis of its own: each screen draws what lamina's library reads or computes.
+// (tests/reference/gui). It holds no analysis of its own: each screen draws what lamina's library reads or computes.
 //   lamina-app [--root DIR] [--dir DIR]...         the window
 //   lamina-app --dump-runs [--root DIR] [--dir DIR]  the Runs table's rows and details as text (tests), no window
 //   lamina-app --dump-running [--root DIR] [--dir DIR]  the Running now table, its note and the memory strip (tests)
@@ -36,10 +36,16 @@
 #include <QCheckBox>
 #include <QApplication>
 #include <QClipboard>
+#include <QIcon>
+#include <QPixmap>
+#include <QCloseEvent>
 #include <QElapsedTimer>
 #include <QEventLoop>
 #include <QThread>
+#include <algorithm>
 #include <QSplitter>
+#include <QResizeEvent>
+#include <QScrollArea>
 #include <QStackedWidget>
 #include <QFileDialog>
 #include <QHBoxLayout>
@@ -50,6 +56,7 @@
 #include <QKeySequence>
 #include <QShortcut>
 #include <QAbstractSlider>
+#include <QAbstractButton>
 #include <QDoubleSpinBox>
 #include <QAbstractSpinBox>
 #include <QAbstractItemView>
@@ -66,6 +73,8 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include "volume_rhi.h"
+#include "app_icon.h"
 #include "../analysis/jobs.h"
 #include "../analysis/proc.h"
 #include "../analysis/util.h"
@@ -79,6 +88,10 @@
 #include "runs_tab.h"
 #include "explore_canvas.h"
 #include "explore_tab.h"
+#include "explore_3d_ui.h"
+#include "view3d_ui.h"
+#include "explore_zoom_ui.h"
+#include "explore_server_ui.h"
 
 namespace {
 
@@ -97,14 +110,15 @@ struct Options {
     bool dump_runs = false, dump_voids = false;
     bool dump_running = false;
     std::string screenshot;
-    std::string run_steps, run_queue, dump_tabs, dump_setup, explore_steps;
+    std::string run_steps, run_queue, dump_tabs, dump_setup, explore_steps, volume_check;
+    std::string make_icon, iconset;
     bool setup = false;
 };
 
 const char* kUsage =
     "usage: lamina-app [--root DIR] [--dir DIR]... [--dump-runs | --dump-voids | --dump-running | --screenshot FILE |\n"
     "                  --run-steps FILE.json | --run-queue FILE.json | --dump-tabs FILE.json]\n\n"
-    "Lamina's desktop app. --root is the data root (default: the one chosen in the app, else $DTFE_DATA_ROOT);\n"
+    "Lamina's desktop app. --root is the data root (default: the one chosen in the app, else $LAMINA_DATA_ROOT);\n"
     "each --dir adds a custom-snapshot output folder to the Runs and Running now tabs. --dump-runs prints the Runs\n"
     "table and each run's details instead of opening the window (--dump-voids: with each run's void catalogue state\n"
     "first, and the Voids column), --dump-running the Running now table (each row\n"
@@ -115,8 +129,11 @@ const char* kUsage =
     "jobs into the job tabs ({jobs: {spec, pipeline, plots, data, custom}, tabs: [0..4]}) and prints each tab's\n"
     "widgets, the data panel's and the run panel's checks as JSON. --explore-steps opens the Explore tab and runs the\n"
     "steps a JSON file lists ({steps: [{set: {widget: value}} | {select: root} | {runs_explore: root} | {key: 'Right'}\n"
-    "| {focus: widget} | {hover: [x, y]} | {refresh: true} | {tab: n} | {grab: FILE.png} | {dump: true}]}), waiting\n"
-    "for each map, and prints the dumps as JSON.";
+    "| {focus: widget} | {hover: [x, y]} | {click: [x, y]} | {press: button} | {refresh: true} | {tab: n} |\n"
+    "{grab: FILE.png} | {dump: true}]}), waiting\n"
+    "for each map, and prints the dumps as JSON. --volume-check draws the level cubes a JSON file lists on the GPU and\n"
+    "with the CPU's reference ray-march and prints how far apart they are (tests). --make-icon OUT.png [--iconset DIR]\n"
+    "draws the app's icon (1024 px; DIR: the sizes of a macOS .iconset) and quits (scripts/install_gui_app.sh).";
 
 bool parse(int argc, char** argv, Options& o) {
     for (int i = 1; i < argc; i++) {
@@ -153,6 +170,12 @@ bool parse(int argc, char** argv, Options& o) {
             if (!value(o.explore_steps)) return false;
         } else if (a == "--run-queue") {
             if (!value(o.run_queue)) return false;
+        } else if (a == "--volume-check") {
+            if (!value(o.volume_check)) return false;
+        } else if (a == "--make-icon") {
+            if (!value(o.make_icon)) return false;
+        } else if (a == "--iconset") {
+            if (!value(o.iconset)) return false;
         } else if (a == "-h" || a == "--help") {
             std::cout << kUsage << std::endl;
             std::exit(0);
@@ -162,6 +185,41 @@ bool parse(int argc, char** argv, Options& o) {
     }
     return true;
 }
+
+// A splitter that keeps each side at least at its minimum: Qt's moves no handle when a side's minimum grows after it is
+// shown (the Explore column, filled in, needs more than it had), and the side's rightmost widgets were then cut off
+class FitSplitter : public QSplitter {
+public:
+    void fit() {
+        QList<int> s = sizes();
+        if (s.size() < 2) return;
+        for (int i = 0; i < s.size(); i++) {
+            QWidget* c = widget(i);
+            const int need = std::max(c->minimumWidth(), c->minimumSizeHint().width()) - s[i];
+            if (need <= 0) continue;
+            for (int j = 0; j < s.size(); j++) {           // from the other side(s), never below their minimum
+                if (j == i) continue;
+                QWidget* o = widget(j);
+                const int spare = s[j] - std::max(o->minimumWidth(), o->minimumSizeHint().width());
+                const int take = std::min(need, std::max(0, spare));
+                s[j] -= take, s[i] += take;
+                if (take >= need) break;
+            }
+        }
+        if (s != sizes()) setSizes(s);
+    }
+
+protected:
+    bool event(QEvent* e) override {
+        const bool r = QSplitter::event(e);
+        if (e->type() == QEvent::LayoutRequest) fit();
+        return r;
+    }
+    void resizeEvent(QResizeEvent* e) override {
+        QSplitter::resizeEvent(e);
+        fit();
+    }
+};
 
 class MainWindow : public QMainWindow {
 public:
@@ -197,7 +255,7 @@ public:
         right_ = new QStackedWidget;
         right_->addWidget(panel_);
         right_->addWidget(explore_view_);
-        auto* splitter = new QSplitter;
+        auto* splitter = new FitSplitter;
         splitter->addWidget(tabs_);
         splitter->addWidget(right_);
         splitter->setStretchFactor(0, 0);
@@ -239,6 +297,11 @@ public:
         panel_->on_export = [this] { export_job(); };
         panel_->on_banner_action = [this](const std::string& a) { tabs_->banner_action(panel_->job_kind(), a); };
         runs_->on_explore = [this](const std::string& root) { explore_output(root); };
+        // after a rescan Explore drops outputs whose grids left the disk (a trashed run: no menu offers it, no slice
+        // read fails; app_menus._runs_changed)
+        runs_->on_rescanned = [this] {
+            if (explore_) explore_->refresh_if_vanished();
+        };
         tabs_->run_setup = [this] { run_setup(); };
         tabs_->run_setup_page = [this](int page) { run_setup(page); };
         build_menus();
@@ -340,12 +403,13 @@ private:
             mem_action->setText(tabs_->checking() ? "Cancel Memory Check" : "Check Memory");
         };
 
-        // Explore (app_menus._build_explore_menu): the launcher's items; those whose part of Explore is still to come
-        // (another folder's output, Save, the figure grid, the tessellation) stay off
+        // Explore (app_menus._build_explore_menu): the launcher's items (and a folder of outputs to open); the
+        // tessellation's stays off
         QMenu* xm = bar->addMenu("Explore");
         std::vector<std::pair<QAction*, std::string>> x_items;
         for (const auto& [text, keys, what] : std::vector<std::tuple<const char*, const char*, const char*>>{
-                 {"Open Output\u2026", "Ctrl+O", "open"}, {"Look for Outputs Again", "", "find"},
+                 {"Open Output\u2026", "Ctrl+O", "open"}, {"Open Output Folder\u2026", "", "open_folder"},
+                 {"Look for Outputs Again", "", "find"},
                  {"Save Image\u2026", "Ctrl+S", "save"}, {"Save Options\u2026", "", "save_options"},
                  {"Magnify", "Ctrl+=", "magnify"}, {"Magnify Less", "Ctrl+-", "unmagnify"},
                  {"Zoom Out", "Ctrl+Shift+O", "zoom"}, {"Figure Grid", "Ctrl+G", "grid"},
@@ -360,12 +424,22 @@ private:
                 if (w == "find") {
                     tabs_->set_current_tab(lamina::app::EXPLORE);
                     explore_->refresh_outputs();
+                } else if (w == "open" || w == "open_folder") {
+                    tabs_->set_current_tab(lamina::app::EXPLORE);
+                    explore_->open_dialog(w == "open_folder");
                 } else if (w == "magnify") {
                     canvas->zoom_by(1.5);
                 } else if (w == "unmagnify") {
                     canvas->zoom_by(1 / 1.5);
                 } else if (w == "zoom") {
                     canvas->reset_view();
+                } else if (w == "save") {
+                    explore_->save_image();
+                } else if (w == "save_options") {
+                    explore_->open_save_options();
+                } else if (w == "grid") {
+                    tabs_->set_current_tab(lamina::app::EXPLORE);
+                    if (auto* b = qobject_cast<QAbstractButton*>(explore_->widget("grid_toggle"))) b->toggle();
                 }
             });
             x_items.emplace_back(a, w);
@@ -374,9 +448,16 @@ private:
             const bool on = tabs_->current_tab() == lamina::app::EXPLORE;
             const auto v = explore_view_->canvas->view();
             const bool zoomed = v[0] > 0 || v[1] > 0 || v[2] < 1 || v[3] < 1;
-            for (const auto& [a, w] : x_items)
-                a->setEnabled(w == "find" || (w == "magnify" && on && explore_->has_outputs()) ||
-                              ((w == "unmagnify" || w == "zoom") && on && zoomed));
+            const bool grid = explore_->grid_on();
+            for (const auto& [a, w] : x_items) {
+                a->setEnabled(w == "find" || w == "open" || w == "open_folder" ||
+                              (w == "save" && on && explore_->can_save()) ||
+                              (w == "save_options" && on) ||
+                              (w == "magnify" && on && explore_->has_outputs() && !grid) ||
+                              (w == "unmagnify" && on && zoomed && !grid) || (w == "zoom" && on && zoomed) ||
+                              (w == "grid" && explore_->has_outputs()));
+                if (w == "grid") a->setText(grid ? "Back to the Map" : "Figure Grid");
+            }
         });
 
         QMenu* queue = bar->addMenu("Queue");
@@ -662,6 +743,16 @@ private:
         explore_ = new lamina::app::ExploreControls(explore_view_, [this] { return root(); }, [this] { return dirs(); },
                                                     test ? nullptr : settings_);
         explore_->status = runs_->on_message;
+        explore_->queue_job = [this](const std::string& kind, const json::object& spec) {   // Make column copy
+            try {
+                const auto b = lamina::jobqueue::Built::of(kind, spec);
+                panel_->enqueue(b);
+                panel_->status()->setText(QString::fromStdString(
+                    "Queued: " + b.summary() + (panel_->queue_running() ? "" : " (Start queue runs it)")));
+            } catch (const std::exception& e) {
+                runs_->on_message(std::string("Could not queue it: ") + e.what());
+            }
+        };
         tabs_->set_explore(explore_);
         tabs_->on_tab_view = [this](int tab) { explore_tab_view(tab); };
         tabs_->on_root_changed = [this] {
@@ -686,8 +777,31 @@ private:
     void explore_tab_view(int tab) {
         if (!right_) return;
         right_->setCurrentWidget(tab == lamina::app::EXPLORE ? static_cast<QWidget*>(explore_view_) : panel_);
+        // only the page shown counts for the right side's minimum (a QStackedWidget's is the widest page's, so the hidden
+        // run panel kept the Explore column narrower than its own minimum and its buttons were cut off)
+        for (int i = 0; i < right_->count(); i++) {
+            QWidget* pg = right_->widget(i);
+            pg->setSizePolicy(pg == right_->currentWidget() ? QSizePolicy::Preferred : QSizePolicy::Ignored,
+                              pg->sizePolicy().verticalPolicy());
+        }
+        right_->updateGeometry();
         explore_keys(tab);
-        if (tab == lamina::app::EXPLORE && !explore_->has_outputs()) explore_->refresh_outputs();
+        if (tab == lamina::app::EXPLORE && !explore_->has_outputs()) {
+            // the first time: the output, field, slice and range of last time (app.py _explore_saved)
+            json::object saved;
+            if (settings_ && !explore_seen_) {
+                try {
+                    const json::value v = lamina::parse_json(settings_->value("explore", "{}").toString().toStdString());
+                    if (v.is_object()) saved = v.as_object();
+                } catch (const std::exception&) {
+                }
+            }
+            explore_seen_ = true;
+            const json::value* r = saved.if_contains("root");
+            explore_->remember_opened(saved);         // (the outputs opened by hand last time: listed again)
+            explore_->refresh_outputs(r && r->is_string() ? std::string(r->as_string()) : std::string());
+            if (!saved.empty()) explore_->restore_state(saved);
+        }
     }
     void explore_keys(int tab) {
         if (!tabs_ || slice_keys_.empty()) return;
@@ -853,6 +967,16 @@ private:
         panel_->set_queue(lamina::jobqueue::restore(q), flag("stop_on_fail"), flag("wait"), flag("notify"));
     }
 
+protected:
+    // Explore's state for the next session (app.py closeEvent), when Explore was shown in this one
+    void closeEvent(QCloseEvent* e) override {
+        if (settings_ && explore_ && explore_seen_)
+            settings_->setValue("explore", QString::fromStdString(lamina::py_json_dumps(explore_->state())));
+        QMainWindow::closeEvent(e);
+    }
+
+private:
+    bool explore_seen_ = false;
     Options opts_;
     QSettings* settings_;
     RunPanel* panel_;
@@ -1241,6 +1365,11 @@ int explore_steps(MainWindow& w, const std::string& path) {
     w.show();
     lamina::app::ExploreControls* x = w.explore();
     json::array out;
+    std::string asked_long;                 // an exact zoom's question (answered yes: the tests never wait on a dialog)
+    x->zoom_panel()->confirm_long = [&asked_long](const std::string& t) {
+        asked_long = t;
+        return true;
+    };
     auto wait = [&] {
         QApplication::processEvents();
         return x->wait_drawn(120000);
@@ -1260,6 +1389,20 @@ int explore_steps(MainWindow& w, const std::string& path) {
             x->refresh_outputs();
         } else if (const json::value* v = st.if_contains("select")) {
             note["selected"] = x->select_root(std::string(v->as_string()));
+        } else if (const json::value* v = st.if_contains("remove")) {
+            // tests: files to take away mid-run (a run trashed from outside); only under the temporary folder
+            int n = 0;
+            const std::string tmp = QDir::tempPath().toStdString() + "/";
+            for (const auto& e : v->as_array()) {
+                const std::string path(e.as_string());
+                std::error_code ec;
+                if (path.rfind(tmp, 0) == 0 && std::filesystem::remove(path, ec)) n++;
+            }
+            note["removed"] = n;
+        } else if (const json::value* v = st.if_contains("rescan")) {
+            (void)v;                         // the Runs tab's Refresh (its rescan, then Explore's check)
+            w.runs()->reload_now();
+            note["rescanned"] = true;
         } else if (const json::value* v = st.if_contains("runs_explore")) {
             if (w.runs()->on_explore) w.runs()->on_explore(std::string(v->as_string()));
         } else if (const json::value* v = st.if_contains("set")) {
@@ -1278,10 +1421,18 @@ int explore_steps(MainWindow& w, const std::string& path) {
                             return 2;
                         }
                         c->setCurrentIndex(i);
+                    } else if (val.is_object()) {          // {"data": n}: the item whose data is the number n
+                        const int i = c->findData(QVariant(qlonglong(val.as_object().at("data").to_number<int64_t>())));
+                        if (i < 0) {
+                            std::cerr << "lamina-app: '" << std::string(k) << "' has no " << val << std::endl;
+                            return 2;
+                        }
+                        c->setCurrentIndex(i);
                     } else {
                         c->setCurrentIndex(int(val.to_number<int64_t>()));
                     }
-                } else if (auto* b = qobject_cast<QCheckBox*>(wd)) {
+                    emit c->activated(c->currentIndex());      // as the user's pick (the 3D view's void menu)
+                } else if (auto* b = qobject_cast<QAbstractButton*>(wd); b && b->isCheckable()) {
                     b->setChecked(val.as_bool());
                 } else if (auto* sp = qobject_cast<QSpinBox*>(wd)) {
                     sp->setValue(int(val.to_number<int64_t>()));
@@ -1289,11 +1440,55 @@ int explore_steps(MainWindow& w, const std::string& path) {
                     dsp->setValue(val.to_number<double>());
                 } else if (auto* sl = qobject_cast<QAbstractSlider*>(wd)) {
                     sl->setValue(int(val.to_number<int64_t>()));
+                } else if (auto* le = qobject_cast<QLineEdit*>(wd)) {
+                    le->setText(QString::fromStdString(std::string(val.as_string())));
+                    emit le->editingFinished();
                 } else {
                     std::cerr << "lamina-app: can't set '" << std::string(k) << "'" << std::endl;
                     return 2;
                 }
             }
+        } else if (const json::value* v = st.if_contains("scroll")) {
+            // {"widget": name, "to": [values], "every": ms}: a slider, spin box or menu stepped as a user scrolls, events
+            // served meanwhile (no waiting for the maps); each change of the picture on screen noted with its time
+            const json::object& d = v->as_object();
+            QWidget* wd = x->widget(std::string(d.at("widget").as_string()));
+            const int every = d.contains("every") ? int(d.at("every").to_number<int64_t>()) : 50;
+            json::array seen;
+            json::object last;
+            QElapsedTimer t;
+            t.start();
+            auto look = [&] {
+                json::object s = x->scroll_state();
+                if (s != last) {
+                    last = s;
+                    json::object e = s;
+                    e["ms"] = t.elapsed();
+                    seen.push_back(e);
+                }
+            };
+            auto idle = [&](int ms) {
+                QElapsedTimer i;
+                i.start();
+                while (i.elapsed() < ms) {
+                    QApplication::processEvents(QEventLoop::AllEvents, 5);
+                    look();
+                    QThread::msleep(2);
+                }
+            };
+            for (const json::value& to : d.at("to").as_array()) {
+                if (auto* sp = qobject_cast<QSpinBox*>(wd)) sp->setValue(int(to.to_number<int64_t>()));
+                else if (auto* sl = qobject_cast<QAbstractSlider*>(wd)) sl->setValue(int(to.to_number<int64_t>()));
+                else if (auto* cb = qobject_cast<QComboBox*>(wd)) cb->setCurrentIndex(int(to.to_number<int64_t>()));
+                idle(every);
+            }
+            while (!x->wait_drawn(0) || x->scroll_state().at("previewing").as_bool()) {
+                if (t.elapsed() > 120000) break;
+                idle(20);
+            }
+            look();
+            note["scroll"] = seen;
+            note["scroll_ms"] = t.elapsed();
         } else if (const json::value* v = st.if_contains("focus")) {
             if (QWidget* wd = x->widget(std::string(v->as_string()))) wd->setFocus();
             else w.explore_view()->setFocus();
@@ -1312,10 +1507,200 @@ int explore_steps(MainWindow& w, const std::string& path) {
             const json::array& p = v->as_array();
             wait();
             if (auto& h = w.explore_view()->canvas->on_hover) h(int(p[0].to_number<int64_t>()), int(p[1].to_number<int64_t>()));
+        } else if (const json::value* v = st.if_contains("click")) {
+            const json::array& p = v->as_array();
+            wait();
+            if (auto& c = w.explore_view()->canvas->on_click_at) c(p[0].to_number<double>(), p[1].to_number<double>());
+            // a click that loads the tessellation or asks it: its answer waited for (5 min)
+            QElapsedTimer t;
+            t.start();
+            while ((x->server_panel()->phase() == "starting" || w.explore_view()->answer->text() == "asking…") &&
+                   t.elapsed() < 300000) {
+                QApplication::processEvents(QEventLoop::AllEvents, 50);
+                QThread::msleep(5);
+            }
+            QApplication::processEvents();
+        } else if (const json::value* v = st.if_contains("drag")) {
+            // [x0, y0, x1, y1] image pixels: a rectangle dragged on the map; an exact zoom waited for (5 min)
+            const json::array& p = v->as_array();
+            wait();
+            if (auto& r = w.explore_view()->canvas->on_rect)
+                r(p[0].to_number<double>(), p[1].to_number<double>(), p[2].to_number<double>(), p[3].to_number<double>());
+            QElapsedTimer t;
+            t.start();
+            while ((x->zoom_panel()->running() || x->server_panel()->phase() == "starting") && t.elapsed() < 300000) {
+                QApplication::processEvents(QEventLoop::AllEvents, 50);
+                QThread::msleep(5);
+            }
+            QApplication::processEvents();
+            note["drawn"] = wait();
+            if (!asked_long.empty()) note["asked"] = asked_long;
+            asked_long.clear();
+        } else if (const json::value* v = st.if_contains("wait3d")) {
+            // the 3D view's request served and its picture settled (the volume's full picture, or the planes)
+            QElapsedTimer t;
+            t.start();
+            note["settled"] = x->view3d_panel()->wait_settled(int(v->is_number() ? v->to_number<int64_t>() : 120000));
+            note["waited_ms"] = int64_t(t.elapsed());
+        } else if (const json::value* v = st.if_contains("turn3d")) {
+            // [dx, dy] as a mouse drag of that many pixels (the view turns), then settled again
+            const json::array& p = v->as_array();
+            lamina::app::View3D* v3 = x->view3d_panel()->view();
+            v3->cam.turn(p[0].to_number<double>(), p[1].to_number<double>());
+            v3->update();
+            note["settled"] = x->view3d_panel()->wait_settled(120000);
+        } else if (const json::value* v = st.if_contains("save3d")) {
+            // {"path", "side"}: the 3D view's PNG (title, picture, colour bar)
+            const json::object& sv = v->as_object();
+            x->view3d_panel()->wait_settled(120000);
+            const std::string path(sv.at("path").as_string());
+            const json::value* side = sv.if_contains("side");
+            x->view3d_panel()->save_png(path, side ? int(side->to_number<int64_t>()) : 0);
+            note["saved"] = std::filesystem::exists(path);
+        } else if (const json::value* v = st.if_contains("press")) {
+            auto* b = qobject_cast<QAbstractButton*>(x->widget(std::string(v->as_string())));
+            note["pressed"] = b && b->isEnabled();
+            if (b && b->isEnabled()) b->click();
+        } else if (const json::value* v = st.if_contains("save")) {
+            // {"path", "how": ''|'screen'|'voids', "options": {...}}: the save, waited for
+            const json::object& sv = v->as_object();
+            wait();
+            if (const json::value* o = sv.if_contains("options")) x->set_save_options(o->as_object(), false);
+            bool finished = false, ok = false;
+            std::string msg;
+            const json::value* how = sv.if_contains("how");
+            x->save_to(std::string(sv.at("path").as_string()), how ? std::string(how->as_string()) : "",
+                       [&](bool k, const std::string& m) {
+                           finished = true, ok = k, msg = m;
+                       });
+            QElapsedTimer t;
+            t.start();
+            while (!finished && t.elapsed() < 300000) {
+                QApplication::processEvents(QEventLoop::AllEvents, 50);
+                QThread::msleep(5);
+            }
+            note["saved"] = ok;
+            note["message"] = msg;
+        } else if (const json::value* v = st.if_contains("save_bundle")) {
+            const json::object& sv = v->as_object();
+            wait();
+            try {
+                x->write_bundle(std::string(sv.at("dir").as_string()),
+                                lamina::app::save::options(sv.contains("options") ? sv.at("options") : json::object()));
+                note["bundle"] = true;
+            } catch (const std::exception& e) {
+                note["bundle"] = false;
+                note["error"] = e.what();
+            }
+        } else if (const json::value* v = st.if_contains("save_dialog")) {
+            // {"options": {...} (the options it opens with), "set": {widget: value}, "accept": bool}: the dialog's
+            // options, preset, note and which widgets are enabled
+            const json::object& sv = v->as_object();
+            wait();
+            if (const json::value* o = sv.if_contains("options")) x->set_save_options(o->as_object(), false);
+            const bool accept = !sv.contains("accept") || sv.at("accept").as_bool();
+            json::object seen;
+            x->on_options_dialog = [&](lamina::app::save::OptionsDialog& d) {
+                if (const json::value* set = sv.if_contains("set"))
+                    for (const auto& [k, val] : set->as_object()) {
+                        QWidget* wd = d.widget(std::string(k));
+                        if (auto* c = qobject_cast<QComboBox*>(wd)) {
+                            int i = c->findData(QString::fromStdString(std::string(val.as_string())));
+                            c->setCurrentIndex(i < 0 ? c->findText(QString::fromStdString(std::string(val.as_string()))) : i);
+                        } else if (auto* b = qobject_cast<QAbstractButton*>(wd)) {
+                            b->setChecked(val.as_bool());
+                        } else if (auto* sp = qobject_cast<QSpinBox*>(wd)) {
+                            sp->setValue(int(val.to_number<int64_t>()));
+                        } else if (auto* dsp = qobject_cast<QDoubleSpinBox*>(wd)) {
+                            dsp->setValue(val.to_number<double>());
+                        } else if (auto* le = qobject_cast<QLineEdit*>(wd)) {
+                            le->setText(QString::fromStdString(std::string(val.as_string())));
+                        }
+                    }
+                seen["options"] = d.options();
+                seen["preset"] = qobject_cast<QComboBox*>(d.widget("preset"))->currentData().toString().toStdString();
+                seen["note"] = d.note_text();
+                json::object en;
+                for (const char* n : {"dpi", "match", "width", "pad", "title", "title_edit", "units", "colorbar_label",
+                                      "panel_titles", "arrows", "voids", "critical", "unit", "save"})
+                    en[n] = d.widget(n)->isEnabled();
+                seen["enabled"] = en;
+                if (const json::value* g = sv.if_contains("grab"))
+                    d.grab().save(QString::fromStdString(std::string(g->as_string())), "PNG");
+                return accept ? int(QDialog::Accepted) : int(QDialog::Rejected);
+            };
+            note["accepted"] = x->open_save_options();
+            x->on_options_dialog = nullptr;
+            note["dialog"] = seen;
+            note["save_options"] = x->save_options();
+        } else if (const json::value* v = st.if_contains("state")) {
+            (void)v;                // what a closing window remembers of Explore
+            wait();
+            note["state"] = x->state();
+        } else if (const json::value* v = st.if_contains("restore")) {
+            // as the first show of Explore in a new session: its output listed and selected, then the rest
+            const json::object& d = v->as_object();
+            const json::value* r = d.if_contains("root");
+            x->remember_opened(d);
+            x->refresh_outputs(r && r->is_string() ? std::string(r->as_string()) : std::string());
+            note["restored"] = x->restore_state(d);
+            note["output"] = x->dump().at("output");
+        } else if (const json::value* v = st.if_contains("open")) {
+            // Open Output…: a grid file, a sidecar or a folder (the dialog's choice)
+            note["opened"] = x->open_path(std::string(v->as_string()));
+            wait();
+            note["output"] = x->dump().at("output");
+        } else if (const json::value* v = st.if_contains("save_info")) {
+            (void)v;
+            wait();
+            note["stem"] = x->save_stem();
+            const auto c = x->save_context();
+            note["context"] = json::object{{"grid", c.grid},         {"arrows", c.arrows}, {"voids", c.voids},
+                                           {"critical", c.critical}, {"box", c.box},
+                                           {"hubble", c.hubble ? json::value(*c.hubble) : json::value(nullptr)},
+                                           {"auto_title", c.auto_title},
+                                           {"pixels", c.pixels ? json::value(json::array{c.pixels->first, c.pixels->second})
+                                                               : json::value(nullptr)}};
+            note["describe"] = lamina::app::save::describe(x->save_options());
+        } else if (st.if_contains("overflow")) {
+            // the layout check: every visible page scroll area's widths, and each widget that reaches past its viewport
+            wait();
+            QApplication::processEvents();
+            json::array areas;
+            for (QScrollArea* sa : w.findChildren<QScrollArea*>()) {
+                if (!sa->isVisible() || !sa->widget()) continue;
+                QWidget* in = sa->widget();
+                const int vp = sa->viewport()->width();
+                json::array past;
+                for (QWidget* c : in->findChildren<QWidget*>()) {
+                    if (!c->isVisible() || c->width() <= 0) continue;
+                    const int right = c->mapTo(in, QPoint(c->width(), 0)).x();
+                    if (right <= vp + 1) continue;
+                    QString text;
+                    if (auto* b = qobject_cast<QAbstractButton*>(c)) text = b->text();
+                    else if (auto* l = qobject_cast<QLabel*>(c)) text = l->text().left(40);
+                    else if (auto* cb = qobject_cast<QComboBox*>(c)) text = cb->currentText().left(40);
+                    past.push_back(json::object{{"class", c->metaObject()->className()}, {"text", text.toStdString()},
+                                                {"right", right}, {"width", c->width()},
+                                                {"min_hint", c->minimumSizeHint().width()},
+                                                {"hint", c->sizeHint().width()},
+                                                {"parent", std::string(c->parentWidget() ? c->parentWidget()->metaObject()->className() : "")}});
+                }
+                areas.push_back(json::object{{"scroll_width", sa->width()}, {"scroll_min_hint", sa->minimumSizeHint().width()},
+                                             {"viewport", vp}, {"page_width", in->width()},
+                                             {"page_min_hint", in->minimumSizeHint().width()}, {"past", past}});
+            }
+            note["window"] = json::array{w.width(), w.minimumSizeHint().width()};
+            note["overflow"] = areas;
         } else if (const json::value* v = st.if_contains("grab")) {
             wait();
             QApplication::processEvents();
-            note["grabbed"] = w.grab().save(QString::fromStdString(std::string(v->as_string())), "PNG");
+            const QString path = QString::fromStdString(std::string(v->as_string()));
+            note["grabbed"] = w.grab().save(path, "PNG");
+            int k = 0;              // the dialogs open over it (the critical points' distributions): beside it
+            for (QWidget* t : QApplication::topLevelWidgets())
+                if (t != &w && t->isVisible() && qobject_cast<QDialog*>(t))
+                    t->grab().save(QString(path).replace(".png", QString("-%1.png").arg(++k)), "PNG");
         }
         if (!wait()) {
             std::cerr << "lamina-app: a map was not drawn within 2 minutes" << std::endl;
@@ -1335,6 +1720,20 @@ int explore_steps(MainWindow& w, const std::string& path) {
     return 0;
 }
 
+// The checkout the app works in when LAMINA_REPO is not set: the executable's folder (./lamina-app), or for the app
+// bundle scripts/install_gui_app.sh makes (<bundle>/Contents/MacOS/lamina-app) the path in its Resources/repo-path
+std::string repo_of_exe(const std::string& self) {
+    if (self.empty()) return ".";
+    const std::string dir = self.substr(0, self.rfind('/'));
+    const std::string mac = "/Contents/MacOS";
+    if (dir.size() > mac.size() && dir.compare(dir.size() - mac.size(), mac.size(), mac) == 0) {
+        std::ifstream in(dir.substr(0, dir.size() - mac.size()) + "/Contents/Resources/repo-path");
+        std::string line;
+        if (in && std::getline(in, line) && !line.empty()) return line;
+    }
+    return dir;
+}
+
 int main(int argc, char** argv) {
     Options o;
     if (!parse(argc, argv, o)) {
@@ -1343,17 +1742,18 @@ int main(int argc, char** argv) {
     }
     // spin boxes read and show '2.00', as every label does (not the system's '2,00'): before any widget exists
     QLocale::setDefault(QLocale::c());
+    if (!o.make_icon.empty() && !std::getenv("QT_QPA_PLATFORM")) setenv("QT_QPA_PLATFORM", "offscreen", 1);
     QApplication app(argc, argv);
     QCoreApplication::setOrganizationName("Lamina");
     QCoreApplication::setOrganizationDomain("lamina.local");
     QCoreApplication::setApplicationName("Lamina");
+    if (!o.make_icon.empty()) return lamina::app::make_icon(o.make_icon, o.iconset);
+    if (!o.volume_check.empty()) return lamina::app::volume_check(o.volume_check);
+    QApplication::setWindowIcon(QIcon(QPixmap::fromImage(lamina::app::draw_icon(256))));
     {
         lamina::jobs::Places places;
         if (const char* r = std::getenv("LAMINA_REPO"); r && *r) places.repo = r;
-        else {
-            const std::string self = lamina::self_exe_path();
-            places.repo = self.empty() ? "." : self.substr(0, self.rfind('/'));
-        }
+        else places.repo = repo_of_exe(lamina::self_exe_path());
         // the analysis Python the commands name: $PYTHON, else the python3 on PATH or the GUI venv that has the
         // packages (runspec.analysis_python)
         places.python = lamina::jobs::find_analysis_python();

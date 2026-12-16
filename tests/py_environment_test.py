@@ -289,7 +289,7 @@ def t_tng100_vic():
     code = ("import sys; sys.path.insert(0, 'python'); from dtfelib import pipeline, classify; "
             "e = classify.classify_voids(pipeline.products(99, sim='TNG100-3-Dark', method='ps')); "
             "print(len(e['vic']), float(e['vic'].mean()))")
-    env = dict(os.environ, DTFE_SIM="TNG100-3-Dark")
+    env = dict(os.environ, LAMINA_SIM="TNG100-3-Dark")
     r = subprocess.run([sys.executable, "-c", code], cwd=str(REPO), env=env, capture_output=True, text=True, timeout=900)
     assert r.returncode == 0, r.stderr[-800:]
     n, f = r.stdout.split()[-2:]

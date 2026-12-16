@@ -1,6 +1,6 @@
 // The 'Running now' tab: every DTFE / PS-DTFE run on this machine, wherever it was started (a terminal, nohup, the
 // app), with its progress, ETA and memory, and the runs that died leaving a progress file; the memory strip's text
-// comes from the same reading (lamina::machine). The Qt port of python/gui/runs_view.py's RunningNow and the
+// comes from the same reading (lamina::machine). The Qt port of tests/reference/gui/runs_view.py's RunningNow and the
 // launcher's machine poll (app.py _poll_machine).
 #pragma once
 #include <functional>

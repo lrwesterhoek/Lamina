@@ -1,5 +1,5 @@
 """The launcher's run tabs in C++ (src/analysis/launcher_text.cc; the Qt app's tabs, src/app/job_tabs*.cc) against
-the launcher's Python (python/gui/presets.py, app_tabs.py, app_specs.py, app.py's refresh), which the Qt app replaces.
+the launcher's Python (tests/reference/gui/presets.py, app_tabs.py, app_specs.py, app.py's refresh), which the Qt app replaces.
   * words: textwrap's wrapping of thousands of random texts (hyphenated words, dashes, tabs, long words, Unicode), the
     programs' help parsed, made plain, cut to a first sentence and shortened, every option's tooltip from the built
     programs, the tooltip line counts, and the presets applied to random jobs;
@@ -16,13 +16,16 @@ from pathlib import Path
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_tabs_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_tabs_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
-os.environ.pop("DTFE_DATA_ROOT", None)
+os.environ.pop("LAMINA_DATA_ROOT", None)
 
 import presets as P  # noqa: E402
 import runspec as rs  # noqa: E402
+import _reference_patches  # noqa: E402
+
+_reference_patches.apply(TMP)
 
 WORDS = ["word", "a", "the", "well-known", "x-y", "co-op", "a-b-c", "--flag", "--", "---", "foo--bar", "e.g.", "i.e.",
          "ρ/ρ̄", "σ", "4096³", "—", "–", "…", "·", "naïve", "Ångström", "μ", "x_y", "-", "--x", "a-", "-a", "ab-cd-ef",
@@ -365,8 +368,8 @@ def python_tabs(qa, A, jobs, which, advanced=None, check=None, load_run=None):
     w.close()
     w.deleteLater()
     qa.processEvents()
-    return {"tabs": out, "jobs": json.loads(json.dumps(jobs_out)), "check": json.loads(json.dumps(checked)),
-            "loaded": loaded}
+    return _reference_patches.python_said({"tabs": out, "jobs": json.loads(json.dumps(jobs_out)),
+                                           "check": json.loads(json.dumps(checked)), "loaded": loaded})
 
 
 def app_tabs(jobs, which, tmp, advanced=None, check=None, env=None, load_run=None):
@@ -532,12 +535,12 @@ def t_check(qa, A, tmp):
     none["spec"]["snapshots"] = []
     cases.append(("Grids, no snapshots", none, 1, "6"))
     bad, done = [], []
-    old = os.environ.get("DTFE_MEM_BUDGET_GB")
+    old = os.environ.get("LAMINA_MEM_BUDGET_GB")
     try:
         for name, jobs, tab, budget in cases:
-            os.environ["DTFE_MEM_BUDGET_GB"] = budget
+            os.environ["LAMINA_MEM_BUDGET_GB"] = budget
             want = python_tabs(qa, A, jobs, [tab], check=tab)
-            got = app_tabs(jobs, [tab], tmp, check=tab, env={"DTFE_MEM_BUDGET_GB": budget})
+            got = app_tabs(jobs, [tab], tmp, check=tab, env={"LAMINA_MEM_BUDGET_GB": budget})
             gc = got["check"]
             gc["results"] = {k: {json.dumps(json.loads(kk)): vv for kk, vv in v.items()} for k, v in
                              gc["results"].items()}
@@ -550,9 +553,9 @@ def t_check(qa, A, tmp):
             bad.extend(diff(got["jobs"], want["jobs"], f"{name}: jobs read back")[:4])
     finally:
         if old is None:
-            os.environ.pop("DTFE_MEM_BUDGET_GB", None)
+            os.environ.pop("LAMINA_MEM_BUDGET_GB", None)
         else:
-            os.environ["DTFE_MEM_BUDGET_GB"] = old
+            os.environ["LAMINA_MEM_BUDGET_GB"] = old
     assert not bad, f"{len(bad)} differences (C++, Python): " + "\n".join(repr(b)[:600] for b in bad[:24])
     for d in done:
         print("       ", d)
@@ -634,7 +637,7 @@ def t_load_settings(qa, A, tmp):
 
 def t_menus(qa, A, tmp):
     """The menu bar: File, Edit, View, Run, Queue, Figures, Runs and Help hold the launcher's items, in its order, with
-    its shortcuts (the Runs menu adds 'Build Void Catalogue')."""
+    its shortcuts (the Runs menu adds 'Build Void Catalogue', the Explore menu 'Open Output Folder…')."""
     from PySide6.QtGui import QKeySequence
     jobs = tab_cases(*tab_root(tmp))[0][1]
     req = tmp / "menus.json"
@@ -658,6 +661,7 @@ def t_menus(qa, A, tmp):
     qa.processEvents()
     assert list(got) == list(want), (list(got), list(want))
     got["Runs"] = [it for it in got["Runs"] if it == "-" or it[0] != "Build Void Catalogue"]
+    got["Explore"] = [it for it in got["Explore"] if it == "-" or it[0] != "Open Output Folder…"]   # (the app's own)
     bad = [(t, got[t], want[t]) for t in got if got[t] != want[t]]
     assert not bad, "menus differ (C++, Python): " + "\n".join(repr(b) for b in bad)
     del QKeySequence
@@ -758,7 +762,7 @@ def main():
     try:
         app_part()
     except Skip as e:
-        check("the Qt app's job tabs", lambda: (_ for _ in ()).throw(e), required=True)
+        check("the Qt app's job tabs", lambda err=e: (_ for _ in ()).throw(err), required=True)
     return summary()
 
 

@@ -14,6 +14,8 @@
 
 #include "jobs.h"
 #include "jobs_detail.h"
+#include "util.h"
+#include "../env_knobs.h"
 
 namespace lamina::jobs {
 
@@ -141,10 +143,13 @@ bool sim_less(const std::string& a, const std::string& b) {
 }
 
 std::string analysis_cache_dir() {
-    if (const char* e = std::getenv("DTFE_CACHE_DIR"); e && *e) return detail::expanded(e);
+    if (const char* e = ::Env::value("LAMINA_ANALYSIS_CACHE"); e && *e) return detail::expanded(e);
     const char* xdg = std::getenv("XDG_CONFIG_HOME");
     const std::string base = xdg && *xdg ? std::string(xdg) : std::string("~/.config");
-    std::ifstream in(detail::expanded(base) + "/dtfe/cache_dir");
+    // ~/.config/lamina/cache_dir, else the Python launcher's ~/.config/dtfe/cache_dir (config.py read_setting_file)
+    const std::string cfg = detail::expanded(base), fresh = cfg + "/lamina/cache_dir", old = cfg + "/dtfe/cache_dir";
+    std::error_code ec;
+    std::ifstream in(!std::filesystem::exists(fresh, ec) && std::filesystem::exists(old, ec) ? old : fresh);
     std::string line;
     if (in && std::getline(in, line)) {
         const auto a = line.find_first_not_of(" \t\r"), b = line.find_last_not_of(" \t\r");
@@ -157,7 +162,8 @@ std::string analysis_cache_dir() {
     return places().repo + "/python/cache";
 }
 
-std::string void_cache_dir() { return analysis_cache_dir() + "/lamina"; }
+std::string void_cache_dir() { return (std::filesystem::path(cache_root()) / "voids").string(); }
+std::string lamina_cache_dir() { return cache_root(); }
 
 std::vector<std::pair<std::string, double>> figures(const std::vector<std::string>& roots, std::optional<double> since,
                                                     size_t limit) {

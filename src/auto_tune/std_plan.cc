@@ -279,7 +279,7 @@ double stdLookAheadBytes(User_options const &u, double const nOwn, double const 
 namespace {
 
 // The busiest partition of a split (P per axis, or the user's own) with up to T threads in each: its bytes on top of 'fixed',
-// the padded vertices its sub-triangulations hold, and those per thread (DTFE_AUTO_TUNE_DEBUG) (+ the GPU snapshot of its
+// the padded vertices its sub-triangulations hold, and those per thread (LAMINA_AUTO_TUNE_DEBUG) (+ the GPU snapshot of its
 // largest thread sub-grid, and the look-ahead's booked bytes: the tessellation stage of the partition that needs the most)
 // (+ bytesNoAhead: the busiest partition's bytes where no look-ahead runs after all: stdLonePhases)
 struct StdPlan { double bytes = 0., vertices = 0., snapshot = 0., ahead = 0., bytesNoAhead = 0.; int part = -1;
@@ -338,7 +338,7 @@ struct AutoTuneStdInputs
     double deviceWordFactor = 0.;    // ... and the device grids' (the same words)
     bool lookAheadPossible = false;  // the partition look-ahead runs (GPU deposit, more than one partition)
     double scratchZeroFill = 0.;     // the --scratch-dir start-up peak, macOS (auto_tune.cc: 0 where there is none)
-    std::chrono::steady_clock::time_point tuneStart;   // when the tuner started (DTFE_AUTO_TUNE_DEBUG)
+    std::chrono::steady_clock::time_point tuneStart;   // when the tuner started (LAMINA_AUTO_TUNE_DEBUG)
     double countSec = 0.;            // ... and the seconds its count grid took
     bool oneTessellation = false;    // '--sample-points': one tessellation per partition (no thread split)
     double origin[NO_DIM] = {};      // the grid's lower corner
@@ -675,10 +675,10 @@ inline AutoTuneReport AutoTuneStdPlanner::reportSplit(int const bestP, int const
                 << startUp/1.e9
                 << " GB in all) exceed the partition loop's ~" << loopPeak/1.e9 << " GB; the plan is the loop's"
                 << ( startUp > budget ? " -- and no split lowers it: it is over the budget whatever the plan "
-                                                "(a smaller grid, fewer fields, a larger DTFE_MEM_BUDGET_GB, or Linux, "
+                                                "(a smaller grid, fewer fields, a larger LAMINA_MEM_BUDGET_GB, or Linux, "
                                                 "where the zero fill goes to the file)" : "" )
                 << ".\n" << MESSAGE::Flush;
-    if ( Env::flag( "DTFE_AUTO_TUNE_DEBUG" ) )
+    if ( Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )
     {
         std::fprintf( stderr, "AUTO-TUNE-DEBUG standard: %s (count grid %.3f s, %zu plans %.3f s); busiest partition "
                       "%d of %zu: %.0f padded vertices, %.3f GB on top of %.3f GB; per thread:",
@@ -728,7 +728,7 @@ inline AutoTuneReport AutoTuneStdPlanner::reportSplit(int const bestP, int const
         // ... or the per-tetrahedron gradient, where it books less than the face pass
         if ( faceWayOutCell > 0. )
             warning << ", or leave out the face gradient's sums (" << u.faceGradientSource << "; " << faceWayOutCell
-                    << " B per cell of every sub-domain) with '--per-tet-gradient' or DTFE_FACE_GRADIENT=0";
+                    << " B per cell of every sub-domain) with '--per-tet-gradient' or LAMINA_FACE_GRADIENT=0";
         warning << ".\n" << MESSAGE::EndWarning;
     }
     return report;

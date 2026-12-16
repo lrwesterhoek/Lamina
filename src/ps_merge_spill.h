@@ -71,10 +71,10 @@ inline bool room(std::string const &dir, double const bytes, double const reserv
 }
 
 // the free space a spill must leave: 2 GB in '--scratch-dir', 16 GB in the system temporary folder (macOS grows its
-// swap files on the boot disk under the same memory pressure). DTFE_SPILL_MIN_GB=X sets it for both.
+// swap files on the boot disk under the same memory pressure). LAMINA_SPILL_MIN_GB=X sets it for both.
 inline double margin(std::string const &scratchDir)
 {
-    if ( Env::isSet( "DTFE_SPILL_MIN_GB" ) ) return std::max( 0., Env::real( "DTFE_SPILL_MIN_GB", 0. ) ) * 1.e9;
+    if ( Env::isSet( "LAMINA_SPILL_MIN_GB" ) ) return std::max( 0., Env::real( "LAMINA_SPILL_MIN_GB", 0. ) ) * 1.e9;
     return scratchDir.empty() ? 16.e9 : 2.e9;
 }
 

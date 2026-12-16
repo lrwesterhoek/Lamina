@@ -9,6 +9,8 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -44,10 +46,32 @@ struct PointStack {
     std::string axis, method;
     int64_t slices = 0, nv = 0, nu = 0;
     std::vector<std::string> fields;
+    std::vector<double> coords;                     // the slices' positions along the axis (side 'slice_coords')
     std::vector<uint8_t> done() const;             // 0/1 per slice
     std::string done_key() const;                   // sha1 of done() as numpy's bool bytes
     bool columns_ready(const std::string& name) const;
     std::string describe() const;                   // PointStack.__repr__
+    bool has(const std::string& name) const;        // a stored field ('speed': with velocity)
+    int64_t index_of(double w) const;               // the slice nearest w along the axis (the first of two)
+
+    // A stored field's values as float, components interleaved: slice k (nv x nu), row j of every slice (slices x nu),
+    // column i of every slice (slices x nv; from the column copy when it is current, else read slice by slice). Stream
+    // counts above 65535 exact from the overflow file; past the end of a file still growing: zeros (pointstack.py).
+    std::vector<float> slice(const std::string& name, int64_t k) const;
+    std::vector<float> row(const std::string& name, int64_t j) const;
+    std::vector<float> column(const std::string& name, int64_t i) const;
+    int64_t column_cost(const std::string& name) const;  // bytes a column read touches
+
+private:
+    struct Overflow {
+        std::mutex m;
+        int64_t size = -1, mtime = 0;
+        std::vector<std::pair<int64_t, uint32_t>> rec;   // (flat index in (slices, nv, nu), count), sorted, unique
+    };
+    std::shared_ptr<Overflow> overflow_ = std::make_shared<Overflow>();
+    std::vector<std::pair<int64_t, uint32_t>> overflow() const;
+    std::vector<float> read_runs(const std::string& file, const StackField& f, const std::vector<int64_t>& offsets,
+                                 int64_t step) const;
 };
 
 // Write the column copies of 'fields' (all the stack holds when empty), 'memory' bytes of slices at a time; a copy

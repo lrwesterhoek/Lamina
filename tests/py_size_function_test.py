@@ -18,7 +18,7 @@ import os
 from _harness import FAIL, PASS, REPO, SKIP, Skip, check, data_root, setup
 
 _FIGS_TMP = setup("size_function_figs_")
-os.environ.setdefault("DTFE_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
+os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
 
 
 N = 64
@@ -372,12 +372,12 @@ def t_help():
 
 
 def t_tng100_raw():
-    """TNG100-3-Dark z = 0 (DTFE_DATA_ROOT), lamina population with --size-rv delta08raw: the raw radius is defined
+    """TNG100-3-Dark z = 0 (LAMINA_DATA_ROOT), lamina population with --size-rv delta08raw: the raw radius is defined
     for >= 90% of the distinct voids (the smoothed delta08: 30%) and its median is 1.5-3 sigma (the smoothed
     delta08's 0.72 sigma follows the smoothing)."""
     from dtfelib import config
     if config.SIMULATION != "TNG100-3-Dark":
-        raise Skip("needs DTFE_SIM=TNG100-3-Dark")
+        raise Skip("needs LAMINA_SIM=TNG100-3-Dark")
     from dtfelib import cli
     if not (cli.sim_dir("TNG100-3-Dark", data_root()) / "snapdir_099").is_dir():
         raise Skip("no TNG100-3-Dark z = 0 grids")
@@ -547,7 +547,7 @@ def t_fixed_r():
             pop.fixed_r_main(Namespace(sim="SYN"), {})
             raise AssertionError("fixed_r_main ran under the ellipsoid gate")
         except SystemExit as ex:
-            assert "DTFE_VOID_GATE=none" in str(ex), ex
+            assert "LAMINA_VOID_GATE=none" in str(ex), ex
     finally:
         config.VOID_GATE = saved
     import subprocess
@@ -630,7 +630,7 @@ def main():
                      ("fixed R: every count half-open [lo, hi), the void at r_hi in none", t_fixed_r_half_open),
                      ("fixed R: smoothings compared on the paired bootstrap, not independent errors",
                       t_fixed_r_paired),
-                     ("TNG100 z = 0 (DTFE_DATA_ROOT): raw radius defined and not the smoothing length", t_tng100_raw)):
+                     ("TNG100 z = 0 (LAMINA_DATA_ROOT): raw radius defined and not the smoothing length", t_tng100_raw)):
         check(name, fn)
     print(f"\n{len(PASS)} passed, {len(FAIL)} failed, {len(SKIP)} skipped")
     return 1 if FAIL else 0

@@ -8,7 +8,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 
 N="${N:-24}"; GRID="${GRID:-48}"; BOX="${BOX:-100.0}"; TH="${TH:-0.3}"
 N2="${N2:-48}"; GRID2="${GRID2:-96}"     # the 2D pancake: particles and cells per side
@@ -17,7 +17,7 @@ STRICT="${STRICT:-1}"                    # 0: the 1D premise and (B) are reporte
 PS_ARGS="${PS_ARGS:---exact}"            # the PS-DTFE run's deposit
 EXTRA="${EXTRA:-}"                       # extra flags for both runs (e.g. --scratch-dir <dir>)
 precision_require "${PS_BIN}" "${DTFE_BIN}"
-TMP="${TWEB_TMP:-${DTFE_TEST_TMP}}"; mkdir -p "${TMP}"
+TMP="${TWEB_TMP:-${LAMINA_TEST_TMP}}"; mkdir -p "${TMP}"
 SNAP="${TMP}/tweb_pancake.hdf5"
 SNAP2="${TMP}/tweb_pancake_2d.hdf5"
 
@@ -112,7 +112,7 @@ import os, sys
 import numpy as np
 tmp, g3, th, std, strict = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), sys.argv[4] == "1", sys.argv[5] == "1"
 do2d, g2 = sys.argv[6] == "1", int(sys.argv[7])
-real = np.dtype(os.environ.get("DTFE_TEST_REAL", "float32"))
+real = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))
 fails = []
 
 def check(ok, msg):

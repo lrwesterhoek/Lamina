@@ -16,6 +16,12 @@ namespace lamina {
 
 namespace json = boost::json;
 
+// lamina's cache root: LAMINA_CACHE_DIR, else ~/Library/Caches/lamina (macOS), $XDG_CACHE_HOME/lamina or ~/.cache/lamina
+std::string cache_root();
+// The folder the Python launcher kept its caches in (~/Library/Caches/DTFE on macOS; $XDG_CACHE_HOME/dtfe, ~/.cache/dtfe
+// or ~/.cache/DTFE elsewhere) when it exists, else empty: a cache already built there keeps being used.
+std::string legacy_cache_dir();
+
 // (size, mtime in ns) of a file; size -1 when it cannot be read.
 struct FileStamp {
     int64_t size = -1, mtime_ns = 0;

@@ -1,9 +1,9 @@
 # IllustrisTNG: drivers, pipeline and slice stacks
 
 For IllustrisTNG snapshots, the scripts work in the folder that holds your simulations, which you name once
-(`export DTFE_DATA_ROOT=/path/to/simulations`, or `-d DIR` for one simulation's folder), and each run names its
-simulation (`-s`, `--sim` or `DTFE_SIM`). A simulation lives in `$DTFE_DATA_ROOT/TNG100/TNG100-3-Dark/` or
-`$DTFE_DATA_ROOT/TNG100-3-Dark/`; each snapshot is a folder `snapdir_NNN` with the merged `combined_NNN.hdf5` and,
+(`export LAMINA_DATA_ROOT=/path/to/simulations`, or `-d DIR` for one simulation's folder), and each run names its
+simulation (`-s`, `--sim` or `LAMINA_SIM`). A simulation lives in `$LAMINA_DATA_ROOT/TNG100/TNG100-3-Dark/` or
+`$LAMINA_DATA_ROOT/TNG100-3-Dark/`; each snapshot is a folder `snapdir_NNN` with the merged `combined_NNN.hdf5` and,
 after a run, the outputs `ps_output.*` (PS-DTFE) or `output.*` (standard DTFE) beside their `.runlog`.
 
 ## Download and merge
@@ -16,7 +16,7 @@ conditions. `./lamina merge` merges the chunks into one h-free file per snapshot
 file; `--verify` compares a file with its chunks; `--delete-chunks` removes chunks only after they verify).
 
 ```bash
-DTFE_SIM=TNG100-3-Dark scripts/download_snapshots.sh 50 99
+LAMINA_SIM=TNG100-3-Dark scripts/download_snapshots.sh 50 99
 ```
 
 ```bash
@@ -29,7 +29,7 @@ DTFE_SIM=TNG100-3-Dark scripts/download_snapshots.sh 50 99
 numbers both run snapshot 99.
 
 ```bash
-DTFE_SIM=TNG100-3-Dark scripts/run_ps_dtfe.sh 50 99
+LAMINA_SIM=TNG100-3-Dark scripts/run_ps_dtfe.sh 50 99
 ```
 
 Both run Exact at 512^3 cells with the density, the velocity and its divergence and shear, `--periodic` and
@@ -61,17 +61,17 @@ The drivers read these environment variables; the command-line options win where
 
 | knob (environment) | meaning | default |
 |---|---|---|
-| `DTFE_DATA_ROOT` | the folder that holds the simulations | none: required (or `-d`) |
-| `DTFE_SIM` (`-s`) | the simulation | none: required |
+| `LAMINA_DATA_ROOT` | the folder that holds the simulations | none: required (or `-d`) |
+| `LAMINA_SIM` (`-s`) | the simulation | none: required |
 | `GRID_SIZE` (`-g`) | cells per axis | 512 |
 | `PADDING` | the padding of each partition or thread sub-box, in mean spacings | standard 15, PS-DTFE 50 |
 | `FIELDS` | the fields | density, velocity, divergence and shear (`_a`) |
 | `SCALAR_DATASET` | a per-particle dataset gridded as the scalar; adds `scalar_a` and `density_a` | unset |
 | `OUTPUT_PREFIX` | the files' prefix; `run_dtfe.sh` refuses a `ps_*` prefix | `ps_output` (PS-DTFE), `output` |
 | `LAMBDA_TH` | the T-web and V-web threshold (`--lambda-th`) | 0.3 |
-| `DTFE_GPU` (`-m`) | the device: `1` the GPU, `0` the CPU, `auto` as unset; passed on | unset: the program's pick |
-| `DTFE_RUN_MODE` (`--run-mode`) | `gentle`, `balanced` or `performance`, handed to the program | unset: its default |
-| `DTFE_EXACT_AVERAGE` (`-e`, `--sampled`) | `1` Exact, `0` Fast | 1 |
+| `LAMINA_GPU` (`-m`) | the device: `1` the GPU, `0` the CPU, `auto` as unset; passed on | unset: the program's pick |
+| `LAMINA_RUN_MODE` (`--run-mode`) | `gentle`, `balanced` or `performance`, handed to the program | unset: its default |
+| `LAMINA_EXACT_AVERAGE` (`-e`, `--sampled`) | `1` Exact, `0` Fast | 1 |
 | `SUBSAMPLES` (`-n`) | the Fast count k (k^3 points per cell); alone it selects Fast | unset: the program's own |
 | `FACE_GRADIENT` | `1` passes `--face-gradient`, `0` `--per-tet-gradient`; empty: the program's route | empty |
 | `GPU_SHARE` | PS-DTFE: `--gpu-share`, passed when not `auto` | `auto` |
@@ -89,8 +89,8 @@ The drivers read these environment variables; the command-line options win where
 | `PS_LAGRANGIAN_INPUT` | PS-DTFE: the initial-positions file, passed when it exists | `combined_ics.hdf5` of the sim |
 | `PS_LAGRANGIAN_PADDING` | PS-DTFE: `--ps-lagrangian-padding` | unset: the program's 8 |
 | `PARALLEL_TRIANGULATION` | PS-DTFE: `1` passes `--parallel-triangulation` | 0 |
-| `DTFE_PRECISION` | `double` runs `DTFE-double` and `PS-DTFE-double` | `single` |
-| `DTFE_RESUME` | `0` starts a killed partitioned run over instead of resuming it | 1 |
+| `LAMINA_PRECISION` | `double` runs `DTFE-double` and `PS-DTFE-double` | `single` |
+| `LAMINA_RESUME` | `0` starts a killed partitioned run over instead of resuming it | 1 |
 | `AUTO_TUNE_REPORT` | `1`: only the auto-tuner's report per snapshot | 0 |
 | `DRY_RUN` | `1`: print the commands, run nothing | 0 |
 | `SPACE_CHECK` | `0` skips the free-space check | 1 |
@@ -135,9 +135,9 @@ one value of every row of every slice; `./lamina columns <stack folder>` writes 
 once (`<file>.cols`, as big as the field) so those planes are one contiguous read.
 
 ```bash
-DTFE_SIM=TNG100-3-Dark ./lamina stack --snap 99 --nu 4096 --slices 512
-DTFE_SIM=TNG100-3-Dark ./lamina stack --snap 99 --method exact --nu 4096 --slices 1024
-DTFE_SIM=TNG100-3-Dark ./lamina stack --snap 99 --method exact --grid 2048 --favor speed
+LAMINA_SIM=TNG100-3-Dark ./lamina stack --snap 99 --nu 4096 --slices 512
+LAMINA_SIM=TNG100-3-Dark ./lamina stack --snap 99 --method exact --nu 4096 --slices 1024
+LAMINA_SIM=TNG100-3-Dark ./lamina stack --snap 99 --method exact --grid 2048 --favor speed
 python3 python/plot/plot_pointeval_stack.py '<data root>/TNG100/TNG100-3-Dark/snapdir_099/pointeval_stack_z4096x512' --slice 255
 ./lamina columns '<data root>/TNG100/TNG100-3-Dark/snapdir_099/exact_stack_z4096x1024'
 ```

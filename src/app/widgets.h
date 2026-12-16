@@ -1,4 +1,4 @@
-// The app's own small widgets and widget helpers, as the launcher's (python/gui/app_widgets.py): the run tabs' choice
+// The app's own small widgets and widget helpers, as the launcher's (tests/reference/gui/app_widgets.py): the run tabs' choice
 // rows, folding groups, grey notes, the tick-box delegate and the form helpers. No moc: a widget's "signal" is a list
 // of callbacks (on_changed, on_opened, on_clicked).
 #pragma once

@@ -1,5 +1,5 @@
 """Explore's flow lines in C++ (src/analysis/explore_flow.cc, `lamina explore flow`), reviewed against the launcher's
-python/gui/flow.py, which they replace. Where they keep flow.py's rules they must equal it: numpy's default_rng jitter of
+tests/reference/gui/flow.py, which they replace. Where they keep flow.py's rules they must equal it: numpy's default_rng jitter of
 the seeds (SeedSequence + PCG64), the flow grid averaged by volume (block means, units, the trilinear sample, the .npy
 kept in the cache: the same file names, each side reads the other's), the snapshots a line runs through and why there
 are none, the steps in a, path lines and streaklines from flow.py's even seed lattice, with the canvas's opacity bands
@@ -17,9 +17,9 @@ import numpy as np
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_explore_flow_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_flow_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
-os.environ.pop("DTFE_DATA_ROOT", None)
+os.environ.pop("LAMINA_DATA_ROOT", None)
 
 import flow as F  # noqa: E402
 import grids as G  # noqa: E402
@@ -194,6 +194,11 @@ def t_grid():
             p.write_bytes((PY_CACHE / p.name).read_bytes())
     again = lamina(ARGS, reqs)
     assert all(a.get("values") == b.get("values") for a, b in zip(again, got))
+    # without a cache_dir: lamina's own cache (LAMINA_CACHE_DIR/flow), as its void catalogues
+    own = Path(os.environ["LAMINA_CACHE_DIR"]) / "flow"
+    lamina(ARGS, [{k: v for k, v in r.items() if k != "cache_dir"} for r in reqs])
+    own_files = sorted(p.name for p in own.glob("*.npy") if not p.name.endswith(".rho.npy"))
+    assert own_files == py_files, ("not in lamina's cache", own_files, py_files)
     return f"{len(reqs)} outputs: values, samples, units, sources equal; {kept} cached flow grids identical files"
 
 
@@ -346,7 +351,7 @@ def t_mass_seeds():
         want = (np.exp(2.0) - 1.0) / (np.exp(2.0) - np.exp(-2.0))
         got = float(np.mean(xs > 0))
         assert abs(got - want) < 1.5 / count, (got, want)
-    area = lamina(ARGS, [dict(r, seeding="area", op="mass_seeds", output=str(BY_ROOT[str(Path(DIRS[0]) / "plane_a")].root))])
+    lamina(ARGS, [dict(r, seeding="area", op="mass_seeds", output=str(BY_ROOT[str(Path(DIRS[0]) / "plane_a")].root))])
     return f"seeds follow the mass ({got:.2f} of them where {want:.2f} of the mass is), the same every time"
 
 
@@ -422,6 +427,151 @@ def t_paths_mass():
     return f"{len(reqs)} path/streak requests with mass seeds and the flow grid by mass run, offsets per point"
 
 
+# ---------------------------------------------------------------------- particle paths (matched by ID)
+P_H, P_OM, P_OL, P_BOX = 0.6774, 0.3089, 0.6911, 35000.0       # the merged files' h-free kpc box
+
+
+def p_hubble(a):
+    return 100.0 * P_H * np.sqrt(P_OM / a ** 3 + (1.0 - P_OM - P_OL) / a ** 2 + P_OL)
+
+
+def mix64(z):
+    z = np.asarray(z, np.uint64)
+    with np.errstate(over="ignore"):
+        z = (z ^ (z >> np.uint64(30))) * np.uint64(0xbf58476d1ce4e5b9)
+        z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94d049bb133111eb)
+    return z ^ (z >> np.uint64(31))
+
+
+def p_build(tmp):
+    """Dark-matter particles on X(a) = X0 + S a^2 (Mpc, periodic), stored as TNG's merged files store them: h-free
+    ckpc float32 positions, sqrt(a) times the peculiar velocity, uint64 IDs, in a different order in every snapshot.
+    The particle file at z = 2 has no PartType1 (an end without particles)."""
+    import h5py
+    rng = np.random.default_rng(41)
+    n, L = 6000, P_BOX / 1000.0
+    ids = np.unique(rng.integers(0, 2 ** 63, n + 50, dtype=np.uint64))[:n] * np.uint64(2) + np.uint64(1)   # high bit too
+    ids = ids[rng.permutation(n)]
+    x0 = rng.uniform(0, L, (n, 3))
+    sv = rng.normal(0, 4.0, (n, 3))                 # up to ~15 Mpc between z = 1 and 0: many cross the box's faces
+    root = tmp / "pdata"
+    sim = root / "TNG50-3-Dark"
+    for snap, z in ((33, 2.0), (50, 1.0), (67, 0.5), (99, 0.0)):
+        d = sim / f"snapdir_{snap:03d}"
+        f = d / f"combined_{snap:03d}.hdf5"
+        snapshot(f, box_kpc=P_BOX, z=z, h=P_H, om=P_OM, ol=P_OL)
+        write(d / "ps_output.a_den", (rng.random((16,) * 3) + 0.5).astype(np.float32))
+        write(d / "ps_output.a_vel", velocity(16, 3, rng, 300.0, 0.1 * snap))
+        if snap == 33:
+            continue
+        a = 1.0 / (1.0 + z)
+        x = np.mod(x0 + sv * a * a, L)
+        vpec = a * a * p_hubble(a) * 2.0 * sv * a
+        o = rng.permutation(n)
+        with h5py.File(f, "a") as h:
+            g = h.create_group("PartType1")
+            g["Coordinates"] = (x[o] / L * P_BOX).astype(np.float32)
+            g["ParticleIDs"] = ids[o]
+            g["Velocities"] = (vpec[o] / np.sqrt(a)).astype(np.float32)
+    outs = [o for _t, o in G.find_outputs(str(root), [])]
+    return root, {round(float(o.redshift), 3): str(o.root) for o in outs}, (ids, x0, sv)
+
+
+def p_read(path):
+    import h5py
+    with h5py.File(path, "r") as h:
+        a = 1.0 / (1.0 + float(h["Header"].attrs["Redshift"]))
+        box = float(h["Header"].attrs["BoxSize"])
+        pt = h["PartType1"]
+        return a, np.asarray(pt["ParticleIDs"][:]), np.mod(pt["Coordinates"][:].astype(float) / box, 1.0), \
+            pt["Velocities"][:].astype(float) * np.sqrt(a)
+
+
+def p_expect(files, a_shown, axis, rest, pos, hw, lo, hi, count, truth):
+    """The lines particle_paths must draw, worked out here from the files alone, and the true X0 + S a^2 curves."""
+    L = P_BOX / 1000.0
+    snaps = sorted((p_read(f) for f in files), key=lambda s: s[0])
+    at = int(np.argmin([abs(s[0] - a_shown) for s in snaps]))
+    _a, ids, fr, _v = snaps[at]
+    x = fr * L
+    off = np.mod(x[:, axis] - pos + 0.5 * L, L) - 0.5 * L
+    keep = np.abs(off) <= hw
+    for j in range(2):
+        v = lo[j] + np.mod(x[:, rest[j]] - lo[j], L)
+        keep &= v <= hi[j]
+        x[:, rest[j]] = v
+    x[:, axis] = pos + off
+    idx = np.nonzero(keep)[0]
+    idx = idx[np.argsort(mix64(ids[idx]), kind="stable")][:count * count]
+    idx = idx[np.argsort(ids[idx])]
+    a_s = np.array([s[0] for s in snaps])
+    t = np.linspace(a_s[0], a_s[-1], 96)
+    lines, true = [], []
+    tid, tx0, tsv = truth
+    for i in idx:
+        X, M = [], []
+        for a, sid, sfr, svel in snaps:
+            r = int(np.nonzero(sid == ids[i])[0][0])
+            X.append(sfr[r] * L)
+            M.append(svel[r] / (a * a * p_hubble(a)))
+        X[at] = x[i].copy()
+        for j in range(at + 1, len(X)):
+            X[j] = X[j] - L * np.rint((X[j] - X[j - 1]) / L)
+        for j in range(at - 1, -1, -1):
+            X[j] = X[j] - L * np.rint((X[j] - X[j + 1]) / L)
+        X, M = np.array(X), np.array(M)
+        j = np.clip(np.searchsorted(a_s, t, side="left") - 1, 0, len(a_s) - 2)
+        h = a_s[j + 1] - a_s[j]
+        u = np.clip((t - a_s[j]) / h, 0, 1)[:, None]
+        c = ((1 + 2 * u) * (1 - u) ** 2 * X[j] + u * (1 - u) ** 2 * h[:, None] * M[j] + u * u * (3 - 2 * u) * X[j + 1]
+             + u * u * (u - 1) * h[:, None] * M[j + 1])
+        lines.append(c[:, rest])
+        k = int(np.nonzero(tid == ids[i])[0][0])
+        q = tx0[k] + tsv[k] * t[:, None] ** 2
+        q += x[i] - (tx0[k] + tsv[k] * a_s[at] ** 2)            # the shown position as picked (a box shift)
+        true.append(q[:, rest])
+    return lines, true
+
+
+def t_particles():
+    proot, by_z, truth = p_build(TMP)
+    pargs = ["flow", "--root", str(proot)]
+    files = {z: str(next(Path(r).parent.glob("combined_*.hdf5"))) for z, r in by_z.items() if z < 2}
+    cases = [(0.5, 0.0, 2, 3.0, 0.8, [-4.0, 5.0], [20.0, 30.0], 7),     # z 0.5 -> 0, a window over the box's face
+             (0.5, 1.0, 0, 30.0, 1.5, [0.0, 0.0], [35.0, 35.0], 12),     # z 0.5 -> 1 (the shown end is the late one)
+             (0.0, 1.0, 1, 17.5, 0.0, [10.0, 10.0], [25.0, 25.0], 30),   # three snapshots; half_width: half a cell
+             ]
+    reqs = []
+    for z, z2, axis, pos, hw, lo, hi, count in cases:
+        rest = [a for a in range(3) if a != axis]
+        reqs.append(dict(SETTINGS, op="compute", mode="particles", output=by_z[z], other=by_z[z2], axis=axis,
+                         rest=rest, position=pos, half_width=hw, lo=lo, hi=hi, count=count))
+    chunked = [dict(r, particle_chunk=7) for r in reqs]
+    bad = dict(reqs[0], other=by_z[2.0])
+    got = lamina(pargs, reqs + chunked + [bad])
+    n = 0
+    for r, g, gc in zip(reqs, got, got[len(reqs):]):
+        assert "error" not in g, (r, g["error"])
+        assert g == gc, "particle_chunk changes the result"
+        z, z2 = [k for k, v in by_z.items() if v == r["output"]][0], [k for k, v in by_z.items() if v == r["other"]][0]
+        use = [files[k] for k in sorted(files) if min(z, z2) <= k <= max(z, z2)]
+        hw = r["half_width"] or 0.5 * P_BOX / 1000.0 / 16
+        want, true = p_expect(use, 1.0 / (1.0 + z), r["axis"], r["rest"], r["position"], hw, r["lo"], r["hi"],
+                              r["count"], truth)
+        assert len(g["lines"]) == len(want) > 0, (r, len(g["lines"]), len(want))
+        assert g["snapshots"] == len(use) and sorted(g["grids"]) == sorted(Path(f).name for f in use), g["grids"]
+        for gl, wl, tl in zip(g["lines"], want, true):
+            gl = arr(gl)
+            assert np.max(np.abs(gl - wl)) < 1e-9, (r, np.max(np.abs(gl - wl)))
+            assert np.max(np.abs(gl - tl)) < 2e-3, (r, "far from X0 + S a^2", np.max(np.abs(gl - tl)))
+        assert len(g["across"]) == len(g["lines"]) and len(g["bands"]) > 0
+        n += len(want)
+    e = got[-1].get("error", "")
+    assert "no particle paths: at z = 2.00" in e and "PartType1" in e, e
+    return f"{n} particle paths over {len(reqs)} slices: the picked particles, their IDs followed through shuffled " \
+           f"files, the Hermite curves (= X0 + S a^2 within 2e-3 Mpc), chunked reads equal, an end without particles"
+
+
 def main():
     check("seeds: numpy's default_rng jitter (lamina explore flow seeds == flow.seed_points)", t_seeds)
     check("the flow grid: block averages, units, samples, the cached .npy shared with Python", t_grid)
@@ -432,6 +582,7 @@ def main():
     check("seeds placed by mass", t_mass_seeds)
     check("evenly spaced streamlines: follow the flow, keep apart, fill the window, close around a vortex", t_even_streamlines)
     check("path lines and streaklines with seeds and the flow grid by mass, offsets from the slice", t_paths_mass)
+    check("particle paths: the slab's particles matched by ID through the snapshot files, Hermite curves in a", t_particles)
     raise SystemExit(summary())
 
 

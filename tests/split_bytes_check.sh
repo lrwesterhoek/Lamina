@@ -6,7 +6,7 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair (SKIP below)
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair (SKIP below)
 precision_require "${DTFE_BIN}"
 if precision_double; then
     echo "SKIP: the double build keeps its double CPU sums, its double vertex star sums and CGAL's single-cell"
@@ -17,13 +17,13 @@ fi
 [ -x "${DTFE_BIN}" ] || { echo "FAIL: ${DTFE_BIN} is not built"; exit 1; }
 SNAP="demo/z0_64.gadget"
 [ -f "$SNAP" ] || { echo "FAIL: $SNAP is missing (it is tracked in the repository)"; exit 1; }
-TMP="${DTFE_TEST_TMP}/split_bytes_check"
+TMP="${LAMINA_TEST_TMP}/split_bytes_check"
 rm -rf "$TMP"; mkdir -p "$TMP/u1"
 GPU=0
 [ -n "$(gpu_backend_of o)" ] && GPU=1
 # what steers a run's sums, from the caller's shell: every case sets its own
-unset DTFE_TEST_RUN_UNIT_SHIFT DTFE_FACE_CHECK DTFE_FACE_GRADIENT DTFE_TRIANGULATION_THREADS DTFE_DEPOSIT_THREADS \
-      DTFE_GPU_ITEMS DTFE_GPU_FAULT_AT DTFE_GPU_TIMING OMP_NUM_THREADS
+unset LAMINA_TEST_RUN_UNIT_SHIFT LAMINA_FACE_CHECK LAMINA_FACE_GRADIENT LAMINA_TRIANGULATION_THREADS LAMINA_DEPOSIT_THREADS \
+      LAMINA_GPU_ITEMS LAMINA_GPU_FAULT_AT LAMINA_GPU_TIMING OMP_NUM_THREADS
 # pass / fail (FAIL=1 on a failure): tests/lib.sh
 note() { echo "   NOTE  $*"; }
 
@@ -42,7 +42,7 @@ run() {
     [ $# -gt 0 ] && shift
     for e in ${envs[@]+"${envs[@]}"}; do
         case "$e" in
-            DTFE_TEST_RUN_UNIT_SHIFT=*) ushift="${e#*=}" ;;
+            LAMINA_TEST_RUN_UNIT_SHIFT=*) ushift="${e#*=}" ;;
         esac
     done
     for a in "$@"; do [ "$a" = "--gpu" ] && gpu=1; done
@@ -99,7 +99,7 @@ no_drops() {
         fail "$1: shares were left out ($(grep -a -o 'left out ([^)]*)' "$TMP/$2.log" | head -1))"
     else pass "$1: no share left out"; fi
 }
-# timing_words <run> <text>: whether every exact batch's timing line of the run (DTFE_GPU_TIMING=1) names the sums
+# timing_words <run> <text>: whether every exact batch's timing line of the run (LAMINA_GPU_TIMING=1) names the sums
 # 'text' (and there is at least one)
 timing_words() {
     local nx nw
@@ -111,29 +111,29 @@ timing_words() {
 
 echo ">> S2: the CPU exact average, --partition 1 1 1 / 2 2 2 / 3 3 3 (OMP_NUM_THREADS 1 / 4 / 6)"
 run c_p1 OMP_NUM_THREADS=1 -- "${F[@]}" --partition 1 1 1
-run c_p2 OMP_NUM_THREADS=4 DTFE_DEPOSIT_THREADS=1 -- "${F[@]}" --partition 2 2 2
+run c_p2 OMP_NUM_THREADS=4 LAMINA_DEPOSIT_THREADS=1 -- "${F[@]}" --partition 2 2 2
 run c_p3 OMP_NUM_THREADS=6 -- "${F[@]}" --partition 3 3 3
 expect_same "S2 CPU, 2 2 2 (teams of 4) == 1 1 1" c_p1 c_p2
 expect_same "S2 CPU, 3 3 3 (teams of 6) == 1 1 1" c_p1 c_p3
-run c_d6 OMP_NUM_THREADS=4 DTFE_DEPOSIT_THREADS=6 -- "${F[@]}" --partition 2 2 2
+run c_d6 OMP_NUM_THREADS=4 LAMINA_DEPOSIT_THREADS=6 -- "${F[@]}" --partition 2 2 2
 expect_same "S2 CPU at 2 2 2, 6 deposit threads per sub-domain == 1" c_p2 c_d6
 
-echo ">> S2: DTFE_TEST_RUN_UNIT_SHIFT=-20"
-run c_m1 OMP_NUM_THREADS=1 DTFE_TEST_RUN_UNIT_SHIFT=-20 -- "${F[@]}" --partition 1 1 1
-run c_m3 OMP_NUM_THREADS=6 DTFE_TEST_RUN_UNIT_SHIFT=-20 -- "${F[@]}" --partition 3 3 3
+echo ">> S2: LAMINA_TEST_RUN_UNIT_SHIFT=-20"
+run c_m1 OMP_NUM_THREADS=1 LAMINA_TEST_RUN_UNIT_SHIFT=-20 -- "${F[@]}" --partition 1 1 1
+run c_m3 OMP_NUM_THREADS=6 LAMINA_TEST_RUN_UNIT_SHIFT=-20 -- "${F[@]}" --partition 3 3 3
 expect_same "S2 CPU at shift -20, 3 3 3 == 1 1 1" c_m1 c_m3
 expect_moved "S2 the shift reaches the CPU words: shift -20 against shift 0 (1 1 1)" c_p1 c_m1
 
-echo ">> S3: DTFE_FACE_CHECK=1 on the CPU (the deposit's gradient computed too, the face words replacing it)"
-run c_k1 OMP_NUM_THREADS=1 DTFE_FACE_CHECK=1 -- "${F[@]}" --partition 1 1 1
-run c_k3 OMP_NUM_THREADS=6 DTFE_FACE_CHECK=1 -- "${F[@]}" --partition 3 3 3
+echo ">> S3: LAMINA_FACE_CHECK=1 on the CPU (the deposit's gradient computed too, the face words replacing it)"
+run c_k1 OMP_NUM_THREADS=1 LAMINA_FACE_CHECK=1 -- "${F[@]}" --partition 1 1 1
+run c_k3 OMP_NUM_THREADS=6 LAMINA_FACE_CHECK=1 -- "${F[@]}" --partition 3 3 3
 if grep -aq "FACE-CHECK" "$TMP/c_k1.log" && grep -aq "FACE-CHECK" "$TMP/c_k3.log"; then
-    expect_same "S3 CPU with DTFE_FACE_CHECK=1, 3 3 3 == 1 1 1" c_k1 c_k3
-    expect_same "S3 CPU, DTFE_FACE_CHECK=1 == the face default (1 1 1)" c_p1 c_k1
-else fail "S3 CPU: DTFE_FACE_CHECK=1 printed no FACE-CHECK line (see $TMP/c_k1.log, $TMP/c_k3.log)"; fi
+    expect_same "S3 CPU with LAMINA_FACE_CHECK=1, 3 3 3 == 1 1 1" c_k1 c_k3
+    expect_same "S3 CPU, LAMINA_FACE_CHECK=1 == the face default (1 1 1)" c_p1 c_k1
+else fail "S3 CPU: LAMINA_FACE_CHECK=1 printed no FACE-CHECK line (see $TMP/c_k1.log, $TMP/c_k3.log)"; fi
 
-echo ">> S4: the parallel insert on the CPU (DTFE_TRIANGULATION_THREADS=6) against the sequential one"
-run c_ti OMP_NUM_THREADS=6 DTFE_TRIANGULATION_THREADS=6 -- "${F[@]}" --partition 1 1 1 --max-concurrent 1
+echo ">> S4: the parallel insert on the CPU (LAMINA_TRIANGULATION_THREADS=6) against the sequential one"
+run c_ti OMP_NUM_THREADS=6 LAMINA_TRIANGULATION_THREADS=6 -- "${F[@]}" --partition 1 1 1 --max-concurrent 1
 ins="$(grep -a -o '(parallel, TBB, [0-9]* threads)' "$TMP/c_ti.log" | head -1)"
 if [ -n "$ins" ]; then
     expect_same "S4 CPU, the insert $ins == the sequential insert (1 1 1)" c_p1 c_ti
@@ -143,13 +143,13 @@ else
 fi
 
 echo ">> O1, O2: shift +17 (the host carries) and +60 (the share cap) on the CPU, density_a velocity_a"
-run c_o1 OMP_NUM_THREADS=1 DTFE_TEST_RUN_UNIT_SHIFT=17 -- "${FDV[@]}" --partition 1 1 1
-run c_o3 OMP_NUM_THREADS=6 DTFE_TEST_RUN_UNIT_SHIFT=17 -- "${FDV[@]}" --partition 3 3 3
+run c_o1 OMP_NUM_THREADS=1 LAMINA_TEST_RUN_UNIT_SHIFT=17 -- "${FDV[@]}" --partition 1 1 1
+run c_o3 OMP_NUM_THREADS=6 LAMINA_TEST_RUN_UNIT_SHIFT=17 -- "${FDV[@]}" --partition 3 3 3
 no_drops "O1 CPU at shift +17, 1 1 1" c_o1
 no_drops "O1 CPU at shift +17, 3 3 3" c_o3
 expect_same "O1 CPU at shift +17, 3 3 3 == 1 1 1" c_o1 c_o3
-run c_x1 OMP_NUM_THREADS=1 DTFE_TEST_RUN_UNIT_SHIFT=60 -- "${FDV[@]}" --partition 1 1 1
-run c_x3 OMP_NUM_THREADS=6 DTFE_TEST_RUN_UNIT_SHIFT=60 -- "${FDV[@]}" --partition 3 3 3
+run c_x1 OMP_NUM_THREADS=1 LAMINA_TEST_RUN_UNIT_SHIFT=60 -- "${FDV[@]}" --partition 1 1 1
+run c_x3 OMP_NUM_THREADS=6 LAMINA_TEST_RUN_UNIT_SHIFT=60 -- "${FDV[@]}" --partition 3 3 3
 for r in c_x1 c_x3; do
     w="$(grep -a -o 'left out (density grid [0-9]*, velocity grid [0-9]*' "$TMP/$r.log" | head -1)"
     if [ -n "$w" ] && [ "$(grep -a -c 'share(s) of the exact fixed-point sums' "$TMP/$r.log")" = 1 ]; then
@@ -160,9 +160,9 @@ expect_same "O2 CPU at shift +60, 3 3 3 == 1 1 1" c_x1 c_x3
 
 if [ "$GPU" = "1" ]; then
     echo ">> S1: the GPU exact average, --partition 1 1 1 / 2 2 2 / 3 3 3 (OMP_NUM_THREADS 1 / 4 / 6)"
-    run g_p1 OMP_NUM_THREADS=1 DTFE_GPU_TIMING=1 -- "${F[@]}" --gpu --partition 1 1 1
+    run g_p1 OMP_NUM_THREADS=1 LAMINA_GPU_TIMING=1 -- "${F[@]}" --gpu --partition 1 1 1
     run g_p2 OMP_NUM_THREADS=4 -- "${F[@]}" --gpu --partition 2 2 2
-    run g_p3 OMP_NUM_THREADS=6 DTFE_GPU_TIMING=1 -- "${F[@]}" --gpu --partition 3 3 3
+    run g_p3 OMP_NUM_THREADS=6 LAMINA_GPU_TIMING=1 -- "${F[@]}" --gpu --partition 3 3 3
     for r in g_p1 g_p3; do
         if t="$(timing_words "$r" 'run-wide 128-bit fixed-point sums')"; then
             pass "S1 $r: every exact batch sums in the run-wide 128-bit words ($t timing lines)"
@@ -171,26 +171,26 @@ if [ "$GPU" = "1" ]; then
     expect_same "S1 GPU, 2 2 2 (teams of 4) == 1 1 1" g_p1 g_p2
     expect_same "S1 GPU, 3 3 3 (teams of 6) == 1 1 1" g_p1 g_p3
 
-    echo ">> S1: DTFE_TEST_RUN_UNIT_SHIFT=-20"
-    run g_m1 OMP_NUM_THREADS=1 DTFE_TEST_RUN_UNIT_SHIFT=-20 -- "${F[@]}" --gpu --partition 1 1 1
-    run g_m3 OMP_NUM_THREADS=6 DTFE_TEST_RUN_UNIT_SHIFT=-20 -- "${F[@]}" --gpu --partition 3 3 3
+    echo ">> S1: LAMINA_TEST_RUN_UNIT_SHIFT=-20"
+    run g_m1 OMP_NUM_THREADS=1 LAMINA_TEST_RUN_UNIT_SHIFT=-20 -- "${F[@]}" --gpu --partition 1 1 1
+    run g_m3 OMP_NUM_THREADS=6 LAMINA_TEST_RUN_UNIT_SHIFT=-20 -- "${F[@]}" --gpu --partition 3 3 3
     expect_same "S1 GPU at shift -20, 3 3 3 == 1 1 1" g_m1 g_m3
     expect_moved "S1 the shift reaches the GPU words: shift -20 against shift 0 (1 1 1)" g_p1 g_m1
 
-    echo ">> S3: DTFE_FACE_CHECK=1 on the GPU; the face family of the GPU's 3 3 3 against the CPU's"
-    run g_k1 OMP_NUM_THREADS=1 DTFE_FACE_CHECK=1 -- "${F[@]}" --gpu --partition 1 1 1
-    run g_k3 OMP_NUM_THREADS=6 DTFE_FACE_CHECK=1 -- "${F[@]}" --gpu --partition 3 3 3
+    echo ">> S3: LAMINA_FACE_CHECK=1 on the GPU; the face family of the GPU's 3 3 3 against the CPU's"
+    run g_k1 OMP_NUM_THREADS=1 LAMINA_FACE_CHECK=1 -- "${F[@]}" --gpu --partition 1 1 1
+    run g_k3 OMP_NUM_THREADS=6 LAMINA_FACE_CHECK=1 -- "${F[@]}" --gpu --partition 3 3 3
     if grep -aq "FACE-CHECK" "$TMP/g_k1.log" && grep -aq "FACE-CHECK" "$TMP/g_k3.log"; then
-        expect_same "S3 GPU with DTFE_FACE_CHECK=1, 3 3 3 == 1 1 1" g_k1 g_k3
-        expect_same "S3 GPU, DTFE_FACE_CHECK=1 == the face default (1 1 1)" g_p1 g_k1
-    else fail "S3 GPU: DTFE_FACE_CHECK=1 printed no FACE-CHECK line (see $TMP/g_k1.log, $TMP/g_k3.log)"; fi
+        expect_same "S3 GPU with LAMINA_FACE_CHECK=1, 3 3 3 == 1 1 1" g_k1 g_k3
+        expect_same "S3 GPU, LAMINA_FACE_CHECK=1 == the face default (1 1 1)" g_p1 g_k1
+    else fail "S3 GPU: LAMINA_FACE_CHECK=1 printed no FACE-CHECK line (see $TMP/g_k1.log, $TMP/g_k3.log)"; fi
     d=""
     for e in .a_velDiv .a_velShear; do cmp -s "$TMP/c_p3$e" "$TMP/g_p3$e" || d="$d $e"; done
     if [ -z "$d" ]; then pass "S3 the GPU's 3 3 3 face family == the CPU's (byte-identical)"
     else fail "S3 the GPU's 3 3 3 face family differs from the CPU's:$d"; fi
 
-    echo ">> S4: the parallel insert with --gpu (DTFE_TRIANGULATION_THREADS=6) against the sequential one"
-    run g_ti OMP_NUM_THREADS=6 DTFE_TRIANGULATION_THREADS=6 -- "${F[@]}" --gpu --partition 1 1 1 --max-concurrent 1
+    echo ">> S4: the parallel insert with --gpu (LAMINA_TRIANGULATION_THREADS=6) against the sequential one"
+    run g_ti OMP_NUM_THREADS=6 LAMINA_TRIANGULATION_THREADS=6 -- "${F[@]}" --gpu --partition 1 1 1 --max-concurrent 1
     ins="$(grep -a -o '(parallel, TBB, [0-9]* threads)' "$TMP/g_ti.log" | head -1)"
     if [ -n "$ins" ]; then
         expect_same "S4 GPU, the insert $ins == the sequential insert (1 1 1)" g_p1 g_ti
@@ -200,14 +200,14 @@ if [ "$GPU" = "1" ]; then
     fi
 
     echo ">> O1: shift +40 on the GPU (device limbs 2 and 3), density_a velocity_a"
-    run g_o1 OMP_NUM_THREADS=1 DTFE_TEST_RUN_UNIT_SHIFT=40 -- "${FDV[@]}" --gpu --partition 1 1 1
-    run g_o3 OMP_NUM_THREADS=6 DTFE_TEST_RUN_UNIT_SHIFT=40 -- "${FDV[@]}" --gpu --partition 3 3 3
+    run g_o1 OMP_NUM_THREADS=1 LAMINA_TEST_RUN_UNIT_SHIFT=40 -- "${FDV[@]}" --gpu --partition 1 1 1
+    run g_o3 OMP_NUM_THREADS=6 LAMINA_TEST_RUN_UNIT_SHIFT=40 -- "${FDV[@]}" --gpu --partition 3 3 3
     no_drops "O1 GPU at shift +40, 1 1 1" g_o1
     no_drops "O1 GPU at shift +40, 3 3 3" g_o3
     expect_same "O1 GPU at shift +40, 3 3 3 == 1 1 1" g_o1 g_o3
 
     echo ">> O2 on the GPU: shift +60, one domain (the device's share cap, fixed_words.metal.inc shareLimbs)"
-    run g_x1 OMP_NUM_THREADS=1 DTFE_TEST_RUN_UNIT_SHIFT=60 -- "${FDV[@]}" --gpu --partition 1 1 1
+    run g_x1 OMP_NUM_THREADS=1 LAMINA_TEST_RUN_UNIT_SHIFT=60 -- "${FDV[@]}" --gpu --partition 1 1 1
     w="$(grep -a -o 'left out (density grid [0-9]*, velocity grid [0-9]*' "$TMP/g_x1.log" | head -1)"
     if [ -n "$w" ] && [ "$(grep -a -c 'share(s) of the exact fixed-point sums' "$TMP/g_x1.log")" = 1 ]; then
         pass "O2 g_x1 warns once about its left-out shares: ${w#left out (}"
@@ -219,7 +219,7 @@ fi
 echo ">> O1: the shifted runs against shift 0, each grid within 1e-6 of its rms"
 pairs=(c_o1 c_p1)
 [ "$GPU" = "1" ] && pairs+=(g_o1 g_p1)
-"$PY" - "$TMP" "${DTFE_TEST_REAL}" "${pairs[@]}" <<'PY' || FAIL=1
+"$PY" - "$TMP" "${LAMINA_TEST_REAL}" "${pairs[@]}" <<'PY' || FAIL=1
 import sys
 import numpy as np
 tmp, dt = sys.argv[1], sys.argv[2]

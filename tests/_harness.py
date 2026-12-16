@@ -20,12 +20,14 @@ class Skip(Exception):
 
 def setup(prefix, paths=("python", "python/plot"), mpl_agg=True, figures_sub=None):
     """The suites' preamble: each of 'paths' (repo-relative) put at the front of sys.path, a fresh temp folder
-    (mkdtemp 'prefix') as DTFE_FIGURES_ROOT (or its subfolder 'figures_sub') and lamina's cache folder, removed at
+    (mkdtemp 'prefix') as LAMINA_FIGURES_ROOT (or its subfolder 'figures_sub') and lamina's cache folder, removed at
     exit. Returns the temp folder."""
     for p in paths:
         sys.path.insert(0, str(REPO / p))
+    if "tests/reference/gui" in paths:
+        _renamed_reference()
     tmp = tempfile.mkdtemp(prefix=prefix)
-    os.environ["DTFE_FIGURES_ROOT"] = str(Path(tmp) / figures_sub) if figures_sub else tmp
+    os.environ["LAMINA_FIGURES_ROOT"] = str(Path(tmp) / figures_sub) if figures_sub else tmp
     # lamina's own cache (catalogues of read-only folders, the fate links) in the temp folder: a suite never writes
     # the user's (a test that wants another sets LAMINA_CACHE_DIR after this)
     os.environ["LAMINA_CACHE_DIR"] = str(Path(tmp) / "lamina_cache")
@@ -35,17 +37,52 @@ def setup(prefix, paths=("python", "python/plot"), mpl_agg=True, figures_sub=Non
     return tmp
 
 
+def _renamed_reference():
+    """The frozen reference (tests/reference/gui) predates the DTFE_* -> LAMINA_* rename (python/dtfelib/_legacy_env.py):
+    its modules are imported with each renamed variable's old name replaced by the new one, so it reads and writes the
+    variables the app does. The files on disk stay as they were."""
+    import importlib.machinery
+    import importlib.util
+    import re
+    if any(getattr(f, "_lamina_renamed", False) for f in sys.meta_path):
+        return
+    spec = importlib.util.spec_from_file_location("_lamina_legacy_env", REPO / "python" / "dtfelib" / "_legacy_env.py")
+    table = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(table)
+    new_of = {old: new for new, old in table.RENAMED.items()}
+    ref = str(REPO / "tests" / "reference" / "gui") + os.sep
+
+    def renamed(src):
+        return re.sub(r"\bDTFE_[A-Z0-9_]*[A-Z0-9]\b", lambda m: new_of.get(m.group(0), m.group(0)), src)
+
+    class Loader(importlib.machinery.SourceFileLoader):
+        def get_code(self, fullname):
+            return compile(renamed(Path(self.path).read_text()), self.path, "exec", dont_inherit=True)
+
+    class Finder:
+        _lamina_renamed = True
+
+        @staticmethod
+        def find_spec(name, path=None, target=None):
+            found = importlib.machinery.PathFinder.find_spec(name, path)
+            if found is not None and (found.origin or "").startswith(ref) and found.origin.endswith(".py"):
+                found.loader = Loader(found.name, found.origin)
+            return found
+
+    sys.meta_path.insert(0, Finder)
+
+
 def data_root():
-    """The folder the data-backed checks read: $DTFE_DATA_ROOT (~ expanded). Unset, the check is a SKIP: the data
+    """The folder the data-backed checks read: $LAMINA_DATA_ROOT (~ expanded). Unset, the check is a SKIP: the data
     tiers never fail for want of data (dtfelib.cli.require_data_root has no default either)."""
-    root = os.environ.get("DTFE_DATA_ROOT")
+    root = os.environ.get("LAMINA_DATA_ROOT")
     if not root:
-        raise Skip("no data root: DTFE_DATA_ROOT is unset")
+        raise Skip("no data root: LAMINA_DATA_ROOT is unset")
     return Path(root).expanduser()
 
 
 def check(name, fn, missing=(), data_backed=False, required=False, crash_traceback=True):
-    """Run fn() and print one PASS / SKIP / FAIL line: SKIP on Skip (a FAIL when 'required' and DTFE_TEST_REQUIRED=1),
+    """Run fn() and print one PASS / SKIP / FAIL line: SKIP on Skip (a FAIL when 'required' and LAMINA_TEST_REQUIRED=1),
     FAIL on an AssertionError. A 'missing'-type exception or NoDataRoot is a SKIP when data_backed, else a FAIL.
     Any other exception is this check's FAIL, with the traceback's last six lines unless crash_traceback is False."""
     try:
@@ -53,7 +90,7 @@ def check(name, fn, missing=(), data_backed=False, required=False, crash_traceba
         PASS.append(name)
         print(f"  PASS  {name}")
     except Skip as e:
-        if required and os.environ.get("DTFE_TEST_REQUIRED", "0") == "1":
+        if required and os.environ.get("LAMINA_TEST_REQUIRED", "0") == "1":
             FAIL.append(name)
             print(f"  FAIL  {name}: required but skipped: {e}")
         else:

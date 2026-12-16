@@ -21,8 +21,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 REF_DIR = os.path.join(HERE, "reference")
 BASELINE = os.path.join(REF_DIR, "ps_regression_baseline.json")
-# the suites' temp root, as the shell suites use it: $DTFE_TEST_TMP, else ${TMPDIR:-/tmp}/dtfe-tests
-TMP = os.path.join(os.environ.get("DTFE_TEST_TMP") or os.path.join(os.environ.get("TMPDIR") or "/tmp", "dtfe-tests"),
+# the suites' temp root, as the shell suites use it: $LAMINA_TEST_TMP, else ${TMPDIR:-/tmp}/dtfe-tests
+TMP = os.path.join(os.environ.get("LAMINA_TEST_TMP") or os.path.join(os.environ.get("TMPDIR") or "/tmp", "dtfe-tests"),
                    "ps_regression_test")
 
 N = 48

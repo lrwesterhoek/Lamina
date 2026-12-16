@@ -9,7 +9,9 @@
 #include <QWheelEvent>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <thread>
 
 #include "../analysis/explore_view.h"
 
@@ -33,33 +35,62 @@ MapCanvas::MapCanvas(QWidget* parent) : QWidget(parent) {
     setAttribute(Qt::WA_OpaquePaintEvent, false);
 }
 
-void MapCanvas::set_image(std::vector<uint8_t> rgb, int w, int h, const Axes& axes, bool keep_view) {
+void MapCanvas::set_image(std::vector<uint8_t> rgb, int w, int h, const Axes& axes, bool keep_view, bool any_size) {
     const bool same_size = w == w_ && h == h_;
     rgb_ = std::move(rgb);
     w_ = w, h_ = h;
     image_ = QImage(rgb_.data(), w, h, 3 * w, QImage::Format_RGB888);
     scaled_ = QImage();
+    contour_layer_ = QImage();
     axes_ = axes;
     message_.clear();
-    if (!keep_view || !same_size) view_ = {0, 0, 1, 1};
+    if (!keep_view || (!same_size && !any_size)) {
+        view_ = {0, 0, 1, 1};
+        view_back_.clear();
+    }
     update();
 }
+
+void MapCanvas::set_overlay_frame(std::optional<QRectF> frame, int w, int h) {
+    overlay_frame_ = frame;
+    ow_ = w, oh_ = h;
+    update();
+}
+
+QRectF MapCanvas::ofull(const QRectF& t) const {
+    const QRectF f = full(t);
+    if (!overlay_frame_ || w_ <= 0 || h_ <= 0) return f;
+    const double sx = f.width() / w_, sy = f.height() / h_;
+    const QRectF& r = *overlay_frame_;
+    return QRectF(f.left() + r.x() * sx, f.top() + r.y() * sy, r.width() * sx, r.height() * sy);
+}
+
+int MapCanvas::ow() const { return overlay_frame_ && ow_ > 0 ? ow_ : w_; }
 
 void MapCanvas::clear(const QString& message) {
     rgb_.clear();
     w_ = h_ = 0;
-    image_ = scaled_ = QImage();
+    image_ = scaled_ = contour_layer_ = QImage();
     contours_.clear();
     labels_.clear();
     arrows_.reset();
+    voids_.reset();
+    crit_.reset();
+    flow_.reset();
+    panel_labels_.clear();
+    link_rects_.clear(), link_lines_.clear(), drag_tiles_.clear();
+    overlay_frame_.reset();
     message_ = message;
     view_ = {0, 0, 1, 1};
+    view_back_.clear();
+    band_from_.reset();
     update();
 }
 
 void MapCanvas::set_contours(std::vector<ContourLayer> layers, std::vector<ContourLabel> labels) {
     contours_ = std::move(layers);
     labels_ = std::move(labels);
+    contour_layer_ = QImage();
     update();
 }
 
@@ -68,21 +99,43 @@ void MapCanvas::set_arrows(std::optional<ArrowLayer> arrows) {
     update();
 }
 
-QRect MapCanvas::source() const {
-    const int x0 = int(std::floor(view_[0] * w_)), y0 = int(std::floor(view_[1] * h_));
-    const int x1 = int(std::ceil(view_[2] * w_)), y1 = int(std::ceil(view_[3] * h_));
-    return QRect(x0, y0, std::max(1, x1 - x0), std::max(1, y1 - y0));
+CanvasLayout canvas_layout(const CanvasGeom& g, int w, int h, double aspect) {
+    CanvasLayout L;
+    const QRectF area(kMarginLeft, kMarginTop, std::max(10.0, g.size.width() - kMarginLeft - kMarginRight),
+                      std::max(10.0, g.size.height() - kMarginTop - kMarginBottom));
+    if (w <= 0 || h <= 0) {
+        L.t = area;
+        L.px = QSize(std::max(1, int(area.width() * g.dpr)), std::max(1, int(area.height() * g.dpr)));
+        return L;
+    }
+    const auto& v = g.view;
+    const int x0 = int(std::floor(v[0] * w)), y0 = int(std::floor(v[1] * h));
+    const int x1 = int(std::ceil(v[2] * w)), y1 = int(std::ceil(v[3] * h));
+    const QRect s(x0, y0, std::max(1, x1 - x0), std::max(1, y1 - y0));
+    const double sh = s.height() * (aspect > 0 ? aspect : 1.0);      // rectangular cells drawn as such
+    const double scale = std::min(area.width() / s.width(), area.height() / sh);
+    const double tw = s.width() * scale, th = sh * scale;
+    const QRectF t(area.left() + (area.width() - tw) / 2, area.top() + (area.height() - th) / 2, tw, th);
+    const double sx = t.width() / s.width(), sy = t.height() / s.height();
+    L.t = t;
+    L.src = s;
+    L.f = QRectF(t.left() - s.left() * sx, t.top() - s.top() * sy, w * sx, h * sy);
+    L.px = QSize(std::max(1, int(t.width() * g.dpr)), std::max(1, int(t.height() * g.dpr)));
+    return L;
 }
 
-QRectF MapCanvas::target() const {
-    const QRectF area(kMarginLeft, kMarginTop, std::max(10.0, width() - kMarginLeft - kMarginRight),
-                      std::max(10.0, height() - kMarginTop - kMarginBottom));
-    if (w_ <= 0) return area;
-    const QRect s = source();
-    const double scale = std::min(area.width() / s.width(), area.height() / s.height());
-    const double tw = s.width() * scale, th = s.height() * scale;
-    return QRectF(area.left() + (area.width() - tw) / 2, area.top() + (area.height() - th) / 2, tw, th);
+CanvasGeom MapCanvas::geom() const {
+    CanvasGeom g;
+    g.size = size();
+    g.dpr = devicePixelRatioF();
+    g.pt = logicalDpiY() / 72.0;
+    g.view = view_;
+    return g;
 }
+
+QRect MapCanvas::source() const { return canvas_layout(geom(), w_, h_, axes_.aspect).src; }
+
+QRectF MapCanvas::target() const { return canvas_layout(geom(), w_, h_, axes_.aspect).t; }
 
 QRectF MapCanvas::full(const QRectF& t) const {
     const QRect s = source();
@@ -90,11 +143,7 @@ QRectF MapCanvas::full(const QRectF& t) const {
     return QRectF(t.left() - s.left() * sx, t.top() - s.top() * sy, w_ * sx, h_ * sy);
 }
 
-QSize MapCanvas::target_pixels() const {
-    const QRectF t = target();
-    const double r = devicePixelRatioF();
-    return QSize(std::max(1, int(t.width() * r)), std::max(1, int(t.height() * r)));
-}
+QSize MapCanvas::target_pixels() const { return canvas_layout(geom(), w_, h_, axes_.aspect).px; }
 
 std::optional<QPoint> MapCanvas::pixel(const QPointF& pos) const {
     if (w_ <= 0) return std::nullopt;
@@ -107,24 +156,37 @@ std::optional<QPoint> MapCanvas::pixel(const QPointF& pos) const {
     return QPoint(x, y);
 }
 
+QImage shrink_shown(const uint8_t* rgb, int w, int h, const QRect& src, QSize size) {
+    if (!(src.width() > size.width() || src.height() > size.height())) return QImage();
+    if (src.left() < 0 || src.top() < 0 || src.right() >= w || src.bottom() >= h) return QImage();
+    const int tw = std::min(src.width(), size.width()), th = std::min(src.height(), size.height());
+    const auto small = ex::area_downscale(rgb, int64_t(3) * w, src.left(), src.top(), src.width(), src.height(), tw, th);
+    QImage out(tw, th, QImage::Format_RGB888);
+    for (int y = 0; y < th; y++) std::copy_n(small.begin() + std::ptrdiff_t(size_t(y) * 3 * size_t(tw)), size_t(3 * tw), out.scanLine(y));
+    return out;
+}
+
 // the shown part at 'size' device pixels: shrunk by area when it is larger (no moire), else the cells as they are
 const QImage& MapCanvas::scaled_image(const QRect& src, QSize size) {
     if (scaled_src_ == src && scaled_size_ == size && !scaled_.isNull()) return scaled_;
     scaled_src_ = src, scaled_size_ = size;
-    const QImage part = image_.copy(src);
-    if (src.width() > size.width() || src.height() > size.height()) {
-        const int tw = std::min(src.width(), size.width()), th = std::min(src.height(), size.height());
-        std::vector<uint8_t> rgb(size_t(src.width()) * size_t(src.height()) * 3);
-        for (int y = 0; y < src.height(); y++)
-            std::copy_n(part.constScanLine(y), size_t(3 * src.width()), rgb.begin() + std::ptrdiff_t(size_t(y) * 3 * size_t(src.width())));
-        const auto small = ex::area_downscale(rgb, src.width(), src.height(), tw, th);
-        QImage out(tw, th, QImage::Format_RGB888);
-        for (int y = 0; y < th; y++) std::copy_n(small.begin() + std::ptrdiff_t(size_t(y) * 3 * size_t(tw)), size_t(3 * tw), out.scanLine(y));
-        scaled_ = out;
-    } else {
-        scaled_ = part;
-    }
+    if (src.width() > size.width() || src.height() > size.height())
+        scaled_ = shrink_shown(rgb_.data(), w_, h_, src, size);
+    else
+        scaled_ = image_.copy(src);
     return scaled_;
+}
+
+void MapCanvas::set_prepared(const CanvasPrep& prep) {
+    if (!prep.scaled.isNull()) {
+        scaled_ = prep.scaled;
+        scaled_src_ = prep.src, scaled_size_ = prep.size;
+    }
+    if (!prep.contours.isNull()) {
+        contour_layer_ = prep.contours;
+        contour_key_ = prep.key;
+    }
+    update();
 }
 
 void MapCanvas::paintEvent(QPaintEvent*) {
@@ -145,8 +207,281 @@ void MapCanvas::paintEvent(QPaintEvent*) {
     p.setClipRect(t);
     draw_contours(p, t);
     draw_arrows(p, t);
+    draw_flow(p, t);
+    draw_voids(p, t);
+    draw_critical(p, t);
+    draw_links(p, t);
+    draw_panel_labels(p, t);
     p.restore();
-    draw_axes(p, t);
+    if (!axes_.none) draw_axes(p, t);
+    if (const auto br = band_from_ && band_to_ ? band_rect(*band_to_) : std::nullopt) {   // the rectangle being dragged
+        const QRectF b = *br;
+        p.save();
+        p.setBrush(QColor(255, 255, 255, 40));
+        p.setPen(QPen(QColor(0, 0, 0, 160), 3));
+        p.drawRect(b);
+        p.setPen(QPen(Qt::white, 1, Qt::DashLine));
+        p.drawRect(b);
+        p.restore();
+    }
+}
+
+void MapCanvas::set_voids(std::optional<VoidLayer> voids) {
+    voids_ = std::move(voids);
+    update();
+}
+
+// the void outlines white over a dark edge (dashed: the other radius), the centres a dot on their own layer and a ring
+// elsewhere, the field's extrema amber (explore_canvas.py _draw_circles, _draw_marks, _draw_extrema)
+void MapCanvas::draw_voids(QPainter& p, const QRectF& t) {
+    if (!voids_) return;
+    const QRectF f = ofull(t);
+    const double s = f.width() / ow();
+    auto at = [&](double x, double y) { return QPointF(f.left() + x * s, f.top() + y * s); };
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setBrush(Qt::NoBrush);
+    const QColor edge(0, 0, 0, 170), amber(255, 196, 0);
+    auto ring = [&](const VoidLayer::Ring& o, const std::array<QPen, 2>& pens) {
+        p.save();
+        p.translate(at(o.x, o.y));
+        if (o.angle != 0) p.rotate(o.angle);
+        for (const QPen& pen : pens) {
+            p.setPen(pen);
+            p.drawEllipse(QPointF(0, 0), o.rx * s, o.ry * s);
+        }
+        p.restore();
+    };
+    // a grid panel's outline stays inside its tile
+    auto clip = [&](const QRectF& c) {
+        if (!c.isNull()) p.setClipRect(QRectF(at(c.left(), c.top()), QSizeF(c.width() * s, c.height() * s)),
+                                       Qt::IntersectClip);
+    };
+    for (const auto& o : voids_->outlines) {
+        const Qt::PenStyle st = o.dashed ? Qt::DashLine : Qt::SolidLine;
+        p.save();
+        clip(o.clip);
+        ring(o, {QPen(edge, 2.6, st), QPen(QColor(Qt::white), 1.2, st)});
+        p.restore();
+    }
+    for (const auto& m : voids_->marks) {
+        const QPointF c = at(m.x, m.y);
+        p.save();
+        clip(m.clip);
+        p.setPen(QPen(edge, 1.0));
+        p.setBrush(m.own ? QBrush(Qt::white) : QBrush(Qt::NoBrush));
+        p.drawEllipse(c, 3.2, 3.2);
+        if (!m.own) {
+            p.setPen(QPen(QColor(Qt::white), 1.4));
+            p.drawEllipse(c, 2.4, 2.4);
+        }
+        p.restore();
+    }
+    p.setBrush(Qt::NoBrush);
+    for (const auto& o : voids_->regions) ring(o, {QPen(edge, 2.4, Qt::DotLine), QPen(amber, 1.2, Qt::DotLine)});
+    for (const auto& m : voids_->points) {
+        const QPointF c = at(m.x, m.y);
+        const double r = m.own ? 4.5 : 3.0;
+        for (const QPen& pen : {QPen(edge, m.own ? 3.0 : 2.4), QPen(amber, m.own ? 1.6 : 1.0)}) {
+            p.setPen(pen);
+            p.drawLine(QPointF(c.x() - r, c.y()), QPointF(c.x() + r, c.y()));
+            p.drawLine(QPointF(c.x(), c.y() - r), QPointF(c.x(), c.y() + r));
+        }
+    }
+    p.restore();
+}
+
+void MapCanvas::set_critical(std::optional<CritLayer> crit) {
+    crit_ = std::move(crit);
+    update();
+}
+
+// a marker per kind in its colour over a dark edge, large and thick on the slice's own layer (explore_critical.draw_crit)
+void MapCanvas::set_flow(std::optional<FlowLayer> flow, bool own) {
+    flow_ = std::move(flow);
+    flow_own_ = own;
+    update();
+}
+
+// explore_canvas._draw_flow: each piece white (or its colour) over a dark edge at its own opacity (a path line fades
+// in towards its later end, a streakline out towards its oldest matter), clipped to the map; arrowheads a fixed size
+// on screen; a streakline's seed a dot; the colour's key in the top-right corner.
+void MapCanvas::draw_flow(QPainter& p, const QRectF& t) {
+    if (!flow_) return;
+    const FlowLayer& fl = *flow_;
+    const QRectF f = flow_own_ ? full(t) : ofull(t);
+    auto at = [&](double fx, double fy) { return QPointF(f.left() + fx * f.width(), f.top() + fy * f.height()); };
+    p.save();
+    p.setClipRect(t, Qt::IntersectClip);
+    p.setRenderHint(QPainter::Antialiasing, true);
+    std::vector<QLineF> ls;
+    for (const auto& g : fl.groups) {
+        ls.clear();
+        for (const QLineF& q : g.segs) ls.emplace_back(at(q.x1(), q.y1()), at(q.x2(), q.y2()));
+        const bool white = g.colour == QColor(Qt::white);     // a coloured line a little wider: its hue must read
+        p.setPen(QPen(QColor(0, 0, 0, int(std::lround(150 * g.alpha))), white ? 2.4 : 3.2, Qt::SolidLine,
+                      Qt::RoundCap, Qt::RoundJoin));
+        p.drawLines(ls.data(), int(ls.size()));
+        QColor c = g.colour;
+        c.setAlpha(int(std::lround(255 * g.alpha)));
+        p.setPen(QPen(c, white ? 1.1 : 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        p.drawLines(ls.data(), int(ls.size()));
+    }
+    std::vector<QLineF> heads;
+    for (const auto& [fx, fy, dx, dy, flen] : fl.heads) {
+        const double ex = dx * f.width(), ey = dy * f.height(), n = std::hypot(ex, ey);
+        if (n <= 0) continue;
+        const double ux = ex / n, uy = ey / n;
+        const QPointF p1 = at(fx, fy);
+        const double h = std::min(6.0, 0.4 * flen * f.width());      // a short line's head no bigger than the line
+        heads.emplace_back(p1, p1 - QPointF(h * (0.87 * ux - 0.5 * uy), h * (0.87 * uy + 0.5 * ux)));
+        heads.emplace_back(p1, p1 - QPointF(h * (0.87 * ux + 0.5 * uy), h * (0.87 * uy - 0.5 * ux)));
+    }
+    if (!heads.empty()) {
+        p.setPen(QPen(QColor(0, 0, 0, 170), 2.6, Qt::SolidLine, Qt::RoundCap));
+        p.drawLines(heads.data(), int(heads.size()));
+        p.setPen(QPen(QColor("white"), 1.2, Qt::SolidLine, Qt::RoundCap));
+        p.drawLines(heads.data(), int(heads.size()));
+    }
+    if (!fl.dots.empty()) {
+        p.setPen(QPen(QColor(0, 0, 0, 170), 0.8));
+        p.setBrush(QColor("white"));
+        for (const QPointF& d : fl.dots) p.drawEllipse(at(d.x(), d.y()), 2.2, 2.2);
+    }
+    if (!fl.key_label.isEmpty()) {                 // the colour's key: a ramp, its ends, what it is
+        const QFontMetricsF fm(p.font());
+        const double rw = 90, bw = std::max(rw + fm.horizontalAdvance(fl.key_lo) + fm.horizontalAdvance(fl.key_hi) + 28,
+                                            fm.horizontalAdvance(fl.key_label) + 16);
+        const double bh = 2 * fm.height() + 16;
+        const QRectF box(t.right() - bw - 6, t.top() + 6, bw, bh);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0, 0, 0, 120));
+        p.drawRoundedRect(box, 4, 4);
+        QImage ramp(256, 1, QImage::Format_RGB888);
+        for (int i = 0; i < 256; i++)
+            ramp.setPixelColor(i, 0, QColor(fl.key_lut[size_t(3 * i)], fl.key_lut[size_t(3 * i + 1)],
+                                            fl.key_lut[size_t(3 * i + 2)]));
+        const double y0 = box.top() + 6;
+        const double xl = box.left() + 8 + fm.horizontalAdvance(fl.key_lo) + 6;
+        p.drawImage(QRectF(xl, y0 + 2, rw, fm.height() - 4), ramp);
+        p.setPen(Qt::white);
+        p.drawText(QRectF(box.left() + 8, y0, xl - box.left() - 14, fm.height()), Qt::AlignRight | Qt::AlignVCenter,
+                   fl.key_lo);
+        p.drawText(QRectF(xl + rw + 6, y0, fm.horizontalAdvance(fl.key_hi) + 2, fm.height()),
+                   Qt::AlignLeft | Qt::AlignVCenter, fl.key_hi);
+        p.drawText(QRectF(box.left(), y0 + fm.height() + 2, box.width(), fm.height()), Qt::AlignCenter, fl.key_label);
+    }
+    p.restore();
+}
+
+void MapCanvas::set_panel_labels(std::vector<PanelLabel> labels) {
+    panel_labels_ = std::move(labels);
+    update();
+}
+
+void MapCanvas::set_links(std::vector<std::array<double, 4>> rects, std::vector<std::array<double, 4>> lines,
+                          std::vector<std::array<int, 4>> tiles) {
+    link_rects_ = std::move(rects);
+    link_lines_ = std::move(lines);
+    drag_tiles_ = std::move(tiles);
+    update();
+}
+
+// explore_canvas._draw_links: the nested zoom's squares and lines, black on a white edge (seen over a dark map)
+void MapCanvas::draw_links(QPainter& p, const QRectF& t) {
+    if (link_rects_.empty() && link_lines_.empty()) return;
+    const QRectF f = full(t);
+    const double s = f.width() / w_;
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setBrush(Qt::NoBrush);
+    for (const QPen& pen : {QPen(QColor(255, 255, 255, 215), 3.4), QPen(QColor(Qt::black), 1.5)}) {
+        p.setPen(pen);
+        for (const auto& r : link_rects_)
+            p.drawRect(QRectF(f.left() + r[0] * s, f.top() + r[1] * s, (r[2] - r[0]) * s, (r[3] - r[1]) * s));
+        for (const auto& l : link_lines_)
+            p.drawLine(QPointF(f.left() + l[0] * s, f.top() + l[1] * s), QPointF(f.left() + l[2] * s, f.top() + l[3] * s));
+    }
+    p.restore();
+}
+
+// the rectangle dragged out from the press to 'pos', inside the picture; on the nested zoom's panels a square inside
+// the panel the drag started on (none when it started on none of them: explore_canvas._drag_rect)
+std::optional<QRectF> MapCanvas::band_rect(const QPointF& pos) const {
+    if (!band_from_) return std::nullopt;
+    const QRectF t = target();
+    if (drag_tiles_.empty()) return QRectF(*band_from_, pos).normalized().intersected(t);
+    const QRectF f = full(t);
+    const double s = f.width() / w_;
+    std::optional<QRectF> box;
+    for (const auto& tl : drag_tiles_) {
+        const QRectF b(f.left() + tl[0] * s, f.top() + tl[1] * s, tl[2] * s, tl[3] * s);
+        if (b.contains(*band_from_)) {
+            box = b.intersected(t);
+            break;
+        }
+    }
+    if (!box) return std::nullopt;
+    const QPointF a = *band_from_;
+    const double dx = pos.x() - a.x(), dy = pos.y() - a.y();
+    const double room_x = dx >= 0 ? box->right() - a.x() : a.x() - box->left();
+    const double room_y = dy >= 0 ? box->bottom() - a.y() : a.y() - box->top();
+    const double side = std::max(0.0, std::min({std::max(std::abs(dx), std::abs(dy)), room_x, room_y}));
+    const QPointF end(a.x() + (dx >= 0 ? side : -side), a.y() + (dy >= 0 ? side : -side));
+    return QRectF(a, end).normalized();
+}
+
+// explore_canvas: a panel's label, white on a dark box at its tile's corner (several lines: what differs)
+void MapCanvas::draw_panel_labels(QPainter& p, const QRectF& t) {
+    if (panel_labels_.empty()) return;
+    const QRectF f = full(t);
+    const double s = f.width() / w_;
+    p.save();
+    const QFontMetricsF fm(p.font());
+    for (const auto& l : panel_labels_) {
+        const QStringList lines = l.text.split('\n');
+        double w = 0;
+        for (const auto& ln : lines) w = std::max(w, fm.horizontalAdvance(ln));
+        const QRectF box(f.left() + l.x * s + 6, f.top() + l.y * s + 6, w + 10, fm.height() * lines.size() + 6);
+        p.setPen(Qt::NoPen);
+        p.setBrush(QColor(0, 0, 0, 140));
+        p.drawRoundedRect(box, 3, 3);
+        p.setPen(Qt::white);
+        p.drawText(box.adjusted(5, 3, -5, -3), Qt::AlignLeft | Qt::AlignTop, l.text);
+    }
+    p.restore();
+}
+
+void MapCanvas::draw_critical(QPainter& p, const QRectF& t) {
+    if (!crit_) return;
+    const QRectF f = ofull(t);
+    const double s = f.width() / ow();
+    p.save();
+    p.setRenderHint(QPainter::Antialiasing, true);
+    p.setBrush(Qt::NoBrush);
+    const QColor dark(0, 0, 0, 170);
+    for (const auto& c : crit_->points) {
+        const double cx = f.left() + c.x * s, cy = f.top() + c.y * s, r = c.own ? 5.0 : 3.2;
+        const auto& k = kCritColour[size_t(c.kind)];
+        for (const QPen& pen : {QPen(dark, c.own ? 3.2 : 2.4), QPen(QColor(k[0], k[1], k[2]), c.own ? 1.8 : 1.0)}) {
+            p.setPen(pen);
+            if (c.kind == 0) {
+                p.drawEllipse(QPointF(cx, cy), r, r);
+            } else if (c.kind == 3) {
+                p.drawLine(QPointF(cx - r, cy), QPointF(cx + r, cy));
+                p.drawLine(QPointF(cx, cy - r), QPointF(cx, cy + r));
+            } else if (c.kind == 1) {
+                const double q = 0.8 * r;
+                p.drawLine(QPointF(cx - q, cy - q), QPointF(cx + q, cy + q));
+                p.drawLine(QPointF(cx - q, cy + q), QPointF(cx + q, cy - q));
+            } else {
+                const QPointF tri[3] = {QPointF(cx, cy - r), QPointF(cx + 0.87 * r, cy + 0.5 * r),
+                                        QPointF(cx - 0.87 * r, cy + 0.5 * r)};
+                p.drawPolygon(tri, 3);
+            }
+        }
+    }
+    p.restore();
 }
 
 void MapCanvas::draw_contours(QPainter& p, const QRectF& t) {
@@ -155,28 +490,23 @@ void MapCanvas::draw_contours(QPainter& p, const QRectF& t) {
     QTransform tr;
     tr.translate(f.left(), f.top());
     tr.scale(f.width() / w_, f.height() / h_);
-    // stroked opaque on a layer, laid over the map at contours.ALPHA (a translucent pen would darken every joint)
-    const double r = devicePixelRatioF();
-    QImage layer(QSize(int(width() * r), int(height() * r)), QImage::Format_ARGB32_Premultiplied);
-    layer.setDevicePixelRatio(r);
-    layer.fill(Qt::transparent);
-    {
-        QPainter q(&layer);
-        q.setRenderHint(QPainter::Antialiasing, true);
-        q.setClipRect(t);
-        const double pt = logicalDpiY() / 72.0;
-        for (const auto& c : contours_) {
-            QPen pen(c.colour, std::max(0.6, c.width_pt * pt), c.dashed ? Qt::DashLine : Qt::SolidLine, Qt::RoundCap,
-                     Qt::RoundJoin);
-            q.setPen(pen);
-            q.setBrush(Qt::NoBrush);
-            q.drawPath(tr.map(c.path));
+    // stroked opaque on a layer, laid over the map at contours.ALPHA (a translucent pen would darken every joint); the
+    // layer is kept while the canvas's size and view hold (a map worker may have made it already)
+    if (!contours_.empty()) {
+        const double r = devicePixelRatioF();
+        ContourKey key;
+        key.dev = QSize(int(width() * r), int(height() * r));
+        key.dpr = r, key.pt = logicalDpiY() / 72.0;
+        key.t = t, key.f = f, key.w = w_, key.h = h_;
+        if (contour_layer_.isNull() || !(contour_key_ == key)) {
+            contour_layer_ = stroke_contours(contours_, key);
+            contour_key_ = key;
         }
+        p.save();
+        p.setOpacity(kContourAlpha);
+        p.drawImage(QPointF(0, 0), contour_layer_);
+        p.restore();
     }
-    p.save();
-    p.setOpacity(kContourAlpha);
-    p.drawImage(QPointF(0, 0), layer);
-    p.restore();
     if (labels_.empty()) return;
     QFont font = p.font();
     font.setPointSizeF(std::max(7.0, font.pointSizeF() - 2));
@@ -343,7 +673,26 @@ void MapCanvas::zoom_by(double factor, std::optional<QPointF> about) {
     set_view({ox, oy, ox + w, oy + h});
 }
 
-void MapCanvas::reset_view() { set_view({0, 0, 1, 1}); }
+void MapCanvas::reset_view() {
+    view_back_.clear();
+    set_view({0, 0, 1, 1});
+}
+
+void MapCanvas::zoom_to(double x0, double y0, double x1, double y1) {
+    if (w_ <= 0) return;
+    view_back_.push_back(view_);
+    const double ax = std::min(x0, x1) / w_, bx = std::max(x0, x1) / w_;
+    const double ay = std::min(y0, y1) / h_, by = std::max(y0, y1) / h_;
+    set_view({ax, ay, bx, by});
+}
+
+bool MapCanvas::view_back() {
+    if (view_back_.empty()) return false;
+    const auto v = view_back_.back();
+    view_back_.pop_back();
+    set_view(v);
+    return true;
+}
 
 void MapCanvas::wheelEvent(QWheelEvent* e) {
     const QPoint px = e->pixelDelta(), ang = e->angleDelta();
@@ -369,13 +718,27 @@ bool MapCanvas::event(QEvent* e) {
 }
 
 void MapCanvas::mousePressEvent(QMouseEvent* e) {
+    if (e->button() == Qt::MiddleButton) {           // a middle-button drag moves the magnified picture
+        pan_from_ = e->position();
+        drag_view_ = view_;
+        return;
+    }
     if (e->button() != Qt::LeftButton) return;
     drag_from_ = e->position();
     drag_view_ = view_;
+    if (on_rect && w_ > 0 && target().contains(e->position())) band_from_ = e->position();
 }
 
 void MapCanvas::mouseMoveEvent(QMouseEvent* e) {
-    if (drag_from_ && (e->buttons() & Qt::LeftButton) && view_ != std::array<double, 4>{0, 0, 1, 1}) {
+    if (pan_from_ && (e->buttons() & Qt::MiddleButton)) {
+        const QRectF f = full(target());
+        const double dx = -(e->position().x() - pan_from_->x()) / f.width();
+        const double dy = -(e->position().y() - pan_from_->y()) / f.height();
+        set_view({drag_view_[0] + dx, drag_view_[1] + dy, drag_view_[2] + dx, drag_view_[3] + dy});
+    } else if (band_from_ && (e->buttons() & Qt::LeftButton)) {
+        band_to_ = e->position();
+        update();
+    } else if (drag_from_ && (e->buttons() & Qt::LeftButton) && view_ != std::array<double, 4>{0, 0, 1, 1}) {
         const QRectF f = full(target());
         const double dx = -(e->position().x() - drag_from_->x()) / f.width();
         const double dy = -(e->position().y() - drag_from_->y()) / f.height();
@@ -388,8 +751,34 @@ void MapCanvas::mouseMoveEvent(QMouseEvent* e) {
 }
 
 void MapCanvas::mouseReleaseEvent(QMouseEvent* e) {
-    if (drag_from_ && (e->position() - *drag_from_).manhattanLength() < 4 && on_click) {
-        if (const auto px = pixel(e->position())) on_click(px->x(), px->y());
+    if (e->button() == Qt::MiddleButton) {
+        pan_from_.reset();
+        return;
+    }
+    if (band_from_) {                                // a rectangle: the zoom's (in image pixels, inside the picture)
+        const QPointF a = *band_from_, b = e->position();
+        const auto br = band_rect(b);
+        band_from_.reset(), band_to_.reset();
+        update();
+        if ((b - a).manhattanLength() >= 4 && w_ > 0 && br) {
+            const QRectF t = target(), f = full(t);
+            const QRectF r = *br;
+            auto ix = [&](double x) { return std::clamp((x - f.left()) / f.width() * w_, 0.0, double(w_)); };
+            auto iy = [&](double y) { return std::clamp((y - f.top()) / f.height() * h_, 0.0, double(h_)); };
+            drag_from_.reset();
+            if (r.width() > 0 && r.height() > 0) on_rect(ix(r.left()), iy(r.top()), ix(r.right()), iy(r.bottom()));
+            return;
+        }
+    }
+    if (drag_from_ && (e->position() - *drag_from_).manhattanLength() < 4) {
+        if (const auto px = pixel(e->position())) {
+            if (on_click) on_click(px->x(), px->y());
+            if (on_click_at) {
+                const QRectF f = full(target());
+                on_click_at((e->position().x() - f.left()) / f.width() * w_,
+                            (e->position().y() - f.top()) / f.height() * h_);
+            }
+        }
     }
     drag_from_.reset();
 }
@@ -462,6 +851,168 @@ void ColorBar::paintEvent(QPaintEvent*) {
         p.drawRect(sw);
         p.drawText(QPointF(sw.left() - 4, bar.bottom() + 5 + fm.ascent()), "no value");
     }
+}
+
+// ------------------------------------------------------------------------------------------------ contour strokes
+// The contour layer (MapCanvas::draw_contours): per level one QPainter::drawPath of its lines, stroked opaque and
+// antialiased. Qt fills a stroke as one outline, and an outline of many thousand lines crossing the whole picture costs
+// it seconds (its rasterizer sorts the cells of every pixel row, and a row of a crowded map holds thousands), so the
+// layer is drawn in tiles of the picture instead, on several threads, with the same pixels:
+//  - a tile is clipped to itself; a line that never comes near it adds nothing to its pixels, so only the lines whose
+//    stroke can reach the tile are drawn there (all of them in one path per level, as before);
+//  - a solid line is cut to the runs of its segments that come within reach of the tile (each run ends at a point well
+//    outside it, so the outline inside the tile is the same); a dashed line is drawn whole (its dashes start at its
+//    beginning);
+//  - the levels are drawn in their order in every tile, so where lines of two levels meet they lie as before.
+namespace {
+
+struct StrokeLine {
+    std::vector<QPointF> pts;           // logical canvas pixels (tr.map of the level's path: the same numbers)
+    bool closed = false;                 // its last point is its first (the stroker joins them)
+    double x0 = 0, x1 = 0, y0 = 0, y1 = 0;   // its bounding box in device pixels
+};
+
+struct StrokeLevel {
+    QPen pen;
+    bool dashed = false;
+    double reach = 0;                    // device pixels a stroke reaches past its line: half its width and a margin
+    std::vector<StrokeLine> lines;
+};
+
+}  // namespace
+
+ContourKey contour_key(const CanvasGeom& g, int w, int h, double aspect) {
+    const CanvasLayout L = canvas_layout(g, w, h, aspect);
+    ContourKey k;
+    k.dev = QSize(int(g.size.width() * g.dpr), int(g.size.height() * g.dpr));
+    k.dpr = g.dpr, k.pt = g.pt;
+    k.t = L.t, k.f = L.f, k.w = w, k.h = h;
+    return k;
+}
+
+QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey& key, int threads) {
+    const QSize size = key.dev;
+    const double dpr = key.dpr, pt = key.pt;
+    const QRectF clip = key.t;
+    QTransform tr;
+    tr.translate(key.f.left(), key.f.top());
+    tr.scale(key.f.width() / std::max(1, key.w), key.f.height() / std::max(1, key.h));
+    int tile = 128;
+    QImage layer(size, QImage::Format_ARGB32_Premultiplied);
+    layer.setDevicePixelRatio(dpr);
+    layer.fill(Qt::transparent);
+    if (layers.empty() || size.isEmpty()) return layer;
+    std::vector<StrokeLevel> levels;
+    for (const auto& c : layers) {
+        StrokeLevel L;
+        L.pen = QPen(c.colour, std::max(0.6, c.width_pt * pt), c.dashed ? Qt::DashLine : Qt::SolidLine, Qt::RoundCap,
+                     Qt::RoundJoin);
+        L.dashed = c.dashed;
+        L.reach = 0.5 * L.pen.widthF() * dpr + 3.0;
+        const QPainterPath p = tr.map(c.path);
+        StrokeLine cur;
+        auto flush = [&] {
+            if (cur.pts.empty()) return;
+            cur.closed = cur.pts.size() > 2 && cur.pts.front() == cur.pts.back();
+            double x0 = cur.pts[0].x(), x1 = x0, y0 = cur.pts[0].y(), y1 = y0;
+            for (const QPointF& q : cur.pts) {
+                x0 = std::min(x0, q.x()), x1 = std::max(x1, q.x());
+                y0 = std::min(y0, q.y()), y1 = std::max(y1, q.y());
+            }
+            cur.x0 = x0 * dpr, cur.x1 = x1 * dpr, cur.y0 = y0 * dpr, cur.y1 = y1 * dpr;
+            L.lines.push_back(std::move(cur));
+            cur = StrokeLine{};
+        };
+        for (int i = 0; i < p.elementCount(); i++) {
+            const QPainterPath::Element e = p.elementAt(i);
+            if (e.isMoveTo()) flush();
+            cur.pts.emplace_back(e.x, e.y);
+        }
+        flush();
+        levels.push_back(std::move(L));
+    }
+    tile = std::max(16, tile);
+    const int tw = (size.width() + tile - 1) / tile, th = (size.height() + tile - 1) / tile;
+    std::atomic<int> next{0};
+    uchar* bits = layer.bits();                  // (detached once here: the threads' pictures share these bytes)
+    const qsizetype bpl = layer.bytesPerLine();
+    auto work = [&] {
+        // a thread takes a whole row of tiles, each tile a painter on its own picture over the shared bytes
+        for (int row; (row = next++) < th;)
+            for (int col = 0; col < tw; col++) {
+            const QRect dev(col * tile, row * tile, tile, tile);
+            const QRect part = dev.intersected(QRect(QPoint(0, 0), size));
+            QImage view(bits, size.width(), size.height(), bpl, QImage::Format_ARGB32_Premultiplied);
+            view.setDevicePixelRatio(dpr);
+            QPainter q(&view);
+            q.setRenderHint(QPainter::Antialiasing, true);
+            q.setClipRect(clip);
+            q.setClipRect(QRectF(part.x() / dpr, part.y() / dpr, part.width() / dpr, part.height() / dpr),
+                          Qt::IntersectClip);
+            for (const StrokeLevel& L : levels) {
+                // the device pixels a stroke may touch to change one of the tile's
+                const double nx0 = part.left() - L.reach, nx1 = part.left() + part.width() + L.reach;
+                const double ny0 = part.top() - L.reach, ny1 = part.top() + part.height() + L.reach;
+                auto near = [&](double x0, double x1, double y0, double y1) {
+                    return x1 >= nx0 && x0 <= nx1 && y1 >= ny0 && y0 <= ny1;
+                };
+                QPainterPath path;
+                for (const StrokeLine& ln : L.lines) {
+                    if (!near(ln.x0, ln.x1, ln.y0, ln.y1)) continue;
+                    const size_t n = ln.pts.size();
+                    auto seg_near = [&](size_t i) {        // segment i: points i, i + 1
+                        const QPointF& a = ln.pts[i];
+                        const QPointF& b = ln.pts[i + 1];
+                        return near(std::min(a.x(), b.x()) * dpr, std::max(a.x(), b.x()) * dpr,
+                                    std::min(a.y(), b.y()) * dpr, std::max(a.y(), b.y()) * dpr);
+                    };
+                    bool whole = L.dashed || n < 3;
+                    if (!whole) {
+                        whole = true;
+                        for (size_t i = 0; i + 1 < n && whole; i++) whole = seg_near(i);
+                    }
+                    if (whole) {
+                        path.moveTo(ln.pts[0]);
+                        for (size_t i = 1; i < n; i++) path.lineTo(ln.pts[i]);
+                        continue;
+                    }
+                    // the runs of segments within reach; a closed line starts after a segment out of reach, so that no
+                    // run is cut at its first point
+                    size_t start = 0;
+                    if (ln.closed)
+                        while (seg_near(start)) start++;
+                    const size_t segs = n - 1;
+                    bool open = false;
+                    for (size_t s = 0; s < segs; s++) {
+                        const size_t i = ln.closed ? (start + s) % segs : s;
+                        if (!seg_near(i)) {
+                            open = false;
+                            continue;
+                        }
+                        if (!open) path.moveTo(ln.pts[i]);
+                        path.lineTo(ln.pts[i + 1]);
+                        open = true;
+                    }
+                }
+                if (path.isEmpty()) continue;
+                // a pen of its own: a QPen's private part is shared by its copies and fills its dash pattern on
+                // first use, unguarded, so threads drawing with copies of one dashed pen raced on it
+                q.setPen(QPen(L.pen.color(), L.pen.widthF(), L.pen.style(), Qt::RoundCap, Qt::RoundJoin));
+                q.setBrush(Qt::NoBrush);
+                q.drawPath(path);
+            }
+        }
+    };
+    if (threads <= 0) threads = int(std::max(1u, std::min(8u, std::thread::hardware_concurrency())));
+    threads = std::min(threads, th);
+    if (threads <= 1) {
+        work();
+    } else {
+        std::vector<std::thread> pool;
+        for (int i = 0; i < threads; i++) pool.emplace_back(work);
+        for (auto& t : pool) t.join();
+    }
+    return layer;
 }
 
 }  // namespace lamina::app

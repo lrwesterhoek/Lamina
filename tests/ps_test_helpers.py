@@ -9,17 +9,17 @@ import numpy as np
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.dirname(HERE)
 
-# DTFE_TEST_PRECISION=double runs a suite against the double-precision pair (tests/precision.sh says
+# LAMINA_TEST_PRECISION=double runs a suite against the double-precision pair (tests/precision.sh says
 # the same for the shell suites): its GRID outputs are float64, its .pts_* outputs unchanged.
-PRECISION = os.environ.get("DTFE_TEST_PRECISION", "single")
+PRECISION = os.environ.get("LAMINA_TEST_PRECISION", "single")
 DOUBLE = PRECISION == "double"
 REAL = np.dtype(np.float64 if DOUBLE else np.float32)    # the dtype of every grid output
 
 # The run mode and the device, as tests/lib.sh pins them for the shell suites: these suites' runs were written for the
 # programs' earlier defaults (performance, and the CPU unless '--gpu'). A suite started by hand gets them here, at
 # import; a value the caller set (tests/ci_suite.sh exports lib.sh's) is kept.
-os.environ.setdefault("DTFE_RUN_MODE", "performance")
-os.environ.setdefault("DTFE_GPU", "0")
+os.environ.setdefault("LAMINA_RUN_MODE", "performance")
+os.environ.setdefault("LAMINA_GPU", "0")
 
 
 def binary(name="PS-DTFE"):
@@ -28,9 +28,9 @@ def binary(name="PS-DTFE"):
 
 
 def skip_or_fail(why):
-    """A suite that cannot run exits 0 with a SKIP line -- unless the stage requires it (DTFE_TEST_REQUIRED=1,
+    """A suite that cannot run exits 0 with a SKIP line -- unless the stage requires it (LAMINA_TEST_REQUIRED=1,
     ci_suite.sh's double and 2d stages after building the pair): then a FAILURE."""
-    if os.environ.get("DTFE_TEST_REQUIRED") == "1":
+    if os.environ.get("LAMINA_TEST_REQUIRED") == "1":
         sys.exit(f"FAIL (required): {why}")
     print(f"SKIP: {why}")
     sys.exit(0)

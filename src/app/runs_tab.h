@@ -1,5 +1,5 @@
 // The Runs tab: every output set on disk, read back from its run log (lamina::runlog), with its settings, the
-// attempt after it and what to know before using it. The Qt port of python/gui/runs_view.py's RunsBrowser.
+// attempt after it and what to know before using it. The Qt port of tests/reference/gui/runs_view.py's RunsBrowser.
 #pragma once
 #include <functional>
 #include <map>
@@ -57,6 +57,7 @@ public:
     std::function<void(const runlog::RunRecord&)> on_load_settings;   // Load settings: into the Grids / Custom tab
     std::function<void(const runlog::RunRecord&)> on_build_voids;     // Build void catalogue: a queued job
     std::function<void(const std::string&)> on_explore;               // Explore: the output root '<dir>/<prefix>'
+    std::function<void()> on_rescanned;      // the runs were looked for again (Refresh, Move to Trash, a job's end)
     bool void_status = true;           // ask lamina for each run's catalogue state after a scan (tests: off)
     const std::map<std::string, std::pair<std::string, std::string>>& void_states() const { return void_states_; }
     void void_status_now();            // the states on this thread (tests)

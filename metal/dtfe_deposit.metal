@@ -711,7 +711,7 @@ static inline void tableFlush(threadgroup atomic_uint* tKeys, threadgroup atomic
     }
 }
 
-#define DTFE_ITEM_KERNEL(NAME, K)                                                           \
+#define LAMINA_ITEM_KERNEL(NAME, K)                                                           \
 kernel void NAME(                                                                           \
     device const float*     verts    [[buffer(0)]],                                         \
     device const float*     dens     [[buffer(1)]],                                         \
@@ -764,7 +764,7 @@ kernel void NAME(                                                               
     tableFlush(tKeys, tVals, tValsX, E, ltid, tgSize, G);                                   \
 }
 
-DTFE_ITEM_KERNEL(depositAveraged1Items2, 2)
+LAMINA_ITEM_KERNEL(depositAveraged1Items2, 2)
 
 
 // depositExactAverage: --exact on the GPU. One thread per ITEM = (tet, block of P.itemSamples consecutive cells of its

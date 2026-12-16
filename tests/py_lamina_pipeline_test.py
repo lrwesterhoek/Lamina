@@ -26,11 +26,11 @@ ROOT = TMP / "data root (x)"
 SCRIPT = "scripts/run_ps_pipeline.sh"
 
 # every knob the pipeline and run_ps_dtfe.sh read: cleared, so the caller's environment never leaks into a case
-KNOBS = """DTFE_DATA_ROOT DTFE_SIM GRID_SIZE PADDING SPACE_CHECK PARTITION MAX_CONCURRENT SUBSAMPLES THREADS SCRATCH_DIR
-SAMPLE_POINTS PTS_VEL_GRAD GPU_SHARE PS_MERGE DTFE_RESUME AUTO_TUNE_REPORT PS_VERTEX_MASS PS_CAUSTICS PS_CAUSTIC_CUSPS
-PS_MASS_FLUX PS_STREAM_AVERAGE COARSE_GRIDS VOIDS TESSELLATION_CACHE DTFE_EXACT_AVERAGE FACE_GRADIENT
+KNOBS = """LAMINA_DATA_ROOT LAMINA_SIM GRID_SIZE PADDING SPACE_CHECK PARTITION MAX_CONCURRENT SUBSAMPLES THREADS SCRATCH_DIR
+SAMPLE_POINTS PTS_VEL_GRAD GPU_SHARE PS_MERGE LAMINA_RESUME AUTO_TUNE_REPORT PS_VERTEX_MASS PS_CAUSTICS PS_CAUSTIC_CUSPS
+PS_MASS_FLUX PS_STREAM_AVERAGE COARSE_GRIDS VOIDS TESSELLATION_CACHE LAMINA_EXACT_AVERAGE FACE_GRADIENT
 PARALLEL_TRIANGULATION PS_LAGRANGIAN_PADDING PS_LAGRANGIAN_INPUT OUTPUT_PREFIX DRY_RUN FIELDS SCALAR_DATASET LAMBDA_TH
-DTFE_PRECISION DTFE_GPU DTFE_RUN_MODE OMP_NUM_THREADS CLICOLOR_FORCE SLURM_JOB_ID PBS_JOBID LAMINA_REPO LAMINA_RUN
+LAMINA_PRECISION LAMINA_GPU LAMINA_RUN_MODE OMP_NUM_THREADS CLICOLOR_FORCE SLURM_JOB_ID PBS_JOBID LAMINA_REPO LAMINA_RUN
 LAMINA_BIN SIMS SNAPS NU AXIS CENTER PLANES THICKNESS SUPERSAMPLE PLANE_WINDOW FORCE PYTHON""".split()
 
 
@@ -101,7 +101,7 @@ def exact_cmd(n, grid=16, fields="density_a velocity_a divergence_a shear_a", mo
 
 def run_both(env, args=(), cwd=REPO, script=SCRIPT):
     base = {k: v for k, v in os.environ.items() if k not in KNOBS}
-    base.update({"DTFE_DATA_ROOT": str(ROOT), "PYTHON": sys.executable, "NU": "8", "GRID_SIZE": "16"})
+    base.update({"LAMINA_DATA_ROOT": str(ROOT), "PYTHON": sys.executable, "NU": "8", "GRID_SIZE": "16"})
     base.update(env)
     base = {k: v for k, v in base.items() if v is not None}
     got = []
@@ -139,7 +139,7 @@ same(D, "-h", rc=0, args=["-h", "x"])
 same(D, "--version", rc=0, args=["--version"])
 same(D, "an argument is refused", rc=2, args=["bogus"])
 same({**D, "SIMS": "HASIC"}, "an empty first argument is no argument", rc=0, args=[""])
-same({**D, "SIMS": "HASIC", "DTFE_DATA_ROOT": None}, "no data root", rc=2)
+same({**D, "SIMS": "HASIC", "LAMINA_DATA_ROOT": None}, "no data root", rc=2)
 same(D, "no SIMS", rc=2)
 same({**D, "SIMS": "HASIC", "PS_MERGE": "sideways"}, "PS_MERGE refused", rc=2)
 same({**D, "SIMS": "HASIC", "PLANE_WINDOW": "0 10 0"}, "PLANE_WINDOW with three numbers", rc=2)
@@ -157,15 +157,15 @@ same({**D, "SIMS": "all", "SNAPS": "12"}, "SNAPS matching nothing", rc=1)
 same({**D, "SIMS": "TYPO"}, "a simulation with no snapshots", rc=1)
 same({**D, "SIMS": "TYPO HASIC"}, "one simulation of two missing", rc=0)
 same({**D, "SIMS": "EMPTY"}, "a snapdir without its combined file", rc=1)
-same({**D, "SIMS": "all", "DTFE_DATA_ROOT": str(EMPTY_ROOT)}, "SIMS=all under an empty root", rc=1)
-same({**D, "SIMS": "all", "DTFE_DATA_ROOT": str(TMP / "unmounted")}, "a data root that does not exist", rc=1)
+same({**D, "SIMS": "all", "LAMINA_DATA_ROOT": str(EMPTY_ROOT)}, "SIMS=all under an empty root", rc=1)
+same({**D, "SIMS": "all", "LAMINA_DATA_ROOT": str(TMP / "unmounted")}, "a data root that does not exist", rc=1)
 same({**D, "SIMS": "  "}, "SIMS of blanks", rc=1)
 # the slice line's knobs
-for env, label in (({"DTFE_EXACT_AVERAGE": "0"}, "the sampled deposit"),
-                   ({"DTFE_EXACT_AVERAGE": "auto", "SUBSAMPLES": "2"}, "DTFE_EXACT_AVERAGE=auto with SUBSAMPLES"),
-                   ({"DTFE_EXACT_AVERAGE": "yes", "SUBSAMPLES": "2"}, "DTFE_EXACT_AVERAGE=yes, SUBSAMPLES ignored"),
+for env, label in (({"LAMINA_EXACT_AVERAGE": "0"}, "the sampled deposit"),
+                   ({"LAMINA_EXACT_AVERAGE": "auto", "SUBSAMPLES": "2"}, "LAMINA_EXACT_AVERAGE=auto with SUBSAMPLES"),
+                   ({"LAMINA_EXACT_AVERAGE": "yes", "SUBSAMPLES": "2"}, "LAMINA_EXACT_AVERAGE=yes, SUBSAMPLES ignored"),
                    ({"SUBSAMPLES": "3"}, "SUBSAMPLES alone"),
-                   ({"DTFE_GPU": "1", "DTFE_RUN_MODE": "gentle"}, "DTFE_GPU and DTFE_RUN_MODE as given"),
+                   ({"LAMINA_GPU": "1", "LAMINA_RUN_MODE": "gentle"}, "LAMINA_GPU and LAMINA_RUN_MODE as given"),
                    ({"PTS_VEL_GRAD": "no", "FORCE": "yes"}, "switch spellings"),
                    ({"CENTER": "5", "PLANES": "4", "THICKNESS": "3", "SUPERSAMPLE": "2", "AXIS": "x"},
                     "the plane's geometry"),
@@ -200,9 +200,9 @@ same({**D, "SIMS": "PL", "GRID_SIZE": "24"}, "another grid: was/now", rc=0, prep
 same({**D, "SIMS": "PL", "PS_CAUSTICS": "0", "PS_VERTEX_MASS": "0", "FIELDS": "density_a tweb_a"},
      "flags switched off and a field more", rc=0, prep=same_logs, must=["was: --ps-caustics"])
 same({**D, "SIMS": "PL", "FIELDS": "density_a"}, "fewer fields: up to date", rc=0, prep=same_logs)
-same({**D, "SIMS": "PL", "DTFE_EXACT_AVERAGE": "0", "SUBSAMPLES": "4"}, "the sampled deposit against exact grids",
+same({**D, "SIMS": "PL", "LAMINA_EXACT_AVERAGE": "0", "SUBSAMPLES": "4"}, "the sampled deposit against exact grids",
      rc=0, prep=same_logs)
-same({**D, "SIMS": "PL", "DTFE_GPU": "1", "DTFE_RUN_MODE": "gentle"}, "device and run mode alone: up to date", rc=0,
+same({**D, "SIMS": "PL", "LAMINA_GPU": "1", "LAMINA_RUN_MODE": "gentle"}, "device and run mode alone: up to date", rc=0,
      prep=same_logs)
 same({**D, "SIMS": "PL", "FORCE": "1"}, "FORCE=1 recomputes", rc=0, prep=same_logs)
 same({**D, "SIMS": "PL", "SNAPS": "50"}, "SNAPS on an up-to-date simulation", rc=0, prep=same_logs)
@@ -215,9 +215,9 @@ def sampled_logs():
         run_log(n, cmd, extra="\t avg sub-samples (nSub) : 3\n")
 
 
-same({**D, "SIMS": "PL", "DTFE_EXACT_AVERAGE": "0", "SUBSAMPLES": "3"}, "a sampled log: its header count is compared",
+same({**D, "SIMS": "PL", "LAMINA_EXACT_AVERAGE": "0", "SUBSAMPLES": "3"}, "a sampled log: its header count is compared",
      rc=0, prep=sampled_logs)
-same({**D, "SIMS": "PL", "DTFE_EXACT_AVERAGE": "0", "SUBSAMPLES": "2"}, "a sampled log, another count", rc=0,
+same({**D, "SIMS": "PL", "LAMINA_EXACT_AVERAGE": "0", "SUBSAMPLES": "2"}, "a sampled log, another count", rc=0,
      prep=sampled_logs, must=["was: --subsamples 3", "now: --subsamples 2"])
 
 
@@ -257,7 +257,7 @@ def stale():
 
 
 same({**D, "SIMS": "PL"}, "a slice older than its inputs", rc=0, prep=stale)
-same({**D, "SIMS": "PL", "DTFE_PRECISION": "triple"}, "run_ps_dtfe.sh's dry run fails: up to date by file times",
+same({**D, "SIMS": "PL", "LAMINA_PRECISION": "triple"}, "run_ps_dtfe.sh's dry run fails: up to date by file times",
      rc=0, prep=same_logs, must=["could not be worked out"])
 same({**D, "SIMS": "PL", "CENTER": "3"}, "a plane of another geometry is regenerated", rc=0, prep=same_logs,
      must=["differs; regenerating", "+ rm -f"])

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """The python CLIs' option names: each script's command line in the current names parses to the values given; no
-option is guessed from an abbreviation (allow_abbrev=False); DTFE_SMOOTH_MPC fixes the void smoothing in Mpc.
+option is guessed from an abbreviation (allow_abbrev=False); LAMINA_SMOOTH_MPC fixes the void smoothing in Mpc.
 Usage:  python3 tests/py_cli_alias_test.py            (exit 0 = pass)"""
 
 import json
@@ -46,8 +46,8 @@ print("@@" + json.dumps(out))
 def parse(script: str, *cases: list) -> list[dict]:
     """[{'ns', 'stderr', 'stdout', 'code'}] for each argv of 'cases', parsed by python/<script> in one child."""
     with tempfile.TemporaryDirectory() as tmp:
-        env = dict(os.environ, DTFE_SIM=SIM, DTFE_DATA_ROOT=tmp, MPLBACKEND="Agg", DTFE_FIGURES_ROOT=tmp)
-        env.pop("DTFE_SMOOTH_MPC", None)
+        env = dict(os.environ, LAMINA_SIM=SIM, LAMINA_DATA_ROOT=tmp, MPLBACKEND="Agg", LAMINA_FIGURES_ROOT=tmp)
+        env.pop("LAMINA_SMOOTH_MPC", None)
         r = subprocess.run([sys.executable, "-c", DRIVER, str(PY / script), json.dumps([list(c) for c in cases])],
                            capture_output=True, text=True, env=env, cwd=str(PY), timeout=300)
     line = next((l for l in r.stdout.splitlines() if l.startswith("@@")), None)
@@ -91,8 +91,6 @@ CURRENT = {
                                         "panels": ["density", "sheet"], "project": "slab"})],
     "tools/void_outlines.py": [(["--sim", SIM, "--snap", "99", "--estimator", "ps", "--smooth-mpc", "2"],
                                 {"snap": 99, "method": "ps", "smooth_mpc": 2.0})],
-    "gui/void_cache.py": [(["build", "--sim", SIM, "--snap", "99", "--estimator", "dtfe"],
-                           {"mode": "build", "sim": SIM, "snap": 99, "method": "dtfe"})],
     "analyze.py": [(["export", "--snaps", "099", "050", "--out", "/o", "--sim", SIM],
                     {"mode": "export", "snaps": ["099", "050"], "out": "/o", "sim": SIM})],
 }
@@ -143,18 +141,18 @@ def t_no_abbreviation():
 
 
 def t_smooth_mpc_env():
-    """DTFE_SMOOTH_MPC fixes the void smoothing in Mpc: config's smoothing differs from the production one under
+    """LAMINA_SMOOTH_MPC fixes the void smoothing in Mpc: config's smoothing differs from the production one under
     it."""
     probe = "from dtfelib import config; print(config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE)"
 
     def run(**env):
-        e = {k: v for k, v in os.environ.items() if k != "DTFE_SMOOTH_MPC"}
-        e.update(env, DTFE_SIM=SIM)
+        e = {k: v for k, v in os.environ.items() if k != "LAMINA_SMOOTH_MPC"}
+        e.update(env, LAMINA_SIM=SIM)
         r = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, cwd=str(PY), env=e,
                            timeout=120)
         assert r.returncode == 0, r.stderr[-500:]
         return r.stdout.strip()
-    plain, new = run(), run(DTFE_SMOOTH_MPC="5.0")
+    plain, new = run(), run(LAMINA_SMOOTH_MPC="5.0")
     assert new != plain, (plain, new)
 
 
@@ -166,7 +164,7 @@ def main():
     check("lamina plane: --plane-window U0 U1 V0 V1 is the plane's u0, u1, v0, v1 (--same-as)",
           t_plane_window_spread)
     check("no abbreviation is guessed (allow_abbrev=False; ./lamina too)", t_no_abbreviation)
-    check("DTFE_SMOOTH_MPC fixes the void smoothing in Mpc", t_smooth_mpc_env)
+    check("LAMINA_SMOOTH_MPC fixes the void smoothing in Mpc", t_smooth_mpc_env)
     return summary(blank_line=True, show_zero_skips=False)
 
 

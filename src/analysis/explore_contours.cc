@@ -6,7 +6,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
-#include <unordered_map>
+#include <atomic>
+#include <bit>
 
 #include "explore_view.h"
 #include "numpy_ops.h"
@@ -233,17 +234,47 @@ struct Tracer {
 
 // the pieces chained into lines: open ones from an end, then the closed loops. On a periodic grid a line runs on across
 // the edge (its points unwrapped: they leave the grid and come back a period on); a loop round the torus stays open.
+// The pieces at each crossed edge (the first and the second piece found there, -1: none): a bit per edge of the grid
+// and a count of the bits before each word, so an edge's slot is found in constant time (a hash map of the edges cost
+// seconds on a screen-sized grid of a crowded map)
+class EdgeIndex {
+public:
+    EdgeIndex(const Tracer& tr, const std::vector<std::array<int64_t, 2>>& pcs) {
+        bits_.assign(size_t((2 * tr.nr * tr.nc + 63) / 64), 0);
+        for (const auto& pc : pcs)
+            for (int e = 0; e < 2; e++) {
+                const int64_t c = tr.canon(pc[size_t(e)]);
+                bits_[size_t(c >> 6)] |= uint64_t(1) << (c & 63);
+            }
+        rank_.resize(bits_.size());
+        int64_t n = 0;
+        for (size_t w = 0; w < bits_.size(); w++) {
+            rank_[w] = n;
+            n += std::popcount(bits_[w]);
+        }
+        two_.assign(size_t(n), {-1, -1});
+        for (size_t p = 0; p < pcs.size(); p++)
+            for (int e = 0; e < 2; e++) {
+                auto& t = two_[size_t(slot(tr.canon(pcs[p][size_t(e)])))];
+                if (t[0] < 0) t[0] = int64_t(p);
+                else t[1] = int64_t(p);
+            }
+    }
+    const std::array<int64_t, 2>& operator[](int64_t c) const { return two_[size_t(slot(c))]; }
+
+private:
+    int64_t slot(int64_t c) const {
+        const size_t w = size_t(c >> 6);
+        return rank_[w] + std::popcount(bits_[w] & ((uint64_t(1) << (c & 63)) - 1));
+    }
+    std::vector<uint64_t> bits_;
+    std::vector<int64_t> rank_;
+    std::vector<std::array<int64_t, 2>> two_;
+};
+
 std::vector<Polyline> chain(const Tracer& tr) {
     const auto pcs = tr.pieces();
-    std::unordered_map<int64_t, std::array<int64_t, 2>> at_edge;
-    at_edge.reserve(pcs.size() * 2);
-    for (size_t p = 0; p < pcs.size(); p++)
-        for (int e = 0; e < 2; e++) {
-            const int64_t c = tr.canon(pcs[p][e]);
-            auto it = at_edge.find(c);
-            if (it == at_edge.end()) at_edge.emplace(c, std::array<int64_t, 2>{int64_t(p), -1});
-            else it->second[1] = int64_t(p);
-        }
+    const EdgeIndex at_edge(tr, pcs);
     std::vector<char> used(pcs.size(), 0);
     std::vector<Polyline> out;
     auto cell = [&](int64_t k) { return std::array<int64_t, 2>{(k / 2) / tr.nc, (k / 2) % tr.nc}; };
@@ -389,6 +420,7 @@ Traced trace(const std::vector<double>& plane, int64_t rows, int64_t cols, const
     const int64_t br = (r1 - r0 + f - 1) / f, bc = (c1 - c0 + f - 1) / f;
     const int64_t nr = br + (wrap_r ? 1 : 0), nc = bc + (wrap_c ? 1 : 0);
     std::vector<double> a(size_t(nr * nc));
+#pragma omp parallel for schedule(static)
     for (int64_t I = 0; I < nr; I++)
         for (int64_t J = 0; J < nc; J++) {
             const int64_t bi = I % br, bj = J % bc;
@@ -402,7 +434,10 @@ Traced trace(const std::vector<double>& plane, int64_t rows, int64_t cols, const
             a[size_t(I * nc + J)] = cnt ? sum / double(cnt) : std::numeric_limits<double>::quiet_NaN();
         }
     const double off_r = double(r0) + 0.5 * double(f - 1), off_c = double(c0) + 0.5 * double(f - 1);
-    for (double L : levels) {
+    t.lines.resize(levels.size());          // the levels traced side by side (each its own lines: the same result)
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t k = 0; k < levels.size(); k++) {
+        const double L = levels[k];
         std::vector<Polyline> lines;
         if (nr >= 2 && nc >= 2 && std::isfinite(L))
             for (auto& ln : chain(Tracer{a, nr, nc, L, wrap_r ? br : 0, wrap_c ? bc : 0})) {
@@ -412,7 +447,7 @@ Traced trace(const std::vector<double>& plane, int64_t rows, int64_t cols, const
                     lines.push_back(std::move(part));
                 }
             }
-        t.lines.push_back(std::move(lines));
+        t.lines[k] = std::move(lines);
     }
     return t;
 }
@@ -455,22 +490,36 @@ void thin(std::vector<std::vector<Polyline>>& lines, size_t ref, int64_t rows, i
         for (size_t i = 0; i + 1 < n; i++) fn(i, ln.pts[i], ln.pts[i + 1]);
         if (ln.closed && n > 2) fn(n - 1, ln.pts[n - 1], ln.pts[0]);
     };
-    // how many levels cross each square
-    std::vector<uint32_t> count(size_t(br * bc), 0), seen(size_t(br * bc), uint32_t(-1));
-    for (size_t k = 0; k < lines.size(); k++)
-        for (const Polyline& ln : lines[k])
-            for_segments(ln, [&](size_t, const Point& a, const Point& b) {
-                const size_t q = bucket(a, b);
-                if (seen[q] != uint32_t(k)) seen[q] = uint32_t(k), count[q]++;
-            });
+    // how many levels cross each square (the levels side by side: a bit per square for the level a thread is on)
+    std::vector<std::atomic<uint32_t>> count(size_t(br * bc));
+    for (auto& c : count) c.store(0, std::memory_order_relaxed);
+#pragma omp parallel
+    {
+        std::vector<uint64_t> seen(size_t((br * bc + 63) / 64), 0);
+#pragma omp for schedule(dynamic, 1)
+        for (size_t k = 0; k < lines.size(); k++) {
+            std::fill(seen.begin(), seen.end(), 0);
+            for (const Polyline& ln : lines[k])
+                for_segments(ln, [&](size_t, const Point& a, const Point& b) {
+                    const size_t q = bucket(a, b);
+                    const uint64_t bit = uint64_t(1) << (q & 63);
+                    if (!(seen[q >> 6] & bit)) {
+                        seen[q >> 6] |= bit;
+                        count[q].fetch_add(1, std::memory_order_relaxed);
+                    }
+                });
+        }
+    }
     const double side = double(block) * px_per_cell;
     std::vector<uint32_t> stride(count.size(), 1);
     bool any = false;
     for (size_t q = 0; q < count.size(); q++) {
-        while (count[q] && side * stride[q] / count[q] < min_px && stride[q] < (1u << 30)) stride[q] *= 2;
+        const uint32_t n = count[q].load(std::memory_order_relaxed);
+        while (n && side * stride[q] / n < min_px && stride[q] < (1u << 30)) stride[q] *= 2;
         any = any || stride[q] > 1;
     }
     if (!any) return;
+#pragma omp parallel for schedule(dynamic, 1)
     for (size_t k = 0; k < lines.size(); k++) {
         if (k == ref) continue;
         const size_t d = k > ref ? k - ref : ref - k;
@@ -606,4 +655,109 @@ std::string describe(const MapLines* lines) {
     return s;
 }
 
+// ------------------------------------------------------------------------------------- the 3D volume's shells
+std::string shell_side(const std::string& field, const std::string& scalar_dataset) {
+    if (field == "density") return "below";
+    if (field == "divergence" || field == "divergence_streams") return "above";      // outflow: the voids' centres
+    if (field == "scalar" && scalar_dataset == "Potential") return "above";
+    return "";
+}
+
+std::optional<ShellPlan> shell_plan(const std::string& field, const std::string& side, const std::vector<double>& levels,
+                                    const std::vector<int64_t>& counts, double lo, bool log, const std::string& cmap,
+                                    std::optional<double> edge, int detail, std::optional<double> outer) {
+    if (side.empty() || !why_not(field, cmap).empty() || levels.size() < 3 || counts.size() != levels.size())
+        return std::nullopt;
+    const bool up = side == "above";
+    double total = 0;
+    for (size_t i = 1; i < counts.size(); i++) total += double(counts[i]);
+    if (!(total > 0)) return std::nullopt;
+    const LevelPlan plan = level_plan(field, levels[1], levels.back(), log, false, detail);
+    const double step = plan.mean ? plan.below : plan.step;
+    const double anchor = plan.mean ? *plan.mean : 0.0;
+    if (!(step > 0)) return std::nullopt;
+    // the share of cells past each level (below it for minima, above it for maxima), and the far percentile
+    std::vector<double> cum(levels.size(), 0.0);           // cells at levels <= i
+    for (size_t i = 1; i < levels.size(); i++) cum[i] = cum[i - 1] + double(counts[i]);
+    auto share_past = [&](double v) {
+        double below = 0;                                   // cells below v (levels ascending)
+        for (size_t i = 1; i < levels.size(); i++)
+            if (levels[i] < v) below = cum[i];
+        return up ? 1.0 - below / total : below / total;
+    };
+    auto percentile = [&](double pct) {                     // the level below which pct % of the cells lie
+        const double want = pct / 100.0 * total;
+        for (size_t i = 1; i < levels.size(); i++)
+            if (cum[i] >= want) return levels[i];
+        return levels.back();
+    };
+    std::vector<double> cand;
+    for (double v : plan.levels) {
+        if (plan.mean && !(up ? v > *plan.mean : v < *plan.mean)) continue;
+        if (!plan.mean && !(up ? v > 0.0 : v < 0.0)) continue;
+        if (outer && !(up ? v > *outer : v < *outer)) continue;
+        if (edge) {
+            if (!(up ? v < *edge : v > *edge)) continue;
+        } else {
+            const double far = percentile(up ? 100.0 - kShellLowPct : kShellLowPct);
+            if (!(up ? v < far : v > far) || share_past(v) > kShellEnclosed) continue;
+        }
+        cand.push_back(v);
+    }
+    const double dq = levels.size() > 3 ? std::abs(levels[2] - levels[1]) : 0.0;
+    if (!up) {                                              // a density's shells where the volume is clear
+        std::vector<double> c2;
+        for (double v : cand)
+            if (v + dq < lo) c2.push_back(v);
+        cand.swap(c2);
+    }
+    if (cand.empty()) return std::nullopt;
+    int k = int(std::ceil(double(cand.size()) / kShells));
+    auto index = [&](double v) { return int64_t(std::llround(std::abs(anchor - v) / step)); };
+    while (k > 1) {
+        bool any = false;
+        for (double v : cand) any = any || index(v) % k == 0;
+        if (any) break;
+        k--;
+    }
+    std::vector<double> keep;
+    for (double v : cand)
+        if (index(v) % k == 0) keep.push_back(v);
+    // the outermost first: the largest density level below the mean, the smallest divergence above 0
+    std::sort(keep.begin(), keep.end(), [&](double a, double b) { return up ? a < b : a > b; });
+    if (int(keep.size()) > kShells) keep.resize(size_t(kShells));
+    if (keep.empty()) return std::nullopt;
+    ShellPlan out;
+    out.field = field, out.side = side, out.log = log, out.spacing = k * step;
+    const size_t n = keep.size();
+    for (size_t i = 0; i < n; i++) {
+        const double t = n > 1 ? double(i) / double(n - 1) : 0.0;
+        out.levels.push_back(keep[i]);
+        out.values.push_back(log ? std::pow(10.0, keep[i]) : keep[i]);
+        std::array<uint8_t, 3> c{};
+        for (int a = 0; a < 3; a++)
+            c[size_t(a)] = uint8_t(std::lround((1.0 - t) * kShellNear[size_t(a)] + t * kShellDeep[size_t(a)]));
+        out.colours.push_back(c);
+        out.alpha.push_back(kShellAlphaNear + (kShellAlphaDeep - kShellAlphaNear) * t);
+    }
+    return out;
+}
+
+std::string describe_shells(const ShellPlan* s) {
+    if (!s || s->levels.empty()) return "";
+    const size_t n = s->levels.size();
+    std::string vals;
+    for (double v : s->values) {
+        char b[32];
+        std::snprintf(b, sizeof b, "%.2g", v);
+        vals += (vals.empty() ? "" : ", ") + std::string(b);
+    }
+    const std::string name = s->field == "density" ? "ρ/ρ̄" : "value";
+    const std::string where = s->side == "below" ? " where the volume is clear" : " around the field's maxima";
+    return std::to_string(n) + " contour shell" + (n != 1 ? "s" : "") + where + ", at " + name + " = " + vals +
+           " (the key at the top left): surfaces where the rays cross those values, lit by the field's gradient; "
+           "lower the opacity to see them past the walls in front";
+}
+
 }  // namespace lamina::explore::contours
+

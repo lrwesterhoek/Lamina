@@ -1,5 +1,5 @@
 """The Explore map's planes in C++ (src/analysis/explore_slice.cc, `lamina explore slice`) against the launcher's
-python/gui/grids.py, which it replaces: for made-up runs (a phase-space run with stored derivatives, a standard-DTFE run
+tests/reference/gui/grids.py, which it replaces: for made-up runs (a phase-space run with stored derivatives, a standard-DTFE run
 with the velocity gradient and vorticity, a phase-space run that kept only the velocity so its derivatives are the
 mean field computed from it, float64 grids, a 2D run, a run with the caustic class and hidden streams for the exact
 fold flag, a non-periodic one) every field's plane along every axis, each component, stored and mean-field
@@ -17,9 +17,9 @@ import numpy as np
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_explore_slice_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_slice_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
-os.environ.pop("DTFE_DATA_ROOT", None)
+os.environ.pop("LAMINA_DATA_ROOT", None)
 
 import grids as G  # noqa: E402
 
@@ -207,7 +207,7 @@ def t_smooth3d(tmp):
         pr = subprocess.run([str(LAMINA), "coarse", str(s4 / prefix), "--levels", "8", "4"], capture_output=True,
                             text=True, timeout=300)
         assert pr.returncode == 0, pr.stderr[-800:]
-    os.environ["DTFE_FREE_GB"] = "64"
+    os.environ["LAMINA_FREE_GB"] = "64"
     rng = np.random.default_rng(5)
     outs = {str(o.root): o for _t, o in G.find_outputs(str(root), dirs)}
     reqs = []
@@ -301,8 +301,8 @@ def t_smooth3d(tmp):
     o = outs[str(s4 / "ps_output")]
     req = [{"output": str(o.root), "name": "density", "axis": 0, "index": 3, "component": "norm",
             "gradient": "stored", "smooth": 2.0, "smooth3d": True}]
-    for env, budget in (({"DTFE_GUI_CUBE_GB": "0.00001"}, 10000), ({"DTFE_FREE_GB": "3"}, None)):
-        saved = G.CUBE_CACHE_BYTES, os.environ.get("DTFE_FREE_GB")
+    for env, budget in (({"LAMINA_GUI_CUBE_GB": "0.00001"}, 10000), ({"LAMINA_FREE_GB": "3"}, None)):
+        saved = G.CUBE_CACHE_BYTES, os.environ.get("LAMINA_FREE_GB")
         if budget is not None:
             G.CUBE_CACHE_BYTES = budget
         os.environ.update(env)
@@ -316,8 +316,8 @@ def t_smooth3d(tmp):
             g = json.loads(pr.stdout)[0]
         finally:
             G.CUBE_CACHE_BYTES = saved[0]
-            os.environ["DTFE_FREE_GB"] = saved[1] or "64"
-            os.environ.pop("DTFE_GUI_CUBE_GB", None)
+            os.environ["LAMINA_FREE_GB"] = saved[1] or "64"
+            os.environ.pop("LAMINA_GUI_CUBE_GB", None)
         assert "refused" in w and g == w, (env, g, w)
         refusals.append(w["refused"][:60])
     return f"{n3} planes smoothed in 3D ({n2} of them maps smoothed in 2D only), {npv} preview planes, refusals: {refusals}"
@@ -489,6 +489,72 @@ def t_averaged(tmp):
     return f"{len(reqs)} averaged planes, a refusal, 4 comparisons, 2 cube ranges"
 
 
+def t_full_load(tmp):
+    """Whole grids loaded in the background (grids.full_load_plan / load_full; Luuk's choice of 16 Dec: the file
+    mapped and read through, no private copy): a grid that fits three quarters of the cube budget is kept mapped, one
+    that does not has the map's component computed for every cell (float32); planes from either equal grids.py's
+    (float32-rounded for the component); a stopped load keeps nothing; a file cut short under its mapping reads as
+    zeros with an error instead of crashing the app (SIGBUS)."""
+    rng = np.random.default_rng(5)
+    c1 = tmp / "fl"
+    n = 32
+    grid(c1 / "big.a_den", n, rng=rng)
+    grid(c1 / "big.a_vel", n, 3, rng=rng)
+    grid(c1 / "big.a_streams", n, rng=rng, kind="streams")
+    (c1 / "big.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 20, 0, 20, 0, 20]}))
+    c2 = tmp / "cut"
+    grid(c2 / "cut.a_den", n, rng=rng)
+    (c2 / "cut.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 20, 0, 20, 0, 20]}))
+    root = tmp / "nodata"
+    root.mkdir(parents=True, exist_ok=True)
+    dirs = [str(c1), str(c2)]
+    big, cut = str(c1 / "big"), str(c2 / "cut")
+    # budget 400 kB (three quarters: 300 kB): the density (131 kB) mapped whole, the velocity (393 kB) as components
+    env = {**os.environ, "LAMINA_GUI_CUBE_GB": "0.0004", "LAMINA_CUBE_EAGER_BYTES": "100000"}
+
+    def run(reqs, extra=None):
+        pr = subprocess.run([str(LAMINA), "explore", "slice", "--root", str(root), *sum((["--dir", d] for d in dirs), [])],
+                            input=json.dumps(reqs), capture_output=True, text=True, timeout=600, env={**env, **(extra or {})})
+        assert pr.returncode == 0, pr.stderr[-800:]
+        return json.loads(pr.stdout)
+
+    outs = {str(o.root): o for _t, o in G.find_outputs(str(root), dirs)}
+    o = outs[big]
+    planes = [{"output": big, "name": nm, "component": comp, "axis": ax, "index": i, "gradient": "stored",
+               "smooth": 0.0, "edges": "wrap"} for nm, comp in (("density", "value"), ("velocity", "x"),
+                                                                ("velocity", "norm")) for ax, i in ((2, 5), (1, 9))]
+    got = run([{"output": big, "name": "density", "component": "value", "full_load": True},
+               {"output": big, "name": "density", "component": "value", "full_load": True},
+               {"output": big, "name": "velocity", "component": "x", "full_load": True},
+               {"output": big, "name": "velocity", "component": "norm", "full_load": {"cancel": True}},
+               {"output": big, "name": "streams", "component": "value", "full_load": True}] + planes)
+    cube, again, comp, stopped, small = got[:5]
+    assert cube["plan"]["kind"] == "cube" and cube["ran"] and cube["kept"] and cube["mapped"], cube
+    assert cube["registered"] and not cube["loading"] and cube["done"] == cube["total"] == n ** 3 * 4, cube
+    assert again["plan"] is None, again                                  # (kept: nothing to load)
+    assert comp["plan"]["kind"] == "component" and comp["ran"] and comp["kept"] and comp["ready"], comp
+    assert stopped["cancelled"] and not stopped["kept"] and not stopped["loading"], stopped
+    assert small["plan"]["kind"] == "cube" and small["ran"], small
+    for r, g in zip(planes, got[5:]):
+        want = G.map_plane(o, r["name"], r["axis"], r["index"], r["component"], "stored", 0.0)
+        a = as_floats(g["values"]).reshape(want.shape)
+        if r["component"] == "x":                                         # the loaded component: float32
+            assert np.allclose(a, want, rtol=2e-7, atol=0), (r, float(np.abs(a - want).max()))
+        else:
+            assert np.array_equal(a, want), (r, float(np.abs(a - want).max()))
+    # without mapping (LAMINA_NO_MMAP): the same planes from a copy in memory
+    nomap = run([{"output": big, "name": "density", "component": "value", "full_load": True}, planes[0]],
+                {"LAMINA_NO_MMAP": "1"})
+    assert nomap[0]["ran"] and nomap[0]["kept"] and not nomap[0]["mapped"], nomap[0]
+    assert as_floats(nomap[1]["values"]).tolist() == as_floats(got[5]["values"]).tolist()
+    # the file cut to a quarter under its mapping: its pages past the end read as zeros, the cube says it is lost
+    lost = run([{"output": cut, "name": "density", "component": "value", "lost_check": str(c2 / "cut.a_den")}])[0]
+    assert lost["mapped"] and not lost["lost_before"] and lost["lost"] and lost["tail_sum"] == 0, lost
+    assert lost["read"] != "ok" and "shorter" in lost["read"], lost
+    return (f"cube {cube['plan']['bytes']} B mapped, component of {comp['plan']['bytes']} B, a stopped load, "
+            f"{len(planes)} planes equal, a cut file: '{lost['read']}'")
+
+
 def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
@@ -502,6 +568,9 @@ def main():
           "with a key, the velocity's coarse copies by mass", lambda: t_new_rules(TMP / "nr"), required=True)
     check("slab maps, a finer run on a coarser one's cells, comparisons across resolutions, the whole cube's colour "
           "range", lambda: t_averaged(TMP / "av"), required=True)
+    check("whole grids loaded in the background: mapped (no copy) or the map's component; the planes from them, a "
+          "stopped load, a file cut short under its mapping (grids.full_load_plan / load_full)",
+          lambda: t_full_load(TMP / "full"), required=True)
     return summary()
 
 

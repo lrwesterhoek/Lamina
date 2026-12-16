@@ -25,7 +25,7 @@ import numpy as np
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_halos_", paths=("python", "python/plot", "tests"), mpl_agg=True))
-os.environ["DTFE_FIGURES_ROOT"] = str(TMP / "figures")
+os.environ["LAMINA_FIGURES_ROOT"] = str(TMP / "figures")
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 H = 0.6774
 BOX_H = 20000.0                               # ckpc/h
@@ -423,7 +423,6 @@ def t_options():
     lamina("--sim", SIMNAME, "--data-root", TMP, "--subhalos", *subs, "--min-ratio", "0.3", "--max-particles", "200",
            "--no-environment", "-o", out)
     t = read_table(out)
-    import _halo_tracking_ref as R
     ref = reference(SIMNAME, subhalos=subs, min_ratio=0.3, environment=False, max_particles=200)
     assert ref[5] == [9999], ref[5]
     edge = [ref[0][s] for s in asked[:2]]

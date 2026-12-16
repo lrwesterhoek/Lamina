@@ -8,12 +8,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 
 N="${N:-24}"; GRID="${GRID:-48}"; BOX="${BOX:-100.0}"
 BIN="${PS_BIN}"
 precision_require "${BIN}"
-TMP="${DTFE_TEST_TMP}"
+TMP="${LAMINA_TEST_TMP}"
 SNAP_PAN="${TMP}/pdep_input_pancake.hdf5"
 
 echo "============================================================"
@@ -82,7 +82,7 @@ if [ "${GPU_BUILT}" -eq 1 ]; then
         fi
     done
     echo ">> run 9: exact deposit --gpu (its pipelines and the mass audit: B)"
-    DTFE_MASS_AUDIT=1 DTFE_GPU_TIMING=1 run "${TMP}/pdep_pan_exug" "${SNAP_PAN}" --periodic --exact --gpu --partition 1 1 1
+    LAMINA_MASS_AUDIT=1 LAMINA_GPU_TIMING=1 run "${TMP}/pdep_pan_exug" "${SNAP_PAN}" --periodic --exact --gpu --partition 1 1 1
 else
     echo ">> runs 7-9 skipped (CPU-only build: no exact-deposit GPU parity to check)"
 fi
@@ -108,7 +108,7 @@ echo ">> checking the numbers ..."
 "${PY}" - "${TMP}" "${GRID}" "${GPU_BUILT}" "${LAG_REFUSED}" "${LAG_RC}" <<'PY'
 import sys
 import numpy as np
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
 tmp, grid, gpu = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
 lag_refused, lag_rc = int(sys.argv[4]), sys.argv[5]
@@ -197,7 +197,7 @@ if gpu:
     check("A exact GPU streams match CPU", srel < 1e-3,
           f"max rel = {srel:.3e} (float volume-weighted multiplicity)")
 
-    # ---------- (B) run 9: which pipeline ran each item pass (DTFE_GPU_TIMING), and the mass audit of every pass ----------
+    # ---------- (B) run 9: which pipeline ran each item pass (LAMINA_GPU_TIMING), and the mass audit of every pass ----------
     import re
     num = r"([-+]?(?:nan|inf|[0-9.]+(?:[eE][-+]?[0-9]+)?))"
     with open(f"{tmp}/pdep_pan_exug.log") as fh:

@@ -372,8 +372,8 @@ int run_halos(int argc, char** argv) {
         "Reads the simulation's merger trees, group catalogues, snapshot chunks and grids under the data root");
     opts.add_options()
         ("help,h", "this help")
-        ("sim", po::value(&sim), "the simulation (default: DTFE_SIM)")
-        ("data-root", po::value(&data_root), "the folder that holds the simulations (default: DTFE_DATA_ROOT)")
+        ("sim", po::value(&sim), "the simulation (default: LAMINA_SIM)")
+        ("data-root", po::value(&data_root), "the folder that holds the simulations (default: LAMINA_DATA_ROOT)")
         ("start-snap", po::value(&start_snap), "the snapshot the subhalos are chosen at and followed back from (default 99)")
         ("subhalos", po::value(&subhalos)->multitoken(), "SubfindIDs at --start-snap to track (default: the --n-halos most massive FoF centrals)")
         ("n-halos", po::value(&n_halos), "without --subhalos: track the N most massive centrals (default 5)")
@@ -397,7 +397,7 @@ int run_halos(int argc, char** argv) {
     if (gradient != "mean-field" && gradient != "stored") return say("lamina halos: --ps-gradient is mean-field or stored"), 2;
     if (n_halos < 0 || max_particles < 1) return say("lamina halos: --n-halos and --max-particles must be positive"), 2;
     if (threads > 0) omp_set_num_threads(threads);
-    if (!data_root.empty()) ::setenv("DTFE_DATA_ROOT", data_root.c_str(), 1);
+    if (!data_root.empty()) ::setenv("LAMINA_DATA_ROOT", data_root.c_str(), 1);
     h5::quiet();
 
     fs::path root;

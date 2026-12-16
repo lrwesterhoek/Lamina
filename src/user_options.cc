@@ -90,7 +90,7 @@ User_options::User_options()
     sequentialTriangulation = false;
     autoTuneReport = false;
     maxConcurrentOn = false;  // when neither --partition nor --max-concurrent is given, the auto-tuner picks them (auto_tune.h)
-    runMode = RunMode::Balanced;      // resolveRunMode: --run-mode, else DTFE_RUN_MODE, else the binaries' default (balanced; performance inside a batch job)
+    runMode = RunMode::Balanced;      // resolveRunMode: --run-mode, else LAMINA_RUN_MODE, else the binaries' default (balanced; performance inside a batch job)
     runModeSource = "";
     coreBudget = 0;           // set by applyRunMode (the mode's threads)
     coreBudgetOwn = 0;        // ... and before a '--max-concurrent' raise (autoTuneGpuShare's threads under 'mixed')
@@ -116,7 +116,7 @@ User_options::User_options()
     method = 1;
     noPoints = 100;
     noPointsOn = false;
-    useMetal = false;     // the CPU; checkGpuOptions resolves the device ('--gpu', DTFE_GPU, the program's pick), so a library caller that skips readOptions keeps the CPU
+    useMetal = false;     // the CPU; checkGpuOptions resolves the device ('--gpu', LAMINA_GPU, the program's pick), so a library caller that skips readOptions keeps the CPU
     gpuAlias = false;
     deviceSource = "";
     gpuPicked = false;
@@ -352,7 +352,7 @@ void User_options::addOptions(po::options_description &allOptions,
             ("exact", po::bool_switch(&(this->exactFlag)), "PS-DTFE: the exact conservative deposit (Powell & Abel 2015): every tetrahedron is clipped against each "
                     "grid cell it overlaps and deposits mass in proportion to the overlap volume, with no sampling noise and "
                     "exact mass conservation. The DEFAULT for a run with an '_a' field, unless '--sampled', a '--subsamples' "
-                    "count or DTFE_EXACT_AVERAGE=0 is given; a run without '_a' fields uses it only when asked. Velocity "
+                    "count or LAMINA_EXACT_AVERAGE=0 is given; a run without '_a' fields uses it only when asked. Velocity "
                     "moments are exact for the linear velocity profile, the dispersion to second order. Runs on the CPU in "
                     "double precision and on the GPU in float32, agreeing to float rounding. The run log's 'grid deposit' "
                     "line says which deposit ran and why.")
@@ -364,7 +364,7 @@ void User_options::addOptions(po::options_description &allOptions,
             ("exact", po::bool_switch(&(this->exactFlag)), "standard DTFE: compute the volume-averaged ('_a') fields by integrating the linear DTFE interpolant "
                     "exactly over every overlap of a cell and a tetrahedron (Powell & Abel 2015), with no sampling noise: on "
                     "a perfect lattice the averaged density is 1 to rounding. The DEFAULT; a run samples instead with "
-                    "'--sampled', '--subsamples', '--average-method' or DTFE_EXACT_AVERAGE=0, and where the exact average "
+                    "'--sampled', '--subsamples', '--average-method' or LAMINA_EXACT_AVERAGE=0, and where the exact average "
                     "does not apply ('velocityStd_a', '--redshift-cone', a MY_SCALAR build). Runs on the CPU and on the GPU, "
                     "agreeing to float rounding; in the single-precision build the grids are byte-identical at any "
                     "'--partition' split and thread count. The run log's 'volume averaging' line says which average ran and "
@@ -389,13 +389,13 @@ void User_options::addOptions(po::options_description &allOptions,
 #ifdef PHASE_SPACE
             ("gpu", po::bool_switch(&(this->gpuAlias)), "PS-DTFE: run the grid deposit on the GPU (a GPU build, 'make PS-DTFE METAL=1' on Apple Silicon; "
                     "elsewhere ignored with a warning). Without it the program picks the GPU wherever the deposit can run "
-                    "there, else the CPU. DTFE_GPU=1 or 0 pins the device; the flag beats it. The grids match the CPU's to "
+                    "there, else the CPU. LAMINA_GPU=1 or 0 pins the device; the flag beats it. The grids match the CPU's to "
                     "float rounding, but the unaveraged velocity-derivative grids can differ more in single cells (float on "
                     "the GPU, double on the CPU). The run log's 'PS deposit' line says which device ran and why.")
 #else
             ("gpu", po::bool_switch(&(this->gpuAlias)), "standard DTFE: run the volume-averaged ('_a') interpolation on the GPU (a GPU build, 'make DTFE "
                     "METAL=1' on Apple Silicon; elsewhere ignored with a warning). Without it the program picks the GPU for "
-                    "the exact average where it can run there, else the CPU. DTFE_GPU=1 or 0 pins the device; the flag beats "
+                    "the exact average where it can run there, else the CPU. LAMINA_GPU=1 or 0 pins the device; the flag beats "
                     "it. The exact average matches the CPU's to float rounding; with '--sampled' a few cells in a thousand "
                     "differ more (samples on a cell face). Unaveraged fields and method 2 run on the CPU. The run log's "
                     "''_a' interpolation' line says which device ran and why.")
@@ -403,7 +403,7 @@ void User_options::addOptions(po::options_description &allOptions,
             ("run-mode", po::value<std::string>(), "How hard the run may lean on the machine: performance, balanced (the default) or gentle. Performance "
                     "uses every core and long GPU buffers; balanced the performance cores less a quarter and short GPU "
                     "buffers, so the display stays smooth; gentle half the performance cores and, on Linux, a lower "
-                    "priority. Inside a batch job (SLURM_JOB_ID or PBS_JOBID set) the default is performance. DTFE_RUN_MODE "
+                    "priority. Inside a batch job (SLURM_JOB_ID or PBS_JOBID set) the default is performance. LAMINA_RUN_MODE "
                     "is the same choice; the flag beats it. In the single-precision build the mode changes no byte of "
                     "PS-DTFE's grids (but through '--gpu-share') or of standard DTFE's exact '_a' grids; other CPU grids "
                     "follow the thread count at float rounding.")
@@ -436,12 +436,12 @@ void User_options::addOptions(po::options_description &allOptions,
                     "with memory-mapped files in this directory instead of RAM, so a run whose grids exceed the memory runs "
                     "against local disk. The results are bit-identical, and the files vanish even if the run crashes. The "
                     "directory must be on a local, non-synced volume with room for the grids (iCloud paths are refused); "
-                    "DTFE_SCRATCH_MIN_GB changes the 1 GB threshold. PS-DTFE also spills partitions waiting for their merge "
+                    "LAMINA_SCRATCH_MIN_GB changes the 1 GB threshold. PS-DTFE also spills partitions waiting for their merge "
                     "here (see '--ps-merge').")
             ("auto-tune-report", po::bool_switch(&(this->autoTuneReport)), "both binaries: read the input, run the memory auto-tuner as a real run with the same flags would, print "
                     "one line 'AUTO-TUNE-REPORT partition=.. mc=.. predicted_gb=.. budget_gb=.. ... over_budget=0|1' and "
                     "exit without computing anything. The launcher uses it to check that a configuration fits. "
-                    "DTFE_AUTO_PTS_N and DTFE_AUTO_PTS_VEL_GRAD=1 size a '--sample-points' plane that does not exist yet.")
+                    "LAMINA_AUTO_PTS_N and LAMINA_AUTO_PTS_VEL_GRAD=1 size a '--sample-points' plane that does not exist yet.")
 #ifdef PHASE_SPACE
             ("resume", po::bool_switch(&(this->psResume)), "PS-DTFE, partitioned runs: continue a killed run from its checkpoint, '<output>.runlog.checkpoint' (in "
                     "'--scratch-dir' when given), which a run saves as partitions merge and removes once its outputs are in "
@@ -449,12 +449,12 @@ void User_options::addOptions(po::options_description &allOptions,
                     "options, the inputs, the build, the device or the partition split differ; '--max-concurrent', "
                     "'--run-mode', '--gpu-share', '--ps-merge', '--no-overlap', '--verbose', '--scratch-dir' and "
                     "'--tessellation-cache' may change. The grids are byte-identical to an uninterrupted run that merged in "
-                    "index order. DTFE_CHECKPOINT=0 writes no checkpoints; '--interlace' runs are not checkpointed.")
+                    "index order. LAMINA_CHECKPOINT=0 writes no checkpoints; '--interlace' runs are not checkpointed.")
             ("ps-merge", po::value<std::string>(), "PS-DTFE, partitioned runs: how the partitions' grids are added into the result, one of:\n"
                     "  index-order = \tin partition index order, whatever order they finish in, so two identical runs give "
                     "bit-identical grids (the DEFAULT). A partition that finishes early waits in memory, or in a file in "
                     "'--scratch-dir' (else the system temporary folder) when memory is short; the run log's 'ordered merge:' "
-                    "line says how many did. DTFE_MERGE_STAGE_GB and DTFE_MERGE_SPILL tune this.\n"
+                    "line says how many did. LAMINA_MERGE_STAGE_GB and LAMINA_MERGE_SPILL tune this.\n"
                     "  completion-order = \tas soon as each one finishes: less memory held, but two identical runs differ in "
                     "the last bits. '--resume' always merges in index order.")
 #else
@@ -465,7 +465,7 @@ void User_options::addOptions(po::options_description &allOptions,
                     "split differ; '--max-concurrent', '--run-mode', '--no-overlap', '--verbose', '--scratch-dir' and "
                     "'--tessellation-cache' may change. On the CPU at the same thread count, and on the GPU, the outputs are "
                     "byte-identical to an uninterrupted run's. scripts/run_dtfe.sh resumes by itself when a checkpoint "
-                    "exists. DTFE_CHECKPOINT=0 writes no checkpoints; '--interlace' runs are not checkpointed.")
+                    "exists. LAMINA_CHECKPOINT=0 writes no checkpoints; '--interlace' runs are not checkpointed.")
 #endif
             ("partition-index", po::value<int>(&(this->partNo)), "choose to compute the density only for this partition number (from 0 to 'maximum partitions'-1). This options is usefull if you would like to compute the density for a large particle number on several different machines at the same time - need to run the program on each machine independently.")
             ("tessellation-cache", po::value<std::string>(&(this->tessellationCacheDir)), "keep the Delaunay tessellation in this directory and reuse it: a later run whose inputs are identical "
@@ -614,7 +614,7 @@ void User_options::addOptions(po::options_description &allOptions,
 #endif
             ("face-gradient", po::bool_switch(&(this->faceGradient)), "both binaries (3D): compute the cell-averaged velocity gradient ('gradient_a' and the divergence, "
                     "shear, vorticity and V-web built on it) from exact integrals of the velocity over each cell's faces "
-                    "(Gauss). The DEFAULT wherever it applies; '--per-tet-gradient' or DTFE_FACE_GRADIENT=0 turn it off, and "
+                    "(Gauss). The DEFAULT wherever it applies; '--per-tet-gradient' or LAMINA_FACE_GRADIENT=0 turn it off, and "
                     "the header's 'velocity gradient' line says which route ran and why. Standard DTFE: the exact cell "
                     "average of the per-tetrahedron gradient, the same for every deposit and device. PS-DTFE (exact deposit, "
                     "no '--ps-halo-release'): the gradient of the volume-weighted mean velocity, as standard DTFE gives, "
@@ -624,11 +624,11 @@ void User_options::addOptions(po::options_description &allOptions,
             ("per-tet-gradient", po::bool_switch(&(this->perTetGradient)),
              "PS-DTFE: the velocity gradient and the fields built on it as the stream average of each stream's own "
                     "gradient (the route of the older PS-DTFE grids), instead of the face gradient of the mean velocity. "
-                    "DTFE_FACE_GRADIENT=0 is the same switch; excludes '--face-gradient'.")
+                    "LAMINA_FACE_GRADIENT=0 is the same switch; excludes '--face-gradient'.")
 #else
             ("per-tet-gradient", po::bool_switch(&(this->perTetGradient)), "standard DTFE (3D): the velocity gradient and the fields built on it from each tetrahedron's own "
                     "gradient, summed by the deposit (float32 on the GPU), instead of the exact face integrals of "
-                    "'--face-gradient' (the default). The older grids hold it. DTFE_FACE_GRADIENT=0 is the same switch; "
+                    "'--face-gradient' (the default). The older grids hold it. LAMINA_FACE_GRADIENT=0 is the same switch; "
                     "excludes '--face-gradient'.")
 #endif
 #ifdef PHASE_SPACE
@@ -647,16 +647,16 @@ void User_options::addOptions(po::options_description &allOptions,
             ("no-overlap", po::bool_switch(&(this->stdNoOverlap)), "standard DTFE, partitioned '--gpu' runs: do not prepare the next partition's tessellations on the CPU "
                     "while the current one is averaged on the GPU. The look-ahead changes no output byte; it holds the next "
                     "partition's tessellations in memory (counted by the auto-tuner, and skipped when memory is short). "
-                    "DTFE_OVERLAP=0 does the same.")
+                    "LAMINA_OVERLAP=0 does the same.")
 #endif
             ("parallel-triangulation", po::bool_switch(&(this->parallelTriangulationForced)), "both binaries, builds with TBB: always insert the particles into the Delaunay tessellation in parallel. "
                     "By default the parallel insert runs for tessellations of at least a million points when more than one "
-                    "core is free for it (DTFE_TRIANGULATION_THREADS=N sets the count). It takes more memory (the auto-tuner "
+                    "core is free for it (LAMINA_TRIANGULATION_THREADS=N sets the count). It takes more memory (the auto-tuner "
                     "books it), and its vertex order varies from run to run, so float sums in that order move at rounding; "
                     "in the single-precision build standard DTFE's exact grids and every PS-DTFE grid stay byte-identical. "
                     "'--sequential-triangulation' keeps the reproducible insert.")
             ("sequential-triangulation", po::bool_switch(&(this->sequentialTriangulation)), "both binaries: insert the particles one by one in spatial-sort order, bit-reproducible from run to run, "
-                    "instead of the default rule (see '--parallel-triangulation'). DTFE_TRIANGULATION_THREADS=1 does the "
+                    "instead of the default rule (see '--parallel-triangulation'). LAMINA_TRIANGULATION_THREADS=1 does the "
                     "same.")
             ("serve-progress", po::bool_switch(&(this->psServeProgress)), "with '--serve': write a plain progress line to stderr for every partition the server builds or loads, "
                     "every partition a request visits and the end of every request, whatever '--verbose' says. The "
@@ -757,7 +757,7 @@ void User_options::helpInformation( po::options_description &visibleOptions, cha
 // '--full-help' groups (PS-DTFE and standard lines differ under '#ifdef PHASE_SPACE'). A display-only second list: each
 // declaration must keep the short letter and 'arg' of its real declaration in addOptions, and a '--full-help' name
 // (tests/docs_drift_check.py rule G). The lines keep boost's format ('  -g [ --grid ] arg   text') at 80 columns:
-// tests/run_scripts_check.sh, tests/docs_drift_check.py (help_names) and python/gui/presets.py (parse_help) read it.
+// tests/run_scripts_check.sh, tests/docs_drift_check.py (help_names) and tests/reference/gui/presets.py (parse_help) read it.
 void User_options::shortHelp( char *progName )
 {
     // (po::value<std::string>() without a bind target: the line shows 'arg', nothing is stored)
@@ -803,23 +803,23 @@ void User_options::shortHelp( char *progName )
     po::options_description deviceOptions("Device and machine use");
     deviceOptions.add_options()
 #ifdef PHASE_SPACE
-            ("gpu", "the grid deposit on the GPU (a 3D METAL=1 build; else a warning and the CPU). Without it the program picks: the GPU where the deposit runs there, else the CPU; DTFE_GPU=1 is --gpu, DTFE_GPU=0 keeps the CPU.")
+            ("gpu", "the grid deposit on the GPU (a 3D METAL=1 build; else a warning and the CPU). Without it the program picks: the GPU where the deposit runs there, else the CPU; LAMINA_GPU=1 is --gpu, LAMINA_GPU=0 keeps the CPU.")
 #else
-            ("gpu", "the cell average on the GPU (a 3D METAL=1 build; else a warning and the CPU). Without it the program picks: the exact average on the GPU where it runs there, the sampled one on the CPU; DTFE_GPU=1 is --gpu, DTFE_GPU=0 keeps the CPU.")
+            ("gpu", "the cell average on the GPU (a 3D METAL=1 build; else a warning and the CPU). Without it the program picks: the exact average on the GPU where it runs there, the sampled one on the CPU; LAMINA_GPU=1 is --gpu, LAMINA_GPU=0 keeps the CPU.")
 #endif
-            ("run-mode", po::value<std::string>(), "how hard the run leans on the machine: balanced (the default; performance inside a batch job: SLURM_JOB_ID or PBS_JOBID set), performance or gentle; DTFE_RUN_MODE is the same.")
+            ("run-mode", po::value<std::string>(), "how hard the run leans on the machine: balanced (the default; performance inside a batch job: SLURM_JOB_ID or PBS_JOBID set), performance or gentle; LAMINA_RUN_MODE is the same.")
             ;
     po::options_description splitOptions("Split, memory and resume");
     splitOptions.add_options()
 #ifdef PHASE_SPACE
-            ("partition", po::value<std::string>(), "split into this many partitions per axis (default: the auto-tuner plans the split for 60% of the RAM or DTFE_MEM_BUDGET_GB, capped by the free memory).")
+            ("partition", po::value<std::string>(), "split into this many partitions per axis (default: the auto-tuner plans the split for 60% of the RAM or LAMINA_MEM_BUDGET_GB, capped by the free memory).")
             ("max-concurrent", po::value<std::string>(), "at most this many partitions in flight (default: the auto-tuner's).")
             ("scratch-dir", po::value<std::string>(), "keep the full-size grids in memory-mapped files in this local folder.")
             ("auto-tune-report", "print the auto-tuner's plan as one 'AUTO-TUNE-REPORT' line and exit.")
             ("resume", "continue a killed partitioned run from its checkpoint ('<output>.runlog.checkpoint'; with --scratch-dir, in that folder).")
             ("ps-merge", po::value<std::string>(), "how a split run's partitions merge: index-order (the default; the same order every run) or completion-order.")
 #else
-            ("partition", po::value<std::string>(), "split the box into this many parts per axis (default: the auto-tuner plans the split for its memory budget, which DTFE_MEM_BUDGET_GB can set).")
+            ("partition", po::value<std::string>(), "split the box into this many parts per axis (default: the auto-tuner plans the split for its memory budget, which LAMINA_MEM_BUDGET_GB can set).")
             ("max-concurrent", po::value<std::string>(), "at most this many triangulations at once (default: the auto-tuner's).")
             ("scratch-dir", po::value<std::string>(), "keep the full-size grids in memory-mapped files in this local folder.")
             ("auto-tune-report", "print the auto-tuner's plan as one 'AUTO-TUNE-REPORT' line and exit.")
@@ -1088,7 +1088,7 @@ void User_options::printOptions()
     if ( this->psExactDeposit )
         message << "\t grid deposit           : EXACT tetrahedron-cell intersection moments (" << this->averageModeSource << "; "
                 << ( this->psUseMetal ? "z-sweep on the GPU"
-                     : ( NO_DIM == 3 && Env::integer( "DTFE_TEST_EXACT_R3D", 0 ) == 0 )
+                     : ( NO_DIM == 3 && Env::integer( "LAMINA_TEST_EXACT_R3D", 0 ) == 0 )
                        ? "cell volumes and moments from the faces in projection, exact_proj.h"
                        : "r3d clipping" ) << "; count "
                 << ( this->psAvgSubsamples < 1 ? 1 : this->psAvgSubsamples )
@@ -1098,7 +1098,7 @@ void User_options::printOptions()
     else if ( this->aField.selected() and this->DTFE and not this->Voronoi and not this->averageModeSource.empty() )
         message << "\t grid deposit           : SAMPLED on nSub^" << NO_DIM << " sub-points (" << this->averageModeSource << ")\n";
     // the velocity moments' weighting, in every PS-DTFE run: the readers of a run log (python/dtfelib/io.py
-    // run_velocity_weighting, python/gui/results.py) take this line as the record that its grids' velocity moments
+    // run_velocity_weighting, tests/reference/gui/results.py) take this line as the record that its grids' velocity moments
     // are volume-weighted
     message << "\t velocity moments       : volume-weighted (the dispersion mass-weighted)\n";
     // the velocity gradient's route (checkGpuOptions), where a field built on the gradient is computed: the mean flow's
@@ -1446,14 +1446,14 @@ static constexpr int kPsExactSliverSubsamples = 3;
 
 // The '_a' average, EXACT (standard: cell integrals of the interpolant; PS-DTFE: the exact deposit) or SAMPLED, into
 // exactAverage / psExactDeposit, with the reason averageModeSource gives the run log. First matching rule wins: both
-// '--exact' and '--sampled': refused; '--sampled'; '--exact'; DTFE_EXACT_AVERAGE=1 as '--exact', an off value as
+// '--exact' and '--sampled': refused; '--sampled'; '--exact'; LAMINA_EXACT_AVERAGE=1 as '--exact', an off value as
 // '--sampled' (a flag beats the pin); a sampling count or method given: sampled; else exact where it applies, else sampled
 // silently. The exact default never turns a command line into an error (an explicit '--exact' refused elsewhere samples here).
 void User_options::resolveAverageMode(po::variables_map &vm)
 {
     if ( this->exactFlag and this->sampledFlag )
         throwError( "'--exact' and '--sampled' exclude each other: the '_a' cell averages are integrated exactly or sampled." );
-    int const pin = Env::tristate( "DTFE_EXACT_AVERAGE" );   // 1 = as '--exact', 0 = as '--sampled', -1 = unset or auto
+    int const pin = Env::tristate( "LAMINA_EXACT_AVERAGE" );   // 1 = as '--exact', 0 = as '--sampled', -1 = unset or auto
     bool const otherMethod = vm.count("ngp") or vm.count("cic") or vm.count("tsc") or vm.count("pcs") or vm.count("sph") or vm.count("voronoi");
     Field a = this->aField;   // the '_a' fields the run computes
 #ifndef VELOCITY
@@ -1469,8 +1469,8 @@ void User_options::resolveAverageMode(po::variables_map &vm)
     bool const countGiven = vm.count("subsamples") and not vm["subsamples"].defaulted();
     if ( this->sampledFlag ) source = "--sampled";
     else if ( this->exactFlag ) { exact = true; source = "--exact"; }
-    else if ( pin == 1 ) { exact = true; source = "--exact from DTFE_EXACT_AVERAGE=1"; }
-    else if ( pin == 0 ) source = "--sampled from DTFE_EXACT_AVERAGE=0";
+    else if ( pin == 1 ) { exact = true; source = "--exact from LAMINA_EXACT_AVERAGE=1"; }
+    else if ( pin == 0 ) source = "--sampled from LAMINA_EXACT_AVERAGE=0";
     else if ( countGiven ) source = "a --subsamples count was given; --exact deposits every tetrahedron exactly";
     else if ( not otherMethod and a.selected() ) { exact = true; source = "--exact, the default"; }
     // else another method, or no '_a' field: the sampled deposit (an unaveraged grid keeps its point values)
@@ -1494,7 +1494,7 @@ void User_options::resolveAverageMode(po::variables_map &vm)
     else if ( this->exactFlag or pin == 1 )
     {
         exact = true;
-        source = this->exactFlag ? "--exact" : "--exact from DTFE_EXACT_AVERAGE=1";
+        source = this->exactFlag ? "--exact" : "--exact from LAMINA_EXACT_AVERAGE=1";
         // a redshift cone grid samples its '_a' fields (method 2, updateEntries): a warning and the sampled average,
         // not a refusal -- unless the request is refused anyway (MY_SCALAR, another method, '--average-method 2',
         // velocityStd_a: checkGpuOptions and readAveragingOptions then say why)
@@ -1510,7 +1510,7 @@ void User_options::resolveAverageMode(po::variables_map &vm)
             source = "a redshift cone grid has no exact form";
         }
     }
-    else if ( pin == 0 ) source = "--sampled from DTFE_EXACT_AVERAGE=0";
+    else if ( pin == 0 ) source = "--sampled from LAMINA_EXACT_AVERAGE=0";
     else if ( countGiven ) source = "a sampling count or method was given; --exact integrates the cells exactly";
     else if ( not otherMethod and noExact == nullptr ) { exact = true; source = "--exact, the default"; }
     else if ( not otherMethod ) source = noExact;
@@ -1522,7 +1522,7 @@ void User_options::resolveAverageMode(po::variables_map &vm)
 
 
 // The run mode (run_mode.h) into runMode, with the reason the run log's 'run mode' line gives (runModeSource). First given
-// wins: '--run-mode MODE' (exact lower case), DTFE_RUN_MODE (any case; unset, empty or 'auto' is not given), else the
+// wins: '--run-mode MODE' (exact lower case), LAMINA_RUN_MODE (any case; unset, empty or 'auto' is not given), else the
 // default: performance inside a batch job (SLURM_JOB_ID or PBS_JOBID set and not empty), else balanced; any other word errors.
 // PS-DTFE's '--gpu-share': 'auto' (default: the run mode's share, resolved with the plan), 'mixed' (auto's model in every run
 // mode) or a fraction 0..1 kept in per mille; DTFE.cpp psResolveGpuShare decides where it applies. applyRunMode sets the levers.
@@ -1545,13 +1545,13 @@ void User_options::resolveRunMode(po::variables_map &vm)
     }
     else
     {
-        std::string const raw = Env::text( "DTFE_RUN_MODE" );
+        std::string const raw = Env::text( "LAMINA_RUN_MODE" );
         std::string const lo = Env::lower( raw.c_str() );
         if ( not lo.empty() and lo != "auto" )
         {
             if ( not modeOf( lo, this->runMode ) )
-                throwError( "Unknown value '", raw, "' for DTFE_RUN_MODE; use gentle, balanced or performance (in any case), or leave it unset (or 'auto') for the default." );
-            this->runModeSource = "--run-mode " + lo + " from DTFE_RUN_MODE=" + raw;
+                throwError( "Unknown value '", raw, "' for LAMINA_RUN_MODE; use gentle, balanced or performance (in any case), or leave it unset (or 'auto') for the default." );
+            this->runModeSource = "--run-mode " + lo + " from LAMINA_RUN_MODE=" + raw;
         }
         else if ( Env::isSet( "SLURM_JOB_ID" ) )
         {
@@ -1605,8 +1605,8 @@ void User_options::resolveRunMode(po::variables_map &vm)
 #ifdef PHASE_SPACE
 // PS-DTFE's default velocity-gradient route: true = the face gradient wherever the run
 // qualifies (faceGradientBlocker), as in standard DTFE; false = the stream average of each stream's own gradient unless
-// '--face-gradient' or DTFE_FACE_GRADIENT=1 asks for the face route. The drivers follow it (an empty FACE_GRADIENT
-// passes neither flag); the launcher spells the route out on every job (python/gui/runspec.py face_gradient_env).
+// '--face-gradient' or LAMINA_FACE_GRADIENT=1 asks for the face route. The drivers follow it (an empty FACE_GRADIENT
+// passes neither flag); the launcher spells the route out on every job (tests/reference/gui/runspec.py face_gradient_env).
 static constexpr bool kPsFaceGradientDefault = true;
 #endif
 
@@ -1615,7 +1615,7 @@ static constexpr bool kPsFaceGradientDefault = true;
 // it is 3D, on the DTFE interpolant, not in the MY_SCALAR build; PS-DTFE's face sums are integrated beside the exact
 // deposit, give the gradient of the VOLUME-weighted mean velocity and need every tetrahedron's faces (no halo release), and
 // are its default only while kPsFaceGradientDefault says so. checkGpuOptions asks only when neither flag nor
-// DTFE_FACE_GRADIENT decides; the run then keeps the deposit's own gradient and the header's line gives this reason.
+// LAMINA_FACE_GRADIENT decides; the run then keeps the deposit's own gradient and the header's line gives this reason.
 std::string User_options::faceGradientBlocker(po::variables_map const &vm) const
 {
     std::string why;
@@ -1694,7 +1694,7 @@ bool User_options::gpuPathRuns(po::variables_map const &vm) const
 
 
 // Resolves the device into the Metal member, the triangulation's insert and the gradient route, and checks the
-// '--exact' combinations (exactAverage is resolved already: only an explicit '--exact' or DTFE_EXACT_AVERAGE=1 reaches the
+// '--exact' combinations (exactAverage is resolved already: only an explicit '--exact' or LAMINA_EXACT_AVERAGE=1 reaches the
 // refusals).
 void User_options::checkGpuOptions(po::variables_map &vm)
 {
@@ -1705,12 +1705,12 @@ void User_options::checkGpuOptions(po::variables_map &vm)
     if ( this->sequentialTriangulation )
         this->psParallelTriangulation = false;
     // THE DEVICE of the grid work (useMetal / psUseMetal), once, after the average and the run mode. First given wins:
-    // '--gpu' asks for the GPU; DTFE_GPU (Env::tristate); else the program picks the GPU where the grid work has a GPU
+    // '--gpu' asks for the GPU; LAMINA_GPU (Env::tristate); else the program picks the GPU where the grid work has a GPU
     // path (gpuPathRuns) and, in standard DTFE, the average is exact. An asked GPU gets the warnings and the fall-back, a
     // picked one none. The launcher reads a deviceLine starting with 'CPU' as the CPU, else one holding ' GPU' as the GPU.
     {
-        int const pin = Env::tristate( "DTFE_GPU" );   // 1 = as '--gpu', 0 = the CPU, -1 = unset or auto
-        std::string const pinSource = "DTFE_GPU=" + Env::text( "DTFE_GPU" );
+        int const pin = Env::tristate( "LAMINA_GPU" );   // 1 = as '--gpu', 0 = the CPU, -1 = unset or auto
+        std::string const pinSource = "LAMINA_GPU=" + Env::text( "LAMINA_GPU" );
         bool const canRun = this->gpuPathRuns( vm );
         bool gpu = false;
         this->deviceSource = "";
@@ -1746,9 +1746,9 @@ void User_options::checkGpuOptions(po::variables_map &vm)
             this->deviceLine = std::string( GPU_BACKEND_NAME " GPU (" ) + this->deviceSource + ")";
         else if ( gpu )
 #ifdef PHASE_SPACE
-            this->deviceLine = GPU_BACKEND_NAME " GPU (the default; DTFE_GPU=0 keeps the run on the CPU)";
+            this->deviceLine = GPU_BACKEND_NAME " GPU (the default; LAMINA_GPU=0 keeps the run on the CPU)";
 #else
-            this->deviceLine = GPU_BACKEND_NAME " GPU (the default for the exact average; DTFE_GPU=0 keeps the run on the CPU)";
+            this->deviceLine = GPU_BACKEND_NAME " GPU (the default for the exact average; LAMINA_GPU=0 keeps the run on the CPU)";
 #endif
         else if ( not this->deviceSource.empty() )
             this->deviceLine = "CPU (" + this->deviceSource + ")";
@@ -1774,14 +1774,14 @@ void User_options::checkGpuOptions(po::variables_map &vm)
     }
 
     // The velocity gradient's route (both binaries): the face gradient is the DEFAULT where faceGradientBlocker finds nothing
-    // against it, unless '--per-tet-gradient' or DTFE_FACE_GRADIENT=0 keeps the deposit's per-tetrahedron gradient (PS-DTFE:
-    // the stream average of each stream's own); '--face-gradient' or DTFE_FACE_GRADIENT=1 ask for the face route explicitly
+    // against it, unless '--per-tet-gradient' or LAMINA_FACE_GRADIENT=0 keeps the deposit's per-tetrahedron gradient (PS-DTFE:
+    // the stream average of each stream's own); '--face-gradient' or LAMINA_FACE_GRADIENT=1 ask for the face route explicitly
     // and are checked (PS-DTFE: checkPsDepositOptions). Where the default does not apply the run keeps the deposit's
     // gradient; faceGradientSource says why.
     if ( this->faceGradient and this->perTetGradient )
         throwError( "'--face-gradient' and '--per-tet-gradient' exclude each other: the velocity gradient comes from the exact face integrals or from the tetrahedra's own gradients." );
     {
-        int const faceEnv = Env::tristate( "DTFE_FACE_GRADIENT" );   // 1 forces the face route, 0 the deposit's, else unset
+        int const faceEnv = Env::tristate( "LAMINA_FACE_GRADIENT" );   // 1 forces the face route, 0 the deposit's, else unset
         bool const faceGiven = vm.count("face-gradient") and not vm["face-gradient"].defaulted();
         std::string const blocker = this->faceGradientBlocker( vm );   // "" where the face route is the default
         if ( this->perTetGradient )                 // the flag: the deposit's route
@@ -1797,12 +1797,12 @@ void User_options::checkGpuOptions(po::variables_map &vm)
         else if ( faceEnv == 0 )                    // the environment: the deposit's route
         {
             this->perTetGradient = true;
-            this->faceGradientSource = "DTFE_FACE_GRADIENT=0";
+            this->faceGradientSource = "LAMINA_FACE_GRADIENT=0";
         }
         else if ( faceEnv == 1 )                    // the environment: the face route, asked for (checked as the flag)
         {
             this->faceGradient = true;
-            this->faceGradientSource = "DTFE_FACE_GRADIENT=1";
+            this->faceGradientSource = "LAMINA_FACE_GRADIENT=1";
         }
         else if ( blocker.empty() )                 // the default where the face route applies
         {
@@ -1980,7 +1980,7 @@ void User_options::checkPsDepositOptions(po::variables_map &vm)
         throwError( "'--ps-halo-release' needs a positive threshold D (geometric stream density in rho/rho_bar units, e.g. '--ps-halo-release 300')." );
 
     // exact conservative deposit (--exact) options: resolved already, the default only with the PS-DTFE method, so
-    // only an explicit '--exact' or DTFE_EXACT_AVERAGE=1 reaches the refusal
+    // only an explicit '--exact' or LAMINA_EXACT_AVERAGE=1 reaches the refusal
     if ( this->psExactDeposit )
     {
         // 2D (PS-DTFE-2d) clips triangles against the cells itself (ps_clip2d.h); 3D uses r3d
@@ -2106,7 +2106,7 @@ void User_options::readAveragingOptions(po::variables_map &vm)
     {
         if ( vm.count("ngp") or vm.count("cic") or vm.count("tsc") or vm.count("pcs") or vm.count("sph") or vm.count("voronoi") )
             throwError( "'velocityStd_a' (the velocity standard deviation inside the grid cell) needs the DTFE interpolation method with the averaging method 2 '--average-method 2'; it is not available with NGP/CIC/TSC/PCS/SPH/Voronoi." );
-        if ( this->exactAverage )   // resolved: only an explicit '--exact' or DTFE_EXACT_AVERAGE=1 (the default samples here)
+        if ( this->exactAverage )   // resolved: only an explicit '--exact' or LAMINA_EXACT_AVERAGE=1 (the default samples here)
             throwError( "'--exact' cannot compute 'velocityStd_a' (it integrates the mean velocity, not its spread inside the grid cell); drop '--exact' and use the averaging method 2 '--average-method 2' (Monte Carlo sampling inside the grid cell) to compute the velocity standard deviation." );
         if ( this->method != 2 )
             throwError( "You cannot use the averaging method ", this->method,
@@ -2712,11 +2712,11 @@ void User_options::outputBox(Box &out) const
 
 
 /* --scratch-dir's threshold (scratch_alloc.cc): an allocation of at least this many bytes through operator new is an
-   mmap'ed file, out of the footprint -- DTFE_SCRATCH_MIN_GB in decimal GB, 1 by default; 0 without --scratch-dir. The
+   mmap'ed file, out of the footprint -- LAMINA_SCRATCH_MIN_GB in decimal GB, 1 by default; 0 without --scratch-dir. The
    route's arming (dtfe/setup.cc), both planners (auto_tune.cc) and the SUMMARY (main.cpp) read it here. */
 double User_options::scratchThresholdBytes() const
 {
     if ( scratchDir.empty() ) return 0.;
-    double const gb = Env::real( "DTFE_SCRATCH_MIN_GB", 0. );
+    double const gb = Env::real( "LAMINA_SCRATCH_MIN_GB", 0. );
     return ( gb > 0. ? gb : 1. ) * 1.e9;
 }

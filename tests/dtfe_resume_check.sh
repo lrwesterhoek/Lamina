@@ -7,13 +7,13 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 precision_require "${DTFE_BIN}"
 [ -x "${DTFE_BIN}" ] || { echo "FAIL: ${DTFE_BIN} is not built"; exit 1; }
 BIN="$(cd "$(dirname "${DTFE_BIN}")" && pwd)/$(basename "${DTFE_BIN}")"
 SNAP="$ROOT/demo/z0_64.gadget"
 [ -f "$SNAP" ] || { echo "FAIL: $SNAP is missing (it is tracked in the repository)"; exit 1; }
-TMP="${DTFE_TEST_TMP}/dtfe_resume_check"
+TMP="${LAMINA_TEST_TMP}/dtfe_resume_check"
 rm -rf "$TMP"; mkdir -p "$TMP"
 TMP="$(cd "$TMP" && pwd -P)"
 OBJ="$DTFE_OBJ"
@@ -41,7 +41,7 @@ read -r mtn mta mtc <<< "$(mtime "$TMP/ref.log")"
 check "D1 the 'merge time:' line: ${mtn:-?} of 27 partitions copied in ${mta:-?} s (checkpoints ${mtc:-?} s)" $?
 
 echo ">> D2: killed after 10 partitions"
-DTFE_TEST_EXIT_AFTER_PARTITIONS=10 "${RUN[@]}" "$TMP/k" "${C[@]}" "${MC[@]}" > "$TMP/k1.log" 2>&1; rc=$?
+LAMINA_TEST_EXIT_AFTER_PARTITIONS=10 "${RUN[@]}" "$TMP/k" "${C[@]}" "${MC[@]}" > "$TMP/k1.log" 2>&1; rc=$?
 CK="$TMP/k.runlog.checkpoint"
 n="$(merged_count "$CK" 2>/dev/null || echo 0)"
 [ "$rc" = 137 ] && [ ! -e "$TMP/k.den" ] && [ ! -e "$TMP/k.a_den" ] && [ -s "$CK/checkpoint" ] && [ "${n:-0}" = 10 ] \
@@ -51,11 +51,11 @@ check "D2 exit $rc (137 = SIGKILL), no outputs, a standard checkpoint of ${n:-?}
 echo ">> D3: --resume with another --grid refuses"
 "${RUN[@]}" "$TMP/k" "${C[@]/40/32}" "${MC[@]}" --resume > "$TMP/k3.log" 2>&1; rc=$?
 [ "$rc" != 0 ] && grep -q "'--resume' refused" "$TMP/k3.log" && grep -q "grid=32" "$TMP/k3.log" \
-    && grep -q "run_dtfe.sh: DTFE_RESUME=0" "$TMP/k3.log" && [ -s "$CK/checkpoint" ] && [ ! -e "$TMP/k.den" ]
-check "D3 refused, naming the differing line and DTFE_RESUME=0; the checkpoint is kept" $?
+    && grep -q "run_dtfe.sh: LAMINA_RESUME=0" "$TMP/k3.log" && [ -s "$CK/checkpoint" ] && [ ! -e "$TMP/k.den" ]
+check "D3 refused, naming the differing line and LAMINA_RESUME=0; the checkpoint is kept" $?
 
 echo ">> D4: --resume, killed again after 3 more, then resumed to the end"
-DTFE_TEST_EXIT_AFTER_PARTITIONS=3 "${RUN[@]}" "$TMP/k" "${C[@]}" "${MC[@]}" --resume > "$TMP/k4a.log" 2>&1; rc=$?
+LAMINA_TEST_EXIT_AFTER_PARTITIONS=3 "${RUN[@]}" "$TMP/k" "${C[@]}" "${MC[@]}" --resume > "$TMP/k4a.log" 2>&1; rc=$?
 n2="$(merged_count "$CK" 2>/dev/null || echo 0)"
 side="$(cat "$TMP/k.runlog.progress" 2>/dev/null)"
 [ "$rc" = 137 ] && grep -q -- "DTFE: --resume: 10 of 27 partitions are already in the checkpoint" "$TMP/k4a.log" \
@@ -95,25 +95,25 @@ check "D5 refused: nothing to resume; not a partitioned run" $?
 echo ">> D6: --scratch-dir holds the checkpoint"
 SCR="$TMP/scratch"; mkdir -p "$SCR"
 SCK="$(source scripts/config.sh && ps_checkpoint_dir "$TMP/s" "$SCR")"
-DTFE_TEST_EXIT_AFTER_PARTITIONS=7 "${RUN[@]}" "$TMP/s" "${C[@]}" "${MC[@]}" --scratch-dir "$SCR" > "$TMP/s1.log" 2>&1; rc1=$?
+LAMINA_TEST_EXIT_AFTER_PARTITIONS=7 "${RUN[@]}" "$TMP/s" "${C[@]}" "${MC[@]}" --scratch-dir "$SCR" > "$TMP/s1.log" 2>&1; rc1=$?
 [ "$rc1" = 137 ] && [ -s "$SCK/checkpoint" ] && [ ! -e "$TMP/s.runlog.checkpoint" ]
 check "D6 the checkpoint is in the scratch folder, where config.sh ps_checkpoint_dir says ($(basename "$SCK"))" $?
 "${RUN[@]}" "$TMP/s" "${C[@]}" "${MC[@]}" --scratch-dir "$SCR" --resume > "$TMP/s2.log" 2>&1; rc2=$?
 [ "$rc2" = 0 ] && [ ! -e "$SCK" ] && same "$TMP/ref" "$TMP/s"
 check "D6 resumed from the scratch folder: byte-identical, checkpoint removed" $?
 
-echo ">> D7: '--interlace' and DTFE_CHECKPOINT=0 write no checkpoint"
-DTFE_TEST_EXIT_AFTER_PARTITIONS=5 "${RUN[@]}" "$TMP/il" "${C[@]}" "${MC[@]}" --interlace > "$TMP/il.log" 2>&1; rc1=$?
+echo ">> D7: '--interlace' and LAMINA_CHECKPOINT=0 write no checkpoint"
+LAMINA_TEST_EXIT_AFTER_PARTITIONS=5 "${RUN[@]}" "$TMP/il" "${C[@]}" "${MC[@]}" --interlace > "$TMP/il.log" 2>&1; rc1=$?
 "${RUN[@]}" "$TMP/il" "${C[@]}" "${MC[@]}" --interlace --resume > "$TMP/il2.log" 2>&1; rc2=$?
 [ "$rc1" = 137 ] && [ ! -e "$TMP/il.runlog.checkpoint" ] && grep -q "no checkpoints: an '--interlace' run" "$TMP/il.log" \
     && [ "$rc2" != 0 ] && grep -q "'--resume' cannot be combined with '--interlace'" "$TMP/il2.log"
 check "D7 a killed --interlace run leaves no checkpoint (exit $rc1), and --resume --interlace is refused" $?
-DTFE_CHECKPOINT=0 DTFE_TEST_EXIT_AFTER_PARTITIONS=5 "${RUN[@]}" "$TMP/off" "${C[@]}" "${MC[@]}" > "$TMP/off.log" 2>&1; rc=$?
+LAMINA_CHECKPOINT=0 LAMINA_TEST_EXIT_AFTER_PARTITIONS=5 "${RUN[@]}" "$TMP/off" "${C[@]}" "${MC[@]}" > "$TMP/off.log" 2>&1; rc=$?
 [ "$rc" = 137 ] && [ ! -e "$TMP/off.runlog.checkpoint" ] && ! grep -q "checkpoints of the merged grids go to" "$TMP/off.log"
-check "D7 DTFE_CHECKPOINT=0: no checkpoint written (killed, exit $rc)" $?
+check "D7 LAMINA_CHECKPOINT=0: no checkpoint written (killed, exit $rc)" $?
 
 echo ">> D8: a checkpoint of another binary, or of PS-DTFE, is refused"
-DTFE_TEST_EXIT_AFTER_PARTITIONS=5 "${RUN[@]}" "$TMP/rb" "${C[@]}" "${MC[@]}" > "$TMP/rb.log" 2>&1; rc1=$?
+LAMINA_TEST_EXIT_AFTER_PARTITIONS=5 "${RUN[@]}" "$TMP/rb" "${C[@]}" "${MC[@]}" > "$TMP/rb.log" 2>&1; rc1=$?
 "$PY" - "$TMP/rb.runlog.checkpoint/checkpoint" <<'PYEOF'
 import re, sys
 p = sys.argv[1]
@@ -125,9 +125,9 @@ PYEOF
 rcp=$?
 "${RUN[@]}" "$TMP/rb" "${C[@]}" "${MC[@]}" --resume > "$TMP/rb2.log" 2>&1; rc2=$?
 [ "$rc1" = 137 ] && [ "$rcp" = 0 ] && [ "$rc2" != 0 ] && grep -q "'--resume' refused" "$TMP/rb2.log" \
-    && grep -q "checkpoint: binary=an-older-build" "$TMP/rb2.log" && grep -q "DTFE_RESUME=0" "$TMP/rb2.log" \
+    && grep -q "checkpoint: binary=an-older-build" "$TMP/rb2.log" && grep -q "LAMINA_RESUME=0" "$TMP/rb2.log" \
     && [ -s "$TMP/rb.runlog.checkpoint/checkpoint" ]
-check "D8 refused, naming the 'binary=' line and DTFE_RESUME=0; the checkpoint is kept" $?
+check "D8 refused, naming the 'binary=' line and LAMINA_RESUME=0; the checkpoint is kept" $?
 # the same file as PS-DTFE writes it: its first line says so, and the standard binary will not read it
 "$PY" - "$TMP/rb.runlog.checkpoint/checkpoint" <<'PYEOF'
 import sys
@@ -142,9 +142,9 @@ rm -rf "$TMP/rb.runlog.checkpoint"
 
 echo ">> D9: auto-tuned split (no --partition), killed, resumed"
 A=(--grid 40 --periodic --padding 5 --field density velocity density_a velocity_a --verbose 2)
-AT=(env OMP_NUM_THREADS=2 DTFE_RAM_GB=0.08 DTFE_AUTO_MINN=1000)
+AT=(env OMP_NUM_THREADS=2 LAMINA_RAM_GB=0.08 LAMINA_AUTO_MINN=1000)
 "${AT[@]}" "$BIN" "$SNAP" "$TMP/aref" "${A[@]}" > "$TMP/aref.log" 2>&1 || { echo "FAIL: aref (see $TMP/aref.log)"; exit 1; }
-"${AT[@]}" DTFE_TEST_EXIT_AFTER_PARTITIONS=5 "$BIN" "$SNAP" "$TMP/a" "${A[@]}" > "$TMP/a1.log" 2>&1; rc1=$?
+"${AT[@]}" LAMINA_TEST_EXIT_AFTER_PARTITIONS=5 "$BIN" "$SNAP" "$TMP/a" "${A[@]}" > "$TMP/a1.log" 2>&1; rc1=$?
 splitof() { grep -a -m1 'partitions defined via the grid' "$1" | sed 's/.*the grid \[//; s/\].*//'; }
 threadsof() { grep -a -m1 'AUTO-TUNE: .* thread(s)' "$1" | sed 's/.*, \([0-9]*\) thread(s).*/\1/'; }
 split="$(splitof "$TMP/aref.log")"
@@ -155,7 +155,7 @@ t1="$(threadsof "$TMP/a1.log")"
 # the "bigger machine" can take 2 threads where the killed run had 1, and its grids then differ by 2.8e-2 of the
 # peak, not by float rounding. So the thread count is passed, as a user resuming would keep it; the split is still the
 # checkpoint's (no --partition), on a machine where the tuner would not split.
-env OMP_NUM_THREADS=2 DTFE_RAM_GB=64 DTFE_AUTO_MINN=1000 "$BIN" "$SNAP" "$TMP/a" "${A[@]}" --resume ${t1:+--max-concurrent "$t1"} \
+env OMP_NUM_THREADS=2 LAMINA_RAM_GB=64 LAMINA_AUTO_MINN=1000 "$BIN" "$SNAP" "$TMP/a" "${A[@]}" --resume ${t1:+--max-concurrent "$t1"} \
     > "$TMP/a2.log" 2>&1; rc2=$?
 [ "$rc1" = 137 ] && [ "$rc2" = 0 ] && [ -n "$split" ] && [ "$split" != "1,1,1" ] && [ -n "$t1" ] \
     && grep -q "AUTO-TUNE: .* -> --partition" "$TMP/aref.log" \
@@ -177,14 +177,14 @@ echo ">> D11: scripts/run_dtfe.sh passes --resume when a checkpoint exists"
 # level above its own folder), on a fake data root: no real run, deterministic
 DREPO="$TMP/drv_repo"; DDATA="$TMP/drv_data"
 mkdir -p "$DREPO/scripts" "$DDATA/SIM/snapdir_099"
-cp scripts/run_dtfe.sh scripts/config.sh "$DREPO/scripts/"
+cp scripts/run_dtfe.sh scripts/config.sh scripts/legacy_env.sh "$DREPO/scripts/"
 printf '#!/usr/bin/env bash\necho "RUNNING: $0 $*"\necho "total wall time : 1 s"\nexit 0\n' > "$DREPO/DTFE"
 chmod +x "$DREPO/DTFE"
 : > "$DDATA/SIM/snapdir_099/combined_099.hdf5"
 drive() {   # <log> [VAR=value ...]: the copied driver on SIM 99; echoes its exit status
     local log="$1"; shift
     local rc=0
-    env DTFE_DATA_ROOT="$DDATA" SPACE_CHECK=0 "$@" "$DREPO/scripts/run_dtfe.sh" -s SIM -g 16 99 > "$log" 2>&1 || rc=$?
+    env LAMINA_DATA_ROOT="$DDATA" SPACE_CHECK=0 "$@" "$DREPO/scripts/run_dtfe.sh" -s SIM -g 16 99 > "$log" 2>&1 || rc=$?
     echo "$rc"
 }
 DCK="$DDATA/SIM/snapdir_099/output.runlog.checkpoint"
@@ -196,10 +196,10 @@ rc=$(drive "$TMP/d_resume.log")
 [ "$rc" = 0 ] && grep -aqE '^RUNNING: .*--resume' "$TMP/d_resume.log" \
     && grep -aq "Resuming: a killed run's checkpoint is in .*output\.runlog\.checkpoint" "$TMP/d_resume.log"
 check "D11 a checkpoint beside the outputs: --resume is passed and the driver says so (exit $rc)" $?
-rc=$(drive "$TMP/d_noresume.log" DTFE_RESUME=0)
+rc=$(drive "$TMP/d_noresume.log" LAMINA_RESUME=0)
 [ "$rc" = 0 ] && ! grep -aqE '^RUNNING: .*--resume' "$TMP/d_noresume.log" \
-    && grep -aq 'DTFE_RESUME=0, so this run starts over' "$TMP/d_noresume.log"
-check "D11 DTFE_RESUME=0: no --resume, and the driver says the run starts over (exit $rc)" $?
+    && grep -aq 'LAMINA_RESUME=0, so this run starts over' "$TMP/d_noresume.log"
+check "D11 LAMINA_RESUME=0: no --resume, and the driver says the run starts over (exit $rc)" $?
 rm -f "$DCK/checkpoint"; : > "$DCK/checkpoint.tmp.99999"
 rc=$(drive "$TMP/d_emptyck.log")
 ! grep -aqE '(^RUNNING: .*--resume|Resuming)' "$TMP/d_emptyck.log"
@@ -220,7 +220,7 @@ if [ "$GPU" != 1 ]; then
 else
     G=("${C[@]}" "${MC[@]}" --gpu --exact)
     "${RUN[@]}" "$TMP/gref" "${G[@]}" > "$TMP/gref.log" 2>&1 || { echo "FAIL: gref (see $TMP/gref.log)"; exit 1; }
-    DTFE_TEST_EXIT_AFTER_PARTITIONS=12 "${RUN[@]}" "$TMP/g" "${G[@]}" > "$TMP/g1.log" 2>&1; rc1=$?
+    LAMINA_TEST_EXIT_AFTER_PARTITIONS=12 "${RUN[@]}" "$TMP/g" "${G[@]}" > "$TMP/g1.log" 2>&1; rc1=$?
     "${RUN[@]}" "$TMP/g" "${G[@]}" --resume > "$TMP/g2.log" 2>&1; rc2=$?
     [ "$rc1" = 137 ] && [ "$rc2" = 0 ] && grep -q -- "--resume: 12 of 27" "$TMP/g2.log" && grep -q " GPU (" "$TMP/g2.log" \
         && ! grep -q "using the CPU interpolation" "$TMP/gref.log" "$TMP/g1.log" "$TMP/g2.log" && [ ! -e "$TMP/g.runlog.checkpoint" ]
@@ -229,7 +229,7 @@ else
     check "D12 the unaveraged (CPU) grids byte-identical" $?
     "$PY" - "$TMP/gref" "$TMP/g" <<'PYEOF'
 import numpy as np, os, sys
-REAL = np.dtype(os.environ.get("DTFE_TEST_REAL", "float32"))
+REAL = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))
 worst = 0.
 for e in ("a_den", "a_vel", "a_velGrad"):
     a, b = (np.fromfile(f"{p}.{e}", dtype=REAL).astype(np.float64) for p in sys.argv[1:3])
@@ -262,7 +262,7 @@ grep -q "DTFE: checkpoints of the merged grids go to '$TMP/pref.runlog.checkpoin
     && ! grep -q "no checkpoints" "$TMP/pref.log" && [ ! -e "$TMP/pref.runlog.checkpoint" ] \
     && [ -s "$TMP/pref.pts_den" ] && [ -s "$TMP/pref.pts_velGrad" ]
 check "D13 a standard --sample-points run checkpoints (grids + point answers) and removes the checkpoint after its outputs" $?
-DTFE_TEST_EXIT_AFTER_PARTITIONS=10 "${RUN[@]}" "$TMP/p" "${P[@]}" > "$TMP/p1.log" 2>&1; rc=$?
+LAMINA_TEST_EXIT_AFTER_PARTITIONS=10 "${RUN[@]}" "$TMP/p" "${P[@]}" > "$TMP/p1.log" 2>&1; rc=$?
 PK="$TMP/p.runlog.checkpoint"
 n="$(merged_count "$PK" 2>/dev/null || echo 0)"
 [ "$rc" = 137 ] && [ ! -e "$TMP/p.pts_den" ] && [ "${n:-0}" = 10 ] && [ "$(points_list "$PK")" = "$(merged_list "$PK")" ] \
@@ -282,22 +282,22 @@ check "D13 the resume read the 10 partitions' answers back and computed the othe
 same "$TMP/pref" "$TMP/p"; check "D13 every output (.pts_* and grids) byte-identical to the uninterrupted plane run" $?
 
 echo ">> D14: the look-ahead (partition k+1 prepared while partition k is interpolated)"
-# (DTFE_FREE_GB: the free-memory check before each look-ahead reads a roomy machine, whatever else runs beside the test)
-LA=(env OMP_NUM_THREADS=2 DTFE_OVERLAP=1 DTFE_FREE_GB=1000 "$BIN" "$SNAP")
+# (LAMINA_FREE_GB: the free-memory check before each look-ahead reads a roomy machine, whatever else runs beside the test)
+LA=(env OMP_NUM_THREADS=2 LAMINA_OVERLAP=1 LAMINA_FREE_GB=1000 "$BIN" "$SNAP")
 "${LA[@]}" "$TMP/la" "${C[@]}" "${MC[@]}" > "$TMP/la.log" 2>&1 || { echo "FAIL: la (see $TMP/la.log)"; exit 1; }
 "${LA[@]}" "$TMP/lb" "${C[@]}" "${MC[@]}" --no-overlap > "$TMP/lb.log" 2>&1 || { echo "FAIL: lb (see $TMP/lb.log)"; exit 1; }
 grep -q "DTFE: look-ahead on" "$TMP/la.log" && [ "$(grep -c 'look-ahead: partition [0-9]* prepared' "$TMP/la.log")" = 26 ] \
     && ! grep -q "look-ahead on" "$TMP/lb.log"
-check "D14 the look-ahead ran for partitions 2..27 (DTFE_OVERLAP=1), and not with --no-overlap" $?
+check "D14 the look-ahead ran for partitions 2..27 (LAMINA_OVERLAP=1), and not with --no-overlap" $?
 same "$TMP/ref" "$TMP/la"; check "D14 every output (T-web included) byte-identical to the run without the look-ahead" $?
-env OMP_NUM_THREADS=2 DTFE_OVERLAP=1 DTFE_FREE_GB=1 "$BIN" "$SNAP" "$TMP/lf" "${C[@]}" "${MC[@]}" > "$TMP/lf.log" 2>&1 \
+env OMP_NUM_THREADS=2 LAMINA_OVERLAP=1 LAMINA_FREE_GB=1 "$BIN" "$SNAP" "$TMP/lf" "${C[@]}" "${MC[@]}" > "$TMP/lf.log" 2>&1 \
     || { echo "FAIL: lf (see $TMP/lf.log)"; exit 1; }
 grep -q "look-ahead paused: 1 GB free" "$TMP/lf.log" && ! grep -q "look-ahead: partition [0-9]* prepared" "$TMP/lf.log" \
     && same "$TMP/ref" "$TMP/lf"
-check "D14 1 GB free (DTFE_FREE_GB=1): the look-ahead pauses, says so, and every output is the same" $?
-DTFE_TEST_EXIT_AFTER_PARTITIONS=10 "${LA[@]}" "$TMP/lk" "${C[@]}" "${MC[@]}" > "$TMP/lk1.log" 2>&1; rc1=$?
+check "D14 1 GB free (LAMINA_FREE_GB=1): the look-ahead pauses, says so, and every output is the same" $?
+LAMINA_TEST_EXIT_AFTER_PARTITIONS=10 "${LA[@]}" "$TMP/lk" "${C[@]}" "${MC[@]}" > "$TMP/lk1.log" 2>&1; rc1=$?
 # '--no-overlap' is left out of the settings key: a resume that adds it is accepted (and then runs without the look-ahead)
-DTFE_TEST_EXIT_AFTER_PARTITIONS=2 "${LA[@]}" "$TMP/lk" "${C[@]}" "${MC[@]}" --no-overlap --resume > "$TMP/lk15.log" 2>&1; rc15=$?
+LAMINA_TEST_EXIT_AFTER_PARTITIONS=2 "${LA[@]}" "$TMP/lk" "${C[@]}" "${MC[@]}" --no-overlap --resume > "$TMP/lk15.log" 2>&1; rc15=$?
 "${LA[@]}" "$TMP/lk" "${C[@]}" "${MC[@]}" --resume > "$TMP/lk2.log" 2>&1; rc2=$?
 [ "$rc1" = 137 ] && [ "$rc15" = 137 ] && ! grep -q "refused\|look-ahead on" "$TMP/lk15.log" && [ "$rc2" = 0 ] \
     && grep -q -- "--resume: 12 of 27" "$TMP/lk2.log" \
@@ -321,10 +321,10 @@ if [ "$GPU" = 1 ]; then
     check "D14 --gpu: the look-ahead is on by default (D12's reference) and off with --no-overlap" $?
     same "$TMP/gref" "$TMP/gn"; check "D14 --gpu --exact with and without the look-ahead: every output byte-identical" $?
     # the GPU's Monte-Carlo average ('--sampled'; the production default until 2026-11-09) too, the look-ahead made
-    # to run (DTFE_FREE_GB)
-    env OMP_NUM_THREADS=2 DTFE_FREE_GB=1000 "$BIN" "$SNAP" "$TMP/gm" "${C[@]}" "${MC[@]}" --gpu --sampled > "$TMP/gm.log" 2>&1 \
+    # to run (LAMINA_FREE_GB)
+    env OMP_NUM_THREADS=2 LAMINA_FREE_GB=1000 "$BIN" "$SNAP" "$TMP/gm" "${C[@]}" "${MC[@]}" --gpu --sampled > "$TMP/gm.log" 2>&1 \
         || { echo "FAIL: gm (see $TMP/gm.log)"; exit 1; }
-    env OMP_NUM_THREADS=2 DTFE_FREE_GB=1000 "$BIN" "$SNAP" "$TMP/gmn" "${C[@]}" "${MC[@]}" --gpu --sampled --no-overlap \
+    env OMP_NUM_THREADS=2 LAMINA_FREE_GB=1000 "$BIN" "$SNAP" "$TMP/gmn" "${C[@]}" "${MC[@]}" --gpu --sampled --no-overlap \
         > "$TMP/gmn.log" 2>&1 || { echo "FAIL: gmn (see $TMP/gmn.log)"; exit 1; }
     [ "$(grep -c 'look-ahead: partition [0-9]* prepared' "$TMP/gm.log")" = 26 ] && ! grep -q "look-ahead on" "$TMP/gmn.log" \
         && ! grep -q "using the CPU interpolation" "$TMP/gm.log" "$TMP/gmn.log" && same "$TMP/gm" "$TMP/gmn"
@@ -333,16 +333,16 @@ else
     echo "  SKIP D14 GPU: $OBJ carries no GPU stamp"
 fi
 
-echo ">> D15: a resume across DTFE_TEST_RUN_UNIT_SHIFT is refused (the 'units=' key line)"
-unset DTFE_TEST_RUN_UNIT_SHIFT   # (the caller's shell: the runs below set their own)
-DTFE_TEST_EXIT_AFTER_PARTITIONS=3 "${RUN[@]}" "$TMP/ul" "${C[@]}" "${MC[@]}" > "$TMP/ul1.log" 2>&1; rc1=$?
-DTFE_TEST_RUN_UNIT_SHIFT=-20 "${RUN[@]}" "$TMP/ul" "${C[@]}" "${MC[@]}" --resume > "$TMP/ul2.log" 2>&1; rc2=$?
+echo ">> D15: a resume across LAMINA_TEST_RUN_UNIT_SHIFT is refused (the 'units=' key line)"
+unset LAMINA_TEST_RUN_UNIT_SHIFT   # (the caller's shell: the runs below set their own)
+LAMINA_TEST_EXIT_AFTER_PARTITIONS=3 "${RUN[@]}" "$TMP/ul" "${C[@]}" "${MC[@]}" > "$TMP/ul1.log" 2>&1; rc1=$?
+LAMINA_TEST_RUN_UNIT_SHIFT=-20 "${RUN[@]}" "$TMP/ul" "${C[@]}" "${MC[@]}" --resume > "$TMP/ul2.log" 2>&1; rc2=$?
 [ "$rc1" = 137 ] && [ "$(merged_count "$TMP/ul.runlog.checkpoint" 2>/dev/null)" = 3 ] \
     && [ "$rc2" != 0 ] && grep -q "'--resume' refused" "$TMP/ul2.log" \
     && grep -qF "checkpoint: units=run-wide N=48/61/72 shift=0" "$TMP/ul2.log" \
     && grep -qF "this run  : units=run-wide N=48/61/72 shift=-20" "$TMP/ul2.log" \
     && [ -s "$TMP/ul.runlog.checkpoint/checkpoint" ] && [ ! -e "$TMP/ul.den" ]
-check "D15 killed at the default units (exit $rc1); resumed under DTFE_TEST_RUN_UNIT_SHIFT=-20 (exit $rc2): refused, \
+check "D15 killed at the default units (exit $rc1); resumed under LAMINA_TEST_RUN_UNIT_SHIFT=-20 (exit $rc2): refused, \
 naming the 'units=' lines; the checkpoint kept" $?
 rm -rf "$TMP/ul.runlog.checkpoint"
 
@@ -351,7 +351,7 @@ echo ">> D16: the seeded Monte-Carlo average ('--average-method 2'), killed and 
 M2=(--grid 24 --periodic --padding 5 --field density density_a velocity_a --lambda-th 0.3 --partition 2 2 2
     --average-method 2 --subsamples 3 --seed 11)
 "${RUN[@]}" "$TMP/mref" "${M2[@]}" "${MC[@]}" > "$TMP/mref.log" 2>&1 || { echo "FAIL: mref (see $TMP/mref.log)"; exit 1; }
-DTFE_TEST_EXIT_AFTER_PARTITIONS=3 "${RUN[@]}" "$TMP/m" "${M2[@]}" "${MC[@]}" > "$TMP/m1.log" 2>&1; rc1=$?
+LAMINA_TEST_EXIT_AFTER_PARTITIONS=3 "${RUN[@]}" "$TMP/m" "${M2[@]}" "${MC[@]}" > "$TMP/m1.log" 2>&1; rc1=$?
 n="$(merged_count "$TMP/m.runlog.checkpoint" 2>/dev/null || echo 0)"
 "${RUN[@]}" "$TMP/m" "${M2[@]}" "${MC[@]}" --resume > "$TMP/m2.log" 2>&1; rc2=$?
 [ "$rc1" = 137 ] && [ "${n:-0}" = 3 ] && [ "$rc2" = 0 ] \

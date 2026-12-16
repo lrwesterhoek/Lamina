@@ -13,8 +13,8 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE.parent))                # python/: config, dtfelib
-sys.path.insert(0, str(HERE.parent / "tools"))      # void_outlines
+sys.path.insert(0, str(HERE.parents[2] / "python"))  # python/: config, dtfelib (frozen copy under tests/reference/gui)
+sys.path.insert(0, str(HERE.parents[2] / "python" / "tools"))  # void_outlines
 
 DEFAULT_PREFIX = {"ps": "ps_output", "dtfe": "output"}   # the method's own grid prefix (analyze.ESTIMATOR_PREFIX)
 

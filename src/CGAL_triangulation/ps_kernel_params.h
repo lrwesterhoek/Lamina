@@ -48,21 +48,21 @@ struct PSDepositParams
     // The mass grid's accumulator. massFixed = 1: every share is added as the integer rint(share * massScale) to massFx
     // (buffer 21: two uint words per cell, low then high, carry by hand; four limbs under fxWords 2): exact and independent
     // of the order the atomics land in. Float atomics drop every share below half an ulp of a busy cell's running sum,
-    // always downward. massFixed = 0 keeps that float grid (DTFE_GPU_FLOAT_MASS=1); the unused one is a 4-byte dummy.
+    // always downward. massFixed = 0 keeps that float grid (LAMINA_GPU_FLOAT_MASS=1); the unused one is a 4-byte dummy.
     int32_t  massFixed;
     float    massScale;    // 2^k (the run's unit, or ps_deposit_params.h psMassFixedScale), so the product is exact
     // The MOMENT grids (PSFxGrid) as exact fixed-point sums: rint(value * fxScale[g]) adds to the same words in any atomic
     // order. fxMask bit g = grid g is fixed-point: words (two uint per component, low then high; four limbs under fxWords 2)
     // in units of 1/fxScale[g], a power of two. Bit FX_DW = dispw is not deposited (it equals the mass shares);
     // FX_SUMW_BIT = the exact items' per-tet weight totals are fixed-point too. 0 = every moment grid a float sum
-    // (DTFE_GPU_FLOAT_MOMENTS=1).
+    // (LAMINA_GPU_FLOAT_MOMENTS=1).
     uint32_t fxMask;
     float    fxScale[9];   // [g], g = PS_FX_MOM ... PS_FX_SG: the PS_FX_N grids (PS_FX_DW unused)
     // Always 0: no switch sets it (gpu_host.h psGpuParams). Kept, and still tested by the sampled path, so the kernel
     // code stays the same.
     uint32_t debugNoAtomic;
     // The words of the mass grid (buffer 21) and of every fxMask grid (buffers 22..29). 0 = 64-bit words, two uint per
-    // component. 2 = the run-wide 128-bit words (DTFE_PS_RUN_UNITS=1): four uint limbs, little-endian
+    // component. 2 = the run-wide 128-bit words (LAMINA_PS_RUN_UNITS=1): four uint limbs, little-endian
     // (metal/fixed_words.metal.inc), in the run's units (src/fixed_units.h RunUnits). The sumW words (FX_SUMW_BIT) stay two
     // uint per tet in both. The kernels take the size at compile time (PS_FX_WORDS: one library per size).
     uint32_t fxWords;

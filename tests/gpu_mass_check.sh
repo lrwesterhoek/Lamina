@@ -7,12 +7,12 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 precision_require "${PS_BIN}"
 [ -x "${PS_BIN}" ] || { echo "FAIL: ${PS_BIN} is not built"; exit 1; }
 OBJ="$PS_OBJ"
 require_gpu_backend "$OBJ"                                # SKIP without a Metal build (tests/lib.sh)
-TMP="${DTFE_TEST_TMP}/gpu_mass_check"
+TMP="${LAMINA_TEST_TMP}/gpu_mass_check"
 mkdir -p "$TMP"
 SNAP="$TMP/waves.hdf5"; PAN="$TMP/pancake128.hdf5"; DEF="$TMP/waves_deferred.hdf5"
 [ -f "$SNAP" ] || "$PY" tests/generate_ps_test_data.py --out "$SNAP" --n 48 --box 100 --amplitude-factor 1.8 \
@@ -41,11 +41,11 @@ grep -q " GPU deposit (" "$TMP/h_gpu.log" || { echo "FAIL: h_gpu did not run the
 echo ">> M5: the GPU-deferred tetrahedra on 4 CPU threads (slab mode) and on one"
 D=(--grid 96 --periodic --input-format 105 --mpc-unit 1 --verbose 2 --field density_a velocity_a --subsamples 3 --gpu
    --partition 1 1 1)
-run "$TMP/d1" env DTFE_DEPOSIT_THREADS=4 "${PS_BIN}" "$DEF" "$TMP/d1" "${D[@]}"
-run "$TMP/d2" env DTFE_DEPOSIT_THREADS=4 DTFE_DEPOSIT_SLABS=0 "${PS_BIN}" "$DEF" "$TMP/d2" "${D[@]}"
+run "$TMP/d1" env LAMINA_DEPOSIT_THREADS=4 "${PS_BIN}" "$DEF" "$TMP/d1" "${D[@]}"
+run "$TMP/d2" env LAMINA_DEPOSIT_THREADS=4 LAMINA_DEPOSIT_SLABS=0 "${PS_BIN}" "$DEF" "$TMP/d2" "${D[@]}"
 "$PY" - "$TMP" <<'PYEOF'
 import numpy as np, sys
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 from pathlib import Path
 tmp = Path(sys.argv[1]); fails = 0
 def check(tag, ok, msg):
@@ -74,7 +74,7 @@ same = all((tmp / f"d1.{e}").read_bytes() == (tmp / f"d2.{e}").read_bytes() for 
 check("M5", m1 is not None and m2 is not None and int(m1.group(1)) >= 2048 and m1.group(1) == m2.group(1)
       and int(m1.group(2)) > 1 and int(m2.group(2)) == 1 and same,
       f"GPU-deferred tets on the CPU: {m1.group(1) if m1 else '?'} tets on {m1.group(2) if m1 else '?'} threads vs "
-      f"{m2.group(2) if m2 else '?'} (DTFE_DEPOSIT_SLABS=0); '.a_den', '.a_streams', '.a_hidden_streams', '.a_vel' "
+      f"{m2.group(2) if m2 else '?'} (LAMINA_DEPOSIT_SLABS=0); '.a_den', '.a_streams', '.a_hidden_streams', '.a_vel' "
       f"{'byte-identical' if same else 'DIFFER'}")
 c, g = rd("h_cpu"), rd("h_gpu")
 rel = abs(float(g.mean()) / float(c.mean()) - 1)

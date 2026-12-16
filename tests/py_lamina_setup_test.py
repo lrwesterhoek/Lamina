@@ -1,5 +1,5 @@
 """The Qt app's Setup dialog (src/app/setup_dialog.cc, src/analysis/jobs_setup.cc) against the launcher's
-(python/gui/setup_wizard.py SetupDialog), which it replaces: each page widget by widget in layout order (the data
+(tests/reference/gui/setup_wizard.py SetupDialog), which it replaces: each page widget by widget in layout order (the data
 folder and its note: simulations found, free space, a missing or new folder; the programs' status; the API key saved
 or refused; the demo), the build commands, the cache-move command, the demo job and the analysis Python.
 HOME is a temp folder for both (the API key file, ~/DTFE-data, ~/DTFE-output), so nothing of the user's is read or
@@ -14,16 +14,16 @@ from pathlib import Path
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_setup_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_setup_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 HOME = TMP / "home"
 HOME.mkdir(exist_ok=True)
-os.environ.pop("DTFE_DATA_ROOT", None)
+os.environ.pop("LAMINA_DATA_ROOT", None)
 os.environ.pop("TNG_API_KEY", None)
 os.environ["HOME"] = str(HOME)                           # before runspec reads Path.home()
 os.environ["XDG_CONFIG_HOME"] = str(HOME / ".config")    # the cache setting: none (never the user's)
 os.environ["XDG_CACHE_HOME"] = str(HOME / ".cache")
-os.environ["DTFE_CACHE_DIR"] = str(TMP / "cache")
+os.environ["LAMINA_ANALYSIS_CACHE"] = str(TMP / "cache")
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import runspec as rs  # noqa: E402
@@ -77,7 +77,7 @@ def python_side(qa, case):
            "offer": None if offer is None else str(offer), "data_root": dlg.data_root()}
     dlg.deleteLater()
     qa.processEvents()
-    config.CACHE_DIR = Path(os.environ["DTFE_CACHE_DIR"])
+    config.CACHE_DIR = Path(os.environ["LAMINA_ANALYSIS_CACHE"])
     return out, key_state()
 
 
@@ -87,7 +87,7 @@ def app_side(case):
     req.write_text(json.dumps(case))
     env = {**os.environ, "LAMINA_REPO": str(REPO), "PYTHON": rs.PYTHON}
     if case.get("cache") is not None:
-        env["DTFE_CACHE_DIR"] = case["cache"]
+        env["LAMINA_ANALYSIS_CACHE"] = case["cache"]
     pr = subprocess.run([str(APP), "--dump-setup", str(req)], capture_output=True, text=True, timeout=300, env=env)
     assert pr.returncode == 0, pr.stderr[-800:]
     return json.loads(pr.stdout), key_state()

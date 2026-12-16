@@ -1,6 +1,6 @@
 // This machine now: its free memory and swap, the DTFE / PS-DTFE programs alive on it (wherever they were started:
 // a terminal, nohup, the app) and the runs they are, with what their progress sidecars say. The app's 'Running now'
-// panel and memory strip. The launcher's Python (python/gui/runspec.py: dtfe_processes, running_now, progress_files,
+// panel and memory strip. The launcher's Python (tests/reference/gui/runspec.py: dtfe_processes, running_now, progress_files,
 // memory_status, memory_text, parse_run_args) does the same until the Qt app replaces it;
 // tests/py_lamina_machine_test.py holds the two to the same answers. 'lamina runs now' prints them.
 #pragma once
@@ -69,7 +69,7 @@ std::string py_str(const json::value& v);
 // output folders, sorted as pathlib sorts paths.
 std::vector<std::string> progress_files(const std::string& data_root, const std::vector<std::string>& extra_dirs = {});
 
-// Free memory and swap in GB (nullopt where the OS will not say). $DTFE_FREE_GB stands in for the free memory.
+// Free memory and swap in GB (nullopt where the OS will not say). $LAMINA_FREE_GB stands in for the free memory.
 struct Memory {
     std::optional<double> free_gb, swap_used_gb, swap_total_gb;
     json::object to_json() const;

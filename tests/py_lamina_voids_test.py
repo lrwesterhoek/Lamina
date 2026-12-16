@@ -13,7 +13,6 @@ import json
 import os
 import subprocess
 import sys
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -21,8 +20,8 @@ import numpy as np
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_voids_", paths=("python",), mpl_agg=False))
-os.environ.setdefault("DTFE_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for
-os.environ.pop("DTFE_VOID_GATE", None)
+os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for
+os.environ.pop("LAMINA_VOID_GATE", None)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 N, SIGMA, FOOTPRINT, BOX = 64, 3.0, 5, 64.0          # 1 Mpc cells
 
@@ -237,8 +236,8 @@ def t_reuse_and_json():
 
 
 def t_cache_dir():
-    """--cache-dir (the launcher's): the catalogue goes there, nothing beside the data; one beside the data that
-    matches (a run's own build) is read, not built again."""
+    """--cache-dir (the app's): the catalogue goes there, nothing beside the data; one beside the data that
+    matches (a run's own build) is read, not built again; and a plain run reads the app's before building."""
     cache = TMP / "cache"
     near = Path(str(GRID.parent / GRID.name.split(".")[0]) + ".voids_s3Mpc.h5")
     for f in GRID.parent.glob("*.voids*.h5"):
@@ -253,6 +252,13 @@ def t_cache_dir():
     p = lamina("--cache-dir", str(cache))
     assert "(cached)" in p.stderr and str(near) in p.stderr, "the matching catalogue beside the data was not read"
     assert not list(cache.glob("*.h5")), "built again in the cache folder"
+    # the app's catalogue (lamina's own cache, LAMINA_CACHE_DIR/voids) is the one a plain run reads first
+    app = Path(os.environ["LAMINA_CACHE_DIR"]) / "voids"
+    near.unlink()
+    lamina("--cache-dir", str(app))
+    p = lamina()
+    assert "(cached)" in p.stderr and str(app) in p.stderr, "the app's catalogue was not read"
+    assert not near.exists(), "built again beside the data"
 
 
 def t_status():
@@ -310,7 +316,7 @@ if __name__ == "__main__":
                      ("default rules: underdense gate, half-depth axes, first ridge, double Hessian", t_default_rules),
                      ("an odd grid: the Hessian at the minima is still the float64 one", t_odd_grid),
                      ("catalogue reused, --json for Explore", t_reuse_and_json),
-                     ("--cache-dir keeps the catalogue off the data, reads a matching one there", t_cache_dir),
+                     ("--cache-dir keeps the catalogue off the data, reads a matching one there; a plain run reads the app's", t_cache_dir),
                      ("--status: absent, cached, stale after a rewrite, error; builds nothing", t_status),
                      ("2D grids and regions with edges", t_two_d_and_region)):
         check(name, fn, required=True)

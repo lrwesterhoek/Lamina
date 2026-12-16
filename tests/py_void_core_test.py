@@ -18,8 +18,8 @@ import numpy as np
 from _harness import REPO, Skip, check as _check, data_root, setup, summary
 
 setup("void_core_figs_", paths=("python",), mpl_agg=False)
-os.environ.setdefault("DTFE_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
-os.environ.pop("DTFE_VOID_GATE", None)          # this process tests the default gate; the subprocesses set their own
+os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")    # the box these synthetic tests stand for; a data-tier run sets its own
+os.environ.pop("LAMINA_VOID_GATE", None)          # this process tests the default gate; the subprocesses set their own
 _PY = REPO / "python"
 
 
@@ -255,7 +255,7 @@ def t_void_gate_and_export():
             pipeline.void_gate()
             raise AssertionError("an unknown gate must raise")
         except ValueError as e:
-            assert "DTFE_VOID_GATE" in str(e), e
+            assert "LAMINA_VOID_GATE" in str(e), e
     finally:
         config.CACHE_DIR, config.SMOOTHING_SIGMA_CELLS, config.VOID_GATE, config.ELLIPSOID_CUT_RULES = old
         shutil.rmtree(root, ignore_errors=True)
@@ -266,7 +266,7 @@ atexit.register(shutil.rmtree, _NO_SETTING, True)
 
 
 def _config_in_child(env_extra, expr):
-    env = {k: v for k, v in os.environ.items() if k not in ("DTFE_CACHE_DIR", "DTFE_VOID_GATE")}
+    env = {k: v for k, v in os.environ.items() if k not in ("LAMINA_ANALYSIS_CACHE", "LAMINA_VOID_GATE")}
     env["XDG_CONFIG_HOME"] = _NO_SETTING        # never this machine's own ~/.config/dtfe/cache_dir: the default tested
     env.update(env_extra)
     return subprocess.run([sys.executable, "-c", f"from dtfelib import config; print({expr})"], cwd=str(_PY), env=env,
@@ -274,32 +274,32 @@ def _config_in_child(env_extra, expr):
 
 
 def t_env_overrides():
-    """DTFE_CACHE_DIR / DTFE_VOID_GATE are read by config at import: a fresh interpreter each."""
+    """LAMINA_ANALYSIS_CACHE / LAMINA_VOID_GATE are read by config at import: a fresh interpreter each."""
     r = _config_in_child({}, "config.CACHE_DIR")
     assert r.returncode == 0 and Path(r.stdout.strip()) == _PY / "cache", (r.stdout, r.stderr[-300:])
     tmp = tempfile.mkdtemp(prefix="void_core_cdir_")
     try:
-        r = _config_in_child({"DTFE_CACHE_DIR": tmp}, "config.CACHE_DIR")
+        r = _config_in_child({"LAMINA_ANALYSIS_CACHE": tmp}, "config.CACHE_DIR")
         assert r.returncode == 0 and Path(r.stdout.strip()) == Path(tmp), (r.stdout, r.stderr[-300:])
-        r = _config_in_child({"DTFE_CACHE_DIR": "~/void_core_x"}, "config.CACHE_DIR")
+        r = _config_in_child({"LAMINA_ANALYSIS_CACHE": "~/void_core_x"}, "config.CACHE_DIR")
         assert r.returncode == 0 and Path(r.stdout.strip()) == Path.home() / "void_core_x", r.stdout
         # the products follow it (cache_dir() reads config.CACHE_DIR at call time)
         r = subprocess.run([sys.executable, "-c", "from dtfelib import pipeline; print(pipeline.cache_dir())"],
-                           cwd=str(_PY), env=dict(os.environ, DTFE_CACHE_DIR=tmp), capture_output=True, text=True, timeout=120)
+                           cwd=str(_PY), env=dict(os.environ, LAMINA_ANALYSIS_CACHE=tmp), capture_output=True, text=True, timeout=120)
         assert r.returncode == 0 and Path(r.stdout.strip()).parent == Path(tmp), (r.stdout, r.stderr[-300:])
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     r = _config_in_child({}, "config.VOID_GATE")
     assert r.returncode == 0 and r.stdout.strip() == "ellipsoid", r.stdout
-    r = _config_in_child({"DTFE_VOID_GATE": " None "}, "config.VOID_GATE")
+    r = _config_in_child({"LAMINA_VOID_GATE": " None "}, "config.VOID_GATE")
     assert r.returncode == 0 and r.stdout.strip() == "none", (r.stdout, r.stderr[-300:])
-    r = _config_in_child({"DTFE_VOID_GATE": "bogus"}, "config.VOID_GATE")
-    assert r.returncode != 0 and "DTFE_VOID_GATE" in r.stderr, (r.returncode, r.stderr[-300:])
+    r = _config_in_child({"LAMINA_VOID_GATE": "bogus"}, "config.VOID_GATE")
+    assert r.returncode != 0 and "LAMINA_VOID_GATE" in r.stderr, (r.returncode, r.stderr[-300:])
 
 
 def t_real_tng100_z0():
-    """TNG100-3-Dark z = 0 (under DTFE_DATA_ROOT): the served catalogue carries the current R_v settings and all
-    three radii. A fresh interpreter (DTFE_SIM decides config's frame); the shared cache is read, or re-measured once
+    """TNG100-3-Dark z = 0 (under LAMINA_DATA_ROOT): the served catalogue carries the current R_v settings and all
+    three radii. A fresh interpreter (LAMINA_SIM decides config's frame); the shared cache is read, or re-measured once
     if stale."""
     from dtfelib.cli import sim_dir
     if not (sim_dir("TNG100-3-Dark", data_root()) / "snapdir_099").is_dir():
@@ -310,10 +310,10 @@ def t_real_tng100_z0():
             "res = np.asarray(cat['well_resolved']).astype(bool)\n"
             "d = catalog.distinct_mask(cat, res & np.isfinite(catalog.r_v_mpc(cat)), config.FIELD_RESOLUTION)\n"
             "print(int(d.sum()), *[float(np.nanmedian(catalog.r_v_mpc(cat, k)[d])) for k in catalog.R_V_DEFINITIONS])\n")
-    env = dict(os.environ, DTFE_SIM="TNG100-3-Dark")
-    env.pop("DTFE_VOID_GATE", None)
-    env.pop("DTFE_SMOOTH_MPC", None)                      # the production namespace, whatever this shell exports
-    env.pop("DTFE_CACHE_DIR", None)
+    env = dict(os.environ, LAMINA_SIM="TNG100-3-Dark")
+    env.pop("LAMINA_VOID_GATE", None)
+    env.pop("LAMINA_SMOOTH_MPC", None)                      # the production namespace, whatever this shell exports
+    env.pop("LAMINA_ANALYSIS_CACHE", None)
     r = subprocess.run([sys.executable, "-c", code], cwd=str(_PY), env=env, capture_output=True, text=True, timeout=600)
     assert r.returncode == 0, r.stderr[-600:]
     nd, cr, d08, ridge = r.stdout.strip().splitlines()[-1].split()
@@ -349,7 +349,7 @@ def t_r_v_cap():
     from dtfelib import pipeline
     n, sig = 128, 2.0
     assert 20.0 < pipeline.R_V_MAX_SIGMA
-    sig0 = config.PRODUCTION_SMOOTHING[0]                                         # not DTFE_SMOOTH_MPC's
+    sig0 = config.PRODUCTION_SMOOTHING[0]                                         # not LAMINA_SMOOTH_MPC's
     assert pipeline.R_V_MAX_SIGMA * sig0 <= 0.5 * config.FIELD_RESOLUTION - sig0
     assert float(pipeline.r_v_settings()[1]) == pipeline.R_V_MAX_SIGMA           # in the cache identity
     c = (60, 70, 3)                                                               # near a periodic face too
@@ -496,14 +496,14 @@ def t_cache_move():
         assert all((dest / k).read_bytes() == v for k, v in files.items()), "a moved file differs"
         assert not src.exists() and not list(dest.glob(".*.partial")), list(dest.iterdir())
         assert config.read_cache_setting(setting) == dest.resolve() and config.CACHE_DIR == dest.resolve()
-        env = {k: v for k, v in os.environ.items() if k != "DTFE_CACHE_DIR"}
+        env = {k: v for k, v in os.environ.items() if k != "LAMINA_ANALYSIS_CACHE"}
         env["XDG_CONFIG_HOME"] = str(xdg)
         r = subprocess.run([sys.executable, "-c", "from dtfelib import config; print(config.CACHE_DIR); print(config.CACHE_DIR_SOURCE)"],
                            cwd=str(_PY), env=env, capture_output=True, text=True, timeout=120)
         out = r.stdout.strip().splitlines()
         assert r.returncode == 0 and Path(out[0]) == dest.resolve() and str(setting) in out[1], (r.stdout, r.stderr[-300:])
         r = subprocess.run([sys.executable, "-c", "from dtfelib import config; print(config.CACHE_DIR)"], cwd=str(_PY),
-                           env=dict(env, DTFE_CACHE_DIR=str(root / "env")), capture_output=True, text=True, timeout=120)
+                           env=dict(env, LAMINA_ANALYSIS_CACHE=str(root / "env")), capture_output=True, text=True, timeout=120)
         assert Path(r.stdout.strip()) == root / "env", r.stdout                    # the variable still wins
         # the command line: a dry run by default; --yes only with --prune or --move
         r = subprocess.run([sys.executable, "analyze.py", "cache", "--move", str(root / "elsewhere")], cwd=str(_PY),
@@ -524,9 +524,13 @@ def t_cache_move():
                          "/Users/x/Mobile Documents/DTFE/python/gui/app.py"),
                  75: (74, "/Users/x/.venvs/dtfe-gui/DTFE Launcher.app/Contents/MacOS/DTFE Launcher "
                           "/repo/python/void_cache.py --sim TNG100-3-Dark"),
-                 76: (1, "/usr/bin/python3 tests/py_gui_app2_test.py")}
-        got = [pid for pid, _ in analyze.cache_users(table, {80: "PS-DTFE", 50: "DTFE"}, me=60)]
-        assert got == [70, 72, 74, 75, 80], got
+                 76: (1, "/usr/bin/python3 tests/py_lamina_tabs_test.py")}
+        got = [pid for pid, _ in analyze.cache_users(table, {80: "PS-DTFE", 50: "DTFE", 81: "lamina-app", 82: "lamina"},
+                                                     me=60)]
+        assert got == [70, 72, 74, 75, 80, 81, 82], got
+        import re
+        from dtfelib import cache as cache_mod
+        assert re.match(cache_mod._DTFE_BINARY, "lamina-app") and not re.match(cache_mod._DTFE_BINARY, "laminator")
     finally:
         config.CACHE_DIR, config.CACHE_DIR_SOURCE = saved
         shutil.rmtree(root, ignore_errors=True)
@@ -534,7 +538,7 @@ def t_cache_move():
 
 def t_setup_wizard_cache_offer():
     """The setup's first page offers to keep the caches outside iCloud Drive only while the repository is synced AND
-    the caches are inside it (config.icloud_cache_offer: ~/Library/Caches/DTFE on macOS, ~/.cache/dtfe elsewhere),
+    the caches are inside it (config.icloud_cache_offer: the old ~/Library/Caches/DTFE while it exists, else lamina's cache folder),
     and its button runs analyze.py's own move (cache_move_command), here on a synthetic cache."""
     from dtfelib import config
     try:
@@ -546,19 +550,18 @@ def t_setup_wizard_cache_offer():
     assert config.icloud_cache_offer(repo_icloud, repo_icloud / "python" / "cache") == config.local_cache_dir()
     assert config.icloud_cache_offer(repo_icloud, Path("/tmp/elsewhere")) is None          # already moved
     assert config.icloud_cache_offer(Path("/opt/DTFE"), Path("/opt/DTFE/python/cache")) is None
-    expect = ("Library/Caches/DTFE" if sys.platform == "darwin" else ".cache/dtfe")
-    assert str(config.local_cache_dir()).endswith(expect), config.local_cache_dir()
-    sys.path.insert(0, str(_PY / "gui"))
+    assert config.local_cache_dir() == (config.legacy_cache_dir() or config.lamina_cache_root())
+    sys.path.insert(0, str(_PY.parent / "tests" / "reference" / "gui"))
     import setup_wizard as SW
     app = QApplication.instance() or QApplication([])
     root = Path(tempfile.mkdtemp(prefix="void_core_wizard_"))
-    saved_env = {k: os.environ.get(k) for k in ("DTFE_CACHE_DIR", "XDG_CONFIG_HOME")}
+    saved_env = {k: os.environ.get(k) for k in ("LAMINA_ANALYSIS_CACHE", "XDG_CONFIG_HOME")}
     saved = (config.CACHE_DIR, config.CACHE_DIR_SOURCE, config.icloud_cache_offer)
     try:
         src, dest = root / "cache", root / "local" / "DTFE"
         files = _synthetic_cache(src)
         # the move runs in a child process: it finds the cache and the setting through its environment
-        os.environ["DTFE_CACHE_DIR"], os.environ["XDG_CONFIG_HOME"] = str(src), str(root / "xdg")
+        os.environ["LAMINA_ANALYSIS_CACHE"], os.environ["XDG_CONFIG_HOME"] = str(src), str(root / "xdg")
         config.icloud_cache_offer = lambda *a: None
         dlg = SW.SetupDialog(None, str(root))
         assert dlg.cache_box.isHidden(), "offered with nothing to offer"
@@ -591,7 +594,7 @@ def t_setup_wizard_cache_offer():
         run_move([])
         assert all((dest / k).read_bytes() == v for k, v in files.items()) and not src.exists(), dlg.cache_info.text()
         assert dlg.cache_info.text().startswith("✔") and config.CACHE_DIR == dest.resolve(), dlg.cache_info.text()
-        assert config.read_cache_setting(root / "xdg" / "dtfe" / "cache_dir") == dest.resolve()
+        assert config.read_cache_setting(root / "xdg" / "lamina" / "cache_dir") == dest.resolve()
         dlg.deleteLater()
     finally:
         config.CACHE_DIR, config.CACHE_DIR_SOURCE, config.icloud_cache_offer = saved
@@ -610,9 +613,9 @@ def main():
     check("catalog.R_V_DEFINITIONS, r_v_cells / r_v_mpc per definition, NaN without the key", t_r_v_accessors)
     check("R_v settings in the cache identity: built with them; missing or other ones re-measured once from "
           "the smoothed field (no Hessian), then silent", t_r_v_cache_identity)
-    check("DTFE_VOID_GATE=none ungates the served catalogue only (cache bytes unchanged), tag 'gatenone'; "
+    check("LAMINA_VOID_GATE=none ungates the served catalogue only (cache bytes unchanged), tag 'gatenone'; "
           "export columns r_v_delta08_mpc / r_v_ridge_mpc and the R_v provenance", t_void_gate_and_export)
-    check("DTFE_CACHE_DIR (default kept, ~ expanded, the products follow) and DTFE_VOID_GATE at config "
+    check("LAMINA_ANALYSIS_CACHE (default kept, ~ expanded, the products follow) and LAMINA_VOID_GATE at config "
           "import (an unknown value refused)", t_env_overrides)
     check("config.CROSSBOX_SMOOTHING_MPC = 2.1625 imported by plot_void_crossbox and analyze", t_crossbox_constant)
     check("R_v search cap 24 sigma (a sigma short of L/2 at production): a 20-sigma void is measured, "

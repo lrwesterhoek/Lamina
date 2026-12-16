@@ -1,6 +1,6 @@
 // The launcher's words: the run tabs' option labels and the texts several tabs share, the presets, and the
 // tooltips taken from the programs' own help (their '--full-help', parsed). The Qt app's run tabs read these; the
-// launcher's Python (python/gui/presets.py and runspec.py's text tables) says the same until the Qt app replaces it,
+// launcher's Python (tests/reference/gui/presets.py and runspec.py's text tables) says the same until the Qt app replaces it,
 // and tests/py_lamina_tabs_test.py holds the two equal (textwrap's wrapping included).
 #pragma once
 #include <map>

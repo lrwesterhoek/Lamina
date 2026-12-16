@@ -149,7 +149,7 @@ def estimator_table(est, path):
 
 def load_crossbox(args):
     """(b): the crossbox per-box results at the common sigma UNDER THIS PROCESS'S VOID GATE (plot_void_crossbox's own
-    file tag, sigma_tag: '_gatenone' under DTFE_VOID_GATE=none); [] (said) when none is there. The gate matters:
+    file tag, sigma_tag: '_gatenone' under LAMINA_VOID_GATE=none); [] (said) when none is there. The gate matters:
     rows (a) and (b) are R_v statistics, best taken ungated, so an ungated run must find the ungated files."""
     import plot_void_crossbox as cb
     d = Path(args.crossbox_dir).expanduser()
@@ -163,7 +163,7 @@ def load_crossbox(args):
     if not out:
         print(f"  crossbox: no per-box products in {d} at sigma {args.crossbox_smooth_mpc:g} Mpc under the "
               f"{pipeline.void_gate()} gate (*_{tag}.npz): row (b) not drawn (run plot_void_crossbox.py first with the "
-              f"same DTFE_VOID_GATE, or give --crossbox-dir)")
+              f"same LAMINA_VOID_GATE, or give --crossbox-dir)")
     return out
 
 

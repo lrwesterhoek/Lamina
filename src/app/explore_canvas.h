@@ -1,4 +1,4 @@
-// The Explore tab's drawing widgets (python/gui/explore_canvas.py, reviewed): MapCanvas, the map -- an RGB picture
+// The Explore tab's drawing widgets (tests/reference/gui/explore_canvas.py, reviewed): MapCanvas, the map -- an RGB picture
 // scaled to fit, shrunk by area where it is larger than the screen (reviewed choice 22: no moire), with its axes, scale
 // bar, contour lines (styles, labels), velocity arrows with their key, and a view zoom (wheel, pinch) and pan (drag);
 // ColorBar, the colour scale with its round ticks, the contour levels marked on it and the "no value" grey's key.
@@ -9,6 +9,7 @@
 
 #include <array>
 #include <functional>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -25,6 +26,7 @@ struct ContourLabel {
     double x, y, angle;                    // image pixels, degrees
     QString text;
     QColor colour;
+    double level = std::numeric_limits<double>::quiet_NaN();   // the level in the bar's units (log10 on a log map)
 };
 struct ArrowLayer {                        // explore::Arrows in image cells, the key
     std::vector<double> x, y, dx, dy;
@@ -32,19 +34,127 @@ struct ArrowLayer {                        // explore::Arrows in image cells, th
     double key_speed = 0, key_length = 0;  // a round speed and its length in spacings (0: no key)
     QString unit = "km/s";
 };
+struct VoidLayer {                         // explore::void_overlay + the field's extrema, in IMAGE pixels
+    struct Ring {
+        double x, y, rx, ry, angle;        // angle (degrees) turns an ellipsoid's section
+        bool dashed;
+        QRectF clip = {};                  // drawn inside this part of the picture only (a grid panel's tile; null: all)
+    };
+    struct Dot {
+        double x, y;
+        bool own;                          // on its own layer: filled
+        QRectF clip = {};
+    };
+    std::vector<Ring> outlines;            // white over a dark edge
+    std::vector<Dot> marks;                // the voids' centres
+    std::vector<Ring> regions;             // the field's single-stream regions: dotted amber
+    std::vector<Dot> points;               // the field's maxima: amber crosses
+};
+struct CritLayer {                         // the shown field's critical points, in IMAGE pixels
+    struct Point {
+        double x, y;
+        int kind;                          // 0 minimum (circle), 1 1-saddle (cross), 2 2-saddle (triangle), 3 maximum (+)
+        bool own;                          // on this slice's own layer: large and thick
+        int64_t row;
+    };
+    std::vector<Point> points;
+};
+inline const std::array<std::array<int, 3>, 4> kCritColour{{{80, 150, 255}, {60, 200, 110}, {200, 110, 255},
+                                                            {255, 90, 80}}};
+struct FlowLayer {                         // explore_flow's lines, in FRACTIONS of the picture (y down)
+    struct Group {                         // the pieces of one opacity and colour
+        double alpha;
+        QColor colour;                     // white, or the line's colour there
+        std::vector<QLineF> segs;
+    };
+    std::vector<Group> groups;
+    std::vector<std::array<double, 5>> heads;   // fx, fy, dfx, dfy, the line's length (fraction of the width)
+    std::vector<QPointF> dots;             // a streakline's release point
+    // the colour's key (top-right; empty label: none): the colour map's 256 RGB entries and the ends' texts
+    QString key_label, key_lo, key_hi;
+    std::array<uint8_t, 768> key_lut{};
+};
 struct Axes {                              // what the picture's two directions are
     QString x_name, y_name, unit;          // e.g. 'x', 'y', 'Mpc'
     double x0 = 0, x1 = 1, y0 = 0, y1 = 1; // the picture's edges in those units (y0 at the bottom)
+    bool none = false;                     // tiles of several frames (the figure grid): no axes, no scale bar
+    double aspect = 1;                     // a pixel's height over its width on screen (a stack's cut: choice 38)
+};
+// the canvas's size and view, as a map worker sees it when the map is asked for: the worker shrinks the picture and
+// strokes the contour layer for it, and the canvas uses them when it still has that size and view (else makes its own)
+struct CanvasGeom {
+    QSize size;                            // the widget (logical pixels; empty: none)
+    double dpr = 1;                        // device pixels per logical pixel
+    double pt = 1;                         // logical pixels per point (logicalDpiY / 72)
+    std::array<double, 4> view{0, 0, 1, 1};
+};
+struct CanvasLayout {                      // where a w x h picture goes on a canvas of that geometry
+    QRectF t;                              // the shown part's place (logical pixels)
+    QRect src;                             // the shown part (picture pixels)
+    QRectF f;                              // where the whole picture would lie
+    QSize px;                              // the shown part's size on screen (device pixels)
+};
+CanvasLayout canvas_layout(const CanvasGeom& g, int w, int h, double aspect);
+// the contour layer of these levels for a canvas of that geometry (its own picture of size * dpr device pixels), as
+// MapCanvas strokes it: drawn in tiles on several threads, the same pixels as one drawPath per level
+struct ContourKey {
+    QSize dev;                             // the layer's device pixels
+    double dpr = 0, pt = 0;
+    QRectF t, f;
+    int w = 0, h = 0;
+    bool operator==(const ContourKey& o) const {
+        return dev == o.dev && dpr == o.dpr && pt == o.pt && t == o.t && f == o.f && w == o.w && h == o.h;
+    }
+};
+ContourKey contour_key(const CanvasGeom& g, int w, int h, double aspect);
+QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey& key, int threads = 0);
+// the shown part of an RGB picture shrunk by area to the screen's pixels (null: no shrinking needed)
+QImage shrink_shown(const uint8_t* rgb, int w, int h, const QRect& src, QSize size);
+struct CanvasPrep {                        // made by the map worker for the canvas
+    QImage scaled;                         // the shown part shrunk (null: none)
+    QRect src;
+    QSize size;
+    QImage contours;                       // the contour layer (null: none)
+    ContourKey key;
+};
+
+struct PanelLabel {                        // a figure grid panel's text, inside its tile's top-left corner (IMAGE px)
+    double x, y;
+    QString text;
 };
 
 class MapCanvas : public QWidget {
 public:
     explicit MapCanvas(QWidget* parent = nullptr);
     // the picture: w x h RGB, rows top to bottom (x along the plane's first remaining axis, y its second, upward)
-    void set_image(std::vector<uint8_t> rgb, int w, int h, const Axes& axes, bool keep_view = true);
+    // keep_view: the view zoom stays (as fractions of the picture) when the size is the same, or with any_size at all
+    void set_image(std::vector<uint8_t> rgb, int w, int h, const Axes& axes, bool keep_view = true,
+                   bool any_size = false);
     void clear(const QString& message = QString());
     void set_contours(std::vector<ContourLayer> layers, std::vector<ContourLabel> labels);
+    // what a map worker made for this canvas (used where it matches the canvas's size and view)
+    void set_prepared(const CanvasPrep& prep);
+    CanvasGeom geom() const;
     void set_arrows(std::optional<ArrowLayer> arrows);
+    void set_voids(std::optional<VoidLayer> voids);
+    void set_critical(std::optional<CritLayer> crit);
+    // the flow lines (fractions of the map's frame; 'own': of the picture itself -- a zoom's lines seeded over it)
+    void set_flow(std::optional<FlowLayer> flow, bool own = false);
+    bool flow_own_frame() const { return flow_own_; }
+    void set_panel_labels(std::vector<PanelLabel> labels);
+    // the figure grid's nested zoom: its squares and the lines to the panels that show them (image pixels, y down)
+    // 'tiles' (x0, y0, w, h): the panels a square can be dragged on (a drag there is a square inside its panel)
+    void set_links(std::vector<std::array<double, 4>> rects, std::vector<std::array<double, 4>> lines,
+                   std::vector<std::array<int, 4>> tiles);
+    bool has_flow() const { return flow_.has_value(); }
+    // what is drawn (a saved figure's overlays)
+    const std::vector<uint8_t>& rgb() const { return rgb_; }
+    const std::vector<ContourLayer>& contour_layers() const { return contours_; }
+    const std::vector<ContourLabel>& contour_labels() const { return labels_; }
+    const std::optional<ArrowLayer>& arrow_layer() const { return arrows_; }
+    const std::optional<VoidLayer>& void_layer() const { return voids_; }
+    const std::optional<CritLayer>& crit_layer() const { return crit_; }
+    const std::optional<FlowLayer>& flow_layer() const { return flow_; }
     bool has_image() const { return w_ > 0; }
     int image_width() const { return w_; }
     int image_height() const { return h_; }
@@ -53,8 +163,19 @@ public:
 
     void zoom_by(double factor, std::optional<QPointF> about = std::nullopt);
     void reset_view();
+    // the view zoomed to a rectangle of the picture (image pixels), the view before it kept for view_back
+    void zoom_to(double x0, double y0, double x1, double y1);
+    bool view_back();                                   // the view before the last zoom_to (false: none kept)
+    bool view_zoomed() const { return view_ != std::array<double, 4>{0, 0, 1, 1}; }
+    bool has_view_back() const { return !view_back_.empty(); }
+    // the overlays (voids, critical points, flow lines) were made for another picture of w x h pixels that lies at
+    // 'frame' in this one's pixels (a zoom's region shows part of the map; nullopt: the same picture)
+    void set_overlay_frame(std::optional<QRectF> frame, int w = 0, int h = 0);
+    // a rectangle dragged with the left button (image pixels: x0, y0, x1, y1 from the top-left); unset: the drag pans
+    std::function<void(double, double, double, double)> on_rect;
     std::function<void(int, int)> on_hover;            // image pixel under the mouse (-1, -1: off the map)
     std::function<void(int, int)> on_click;
+    std::function<void(double, double)> on_click_at;   // the click in image coordinates (not rounded to a pixel)
     std::function<void()> on_view_changed;             // the view zoom or pan moved
 
     // the part shown, as fractions of the picture (x0, y0, x1, y1 from the top-left)
@@ -75,11 +196,19 @@ private:
     QRectF target() const;                              // where the shown part of the picture goes
     QRect source() const;                               // the shown part, in picture pixels
     QRectF full(const QRectF& t) const;                 // where the WHOLE picture would lie
+    QRectF ofull(const QRectF& t) const;                // ... the overlays' picture (the overlay frame)
+    int ow() const;                                     // the overlays' picture's width in its pixels
     std::optional<QPoint> pixel(const QPointF& pos) const;
     const QImage& scaled_image(const QRect& src, QSize size);
     void draw_axes(QPainter& p, const QRectF& t);
     void draw_contours(QPainter& p, const QRectF& t);
     void draw_arrows(QPainter& p, const QRectF& t);
+    void draw_voids(QPainter& p, const QRectF& t);
+    void draw_critical(QPainter& p, const QRectF& t);
+    void draw_flow(QPainter& p, const QRectF& t);
+    void draw_panel_labels(QPainter& p, const QRectF& t);
+    void draw_links(QPainter& p, const QRectF& t);
+    std::optional<QRectF> band_rect(const QPointF& pos) const;   // the rectangle dragged out to 'pos' (view coords)
     void set_view(std::array<double, 4> v);
 
     std::vector<uint8_t> rgb_;
@@ -92,9 +221,21 @@ private:
     QString message_;
     std::vector<ContourLayer> contours_;
     std::vector<ContourLabel> labels_;
+    QImage contour_layer_;                              // contours_ stroked for contour_key_
+    ContourKey contour_key_;
     std::optional<ArrowLayer> arrows_;
+    std::optional<VoidLayer> voids_;
+    std::optional<CritLayer> crit_;
+    std::optional<FlowLayer> flow_;
+    bool flow_own_ = false;
+    std::vector<PanelLabel> panel_labels_;
+    std::vector<std::array<double, 4>> link_rects_, link_lines_;
+    std::vector<std::array<int, 4>> drag_tiles_;
     std::array<double, 4> view_{0, 0, 1, 1};
-    std::optional<QPointF> drag_from_;
+    std::optional<QPointF> drag_from_, pan_from_, band_from_, band_to_;
+    std::vector<std::array<double, 4>> view_back_;
+    std::optional<QRectF> overlay_frame_;
+    int ow_ = 0, oh_ = 0;
     std::array<double, 4> drag_view_{0, 0, 1, 1};
 };
 

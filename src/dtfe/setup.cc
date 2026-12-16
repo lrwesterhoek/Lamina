@@ -222,7 +222,7 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
             // what the budget leaves beside the predicted peak (predictedWholeLanes: every lane booked whole) for partitions parked by the
             // staged ordered merge: the prediction does not count them, and on macOS the free-memory reading alone does not stop them (the
             // compressor and swap keep 'free' above the spill threshold); a lane less for each partition the dynamic concurrency runs beyond
-            // the plan's (parkWhere). DTFE_TEST_PARK_ROOM_GB sets it (tests).
+            // the plan's (parkWhere). LAMINA_TEST_PARK_ROOM_GB sets it (tests).
             userOptions.psParkRoom = report.budget - report.predictedWholeLanes;
             // the partition loop's dynamic concurrency: only over a concurrency the tuner chose
             userOptions.psDynamicConcurrency = report.concChosen;
@@ -231,12 +231,12 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
             userOptions.psReserveRecords = report.reserveRecords;
             userOptions.psReserveFirstMerge = report.reserveFirstMerge;
             userOptions.psBudgetBytes = report.budget;
-            // test hook: DTFE_TEST_PLAN_MC=k stands for a plan that chose k partitions at once (the dynamic loop's floor)
-            if ( report.concChosen and Env::integer( "DTFE_TEST_PLAN_MC", 0 ) > 0 )
-                userOptions.maxConcurrent = int( Env::integer( "DTFE_TEST_PLAN_MC", 0 ) );
+            // test hook: LAMINA_TEST_PLAN_MC=k stands for a plan that chose k partitions at once (the dynamic loop's floor)
+            if ( report.concChosen and Env::integer( "LAMINA_TEST_PLAN_MC", 0 ) > 0 )
+                userOptions.maxConcurrent = int( Env::integer( "LAMINA_TEST_PLAN_MC", 0 ) );
         }
-        if ( Env::isSet( "DTFE_TEST_PARK_ROOM_GB" ) )
-            userOptions.psParkRoom = std::max( 0., Env::real( "DTFE_TEST_PARK_ROOM_GB", 0. ) ) * 1.e9;
+        if ( Env::isSet( "LAMINA_TEST_PARK_ROOM_GB" ) )
+            userOptions.psParkRoom = std::max( 0., Env::real( "LAMINA_TEST_PARK_ROOM_GB", 0. ) ) * 1.e9;
         // one domain has no partition loop, and so no GPU share: known only now, from the plan (psResolveGpuShare).
         // Its report is the all-GPU one already (the tuner's mixed lanes are for a split), so the plan stands
         if ( not userOptions.partitionOn )

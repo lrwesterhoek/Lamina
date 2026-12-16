@@ -246,7 +246,7 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
     auto const outsideWindow = [&](Real const (&ep)[NO_DIM+1][NO_DIM]) { return windowMode && !windowTouched(ep); };
     size_t const BLK = 256;
     size_t const nBlocks = passCtx.noTotalCellsFile / BLK + 1;   // (a window-loaded partition: the file's blocks)
-    double const profT0 = PSCpuProfile::on() ? PSCpuProfile::now() : 0.;   // DTFE_CPU_PROFILE: the walk's time
+    double const profT0 = PSCpuProfile::on() ? PSCpuProfile::now() : 0.;   // LAMINA_CPU_PROFILE: the walk's time
     size_t const nT = size_t( std::max( 1, std::min( psDepositThreads(), int( std::min<size_t>( nBlocks, 1024 ) ) ) ) );
     // the block index: each block's first cell, from one walk over the iterator (the blocks of the static rule: cell
     // ordinals [256 b, 256 b + 256)); no recruit hook, the team is the nT threads below. A window-loaded partition's
@@ -368,12 +368,12 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
                       PSCpuProfile::now() - profT0, nT, noTotalCells, n, windowMode ? " (in the window)" : "",
                       passCtx.cellOrd ? " (window load: the cells within reach)" : "" );
     }
-    // DTFE_TEST_FX_BOUNDS: the walk's 13 sums exactly (hex), with its team and blocks, one line per walk: the same
+    // LAMINA_TEST_FX_BOUNDS: the walk's 13 sums exactly (hex), with its team and blocks, one line per walk: the same
     // sums at every thread count (tests/ps_fixed_moments_check.sh F6)
-    if ( Env::flag( "DTFE_TEST_FX_BOUNDS" ) )
+    if ( Env::flag( "LAMINA_TEST_FX_BOUNDS" ) )
     {
         std::ostringstream line;
-        line << "DTFE_TEST_FX_BOUNDS: bound walk on " << nT << " thread(s), " << claim.blockStart.size()
+        line << "LAMINA_TEST_FX_BOUNDS: bound walk on " << nT << " thread(s), " << claim.blockStart.size()
              << " blocks; sums";
         char word[48];
         for (int g = 0; g < PS_FX_CPU_N; ++g)
@@ -451,7 +451,7 @@ static void psFaceWalk(PSPassCtx const &passCtx, PSFxState &fx, bool const psVer
             // the deposit loop's clamp: a negative mass to 0, a NaN kept, so that its momentum shares (P) are left
             // out and counted here as the loop counts them (a zero share would add the same nothing, uncounted)
             if ( tetMass < 0. ) tetMass = 0.;
-            // DTFE_TEST_NAN_SHARE (ps_deposit_params.h), after the clamp as in the deposit loop: the hooked tetrahedron's
+            // LAMINA_TEST_NAN_SHARE (ps_deposit_params.h), after the clamp as in the deposit loop: the hooked tetrahedron's
             // density is NaN there, so its momentum shares (P) are dropped and counted; the same here
             if ( fixedShareTestNanEvery() && fixedShareTestNan( double(cell->vertex(0)->point()[0]), double(cell->vertex(0)->point()[1]),
                                                                 double(cell->vertex(0)->point()[NO_DIM-1]) ) )

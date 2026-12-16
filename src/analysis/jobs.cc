@@ -18,6 +18,7 @@
 
 #include "proc.h"
 #include "util.h"
+#include "../env_knobs.h"
 
 namespace lamina::jobs {
 
@@ -681,7 +682,7 @@ Problems run_option_problems(const JobSpec& s) {
         const std::string d = expanded(s.tess_cache);
         if (canonical_path(d).find("Mobile Documents") != std::string::npos)
             out.emplace_back("error", "the tessellation cache is on iCloud Drive; the binary refuses it (use a local "
-                                      "folder, e.g. ~/Library/Caches/DTFE/tessellations)");
+                                      "folder, e.g. ~/Library/Caches/lamina/tessellations)");
         else if (!is_dir(d) && s.is_custom())
             out.emplace_back("error", "tessellation cache folder does not exist: " + d);
     }
@@ -691,14 +692,14 @@ Problems run_option_problems(const JobSpec& s) {
 Env run_option_env(const JobSpec& s) {
     Env env;
     const double budget = job_memory_budget(s);
-    if (budget > 0) env.set("DTFE_MEM_BUDGET_GB", g_text(budget));
+    if (budget > 0) env.set("LAMINA_MEM_BUDGET_GB", g_text(budget));
     if (!s.tess_cache.empty()) env.set("TESSELLATION_CACHE", expanded(s.tess_cache));
     return env;
 }
 
 Env gpu_pin_env(std::optional<bool> gpu) {
     Env e;
-    e.set("DTFE_GPU", !gpu ? "auto" : *gpu ? "1" : "0");
+    e.set("LAMINA_GPU", !gpu ? "auto" : *gpu ? "1" : "0");
     return e;
 }
 
@@ -707,15 +708,15 @@ Env ps_run_env(const JobSpec& s) {
     Env e = gpu_pin_env(m.gpu);
     e.set("PARALLEL_TRIANGULATION", m.parallel_triangulation ? "1" : "0");
     e.set("PS_MERGE", m.ordered_merge ? "index-order" : "completion-order");
-    e.set("DTFE_RESUME", s.start_over ? "0" : "1");
-    e.set("DTFE_RUN_MODE", s.run_mode);
+    e.set("LAMINA_RESUME", s.start_over ? "0" : "1");
+    e.set("LAMINA_RUN_MODE", s.run_mode);
     e.set("GPU_SHARE", m.gpu_share);
     return e;
 }
 
 Env ps_exact_env(bool exact) {
     Env e;
-    e.set("DTFE_EXACT_AVERAGE", exact ? "1" : "0");
+    e.set("LAMINA_EXACT_AVERAGE", exact ? "1" : "0");
     return e;
 }
 
@@ -881,7 +882,7 @@ std::string script_text(const std::vector<Step>& steps) {
 namespace {
 Step cluster_step(const Step& st) {
     Step c = st;
-    if (c.env.has("DTFE_RUN_MODE")) c.env.set("DTFE_RUN_MODE", "performance");
+    if (c.env.has("LAMINA_RUN_MODE")) c.env.set("LAMINA_RUN_MODE", "performance");
     for (size_t i = 0; i + 1 < c.argv.size(); i++)
         if (c.argv[i] == "--run-mode") c.argv[i + 1] = "performance";
     return c;
@@ -1163,9 +1164,9 @@ bool stack_process(const std::string& args) {
 }
 
 namespace {
-std::mutex g_stack_mutex;
+std::mutex& g_stack_mutex = *new std::mutex;   // (never destroyed: a background check may still use it at exit)
 double g_stack_time = -1e9;
-std::vector<std::pair<int64_t, std::string>> g_stack_runs;
+std::vector<std::pair<int64_t, std::string>>& g_stack_runs = *new std::vector<std::pair<int64_t, std::string>>;
 }  // namespace
 
 std::vector<std::pair<int64_t, std::string>> stack_writers(double max_age) {
@@ -1279,7 +1280,7 @@ bool writes_stack(const std::string& args, const std::string& sim, int64_t snap,
 
 // ------------------------------------------------------------------------------------------------ the Grids job
 RunSpec::RunSpec() {
-    const char* r = std::getenv("DTFE_DATA_ROOT");
+    const char* r = ::Env::value("LAMINA_DATA_ROOT");
     data_root = r ? r : "";
     fields = kDefaultFields;
     stack_fields = kStackDefaultFields;
@@ -1464,9 +1465,9 @@ Problems RunSpec::problems() const {
 std::pair<std::vector<std::string>, Env> RunSpec::command() const {
     const QualityMode m = mode();
     Env env;
-    env.set("DTFE_DATA_ROOT", data_root);
+    env.set("LAMINA_DATA_ROOT", data_root);
     const int64_t part = job_partition(*this), conc = job_concurrency(*this);
-    if (job_precision(*this) == "double") env.set("DTFE_PRECISION", "double");
+    if (job_precision(*this) == "double") env.set("LAMINA_PRECISION", "double");
     if (part > 0) env.set("PARTITION", std::to_string(part) + " " + std::to_string(part) + " " + std::to_string(part));
     if (conc > 0) env.set("MAX_CONCURRENT", std::to_string(conc));
     if (!scratch_dir.empty()) env.set("SCRATCH_DIR", expanded(scratch_dir));
@@ -1492,13 +1493,13 @@ std::pair<std::vector<std::string>, Env> RunSpec::command() const {
             env.set("PTS_VEL_GRAD", slice_vel_grad ? "1" : "0");
         }
         env.update(gpu_pin_env(m.gpu));
-        env.set("DTFE_RUN_MODE", run_mode);
-        env.set("DTFE_EXACT_AVERAGE", m.deposit == "exact" ? "1" : "0");
-        env.set("DTFE_RESUME", start_over ? "0" : "1");
+        env.set("LAMINA_RUN_MODE", run_mode);
+        env.set("LAMINA_EXACT_AVERAGE", m.deposit == "exact" ? "1" : "0");
+        env.set("LAMINA_RESUME", start_over ? "0" : "1");
         env.set("SUBSAMPLES", "");
         env.set("THREADS", "");
         env.set("FACE_GRADIENT", "");
-        env.set("DTFE_FACE_GRADIENT", "");
+        env.set("LAMINA_FACE_GRADIENT", "");
         if (m.gpu && *m.gpu) argv.push_back("-m");
         if (m.deposit == "exact") argv.push_back("-e");
         argv.insert(argv.end(), snaps.begin(), snaps.end());
@@ -1520,7 +1521,7 @@ std::pair<std::vector<std::string>, Env> RunSpec::command() const {
     env.set("PS_CAUSTICS", caustics ? "1" : "0");
     env.set("PS_CAUSTIC_CUSPS", caustic_cusps ? "1" : "0");
     env.set("FACE_GRADIENT", face_gradient_env(*this));
-    env.set("DTFE_FACE_GRADIENT", "");
+    env.set("LAMINA_FACE_GRADIENT", "");
     env.set("OUTPUT_PREFIX", output_prefix);
     env.update(ps_run_env(*this));
     env.update(ps_exact_env(m.deposit == "exact"));
@@ -1661,10 +1662,10 @@ std::pair<std::vector<std::string>, Env> RunSpec::stack_command(int64_t snap) co
     const QualityMode m = mode();
     const bool exact = stack_method == "exact";
     Env env;
-    env.set("DTFE_DATA_ROOT", data_root);
+    env.set("LAMINA_DATA_ROOT", data_root);
     env.update(gpu_pin_env(exact ? m.gpu : std::nullopt));
     const double budget = job_memory_budget(*this);
-    if (budget > 0) env.set("DTFE_MEM_BUDGET_GB", g_text(budget));
+    if (budget > 0) env.set("LAMINA_MEM_BUDGET_GB", g_text(budget));
     std::vector<std::string> argv = {places().repo + "/lamina", "stack", "--sim", sim, "--snap", std::to_string(snap),
                                      "--method", stack_method, "--grid", std::to_string(grid), "--fields"};
     for (const auto& f : stack_fields_of(snap)) argv.push_back(f);

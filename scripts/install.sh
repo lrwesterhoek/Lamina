@@ -14,15 +14,13 @@
 #                             this script WITHOUT --docker.
 #   ./install.sh --jobs N     parallel build jobs (default: all cores)
 #   ./install.sh --no-python  skip step 4 (the editable 'pip install -e python' of dtfelib)
-#   ./install.sh --no-gui     skip step 5 (the GUI's PySide6 environment; e.g. on a cluster)
-#   ./install.sh --no-app     set up the GUI, but no "Lamina" app / Desktop shortcut
+#   ./install.sh --no-gui     skip step 5 (the Qt app lamina-app; e.g. on a cluster)
+#   ./install.sh --no-app     build the app, but no "Lamina" app / Desktop shortcut
 #   ./install.sh --double     ALSO build the double-precision pair (DTFE-double / PS-DTFE-double, DOUBLE=1,
 #                             same GPU backend): every position and field in double
 #
-# The GUI (scripts/gui.sh) gets its own virtual environment, ~/.venvs/dtfe-gui (DTFE_GUI_VENV
-# overrides), made with --system-site-packages so it sees this Python's numpy/h5py, holding
-# PySide6. Already set up -> left alone. It never fails the install: the binaries come first.
-# Then scripts/install_gui_app.sh makes it launchable like any application: "Lamina.app" in
+# The app (scripts/gui.sh) is ./lamina-app, built against Qt 6 (step 1 installs it). It never fails the
+# install: the binaries come first. Then scripts/install_gui_app.sh makes it launchable like any application: "Lamina.app" in
 # /Applications + a Desktop shortcut on macOS (give it Full Disk Access once: the repository and
 # the data are on protected locations), a .desktop entry on Linux.
 #
@@ -211,43 +209,24 @@ else
     info "step 4/6: skipped (--no-python)"
 fi
 
-# ---------------------------------------------------------------- 5/6 the GUI
-GUI_STATE="not installed (--no-gui)"
+# ---------------------------------------------------------------- 5/6 the app
+GUI_STATE="not built (--no-gui)"
 if [ "$DO_GUI" -eq 1 ]; then
-    PY="${PYTHON:-python3}"
-    GUI_VENV="${DTFE_GUI_VENV:-$HOME/.venvs/dtfe-gui}"
-    GUI_PY="$GUI_VENV/bin/python"
-    info "step 5/6: the GUI -> PySide6 in ${GUI_VENV}  (skip with --no-gui)"
-    GUI_STATE="NOT installed (see the warnings of step 5)"
-    if [ -x "$GUI_PY" ] && "$GUI_PY" -c "import PySide6" >/dev/null 2>&1; then
-        good "PySide6 $("$GUI_PY" -c 'import PySide6; print(PySide6.__version__)') already there; left as is"
-        GUI_STATE="ready"
-    elif ! command -v "$PY" >/dev/null 2>&1; then
-        warn "no '$PY' found; GUI skipped"
-    elif ! "$PY" -m venv --system-site-packages "$GUI_VENV"; then
-        warn "could not create $GUI_VENV (Debian/Ubuntu: sudo apt-get install python3-venv); GUI skipped"
-    elif ! "$GUI_PY" -m pip install --quiet --upgrade pip || ! "$GUI_PY" -m pip install --quiet "PySide6>=6.5"; then
-        warn "pip could not install PySide6 into $GUI_VENV (network?); retry: $GUI_PY -m pip install PySide6"
+    info "step 5/6: the app -> ./lamina-app (Qt 6; skip with --no-gui)"
+    GUI_STATE="NOT built (see the warnings of step 5)"
+    if ! make lamina-app -j"$JOBS"; then
+        warn "could not build lamina-app: it needs Qt 6 (brew install qt / apt-get install qt6-base-dev"
+        warn "qt6-base-private-dev qt6-shadertools-dev for the 3D view on the GPU); the binaries are built"
+    elif ! QT_QPA_PLATFORM=offscreen ./lamina-app --help >/dev/null 2>&1; then
+        warn "lamina-app is built but Qt's libraries do not load. On Debian/Ubuntu:"
+        warn "    sudo apt-get install libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3 libxcb-cursor0"
+        GUI_STATE="built, but Qt does not load"
     else
-        good "PySide6 $("$GUI_PY" -c 'import PySide6; print(PySide6.__version__)') installed"
         GUI_STATE="ready"
+        good "app ready: scripts/gui.sh"
     fi
-    if [ "$GUI_STATE" = "ready" ]; then
-        # the GUI imports dtfelib (numpy, h5py) and loads Qt's libraries: check both now, headless
-        if ! "$GUI_PY" -c "import numpy, h5py" >/dev/null 2>&1; then
-            warn "the GUI needs numpy and h5py in '$PY' (its venv sees that Python's packages):"
-            warn "    $PY -m pip install numpy h5py     (or: brew install numpy / apt-get install python3-h5py)"
-            GUI_STATE="installed, but numpy/h5py are missing"
-        elif ! QT_QPA_PLATFORM=offscreen "$GUI_PY" -c "import sys; sys.path.insert(0, 'python/gui'); import app" \
-                >/dev/null 2>&1; then
-            warn "PySide6 is installed but Qt's libraries do not load. On Debian/Ubuntu:"
-            warn "    sudo apt-get install libegl1 libgl1 libxkbcommon0 libfontconfig1 libdbus-1-3 libxcb-cursor0"
-            GUI_STATE="installed, but Qt does not load"
-        fi
-    fi
-    [ "$GUI_STATE" = "ready" ] && good "GUI ready: scripts/gui.sh"
     if [ "$GUI_STATE" = "ready" ] && [ "$DO_APP" -eq 1 ]; then
-        if DTFE_GUI_PYTHON="$GUI_PY" bash scripts/install_gui_app.sh; then
+        if bash scripts/install_gui_app.sh; then
             GUI_STATE="ready (Lamina: Applications + Desktop)"
         else
             warn "could not make the Lamina app (see above); scripts/gui.sh still works"
@@ -258,18 +237,18 @@ else
 fi
 
 # ---------------------------------------------------------------- 6/6 report + verify hints
-good "step 6/6: done -- ./DTFE, ./PS-DTFE${EXTRA_NAMES} and ./lamina rebuilt (${BACKEND}); GUI: ${GUI_STATE}"
+good "step 6/6: done -- ./DTFE, ./PS-DTFE${EXTRA_NAMES} and ./lamina rebuilt (${BACKEND}); app: ${GUI_STATE}"
 if [ -n "$GPU_ARG" ]; then
     info "build mode stamped in o/.build_mode and o_ps/.build_mode ($GPU_ARG);"
     info "incremental rebuilds must keep it: make PS-DTFE \$(cat o_ps/.build_mode)"
 fi
 if [ -n "$PREC_ARG" ]; then
     info "double-precision pair: ./DTFE-double and ./PS-DTFE-double (objects in o_d/ and o_ps_d/);"
-    info "the run scripts pick it with DTFE_PRECISION=double, the launcher with its precision setting"
+    info "the run scripts pick it with LAMINA_PRECISION=double, the launcher with its precision setting"
 fi
 info "verify with the fast checks:"
 info "    tests/ps_smoke_test.sh --no-build"
 info "    tests/ps_point_eval_check.sh --no-build"
 [ -n "$GPU_ARG" ] && info "    tests/dtfe_metal_check.sh   (CPU vs GPU parity)"
-case "$GUI_STATE" in ready*) info "    ${GUI_PY} tests/py_gui_app_test.py   (the GUI, end to end)" ;; esac
+case "$GUI_STATE" in ready*) info "    python3 tests/py_lamina_tabs_test.py   (the app's job tabs against the launcher's reference)" ;; esac
 exit 0

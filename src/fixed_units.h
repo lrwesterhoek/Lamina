@@ -16,7 +16,7 @@
 // plus an exact sparse carry list, value = w[i] + 2^64 carry_i in any add order (fxAddOwned, fxAddShared, fxCarryFinish).
 // fxToReal rounds the 128-bit integer once, then scales exactly (a double then a float conversion would round twice).
 
-// DTFE_TEST_RUN_UNIT_SHIFT=n makes every unit 2^n finer but the vertex star sums'; the checkpoint key names it.
+// LAMINA_TEST_RUN_UNIT_SHIFT=n makes every unit 2^n finer but the vertex star sums'; the checkpoint key names it.
 #ifndef DTFE_FIXED_UNITS_H
 #define DTFE_FIXED_UNITS_H
 
@@ -36,7 +36,7 @@
 #include "message.h"
 inline int runUnitShift()
 {
-    static int const n = [] { long const v = Env::integer( "DTFE_TEST_RUN_UNIT_SHIFT", 0 );
+    static int const n = [] { long const v = Env::integer( "LAMINA_TEST_RUN_UNIT_SHIFT", 0 );
                               return v >= -200 and v <= 200 ? int( v ) : 0; }();
     return n;
 }
@@ -74,7 +74,7 @@ struct RunUnits
     double cellVolume = 0., dxMin = 0., faceArea = 0.;   // V_cell, dx_min, A = V_cell / dx_min
     double rhoBar = 0.;            // rho_bar
     RunMoments moments;
-    int    shift = 0;              // DTFE_TEST_RUN_UNIT_SHIFT
+    int    shift = 0;              // LAMINA_TEST_RUN_UNIT_SHIFT
     double S[RU_N] = {};           // the natural per-cell scales
     int    N[RU_N] = {};           // where the unit puts them: S_g in [2^(N_g - 1), 2^N_g) units
     int    K[RU_N] = {};           // the units 2^-K
@@ -209,7 +209,7 @@ struct RunUnits
         }
         std::snprintf( b, sizeof b, "; share caps 2^%d units", capLog2[RU_DENSITY] );
         t += b;
-        if ( shift != 0 ) t += ", DTFE_TEST_RUN_UNIT_SHIFT=" + std::to_string( shift );
+        if ( shift != 0 ) t += ", LAMINA_TEST_RUN_UNIT_SHIFT=" + std::to_string( shift );
         return t;
     }
 };

@@ -15,6 +15,7 @@
 #include "jobs_detail.h"
 #include "proc.h"
 #include "util.h"
+#include "../env_knobs.h"
 
 namespace lamina::jobs {
 
@@ -161,7 +162,7 @@ std::vector<int64_t> data_snapshots(const std::string& sim_path) {
 
 // ------------------------------------------------------------------------------------------------ the Data job
 DataSpec::DataSpec() {
-    const char* r = std::getenv("DTFE_DATA_ROOT");
+    const char* r = ::Env::value("LAMINA_DATA_ROOT");
     data_root = r ? r : "";
 }
 
@@ -229,7 +230,7 @@ std::vector<Step> DataSpec::steps() const {
     for (const auto n : t.snaps) snaps.push_back(std::to_string(n));
     for (const auto n : t.gcs) gcs.push_back(std::to_string(n));
     Env env;
-    env.set("DTFE_DATA_ROOT", data_root);
+    env.set("LAMINA_DATA_ROOT", data_root);
     env.set("PYTHON", analysis_python());
     const std::string dl = places().repo + "/scripts/download_snapshots.sh";
     std::vector<Step> out;

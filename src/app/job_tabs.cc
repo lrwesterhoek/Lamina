@@ -1,5 +1,5 @@
 // The job tabs (job_tabs.h): the left pane, what is on disk, the reactions to a change and the refresh, as
-// python/gui/app.py and app_tabs.py do them.
+// tests/reference/gui/app.py and app_tabs.py do them.
 #include "job_tabs.h"
 
 #include <sys/statvfs.h>

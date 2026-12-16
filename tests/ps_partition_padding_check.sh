@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # PS-DTFE partition/padding independence: a partitioned run deposits the same tetrahedra as one triangulation, whatever the padding.
 #   P1 hidden-stream flags   P2 '.a_den'   P3 '.a_streams'   P4 vertex-mass conservation
-# Usage: tests/ps_partition_padding_check.sh [--no-build]   (DTFE_TEST_PRECISION=double for the double build)
+# Usage: tests/ps_partition_padding_check.sh [--no-build]   (LAMINA_TEST_PRECISION=double for the double build)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -12,12 +12,12 @@ source "${SCRIPT_DIR}/precision.sh"
 N="${N:-32}"; GRID="${GRID:-64}"
 BIN="${PS_BIN}"
 precision_require "${BIN}"
-TMP="${DTFE_TEST_TMP}/ps_padcheck"
+TMP="${LAMINA_TEST_TMP}/ps_padcheck"
 mkdir -p "${TMP}"
 SNAP="${TMP}/input_cw.hdf5"
 
 echo "============================================================"
-echo " PS-DTFE partition/padding independence   N=${N}^3  grid=${GRID}^3  (${DTFE_TEST_PRECISION})"
+echo " PS-DTFE partition/padding independence   N=${N}^3  grid=${GRID}^3  (${LAMINA_TEST_PRECISION})"
 echo "============================================================"
 
 build_target "${1:-}" PS-DTFE o_ps
@@ -45,7 +45,7 @@ run p2       --partition 2 2 2
 run p2pad50  --partition 2 2 2 --padding 50
 run p2lag8   --partition 2 2 2 --ps-lagrangian-padding 8
 
-"${PY}" - "${TMP}" "${GRID}" "${DTFE_TEST_REAL}" <<'PY'
+"${PY}" - "${TMP}" "${GRID}" "${LAMINA_TEST_REAL}" <<'PY'
 import sys
 import numpy as np
 tmp, grid, real = sys.argv[1], int(sys.argv[2]), sys.argv[3]

@@ -1,5 +1,7 @@
-// The app's own small widgets (widgets.h): python/gui/app_widgets.py in Qt C++.
+// The app's own small widgets (widgets.h): tests/reference/gui/app_widgets.py in Qt C++.
 #include "widgets.h"
+
+#include <algorithm>
 
 #include <QAbstractSpinBox>
 #include <QApplication>
@@ -20,6 +22,7 @@
 #include <QRadioButton>
 #include <QResizeEvent>
 #include <QScrollArea>
+#include <QScrollBar>
 #include <QSettings>
 #include <QSpinBox>
 #include <QStyle>
@@ -159,8 +162,27 @@ QLabel* note(const QString& text) {
     return lab;
 }
 
+namespace {
+// A scroll area that never cuts its page at the side: at least as wide as the page's minimum (and its vertical scroll
+// bar), so a splitter or a narrow window cannot clip the rightmost buttons (horizontal scrolling stays off)
+class FitScroll : public QScrollArea {
+public:
+    QSize minimumSizeHint() const override {
+        QSize s = QScrollArea::minimumSizeHint();
+        if (const QWidget* w = widget())
+            s.setWidth(std::max(s.width(), w->minimumSizeHint().width() + verticalScrollBar()->sizeHint().width() +
+                                               2 * frameWidth()));
+        return s;
+    }
+    bool eventFilter(QObject* o, QEvent* e) override {
+        if (o == widget() && e->type() == QEvent::LayoutRequest) updateGeometry();   // the page's minimum changed
+        return QScrollArea::eventFilter(o, e);
+    }
+};
+}  // namespace
+
 QScrollArea* scroll(QWidget* inner) {
-    auto* s = new QScrollArea;
+    auto* s = new FitScroll;
     s->setWidget(inner);
     s->setWidgetResizable(true);
     s->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);

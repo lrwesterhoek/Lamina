@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 #
-# Batch-run standard DTFE over TNG snapshots. Needs DTFE_DATA_ROOT (or -d, one simulation's folder) and the
-# simulation (-s or DTFE_SIM); the shared defaults live in config.sh.
+# Batch-run standard DTFE over TNG snapshots. Needs LAMINA_DATA_ROOT (or -d, one simulation's folder) and the
+# simulation (-s or LAMINA_SIM); the shared defaults live in config.sh.
 #
 # Options: -d DIR (--sim-dir), -s SIM (--sim), -g N (--grid), -n K (--subsamples: k^3 Monte-Carlo points per cell),
-#   -m (--gpu: starts the program with DTFE_GPU=1), -e (--exact, the default) or --sampled, --run-mode MODE (gentle,
+#   -m (--gpu: starts the program with LAMINA_GPU=1), -e (--exact, the default) or --sampled, --run-mode MODE (gentle,
 #   balanced or performance; auto passes nothing), -h (--help), --version; then snapshot numbers (default 99).
 # Defaults: 512^3 cells, padding 15, the exact cell average, the density, the velocity and its divergence and shear,
 #   LAMBDA_TH 0.3. Every knob (environment) is in docs/tng.md's knob table; DRY_RUN=1 prints the commands and runs
 #   nothing, AUTO_TUNE_REPORT=1 prints the auto-tuner's report per snapshot and computes nothing.
 # Outputs: <snapdir>/<OUTPUT_PREFIX>.* (default 'output'; a 'ps_*' prefix is refused) beside <prefix>.runlog. A rerun
 #   moves the earlier run's files it did not write to <prefix>.superseded/; a killed partitioned run resumes from its
-#   checkpoint (DTFE_RESUME=0 starts over); <prefix>.runlog.lock refuses a second driver on the snapshot.
+#   checkpoint (LAMINA_RESUME=0 starts over); <prefix>.runlog.lock refuses a second driver on the snapshot.
 
 set -uo pipefail   # no -e: a batch goes on after a failed snapshot (config.sh, 'Strictness')
 
@@ -38,14 +38,14 @@ PADDING="${CALLER_PADDING:-15}"
 # ---- Script-specific configuration ----------------------------------------
 PARTITION="${PARTITION:-}"       # EMPTY (default) = the binary AUTO-TUNES the split; set to override, e.g. PARTITION="2 2 2"
 MAX_CONCURRENT="${MAX_CONCURRENT:-}"  # cap on concurrent triangulations to bound peak RAM (0 = all cores); EMPTY = auto-tuned
-# DTFE_GPU and DTFE_RUN_MODE reach the binary in its environment as the caller set them (-m sets DTFE_GPU=1,
-# --run-mode wins over DTFE_RUN_MODE); same knobs as run_ps_dtfe.sh's.
-_caller_exact="${DTFE_EXACT_AVERAGE:-}"   # (the caller's own value: unset, a SUBSAMPLES count selects the sampled mean)
-DTFE_EXACT_AVERAGE="${DTFE_EXACT_AVERAGE:-1}"  # 1 (default) = exact cell averages (--exact); 0 = the Monte-Carlo
+# LAMINA_GPU and LAMINA_RUN_MODE reach the binary in its environment as the caller set them (-m sets LAMINA_GPU=1,
+# --run-mode wins over LAMINA_RUN_MODE); same knobs as run_ps_dtfe.sh's.
+_caller_exact="${LAMINA_EXACT_AVERAGE:-}"   # (the caller's own value: unset, a SUBSAMPLES count selects the sampled mean)
+LAMINA_EXACT_AVERAGE="${LAMINA_EXACT_AVERAGE:-1}"  # 1 (default) = exact cell averages (--exact); 0 = the Monte-Carlo
                                  # sample mean (--sampled). Unset, a SUBSAMPLES count makes it 0 (config.sh
                                  # average_resolve, the binary's rule); the driver passes --exact or --sampled every run
 SUBSAMPLES="${SUBSAMPLES:-}"     # k = --subsamples k: k points per axis, k^3 per cell, for the Monte-Carlo mean;
-                                 # EMPTY (default) = the binary's own count. Set while DTFE_EXACT_AVERAGE is unset, it
+                                 # EMPTY (default) = the binary's own count. Set while LAMINA_EXACT_AVERAGE is unset, it
                                  # selects the Monte-Carlo mean; beside an exact one it is ignored; -n k sets it
 THREADS="${THREADS:-}"           # cap OpenMP threads globally (OMP_NUM_THREADS); empty = all cores (as run_ps_dtfe.sh)
 FACE_GRADIENT="${FACE_GRADIENT:-}"   # the velocity gradient's route. EMPTY (default) = the binary's own: the exact face
@@ -56,24 +56,24 @@ DRY_RUN="${DRY_RUN:-0}"          # 1 = print the commands and paths, run nothing
 AUTO_TUNE_REPORT="${AUTO_TUNE_REPORT:-0}"  # 1 = only ASK the binary's auto-tuner what this run would need
                                  # (--auto-tune-report): one AUTO-TUNE-REPORT line per snapshot after reading the
                                  # input; nothing is computed or written. The launcher's memory check uses it.
-DTFE_PRECISION="${DTFE_PRECISION:-single}"  # double = the double-precision binary ./DTFE-double ('make DTFE DOUBLE=1')
+LAMINA_PRECISION="${LAMINA_PRECISION:-single}"  # double = the double-precision binary ./DTFE-double ('make DTFE DOUBLE=1')
 SCRATCH_DIR="${SCRATCH_DIR:-}"   # out-of-core mode (--scratch-dir): the full-resolution grids as mmap'ed files in this
                                  # LOCAL directory instead of RAM (bit-identical results; iCloud paths are refused)
 SAMPLE_POINTS="${SAMPLE_POINTS:-}"  # a --sample-points file: the standard DTFE interpolant at those points too ('.pts_*').
                                  # With a partition split each partition answers the points inside the tetrahedra it
                                  # owns (one triangulation per partition, no thread sub-boxes); a killed run resumes
-                                 # (DTFE_RESUME) with its finished partitions' points kept
+                                 # (LAMINA_RESUME) with its finished partitions' points kept
 PTS_VEL_GRAD="${PTS_VEL_GRAD:-0}"   # 1 = with SAMPLE_POINTS, also the velocity gradient at each point
 TESSELLATION_CACHE="${TESSELLATION_CACHE:-}"  # a LOCAL folder: reuse the Delaunay tessellation of an identical earlier run
                                  # (--tessellation-cache; created if missing), the same knob as run_ps_dtfe.sh
 LAMBDA_TH="${LAMBDA_TH:-0.3}"    # eigenvalue threshold of the T-web / V-web classes (--lambda-th); passed on every run
-DTFE_RESUME="${DTFE_RESUME:-1}"  # 1 (default) = resume a killed partitioned run when the snapshot's checkpoint exists
+LAMINA_RESUME="${LAMINA_RESUME:-1}"  # 1 (default) = resume a killed partitioned run when the snapshot's checkpoint exists
                                  # (config.sh ps_checkpoint_dir): --resume is passed, only missing partitions are
-                                 # computed. The binary refuses when the settings changed; DTFE_RESUME=0 starts over
+                                 # computed. The binary refuses when the settings changed; LAMINA_RESUME=0 starts over
 
 DATA_DIR=""                # default: sim_dir $SIMULATION (config.sh); override with -d
 OUTPUT_PREFIX="${OUTPUT_PREFIX:-output}"   # -> <snapdir>/<prefix>.* (default 'output'); another prefix keeps a variant
-                                 # beside the default set, e.g. OUTPUT_PREFIX=output_mc with DTFE_EXACT_AVERAGE=0.
+                                 # beside the default set, e.g. OUTPUT_PREFIX=output_mc with LAMINA_EXACT_AVERAGE=0.
                                  # 'ps_*' is refused below (PS-DTFE's naming)
 
 # the grids to write; env-overridable as in run_ps_dtfe.sh, e.g. FIELDS="density_a velocity_a" for a lighter run
@@ -97,7 +97,7 @@ SCALAR_DATASET="${SCALAR_DATASET:-}"   # a per-particle dataset of the input to 
 VOIDS="${VOIDS:-1}"              # 1 (default) = after a run that wrote the density, its void catalogue beside the
                                  # grids ('./lamina voids', when built: <prefix>.voids.h5, config.sh void_catalogue)
 
-knob_bool DTFE_EXACT_AVERAGE FACE_GRADIENT DRY_RUN AUTO_TUNE_REPORT PTS_VEL_GRAD DTFE_RESUME VOIDS   # 1 or 0 (config.sh)
+knob_bool LAMINA_EXACT_AVERAGE FACE_GRADIENT DRY_RUN AUTO_TUNE_REPORT PTS_VEL_GRAD LAMINA_RESUME VOIDS   # 1 or 0 (config.sh)
 usage() { echo "Usage: $0 [-d DATA_DIR] [-s SIMULATION] [-g GRID_SIZE] [-n SUBSAMPLES] [-m] [-e | --sampled] [--run-mode MODE] [snapshot ...]"; }
 
 driver_help_version "${BASH_SOURCE[0]}" "${1:-}"   # -h / --help print the header and run nothing; --version the revision
@@ -117,7 +117,7 @@ own_option() {   # <letter>: this driver's own options; -d, -s, -h and the data 
     case "$1" in
         g) GRID_SIZE="${OPTARG}" ;;
         n) SUBSAMPLES="${OPTARG}" ;;
-        m) _gpu_flag=1; export DTFE_GPU=1 ;;   # the binary reads it (config.sh device_given names it)
+        m) _gpu_flag=1; export LAMINA_GPU=1 ;;   # the binary reads it (config.sh device_given names it)
         e|S) average_option "$1" ;;      # -e / --exact, --sampled (config.sh: S only carries the long form)
         R) run_mode_option "${OPTARG}" ;;   # --run-mode MODE (config.sh: R only carries the long form)
     esac
@@ -125,7 +125,7 @@ own_option() {   # <letter>: this driver's own options; -d, -s, -h and the data 
 run_mode_args=()                 # --run-mode MODE as given (config.sh run_mode_option); empty: the binary decides
 driver_options "g:n:meSR:" own_option "$@"   # then the data root (unless -d) and the simulation are required
 shift $((OPTIND - 1))
-average_resolve "cell average"   # DTFE_EXACT_AVERAGE 1 or 0: the options, the knob, a SUBSAMPLES count, the default
+average_resolve "cell average"   # LAMINA_EXACT_AVERAGE 1 or 0: the options, the knob, a SUBSAMPLES count, the default
 
 snapshot_args "$@"              # positional arguments override the default snapshot list (config.sh)
 
@@ -134,7 +134,7 @@ data_root_problem "${DATA_DIR}" || exit 2     # preflight: the data disk unmount
 
 cd "$REPO_ROOT" || exit 1
 
-driver_binary DTFE_BIN DTFE "${DTFE_PRECISION}"      # ./DTFE or ./DTFE-double (config.sh)
+driver_binary DTFE_BIN DTFE "${LAMINA_PRECISION}"      # ./DTFE or ./DTFE-double (config.sh)
 time_wrap_resolve                                     # TIME_WRAP: the optional peak-memory wrapper
 [ -n "${THREADS}" ] && export OMP_NUM_THREADS="${THREADS}"
 keep_awake "${DRY_RUN}"
@@ -146,7 +146,7 @@ echo "Starting DTFE processing..."
 echo "Data directory: ${DATA_DIR}"
 echo "Grid size: ${GRID_SIZE}   Fields: ${FIELDS}   Output prefix: ${OUTPUT_PREFIX}"
 [ -n "${SCALAR_DATASET}" ] && echo "Particle value gridded as the scalar: ${SCALAR_DATASET} (--scalar-dataset)"
-if [ "${DTFE_EXACT_AVERAGE}" = "1" ]; then
+if [ "${LAMINA_EXACT_AVERAGE}" = "1" ]; then
     echo "Cell averages: exact (--exact; ${average_src})"
 else
     echo "Cell averages: sampled, Monte-Carlo sample means (--sampled${SUBSAMPLES:+ --subsamples ${SUBSAMPLES}}; ${average_src})"
@@ -167,7 +167,7 @@ for i in "${SNAPSHOTS[@]}"; do
 
     # the cell average, named both ways (the run log then says which ran); the count only for the sampled one
     exact_args=(--exact)
-    if [ "${DTFE_EXACT_AVERAGE}" != "1" ]; then
+    if [ "${LAMINA_EXACT_AVERAGE}" != "1" ]; then
         exact_args=(--sampled)
         [ -n "${SUBSAMPLES}" ] && exact_args+=(--subsamples "${SUBSAMPLES}")   # (SUBSAMPLES, see the top: only when set)
     fi
@@ -178,7 +178,7 @@ for i in "${SNAPSHOTS[@]}"; do
     part_args=()
     [ -n "${PARTITION}" ] && part_args+=(--partition ${PARTITION})
     [ -n "${MAX_CONCURRENT}" ] && part_args+=(--max-concurrent "${MAX_CONCURRENT}")
-    # the run mode only when --run-mode named one (DTFE_RUN_MODE, see the top, reaches the binary otherwise)
+    # the run mode only when --run-mode named one (LAMINA_RUN_MODE, see the top, reaches the binary otherwise)
     part_args+=(${run_mode_args[@]+"${run_mode_args[@]}"})
     scratch_args=()
     [ -n "${SCRATCH_DIR}" ] && scratch_args=(--scratch-dir "${SCRATCH_DIR}")
@@ -191,7 +191,7 @@ for i in "${SNAPSHOTS[@]}"; do
         tess_args=(--tessellation-cache "${TESSELLATION_CACHE}")
     fi
     # a killed partitioned run left its checkpoint: resume it (config.sh), as run_ps_dtfe.sh does
-    resume_args_for "${output_root}" DTFE_RESUME "${DTFE_RESUME}"
+    resume_args_for "${output_root}" LAMINA_RESUME "${LAMINA_RESUME}"
 
     # the tee pipe hides the terminal from the binary's isatty() check: force colours through it when
     # this script itself runs on a terminal (the runlog is de-ANSI'd below), as run_ps_dtfe.sh does
@@ -235,7 +235,7 @@ for i in "${SNAPSHOTS[@]}"; do
         continue
     fi
     # room for the grids, then the snapshot's single-instance lock (config.sh; as run_ps_dtfe.sh)
-    if ! snapshot_preflight "${input_dir}" "${run_log}" "${DTFE_PRECISION}"; then
+    if ! snapshot_preflight "${input_dir}" "${run_log}" "${LAMINA_PRECISION}"; then
         n_failed=$((n_failed + 1)); echo ""; continue
     fi
     # what an earlier run with this prefix left, recorded before this one starts: what it does not rewrite is

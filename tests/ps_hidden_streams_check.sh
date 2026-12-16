@@ -8,12 +8,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 
 N="${N:-27}"; GRID="${GRID:-48}"; BOX="${BOX:-100.0}"; K="${K:-4}"
 BIN="${PS_BIN}"
 precision_require "${BIN}"
-TMP="${DTFE_TEST_TMP}"
+TMP="${LAMINA_TEST_TMP}"
 # input/point file names must NOT share a prefix with the output roots (rm -f "<root>".*)
 SNAP_PAN="${TMP}/pux_input_pancake.hdf5"
 SNAP_CRW="${TMP}/pux_input_crossed.hdf5"
@@ -77,7 +77,7 @@ echo ">> checking ..."
 "${PY}" - "${TMP}" "${GRID}" "${K}" "${GPU}" <<'PY'
 import sys
 import numpy as np
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 tmp, grid, k, gpu = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4] == "1"
 ncell = grid ** 3
 fails = []
@@ -132,7 +132,7 @@ for geo, title in (("pan", "pancake"), ("crw", "crossed waves")):
             check(f"Z serial == --partition 2 2 2 on {ext} (to float rounding)", d < 1e-5, f"max |diff| = {d:.1e}")
         else:
             check(f"Z serial == --partition 2 2 2 on {ext}", np.array_equal(a, b))
-        if gpu and _os.environ.get("DTFE_TEST_PRECISION") == "double" and ext in (".streams", ".a_streams"):
+        if gpu and _os.environ.get("LAMINA_TEST_PRECISION") == "double" and ext in (".streams", ".a_streams"):
             # double build: the GPU gets float copies of the double tetrahedra (ps_double_check D5), so a sample
             # on a face may count differently; both flag grids stay exact
             g = load(f"{base}_gpu", ext)

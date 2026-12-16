@@ -17,7 +17,7 @@
 // ROOM: a write needs the grids' bytes + 1 GB free (twice that + 2 GB, counting the old file as free), else it is skipped
 // with one warning; it is also skipped while the previous write took over 5% of the time since it. Standard DTFE uses the
 // same code: each partition assigns its own sub-grid, so the grids plus the merged list are the whole state.
-// Test hooks: DTFE_TEST_EXIT_AFTER_PARTITIONS=K (SIGKILL after the K-th merge), DTFE_TEST_CHECKPOINT_FREE_BYTES.
+// Test hooks: LAMINA_TEST_EXIT_AFTER_PARTITIONS=K (SIGKILL after the K-th merge), LAMINA_TEST_CHECKPOINT_FREE_BYTES.
 #ifndef PARTITION_CHECKPOINT_H
 #define PARTITION_CHECKPOINT_H
 // both binaries' partition loops; the library compiles it too
@@ -70,13 +70,13 @@ namespace PartitionCheckpoint
 #ifdef PHASE_SPACE
 static char const *const MAGIC = "DTFE-PS-CHECKPOINT 1";
 static char const *const NAME  = "PS-DTFE";
-static char const *const OFF_ENV = "DTFE_CHECKPOINT";
-static char const *const START_OVER = "run_ps_dtfe.sh: DTFE_RESUME=0";
+static char const *const OFF_ENV = "LAMINA_CHECKPOINT";
+static char const *const START_OVER = "run_ps_dtfe.sh: LAMINA_RESUME=0";
 #else
 static char const *const MAGIC = "DTFE-CHECKPOINT 1";
 static char const *const NAME  = "DTFE";
-static char const *const OFF_ENV = "DTFE_CHECKPOINT";
-static char const *const START_OVER = "run_dtfe.sh: DTFE_RESUME=0";
+static char const *const OFF_ENV = "LAMINA_CHECKPOINT";
+static char const *const START_OVER = "run_dtfe.sh: LAMINA_RESUME=0";
 #endif
 
 // every accumulator vector of a Quantities, by a stable name (the file's field list): the field list itself,
@@ -167,7 +167,7 @@ inline std::string settingsKey(User_options const &u)
     // the BINARY too: a resume after a rebuild would combine partitions deposited by the old code with the
     // new code's, while the run log's 'Build:' line names only the new code as the code that made the outputs.
     // The link time as well: every uncommitted rebuild has the same '<hash>-dirty' revision. Over-refusal is the
-    // design; the refusal names DTFE_RESUME=0.
+    // design; the refusal names LAMINA_RESUME=0.
     k << "binary=" << dtfeBuildRevision() << " (built " << dtfeBuildTime() << ")\n";
     k << "output=" << absoluteOutput( u.outputFilename ) << '\n';
     k << commandKeyLines( u.commandTokens );
@@ -183,11 +183,11 @@ inline std::string settingsKey(User_options const &u)
     if ( not u.psSamplePointsFile.empty() )
         k << cacheFileLine( "sample-points", u.psSamplePointsFile ) << '\n';
 #ifndef PHASE_SPACE
-    // the run-wide fixed-point units' rule (fixed_units.h runUnitsKeyLine): DTFE_TEST_RUN_UNIT_SHIFT changes the
+    // the run-wide fixed-point units' rule (fixed_units.h runUnitsKeyLine): LAMINA_TEST_RUN_UNIT_SHIFT changes the
     // units without changing the command line. Standard DTFE only: PS-DTFE's passes take units of their own.
     k << runUnitsKeyLine() << '\n';
 #endif
-    // the resolved '_a' average and gradient route: an environment pin (DTFE_EXACT_AVERAGE, DTFE_FACE_GRADIENT) or a
+    // the resolved '_a' average and gradient route: an environment pin (LAMINA_EXACT_AVERAGE, LAMINA_FACE_GRADIENT) or a
     // default changes them without changing the command line. Always written.
 #ifdef PHASE_SPACE
     k << "average=" << ( u.psExactDeposit ? "exact" : "sampled" ) << '\n';
@@ -195,7 +195,7 @@ inline std::string settingsKey(User_options const &u)
     k << "average=" << ( u.exactAverage ? "exact" : "sampled" ) << '\n';
 #endif
     k << "gradient=" << ( u.faceGradient ? "face" : "per-tet" ) << '\n';
-    // the resolved device (User_options::checkGpuOptions): DTFE_GPU or the program's pick changes it without changing
+    // the resolved device (User_options::checkGpuOptions): LAMINA_GPU or the program's pick changes it without changing
     // the command line. Always written, as the two lines above
 #ifdef PHASE_SPACE
     k << "device=" << ( u.psUseMetal ? "gpu" : "cpu" ) << '\n';
@@ -366,7 +366,7 @@ struct Checkpointer
     double lastWriteSec = 0.;         // how long the last write took (the throttle)
     bool wroteOnce = false, warned = false;
     int mergesHere = 0;               // partitions merged by THIS process (the test hook counts these)
-    int exitAfter = -1;               // DTFE_TEST_EXIT_AFTER_PARTITIONS
+    int exitAfter = -1;               // LAMINA_TEST_EXIT_AFTER_PARTITIONS
     int written = 0;                  // checkpoints written by this process (reported at the end)
     double writeSecTotal = 0.;
     // '--sample-points': the merged partitions' records go beside the grids ('points.<i>')
@@ -453,7 +453,7 @@ inline bool write(Quantities &u, Quantities &a, std::string &why)
     if ( ::statvfs( ( dirExists ? c.dir : outputStageDirOf( c.dir ) ).c_str(), &vs ) == 0 )
     {
         double freeBytes = double( vs.f_bavail ) * double( vs.f_frsize );
-        freeBytes = Env::real( "DTFE_TEST_CHECKPOINT_FREE_BYTES", freeBytes );   // test hook
+        freeBytes = Env::real( "LAMINA_TEST_CHECKPOINT_FREE_BYTES", freeBytes );   // test hook
         // the old checkpoint's bytes come back once the new one is renamed over it
         struct stat old;
         double const oldBytes = ::stat( ( c.dir + "/checkpoint" ).c_str(), &old ) == 0 ? double( old.st_size ) : 0.;
@@ -602,7 +602,7 @@ inline int beginLoop(User_options const &options, int const totalPartitions, Qua
     checkpoint.merged.assign( size_t(totalPartitions), 0 );
     checkpoint.points = pointsKept;
     checkpoint.pointsSaved.assign( size_t(totalPartitions), 0 );
-    checkpoint.exitAfter = int( Env::integer( "DTFE_TEST_EXIT_AFTER_PARTITIONS", checkpoint.exitAfter ) );
+    checkpoint.exitAfter = int( Env::integer( "LAMINA_TEST_EXIT_AFTER_PARTITIONS", checkpoint.exitAfter ) );
     struct stat st;
     bool const exists = ::stat( ( dir + "/checkpoint" ).c_str(), &st ) == 0;
     int nDone = 0;

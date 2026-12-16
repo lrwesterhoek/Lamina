@@ -1,5 +1,5 @@
 """The Explore map's voids in C++ (src/analysis/explore_voids.cc, `lamina explore voids`) against the launcher's
-python/gui/grids.py and explore_voids.py, which it replaces: for a real 'lamina voids --json' catalogue of a made-up
+tests/reference/gui/grids.py and explore_voids.py, which it replaces: for a real 'lamina voids --json' catalogue of a made-up
 grid and for made-up catalogues (rows without an ellipsoid, no eigenvalues, a non-periodic region, no 'deep', needles,
 extrema), the ellipsoids drawn at half the depth, the ellipsoid sample, every slice's outlines (spheres, ellipsoid
 sections, dashed radii, centre marks; image pixels and a saved figure's Mpc frame) within a Sizes range, picks, the
@@ -14,7 +14,7 @@ import numpy as np
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_explore_voids_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_explore_voids_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 
 import grids as G  # noqa: E402

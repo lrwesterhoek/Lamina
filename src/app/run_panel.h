@@ -1,7 +1,7 @@
 // The run panel beside the job tabs: Checks, Run / Add to queue / Check memory / Stop with the run's state, the
 // progress row (snapshot count, bar, ETA, clock), the failure banner and the result tabs (Log, then the others the
 // window adds: Runs, Running now). It runs a job's steps one after the other as QProcesses; what their output means
-// (lamina::jobrun::Run) is shared with 'lamina job progress'. The Qt port of python/gui/app_run.py's RunMixin.
+// (lamina::jobrun::Run) is shared with 'lamina job progress'. The Qt port of tests/reference/gui/app_run.py's RunMixin.
 #pragma once
 #include <functional>
 #include <memory>

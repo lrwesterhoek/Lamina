@@ -23,11 +23,11 @@ import numpy as np
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_phivoids_", paths=("python", "python/plot", "tests"), mpl_agg=True))
-os.environ.setdefault("DTFE_SIM", "TNG50-4-Dark")
-os.environ.pop("DTFE_VOID_GATE", None)
+os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
+os.environ.pop("LAMINA_VOID_GATE", None)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 os.environ["LAMINA_CACHE_DIR"] = str(TMP / "cache")
-os.environ["DTFE_CACHE_DIR"] = str(TMP / "pycache")      # the Python products' caches: never the real cache folder
+os.environ["LAMINA_ANALYSIS_CACHE"] = str(TMP / "pycache")      # the Python products' caches: never the real cache folder
 N, SIGMA, FOOTPRINT, BOX, Z = 64, 3.0, 5, 64.0, 0.5
 SNAP = TMP / "SIM" / "snapdir_050"
 DRAWS, RMAX, SHELLS, MATCH = 300, 12.0, 16, 6.0

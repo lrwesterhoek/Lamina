@@ -119,7 +119,7 @@ def fate_table(sim, snaps, args, work, log=print) -> dict:
     if len(paths) < 2:
         raise SystemExit(f"fewer than two snapshots of {sim} with field grids: nothing to link")
     path = Path(work) / "fate.h5"
-    chunk = os.environ.get("DTFE_FATE_CHUNK")
+    chunk = os.environ.get("LAMINA_FATE_CHUNK")
     lamina.run("fate", *paths, *est, "-o", path, "--ref-snap", int(args.ref_snap),
                *(["--exclusive"] if args.exclusive else []), *(["--chunk", int(chunk)] if chunk else []),
                *lamina.catalogue_args(), say=log)

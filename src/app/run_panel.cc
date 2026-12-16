@@ -33,6 +33,7 @@
 #include "../analysis/machine.h"
 #include "../analysis/proc.h"
 #include "../analysis/runlog.h"
+#include "../env_knobs.h"
 
 namespace lamina::app {
 
@@ -514,7 +515,7 @@ void RunPanel::show_banner(const std::vector<runlog::Diagnosis>& ds) {
 }
 
 void RunPanel::notify(const std::string& title, const std::string& text) {
-    if (const char* e = std::getenv("DTFE_GUI_NO_NOTIFY"); e && std::string(e) == "1") return;
+    if (const char* e = ::Env::value("LAMINA_GUI_NO_NOTIFY"); e && std::string(e) == "1") return;
     if (!q_notify_->isChecked()) return;
     const auto cmd = notify_command("Lamina: " + title, text);
     if (cmd.empty()) return;

@@ -75,8 +75,8 @@ def has_grids(sim: str, snap, method: str = "auto", prefix: str | None = None, r
 
 def catalogue_args() -> list:
     """The void catalogue's settings for lamina, as this process has them: the smoothing (config, as --smooth /
-    --smooth-mpc / DTFE_SMOOTH_MPC set it; nothing when it is lamina's own default, 10 cells of a 512^3 grid of the
-    box with its footprint, else --smooth-mpc and --footprint) and the gate (--gate none under DTFE_VOID_GATE=none)."""
+    --smooth-mpc / LAMINA_SMOOTH_MPC set it; nothing when it is lamina's own default, 10 cells of a 512^3 grid of the
+    box with its footprint, else --smooth-mpc and --footprint) and the gate (--gate none under LAMINA_VOID_GATE=none)."""
     from . import config, pipeline
     gate = ["--gate", "none"] if pipeline.void_gate() == "none" else []
     sigma = float(pipeline.smoothing_length_mpc())

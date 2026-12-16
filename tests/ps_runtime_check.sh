@@ -6,11 +6,11 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 precision_require "${PS_BIN}"
 [ -x "${PS_BIN}" ] || { echo "FAIL: ${PS_BIN} is not built"; exit 1; }
 BIN="$(cd "$(dirname "${PS_BIN}")" && pwd)/$(basename "${PS_BIN}")"
-TMP="${DTFE_TEST_TMP}/ps_runtime_check"
+TMP="${LAMINA_TEST_TMP}/ps_runtime_check"
 rm -rf "$TMP"; mkdir -p "$TMP"
 SNAP="$TMP/waves.hdf5"
 "$PY" tests/generate_ps_test_data.py --out "$SNAP" --n 40 --box 100 --amplitude-factor 1.8 \
@@ -37,7 +37,7 @@ check "R1 the 'merge time:' line: ${mtn:-?} of 27 partitions added in ${mta:-?} 
 
 echo ">> R7: the staged ordered merge (the default), partition 0 held back 2 s"
 grep -q "completion-order" <<< "$H"; check "R7 '--ps-merge completion-order' is in the help" $?
-R7=(env OMP_NUM_THREADS=4 DTFE_TEST_DELAY_PARTITION=0:2 "$BIN" "$SNAP")
+R7=(env OMP_NUM_THREADS=4 LAMINA_TEST_DELAY_PARTITION=0:2 "$BIN" "$SNAP")
 P3=(--partition 3 3 3 --max-concurrent 4)
 "${R7[@]}" "$TMP/st" "${C[@]}" "${P3[@]}" > "$TMP/st.log" 2>&1 || { echo "FAIL: st (see $TMP/st.log)"; exit 1; }
 nst="$(sed -n 's/.*ordered merge: \([0-9]*\) partition(s) finished before their turn.*/\1/p' "$TMP/st.log")"
@@ -46,50 +46,50 @@ grep -q "partition merge order  : partition index" "$TMP/st.log" && grep -q "PS-
     && [ "${nst:-0}" -gt 0 ] && [ "${nwt:-1}" = 0 ]
 check "R7 no merge flag: index order, ${nst:-?} partition(s) staged, ${nwt:-?} waited" $?
 same "$TMP/o1" "$TMP/st"; check "R7 ... every output byte-identical to the --ps-merge index-order run (R1)" $?
-DTFE_MERGE_STAGE_GB=0 "${R7[@]}" "$TMP/st0" "${C[@]}" "${P3[@]}" > "$TMP/st0.log" 2>&1 || { echo "FAIL: st0 (see $TMP/st0.log)"; exit 1; }
+LAMINA_MERGE_STAGE_GB=0 "${R7[@]}" "$TMP/st0" "${C[@]}" "${P3[@]}" > "$TMP/st0.log" 2>&1 || { echo "FAIL: st0 (see $TMP/st0.log)"; exit 1; }
 # no room under the stage cap and no spill (with the spill on, such a partition goes to disk; below)
-DTFE_MERGE_SPILL=0 DTFE_MERGE_STAGE_GB=0.000001 "${R7[@]}" "$TMP/stf" "${C[@]}" "${P3[@]}" > "$TMP/stf.log" 2>&1 || { echo "FAIL: stf (see $TMP/stf.log)"; exit 1; }
+LAMINA_MERGE_SPILL=0 LAMINA_MERGE_STAGE_GB=0.000001 "${R7[@]}" "$TMP/stf" "${C[@]}" "${P3[@]}" > "$TMP/stf.log" 2>&1 || { echo "FAIL: stf (see $TMP/stf.log)"; exit 1; }
 # no free memory: the plan given in full is predicted, so the memory gate runs one partition at a time
-DTFE_MERGE_SPILL=0 DTFE_FREE_GB=0.001 "${R7[@]}" "$TMP/stg" "${C[@]}" "${P3[@]}" > "$TMP/stg.log" 2>&1 || { echo "FAIL: stg (see $TMP/stg.log)"; exit 1; }
+LAMINA_MERGE_SPILL=0 LAMINA_FREE_GB=0.001 "${R7[@]}" "$TMP/stg" "${C[@]}" "${P3[@]}" > "$TMP/stg.log" 2>&1 || { echo "FAIL: stg (see $TMP/stg.log)"; exit 1; }
 grep -q "ordered merge: 0 partition(s) finished before their turn" "$TMP/st0.log" && ! grep -q " 0 waited for their turn" "$TMP/st0.log" \
     && grep -q "ordered merge: 0 partition(s) finished before their turn" "$TMP/stf.log" && grep -q "(no room to stage)" "$TMP/stf.log" \
     && grep -q "running one partition at a time" "$TMP/stg.log" \
     && same "$TMP/o1" "$TMP/st0" && same "$TMP/o1" "$TMP/stf" && same "$TMP/o1" "$TMP/stg"
-check "R7 DTFE_MERGE_STAGE_GB=0, a stage cap nothing fits under, no free memory (DTFE_MERGE_SPILL=0): wait their turn / one at a time, byte-identical" $?
+check "R7 LAMINA_MERGE_STAGE_GB=0, a stage cap nothing fits under, no free memory (LAMINA_MERGE_SPILL=0): wait their turn / one at a time, byte-identical" $?
 # ... the 'merge time:' line's waits behind the held-back partition 0: parked (st), or holding a thread (st0: nothing parks)
 mwait() { sed -n 's/.*merge time: .*waiting for their turn: \([0-9.]*\) s parked, \([0-9.]*\) s holding a thread.*/\1 \2/p' "$1"; }
 read -r stp _ <<< "$(mwait "$TMP/st.log")"; read -r s0p s0h <<< "$(mwait "$TMP/st0.log")"
 awk -v a="${stp:-0}" -v b="${s0p:--1}" -v h="${s0h:-0}" 'BEGIN { exit !(a > 0 && b == 0 && h > 0) }'
-check "R7 the 'merge time:' line: ${stp:-?} s parked behind partition 0; DTFE_MERGE_STAGE_GB=0: ${s0p:-?} s parked, ${s0h:-?} s holding a thread" $?
+check "R7 the 'merge time:' line: ${stp:-?} s parked behind partition 0; LAMINA_MERGE_STAGE_GB=0: ${s0p:-?} s parked, ${s0h:-?} s holding a thread" $?
 # THE SPILL: the reference is the same split at --max-concurrent 1 on ONE thread (the double build's CPU sums
 # match between thread counts only to rounding)
 OMP_NUM_THREADS=1 "$BIN" "$SNAP" "$TMP/m1" "${C[@]}" --partition 3 3 3 --max-concurrent 1 --no-overlap > "$TMP/m1.log" 2>&1 \
     || { echo "FAIL: m1 (see $TMP/m1.log)"; exit 1; }
 nspill() { sed -n 's/.*ordered merge: .* \([0-9]*\) spilled to disk.*/\1/p' "$1"; }
 SPD="$TMP/spill"; mkdir -p "$SPD"
-# no RAM room to park (DTFE_TEST_PARK_ROOM_GB=0) while free memory admits the partitions: one that finishes before
+# no RAM room to park (LAMINA_TEST_PARK_ROOM_GB=0) while free memory admits the partitions: one that finishes before
 # its turn goes to disk (not 'no free memory': the gate then runs one partition at a time in index order)
-DTFE_FREE_GB=1000 DTFE_TEST_PARK_ROOM_GB=0 "${R7[@]}" "$TMP/sp" "${C[@]}" "${P3[@]}" --scratch-dir "$SPD" > "$TMP/sp.log" 2>&1 || { echo "FAIL: sp (see $TMP/sp.log)"; exit 1; }
+LAMINA_FREE_GB=1000 LAMINA_TEST_PARK_ROOM_GB=0 "${R7[@]}" "$TMP/sp" "${C[@]}" "${P3[@]}" --scratch-dir "$SPD" > "$TMP/sp.log" 2>&1 || { echo "FAIL: sp (see $TMP/sp.log)"; exit 1; }
 nsp="$(nspill "$TMP/sp.log")"
 grep -q "when the memory cannot hold it, spilled to disk in '$SPD'" "$TMP/sp.log" && [ "${nsp:-0}" -gt 0 ] \
     && grep -q " 0 waited for their turn" "$TMP/sp.log" && [ -z "$(ls -A "$SPD")" ] && same "$TMP/m1" "$TMP/sp" && same "$TMP/o1" "$TMP/sp"
 check "R7 no RAM room to park: ${nsp:-?} partition(s) spilled to --scratch-dir (left empty), none waited; byte-identical to --max-concurrent 1 and R1" $?
-DTFE_MERGE_SPILL=1 DTFE_SPILL_MIN_GB=2 "${R7[@]}" "$TMP/sf" "${C[@]}" "${P3[@]}" > "$TMP/sf.log" 2>&1 || { echo "FAIL: sf (see $TMP/sf.log)"; exit 1; }
+LAMINA_MERGE_SPILL=1 LAMINA_SPILL_MIN_GB=2 "${R7[@]}" "$TMP/sf" "${C[@]}" "${P3[@]}" > "$TMP/sf.log" 2>&1 || { echo "FAIL: sf (see $TMP/sf.log)"; exit 1; }
 nsf="$(nspill "$TMP/sf.log")"
 nst2="$(sed -n 's/.*ordered merge: \([0-9]*\) partition(s) finished before their turn.*/\1/p' "$TMP/sf.log")"
 grep -q "every one with sub-grids is spilled to disk" "$TMP/sf.log" && [ "${nsf:-0}" -gt 0 ] && [ "$nsf" = "$nst2" ] \
     && same "$TMP/m1" "$TMP/sf"
-check "R7 DTFE_MERGE_SPILL=1 (the system temp folder): all ${nsf:-?} parked partition(s) spilled, byte-identical to --max-concurrent 1" $?
-DTFE_MERGE_SPILL=1 DTFE_SPILL_MIN_GB=2 DTFE_TEST_EXIT_AFTER_PARTITIONS=10 "${R7[@]}" "$TMP/sk3" "${C[@]}" "${P3[@]}" > "$TMP/sk3.log" 2>&1; rc1=$?
+check "R7 LAMINA_MERGE_SPILL=1 (the system temp folder): all ${nsf:-?} parked partition(s) spilled, byte-identical to --max-concurrent 1" $?
+LAMINA_MERGE_SPILL=1 LAMINA_SPILL_MIN_GB=2 LAMINA_TEST_EXIT_AFTER_PARTITIONS=10 "${R7[@]}" "$TMP/sk3" "${C[@]}" "${P3[@]}" > "$TMP/sk3.log" 2>&1; rc1=$?
 bits="$(merged_bits "$TMP/sk3.runlog.checkpoint" 2>/dev/null)"
-DTFE_MERGE_SPILL=1 DTFE_SPILL_MIN_GB=2 OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/sk3" "${C[@]}" "${P3[@]}" --resume > "$TMP/sk4.log" 2>&1; rc2=$?
+LAMINA_MERGE_SPILL=1 LAMINA_SPILL_MIN_GB=2 OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/sk3" "${C[@]}" "${P3[@]}" --resume > "$TMP/sk4.log" 2>&1; rc2=$?
 [ "$rc1" = 137 ] && [ "$bits" = "111111111100000000000000000" ] && [ "$rc2" = 0 ] && same "$TMP/m1" "$TMP/sk3"
 check "R7 spilling run killed after 10 merges (exit $rc1): partitions 0-9 checkpointed (${bits:-none}), resumed byte-identical (exit $rc2)" $?
 "${R7[@]}" "$TMP/co" "${C[@]}" "${P3[@]}" --ps-merge completion-order > "$TMP/co.log" 2>&1 || { echo "FAIL: co (see $TMP/co.log)"; exit 1; }
 grep -q "partition merge order  : completion order" "$TMP/co.log" && ! grep -q "ordered merge:" "$TMP/co.log" \
     && "$PY" - "$TMP/o1" "$TMP/co" <<'PYEOF'
 import numpy as np, os, sys
-REAL = np.dtype(os.environ.get("DTFE_TEST_REAL", "float32"))
+REAL = np.dtype(os.environ.get("LAMINA_TEST_REAL", "float32"))
 for e in ("den", "a_den", "vel"):
     a, b = (np.fromfile(f"{p}.{e}", dtype=REAL).astype(np.float64) for p in sys.argv[1:3])
     if a.size != b.size or not a.size or np.abs(a - b).max() > 1e-5 * max(np.abs(a).max(), 1e-300): sys.exit(1)
@@ -101,7 +101,7 @@ for v in ordered fixed-point; do   # no mode of '--ps-merge': refused at option 
         "$TMP/badv.log" && [ ! -e "$TMP/badv.den" ]
     check "R7 '--ps-merge $v' (no such mode) refused, naming the value and the two modes, no output (exit $rc)" $?
 done
-DTFE_TEST_EXIT_AFTER_PARTITIONS=10 "${R7[@]}" "$TMP/sk" "${C[@]}" "${P3[@]}" > "$TMP/sk.log" 2>&1; rc1=$?
+LAMINA_TEST_EXIT_AFTER_PARTITIONS=10 "${R7[@]}" "$TMP/sk" "${C[@]}" "${P3[@]}" > "$TMP/sk.log" 2>&1; rc1=$?
 bits="$(merged_bits "$TMP/sk.runlog.checkpoint" 2>/dev/null)"
 OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/sk" "${C[@]}" "${P3[@]}" --resume > "$TMP/sk2.log" 2>&1; rc2=$?
 [ "$rc1" = 137 ] && [ "$bits" = "111111111100000000000000000" ] && [ "$rc2" = 0 ] && same "$TMP/o1" "$TMP/sk"
@@ -110,49 +110,49 @@ mtr="$(mtime "$TMP/sk2.log" | awk '{print $1}')"
 [ "${mtr:-0}" = 17 ] && grep -q "merge time: 27 partition(s) .*; waiting for the merge lock: [0-9.]* s" "$TMP/co.log"
 check "R7 'merge time:' counts the ${mtr:-?} partitions the resumed run merged (17), and gives the completion-order run's lock wait" $?
 # the gate-guarded case: '--partition 3 3 3' with the concurrency left to the tuner (psPartitionBytes > 0)
-GA=(env DTFE_RAM_GB=64 DTFE_FREE_GB=1000 OMP_NUM_THREADS=4 DTFE_TEST_DELAY_PARTITION=0:2 "$BIN" "$SNAP")
+GA=(env LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000 OMP_NUM_THREADS=4 LAMINA_TEST_DELAY_PARTITION=0:2 "$BIN" "$SNAP")
 "${GA[@]}" "$TMP/sg" "${C[@]}" --partition 3 3 3 > "$TMP/sg.log" 2>&1 || { echo "FAIL: sg (see $TMP/sg.log)"; exit 1; }
-DTFE_MERGE_STAGE_GB=0 "${GA[@]}" "$TMP/sg0" "${C[@]}" --partition 3 3 3 > "$TMP/sg0.log" 2>&1 || { echo "FAIL: sg0 (see $TMP/sg0.log)"; exit 1; }
+LAMINA_MERGE_STAGE_GB=0 "${GA[@]}" "$TMP/sg0" "${C[@]}" --partition 3 3 3 > "$TMP/sg0.log" 2>&1 || { echo "FAIL: sg0 (see $TMP/sg0.log)"; exit 1; }
 nsg="$(sed -n 's/.*ordered merge: \([0-9]*\) partition(s) finished before their turn.*/\1/p' "$TMP/sg.log")"
 grep -q "the memory gate admits the next partition" "$TMP/sg.log" && [ "${nsg:-0}" -gt 0 ] && same "$TMP/sg0" "$TMP/sg"
-check "R7 auto-tuned concurrency (the memory gate guards the starts): ${nsg:-?} staged, byte-identical to DTFE_MERGE_STAGE_GB=0" $?
-DTFE_MERGE_SPILL=1 DTFE_SPILL_MIN_GB=2 "${GA[@]}" "$TMP/sgs" "${C[@]}" --partition 3 3 3 > "$TMP/sgs.log" 2>&1 || { echo "FAIL: sgs (see $TMP/sgs.log)"; exit 1; }
+check "R7 auto-tuned concurrency (the memory gate guards the starts): ${nsg:-?} staged, byte-identical to LAMINA_MERGE_STAGE_GB=0" $?
+LAMINA_MERGE_SPILL=1 LAMINA_SPILL_MIN_GB=2 "${GA[@]}" "$TMP/sgs" "${C[@]}" --partition 3 3 3 > "$TMP/sgs.log" 2>&1 || { echo "FAIL: sgs (see $TMP/sgs.log)"; exit 1; }
 nsgs="$(nspill "$TMP/sgs.log")"
 grep -q "the memory gate admits the next partition" "$TMP/sgs.log" && [ "${nsgs:-0}" -gt 0 ] && same "$TMP/sg0" "$TMP/sgs"
-check "R7 ... and spilling under the memory gate (DTFE_MERGE_SPILL=1): ${nsgs:-?} spilled, byte-identical" $?
-# the budget room: the free memory plentiful (DTFE_FREE_GB=1000), but no room in the budget beside the
+check "R7 ... and spilling under the memory gate (LAMINA_MERGE_SPILL=1): ${nsgs:-?} spilled, byte-identical" $?
+# the budget room: the free memory plentiful (LAMINA_FREE_GB=1000), but no room in the budget beside the
 # plan's predicted peak -- every parked partition must spill
-DTFE_TEST_PARK_ROOM_GB=0 DTFE_SPILL_MIN_GB=2 "${GA[@]}" "$TMP/sgr" "${C[@]}" --partition 3 3 3 > "$TMP/sgr.log" 2>&1 || { echo "FAIL: sgr (see $TMP/sgr.log)"; exit 1; }
+LAMINA_TEST_PARK_ROOM_GB=0 LAMINA_SPILL_MIN_GB=2 "${GA[@]}" "$TMP/sgr" "${C[@]}" --partition 3 3 3 > "$TMP/sgr.log" 2>&1 || { echo "FAIL: sgr (see $TMP/sgr.log)"; exit 1; }
 nsgr="$(nspill "$TMP/sgr.log")"
 nstr="$(sed -n 's/.*ordered merge: \([0-9]*\) partition(s) finished before their turn.*/\1/p' "$TMP/sgr.log")"
 grep -q "the memory budget leaves beside the plan" "$TMP/sgr.log" && [ "${nsgr:-0}" -gt 0 ] && [ "$nsgr" = "$nstr" ] \
     && same "$TMP/sg0" "$TMP/sgr"
-check "R7 ... and no room in the memory budget (DTFE_TEST_PARK_ROOM_GB=0): all ${nsgr:-?} parked partition(s) spilled, byte-identical" $?
-# ... and that room a lane less for each partition the dynamic concurrency runs beyond the plan's (DTFE_TEST_PLAN_MC=1
+check "R7 ... and no room in the memory budget (LAMINA_TEST_PARK_ROOM_GB=0): all ${nsgr:-?} parked partition(s) spilled, byte-identical" $?
+# ... and that room a lane less for each partition the dynamic concurrency runs beyond the plan's (LAMINA_TEST_PLAN_MC=1
 # plans one at a time, the dynamic run starts 4). The thresholds below follow the timing: tune them from a run's log.
 R7_ROOM_LANES=0.9      # the RAM room, in lanes (the dynamic start line's partition less its once part)
 R7_PLAN_RAM_MIN=3      # the plan's own run (sgp): at least this many waited in memory
 R7_DYN_RAM_MAX=2       # the dynamic run (sgd): at most this many waited in memory ...
 R7_DYN_SPILL_MIN=2     # ... and at least this many spilled to disk
-# With DTFE_MASS_AUDIT set (empty and 0/false/no/off are unset, as the binaries read it: src/env_knobs.h) the single
+# With LAMINA_MASS_AUDIT set (empty and 0/false/no/off are unset, as the binaries read it: src/env_knobs.h) the single
 # build keeps the plan's count as well: those sums follow the thread order
 R7_SW=""
-case "$(printf '%s' "${DTFE_MASS_AUDIT:-0}" | tr '[:upper:]' '[:lower:]')" in
+case "$(printf '%s' "${LAMINA_MASS_AUDIT:-0}" | tr '[:upper:]' '[:lower:]')" in
     0|false|no|off) ;;
-    *) R7_SW=DTFE_MASS_AUDIT ;;
+    *) R7_SW=LAMINA_MASS_AUDIT ;;
 esac
 if precision_double; then
     echo "  SKIP R7: the RAM room beyond the plan's partitions (the double build runs no dynamic concurrency)"
 elif [ -n "${R7_SW}" ]; then
     echo "  SKIP R7: the RAM room beyond the plan's partitions (${R7_SW} is set: no dynamic concurrency there)"
 else
-    DTFE_TEST_PLAN_MC=1 DTFE_AUTO_TUNE_DEBUG=1 "${GA[@]}" "$TMP/sgl" "${C[@]}" --partition 3 3 3 > "$TMP/sgl.log" 2>&1 \
+    LAMINA_TEST_PLAN_MC=1 LAMINA_AUTO_TUNE_DEBUG=1 "${GA[@]}" "$TMP/sgl" "${C[@]}" --partition 3 3 3 > "$TMP/sgl.log" 2>&1 \
         || { echo "FAIL: sgl (see $TMP/sgl.log)"; exit 1; }
     room="$(sed -n 's/^AUTO-TUNE-DEBUG PS dynamic start: partition \([0-9]*\) B, once \([0-9]*\) B,.*/\1 \2/p' \
             "$TMP/sgl.log" | head -n 1 | awk -v f="$R7_ROOM_LANES" 'NF == 2 { printf "%.6f", f * ($1 - $2) / 1e9 }')"
-    DTFE_TEST_PLAN_MC=1 DTFE_TEST_PARK_ROOM_GB="${room:-0}" DTFE_SPILL_MIN_GB=2 "${GA[@]}" "$TMP/sgd" "${C[@]}" \
+    LAMINA_TEST_PLAN_MC=1 LAMINA_TEST_PARK_ROOM_GB="${room:-0}" LAMINA_SPILL_MIN_GB=2 "${GA[@]}" "$TMP/sgd" "${C[@]}" \
         --partition 3 3 3 > "$TMP/sgd.log" 2>&1 || { echo "FAIL: sgd (see $TMP/sgd.log)"; exit 1; }
-    DTFE_TEST_PARK_ROOM_GB="${room:-0}" DTFE_SPILL_MIN_GB=2 "${GA[@]}" "$TMP/sgp" "${C[@]}" \
+    LAMINA_TEST_PARK_ROOM_GB="${room:-0}" LAMINA_SPILL_MIN_GB=2 "${GA[@]}" "$TMP/sgp" "${C[@]}" \
         --partition 3 3 3 > "$TMP/sgp.log" 2>&1 || { echo "FAIL: sgp (see $TMP/sgp.log)"; exit 1; }
     # nram <log>: how many of the partitions that finished before their turn waited in memory (parked in RAM)
     nram() { sed -n 's/.*ordered merge: .* before their turn: \([0-9]*\) waited in memory.*/\1/p' "$1"; }
@@ -168,10 +168,10 @@ else
     check "R7 ... and that room a lane less for each partition in flight beyond the plan's (${r7}); byte-identical" $?
 fi
 
-echo ">> R2: the look-ahead on the CPU deposit (DTFE_OVERLAP=1) against --no-overlap"
+echo ">> R2: the look-ahead on the CPU deposit (LAMINA_OVERLAP=1) against --no-overlap"
 "$BIN" "$SNAP" "$TMP/n1" "${C[@]}" --partition 3 3 3 --max-concurrent 1 --no-overlap > "$TMP/n1.log" 2>&1 \
     || { echo "FAIL: n1 (see $TMP/n1.log)"; exit 1; }
-DTFE_OVERLAP=1 "$BIN" "$SNAP" "$TMP/l1" "${C[@]}" --partition 3 3 3 --max-concurrent 1 > "$TMP/l1.log" 2>&1 \
+LAMINA_OVERLAP=1 "$BIN" "$SNAP" "$TMP/l1" "${C[@]}" --partition 3 3 3 --max-concurrent 1 > "$TMP/l1.log" 2>&1 \
     || { echo "FAIL: l1 (see $TMP/l1.log)"; exit 1; }
 grep -q "look-ahead on" "$TMP/l1.log" && ! grep -q "look-ahead on" "$TMP/n1.log"; check "R2 the look-ahead ran (and not with --no-overlap)" $?
 same "$TMP/n1" "$TMP/l1"; check "R2 look-ahead vs --no-overlap: every output byte-identical" $?
@@ -182,7 +182,7 @@ mkdir -p "$TMP/cache_n" "$TMP/cache_l"
 S2=(--sample-points "$TMP/pts.bin" --pts-vel-grad --partition 3 3 3 --max-concurrent 1)
 "$BIN" "$SNAP" "$TMP/n2" "${C[@]}" "${S2[@]}" --tessellation-cache "$TMP/cache_n" --no-overlap > "$TMP/n2.log" 2>&1 \
     || { echo "FAIL: n2 (see $TMP/n2.log)"; exit 1; }
-for r in l2 l3; do DTFE_OVERLAP=1 "$BIN" "$SNAP" "$TMP/$r" "${C[@]}" "${S2[@]}" --tessellation-cache "$TMP/cache_l" \
+for r in l2 l3; do LAMINA_OVERLAP=1 "$BIN" "$SNAP" "$TMP/$r" "${C[@]}" "${S2[@]}" --tessellation-cache "$TMP/cache_l" \
     > "$TMP/$r.log" 2>&1 || { echo "FAIL: $r (see $TMP/$r.log)"; exit 1; }; done
 [ -s "$TMP/l2.pts_den" ] && grep -q "look-ahead on" "$TMP/l3.log" && grep -q "cached" "$TMP/l3.log"
 check "R2 with --sample-points and --tessellation-cache: the look-ahead ran, the second run from the cache" $?
@@ -227,7 +227,7 @@ n=$(find "$OUT" -name 'r.*.part.*' | wc -l | tr -d ' ')
 [ "$n" = 0 ] && [ ! -e "$OUT/r.runlog.progress" ]; check "R4 no '.part' file and no progress sidecar left after the run" $?
 # a MISSING output folder (an unmounted disk is a missing path; a read-only folder would not stop root in CI)
 RO="$TMP/ro/gone"; mkdir -p "$TMP/ro"; RTMP="$TMP/rescuetmp"; mkdir -p "$RTMP"
-TMPDIR="$RTMP" DTFE_OUTPUT_WAIT=0 "$BIN" "$SNAP" "$RO/r" "${C[@]}" --partition 2 2 2 --max-concurrent 1 > "$TMP/ro.log" 2>&1; rc=$?
+TMPDIR="$RTMP" LAMINA_OUTPUT_WAIT=0 "$BIN" "$SNAP" "$RO/r" "${C[@]}" --partition 2 2 2 --max-concurrent 1 > "$TMP/ro.log" 2>&1; rc=$?
 RESCUE="$RTMP/dtfe-rescue/gone_r"
 [ "$rc" = 3 ] && grep -q "OUTPUT RESCUE" "$TMP/ro.log" && grep -q "mv '$RESCUE'" "$TMP/ro.log"
 check "R4 a missing output folder: exit 3 and the rescue folder named with the mv command" $?
@@ -306,22 +306,22 @@ for b in "${E8[@]}"; do
     check "R8 $n: a missing input stops the run in the reader (exit $rc) and leaves no progress sidecar" $?
 done
 # a kill runs no exit handler: the sidecar stays, its pid gone (the launcher's 'died')
-DTFE_TEST_EXIT_AFTER_PARTITIONS=2 "$BIN" "$SNAP" "$TMP/k8" "${C[@]}" --partition 2 2 2 --max-concurrent 1 \
+LAMINA_TEST_EXIT_AFTER_PARTITIONS=2 "$BIN" "$SNAP" "$TMP/k8" "${C[@]}" --partition 2 2 2 --max-concurrent 1 \
     > "$TMP/k8.log" 2>&1; rc=$?
 [ "$rc" = 137 ] && [ -s "$TMP/k8.runlog.progress" ]
 check "R8 a run killed after 2 partitions (exit $rc, 137 = SIGKILL) keeps its progress sidecar" $?
 # the switches that turn the sidecar and the checkpoints off: a run killed after 2 partitions leaves both, the same
-# kill under DTFE_PROGRESS=0 and DTFE_CHECKPOINT=0 neither
+# kill under LAMINA_PROGRESS=0 and LAMINA_CHECKPOINT=0 neither
 for b in "${E8[@]}"; do
     n="$(basename "$b")"
-    DTFE_TEST_EXIT_AFTER_PARTITIONS=2 "$b" "$SNAP" "$TMP/q8on_$n" "${C[@]}" --partition 2 2 2 --max-concurrent 1 \
+    LAMINA_TEST_EXIT_AFTER_PARTITIONS=2 "$b" "$SNAP" "$TMP/q8on_$n" "${C[@]}" --partition 2 2 2 --max-concurrent 1 \
         > "$TMP/q8on_$n.log" 2>&1; rc1=$?
-    DTFE_PROGRESS=0 DTFE_CHECKPOINT=0 DTFE_TEST_EXIT_AFTER_PARTITIONS=2 "$b" "$SNAP" "$TMP/q8off_$n" "${C[@]}" \
+    LAMINA_PROGRESS=0 LAMINA_CHECKPOINT=0 LAMINA_TEST_EXIT_AFTER_PARTITIONS=2 "$b" "$SNAP" "$TMP/q8off_$n" "${C[@]}" \
         --partition 2 2 2 --max-concurrent 1 > "$TMP/q8off_$n.log" 2>&1; rc2=$?
     [ "$rc1" = 137 ] && [ "$rc2" = 137 ] && [ -s "$TMP/q8on_$n.runlog.progress" ] \
         && [ -s "$TMP/q8on_$n.runlog.checkpoint/checkpoint" ] && [ ! -e "$TMP/q8off_$n.runlog.progress" ] \
         && [ ! -e "$TMP/q8off_$n.runlog.checkpoint" ]
-    check "R8 $n: killed after 2 partitions, a run keeps its progress sidecar and checkpoint, one under DTFE_PROGRESS=0 and DTFE_CHECKPOINT=0 neither (exit $rc1, $rc2)" $?
+    check "R8 $n: killed after 2 partitions, a run keeps its progress sidecar and checkpoint, one under LAMINA_PROGRESS=0 and LAMINA_CHECKPOINT=0 neither (exit $rc1, $rc2)" $?
     rm -rf "$TMP/q8on_$n.runlog.checkpoint"
 done
 # exit 3 in a writable folder (a missing one, as in R4, never gets a sidecar): the 'rescued' sidecar is kept

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # PS-DTFE parallel-vs-serial check: .streams must match exactly, float fields within tolerance.
-# Then the CPU deposit's team (DTFE_DEPOSIT_THREADS, slab team) and the parallel insert must write byte-identical grids.
+# Then the CPU deposit's team (LAMINA_DEPOSIT_THREADS, slab team) and the parallel insert must write byte-identical grids.
 # Usage: tests/ps_parallel_check.sh [--no-build]   (N=64 GRID=128 for a bigger problem; needs numpy and h5py)
 
 set -euo pipefail
@@ -9,13 +9,13 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 
 N="${N:-32}"; GRID="${GRID:-64}"; BOX="${BOX:-100.0}"; AMP="${AMP:-1.8}"
 PARTITION="${PARTITION:-2 2 2}"   # Lagrangian partition grid; parallelism is over these
 BIN="${PS_BIN}"
 precision_require "${BIN}"
-TMP="${DTFE_TEST_TMP}"
+TMP="${LAMINA_TEST_TMP}"
 # Input name must NOT share a prefix with the output roots (ps_serial/ps_par),
 # or the per-run 'rm -f <root>.*' would delete it.
 SNAP="${TMP}/ps_pcheck_input.hdf5"
@@ -104,21 +104,21 @@ print("RESULT: PASS  (parallel == serial: integer stream counts identical, "
       "averaged/float fields agree within rounding)")
 PY
 
-echo ">> the CPU deposit's team: default vs DTFE_DEPOSIT_THREADS=1 and =4 and a slab team of 4 (--verbose 3, all cores), byte for byte"
-run_team() {  # $1 = DTFE_DEPOSIT_THREADS ('' = unset), $2 = output root, $3 = one more VAR=value (optional)
+echo ">> the CPU deposit's team: default vs LAMINA_DEPOSIT_THREADS=1 and =4 and a slab team of 4 (--verbose 3, all cores), byte for byte"
+run_team() {  # $1 = LAMINA_DEPOSIT_THREADS ('' = unset), $2 = output root, $3 = one more VAR=value (optional)
     rm -f "$2".*
     set +e
-    env ${1:+DTFE_DEPOSIT_THREADS=$1} ${3:-} OMP_NUM_THREADS="${NPROC}" "${BIN}" "${SNAP}" "$2" \
+    env ${1:+LAMINA_DEPOSIT_THREADS=$1} ${3:-} OMP_NUM_THREADS="${NPROC}" "${BIN}" "${SNAP}" "$2" \
         --grid "${GRID}" --periodic --partition ${PARTITION} --field density velocity density_a velocity_a --sampled \
         --subsamples 3 --input-format 105 --mpc-unit 1 --verbose 3 > "$2.log" 2>&1
     local rc=$?
     set -e
-    die_on_failed_run "$rc" "$2.log" "PS-DTFE (DTFE_DEPOSIT_THREADS=${1:-unset})"
+    die_on_failed_run "$rc" "$2.log" "PS-DTFE (LAMINA_DEPOSIT_THREADS=${1:-unset})"
 }
 run_team "" "${TMP}/ps_team_def"
 run_team 1 "${TMP}/ps_team_t1"
 run_team 4 "${TMP}/ps_team_t4"
-run_team 4 "${TMP}/ps_team_slab" DTFE_DEPOSIT_SLABS=1
+run_team 4 "${TMP}/ps_team_slab" LAMINA_DEPOSIT_SLABS=1
 team_fail=0
 # (the double build's copy mode sums its private copies in thread order: only its integer stream counts must agree;
 # slab mode adds into every cell in the one-thread loop's order, so its grids must agree in both builds)
@@ -128,7 +128,7 @@ for f in "${TMP}"/ps_team_t1.*; do
     for other in def t4 slab; do
         if precision_double && [ "${other}" != slab ] && [ "${ext}" != ".streams" ]; then continue; fi
         g="${TMP}/ps_team_${other}${ext}"
-        if cmp -s "$f" "$g"; then :; else echo "   FAIL: ${ext} differs (DTFE_DEPOSIT_THREADS=1 vs ${other})"; team_fail=1; fi
+        if cmp -s "$f" "$g"; then :; else echo "   FAIL: ${ext} differs (LAMINA_DEPOSIT_THREADS=1 vs ${other})"; team_fail=1; fi
     done
 done
 n_dyn_def=$(grep -c "a dynamic team" "${TMP}/ps_team_def.log" || true)
@@ -136,7 +136,7 @@ n_dyn_t4=$(grep -c "a dynamic team: blocks of 256 cells claimed from one counter
 n_static=$(grep -cE "CPU deposit on [0-9]+ threads? \(copy mode: [0-9.e+-]+ MB of private accumulators per extra thread, budget [0-9.e+-]+ GB; the fixed-point grids, counts and flags are shared\)\.$" "${TMP}/ps_team_def.log" || true)
 n_slab=$(grep -c "CPU deposit in SLAB mode: 4 threads" "${TMP}/ps_team_slab.log" || true)
 echo "   logs: ${n_dyn_def} partition deposit(s) in a dynamic team (default), ${n_dyn_t4} in a pinned team of 4, ${n_static} on the static rule, ${n_slab} in a slab team of 4"
-[ "${n_slab}" -gt 0 ] || { echo "   FAIL: DTFE_DEPOSIT_SLABS=1 DTFE_DEPOSIT_THREADS=4 should run a slab team of 4"; team_fail=1; }
+[ "${n_slab}" -gt 0 ] || { echo "   FAIL: LAMINA_DEPOSIT_SLABS=1 LAMINA_DEPOSIT_THREADS=4 should run a slab team of 4"; team_fail=1; }
 if precision_double; then
     # the double build sums private copies in thread order: the static rule, never the dynamic team
     [ "${n_dyn_def}" = 0 ] && [ "${n_dyn_t4}" = 0 ] && [ "${n_static}" -gt 0 ] \
@@ -150,13 +150,13 @@ echo "   PASS: the grids agree across the four team rules ($(precision_double &&
 
 echo ">> the parallel insert against the sequential one, byte for byte (the canonical vertex order)"
 # ps_vertex_order.h renumbers every cell canonically, so a parallel insert must give the sequential run's bytes:
-# '--sequential-triangulation' against DTFE_TRIANGULATION_THREADS=4 (a count forces it); SKIP without it or in double
+# '--sequential-triangulation' against LAMINA_TRIANGULATION_THREADS=4 (a count forces it); SKIP without it or in double
 order_fail=0
 if precision_double; then
     echo "   SKIP: the double build sums in walk order (its private copies, its serial adds)"
 else
-    # (DTFE_EXACT_AVERAGE and DTFE_OVERLAP from a login shell would change the deposit or silence a look-ahead build)
-    unset DTFE_TRIANGULATION_THREADS DTFE_EXACT_AVERAGE DTFE_OVERLAP
+    # (LAMINA_EXACT_AVERAGE and LAMINA_OVERLAP from a login shell would change the deposit or silence a look-ahead build)
+    unset LAMINA_TRIANGULATION_THREADS LAMINA_EXACT_AVERAGE LAMINA_OVERLAP
     LAT="${TMP}/ps_order_lattice.hdf5"
     "${PY}" "${SCRIPT_DIR}/generate_ps_test_data.py" --out "${LAT}" --n "${N}" --box "${BOX}" \
         --amplitude-factor "${AMP}" --jitter-frac 0 >/dev/null
@@ -168,7 +168,7 @@ else
         while [ $# -gt 0 ] && [ "$1" != "--" ]; do envs+=("$1"); shift; done
         [ $# -gt 0 ] && shift
         opts=("$@")
-        if [ "${how}" = parallel ]; then envs+=(DTFE_TRIANGULATION_THREADS=4)
+        if [ "${how}" = parallel ]; then envs+=(LAMINA_TRIANGULATION_THREADS=4)
         else opts+=(--sequential-triangulation); fi
         rm -f "${root}".*
         set +e

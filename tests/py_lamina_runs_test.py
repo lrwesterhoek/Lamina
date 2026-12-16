@@ -1,4 +1,4 @@
-"""lamina runs (src/analysis/runlog.cc) against the launcher's Python reader (python/gui/results.py), which the Qt app
+"""lamina runs (src/analysis/runlog.cc) against the launcher's Python reader (tests/reference/gui/results.py), which the Qt app
 replaces: the same run records from the same run logs, field by field, and the same failure diagnoses.
   * scan: a data root with TNG-style and flat simulation folders, and a custom-output folder: logs of record, failed,
     killed, running and resumable attempts after them (a live 'PS-DTFE' process and its progress sidecar), an older
@@ -21,7 +21,7 @@ from pathlib import Path
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_runs_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_runs_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 
@@ -146,7 +146,7 @@ def build_root():
     s3 = root / "TNG300-3-Dark" / "snapdir_017"            # flat <sim>/snapdir_NNN
     write(s3 / "ps_a.runlog.partial", PS_HEAD.format(binary="PS-DTFE-double", cmd="./PS-DTFE-double a b --grid 128",
                                                     mode="gentle", avg="SAMPLED on nSub^3 sub-points", nsub=2,
-                                                    grad="stream average", dev="CPU (DTFE_GPU=0)"), now - 50)
+                                                    grad="stream average", dev="CPU (LAMINA_GPU=0)"), now - 50)
     dead = subprocess.Popen(["true"])
     dead.wait()
     write(s3 / "ps_a.runlog.progress", json.dumps({"pid": dead.pid, "phase": "deposit", "done": 3, "total": 27,
@@ -335,8 +335,9 @@ def t_app_voids_column():
                                                    avg="EXACT tetrahedron-cell intersection moments (...)", nsub=1,
                                                    grad="from EXACT FACE sums", dev="CPU") + PS_TAIL,
           time.time() - 60)
-    cache = TMP / "voids cache"
-    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", DTFE_CACHE_DIR=str(cache), LAMINA_REPO=str(REPO))
+    cache, lcache = TMP / "voids cache", TMP / "lamina cache"     # the app keeps catalogues in lamina's cache
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", LAMINA_ANALYSIS_CACHE=str(cache), LAMINA_CACHE_DIR=str(lcache),
+               LAMINA_REPO=str(REPO))
 
     def states():
         pr = subprocess.run([str(APP), "--dump-voids", "--root", str(root)], capture_output=True, text=True,
@@ -354,8 +355,8 @@ def t_app_voids_column():
     st, cells = states()
     assert st["snapdir_033"][0] == "absent" and cells["033"] == "absent", (st, cells)
     assert st["snapdir_050"][0] == "error" and cells["050"] == "\u2014", (st, cells)
-    assert not cache.exists(), "the status wrote into the cache"
-    pr = subprocess.run([str(LAMINA), "voids", str(grid), "--cache-dir", str(cache / "lamina")], capture_output=True,
+    assert not cache.exists() and not lcache.exists(), "the status wrote into the cache"
+    pr = subprocess.run([str(LAMINA), "voids", str(grid), "--cache-dir", str(lcache / "voids")], capture_output=True,
                         text=True, timeout=300)
     assert pr.returncode == 0, pr.stderr[-300:]
     st, cells = states()

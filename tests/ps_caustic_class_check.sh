@@ -15,12 +15,12 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 
 N="${N:-32}"; GRID="${GRID:-48}"; BOX="${BOX:-100.0}"
 BIN="${PS_BIN}"
 precision_require "${BIN}"
-TMP="${DTFE_TEST_TMP}"
+TMP="${LAMINA_TEST_TMP}"
 SNAP="${TMP}/pcc_input.hdf5"
 OUT="${TMP}/pcc_out"
 
@@ -45,7 +45,7 @@ echo ">> CPU deposit with --ps-caustics ..."
 "${PY}" - "${OUT}" <<'EOF'
 import sys
 import numpy as np
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
 root = sys.argv[1]
 cls = np.fromfile(root + ".causticClass", dtype=REAL)
@@ -185,7 +185,7 @@ fi
 "${PY}" - "${TMP}" "${GPUG}" <<'PYEOF' || py_rc=1
 import sys
 import numpy as np
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
 tmp = sys.argv[1]
 def mask(name):
@@ -239,7 +239,7 @@ echo "    D1 = D2 = 0 with D3 != 0 -- an exact A4 at q = L/3 and 2L/3."
 "${PY}" - "${TMP}" <<'PYEOF' || py_rc=1
 import sys
 import numpy as np
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
 tmp = sys.argv[1]
 G = 48
@@ -306,7 +306,7 @@ echo "    of it. An umbilic needs the coincident pair to sit AT ZERO, not merely
 "${PY}" - "${TMP}" <<'PYEOF' || py_rc=1
 import sys
 import numpy as np
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
 tmp = sys.argv[1]
 m = np.fromfile(f"{tmp}/pcc_weak.causticClass", dtype=REAL).astype(np.int64)
@@ -360,7 +360,7 @@ done
 import filecmp
 import sys
 import numpy as np
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
 tmp, pydir, gpu = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
 sys.path.insert(0, pydir)

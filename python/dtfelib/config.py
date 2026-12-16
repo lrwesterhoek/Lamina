@@ -26,10 +26,10 @@ SNAPSHOT_TO_REDSHIFT = {
 PANEL_SNAPSHOTS = ['000', '017', '050', '099']
 
 # ---- Active simulation & box geometry ---------------------------------------------------
-# One simulation is analysed at a time, named by DTFE_SIM (None when unset; no default). The box-derived constants
+# One simulation is analysed at a time, named by LAMINA_SIM (None when unset; no default). The box-derived constants
 # below exist only once a simulation is named: reading one without it raises dtfelib.cli.NoSimulation.
 from dtfelib.cli import FIGURES_ROOT, require_sim, sim_dir, smooth_mpc_env
-SIMULATION = os.environ.get("DTFE_SIM") or None
+SIMULATION = os.environ.get("LAMINA_SIM") or None
 
 # Comoving box sizes in h-free Mpc (raw BoxSize[ckpc/h] / h / 1000). A simulation not in this table gets its
 # box from a combined_*.hdf5 header on disk.
@@ -92,7 +92,7 @@ def footprint_for(sigma_cells):
     return max(3, 2 * int(round((1.1 * float(sigma_cells) - 1.0) / 2.0)) + 1)
 
 
-# A smoothing length FIXED IN Mpc: DTFE_SMOOTH_MPC (dtfelib.cli.smooth_mpc_env) smooths every box at the same
+# A smoothing length FIXED IN Mpc: LAMINA_SMOOTH_MPC (dtfelib.cli.smooth_mpc_env) smooths every box at the same
 # physical scale, and the footprint follows it (footprint_for). For the void scripts and 'analyze.py export';
 # analyze.py compute/plot/all refuse to run under it. The cells are rounded to 1e-9 so that 10 x CELL_SIZE
 # gives exactly 10.0 cells and the production caches.
@@ -122,12 +122,12 @@ ELLIPSOID_CUT_RULES = {
     'max_axis_box_frac': 0.5,
     'max_axis_ratio': 10.0,
 }
-# The void sample gate, DTFE_VOID_GATE: 'ellipsoid' (default) = well_resolved is the gate above;
+# The void sample gate, LAMINA_VOID_GATE: 'ellipsoid' (default) = well_resolved is the gate above;
 # 'none' = its max-axis clause dropped, so the R_v samples are defined on R_v and depth, not on the curvature length
 # (dtfelib.pipeline.gate_view; applied to the catalogue a process reads, never to the cache; outputs tagged 'gatenone').
-VOID_GATE = (os.environ.get('DTFE_VOID_GATE') or 'ellipsoid').strip().lower()
+VOID_GATE = (os.environ.get('LAMINA_VOID_GATE') or 'ellipsoid').strip().lower()
 if VOID_GATE not in ('ellipsoid', 'none'):
-    raise ValueError(f"DTFE_VOID_GATE must be 'ellipsoid' or 'none', got {os.environ.get('DTFE_VOID_GATE')!r}")
+    raise ValueError(f"LAMINA_VOID_GATE must be 'ellipsoid' or 'none', got {os.environ.get('LAMINA_VOID_GATE')!r}")
 
 CORRELATION_MAX_SEP = None
 CORRELATION_YLIM = 0.75
@@ -166,7 +166,7 @@ VOID_EIGENVALUE_CRITERION = 'trace'
 
 _PYTHON_DIR = Path(__file__).resolve().parents[1]     # python/ (this file is python/dtfelib/config.py)
 
-LOCAL_FIGURES_ROOT = str(FIGURES_ROOT)     # dtfelib.cli: DTFE_FIGURES_ROOT, else python/figures
+LOCAL_FIGURES_ROOT = str(FIGURES_ROOT)     # dtfelib.cli: LAMINA_FIGURES_ROOT, else python/figures
 
 ANALYSIS_DIRS = {
     'dtfe': 'dtfe_analysis',
@@ -190,28 +190,39 @@ def figures_path(analysis_key):
     return f"{LOCAL_FIGURES_ROOT}/{ANALYSIS_DIRS.get(analysis_key, analysis_key)}"
 
 
-# Data location: dtfelib.cli (DTFE_DATA_ROOT, required: require_data_root; the simulation from DTFE_SIM); every
+# Data location: dtfelib.cli (LAMINA_DATA_ROOT, required: require_data_root; the simulation from LAMINA_SIM); every
 # plot script can also give them per run with --data-root / --sim.
 
-# DTFE_CACHE_DIR moves the derived-product caches (python/cache) elsewhere, e.g. off a cloud-synced folder.
-# A persistent per-user setting does the same: the one line of cache_setting_file() (~/.config/dtfe/cache_dir),
-# written by 'analyze.py cache --move DIR'. Order: the variable, then the setting, then python/cache.
+# LAMINA_ANALYSIS_CACHE moves the derived-product caches (python/cache) elsewhere, e.g. off a cloud-synced folder.
+# A persistent per-user setting does the same: the one line of cache_setting_file() (~/.config/lamina/cache_dir; the
+# Python launcher's ~/.config/dtfe/cache_dir is still read while the new one is absent), written by
+# 'analyze.py cache --move DIR'. Order: the variable, then the setting, then python/cache.
 DEFAULT_CACHE_DIR = _PYTHON_DIR / 'cache'
 
 
 def cache_setting_file():
-    """The per-user file holding the cache folder (one line; read at config import, after DTFE_CACHE_DIR).
-    $XDG_CONFIG_HOME/dtfe/cache_dir, else ~/.config/dtfe/cache_dir -- read at call time, so a test can point it at a
-    temp folder."""
-    base = os.environ.get('XDG_CONFIG_HOME') or os.path.join('~', '.config')
-    return Path(os.path.expanduser(base)) / 'dtfe' / 'cache_dir'
+    """The per-user file holding the cache folder (one line; read at config import, after LAMINA_ANALYSIS_CACHE).
+    $XDG_CONFIG_HOME/lamina/cache_dir, else ~/.config/lamina/cache_dir -- read at call time, so a test can point it
+    at a temp folder. The setting is written here."""
+    return _config_home() / 'lamina' / 'cache_dir'
+
+
+def _config_home():
+    return Path(os.path.expanduser(os.environ.get('XDG_CONFIG_HOME') or os.path.join('~', '.config')))
+
+
+def read_setting_file():
+    """The setting file that is read: cache_setting_file() when it exists, else the Python launcher's
+    <config>/dtfe/cache_dir when that exists, else cache_setting_file(). lamina's jobs_find.cc does the same."""
+    new, old = cache_setting_file(), _config_home() / 'dtfe' / 'cache_dir'
+    return old if not new.exists() and old.exists() else new
 
 
 def read_cache_setting(path=None):
     """The folder the setting names (~ expanded), or None: no file, an empty or relative line, or unreadable (a
     broken setting must not stop every script: the default is used and the setting can be rewritten)."""
     try:
-        line = Path(cache_setting_file() if path is None else path).read_text().strip().splitlines()
+        line = Path(read_setting_file() if path is None else path).read_text().strip().splitlines()
     except (OSError, UnicodeDecodeError):
         return None
     d = Path(os.path.expanduser(line[0].strip())) if line and line[0].strip() else None
@@ -229,11 +240,11 @@ def write_cache_setting(folder, path=None):
 
 
 def _cache_dir_and_source():
-    if os.environ.get('DTFE_CACHE_DIR'):
-        return Path(os.path.expanduser(os.environ['DTFE_CACHE_DIR'])), 'DTFE_CACHE_DIR'
+    if os.environ.get('LAMINA_ANALYSIS_CACHE'):
+        return Path(os.path.expanduser(os.environ['LAMINA_ANALYSIS_CACHE'])), 'LAMINA_ANALYSIS_CACHE'
     d = read_cache_setting()
     if d is not None:
-        return d, f"the setting in {cache_setting_file()}"
+        return d, f"the setting in {read_setting_file()}"
     return DEFAULT_CACHE_DIR, 'default'
 
 
@@ -249,19 +260,40 @@ def in_icloud(path):
     return ICLOUD_MARKER in str(Path(os.path.expanduser(str(path))).resolve())
 
 
-def local_cache_dir():
-    """Where a cache outside the repository goes by default: ~/Library/Caches/DTFE on macOS (never synced, never
-    backed up by Time Machine), $XDG_CACHE_HOME/dtfe or ~/.cache/dtfe elsewhere."""
+def legacy_cache_dir():
+    """The folder the Python launcher kept its caches in, when it exists (a cache built there keeps being used):
+    ~/Library/Caches/DTFE on macOS; $XDG_CACHE_HOME/dtfe, ~/.cache/dtfe or ~/.cache/DTFE elsewhere. Else None.
+    lamina's util.cc legacy_cache_dir -- keep the two in step."""
     import sys
     if sys.platform == 'darwin':
-        return Path.home() / 'Library' / 'Caches' / 'DTFE'
-    return Path(os.path.expanduser(os.environ.get('XDG_CACHE_HOME') or os.path.join('~', '.cache'))) / 'dtfe'
+        found = [Path.home() / 'Library' / 'Caches' / 'DTFE']
+    else:
+        found = [Path(os.environ['XDG_CACHE_HOME']) / 'dtfe'] if os.environ.get('XDG_CACHE_HOME') else []
+        found += [Path.home() / '.cache' / 'dtfe', Path.home() / '.cache' / 'DTFE']
+    return next((d for d in found if d.is_dir()), None)
+
+
+def lamina_cache_root():
+    """lamina's own cache folder (util.cc cache_root): LAMINA_CACHE_DIR, else ~/Library/Caches/lamina on macOS,
+    $XDG_CACHE_HOME/lamina or ~/.cache/lamina elsewhere."""
+    import sys
+    if os.environ.get('LAMINA_CACHE_DIR'):
+        return Path(os.environ['LAMINA_CACHE_DIR'])
+    if sys.platform == 'darwin':
+        return Path.home() / 'Library' / 'Caches' / 'lamina'
+    return Path(os.path.expanduser(os.environ.get('XDG_CACHE_HOME') or os.path.join('~', '.cache'))) / 'lamina'
+
+
+def local_cache_dir():
+    """Where a cache outside the repository goes by default (never synced, never backed up by Time Machine): the
+    Python launcher's folder while it exists (legacy_cache_dir), else lamina's own (lamina_cache_root)."""
+    return legacy_cache_dir() or lamina_cache_root()
 
 
 def icloud_cache_offer(repo_root=None, cache_dir=None):
     """The folder to offer for the caches (local_cache_dir) when the repository sits in iCloud Drive AND the cache
     is still inside it (the setup's question); None when there is nothing to offer: the repository is
-    not synced, or the cache already lives elsewhere (DTFE_CACHE_DIR or the setting)."""
+    not synced, or the cache already lives elsewhere (LAMINA_ANALYSIS_CACHE or the setting)."""
     repo = Path(_PYTHON_DIR.parent if repo_root is None else repo_root)
     cache = Path(CACHE_DIR if cache_dir is None else cache_dir)
     if not in_icloud(repo) or not in_icloud(cache):
@@ -348,7 +380,7 @@ def verify_snapshot_redshifts(base_dir=None, tolerance=0.02):
 
 
 def __getattr__(name):
-    """The box-derived constants exist only once a simulation is named (DTFE_SIM): without one, reading
+    """The box-derived constants exist only once a simulation is named (LAMINA_SIM): without one, reading
     BOX_SIZE, CELL_SIZE or SMOOTHING_SIGMA_MPC raises NoSimulation instead of using a default box."""
     if name in ("BOX_SIZE", "CELL_SIZE", "SMOOTHING_SIGMA_MPC"):
         require_sim(SIMULATION)

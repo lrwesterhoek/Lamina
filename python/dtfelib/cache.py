@@ -15,7 +15,7 @@ from . import config
 
 # The physical smoothings (Mpc) the current code asks for by default: the cross-box comparison's sigma,
 # config.CROSSBOX_SMOOTHING_MPC. A namespace made with another Mpc value is reached only by typing that value
-# again; 'cache --keep-mpc' and DTFE_SMOOTH_MPC add values.
+# again; 'cache --keep-mpc' and LAMINA_SMOOTH_MPC add values.
 CACHE_SMOOTHING_MPC = (config.CROSSBOX_SMOOTHING_MPC,)
 NAMESPACE_RE = r"^r(?P<res>\d+)_s(?P<sig>[^_]+)_f(?P<fp>\d+)_(?P<crit>.+)_g(?P<g>[^_]+)_v(?P<ver>\d+)$"
 
@@ -67,7 +67,7 @@ def cache_inventory(root=None, keep_mpc=(), keep_cells=()):
     cells_ok = {f"{float(c):g}" for c in (sig0, *config.SMOOTHING_COMPARISON_SIGMAS, *FIXED_R_CELLS, *keep_cells)}
     mpcs = list(CACHE_SMOOTHING_MPC) + [float(m) for m in keep_mpc]
     from dtfelib.cli import smooth_mpc_env
-    env_mpc = smooth_mpc_env()                      # DTFE_SMOOTH_MPC
+    env_mpc = smooth_mpc_env()                      # LAMINA_SMOOTH_MPC
     if env_mpc:
         mpcs.append(float(env_mpc))
     try:
@@ -193,13 +193,13 @@ def cache_command(prune=False, yes=False, keep_mpc=(), keep_cells=(), root=None)
 
 # ---------------------------------------------------------------- cache --move
 
-# What reads or writes the cache: the figure / analysis scripts, the launcher and the binaries a Pipeline job
-# runs. A python whose command line names one of these is a user; the binaries are found by name. The launcher
+# What reads or writes the cache: the figure / analysis scripts, the launcher (the Qt app lamina-app; the old
+# Python one by its script) and the binaries a Pipeline job runs (and lamina). A python whose command line names one of these is a user; the binaries are found by name. The launcher
 # is matched by its script path whatever interpreter runs it (it may be the macOS host bundle Lamina.app).
 _CACHE_USER_SCRIPTS = re.compile(r"(?i)(?:python[^\s/]*|Lamina|DTFE Launcher)\s.*?(?:\banalyze\.py|\bselftest\.py|"
                                  r"\bplot_\w+\.py|\bvoid_outlines\.py|\bvoid_cache\.py)(?:\s|$)"
                                  r"|(?:^|[\s/])gui/app\.py(?:\s|$)")
-_DTFE_BINARY = r"^(PS-)?DTFE(-.*)?$"
+_DTFE_BINARY = r"^((PS-)?DTFE(-.*)?|lamina(-app)?)$"   # the binaries, lamina (catalogues) and the Qt app
 
 
 def _ps_table():
@@ -296,8 +296,8 @@ def move_cache(dest, yes=False, src=None, users=None, setting_file=None):
     dest = Path(os.path.expanduser(str(dest))).resolve()
     setting_file = Path(config.cache_setting_file() if setting_file is None else setting_file)
     print(f"Pipeline cache {src}" + ("" if src.is_dir() else " (absent)") + f" -> {dest}")
-    if os.environ.get('DTFE_CACHE_DIR'):
-        print("  note: DTFE_CACHE_DIR is set in this shell; it overrides the recorded setting wherever it is set")
+    if os.environ.get('LAMINA_ANALYSIS_CACHE'):
+        print("  note: LAMINA_ANALYSIS_CACHE is set in this shell; it overrides the recorded setting wherever it is set")
     src_r = src.resolve()
     if dest == src_r:
         print("  the cache is already there" + ("; recorded as the setting" if yes else ""))

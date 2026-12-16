@@ -139,7 +139,7 @@ namespace {
 
 /* '--gpu-share auto' (auto_tune.h): the per mille of a partitioned PS-DTFE GPU run's exact deposits that run on the GPU, the
    rest on the free cores (DTFE.cpp psResolveGpuShare). Only performance mixes the devices, unless everyMode ('mixed'); the
-   double build, DTFE_MASS_AUDIT, a small set (below DTFE_AUTO_MINN) and too few cores keep every partition on the GPU. Else
+   double build, LAMINA_MASS_AUDIT, a small set (below LAMINA_AUTO_MINN) and too few cores keep every partition on the GPU. Else
    the GPU takes 1/(1 + rho c), rounded to 0.05, in [0.5, 1]: c = N - 1.8 threads beside the GPU lanes (N = the start-up
    threads N0 in performance, else the mode's own, at most N0), rho = 0.09 (CPU/GPU deposit rate, fitted on the M1 Max). */
 long autoTuneGpuShare(User_options const &u, double const nParticles, std::string &why, bool const everyMode)
@@ -157,14 +157,14 @@ long autoTuneGpuShare(User_options const &u, double const nParticles, std::strin
         why = mode + ", the double build: every partition on the GPU";
         return 1000;
     }
-    if ( Env::flag( "DTFE_MASS_AUDIT" ) )
+    if ( Env::flag( "LAMINA_MASS_AUDIT" ) )
     {
-        why = mode + ", DTFE_MASS_AUDIT: every partition on the GPU";
+        why = mode + ", LAMINA_MASS_AUDIT: every partition on the GPU";
         return 1000;
     }
     // the tuner's small-set threshold, read as autoTunePartitioning reads it
     double minN = kAutoMinN;
-    if ( double const v = Env::real( "DTFE_AUTO_MINN", 0. ); v > 0. )
+    if ( double const v = Env::real( "LAMINA_AUTO_MINN", 0. ); v > 0. )
         minN = v;
     if ( nParticles < minN )
     {
@@ -218,7 +218,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
                         // (--serve keeps its single triangulation alive for every request)
 
     double minN = kAutoMinN;
-    if ( double const v = Env::real( "DTFE_AUTO_MINN", 0. ); v > 0. )
+    if ( double const v = Env::real( "LAMINA_AUTO_MINN", 0. ); v > 0. )
         minN = v;
 
     double const N = double(nParticles);
@@ -289,9 +289,9 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     // does not shrink them. Without this a points-only run (tiny --grid, so the grid term
     // vanishes) could pick a coarse split against a budget that ignores tens of GB.
     size_t nPts = autoTuneSamplePointCount( u.psSamplePointsFile );
-    if ( double const v = Env::real( "DTFE_AUTO_PTS_N", -1. ); v >= 0. )      // a plane that does not exist yet
+    if ( double const v = Env::real( "LAMINA_AUTO_PTS_N", -1. ); v >= 0. )      // a plane that does not exist yet
         nPts = size_t(v);
-    bool const ptsVelGrad = u.psPtsVelGrad or Env::flag( "DTFE_AUTO_PTS_VEL_GRAD" );
+    bool const ptsVelGrad = u.psPtsVelGrad or Env::flag( "LAMINA_AUTO_PTS_VEL_GRAD" );
     // Mean streams (containing tetrahedra) per point. No fixed number fits: it grows with the mass resolution. So it is
     // ESTIMATED from the particles themselves (psEstimateMeanStreams: Eulerian over Lagrangian volume of the
     // tessellation, on random Lagrangian patches) and budgeted above the estimate (autoTunePSPointStreams): the
@@ -380,7 +380,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     // pass's device call until their conversion or a failed call. Only under earlyWalk's conditions (single build, GPU
     // deposit, face pass, no NaN test hook); 0 otherwise.
     double const earlyFace = ( NO_DIM == 3 and metalActive and faceR > 0. and sizeof(Real) == 4
-                               and Env::integer( "DTFE_TEST_NAN_SHARE", 0 ) <= 0 ) ? faceR + fxFace : 0.;
+                               and Env::integer( "LAMINA_TEST_NAN_SHARE", 0 ) <= 0 ) ? faceR + fxFace : 0.;
     // One private copy of the CPU deposit's copy mode, per sub-grid cell: the Real accumulators of ONE pass (the passes
     // run one after the other, each copying only its grids that are not fixed-point sums: ps_interpolation.cc accBytes).
     // Subtracting the fixed-point and shared terms from both passes would be wrong both ways with u and a selected, and
@@ -422,7 +422,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
         auto const t0 = std::chrono::steady_clock::now();
         psPartitionSpans( *particles, u, padFrac, in.userNonCubic ? in.userK : nullptr, in.spanCells, in.spanUser,
                           in.spanMean, in.spanMeanUser );
-        if ( Env::flag( "DTFE_AUTO_TUNE_DEBUG" ) )
+        if ( Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )
         {
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS sub-grid spans (%.3f s), largest partition's cells per n^3 split "
                           "(measured / G/n+40):", std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() );
@@ -489,9 +489,9 @@ AutoTuneReport autoTunePartitioning(User_options &u,
        caustic mask, + the optional gradients/scalars (--pts-den-grad / --pts-vel-grad / --pts-scalar), + a point index and a
        locator; plus per point its position, bucket entry, offsets and the finalized outputs. KEEP IN SYNC with ps_point_eval.cc. */
     size_t nPts = autoTuneSamplePointCount( u.psSamplePointsFile );
-    if ( double const v = Env::real( "DTFE_AUTO_PTS_N", -1. ); v >= 0. )
+    if ( double const v = Env::real( "LAMINA_AUTO_PTS_N", -1. ); v >= 0. )
         nPts = size_t( v );
-    bool const ptsVelGrad = u.psPtsVelGrad or Env::flag( "DTFE_AUTO_PTS_VEL_GRAD" );
+    bool const ptsVelGrad = u.psPtsVelGrad or Env::flag( "LAMINA_AUTO_PTS_VEL_GRAD" );
     double bPtsVar = ( u.psPtsDenGrad ? 3. * double(sizeof(double)) : 0. ) + ( ptsVelGrad ? 9. * double(sizeof(double)) : 0. )
                    + ( u.psPtsScalar ? double(noScalarComp) * double(sizeof(double)) : 0. );
     double const bStreamRec = 5. * double(sizeof(double)) + 2. + bPtsVar + 4. + 8.;
@@ -501,7 +501,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     // ... and each point-walk thread fills one 16 MB block of records before it hands it over (HitSink), per partition
     double const ptsWalkBytes = nPts > 0 ? double(dtfeHardwareThreads()) * kHitSinkBlockBytes : 0.;
 
-    /* --scratch-dir: an allocation of at least DTFE_SCRATCH_MIN_GB (1 GB) is an mmap'ed file (scratch_alloc.cc), so full
+    /* --scratch-dir: an allocation of at least LAMINA_SCRATCH_MIN_GB (1 GB) is an mmap'ed file (scratch_alloc.cc), so full
        grids leave the RAM model one by one: a smaller grid stays on the heap (heapGrids), the largest file-backed one
        sets the start-up peak (scratchZeroFill), and after the loop the derived grids under it join them (heapPost). A
        partition's own blocks stay booked in full, files or not: they are its working memory, in the page cache (fitted on
@@ -538,7 +538,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     {
         bool const den  = u.aField.density or u.aField.velocity_tweb;
         bool const grad = u.aField.velocity_gradient or u.aField.selectedVelocityDerivatives();
-        bool const faceSupplies = NO_DIM == 3 and grad and u.faceGradient and not Env::flag( "DTFE_FACE_CHECK" );
+        bool const faceSupplies = NO_DIM == 3 and grad and u.faceGradient and not Env::flag( "LAMINA_FACE_CHECK" );
         bool const gradDeposited = grad and not faceSupplies;
         gpuVel  = u.aField.velocity or gradDeposited;
         gpuScal = u.aField.scalar or u.aField.scalar_gradient;
@@ -562,9 +562,9 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     // the count grid of the particles (StdTuneDensity: one pass); without particles in memory, the uniform count
     auto const tuneStart = std::chrono::steady_clock::now();
     StdTuneDensity dens;
-    // (DTFE_TEST_TUNE_UNIFORM=1, tests: the uniform count, as for a call without the particles, which the binaries
+    // (LAMINA_TEST_TUNE_UNIFORM=1, tests: the uniform count, as for a call without the particles, which the binaries
     // never make: tests/dtfe_auto_tune_check.sh M)
-    if ( particles != nullptr and not particles->empty() and not Env::flag( "DTFE_TEST_TUNE_UNIFORM" ) )
+    if ( particles != nullptr and not particles->empty() and not Env::flag( "LAMINA_TEST_TUNE_UNIFORM" ) )
         dens.build( *particles, u );
     double const countSec = std::chrono::duration<double>( std::chrono::steady_clock::now() - tuneStart ).count();
     // '--sample-points' evaluates ONE tessellation per partition (DTFE_parallel runs no thread split for it)
@@ -624,7 +624,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
         bool const den = ( u.aField.density or u.aField.velocity_tweb ) and ru.has( RU_DENSITY );
         bool const vel = u.aField.velocity and ru.has( RU_VELOCITY );
         bool const grad = ( u.aField.velocity_gradient or u.aField.selectedVelocityDerivatives() )
-                          and not ( NO_DIM == 3 and u.faceGradient and not Env::flag( "DTFE_FACE_CHECK" ) )
+                          and not ( NO_DIM == 3 and u.faceGradient and not Env::flag( "LAMINA_FACE_CHECK" ) )
                           and ru.has( RU_GRADIENT );
         bool const scal = u.aField.scalar and ru.has( RU_SCALAR );
         bool const sgrad = u.aField.scalar_gradient and ru.has( RU_SCALAR_GRADIENT );
@@ -637,10 +637,10 @@ AutoTuneReport autoTunePartitioning(User_options &u,
 #endif
     // ... and what '--per-tet-gradient' would book less per sub-domain cell, for the 'no split fits' warning's way out
     // (text only): the face sums, less the gradient words that route deposits in their place (the face default without
-    // DTFE_FACE_CHECK=1 skips them). None on the GPU deposit: without the face pass it deposits the gradient (host and
+    // LAMINA_FACE_CHECK=1 skips them). None on the GPU deposit: without the face pass it deposits the gradient (host and
     // device grids, snapshot) and extracts the velocities for it, which books more
     in.faceWayOutCell = gpuDeposit ? 0. : in.faceCell - ( ( in.faceCell > 0. and cpuGradWords
-                                                            and not Env::flag( "DTFE_FACE_CHECK" ) )
+                                                            and not Env::flag( "LAMINA_FACE_CHECK" ) )
                                                           ? 8. * double(noGradComp) : 0. );
     in.perTet            = perTet;
     in.snapWordFactor    = snapWordFactor;

@@ -11,6 +11,7 @@
 
 #include "catalogue_io.h"
 #include "grid_input.h"
+#include "util.h"  // cache_root()
 #include "voids.h"
 
 namespace lamina {
@@ -21,7 +22,7 @@ struct CatalogueOptions {
     bool python = false, no_raw = false, no_extrema = false, force = false;
     bool status_only = false;         // find the file and test it, never build (lamina voids --status)
     std::string out, cache_dir;
-    std::string gate = "ellipsoid";   // "none": no max-axis clause in the resolution gate (DTFE_VOID_GATE=none)
+    std::string gate = "ellipsoid";   // "none": no max-axis clause in the resolution gate (LAMINA_VOID_GATE=none)
 };
 
 struct CatalogueResult {
@@ -58,7 +59,6 @@ double sigma_cells_at(const OutputInput& in, const CatalogueOptions& o, double s
 // now (or o.memory_gb); 0 when none does.
 int blocks_that_fit(const OutputInput& in, const CatalogueOptions& o, double bytes_per_cell);
 
-// The folder where catalogues go when the grids' folder is not writable (LAMINA_CACHE_DIR, else the platform's).
-std::string cache_root();
+// cache_root() (util.h): catalogues go in its voids folder when the grids' folder is not writable
 
 }  // namespace lamina

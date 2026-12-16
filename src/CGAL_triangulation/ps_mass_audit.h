@@ -1,4 +1,4 @@
-/* DTFE_MASS_AUDIT=1: the PS-DTFE deposit's mass bookkeeping, a diagnostic (OFF by default: unset, none of it
+/* LAMINA_MASS_AUDIT=1: the PS-DTFE deposit's mass bookkeeping, a diagnostic (OFF by default: unset, none of it
    runs and every output is unchanged). Prints 'PS mass audit' lines to stderr per pass and per run, all sums in
    double in mass units; the closures it checks are in the audit lines. */
 
@@ -16,7 +16,7 @@ namespace PSMassAudit
     // read once. 2 adds the per-particle closure on ONE domain only (partition < 0): pass --partition 1 1 1 or --gpu
     inline int level()
     {
-        static int const v = int( Env::integer( "DTFE_MASS_AUDIT", 0 ) );
+        static int const v = int( Env::integer( "LAMINA_MASS_AUDIT", 0 ) );
         return v;
     }
     inline bool on() { return level() >= 1; }

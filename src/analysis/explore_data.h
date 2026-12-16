@@ -1,4 +1,4 @@
-// The data side of the Explore tab (python/gui/grids.py), no Qt: the field tables, which runs have grids (the TNG
+// The data side of the Explore tab (tests/reference/gui/grids.py), no Qt: the field tables, which runs have grids (the TNG
 // layout under the data root and the custom-snapshot output folders), and what each run's grids are (dimension,
 // cells, precision, box, redshift, the fields a map can show and how their velocity derivatives are meant).
 #pragma once
@@ -64,6 +64,8 @@ public:
     explicit operator bool() const { return !files.empty() && n > 0; }
 
     std::string root, dir, prefix, title, sim;
+    std::string group;                                    // '' (by sim: a simulation or the custom snapshots), or
+                                                          // kGroupOpened: opened by hand (Open Output…)
     std::optional<int64_t> snap;
     int dim = 3;
     int64_t n = 0;
@@ -117,6 +119,19 @@ std::optional<json::object> sidecar(const std::string& root);               // '
 std::optional<double> header_value(const std::string& file, const std::string& attr);
 std::optional<Box> custom_box(const json::object& settings);
 std::optional<double> custom_redshift(const json::object& settings);
+// the first menu's entries of outputs without a simulation (explore.py GROUP_CUSTOM, GROUP_OPENED)
+inline constexpr const char* kGroupCustom = "Custom snapshots";
+inline constexpr const char* kGroupOpened = "Opened files";
+// the first menu's entry an output belongs to: its simulation, else its group (opened by hand), else the custom snapshots
+std::string output_group(const OutputSet& o);
+// Open Output (explore._open_other, extended: Luuk's choice of 16 Dec): the output a file belongs to -- any of its grid
+// files ('<root>.a_<suffix>' or '<root>.<suffix>' of any field) or its settings sidecar '<root>.gui.json' -- and every
+// output with a grid file in a folder (not below it), by name
+std::string output_root_of(const std::string& file);
+std::vector<std::string> output_roots_in(const std::string& folder);
+// an output opened by hand: its sidecar's box, redshift and dimension (titled 'opened · <dir>/<prefix>'); falsy when no
+// grid next to it can be read
+std::shared_ptr<OutputSet> opened_output(const std::string& root);
 // (menu title, run) for every run with grids: the TNG layout under the data root, then the custom output folders
 std::vector<std::pair<std::string, std::shared_ptr<OutputSet>>> find_outputs(const std::string& data_root,
                                                                              const std::vector<std::string>& extra_dirs);

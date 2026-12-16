@@ -27,7 +27,7 @@ values at the cell centre. Both programs compute the cell averages in one of two
 ## Device
 
 On a `METAL=1` build each program puts its grid work on the GPU where that work has a GPU path (standard DTFE's Fast
-average and point evaluation stay on the CPU); `--gpu` asks for the GPU, `DTFE_GPU=0` keeps the CPU. In an Exact
+average and point evaluation stay on the CPU); `--gpu` asks for the GPU, `LAMINA_GPU=0` keeps the CPU. In an Exact
 PS-DTFE run split into partitions, `--gpu-share` sends a share of the partitions to the free CPU cores at the same
 time (`auto`, the default, does so only in `performance`). The run log names the device and why.
 
@@ -55,7 +55,7 @@ mode, each program choosing its own plan:
 **The automatic split.** Without `--partition` and `--max-concurrent` the program chooses both from the particle
 count, the grid, the fields and the machine, and prints its choice and the predicted peak in an `AUTO-TUNE:` line;
 options you give always win, and `--partition 1 1 1` keeps one tessellation. The budget is 60% of the RAM
-(`DTFE_MEM_FRACTION`), never more than the other programs leave free less 4 GB (`DTFE_MEM_BUDGET_GB` sets it
+(`LAMINA_MEM_FRACTION`), never more than the other programs leave free less 4 GB (`LAMINA_MEM_BUDGET_GB` sets it
 outright). `--auto-tune-report` prints the plan and exits. The `SUMMARY` at the end of a run compares the predicted
 peak with the measured one.
 
@@ -71,7 +71,7 @@ local, non-synced volume.
 on the same inputs load them, whatever their grid, fields or sample points. Any change that would alter them is a
 miss and a rebuild, never a wrong result. A PS-DTFE `--grid-window` run (a zoom, a stack's runs) loads only the
 cells within reach of its window from a cached partition that has an occupancy map, with byte-identical grids;
-`DTFE_WINDOW_LOAD=0` loads every cell. A PS-DTFE composite server with `--flat-mesh` answers each partition from a
+`LAMINA_WINDOW_LOAD=0` loads every cell. A PS-DTFE composite server with `--flat-mesh` answers each partition from a
 flat mesh beside its cached tessellation (`<cache file>.flat`: the tetrahedra it owns, their vertices and a cell index
 as plain arrays, about half the cache's size), written the first time and mapped from then on: no partition is
 reloaded between requests, and the answers are bit-identical. Explore's server and `./lamina stack --method point` use

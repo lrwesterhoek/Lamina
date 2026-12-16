@@ -18,10 +18,10 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 cd "${ROOT}"
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 
 N="${N:-32}"; GRID="${GRID:-64}"; BOX=100.0
-TMP="${DTFE_TEST_TMP}"
+TMP="${LAMINA_TEST_TMP}"
 # tessellation caches must live on a LOCAL, non-synced volume (the binary refuses iCloud Drive)
 TESS_BASE="$(mktemp -d "${TMPDIR:-/tmp}/dtfe-pxs-tess.XXXXXX")"
 trap 'rm -rf "${TESS_BASE}"' EXIT
@@ -81,7 +81,7 @@ run "${PS_BIN}" "${TMP}/pxs_ps_c"    --sample-points "${CENTRES}"
 run "${PS_BIN}" "${TMP}/pxs_ps_p"    --sample-points "${PARTS}"
 run "${PS_BIN}" "${TMP}/pxs_ps_c_P2" --sample-points "${CENTRES}" --partition 2 2 2
 run "${PS_BIN}" "${TMP}/pxs_ps_p_P2" --sample-points "${PARTS}"   --partition 2 2 2
-DTFE_PTS_THREADS=1 run "${PS_BIN}" "${TMP}/pxs_ps_c_T1" --sample-points "${CENTRES}"
+LAMINA_PTS_THREADS=1 run "${PS_BIN}" "${TMP}/pxs_ps_c_T1" --sample-points "${CENTRES}"
 # (at the standard server's padding, dtfelib.estimator.STANDARD_PADDING: V5 compares them with it bit for bit)
 run "${DTFE_BIN}"    "${TMP}/pxs_st_c"    --sample-points "${CENTRES}" --padding 15
 run "${DTFE_BIN}"    "${TMP}/pxs_st_p"    --sample-points "${PARTS}"   --padding 15
@@ -120,7 +120,7 @@ PYTHONPATH="${ROOT}/python${PYTHONPATH:+:${PYTHONPATH}}" \
 import sys
 import h5py
 import numpy as np
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
 tmp, snap, centres, parts = sys.argv[1:5]
 gpu_built = sys.argv[5] == "1"
@@ -164,7 +164,7 @@ if gpu_built:
         gs = np.fromfile(f"{tmp}/{root}.streams", dtype=REAL)
         gu = np.fromfile(f"{tmp}/{root}.hidden_streams", dtype=REAL)
         nd = int((gs != g1).sum()) + int((gu != u1).sum())
-        if _os.environ.get("DTFE_TEST_PRECISION") == "double":
+        if _os.environ.get("LAMINA_TEST_PRECISION") == "double":
             # the double build hands the float GPU kernels float copies of its tetrahedra.
             check(tag, nd <= 1e-4 * g1.size,
                   f"--gpu{' --partition 2 2 2' if tag == 'D4' else ''} vs CPU (double build): '.streams' "
@@ -186,7 +186,7 @@ check("S2", st_p.min() == 1 and st_p.max() == 1,
 
 from dtfelib import Estimator as _Estimator
 import os as _os2
-PREC = _os2.environ.get("DTFE_TEST_PRECISION", "single")      # tests/precision.sh
+PREC = _os2.environ.get("LAMINA_TEST_PRECISION", "single")      # tests/precision.sh
 PSBIN = "./PS-DTFE-double" if PREC == "double" else "./PS-DTFE"
 class Estimator(_Estimator):          # every server of this suite (from_arrays too) runs the precision under test
     def __init__(self, *a, **kw):
@@ -360,14 +360,14 @@ for part in (2, (3, 2, 1)):
     msg.append(f"{part}: coverage {f.streams.min()}..{f.streams.max()}, max rel {rel:.1e}")
 check("C3", ok, "standard composite, " + "; ".join(msg))
 import subprocess
-os.environ["DTFE_MEM_BUDGET_GB"] = "0.02"
+os.environ["LAMINA_MEM_BUDGET_GB"] = "0.02"
 try:
     os.makedirs(f"{sys.argv[8]}/A")
     with Estimator(snap, mpc_unit=1, tessellation_cache=f"{sys.argv[8]}/A") as est:
         auto = est(P)
         nparts = est.n_partitions
 finally:
-    del os.environ["DTFE_MEM_BUDGET_GB"]
+    del os.environ["LAMINA_MEM_BUDGET_GB"]
 side = round(nparts ** (1 / 3))
 ref = subprocess.run([PSBIN, snap, f"{tmp}/pxs_auto_ref", "--grid", "16", "--periodic", "--field", "density",
                       "--input-format", "105", "--mpc-unit", "1", "--sample-points", parts, "--partition",
@@ -380,16 +380,16 @@ check("C4", nparts > 1 and side ** 3 == nparts and same,
 
 import re
 def budget_session(budget_gb, requests, name):
-    """a composite session from the C2 cache under DTFE_SERVE_BUDGET_GB; its answers, its reported
+    """a composite session from the C2 cache under LAMINA_SERVE_BUDGET_GB; its answers, its reported
     resident count and its progress log"""
     log = f"{sys.argv[8]}/{name}.log"
-    os.environ["DTFE_SERVE_BUDGET_GB"] = repr(float(budget_gb))
+    os.environ["LAMINA_SERVE_BUDGET_GB"] = repr(float(budget_gb))
     try:
         with Estimator(snap, partition=2, tessellation_cache=tess, progress=True, log_path=log, **kw) as est:
             outs = [est(q) for q in requests]
             nres = est.resident
     finally:
-        del os.environ["DTFE_SERVE_BUDGET_GB"]
+        del os.environ["LAMINA_SERVE_BUDGET_GB"]
     return outs, nres, open(log, errors="replace").read()
 def loaded_per_request(text):
     return [int(v) for v in re.findall(r"\[request done\] \d+ points, \d+ of \d+ partitions, (\d+) loaded", text)]

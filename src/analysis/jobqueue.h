@@ -1,6 +1,6 @@
 // The launcher's queue without Qt: a job frozen when it is queued (its settings, not its commands: those are worked
 // out when it starts), its line and details in the Queue tab, the queue as the settings keep it. The Qt app's run
-// panel runs it; python/gui/runspec.py (QueuedJob) and app_run.py (the queue) do the same until the app replaces them,
+// panel runs it; tests/reference/gui/runspec.py (QueuedJob) and app_run.py (the queue) do the same until the app replaces them,
 // and tests/py_lamina_jobrun_test.py holds the two to the same queue.
 #pragma once
 #include <memory>
@@ -31,6 +31,17 @@ struct VoidsJob {
     std::string summary() const;
 };
 
+// Explore's 'Make column copy' (choice 43): lamina columns on a slice stack, so its cuts at fixed u read fast
+struct ColumnsJob {
+    std::string path;                  // the stack's folder
+    std::vector<std::string> fields;   // empty: all it holds
+    static ColumnsJob from_dict(const json::object& d);
+    json::object to_dict() const;
+    std::vector<jobs::Step> steps() const;
+    jobs::Problems problems() const;
+    std::string summary() const;
+};
+
 // One job of any kind built from its settings.
 class Built {
 public:
@@ -45,6 +56,7 @@ public:
     const jobs::DataSpec* data() const { return data_ ? &*data_ : nullptr; }
     const jobs::PlotSpec* plots() const { return plots_ ? &*plots_ : nullptr; }
     const VoidsJob* voids() const { return voids_ ? &*voids_ : nullptr; }
+    const ColumnsJob* columns() const { return columns_ ? &*columns_ : nullptr; }
 
 private:
     std::string kind_;
@@ -52,6 +64,7 @@ private:
     std::optional<jobs::DataSpec> data_;
     std::optional<jobs::PlotSpec> plots_;
     std::optional<VoidsJob> voids_;
+    std::optional<ColumnsJob> columns_;
 };
 
 struct QueuedJob {

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The standard-DTFE GPU deposit ('--gpu', ./DTFE): chunk checkpoints, cause-aware retry and exact fixed-point sums that make
-# runs byte-identical. DTFE_GPU_FAULT_AT=<k>[:innocent|timeout|oom|persist] fails the k-th buffer AFTER it ran, so only a
-# correct restore keeps the grids exact. PS twin: tests/gpu_retry_check.sh. Pinned chunks (DTFE_GPU_CHUNK 4096), checkpoint every 2 buffers.
+# runs byte-identical. LAMINA_GPU_FAULT_AT=<k>[:innocent|timeout|oom|persist] fails the k-th buffer AFTER it ran, so only a
+# correct restore keeps the grids exact. PS twin: tests/gpu_retry_check.sh. Pinned chunks (LAMINA_GPU_CHUNK 4096), checkpoint every 2 buffers.
 #   R5  the failed buffers are counted in the deposit's summary lines
 #   R6  the run's closing 'GPU deposit retries: N' line counts the retries by cause
 # Usage: tests/dtfe_gpu_retry_check.sh [--no-build]   (--no-build is accepted and ignored)
@@ -9,12 +9,12 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
-source "${SCRIPT_DIR}/precision.sh"     # DTFE_TEST_PRECISION=double: the double pair
+source "${SCRIPT_DIR}/precision.sh"     # LAMINA_TEST_PRECISION=double: the double pair
 precision_require "${DTFE_BIN}"
 [ -x "${DTFE_BIN}" ] || { echo "FAIL: ${DTFE_BIN} is not built"; exit 1; }
 OBJ="$DTFE_OBJ"
 require_gpu_backend "$OBJ"                                # SKIP without a Metal build (tests/lib.sh)
-TMP="${DTFE_TEST_TMP}/dtfe_gpu_retry_check"
+TMP="${LAMINA_TEST_TMP}/dtfe_gpu_retry_check"
 mkdir -p "$TMP"
 SNAP="$TMP/waves.hdf5"
 [ -f "$SNAP" ] || "$PY" tests/generate_ps_test_data.py --out "$SNAP" --n 48 --box 100 --amplitude-factor 1.8 \
@@ -27,35 +27,35 @@ run() { local out="$1"; shift; "$@" > "$out.log" 2>&1 || { echo "FAIL: $(basenam
             && { echo "FAIL: $(basename "$out") fell back to the CPU (see $out.log)"; exit 1; }; return 0; }
 # pinned opening chunks (the controller rescales by elapsed time from there; every chunk starts at a multiple of
 # 256 items, which the exact sums need) and a checkpoint every 2 buffers
-export DTFE_GPU_CHUNK=4096 DTFE_GPU_CHECKPOINT_CHUNKS=2
-unset DTFE_GPU_FAULT_AT DTFE_GPU_ITEMS
+export LAMINA_GPU_CHUNK=4096 LAMINA_GPU_CHECKPOINT_CHUNKS=2
+unset LAMINA_GPU_FAULT_AT LAMINA_GPU_ITEMS
 C=(--grid 32 --periodic --input-format 105 --mpc-unit 1 --verbose 2 --field density_a velocity_a gradient_a --partition 1 1 1)
 ONE=(--max-concurrent 1)                 # one sub-domain: one batch, so 'buffer k' is a buffer of that batch
 # The kernels of E1's item and per-tet runs, R1, R3, R7 and N1 are the Monte-Carlo ones, so those runs and E2's CPU
 # run pass '--sampled' (the exact average is the default).
 echo ">> E1: two fault-free runs with different opening chunks (item kernel over 9 sub-domains, per-tet kernel, exact)"
-run "$TMP/a1" env DTFE_GPU_TIMING=1 "${DTFE_BIN}" "$SNAP" "$TMP/a1" "${C[@]}" --gpu --sampled
-run "$TMP/a2" env DTFE_GPU_CHUNK=65536 "${DTFE_BIN}" "$SNAP" "$TMP/a2" "${C[@]}" --gpu --sampled
-run "$TMP/k1" env DTFE_GPU_ITEMS=0 "${DTFE_BIN}" "$SNAP" "$TMP/k1" "${C[@]}" --gpu --sampled
-run "$TMP/k2" env DTFE_GPU_ITEMS=0 DTFE_GPU_CHUNK=25088 "${DTFE_BIN}" "$SNAP" "$TMP/k2" "${C[@]}" --gpu --sampled
-run "$TMP/x1" env DTFE_GPU_TIMING=1 "${DTFE_BIN}" "$SNAP" "$TMP/x1" "${C[@]}" --gpu --exact
-run "$TMP/x2" env DTFE_GPU_CHUNK=1024 "${DTFE_BIN}" "$SNAP" "$TMP/x2" "${C[@]}" --gpu --exact
+run "$TMP/a1" env LAMINA_GPU_TIMING=1 "${DTFE_BIN}" "$SNAP" "$TMP/a1" "${C[@]}" --gpu --sampled
+run "$TMP/a2" env LAMINA_GPU_CHUNK=65536 "${DTFE_BIN}" "$SNAP" "$TMP/a2" "${C[@]}" --gpu --sampled
+run "$TMP/k1" env LAMINA_GPU_ITEMS=0 "${DTFE_BIN}" "$SNAP" "$TMP/k1" "${C[@]}" --gpu --sampled
+run "$TMP/k2" env LAMINA_GPU_ITEMS=0 LAMINA_GPU_CHUNK=25088 "${DTFE_BIN}" "$SNAP" "$TMP/k2" "${C[@]}" --gpu --sampled
+run "$TMP/x1" env LAMINA_GPU_TIMING=1 "${DTFE_BIN}" "$SNAP" "$TMP/x1" "${C[@]}" --gpu --exact
+run "$TMP/x2" env LAMINA_GPU_CHUNK=1024 "${DTFE_BIN}" "$SNAP" "$TMP/x2" "${C[@]}" --gpu --exact
 echo ">> E2: the CPU"
 "${DTFE_BIN}" "$SNAP" "$TMP/c1" "${C[@]}" --sampled > "$TMP/c1.log" 2>&1 || { echo "FAIL: the CPU run (see $TMP/c1.log)"; exit 1; }
 echo ">> R1: one batch, without and with an innocent-victim fault at buffer 3"
 run "$TMP/t0" "${DTFE_BIN}" "$SNAP" "$TMP/t0" "${C[@]}" "${ONE[@]}" --gpu --sampled
-run "$TMP/t1" env DTFE_GPU_FAULT_AT=3 "${DTFE_BIN}" "$SNAP" "$TMP/t1" "${C[@]}" "${ONE[@]}" --gpu --sampled
+run "$TMP/t1" env LAMINA_GPU_FAULT_AT=3 "${DTFE_BIN}" "$SNAP" "$TMP/t1" "${C[@]}" "${ONE[@]}" --gpu --sampled
 echo ">> R2: --exact, without and with an out-of-memory fault at buffer 3"
 run "$TMP/e0" "${DTFE_BIN}" "$SNAP" "$TMP/e0" "${C[@]}" "${ONE[@]}" --gpu --exact
-run "$TMP/e1" env DTFE_GPU_FAULT_AT=3:oom "${DTFE_BIN}" "$SNAP" "$TMP/e1" "${C[@]}" "${ONE[@]}" --gpu --exact
+run "$TMP/e1" env LAMINA_GPU_FAULT_AT=3:oom "${DTFE_BIN}" "$SNAP" "$TMP/e1" "${C[@]}" "${ONE[@]}" --gpu --exact
 echo ">> R3: --partition 2 2 2 over 9 threads, without and with a watchdog fault at buffer 9"
 P=(--grid 32 --periodic --input-format 105 --mpc-unit 1 --verbose 2 --field density_a velocity_a gradient_a --partition 2 2 2)
 run "$TMP/p0" "${DTFE_BIN}" "$SNAP" "$TMP/p0" "${P[@]}" --gpu --sampled
-run "$TMP/p1" env DTFE_GPU_FAULT_AT=9:timeout "${DTFE_BIN}" "$SNAP" "$TMP/p1" "${P[@]}" --gpu --sampled
+run "$TMP/p1" env LAMINA_GPU_FAULT_AT=9:timeout "${DTFE_BIN}" "$SNAP" "$TMP/p1" "${P[@]}" --gpu --sampled
 echo ">> R7: the same watchdog fault, then the pace recovers after a clean stretch (set to 0 s)"
-run "$TMP/p2" env DTFE_GPU_FAULT_AT=9:timeout DTFE_GPU_PACE_RECOVER_SEC=0 "${DTFE_BIN}" "$SNAP" "$TMP/p2" "${P[@]}" --gpu --sampled
+run "$TMP/p2" env LAMINA_GPU_FAULT_AT=9:timeout LAMINA_GPU_PACE_RECOVER_SEC=0 "${DTFE_BIN}" "$SNAP" "$TMP/p2" "${P[@]}" --gpu --sampled
 echo ">> R4: --exact, a persistent fault from buffer 3 on: the sub-domain goes to the CPU"
-ALLOW_CPU=1 run "$TMP/y1" env DTFE_GPU_FAULT_AT=3:persist "${DTFE_BIN}" "$SNAP" "$TMP/y1" "${C[@]}" "${ONE[@]}" --gpu --exact
+ALLOW_CPU=1 run "$TMP/y1" env LAMINA_GPU_FAULT_AT=3:persist "${DTFE_BIN}" "$SNAP" "$TMP/y1" "${C[@]}" "${ONE[@]}" --gpu --exact
 echo ">> R8: a --sample-points plane with --exact, a persistent fault: every partition on the threaded CPU average"
 "$PY" - "$TMP/plane.bin" <<'PYEOF' || { echo "FAIL: R8 points"; exit 1; }
 import sys, numpy as np
@@ -65,16 +65,16 @@ np.stack([X.ravel(), Y.ravel(), np.full(X.size, 50.3)], 1).astype(np.float64).to
 PYEOF
 PL=(--grid 32 --periodic --input-format 105 --mpc-unit 1 --verbose 2 --padding 15 --field density_a velocity_a gradient_a
     --exact --partition 2 2 2 --max-concurrent 1 --sample-points "$TMP/plane.bin" --pts-vel-grad)
-ALLOW_CPU=1 run "$TMP/v1" env DTFE_GPU_FAULT_AT=3:persist DTFE_DEPOSIT_THREADS=4 "${DTFE_BIN}" "$SNAP" "$TMP/v1" "${PL[@]}" --gpu
-env DTFE_DEPOSIT_THREADS=1 "${DTFE_BIN}" "$SNAP" "$TMP/v0" "${PL[@]}" > "$TMP/v0.log" 2>&1 \
+ALLOW_CPU=1 run "$TMP/v1" env LAMINA_GPU_FAULT_AT=3:persist LAMINA_DEPOSIT_THREADS=4 "${DTFE_BIN}" "$SNAP" "$TMP/v1" "${PL[@]}" --gpu
+env LAMINA_DEPOSIT_THREADS=1 "${DTFE_BIN}" "$SNAP" "$TMP/v0" "${PL[@]}" > "$TMP/v0.log" 2>&1 \
     || { echo "FAIL: the one-thread CPU plane run (see $TMP/v0.log)"; exit 1; }
-echo ">> N1: the non-finite guard (DTFE_TEST_NAN_SHARE=50: NaN vertex densities in about one tetrahedron in 50)"
-run "$TMP/n1" env DTFE_TEST_NAN_SHARE=50 "${DTFE_BIN}" "$SNAP" "$TMP/n1" "${C[@]}" "${ONE[@]}" --gpu --sampled
+echo ">> N1: the non-finite guard (LAMINA_TEST_NAN_SHARE=50: NaN vertex densities in about one tetrahedron in 50)"
+run "$TMP/n1" env LAMINA_TEST_NAN_SHARE=50 "${DTFE_BIN}" "$SNAP" "$TMP/n1" "${C[@]}" "${ONE[@]}" --gpu --sampled
 echo ">> N2: the same under --exact (the run-wide 128-bit words)"
-run "$TMP/n2" env DTFE_TEST_NAN_SHARE=50 "${DTFE_BIN}" "$SNAP" "$TMP/n2" "${C[@]}" "${ONE[@]}" --gpu --exact
+run "$TMP/n2" env LAMINA_TEST_NAN_SHARE=50 "${DTFE_BIN}" "$SNAP" "$TMP/n2" "${C[@]}" "${ONE[@]}" --gpu --exact
 "$PY" - "$TMP" <<'PYEOF'
 import numpy as np, re, sys
-import os as _os; REAL = np.dtype(_os.environ.get("DTFE_TEST_REAL", "float32"))   # tests/precision.sh
+import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 from pathlib import Path
 tmp = Path(sys.argv[1]); fails = 0
 GRIDS = ("a_den", "a_vel", "a_velGrad")
@@ -102,7 +102,7 @@ def by_cause(name):   # the last 'GPU deposit retries:' line of the run, as (N, 
     return tuple(int(x) for x in m[-1]) if m else None
 
 for a, b, what in (("a1", "a2", "item kernel, 9 sub-domains, opening chunk 4096 vs 65536"),
-                   ("k1", "k2", "per-tet kernel (DTFE_GPU_ITEMS=0), opening chunk 4096 vs 25088"),
+                   ("k1", "k2", "per-tet kernel (LAMINA_GPU_ITEMS=0), opening chunk 4096 vs 25088"),
                    ("x1", "x2", "--exact, opening chunk 4096 vs 1024")):
     ok, detail = same(a, b)
     check("E1", ok, f"{what}: byte-identical grids ({detail})")

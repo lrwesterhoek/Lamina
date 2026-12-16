@@ -1,4 +1,5 @@
 #include "util.h"
+#include "../env_knobs.h"
 
 #include <cctype>
 #include <cerrno>
@@ -145,6 +146,35 @@ void dump(std::string& out, const json::value& v, int indent, int level) {
 }
 
 }  // namespace
+
+// lamina's cache root (declared in util.h): LAMINA_CACHE_DIR, else the platform's user cache
+std::string cache_root() {
+    if (const char* e = std::getenv("LAMINA_CACHE_DIR")) return e;
+#ifdef __APPLE__
+    if (const char* h = std::getenv("HOME")) return (fs::path(h) / "Library" / "Caches" / "lamina").string();
+#endif
+    if (const char* x = std::getenv("XDG_CACHE_HOME")) return (fs::path(x) / "lamina").string();
+    if (const char* h = std::getenv("HOME")) return (fs::path(h) / ".cache" / "lamina").string();
+    return (fs::temp_directory_path() / "lamina").string();
+}
+
+std::string legacy_cache_dir() {
+    const char* h = std::getenv("HOME");
+    if (!h || !*h) return "";
+    std::vector<fs::path> c;
+#ifdef __APPLE__
+    c.push_back(fs::path(h) / "Library" / "Caches" / "DTFE");
+#else
+    if (const char* x = std::getenv("XDG_CACHE_HOME"); x && *x) c.push_back(fs::path(x) / "dtfe");
+    c.push_back(fs::path(h) / ".cache" / "dtfe");
+    c.push_back(fs::path(h) / ".cache" / "DTFE");
+#endif
+    for (const auto& d : c) {
+        std::error_code ec;
+        if (fs::is_directory(d, ec)) return d.string();
+    }
+    return "";
+}
 
 FileStamp file_stamp(const std::string& path) {
     struct stat st {};
@@ -360,7 +390,7 @@ std::string now_text() {
 }
 
 double available_memory_bytes() {
-    if (const char* e = std::getenv("DTFE_FREE_GB")) return std::atof(e) * 1e9;
+    if (const char* e = ::Env::value("LAMINA_FREE_GB")) return std::atof(e) * 1e9;
 #ifdef __APPLE__
     vm_statistics64_data_t vs;
     mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;

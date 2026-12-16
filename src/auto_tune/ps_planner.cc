@@ -186,7 +186,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
     bool laneShareOn(int n) const
     {
         return NO_DIM == 3 and metalActive and sizeof(Real) == 4
-               and not Env::flag( "DTFE_MASS_AUDIT" ) and nPts > 0 and partsOf( n ) > 1. and not u.psWindowOn
+               and not Env::flag( "LAMINA_MASS_AUDIT" ) and nPts > 0 and partsOf( n ) > 1. and not u.psWindowOn
                and gpuSubCells( n ) <= kGpuCellCap   // (a larger sub-grid is deposited on the CPU: choose()'s warning)
                and not ( mixed and ( n < 2 or faceR > 0. or u.psGpuShareMille < 500 ) );
     }
@@ -227,7 +227,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
     }
     // the TBB insert's copies of one partition, bytes, at inFlight partitions in flight: where the insert runs in
     // parallel (autoTuneParallelInsert: >= 2 threads per partition and a partition of at least the default rule's
-    // parallelInsertMinPoints padded points, or forced by the flag or by DTFE_TRIANGULATION_THREADS). 0 elsewhere
+    // parallelInsertMinPoints padded points, or forced by the flag or by LAMINA_TRIANGULATION_THREADS). 0 elsewhere
     double parInsertBytes(int n, int inFlight) const
     {
         double const padded = N / partsOf( n ) * padFactorOf( n );
@@ -340,10 +340,10 @@ struct AutoTunePSPlanner : AutoTunePSInputs
         report.maxConcurrent = std::max( c, 1 );
         // partitions in flight: never more than there are (one domain x 10 threads is ONE domain, not ten)
         int const inFlight = int( std::min( double(report.maxConcurrent), partsOf( report.partition ) ) );
-        if ( Env::flag( "DTFE_AUTO_TUNE_DEBUG" ) )   // what the plan books per partition sub-grid
+        if ( Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )   // what the plan books per partition sub-grid
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS booked sub-grid: %.0f cells (split %d, %.0f partitions)\n",
                           subGridCells( report.partition ), report.partition, partsOf( report.partition ) );
-        if ( mixed and report.partition >= 2 and Env::flag( "DTFE_AUTO_TUNE_DEBUG" ) )   // a mixed lane's terms
+        if ( mixed and report.partition >= 2 and Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )   // a mixed lane's terms
         {
             double cpu = 0., gpuPre = 0.;
             mixedLane( report.partition, cpu, gpuPre );
@@ -352,10 +352,10 @@ struct AutoTunePSPlanner : AutoTunePSInputs
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS mixed lane: cpu %.3f GB, gpu pre-lock %.3f GB, once %.3f GB, "
                           "after the lock %.3f GB\n", cpu/1.e9, gpuPre/1.e9, once/1.e9, afterLock/1.e9 );
         }
-        if ( metalActive and faceR > 0. and Env::flag( "DTFE_AUTO_TUNE_DEBUG" ) )   // a face pass's GPU lane
+        if ( metalActive and faceR > 0. and Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )   // a face pass's GPU lane
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS GPU lane grids: hold %.0f B/cell, after the hold %.0f B/cell\n",
                           gpuCellBytes(), gpuAfterHoldCellBytes( report.partition ) );
-        if ( earlyFace > 0. and Env::flag( "DTFE_AUTO_TUNE_DEBUG" ) )   // the face walk beside the GPU deposit
+        if ( earlyFace > 0. and Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )   // the face walk beside the GPU deposit
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS face walk beside the GPU deposit: face sums %.0f B/cell held "
                           "through the device call\n", earlyFace );
         // ... and those words of one partition, on the report line where they are booked (beside every lane's hold)
@@ -373,7 +373,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
             report.inFlightCap = laneShareCap( report.partition );
             laneCover = std::min( laneShareCover(), double(inFlight - 1) * report.laneOnce );   // never above whole lanes
         }
-        if ( share and laneShareOn( report.partition ) and Env::flag( "DTFE_AUTO_TUNE_DEBUG" ) )   // memorySplit's plans
+        if ( share and laneShareOn( report.partition ) and Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )   // memorySplit's plans
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS lane share: first lane %.3f GB, each other %.3f GB, spread %.3f, "
                           "share %.3f, scratch grids %.3f GB, used for 2 to %d in flight (%d planned)\n",
                           partitionBytes( report.partition )/1.e9,
@@ -404,7 +404,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
         report.reserveRecords = ptsRecordBytes;
         // one partition in flight on the GPU: its own sub-grids beside the device's hold (loneLaneSubGrids)
         double const lone = inFlight == 1 ? loneLaneSubGrids( report.partition ) : 0.;
-        if ( lone > 0. and Env::flag( "DTFE_AUTO_TUNE_DEBUG" ) )
+        if ( lone > 0. and Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS one partition in flight: its own sub-grids beside the device's "
                           "hold, %.0f B/cell x %.0f cells = %.3f GB\n", bCellDeposit,
                           subGridCells( report.partition ),
@@ -435,7 +435,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
         // normR adds beyond that counts)
         double const normPeak = normR > 0.
             ? fixed + ( scratchOn ? 0. : gridTotal * std::max( 0., bCellDeposit + normR - bCell ) ) : 0.;
-        if ( normR > 0. and Env::flag( "DTFE_AUTO_TUNE_DEBUG" ) )
+        if ( normR > 0. and Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS normalization: the regular part's twins and the stream "
                           "average's divergence %.0f B/cell beside the deposit phase's %.0f (bCell %.0f), %.3f GB in "
                           "all\n", normR, bCellDeposit, bCell, normPeak/1.e9 );
@@ -450,7 +450,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
                     << "(~" << report.reservePeak/1.e9 << " GB in all) exceed the partition loop's ~"
                     << loopPeak/1.e9 << " GB; the plan is the loop's"
                     << ( report.reservePeak > budget ? " -- and no split lowers it: it is over the budget whatever the"
-                                                        " plan (a smaller grid, fewer fields, a larger DTFE_MEM_BUDGET_GB,"
+                                                        " plan (a smaller grid, fewer fields, a larger LAMINA_MEM_BUDGET_GB,"
                                                         " or Linux, where the zero fill goes to the file)" : "" )
                     << ".\n" << MESSAGE::Flush;
         return report;
@@ -563,7 +563,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
         char b[96];
         snprintf( b, sizeof(b), "%.0f B/cell (%.3g GB)", extra, extra*gridTotal/1.e9 );
         return "the face gradient (" + u.faceGradientSource + ") adds " + b + " to the full-resolution grids and its "
-               "face sums to every partition: '--per-tet-gradient' or DTFE_FACE_GRADIENT=0 leaves them out (the "
+               "face sums to every partition: '--per-tet-gradient' or LAMINA_FACE_GRADIENT=0 leaves them out (the "
                "velocity gradient is then the stream average of each stream's own gradient)";
     }
 

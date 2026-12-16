@@ -62,12 +62,12 @@ struct SnapshotMeta {
 SnapshotMeta read_snapshot_meta(const std::string& combined);
 std::string first_combined_in(const std::string& dir);       // sorted combined_*.hdf5, '' when none
 
-// The data root and simulation folders (dtfelib.cli): DTFE_DATA_ROOT (~ expanded; throws without one), a simulation's
+// The data root and simulation folders (dtfelib.cli): LAMINA_DATA_ROOT (~ expanded; throws without one), a simulation's
 // folder flat <root>/<sim> or per family <root>/<family>/<sim> (an existing one wins), its snapdir_NNN.
 std::string require_data_root();
 std::string sim_dir(const std::string& sim);
 std::string snapdir_path(const std::string& sim, int snap);
-// The simulation: 'sim' when given, else DTFE_SIM; throws "no simulation given: ..." without either.
+// The simulation: 'sim' when given, else LAMINA_SIM; throws "no simulation given: ..." without either.
 std::string require_sim(const std::string& sim);
 
 class FieldSet {

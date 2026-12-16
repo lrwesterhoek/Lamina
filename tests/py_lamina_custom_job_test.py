@@ -1,4 +1,4 @@
-"""lamina job custom (src/analysis/jobs_custom.cc) against the launcher's Python (python/gui/runspec_custom.py), which
+"""lamina job custom (src/analysis/jobs_custom.cc) against the launcher's Python (tests/reference/gui/runspec_custom.py), which
 the Qt app replaces: the same Custom job (the program on one snapshot file) worked out from the same saved settings.
   * probes: the snapshot-file probes on HDF5 snapshots of every shape (3D, 2D, without initial positions, a header
     whose BoxSize is not one number, a PartType that is a dataset, not HDF5 at all) and text snapshots (4 and 6
@@ -19,7 +19,7 @@ from pathlib import Path
 
 from _harness import REPO, Skip, check, setup, summary
 
-TMP = Path(setup("lamina_cjob_", paths=("python", "python/gui", "tests"), mpl_agg=True))
+TMP = Path(setup("lamina_cjob_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 NOW = "2026-01-02 03:04"
 

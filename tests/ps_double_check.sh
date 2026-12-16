@@ -6,12 +6,12 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(dirname "$SCRIPT_DIR")"
 cd "$ROOT" || exit 1
 source "${SCRIPT_DIR}/lib.sh"   # PY: the python with numpy and h5py
-# a pair missing is a SKIP, or a FAILURE under DTFE_TEST_REQUIRED=1, which ci_suite.sh's double stage sets after
+# a pair missing is a SKIP, or a FAILURE under LAMINA_TEST_REQUIRED=1, which ci_suite.sh's double stage sets after
 # building both pairs (skip_or_fail, tests/lib.sh; no precision.sh: this suite runs both precisions)
 for b in DTFE PS-DTFE DTFE-double PS-DTFE-double; do
     [ -x "./$b" ] || skip_or_fail "./$b is not built (make DTFE PS-DTFE DOUBLE=1 builds the double pair)"
 done
-TMP="${DTFE_TEST_TMP:-${TMPDIR:-/tmp}/dtfe-tests}/double_check"
+TMP="${LAMINA_TEST_TMP:-${TMPDIR:-/tmp}/dtfe-tests}/double_check"
 mkdir -p "$TMP"
 SNAP="$TMP/waves.hdf5"
 [ -f "$SNAP" ] || "$PY" tests/generate_ps_test_data.py --out "$SNAP" --n 48 --box 100 --amplitude-factor 1.8 \
@@ -110,11 +110,11 @@ if dgpu:
     c, _ = rd(tmp / "ps_d.a_den"); g, _ = rd(tmp / "ps_dg.a_den")
     check("D5 PS-DTFE-double GPU conserves the mass (sum to 1e-6)", abs(c.sum() - g.sum()) / c.sum() < 1e-6, f"{abs(c.sum()-g.sum())/c.sum():.1e}")
 # D6 the GUI reader
-sys.path.insert(0, str(root / "python" / "gui"))
+sys.path.insert(0, str(root / "tests" / "reference" / "gui"))   # the launcher's reader, kept as the parity reference
 import grids as GR
 o = GR.OutputSet(tmp / "ps_d")
 plane = o.slice("density", 2, G // 2) if o else None
-check("D6 python/gui/grids.py opens the float64 grids and reads a plane", bool(o) and o.n == G and plane is not None
+check("D6 the reference grids.py (tests/reference/gui) opens the float64 grids and reads a plane", bool(o) and o.n == G and plane is not None
       and plane.shape == (G, G) and np.isfinite(plane).all() and abs(float(plane.mean()) - float(rd(tmp / "ps_d.a_den")[0].reshape(G, G, G)[:, :, G // 2].mean())) < 1e-9,
       f"n={getattr(o, 'n', None)} dtype={getattr(o, 'dtype', None)}")
 print("RESULT:", "PASS  (the double pair matches the single pair to float rounding, writes float64, and its GPU deposit matches its CPU like the single build's)" if ok else "FAIL")

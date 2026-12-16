@@ -26,7 +26,7 @@ CLASS_CODE = {c: i for i, c in enumerate(CLASSES)}
 # the cached links' format: 2 = descendants from the whole pool; a version-1 link (descendants = the
 # followed sample only) counts the matter in unfollowed minima as vanished, so it is never served
 LINK_VERSION = 2
-CHUNK = int(os.environ.get("DTFE_FATE_CHUNK", 8_000_000))   # particles per read slice
+CHUNK = int(os.environ.get("LAMINA_FATE_CHUNK", 8_000_000))   # particles per read slice
 # The membership sphere's largest radius, in smoothing lengths of the catalogue's own smoothing: members are the
 # particles within min(radius, FATE_MAX_SIGMA sigma) of the centre, followed and pool spheres alike. The R_v
 # SEARCH reaches 24 sigma, but uncapped the pair count grows with R^3 and the giant overlapping spheres inflate
@@ -36,7 +36,7 @@ FATE_MAX_SIGMA = 15.0
 
 # Chunks made at once, in threads. A chunk's tree build, ball queries and ID lookups mostly release the GIL; the
 # chunks are handed out in their serial order, so every result is the serial one bit for bit. Each worker holds a
-# chunk's working set, so the count is capped by the free memory (_available_bytes): DTFE_FATE_WORKERS overrides
+# chunk's working set, so the count is capped by the free memory (_available_bytes): LAMINA_FATE_WORKERS overrides
 # (1 = serial).
 FATE_WORKERS_MAX = 4
 _WORKER_BYTES_PER_PARTICLE = {True: 160, False: 400}    # exclusive / overlapping members, per particle of a CHUNK
@@ -44,9 +44,9 @@ _WORKER_BYTES_PER_PARTICLE = {True: 160, False: 400}    # exclusive / overlappin
 
 def _available_bytes():
     """What the other programs leave free now (bytes), or None (the rule of tools/void_outlines.available_bytes):
-    DTFE_FREE_GB, else psutil, else macOS vm_stat (free + inactive + speculative + purgeable), else MemAvailable."""
-    if os.environ.get("DTFE_FREE_GB"):
-        return float(os.environ["DTFE_FREE_GB"]) * 1e9
+    LAMINA_FREE_GB, else psutil, else macOS vm_stat (free + inactive + speculative + purgeable), else MemAvailable."""
+    if os.environ.get("LAMINA_FREE_GB"):
+        return float(os.environ["LAMINA_FREE_GB"]) * 1e9
     try:
         import psutil
         return float(psutil.virtual_memory().available)
@@ -73,9 +73,9 @@ def _available_bytes():
 
 
 def fate_workers(exclusive: bool = False, chunk: int = None) -> int:
-    """Chunks to make at once (module note above FATE_WORKERS_MAX): DTFE_FATE_WORKERS when set, else up to
+    """Chunks to make at once (module note above FATE_WORKERS_MAX): LAMINA_FATE_WORKERS when set, else up to
     FATE_WORKERS_MAX and half the cores, as many as fit in half the free memory (one when it cannot be read)."""
-    env = os.environ.get("DTFE_FATE_WORKERS")
+    env = os.environ.get("LAMINA_FATE_WORKERS")
     if env:
         try:
             return max(1, int(env))

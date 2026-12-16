@@ -167,11 +167,11 @@ inline bool psFixedShareOk(double const product, double const cap, int const slo
     return true;
 }
 
-// Test hook DTFE_TEST_NAN_SHARE=<k>: the deposit's input is NaN for about one tet in k (picked by a hash of its first vertex,
+// Test hook LAMINA_TEST_NAN_SHARE=<k>: the deposit's input is NaN for about one tet in k (picked by a hash of its first vertex,
 // so every path agrees). Units and bounds leave those out, so the rest stays exact and the guard drops and counts them. 0 = off.
 inline unsigned long fixedShareTestNanEvery()
 {
-    static unsigned long const k = [] { long const v = Env::integer( "DTFE_TEST_NAN_SHARE", 0 );
+    static unsigned long const k = [] { long const v = Env::integer( "LAMINA_TEST_NAN_SHARE", 0 );
                                         return v > 0 ? (unsigned long)v : 0ul; }();
     return k;
 }

@@ -477,11 +477,11 @@ def fixed_r_figure(fstats, snaps, sim, methods, path, model=SIZE_FUNCTION_MODEL,
 
 def fixed_r_main(args, ztab) -> Path:
     """--size-fixed-r: only the fixed-R size function figure and its npz. Refuses unless
-    DTFE_VOID_GATE=none: gated, the ellipsoid gate truncates the large voids differently at each smoothing (TNG100
+    LAMINA_VOID_GATE=none: gated, the ellipsoid gate truncates the large voids differently at each smoothing (TNG100
     z = 0, R = 3 Mpc: 0.015 / 0.108 / 0 of Vdn at 10 / 5 / 3 cells), so there is nothing to converge."""
     if pipeline.void_gate() != "none":
         raise SystemExit("the size function at fixed R is defined on the UNGATED voids: run it as "
-                         f"DTFE_VOID_GATE=none DTFE_SIM={args.sim} python3 plot/plot_void_population.py --size-fixed-r")
+                         f"LAMINA_VOID_GATE=none LAMINA_SIM={args.sim} python3 plot/plot_void_population.py --size-fixed-r")
     smooths = fixed_r_smoothings(args.fixed_r_smooth, args.fixed_r_smooth_mpc)
     snaps = [int(s) for s in (args.panel_snaps or FIXED_R_SNAPS)]
     recentre = FIXED_R_RECENTRE if getattr(args, "fixed_r_recentre", None) is None else bool(args.fixed_r_recentre)
@@ -552,7 +552,7 @@ def build_parser():
                              "the raw -0.8 radius of the ungated distinct voids from catalogues at several smoothings, "
                              f"over the radii where every one is complete ({FIXED_R_MIN_SIGMA:g} x the largest sigma up "
                              f"to {FIXED_R_MIN_COUNT} voids), against Vdn with Poisson and bootstrap errors, at z = 0, "
-                             "0.5, 1, 2 (panel-snaps overrides); needs DTFE_VOID_GATE=none")
+                             "0.5, 1, 2 (panel-snaps overrides); needs LAMINA_VOID_GATE=none")
     parser.add_argument("--fixed-r-smooth", type=float, nargs="*", default=None, metavar="CELLS",
                         help="fixed R: the catalogues' smoothings in cells (default "
                              f"{' '.join(f'{c:g}' for c in FIXED_R_SMOOTH_CELLS)}; with fixed-r-smooth-mpc only "

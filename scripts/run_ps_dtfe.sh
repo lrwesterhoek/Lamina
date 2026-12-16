@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # Batch-run PS-DTFE over TNG snapshots: each particle needs its position and its initial (Lagrangian) position
-# (Gadget HDF5: the snapshot's own or combined_ics.hdf5). Needs DTFE_DATA_ROOT (or -d, one simulation's folder) and
-# the simulation (-s or DTFE_SIM); the shared defaults live in config.sh.
+# (Gadget HDF5: the snapshot's own or combined_ics.hdf5). Needs LAMINA_DATA_ROOT (or -d, one simulation's folder) and
+# the simulation (-s or LAMINA_SIM); the shared defaults live in config.sh.
 #
 # Options: -d DIR (--sim-dir), -s SIM (--sim), -g N (--grid), -n K (--subsamples: k^3 points per cell of the sampled
-#   deposit), -m (--gpu: starts the program with DTFE_GPU=1), -e (--exact, the default) or --sampled, --run-mode MODE
+#   deposit), -m (--gpu: starts the program with LAMINA_GPU=1), -e (--exact, the default) or --sampled, --run-mode MODE
 #   (gentle, balanced or performance; auto passes nothing), -h (--help), --version; then snapshot numbers (default 99).
 # Defaults: 512^3 cells, the exact deposit, vertex masses, the caustics, the density, the velocity and its divergence
 #   and shear, LAMBDA_TH 0.3, the program's gradient route and GPU share. Every knob (environment) is in docs/tng.md's
 #   knob table; DRY_RUN=1 prints the commands and runs nothing, AUTO_TUNE_REPORT=1 prints the auto-tuner's report.
 # Outputs: <snapdir>/<OUTPUT_PREFIX>.* (default 'ps_output') beside <prefix>.runlog. A rerun moves the earlier run's
 #   files it did not write to <prefix>.superseded/; a killed partitioned run resumes from its checkpoint
-#   (DTFE_RESUME=0 starts over); <prefix>.runlog.lock refuses a second driver on the snapshot.
+#   (LAMINA_RESUME=0 starts over); <prefix>.runlog.lock refuses a second driver on the snapshot.
 
 set -uo pipefail   # no -e: a batch goes on after a failed snapshot (config.sh, 'Strictness')
 
@@ -37,7 +37,7 @@ MAX_CONCURRENT="${MAX_CONCURRENT:-}"  # cap on concurrent partitions. EMPTY (def
                            # set to override (0 = all cores).
 SUBSAMPLES="${SUBSAMPLES:-}"    # nSub per axis, nSub^3 sub-points for the sampled deposit's '_a' fields (--subsamples,
                            # passed only with --sampled); EMPTY (default) = the binary's own 1. Set while
-                           # DTFE_EXACT_AVERAGE is unset (-n k or SUBSAMPLES=k), it selects the sampled deposit;
+                           # LAMINA_EXACT_AVERAGE is unset (-n k or SUBSAMPLES=k), it selects the sampled deposit;
                            # beside the exact one the driver drops it
 MPC_UNIT=1000              # length of 1 Mpc in the input's units (1000 for ckpc/h): a constant, not a knob (TNG only)
 THREADS="${THREADS:-}"     # cap OpenMP threads globally; empty = all cores
@@ -53,8 +53,8 @@ SAMPLE_POINTS="${SAMPLE_POINTS:-}"  # path to a --sample-points file (e.g. from 
 PTS_VEL_GRAD="${PTS_VEL_GRAD:-0}"   # 1 = with SAMPLE_POINTS, also write '.pts_velGrad' (--pts-vel-grad): the velocity
                            # gradient at each sample point (float64 x9, the plain mean over its streams), from which
                            # dtfelib.PointPlane derives the divergence / shear / vorticity maps
-# DTFE_GPU and DTFE_RUN_MODE reach the binary in its environment as the caller set them (-m sets DTFE_GPU=1,
-# --run-mode wins over DTFE_RUN_MODE); same knobs as run_dtfe.sh's.
+# LAMINA_GPU and LAMINA_RUN_MODE reach the binary in its environment as the caller set them (-m sets LAMINA_GPU=1,
+# --run-mode wins over LAMINA_RUN_MODE); same knobs as run_dtfe.sh's.
 GPU_SHARE="${GPU_SHARE:-auto}"   # the exact GPU deposit's --gpu-share, passed only when not auto (the binary's
                                  # default, the run mode's share): mixed (both devices in every run mode) or a
                                  # fraction 0..1
@@ -64,13 +64,13 @@ PS_MERGE="${PS_MERGE:-index-order}"   # how the partitions' grids are merged (--
                            #   uninterrupted one); STAGED: a finished partition parks its sub-grids in memory so no
                            #   thread idles. completion-order: added as they finish; grids differ in the last bits.
                            # Any other value stops the driver (exit 2, below)
-DTFE_RESUME="${DTFE_RESUME:-1}"  # 1 (default) = resume a killed partitioned run when the snapshot's checkpoint file
+LAMINA_RESUME="${LAMINA_RESUME:-1}"  # 1 (default) = resume a killed partitioned run when the snapshot's checkpoint file
                            # exists (config.sh ps_checkpoint_dir): --resume is passed, only missing partitions are
-                           # computed. The binary refuses when the settings changed; DTFE_RESUME=0 starts over.
+                           # computed. The binary refuses when the settings changed; LAMINA_RESUME=0 starts over.
 AUTO_TUNE_REPORT="${AUTO_TUNE_REPORT:-0}"  # 1 = only ASK the binary's auto-tuner what this run would need
                            # (--auto-tune-report): one AUTO-TUNE-REPORT line per snapshot after reading the input;
                            # nothing is computed or written. The GUI's memory check uses it;
-                           # DTFE_AUTO_PTS_N / DTFE_AUTO_PTS_VEL_GRAD=1 size a plane not generated yet.
+                           # LAMINA_AUTO_PTS_N / LAMINA_AUTO_PTS_VEL_GRAD=1 size a plane not generated yet.
 PS_VERTEX_MASS="${PS_VERTEX_MASS:-1}"  # 1 (default) = chart-independent tet masses (--ps-vertex-mass): each particle's
                            # mass splits equally among its incident tetrahedra. REQUIRED for TNG runs: the IC
                            # positions (z=127) already carry the growth factor, so the default rho_bar*V_lag masses
@@ -94,10 +94,10 @@ VOIDS="${VOIDS:-1}"        # 1 (default) = after a run that wrote the density, i
 TESSELLATION_CACHE="${TESSELLATION_CACHE:-}"  # directory for the reusable on-disk tessellation (--tessellation-cache):
                            # re-running a snapshot with another grid, field set or point set skips the triangulation
                            # and the vertex-density pass. A LOCAL, non-synced dir.
-_caller_exact="${DTFE_EXACT_AVERAGE:-}"   # (the caller's own value: unset, a SUBSAMPLES count selects the sampled deposit)
-DTFE_EXACT_AVERAGE="${DTFE_EXACT_AVERAGE:-1}"  # 1 (default) = exact conservative deposit (--exact): analytic tet-cell
+_caller_exact="${LAMINA_EXACT_AVERAGE:-}"   # (the caller's own value: unset, a SUBSAMPLES count selects the sampled deposit)
+LAMINA_EXACT_AVERAGE="${LAMINA_EXACT_AVERAGE:-1}"  # 1 (default) = exact conservative deposit (--exact): analytic tet-cell
                            # clipping instead of the nSub^3 sub-sampled deposit. Runs on the GPU when built (float32
-                           # z-sweep; GPU_SHARE) and on the CPU with DTFE_GPU=0 (r3d in double, the reference).
+                           # z-sweep; GPU_SHARE) and on the CPU with LAMINA_GPU=0 (r3d in double, the reference).
                            # SUBSAMPLES is ignored (no count is passed beside --exact). 0 = the sampled deposit
                            # (--sampled); unset, a SUBSAMPLES count makes it 0 (config.sh average_resolve).
                            # Same knob and rule as run_dtfe.sh's; the driver passes --exact or --sampled every run
@@ -128,13 +128,13 @@ driver_help_version "${BASH_SOURCE[0]}" "${1:-}"   # -h / --help print the heade
 
 DRY_RUN="${DRY_RUN:-0}"          # 1 = print the commands and paths, run nothing
 # every switch 1 or 0 (config.sh knob_bool: 0, false, no, off are off, any other value on)
-knob_bool DRY_RUN AUTO_TUNE_REPORT PTS_VEL_GRAD DTFE_RESUME PS_VERTEX_MASS PS_CAUSTICS PS_CAUSTIC_CUSPS PS_MASS_FLUX PS_STREAM_AVERAGE COARSE_GRIDS VOIDS \
-          DTFE_EXACT_AVERAGE FACE_GRADIENT PARALLEL_TRIANGULATION
+knob_bool DRY_RUN AUTO_TUNE_REPORT PTS_VEL_GRAD LAMINA_RESUME PS_VERTEX_MASS PS_CAUSTICS PS_CAUSTIC_CUSPS PS_MASS_FLUX PS_STREAM_AVERAGE COARSE_GRIDS VOIDS \
+          LAMINA_EXACT_AVERAGE FACE_GRADIENT PARALLEL_TRIANGULATION
 own_option() {   # <letter>: this driver's own options; -d, -s, -h and the data checks are config.sh driver_options'
     case "$1" in
         g) GRID_SIZE="${OPTARG}" ;;
         n) SUBSAMPLES="${OPTARG}" ;;
-        m) _gpu_flag=1; export DTFE_GPU=1 ;;   # the binary reads it (config.sh device_given names it)
+        m) _gpu_flag=1; export LAMINA_GPU=1 ;;   # the binary reads it (config.sh device_given names it)
         e|S) average_option "$1" ;;      # -e / --exact, --sampled (config.sh: S only carries the long form)
         R) run_mode_option "${OPTARG}" ;;   # --run-mode MODE (config.sh: R only carries the long form)
     esac
@@ -142,7 +142,7 @@ own_option() {   # <letter>: this driver's own options; -d, -s, -h and the data 
 run_mode_args=()            # --run-mode MODE as given (config.sh run_mode_option); empty: the binary decides
 driver_options "g:n:meSR:" own_option "$@"   # then the data root (unless -d) and the simulation are required
 shift $((OPTIND - 1))
-average_resolve "deposit"   # DTFE_EXACT_AVERAGE 1 or 0: the options, the knob, a SUBSAMPLES count, the default
+average_resolve "deposit"   # LAMINA_EXACT_AVERAGE 1 or 0: the options, the knob, a SUBSAMPLES count, the default
 
 snapshot_args "$@"              # positional arguments override the default snapshot list (config.sh)
 # PS_MERGE's value, refused before anything runs (a dry run too)
@@ -207,14 +207,14 @@ scalar_dataset_resolve
 
 cd "$REPO_ROOT" || exit 1
 
-# DTFE_PRECISION=double runs the double-precision pair (./PS-DTFE-double, 'make PS-DTFE DOUBLE=1'); default
+# LAMINA_PRECISION=double runs the double-precision pair (./PS-DTFE-double, 'make PS-DTFE DOUBLE=1'); default
 # single (./PS-DTFE). Nothing falls back silently: a missing binary stops.
-DTFE_PRECISION="${DTFE_PRECISION:-single}"
-driver_binary PS_BIN PS-DTFE "${DTFE_PRECISION}"      # ./PS-DTFE or ./PS-DTFE-double (config.sh)
+LAMINA_PRECISION="${LAMINA_PRECISION:-single}"
+driver_binary PS_BIN PS-DTFE "${LAMINA_PRECISION}"      # ./PS-DTFE or ./PS-DTFE-double (config.sh)
 if [ "${FACE_GRADIENT}" = "1" ]; then                 # the binary refuses these too, but per snapshot: say it once here
-    # (the exact deposit is the default: what conflicts is --sampled, DTFE_EXACT_AVERAGE=0 or a count alone)
-    [ "${DTFE_EXACT_AVERAGE}" = "1" ] || { echo "Error: FACE_GRADIENT=1 needs the exact deposit (the default): ${average_src} asks for the sampled one." >&2; exit 2; }
-    # (the face sums also come beside the GPU deposit, from a CPU walk: -m / DTFE_GPU=1 is allowed)
+    # (the exact deposit is the default: what conflicts is --sampled, LAMINA_EXACT_AVERAGE=0 or a count alone)
+    [ "${LAMINA_EXACT_AVERAGE}" = "1" ] || { echo "Error: FACE_GRADIENT=1 needs the exact deposit (the default): ${average_src} asks for the sampled one." >&2; exit 2; }
+    # (the face sums also come beside the GPU deposit, from a CPU walk: -m / LAMINA_GPU=1 is allowed)
 fi
 
 n_ok=0; n_skipped=0; n_failed=0; n_planned=0   # summarised at the end; see the exit-status note there
@@ -231,7 +231,7 @@ echo "Starting PS-DTFE processing..."
 echo "Data directory: ${DATA_DIR}"
 echo "Grid size: ${GRID_SIZE}   Partition: [${PARTITION:-auto}]   Fields: ${FIELDS}"
 [ -n "${SCALAR_DATASET}" ] && echo "Particle value gridded as the scalar: ${SCALAR_DATASET} (--scalar-dataset)"
-if [ "${DTFE_EXACT_AVERAGE}" = "1" ]; then
+if [ "${LAMINA_EXACT_AVERAGE}" = "1" ]; then
     echo "Cell averages: exact deposit (--exact; ${average_src})"
 else
     echo "Cell averages: sampled deposit, nSub^3 sub-points per cell (--sampled${SUBSAMPLES:+ --subsamples ${SUBSAMPLES}}; ${average_src})"
@@ -260,10 +260,10 @@ for i in "${SNAPSHOTS[@]}"; do
         tess_args=(--tessellation-cache "${TESSELLATION_CACHE}")
     fi
 
-    # The deposit, named both ways (the run log then says which ran): the exact one (-e / DTFE_EXACT_AVERAGE=1, the
+    # The deposit, named both ways (the run log then says which ran): the exact one (-e / LAMINA_EXACT_AVERAGE=1, the
     # default; CPU and GPU deposits) or --sampled, with --subsamples only when SUBSAMPLES is set (the binary's 1 else).
     exact_args=(--exact)
-    if [ "${DTFE_EXACT_AVERAGE}" != "1" ]; then
+    if [ "${LAMINA_EXACT_AVERAGE}" != "1" ]; then
         exact_args=(--sampled)
         [ -n "${SUBSAMPLES}" ] && exact_args+=(--subsamples "${SUBSAMPLES}")
     fi
@@ -341,13 +341,13 @@ for i in "${SNAPSHOTS[@]}"; do
     # the merge mode (PS_MERGE, see the top: index-order by default, passed explicitly so the memory gate stays on
     # under the auto-tuner's speed split; the run log names it, results.py reads it back)
     part_args+=(--ps-merge "${PS_MERGE}")
-    # the run mode only when --run-mode named one (DTFE_RUN_MODE reaches the binary otherwise), and the GPU share only
+    # the run mode only when --run-mode named one (LAMINA_RUN_MODE reaches the binary otherwise), and the GPU share only
     # when GPU_SHARE is not auto; a share given for a run it does not apply to is passed too, so the binary's note
     # says why ('mixed' is silent there)
     part_args+=(${run_mode_args[@]+"${run_mode_args[@]}"})
     [ "${GPU_SHARE}" != "auto" ] && part_args+=(--gpu-share "${GPU_SHARE}")
     # a killed partitioned run left its checkpoint: resume it (config.sh resume_args_for)
-    resume_args_for "${output_root}" DTFE_RESUME "${DTFE_RESUME}"
+    resume_args_for "${output_root}" LAMINA_RESUME "${LAMINA_RESUME}"
 
     cmd=("${PS_BIN}" "${input_file}" "${output_root}"
         --grid ${GRID_SIZE}
@@ -377,7 +377,7 @@ for i in "${SNAPSHOTS[@]}"; do
     fi
     # Real runs only: room for the grids, then the snapshot's single-instance lock (config.sh).
     # A report writes nothing, so it takes neither: the launcher's memory check runs one beside a live run.
-    if [ "${AUTO_TUNE_REPORT}" != "1" ] && ! snapshot_preflight "${input_dir}" "${run_log}" "${DTFE_PRECISION}"; then
+    if [ "${AUTO_TUNE_REPORT}" != "1" ] && ! snapshot_preflight "${input_dir}" "${run_log}" "${LAMINA_PRECISION}"; then
         n_failed=$((n_failed+1)); echo ""; continue
     fi
     # the binary's output goes to '<run_log>.partial' until it exits (the run-log contract above);
@@ -423,7 +423,7 @@ for i in "${SNAPSHOTS[@]}"; do
         # --max-concurrent were both given
         budget_gb=$(sed -n 's/^.*memory budget: \([0-9.]*\) GB.*$/\1/p' "${run_log}" | head -1)
         if [ -n "${budget_gb}" ]; then
-            echo "  Peak memory: ${peak_gb} auto-tune budget ${budget_gb} GB (DTFE_MEM_BUDGET_GB or MAX_CONCURRENT=1 caps it further)"
+            echo "  Peak memory: ${peak_gb} auto-tune budget ${budget_gb} GB (LAMINA_MEM_BUDGET_GB or MAX_CONCURRENT=1 caps it further)"
         else
             echo "  Peak memory: ${peak_gb} partition and concurrency set by hand, so no auto-tune budget applied"
         fi

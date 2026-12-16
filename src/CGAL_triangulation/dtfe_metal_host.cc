@@ -75,8 +75,8 @@ struct Ctx
 };
 
 std::mutex& ctxMutex() { static std::mutex m; return m; }
-// DTFE_GPU_TIMING=1: one line per batch
-bool timingOn() { static bool t = Env::flag({"DTFE_GPU_TIMING"}); return t; }
+// LAMINA_GPU_TIMING=1: one line per batch
+bool timingOn() { static bool t = Env::flag({"LAMINA_GPU_TIMING"}); return t; }
 
 Ctx& ctx()
 {
@@ -321,7 +321,7 @@ struct Stats { int chunks = 0, retries = 0; };
 // Runs one batch into the grids (CALLER HOLDS ctxMutex): chunked, serialized dispatch with host-side gaps and the
 // PS host's retry policy through gpuRunPass. A killed command buffer may have deposited part of its atomics, so it is
 // never retried alone: the batch restores its last snapshot (the per-call grids, all zero at the start; a checkpoint
-// every DTFE_GPU_CHECKPOINT_CHUNKS buffers) and continues. Every chunk starts at a multiple of CHUNK_ALIGN items
+// every LAMINA_GPU_CHECKPOINT_CHUNKS buffers) and continues. Every chunk starts at a multiple of CHUNK_ALIGN items
 // (the exact sums need it); item chunks are uniform, so they can be larger than the per-tet kernel's.
 bool runBatch(Ctx& c, Batch& b, Grids& g, Stats& st, std::string& err)
 {
@@ -332,8 +332,8 @@ bool runBatch(Ctx& c, Batch& b, Grids& g, Stats& st, std::string& err)
     size_t const MIN_CHUNK = exact ? 1024 : useItems ? 4096 : 2048;
     size_t const MAX_CHUNK = exact ? 499968 : useItems ? 4000000 : 499968;   // (multiples of CHUNK_ALIGN)
     size_t firstChunk = exact ? 8192 : useItems ? 65536 : 25088;
-    // DTFE_GPU_CHUNK: the opening chunk
-    if (long const v = Env::integer({"DTFE_GPU_CHUNK"}, 0); v > 0) firstChunk = size_t(v);
+    // LAMINA_GPU_CHUNK: the opening chunk
+    if (long const v = Env::integer({"LAMINA_GPU_CHUNK"}, 0); v > 0) firstChunk = size_t(v);
     GpuPace& pace = gpuPace();        // the run mode's pace until escalated
     // a pace below the default's (an earlier batch's failures, or a gentler mode) opens with a proportionally smaller chunk
     if (pace.targetSec < GPU_PACE_TARGET0)
@@ -384,13 +384,13 @@ bool runBatch(Ctx& c, Batch& b, Grids& g, Stats& st, std::string& err)
     uint32_t* const badW = static_cast<uint32_t*>(bBad->contents());
     unsigned long long badRun[FX_DROP_SLOTS] = {};
 
-    // DTFE_GPU_CHECKPOINT_CHUNKS=<n>: a checkpoint every n command buffers (0 = only the batch-start snapshot).
+    // LAMINA_GPU_CHECKPOINT_CHUNKS=<n>: a checkpoint every n command buffers (0 = only the batch-start snapshot).
     // Unset: every ~10 s of GPU work (n = 10 s / the current buffer target), as the PS deposit's.
     long ckChunks = -1;
-    if (Env::isSet("DTFE_GPU_CHECKPOINT_CHUNKS")) ckChunks = std::max(0L, Env::integer("DTFE_GPU_CHECKPOINT_CHUNKS", 0));
-    // DTFE_GPU_PACE_RECOVER_SEC=<s>: the clean GPU work after which an escalated pace steps back (GpuPace)
+    if (Env::isSet("LAMINA_GPU_CHECKPOINT_CHUNKS")) ckChunks = std::max(0L, Env::integer("LAMINA_GPU_CHECKPOINT_CHUNKS", 0));
+    // LAMINA_GPU_PACE_RECOVER_SEC=<s>: the clean GPU work after which an escalated pace steps back (GpuPace)
     double paceRecoverSec = 90.;
-    if (double const v = Env::real("DTFE_GPU_PACE_RECOVER_SEC", -1.); v >= 0.) paceRecoverSec = v;
+    if (double const v = Env::real("LAMINA_GPU_PACE_RECOVER_SEC", -1.); v >= 0.) paceRecoverSec = v;
     std::vector<MTL::Buffer*> const gridBufs = g.buffers();
     GpuSnapshot snap;
     // the batch's start: its grids are freshly zeroed, recorded as such without a copy

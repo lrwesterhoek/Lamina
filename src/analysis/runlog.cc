@@ -1173,9 +1173,11 @@ struct CachedFields {
     int64_t size = -1, mtime_ns = 0;
     RunRecord fields;
 };
-std::mutex g_cache_mu;
-std::unordered_map<std::string, CachedFields> g_log_cache;
-std::unordered_map<std::string, std::tuple<int64_t, int64_t, bool>> g_older_cache;
+// (never destroyed: the app's scans run on detached threads that may still use them at exit)
+std::mutex& g_cache_mu = *new std::mutex;
+std::unordered_map<std::string, CachedFields>& g_log_cache = *new std::unordered_map<std::string, CachedFields>;
+std::unordered_map<std::string, std::tuple<int64_t, int64_t, bool>>& g_older_cache =
+    *new std::unordered_map<std::string, std::tuple<int64_t, int64_t, bool>>;
 
 int64_t mtime_ns_of(const struct stat& st) {
 #ifdef __APPLE__
@@ -1661,7 +1663,7 @@ std::vector<Diagnosis> diagnose(std::string_view log, const std::vector<int64_t>
     if (refused)
         out.push_back({"Resume refused",
                        "A killed run's checkpoint is there, but it cannot be continued (written with other settings, or "
-                       "incomplete). Tick 'Start over' on the Grids or Pipeline tab (DTFE_RESUME=0, both run scripts) to "
+                       "incomplete). Tick 'Start over' on the Grids or Pipeline tab (LAMINA_RESUME=0, both run scripts) to "
                        "run the job from the beginning; it replaces the checkpoint.",
                        "start_over"});
     if ((has("OVER BUDGET") || has("over the memory budget") || has("exceed the memory budget")) && out.empty())
