@@ -266,7 +266,6 @@ def t_shells():
     assert "shells" not in sv and "No contour shells" in sv.get("shells_tooltip", ""), sv.get("shells_tooltip")
     # a close-up: from the void's own minimum, within its basin
     cat = catalogue()
-    C = cat["_centres"]
     big = int(np.argmax(np.asarray(cat["r_v_mpc"] if "r_v_mpc" in cat else cat["r_v"], dtype=float)))
     d = dumps(steps({"set": {"voids": True, "void_sigma": SIG, "contours": True}}, {"set": {"view3d_toggle": True}},
                     {"wait3d": 120000}, {"set": {"view3d_void": {"data": big}}}, {"press": "view3d_close"},

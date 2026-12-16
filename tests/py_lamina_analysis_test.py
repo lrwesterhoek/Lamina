@@ -283,7 +283,7 @@ def t_environment():
 def t_centres():
     """classify_tracks' use: the given centres measured by the criterion's grid alone (and the raw density); a centre
     without an R_v takes its nearest catalogue void's within the match distance, one too far stays untyped."""
-    from dtfelib import classify, catalog
+    from dtfelib import classify
     from dtfelib import voids as V
     cat = catalogue()
     rows = np.nonzero(cat["distinct"].astype(bool))[0][:6]

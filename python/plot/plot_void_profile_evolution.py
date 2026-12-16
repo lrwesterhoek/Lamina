@@ -332,7 +332,7 @@ def main(argv=None):
                 failed.append(snap)
                 tmp.unlink(missing_ok=True)
                 continue
-            method, prefix = str(t["@method"]), (t["@prefix"] or None)
+            method = str(t["@method"])
             stag = grids_tag(method, args.prefix) + options_tag(args)
             if stag != tag and args.method == "auto":       # auto found standard DTFE grids only: named by them
                 tag = stag

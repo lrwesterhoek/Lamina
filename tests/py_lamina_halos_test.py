@@ -423,7 +423,6 @@ def t_options():
     lamina("--sim", SIMNAME, "--data-root", TMP, "--subhalos", *subs, "--min-ratio", "0.3", "--max-particles", "200",
            "--no-environment", "-o", out)
     t = read_table(out)
-    import _halo_tracking_ref as R
     ref = reference(SIMNAME, subhalos=subs, min_ratio=0.3, environment=False, max_particles=200)
     assert ref[5] == [9999], ref[5]
     edge = [ref[0][s] for s in asked[:2]]

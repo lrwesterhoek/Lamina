@@ -14,7 +14,6 @@ import os
 import random
 import re
 import subprocess
-import sys
 from pathlib import Path
 
 from _harness import REPO, Skip, check, setup, summary
@@ -268,7 +267,7 @@ def random_entries(rng, root):
 
 
 def t_queue_entries(w, tmp):
-    import app as A
+    import app  # noqa: F401  (the launcher's app module loaded, as the queue tab runs in it)
     rng = random.Random(11)
     root = queue_root(tmp)
     entries = random_entries(rng, root)
@@ -460,7 +459,7 @@ def main():
     try:
         app_part()
     except Skip as e:
-        check("the Qt app's run panel", lambda: (_ for _ in ()).throw(e), required=True)
+        check("the Qt app's run panel", lambda err=e: (_ for _ in ()).throw(err), required=True)
     return summary()
 
 

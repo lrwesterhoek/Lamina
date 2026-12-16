@@ -86,7 +86,7 @@ def t_python_parity():
     import explore  # noqa: F401  (explore_zoom is imported through it)
     import explore_zoom as XZ
     o = outputs()["ps_output"]
-    lo, ln = o.lo, o.length
+    lo = o.lo
     a = (float(lo[0]) + 8.0, float(lo[0]) + 24.0)
     py = XZ.exact_zoom_plan(o, 2, 12, [0, 1], a, a, 16, None, str(TMP / "cache"), 0)
     assert py["cmd"], py["note"]

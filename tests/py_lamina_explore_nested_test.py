@@ -34,7 +34,7 @@ def nested(reqs):
 
 
 def EG():
-    import explore            # (explore imports explore_grid: in this order, as the launcher does)
+    import explore  # noqa: F401  (explore imports explore_grid: in this order, as the launcher does)
     import explore_grid
     return explore_grid
 

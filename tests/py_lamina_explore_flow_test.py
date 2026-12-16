@@ -351,7 +351,7 @@ def t_mass_seeds():
         want = (np.exp(2.0) - 1.0) / (np.exp(2.0) - np.exp(-2.0))
         got = float(np.mean(xs > 0))
         assert abs(got - want) < 1.5 / count, (got, want)
-    area = lamina(ARGS, [dict(r, seeding="area", op="mass_seeds", output=str(BY_ROOT[str(Path(DIRS[0]) / "plane_a")].root))])
+    lamina(ARGS, [dict(r, seeding="area", op="mass_seeds", output=str(BY_ROOT[str(Path(DIRS[0]) / "plane_a")].root))])
     return f"seeds follow the mass ({got:.2f} of them where {want:.2f} of the mass is), the same every time"
 
 

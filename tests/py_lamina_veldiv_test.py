@@ -12,7 +12,6 @@ computed it with (tests/_veldiv_ref.py, on dtfelib's FieldSet), on synthetic sna
 Usage:  python3 tests/py_lamina_veldiv_test.py      (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
 import os
-import shutil
 from pathlib import Path
 
 import numpy as np

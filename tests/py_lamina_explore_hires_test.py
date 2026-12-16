@@ -13,11 +13,9 @@ tests/reference/gui/explore.py (pts_plane), grids.find_pts_planes and tests/refe
     the colour range sampled through the stack (choice 40).
 Usage:  python3 tests/py_lamina_explore_hires_test.py   (needs make lamina; exit 0 = pass)"""
 
-import hashlib
 import json
 import os
 import subprocess
-import sys
 import time
 from pathlib import Path
 

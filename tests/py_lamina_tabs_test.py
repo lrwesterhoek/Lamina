@@ -762,7 +762,7 @@ def main():
     try:
         app_part()
     except Skip as e:
-        check("the Qt app's job tabs", lambda: (_ for _ in ()).throw(e), required=True)
+        check("the Qt app's job tabs", lambda err=e: (_ for _ in ()).throw(err), required=True)
     return summary()
 
 

@@ -326,7 +326,7 @@ def compare(t, ref, particles=False):
 
 def t_trees():
     out = TMP / "trees.h5"
-    p = run(out, "--python")
+    run(out, "--python")
     t = read_table(out)
     ref, box_h, n_pool = ref_trees(t, tree_set())
     assert t["@box_ckpc_h"] == box_h and int(t["@n_pool"]) == n_pool == N_SUB, (t["@box_ckpc_h"], box_h, n_pool)
