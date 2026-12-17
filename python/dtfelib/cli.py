@@ -1,7 +1,7 @@
 """Shared command-line interface for analysis/plot scripts.
 
-Every script gains the same flags (--sim or LAMINA_SIM, --snap, --estimator, --smooth, ...); make_fieldset() returns a
-ready FieldSet plus the parsed args; extra= adds script-specific flags."""
+Every script gains the same flags (--sim or LAMINA_SIM, --snap, --estimator, --smooth, ...) from make_parser();
+lamina reads the grids they name."""
 
 from __future__ import annotations
 
@@ -10,9 +10,8 @@ import numbers
 import os
 from pathlib import Path
 
-from .io import FieldSet
 
-# Same environment variables as the shell side (config.sh): LAMINA_DATA_ROOT / LAMINA_SIM. Neither has a default: the data
+# Same environment variables as lamina run: LAMINA_DATA_ROOT / LAMINA_SIM. Neither has a default: the data
 # root is read where data is needed (require_data_root), never at import, so every module imports without it.
 # sim_dir() resolves both layouts under it: flat <root>/<sim>, or per family <root>/TNG100/TNG100-3-Dark.
 NO_DATA_ROOT = "no data root: set LAMINA_DATA_ROOT to the folder that holds the simulations"
@@ -66,7 +65,7 @@ DEFAULT_SNAP = 99
 def sim_dir(sim: str, root=None) -> Path:
     """Directory of simulation `sim` under `root` (default require_data_root()), flat <root>/<sim> or per family
     <root>/<family>/<sim> (family = the name up to its first '-'). An existing directory wins; a new one goes
-    into its family folder when that exists. Mirrors sim_dir in scripts/config.sh."""
+    into its family folder when that exists. Mirrors lamina run's sim_dir and scripts/config.sh's."""
     root = require_data_root(root)
     flat = root / sim
     family = root / sim.split("-", 1)[0]
@@ -230,7 +229,7 @@ def make_parser(description: str = "", snap_default: int | None = DEFAULT_SNAP,
     return p
 
 
-# The PS-DTFE velocity-gradient family (divergence / shear / vorticity / gradient / V-web) is read as the MEAN
+# The PS-DTFE velocity-gradient family (divergence / shear / vorticity / gradient) is read as the MEAN
 # FIELD by default, the quantity standard DTFE stores (FieldSet.load(name, mean_field=True)): a face-gradient
 # run's own grids, else the FFT derivatives of the PS velocity grid. '--ps-gradient stored' reads the binary's
 # PS grids as they are. Standard-DTFE grids are read as stored either way.
@@ -337,19 +336,3 @@ def report_series(n_done: int, n_total: int, failed, label: str = "snapshots", l
 def snapdir(args) -> Path:
     """The snapdir a parsed make_parser() run names: --sim, --snap and --data-root (snapdir_path)."""
     return snapdir_path(args.sim, args.snap, args.data_root)
-
-
-def make_fieldset(description: str = "", extra=None, argv=None):
-    """Parse standard flags (+ optional script-specific ones via extra(parser)) and open the FieldSet.
-    Returns (fieldset, args)."""
-    parser = make_parser(description)
-    if extra is not None:
-        extra(parser)
-    args = parser.parse_args(argv)
-    try:
-        args.data_root = require_data_root(args.data_root)
-    except NoDataRoot as e:
-        parser.error(str(e))
-    fs = FieldSet(snapdir(args), method=args.method, averaged=not args.raw,
-                  prefix=args.prefix)
-    return fs, args

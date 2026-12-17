@@ -362,7 +362,7 @@ int run_track(int argc, char** argv) {
             return 1;
         }
         const fs::path dir = fs::path(x.in.root).parent_path();
-        if (x.in.snap.empty() && dir.filename().string().rfind("snapdir_", 0) == 0) x.in.snap = dir.filename().string().substr(8);
+        if (x.in.snap.empty() && dir.filename().generic_string().rfind("snapdir_", 0) == 0) x.in.snap = dir.filename().generic_string().substr(8);
         x.snap = snap_number(x.in.snap);
         if (x.snap < 0) {
             say("lamina track: " + x.in.root + ": no snapshot number (a snapdir_NNN folder of a simulation)");
@@ -410,7 +410,7 @@ int run_track(int argc, char** argv) {
             std::to_string(n_sample) + " distinct, deep and well resolved with an R_v; tracking the " +
             std::to_string(picked.size()) + " deepest");
         try {
-            tree_dir_used = trees_dir.empty() ? SubLinkTrees::find_dir(sim_root.string()) : trees_dir;
+            tree_dir_used = trees_dir.empty() ? SubLinkTrees::find_dir(sim_root.generic_string()) : trees_dir;
             box_h = box_ckpc_h(sim_root, snapdir, ref.snap);
         } catch (const std::exception& e) {
             say(std::string("lamina track: ") + e.what());
@@ -576,7 +576,7 @@ int run_track(int argc, char** argv) {
         };
         std::error_code ec;
         if (!fs::is_regular_file(combined_of(ref), ec)) {
-            say("lamina track: no merged particle file " + combined_of(ref).string() + " at the reference snapshot " +
+            say("lamina track: no merged particle file " + combined_of(ref).generic_string() + " at the reference snapshot " +
                 label(ref) + " ('lamina merge' makes it)");
             return 1;
         }
@@ -589,7 +589,7 @@ int run_track(int argc, char** argv) {
             const fs::path tmp = fs::temp_directory_path() /
                                  ("lamina-track-" + std::to_string(::getpid()) + "-" + std::to_string(std::rand()));
             fs::create_directories(tmp);
-            const std::string table = (tmp / "fate.h5").string();
+            const std::string table = (tmp / "fate.h5").generic_string();
             std::vector<std::string> args{"fate"};
             for (const Out& x : outs) args.push_back(x.in.root);
             args.insert(args.end(), {"-o", table});

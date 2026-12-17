@@ -17,7 +17,6 @@ from dtfelib import config
 from dtfelib import pointeval
 from dtfelib.cli import NoDataRoot, find_sims, require_data_root, sim_dir, snapdir_path, snapshot_ladder
 from dtfelib.cli import new_parser, add_list_arg, add_estimator_arg
-from dtfelib.io import FieldSet
 
 
 def discover_sims(data_root: Path):
@@ -96,20 +95,16 @@ def main() -> int:
         print(f"\n== {sim}: snapshots {' '.join(map(str, snaps))}")
         for n in snaps:
             snapdir = snapdir_path(sim, n, args.data_root)
-            # 'auto' follows the SLICE on disk, PS-DTFE first: FieldSet's own auto-detection follows
-            # the grids, so it would never find a standard-DTFE slice beside PS-DTFE grids
+            # 'auto' follows the SLICE on disk, PS-DTFE first (the grids' auto-detection would never find a
+            # standard-DTFE slice beside PS-DTFE grids)
             method = args.method
-            if method == "auto" and args.prefix is None:
+            if method == "auto":
                 method = next((m for m, pre in (("ps", "ps_output"), ("dtfe", "output"))
-                               if (snapdir / f"{pre}.pts_den").is_file()), "auto")
-            try:
-                fs = FieldSet(snapdir, method=method, prefix=args.prefix)
-            except (FileNotFoundError, ValueError) as e:
-                print(f"-- snap {n:03d}: {e}")
-                skipped += 1
-                continue
+                               if (snapdir / f"{(args.prefix or pre).rstrip('.')}.pts_den").is_file()), "ps")
+            prefix = args.prefix or {"ps": "ps_output.", "dtfe": "output."}[method]
+            fs = pointeval.Output(snapdir, method, prefix if prefix.endswith(".") else prefix + ".")
             out_dir = args.figures_root / "fields" / sim / f"snap{n:03d}"
-            print(f"-- snap {n:03d} (z = {fs.meta.redshift:.2f}) -> {out_dir}")
+            print(f"-- snap {n:03d} -> {out_dir}")
             try:
                 written, up_to_date = pointeval.render_fields(fs, out_dir, fields=fields,
                                                           force=args.force,

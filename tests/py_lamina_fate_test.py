@@ -163,15 +163,50 @@ def check_fate(pre, t, fate, a, b):
     for k in ("f_desc", "f_max", "f_second", "f_sample"):
         same(f"{pre}{k}", t[f"{pre}{k}"], fate[k])
     same(f"{pre}class_counts", t[f"{pre}class_counts"], [int((fate["cls"] == i).sum()) for i in range(len(L.CLASSES))])
+    # the census line's numbers (plot_void_fate's old _vanish_note and direct-link fraction)
+    v = fate["cls"] == L.CLASSES.index("vanish")
+    med = float(np.median(fate["f_max"][v])) if v.any() else np.nan
+    assert np.array_equal(t[f"@{pre}vanish_f_max_median"], med, equal_nan=True), (pre, t[f"@{pre}vanish_f_max_median"], med)
+    assert int(t[f"@{pre}vanish_no_member"]) == int((fate["f_max"][v] == 0).sum()), pre
+    alive = float(np.isin(fate["cls"], (0, 1)).mean()) if fate["cls"].size else np.nan
+    assert np.array_equal(t[f"@{pre}survive_fraction"], alive, equal_nan=True), (pre, t[f"@{pre}survive_fraction"], alive)
     d = fate["desc"]
     same(f"{pre}desc_row", t[f"{pre}desc_row"], np.where(d >= 0, b["pool_rows"][np.maximum(d, 0)], -1))
     same(f"{pre}desc_in_sample", t[f"{pre}desc_in_sample"], np.where(d >= 0, fate["in_sample"].astype(int), -1))
+
+
+def check_census(t):
+    """The census figure's class fractions by R_v / sigma and central delta: plot_void_fate's old numpy (edges from the
+    data, np.digitize, a bin's fraction 0 when empty)."""
+    n = int(t["@n_intervals"])
+    sigma = float(t["@snap0_sigma_mpc"])
+    assert t["@census_sigma_mpc"] == sigma
+    rv = np.concatenate([t[f"snap{i}_r_v_mpc"] / sigma for i in range(n)])
+    dc = np.concatenate([t[f"snap{i}_delta_c"] for i in range(n)])
+    cls = np.concatenate([t[f"int{i}_cls"] for i in range(n)])
+    for key, x, edges in (("rv", rv, np.geomspace(max(np.nanmin(rv), 1e-3), np.nanmax(rv) * 1.0001, 8)
+                           if rv.size else np.array([0.0, 1.0])),
+                          ("dc", dc, np.linspace(np.nanmin(dc), np.nanmax(dc) * (1 - 1e-9) + 1e-9, 8)
+                           if dc.size else np.array([0.0, 1.0]))):
+        b = np.digitize(x, edges) - 1
+        ok = (b >= 0) & (b < edges.size - 1) & np.isfinite(x)
+        cnt = np.bincount(b[ok], minlength=edges.size - 1).astype(float)
+        frac = np.zeros((5, edges.size - 1))
+        for i in range(5):
+            c = np.bincount(b[ok & (cls == i)], minlength=edges.size - 1)
+            frac[i] = np.divide(c, cnt, out=np.zeros_like(cnt), where=cnt > 0)
+        # numpy's SIMD log10 / pow: geomspace's inner edges can differ in the last bit
+        assert np.allclose(t[f"census_{key}_edges"], edges, rtol=1e-14, atol=0), (key, t[f"census_{key}_edges"], edges)
+        same(f"census_{key}_n", t[f"census_{key}_n"], cnt)
+        same(f"census_{key}_frac", t[f"census_{key}_frac"], frac)
+        assert cnt.sum() > 0, key
 
 
 def check_table(t, exclusive):
     from dtfelib import lagrangian as L
     assert list(t["@classes"]) == list(L.CLASSES), t["@classes"]
     assert bool(t["@exclusive"]) == exclusive
+    check_census(t)
     snaps, links, fates, direct = reference(t, exclusive)
     for j, s in enumerate(snaps):
         pre = f"snap{j}_"

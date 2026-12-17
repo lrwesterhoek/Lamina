@@ -4,7 +4,6 @@ per-void table and the npz."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 import os
-import resource
 import sys
 import tempfile
 import time
@@ -14,7 +13,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 from dtfelib import config
-from dtfelib import pipeline
+from dtfelib import settings
 from dtfelib import lamina
 from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, add_snaps_arg, add_out_arg
 from dtfelib import figures as style
@@ -32,7 +31,12 @@ REF_SNAP = 33            # z = 2: the start of the direct link to the last snaps
 
 
 def peak_rss_gb() -> float:
-    """This process's peak resident memory (ru_maxrss: bytes on macOS, kB on Linux)."""
+    """This process's peak resident memory (ru_maxrss: bytes on macOS, kB on Linux; psutil's peak working set on
+    Windows, which has no resource module)."""
+    if sys.platform == "win32":
+        import psutil
+        return getattr(psutil.Process().memory_info(), "peak_wset", 0) / (1 << 30)
+    import resource
     r = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return r / (1 << 30) if sys.platform == "darwin" else r / (1 << 20)
 
@@ -49,12 +53,11 @@ def name_tag(method, prefix) -> str:
 def _vanish_note(fate) -> str:
     """How the vanished voids vanished: the median largest share of their matter that is still in ONE void of the
     next snapshot (any minimum: a void living on in an unfollowed minimum is 'unresolved', not a
-    vanish), and how many have none in any."""
-    v = fate["cls"] == CLASS_CODE["vanish"]
-    if not v.any():
+    vanish), and how many have none in any (lamina fate's numbers)."""
+    if not fate["class_counts"][CLASS_CODE["vanish"]]:
         return ""
-    return (f"   (vanished: median largest share {np.median(fate['f_max'][v]):.2f}, "
-            f"{int((fate['f_max'][v] == 0).sum())} with no member in any void)")
+    return (f"   (vanished: median largest share {fate['vanish_f_max_median']:.2f}, "
+            f"{fate['vanish_no_member']} with no member in any void)")
 
 
 def zlab(z) -> str:
@@ -63,19 +66,7 @@ def zlab(z) -> str:
 
 
 def class_counts(fate) -> dict:
-    return {c: int((fate["cls"] == i).sum()) for i, c in enumerate(CLASSES)}
-
-
-def class_fraction_in_bins(x, cls, edges):
-    """(fraction per class per bin (5, nb), count per bin)."""
-    b = np.digitize(x, edges) - 1
-    ok = (b >= 0) & (b < edges.size - 1) & np.isfinite(x)
-    n = np.bincount(b[ok], minlength=edges.size - 1).astype(float)
-    frac = np.zeros((len(CLASSES), edges.size - 1))
-    for i in range(len(CLASSES)):
-        c = np.bincount(b[ok & (cls == i)], minlength=edges.size - 1)
-        frac[i] = np.divide(c, n, out=np.zeros_like(n), where=n > 0)
-    return frac, n
+    return {c: int(fate["class_counts"][i]) for i, c in enumerate(CLASSES)}
 
 
 FATE_KEYS = ("cls", "desc", "in_sample", "f_desc", "f_max", "f_second", "f_sample", "n_split", "n_main", "desc_row",
@@ -86,6 +77,10 @@ def _interval(t, pre, ia, ib) -> dict:
     """One link of a 'lamina fate' table: the progenitor snapshot's followed voids and their fates."""
     fate = {k: np.asarray(t[f"{pre}{k}"]) for k in FATE_KEYS}
     fate["in_sample"] = fate["in_sample"].astype(bool)
+    fate["class_counts"] = np.asarray(t[f"{pre}class_counts"], dtype=int)
+    fate["vanish_f_max_median"] = float(t[f"@{pre}vanish_f_max_median"])
+    fate["vanish_no_member"] = int(t[f"@{pre}vanish_no_member"])
+    fate["survive_fraction"] = float(t[f"@{pre}survive_fraction"])
     a = f"snap{ia}_"
     return {"snap_a": int(t["snaps"][ia]), "snap_b": int(t["snaps"][ib]), "z_a": float(t["redshift"][ia]),
             "z_b": float(t["redshift"][ib]), "rows": np.asarray(t[f"{a}rows"]),
@@ -96,12 +91,15 @@ def _interval(t, pre, ia, ib) -> dict:
 
 def census_of(t):
     """(intervals, direct, chain) of a 'lamina fate' table: intervals in time order, the direct link or None, and
-    per progenitor snapshot the fraction of its voids with a followed main-descendant chain to the last snapshot."""
+    per progenitor snapshot the fraction of its voids with a followed main-descendant chain to the last snapshot
+    (with the class fractions by R_v and central delta, 'bins')."""
     intervals = [_interval(t, f"int{i}_", int(t[f"@int{i}_a"]), int(t[f"@int{i}_b"]))
                  for i in range(int(t["@n_intervals"]))]
     direct = _interval(t, "direct_", int(t["@direct_a"]), int(t["@direct_b"])) if int(t["@has_direct"]) else None
     chain = {"snaps": np.asarray(t["snaps"])[np.asarray(t["chain_snap_index"], dtype=int)],
-             "frac": np.asarray(t["chain_frac"], dtype=float), "n": np.asarray(t["chain_n"], dtype=int)}
+             "frac": np.asarray(t["chain_frac"], dtype=float), "n": np.asarray(t["chain_n"], dtype=int),
+             "bins": {k: (np.asarray(t[f"census_{k}_edges"]), np.asarray(t[f"census_{k}_frac"]),
+                          np.asarray(t[f"census_{k}_n"])) for k in ("rv", "dc")}}
     return intervals, direct, chain
 
 
@@ -152,14 +150,14 @@ def write_table(intervals, path, exclusive=False):
                 f.write(",".join(str(v) for v in vals) + "\n")
 
 
-def plot_census(intervals, direct, chain, args, path, sigma_mpc):
+def plot_census(intervals, direct, chain, args, path):
     style.apply()
     fig, axes = plt.subplots(2, 2, figsize=(13, 9.5))
     ax = axes[0, 0]
     labels = [f"{zlab(iv['z_a'])}$\\to${zlab(iv['z_b'])}" for iv in intervals]
     bottom = np.zeros(len(intervals))
     for c in PLOT_ORDER:
-        h = np.array([(iv["fate"]["cls"] == CLASS_CODE[c]).sum() for iv in intervals], dtype=float)
+        h = np.array([iv["fate"]["class_counts"][CLASS_CODE[c]] for iv in intervals], dtype=float)
         ax.bar(np.arange(len(intervals)), h, bottom=bottom, color=CLASS_COLORS[c], label=CLASS_LABELS.get(c, c),
                width=0.75)
         bottom += h
@@ -178,24 +176,16 @@ def plot_census(intervals, direct, chain, args, path, sigma_mpc):
     for x, y, nn in zip(np.log10(1 + zs), chain["frac"], chain["n"]):
         ax.annotate(f"{nn}", (x, y), textcoords="offset points", xytext=(4, 4), fontsize=8)
     if direct is not None:
-        f = direct["fate"]
-        frac_d = float(np.isin(f["cls"], (CLASS_CODE["survive"], CLASS_CODE["merge"])).mean()) \
-            if f["cls"].size else np.nan
-        ax.plot(np.log10(1 + direct["z_a"]), frac_d, "s", mfc="none", color="tab:blue", ms=9,
+        ax.plot(np.log10(1 + direct["z_a"]), direct["fate"]["survive_fraction"], "s", mfc="none", color="tab:blue", ms=9,
                 label=f"direct link z={zlab(direct['z_a'])} $\\to$ {zlab(direct['z_b'])}")
     ax.set_xlabel(r"$\log_{10}(1+z)$ of the progenitor snapshot")
     ax.set_ylabel("fraction surviving (survive or merge)")
     ax.set_ylim(-0.02, 1.02)
     ax.legend(fontsize=9)
 
-    rv = np.concatenate([iv["r_v_mpc"] / sigma_mpc for iv in intervals])
-    dc = np.concatenate([iv["delta_c"] for iv in intervals])
-    cls = np.concatenate([iv["fate"]["cls"] for iv in intervals])
-    for ax, x, edges, xlab in ((axes[1, 0], rv, np.geomspace(max(np.nanmin(rv), 1e-3), np.nanmax(rv) * 1.0001, 8)
-                                if rv.size else np.array([0.0, 1.0]), r"progenitor $R_v$ / $\sigma$ (smoothing length)"),
-                               (axes[1, 1], dc, np.linspace(np.nanmin(dc), np.nanmax(dc) * (1 - 1e-9) + 1e-9, 8)
-                                if dc.size else np.array([0.0, 1.0]), r"progenitor central $\delta$ (smoothed)")):
-        frac, n = class_fraction_in_bins(x, cls, edges)
+    for ax, key, xlab in ((axes[1, 0], "rv", r"progenitor $R_v$ / $\sigma$ (smoothing length)"),
+                          (axes[1, 1], "dc", r"progenitor central $\delta$ (smoothed)")):
+        edges, frac, n = chain["bins"][key]
         mid = np.sqrt(edges[1:] * edges[:-1]) if ax is axes[1, 0] else 0.5 * (edges[1:] + edges[:-1])
         bottom = np.zeros(mid.size)
         width = np.diff(edges) * 0.9
@@ -231,9 +221,9 @@ def main(argv=None):
                              "units of its R_v (a partition of the matter: overlapping high-z voids then cannot both "
                              "pass half their matter to one descendant); files tagged '_exclusive'")
     add_out_arg(parser, help="write the figure, table and npz into this folder instead")
-    pipeline.add_smoothing_mpc_arg(parser)
+    settings.add_smoothing_mpc_arg(parser)
     args = parser.parse_args(argv)
-    pipeline.apply_smoothing_args(args, "void-fate")
+    settings.apply_smoothing_args(args, "void-fate")
     use_data_root(args.data_root)
     ladder = args.snaps or snapshot_ladder(args.sim)
     with tempfile.TemporaryDirectory(prefix="fate_") as work:
@@ -243,7 +233,6 @@ def main(argv=None):
             raise SystemExit(f"{args.sim}: {e}")
     tag = str(t["@link_tag"])                     # name_tag's rule, as lamina applied it to the grid set
     intervals, direct, chain = census_of(t)
-    sigma = float(t["@snap0_sigma_mpc"])
     for iv in intervals:
         cc = class_counts(iv["fate"])
         print(f"  z {iv['z_a']:5.2f} -> {iv['z_b']:5.2f} (snap {iv['snap_a']:3d} -> {iv['snap_b']:3d}): "
@@ -257,9 +246,9 @@ def main(argv=None):
         print(f"  direct link snap {direct['snap_a']} -> {direct['snap_b']}: " + "  ".join(f"{c} {cc[c]}" for c in CLASSES))
 
     tag_out = tag + ("_exclusive" if args.exclusive else "")
-    outdir = args.out or (FIGURE_ROOT / args.sim / pipeline.smoothing_tag())
+    outdir = args.out or (FIGURE_ROOT / args.sim / settings.smoothing_tag())
     outdir.mkdir(parents=True, exist_ok=True)
-    plot_census(intervals, direct, chain, args, outdir / f"fate_census{tag_out}.png", sigma)
+    plot_census(intervals, direct, chain, args, outdir / f"fate_census{tag_out}.png")
     write_table(intervals, outdir / f"fate_table{tag_out}.csv", args.exclusive)
     counts = np.array([[class_counts(iv["fate"])[c] for c in CLASSES] for iv in intervals])
     np.savez_compressed(

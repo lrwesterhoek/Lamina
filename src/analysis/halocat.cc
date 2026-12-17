@@ -75,18 +75,18 @@ double hubble_of(const fs::path& root, int64_t snap) {
     } catch (const std::exception&) {
     }
     const fs::path snapdir = root / ("snapdir_" + nnn(snap));
-    const std::string combined = first_combined_in(snapdir.string());
+    const std::string combined = first_combined_in(snapdir.generic_string());
     if (!combined.empty()) return read_snapshot_meta(combined).hubble_h;
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(snapdir, ec)) {
-        const std::string n = e.path().filename().string();
+        const std::string n = e.path().filename().generic_string();
         if (n.rfind("snap_" + nnn(snap) + ".", 0) == 0 && e.path().extension() == ".hdf5") {
-            const h5::Id f = h5::open_file(e.path().string());
+            const h5::Id f = h5::open_file(e.path().generic_string());
             return h5::attr_doubles(h5::open_group(f, "Header"), "HubbleParam").at(0);
         }
     }
     throw std::runtime_error("no header of snapshot " + nnn(snap) + " to read the Hubble parameter from (" +
-                             snapdir.string() + ")");
+                             snapdir.generic_string() + ")");
 }
 
 double wrap_mpc(double x, double box) {
@@ -139,14 +139,14 @@ HaloSet read_halos(const fs::path& root, int64_t snap, const HaloRequest& r) {
                                                          groups ? "GroupLen" : "SubhaloLen") > 0;
     if (use_catalogue && files.empty())
         throw std::runtime_error("no group catalogue of snapshot " + nnn(snap) + " in " +
-                                 (root / ("groups_" + nnn(snap))).string() + " (the trees have the halos: --halo-source trees)");
+                                 (root / ("groups_" + nnn(snap))).generic_string() + " (the trees have the halos: --halo-source trees)");
     const std::string mcol = mass_column(r.kind, hs.mass);
     // raw TNG units -> h-free Mpc and Msun
     const double to_mpc = 1.0 / h / 1000.0, to_msun = 1e10 / h;
     std::vector<double> total_mass;          // FoF or subhalo mass of each row, for the particle mass
     if (use_catalogue) {
         hs.source = "catalogue";
-        hs.origin = files.size() == 1 ? files[0] : (root / ("groups_" + nnn(snap))).string();
+        hs.origin = files.size() == 1 ? files[0] : (root / ("groups_" + nnn(snap))).generic_string();
         if (groups) {
             const CatValues pos = read_column(files, "Group/GroupPos"), len = read_column(files, "Group/GroupLen"),
                             fof = read_column(files, "Group/GroupMass");
@@ -181,7 +181,7 @@ HaloSet read_halos(const fs::path& root, int64_t snap, const HaloRequest& r) {
         }
     } else {
         hs.source = "trees";
-        const std::string dir = r.trees_dir.empty() ? SubLinkTrees::find_dir(root.string()) : r.trees_dir;
+        const std::string dir = r.trees_dir.empty() ? SubLinkTrees::find_dir(root.generic_string()) : r.trees_dir;
         hs.origin = dir;
         const SubLinkTrees trees(dir);
         std::vector<std::string> names{"SubhaloID", "FirstSubhaloInFOFGroupID", "SubfindID", "SubhaloGrNr"};

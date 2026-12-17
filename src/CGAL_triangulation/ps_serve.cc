@@ -178,12 +178,12 @@ static void serveError(std::string const &msg)
     serveWrite( msg.data(), msg.size() );
 }
 
-inline Real storedEulerian(Cell_handle const &c, int v, int d)
+inline PosReal storedEulerian(Cell_handle const &c, int v, int d)
 {
 #ifdef PHASE_SPACE
     return c->vertex(v)->info().eulerianPosition(d);
 #else
-    return Real( c->vertex(v)->point()[d] );
+    return PosReal( c->vertex(v)->point()[d] );
 #endif
 }
 
@@ -196,7 +196,7 @@ inline int serveBucketOf(ServeIndex const &I, double x, int d)
 }
 
 #ifdef PHASE_SPACE
-inline Real storedEulerian(psFlat::FlatCell const &c, int v, int d)
+inline PosReal storedEulerian(psFlat::FlatCell const &c, int v, int d)
 {
     return c.vertex(v).info().eulerianPosition(d);
 }
@@ -616,7 +616,7 @@ static OccFrame occFrameFrom(User_options const &o)
 
 // Marks the occupancy buckets of one tetrahedron's (wrapped) Eulerian vertices -- the same bbox
 // and slack as tetBucketRange, so no bucket the exact test could accept a point in is missed.
-static void markOccupancy(std::vector<uint64_t> &occ, Real const eulerPos[NO_DIM+1][NO_DIM], OccFrame const &F)
+static void markOccupancy(std::vector<uint64_t> &occ, PosReal const eulerPos[NO_DIM+1][NO_DIM], OccFrame const &F)
 {
     int lo[NO_DIM], hi[NO_DIM];
     for (int d = 0; d < NO_DIM; ++d)
@@ -664,7 +664,7 @@ static void computeOccupancy(DT &dt, ServePart &P, OccFrame const &F)
         markOccupancy( P.occ, geo.eulerPos, F );
 #else
         double rho[NO_DIM+1], vel[NO_DIM+1][noVelComp];
-        Real eulerPos[NO_DIM+1][NO_DIM], rawPos[NO_DIM+1][NO_DIM];
+        PosReal eulerPos[NO_DIM+1][NO_DIM], rawPos[NO_DIM+1][NO_DIM];
         if ( not standardCell( cell, P.own, rho, vel, eulerPos, rawPos ) ) continue;
         markOccupancy( P.occ, eulerPos, F );
 #endif
@@ -866,7 +866,7 @@ static void writeOccupancy(ServePart const &P)
     f.write( OCC_ALPHA_TAG, 4 );
     f.write( reinterpret_cast<char const*>(&alpha), sizeof alpha );
     f.close();
-    if ( f ) std::rename( tmp.c_str(), path.c_str() );
+    if ( f ) lamina_rename( tmp.c_str(), path.c_str() );
     else     std::remove( tmp.c_str() );
 }
 
@@ -885,7 +885,7 @@ static bool readOccupancy(ServePart &P)
     f.read( reinterpret_cast<char*>(&n), sizeof n );
     f.read( reinterpret_cast<char*>(&nVert), sizeof nVert );
     f.read( reinterpret_cast<char*>(&words), sizeof words );
-    if ( not f or stored != TessellationCache::makeDescriptor( P.opts ) or n != uint32_t(OCC_N)
+    if ( not f or not cacheDescriptorMatches( stored, TessellationCache::makeDescriptor( P.opts ) ) or n != uint32_t(OCC_N)
          or (words != OCC_WORDS and words != 0) ) return false;
     std::vector<uint64_t> occ( static_cast<size_t>(words) );
     f.read( reinterpret_cast<char*>(occ.data()), std::streamsize( words * sizeof(uint64_t) ) );
@@ -1454,7 +1454,7 @@ static int psReadOccupancyMap(User_options const &partOpts, std::vector<uint64_t
     f.read( reinterpret_cast<char*>(&n), sizeof n );
     f.read( reinterpret_cast<char*>(&nVert), sizeof nVert );
     f.read( reinterpret_cast<char*>(&words), sizeof words );
-    if ( not f or stored != TessellationCache::makeDescriptor( partOpts ) or n != uint32_t(OCC_N)
+    if ( not f or not cacheDescriptorMatches( stored, TessellationCache::makeDescriptor( partOpts ) ) or n != uint32_t(OCC_N)
          or (words != OCC_WORDS and words != 0) ) return -1;
     occ.assign( static_cast<size_t>(words), 0 );
     f.read( reinterpret_cast<char*>(occ.data()), std::streamsize( words * sizeof(uint64_t) ) );

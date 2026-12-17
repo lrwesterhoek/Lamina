@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -14,8 +15,9 @@
 #include <set>
 #include <sstream>
 #include <stdexcept>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "../posix_compat.h"
+#include <cerrno>
+#include <thread>
 
 #include "explore_slice.h"
 #include "h5util.h"
@@ -28,7 +30,12 @@ namespace lamina::explore::flow {
 namespace fs = std::filesystem;
 
 Settings& settings() {
-    static Settings s;
+    static Settings s = [] {
+        Settings t;
+        if (const char* e = std::getenv("LAMINA_FLOW_N"))     // the quick flow resolution (tests use a small one)
+            if (const long long v = std::atoll(e); v >= 2) t.flow_n = v;
+        return t;
+    }();
     return s;
 }
 
@@ -79,7 +86,7 @@ int64_t mtime_ns(const struct stat& st) {
 #endif
 }
 
-std::string base_name(const std::string& p) { return fs::path(p).filename().string(); }
+std::string base_name(const std::string& p) { return fs::path(p).filename().generic_string(); }
 
 // ---- .npy (numpy format 1.0, '<f4', C order): the flow grids kept in the user cache, shared with Python
 bool load_npy_f4(const std::string& path, const std::vector<int64_t>& shape, std::vector<float>& out) {
@@ -133,23 +140,6 @@ void save_npy_f4(std::ostream& f, const std::vector<int64_t>& shape, const std::
     f.write(reinterpret_cast<const char*>(v.data()), std::streamsize(v.size() * 4));
 }
 
-// The values of a raw grid file as doubles: 'count' values from value 'first' (dtype float32 or float64)
-void read_values(std::ifstream& fh, int bytes, int64_t first, int64_t count, std::vector<double>& out,
-                 const std::string& name) {
-    out.resize(count);
-    std::vector<char> buf(size_t(count * bytes));
-    fh.seekg(first * bytes);
-    if (!fh.read(buf.data(), std::streamsize(buf.size())))
-        throw std::runtime_error(name + ": the file ended early");
-    if (bytes == 4) {
-        const float* p = reinterpret_cast<const float*>(buf.data());
-        for (int64_t i = 0; i < count; i++) out[i] = p[i];
-    } else {
-        const double* p = reinterpret_cast<const double*>(buf.data());
-        for (int64_t i = 0; i < count; i++) out[i] = p[i];
-    }
-}
-
 // _read_blocks: the velocity grid of 'src' block-averaged by f along every axis, (m,)*d + (d,) float32. With a
 // density grid 'den' (same cells), also the blocks' mean density, and with 'mass' the velocity is the blocks' matter
 // velocity sum(rho v) / sum(rho) instead of the plain (volume) mean.
@@ -177,31 +167,7 @@ Blocks read_blocks(const OutputSet& src, int64_t f, Progress* prog, const FieldF
     int64_t layer = d;                          // values per x-layer
     for (int k = 0; k < d - 1; k++) layer *= n;
     const int64_t dlayer = layer / d;
-    std::vector<double> vals, rvals;
     Blocks out;
-    if (f == 1) {
-        const int64_t count = layer * n;
-        if (size != count * item) {
-            std::string shape;
-            for (int k = 0; k < d; k++) shape += std::to_string(n) + " x ";
-            throw std::runtime_error(name + ": " + std::to_string(size) + " bytes is not a " + shape +
-                                     std::to_string(d) + " " + (item == 4 ? "float32" : "float64") + " grid");
-        }
-        out.v.resize(static_cast<size_t>(count));
-        if (den) out.rho.resize(static_cast<size_t>(count / d));
-        const int64_t chunk = std::max<int64_t>(1, ((64 << 20) / item) / layer) * layer;
-        for (int64_t i0 = 0; i0 < count; i0 += chunk) {
-            check(prog);
-            const int64_t c = std::min(chunk, count - i0);
-            read_values(fh, item, i0, c, vals, name);
-            for (int64_t i = 0; i < c; i++) out.v[i0 + i] = float(vals[i]);
-            if (den) {
-                read_values(dh, item, i0 / d, c / d, rvals, base_name(den->path));
-                for (int64_t i = 0; i < c / d; i++) out.rho[i0 / d + i] = float(rvals[i]);
-            }
-        }
-        return out;
-    }
     const int64_t m = n / f;
     if (size != n * layer * item)
         throw std::runtime_error(name + ": " + std::to_string(size) + " bytes is not a " + std::to_string(n) + "^" +
@@ -214,40 +180,126 @@ Blocks read_blocks(const OutputSet& src, int64_t f, Progress* prog, const FieldF
     double per = 1;
     for (int q = 0; q < d; q++) per *= double(f);
     const int64_t mm = d == 3 ? m * m : m;      // output cells per output x-layer
+    const int64_t inner = d == 3 ? n * n : n;   // input cells per input x-layer
+    // the grids the cube cache holds are read there (Explore loads the shown grids whole), else off the files: a slab
+    // of x-layers at a time, in 4 parts side by side
+    const auto vcube = kept_cube(ff->path);
+    const auto dcube = den ? kept_cube(den->path) : nullptr;
+    std::vector<char> vbuf, dbuf;
+    auto read_part = [](const std::string& path, const std::string& label, char* dst, int64_t count, int64_t offset) {
+        const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) throw std::runtime_error(label + ": cannot be read");
+        while (count > 0) {
+            const ssize_t r = ::pread(fd, dst, size_t(std::min<int64_t>(count, int64_t(1) << 30)), off_t(offset));
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) {
+                ::close(fd);
+                throw std::runtime_error(label + ": the file ended early");
+            }
+            dst += r, count -= r, offset += r;
+        }
+        ::close(fd);
+    };
+    auto bytes_of = [&](const std::string& path, const std::string& label, const std::shared_ptr<const CubeBytes>& cube,
+                        std::vector<char>& buf, int64_t offset, int64_t count) -> const char* {
+        if (cube && int64_t(cube->size()) >= offset + count) return cube->data() + offset;
+        buf.resize(size_t(count));
+        const int64_t part = (count + 3) / 4;
+        std::exception_ptr err;
+        std::mutex mu;
+        std::vector<std::thread> ts;
+        for (int64_t p0 = 0; p0 < count; p0 += part)
+            ts.emplace_back([&, p0] {
+                try {
+                    read_part(path, label, buf.data() + p0, std::min(part, count - p0), offset + p0);
+                } catch (...) {
+                    std::lock_guard<std::mutex> l(mu);
+                    if (!err) err = std::current_exception();
+                }
+            });
+        for (auto& t : ts) t.join();
+        if (err) std::rethrow_exception(err);
+        return buf.data();
+    };
+    auto value = [item](const char* base, int64_t i) {
+        if (item == 4) {
+            float x;
+            std::memcpy(&x, base + i * 4, 4);
+            return double(x);
+        }
+        double x;
+        std::memcpy(&x, base + i * 8, 8);
+        return x;
+    };
+    if (f == 1) {
+        // the grid's own cells: a 1024^3 velocity grid is 12.9 GB, so read in 256 MB slabs, 4 reads side by side
+        // (or copied from the cube cache when Explore holds the grid), straight into float32
+        const int64_t count = layer * n;
+        if (size != count * item) {
+            std::string shape;
+            for (int q = 0; q < d; q++) shape += std::to_string(n) + " x ";
+            throw std::runtime_error(name + ": " + std::to_string(size) + " bytes is not a " + shape +
+                                     std::to_string(d) + " " + (item == 4 ? "float32" : "float64") + " grid");
+        }
+        out.v.resize(static_cast<size_t>(count));
+        if (den) out.rho.resize(static_cast<size_t>(count / d));
+        const auto vc = kept_cube(ff->path);
+        const auto dc = den ? kept_cube(den->path) : nullptr;
+        const int64_t chunk = std::max<int64_t>(1, (int64_t(256) << 20) / (item * layer)) * layer;
+        for (int64_t i0 = 0; i0 < count; i0 += chunk) {
+            check(prog);
+            const int64_t c = std::min(chunk, count - i0);
+            const char* vb = bytes_of(ff->path, name, vc, vbuf, i0 * item, c * item);
+            if (item == 4) std::memcpy(out.v.data() + i0, vb, size_t(c) * 4);
+            else
+                for (int64_t i = 0; i < c; i++) out.v[size_t(i0 + i)] = float(value(vb, i));
+            if (den) {
+                const char* db = bytes_of(den->path, base_name(den->path), dc, dbuf, i0 / d * item, c / d * item);
+                for (int64_t i = 0; i < c / d; i++) out.rho[size_t(i0 / d + i)] = float(value(db, i));
+            }
+        }
+        return out;
+    }
     for (int64_t b0 = 0; b0 < m; b0 += k) {
         check(prog);
         const int64_t b1 = std::min(m, b0 + k);
-        read_values(fh, item, b0 * f * layer, (b1 - b0) * f * layer, vals, name);
-        if (den) read_values(dh, item, b0 * f * dlayer, (b1 - b0) * f * dlayer, rvals, base_name(den->path));
-        std::vector<double> acc(static_cast<size_t>((b1 - b0) * mm * d), 0.0), wacc(static_cast<size_t>((b1 - b0) * mm * d), 0.0),
-            racc(static_cast<size_t>((b1 - b0) * mm), 0.0);
-        // every input cell (i, j[, l]) of the slab adds to its block (i/f, j/f[, l/f])
-        for (int64_t i = 0; i < (b1 - b0) * f; i++) {
-            const int64_t bi = i / f;
-            const int64_t inner = d == 3 ? n * n : n;
-            for (int64_t jl = 0; jl < inner; jl++) {
-                const int64_t j = d == 3 ? jl / n : jl, l = d == 3 ? jl % n : 0;
-                const int64_t cell = i * inner + jl;
-                const int64_t blk = d == 3 ? (bi * m + j / f) * m + l / f : bi * m + j / f;
-                const double* sv = vals.data() + cell * d;
-                double* a = acc.data() + blk * d;
-                for (int q = 0; q < d; q++) a[q] += sv[q];
-                if (den) {
-                    const double r = rvals[size_t(cell)];
-                    racc[size_t(blk)] += r;
-                    if (mass) {
-                        double* w = wacc.data() + blk * d;
-                        for (int q = 0; q < d; q++) w[q] += r * sv[q];
+        const char* vb = bytes_of(ff->path, name, vcube, vbuf, b0 * f * layer * item, (b1 - b0) * f * layer * item);
+        const char* rb = den ? bytes_of(den->path, base_name(den->path), dcube, dbuf, b0 * f * dlayer * item,
+                                        (b1 - b0) * f * dlayer * item)
+                             : nullptr;
+        // every input cell (i, j[, l]) of the slab adds to its block (i/f, j/f[, l/f]); a thread per output x-layer
+        // of blocks, each block's sums in the same order as one thread would add them (i, then j, l)
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int64_t bi = 0; bi < b1 - b0; bi++) {
+            std::vector<double> acc(static_cast<size_t>(mm * d), 0.0), wacc(mass ? static_cast<size_t>(mm * d) : 0, 0.0),
+                racc(den ? static_cast<size_t>(mm) : 0, 0.0);
+            for (int64_t i = bi * f; i < (bi + 1) * f; i++) {
+                for (int64_t jl = 0; jl < inner; jl++) {
+                    const int64_t j = d == 3 ? jl / n : jl, l = d == 3 ? jl % n : 0;
+                    const int64_t cell = i * inner + jl;
+                    const int64_t blk = d == 3 ? (j / f) * m + l / f : j / f;
+                    double* a = acc.data() + blk * d;
+                    double sv[3];
+                    for (int q = 0; q < d; q++) sv[q] = value(vb, cell * d + q), a[q] += sv[q];
+                    if (den) {
+                        const double r = value(rb, cell);
+                        racc[size_t(blk)] += r;
+                        if (mass) {
+                            double* w = wacc.data() + blk * d;
+                            for (int q = 0; q < d; q++) w[q] += r * sv[q];
+                        }
                     }
                 }
             }
-        }
-        const size_t base = size_t(b0 * mm);
-        for (size_t c = 0; c < racc.size(); c++) {
-            const bool weighted = mass && racc[c] > 0;
-            for (int q = 0; q < d; q++)
-                out.v[(base + c) * d + q] = float(weighted ? wacc[c * d + q] / racc[c] : acc[c * d + q] / per);
-            if (den) out.rho[base + c] = float(racc[c] / per);
+            const size_t base = size_t((b0 + bi) * mm);
+            for (int64_t c = 0; c < mm; c++) {
+                const double rs = den ? racc[size_t(c)] : 0.0;
+                const bool weighted = mass && rs > 0;
+                for (int q = 0; q < d; q++)
+                    out.v[(base + size_t(c)) * size_t(d) + size_t(q)] =
+                        float(weighted ? wacc[size_t(c * d + q)] / rs : acc[size_t(c * d + q)] / per);
+                if (den) out.rho[base + size_t(c)] = float(rs / per);
+            }
         }
     }
     return out;
@@ -372,16 +424,30 @@ std::vector<double> FlowGrid::sample_rho(const std::vector<double>& x) const {
     return rho.empty() ? std::vector<double>{} : trilinear(*this, rho.data(), 1, x);
 }
 
-int64_t flow_level(int64_t n) {
-    const int64_t N = settings().flow_n;
+// the output's box wraps (its sidecar's 'periodic', true when it says nothing)
+static bool output_periodic(const OutputSet& o) {
+    bool periodic = true;
+    if (const auto sc = sidecar(o.root))
+        if (const json::value* p = sc->if_contains("periodic")) {
+            if (p->is_bool()) periodic = p->as_bool();
+            else if (p->is_int64()) periodic = p->as_int64() != 0;
+            else if (p->is_double()) periodic = p->as_double() != 0;
+            else if (p->is_null()) periodic = false;
+            else if (p->is_string()) periodic = !p->as_string().empty();
+        }
+    return periodic;
+}
+
+int64_t flow_level(int64_t n, int64_t at_most) {
+    const int64_t N = at_most > 0 ? at_most : settings().flow_n;
     if (n <= N) return n;
     int64_t f = (n + N - 1) / N;
     while (n % f) f++;
     return n / f;
 }
 
-Source flow_source(const std::shared_ptr<const OutputSet>& o) {
-    const int64_t m = flow_level(o->n);
+Source flow_source(const std::shared_ptr<const OutputSet>& o, int64_t at_most) {
+    const int64_t m = flow_level(o->n, at_most);
     if (o->dim == 3 && o->n > m) {
         for (int level : {256, 512}) {                    // sorted(COARSE_LEVELS)
             if (level < m || level % m) continue;
@@ -398,9 +464,20 @@ std::string cache_dir() {
 }
 
 int64_t flow_memo_bytes() {
+    // a quarter of the RAM: every snapshot of a 512^3 flow stays held, so moving the slice is quick there too
     double ram = physical_memory_bytes();
     if (!(ram > 0)) ram = double(int64_t(16) << 30);
-    return int64_t(std::min(4e9, std::max(1e9, ram / 8)));
+    return int64_t(std::max(1e9, ram / 4));
+}
+
+int64_t flow_grid_bytes(const std::shared_ptr<const OutputSet>& o, int64_t at_most) {
+    const Source s = flow_source(o, at_most);
+    const int64_t m = s.src->n / s.f;
+    int64_t cells = 1;
+    for (int q = 0; q < o->dim; q++) cells *= m;
+    const FieldFile* den = s.src->file("density");
+    const bool rho = den && den->ncomp == 1 && (s.f > 1 || m <= settings().flow_n);
+    return cells * (o->dim + (rho ? 1 : 0)) * 4;
 }
 
 void drop_flow_grids() {
@@ -417,10 +494,10 @@ std::string flow_why(const OutputSet* o, bool across) {
     return "";
 }
 
-std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>& o, Progress* prog) {
+std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>& o, Progress* prog, int64_t at_most) {
     const std::string why = flow_why(o.get());
     if (!why.empty()) throw std::invalid_argument(why);
-    const Source s = flow_source(o);
+    const Source s = flow_source(o, at_most);
     const std::string path = s.src->file("velocity")->path;
     struct stat st{};
     if (::stat(path.c_str(), &st) != 0) throw std::runtime_error(base_name(path) + ": cannot be read");
@@ -428,6 +505,9 @@ std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>
     const std::optional<double> z = o->redshift;
     const FieldFile* den = s.src->file("density");
     if (den && den->ncomp != 1) den = nullptr;
+    // the density goes with the averaged grid (by mass) and with a small grid at its own cells (seeds by mass); a large
+    // grid at its own cells (a flow resolution above the default) leaves it: its seeds come from the quick grid
+    if (den && s.f == 1 && m > settings().flow_n) den = nullptr;
     const bool mass = settings().mass_weighted && den != nullptr && s.f > 1;
     const MemoKey key{path, int64_t(st.st_size), mtime_ns(st), m, z, settings().mass_weighted};
     {
@@ -448,7 +528,7 @@ std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>
     if (keep) {
         // the volume means share flow.py's cache files; the mass-weighted grid and the density keep their own
         std::error_code ec;
-        const std::string resolved = fs::weakly_canonical(path, ec).string();
+        const std::string resolved = fs::weakly_canonical(path, ec).generic_string();
         const std::string k = (ec ? path : resolved) + "|" + std::to_string(int64_t(st.st_size)) + "|" +
                               std::to_string(mtime_ns(st)) + "|" + std::to_string(m) + (mass ? "|mass" : "");
         const std::string stem = cache_dir() + "/" + base_name(path) + "." + std::to_string(m) + "." +
@@ -478,15 +558,7 @@ std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>
     std::vector<float> v = std::move(blk.v);
     const float fac = float(o->velocity_factor("velocity"));
     for (float& x : v) x = x * fac;
-    bool periodic = true;
-    if (const auto sc = sidecar(o->root))
-        if (const json::value* p = sc->if_contains("periodic")) {
-            if (p->is_bool()) periodic = p->as_bool();
-            else if (p->is_int64()) periodic = p->as_int64() != 0;
-            else if (p->is_double()) periodic = p->as_double() != 0;
-            else if (p->is_null()) periodic = false;
-            else if (p->is_string()) periodic = !p->as_string().empty();
-        }
+    const bool periodic = output_periodic(*o);
     std::string words = s.words;
     if (s.f > 1) {
         const std::string f = std::to_string(s.f), ms = std::to_string(m);
@@ -505,6 +577,37 @@ std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>
     };
     while (memo.size() > 1 && total() > budget) memo.pop_front();
     return grid;
+}
+
+double flow_vmax(const std::shared_ptr<const OutputSet>& o, Progress* prog, int64_t at_most) {
+    const Source s = flow_source(o, at_most);
+    const std::string path = s.src->file("velocity")->path;
+    struct stat st{};
+    const int64_t m = s.src->n / s.f;
+    std::string file;
+    if (::stat(path.c_str(), &st) == 0) {
+        const std::string k = path + "|" + std::to_string(int64_t(st.st_size)) + "|" + std::to_string(mtime_ns(st)) +
+                              "|" + std::to_string(m) + (settings().mass_weighted ? "|mass" : "") + "|" +
+                              std::to_string(o->velocity_factor("velocity"));
+        file = cache_dir() + "/vmax/" + sha1_hex(k.data(), k.size()).substr(0, 20) + ".txt";
+        std::ifstream f(file);
+        double v = 0;
+        if (f >> v && std::isfinite(v) && v >= 0) return v;
+    }
+    const double v = flow_grid(o, prog, at_most)->vmax;
+    if (!file.empty() && std::isfinite(v)) {
+        std::error_code ec;
+        fs::create_directories(fs::path(file).parent_path(), ec);
+        const std::string tmp = file + "." + std::to_string(::getpid()) + ".tmp";
+        {
+            std::ofstream f(tmp, std::ios::trunc);
+            f.precision(17);
+            f << v << "\n";
+        }
+        fs::rename(tmp, file, ec);
+        if (ec) fs::remove(tmp, ec);
+    }
+    return v;
 }
 
 // ---------------------------------------------------------------------- the snapshots of one simulation
@@ -601,6 +704,7 @@ Flow::Flow(std::vector<std::shared_ptr<const FlowGrid>> g, const Cosmology& c) :
     for (const auto& gr : grids) {
         a.push_back(gr->a);
         k.push_back(1.0 / (gr->a * gr->a * hubble_rate(gr->a, c)));
+        vmax.push_back(gr->vmax);
     }
     d = grids[0]->d;
     lo = grids[0]->lo;
@@ -613,6 +717,43 @@ Flow::Flow(std::vector<std::shared_ptr<const FlowGrid>> g, const Cosmology& c) :
         for (int q = 1; q < gr->d; q++) hm = std::min(hm, gr->h[q]);
         hmin = std::min(hmin, hm);
     }
+}
+
+Flow::Flow(const std::vector<std::shared_ptr<const OutputSet>>& outs, const std::vector<double>& vm, int64_t at_most,
+           const Cosmology& c, std::function<std::shared_ptr<const FlowGrid>(const std::shared_ptr<const OutputSet>&)> load)
+    : load_(std::move(load)) {
+    std::vector<size_t> order(outs.size());
+    for (size_t i = 0; i < order.size(); i++) order[i] = i;
+    auto a_of = [&](size_t i) { return 1.0 / (1.0 + *outs[i]->redshift); };
+    std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return a_of(x) < a_of(y); });
+    periodic = true;
+    hmin = std::numeric_limits<double>::infinity();
+    for (size_t i : order) {
+        const auto& o = outs[i];
+        outs_.push_back(o);
+        a.push_back(a_of(i));
+        k.push_back(1.0 / (a.back() * a.back() * hubble_rate(a.back(), c)));
+        vmax.push_back(vm[i]);
+        const int64_t m = flow_level(o->n, at_most);
+        const auto len = o->length();
+        for (int q = 0; q < o->dim; q++) hmin = std::min(hmin, len[size_t(q)] / double(m));
+        periodic = periodic && output_periodic(*o);
+    }
+    grids.assign(outs_.size(), nullptr);
+    const auto& o0 = *outs_[0];
+    d = o0.dim;
+    const auto l0 = o0.lo(), n0 = o0.length();
+    for (int q = 0; q < d; q++) lo[size_t(q)] = l0[size_t(q)], length[size_t(q)] = n0[size_t(q)];
+}
+
+void Flow::ensure(double a0, double a1) const {
+    if (!load_) return;
+    const int64_t n = int64_t(outs_.size());
+    const int64_t j = n < 2 ? 0 : std::clamp<int64_t>(search_right(a, 0.5 * (a0 + a1)) - 1, 0, n - 2);
+    for (int64_t i = 0; i < n; i++)
+        if (i != j && i != j + 1) grids[size_t(i)].reset();
+    for (int64_t i = j; i <= std::min(j + 1, n - 1); i++)
+        if (!grids[size_t(i)]) grids[size_t(i)] = load_(outs_[size_t(i)]);
 }
 
 std::vector<double> Flow::rate(const std::vector<double>& x, double at) const {
@@ -652,9 +793,9 @@ std::vector<double> Flow::steps(double a0, double a1) const {
     for (size_t i = 0; i + 1 < kn.size(); i++) {
         const double s = kn[i], e = kn[i + 1];
         const int64_t j = std::clamp<int64_t>(search_right(a, 0.5 * (s + e)) - 1, 0, n - 1);
-        double fastest = k[j] * grids[j]->vmax;
+        double fastest = k[j] * vmax[size_t(j)];
         if (j + 1 < n) {
-            const double f2 = k[j + 1] * grids[j + 1]->vmax;
+            const double f2 = k[j + 1] * vmax[size_t(j + 1)];
             if (f2 > fastest) fastest = f2;
         }
         counts.push_back(fastest > 0 ? std::max<int64_t>(1, int64_t(std::ceil((e - s) * fastest / (kCFL * hmin)))) : 1);
@@ -675,6 +816,7 @@ std::vector<double> Flow::steps(double a0, double a1) const {
 
 std::vector<double> Flow::advance(const std::vector<double>& x, double from, double to,
                                   std::vector<char>* alive) const {
+    ensure(from, to);
     const double da = to - from;
     const auto k1 = rate(x, from);
     std::vector<double> mid(x.size());
@@ -1308,6 +1450,19 @@ void project(const Paths& p, int axis, std::array<int, 2> rest, std::vector<Line
 
 }  // namespace
 
+namespace {
+// "256³ cells" : the flow grid's size for an output at a resolution
+std::string level_words(const std::shared_ptr<const OutputSet>& o, int64_t at_most) {
+    const int64_t m = flow_level(o->n, at_most);
+    return std::to_string(m) + (o->dim == 3 ? "³" : "²");
+}
+std::string fmt_gb(int64_t bytes) {
+    char b[32];
+    std::snprintf(b, sizeof b, "%.1f GB", double(bytes) / 1e9);
+    return b;
+}
+}  // namespace
+
 Result compute(const Request& req) {
     const auto t0 = std::chrono::steady_clock::now();
     Result res;
@@ -1315,8 +1470,8 @@ Result compute(const Request& req) {
     Progress* prog = req.progress;
     const auto& o = req.output;
     if (req.mode == "stream") {
-        say(prog, "reading the velocity");
-        const auto g = flow_grid(o, prog);
+        say(prog, "reading the velocity (" + level_words(o, req.resolution) + ")");
+        const auto g = flow_grid(o, prog, req.resolution);
         check(prog);
         Streamlines sl = even_streamlines(*g, req.axis, req.position, req.rest, req.lo, req.hi, req.count);
         res.lines = std::move(sl.lines);
@@ -1359,19 +1514,76 @@ Result compute(const Request& req) {
             for (const auto& sn : snaps) res.grids.push_back(file_name(sn.file));
             res.snapshots = int(snaps.size());
         } else {
+            const int64_t N = req.resolution;
+            const size_t ns = run.size();
+            // every snapshot held at once while they fit in a third of the RAM; else two at a time, read as the
+            // lines are carried (a 1024^3 velocity grid is 12.9 GB)
+            int64_t all = 0, two = 0;
+            std::vector<int64_t> each;
+            for (const auto& b : run) each.push_back(flow_grid_bytes(b, N)), all += each.back();
+            std::sort(each.rbegin(), each.rend());
+            two = each[0] + (each.size() > 1 ? each[1] : 0);
+            double ram = physical_memory_bytes();
+            if (!(ram > 0)) ram = double(int64_t(16) << 30);
+            const bool lazy = double(all) > (settings().hold_bytes > 0 ? double(settings().hold_bytes) : ram / 3);
+            if (lazy && double(two) > 0.6 * ram)
+                throw std::invalid_argument(fmt_gb(two) + " for two snapshots' velocity at " + level_words(o, N) +
+                                            " is more than this machine's memory allows (" + fmt_gb(int64_t(ram)) +
+                                            "): choose a coarser flow resolution");
             std::vector<std::shared_ptr<const FlowGrid>> grids;
-            for (size_t i = 0; i < run.size(); i++) {
-                say(prog, "reading the velocity at z = " + fixed2(*run[i]->redshift) + " (" + std::to_string(i + 1) +
-                              " of " + std::to_string(run.size()) + ")");
-                grids.push_back(flow_grid(run[i], prog));
-                check(prog);
+            std::unique_ptr<Flow> flow_p;
+            std::shared_ptr<const FlowGrid> seed_grid;
+            std::shared_ptr<const OutputSet> seed_out = run[0];
+            for (const auto& b : run)
+                if (std::fabs(1.0 / (1.0 + *b->redshift) - a_now) < std::fabs(1.0 / (1.0 + *seed_out->redshift) - a_now))
+                    seed_out = b;
+            if (!lazy) {
+                for (size_t i = 0; i < ns; i++) {
+                    say(prog, "reading the velocity at z = " + fixed2(*run[i]->redshift) + " (" + std::to_string(i + 1) +
+                                  " of " + std::to_string(ns) + ", " + level_words(run[i], N) + ")");
+                    grids.push_back(flow_grid(run[i], prog, N));
+                    check(prog);
+                }
+                flow_p = std::make_unique<Flow>(grids, cosmology(*o));
+                // the snapshot the seeds sit in: the one shown
+                seed_grid = grids[0];
+                for (const auto& g : grids)
+                    if (std::fabs(g->a - a_now) < std::fabs(seed_grid->a - a_now)) seed_grid = g;
+            } else {
+                // every snapshot's fastest speed first (the steps need it; kept in the cache once known), the last
+                // ones read the first the lines need
+                std::vector<double> vm(ns, 0.0);
+                std::vector<size_t> order(ns);
+                for (size_t i = 0; i < ns; i++) order[i] = i;
+                const bool fwd = a_other >= a_now;
+                std::sort(order.begin(), order.end(), [&](size_t x, size_t y) {
+                    const double ax = 1.0 / (1.0 + *run[x]->redshift), ay = 1.0 / (1.0 + *run[y]->redshift);
+                    return fwd ? ax > ay : ax < ay;
+                });
+                for (size_t c = 0; c < ns; c++) {
+                    const size_t i = order[c];
+                    say(prog, "the fastest flow at z = " + fixed2(*run[i]->redshift) + " (" + std::to_string(c + 1) +
+                                  " of " + std::to_string(ns) + ", " + level_words(run[i], N) + ")");
+                    vm[i] = flow_vmax(run[i], prog, N);
+                    check(prog);
+                }
+                auto count = std::make_shared<int>(0);
+                flow_p = std::make_unique<Flow>(run, vm, N, cosmology(*o),
+                                                [prog, N, ns, count](const std::shared_ptr<const OutputSet>& b) {
+                                                    say(prog, "carrying the matter: reading the velocity at z = " +
+                                                                  fixed2(*b->redshift) + " (" + std::to_string(++*count) +
+                                                                  " of " + std::to_string(ns) + ", " +
+                                                                  level_words(b, N) + ", two held at a time)");
+                                                    auto g = flow_grid(b, prog, N);
+                                                    check(prog);
+                                                    return g;
+                                                });
             }
-            say(prog, "carrying the matter through " + std::to_string(run.size()) + " snapshots");
-            const Flow flow(grids, cosmology(*o));
-            // the snapshot the seeds sit in: the one shown
-            std::shared_ptr<const FlowGrid> seed_grid = grids[0];
-            for (const auto& g : grids)
-                if (std::fabs(g->a - a_now) < std::fabs(seed_grid->a - a_now)) seed_grid = g;
+            const Flow& flow = *flow_p;
+            // seeds by mass need the density; a grid at the cells' own size has none: the quick grid's then
+            if (req.seeding != "area" && req.mode == "path" && (!seed_grid || seed_grid->rho.empty()))
+                seed_grid = flow_grid(seed_out, prog);
+            if (!lazy) say(prog, "carrying the matter through " + std::to_string(ns) + " snapshots");
             if (req.mode == "path") {
                 const auto seeds2 = req.seeding == "area"
                                         ? seed_points(req.lo, req.hi, req.count)
@@ -1385,7 +1597,11 @@ Result compute(const Request& req) {
                                     std::min(a_now, a_other), std::max(a_now, a_other), kReleases, prog);
                 res.dots = seeds2;
             }
-            for (const auto& g : grids) res.grids.push_back(g->source);
+            if (lazy)
+                for (const auto& b : run) res.grids.push_back(level_words(b, N) + " of the " + std::to_string(b->n) +
+                                                                (b->dim == 3 ? "³" : "²") + " grid, two held at a time");
+            else
+                for (const auto& g : grids) res.grids.push_back(g->source);
             res.snapshots = int(run.size());
         }
         project(ends, req.axis, req.rest, res.lines, res.heads);

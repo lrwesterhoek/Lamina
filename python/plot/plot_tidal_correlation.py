@@ -1,3 +1,8 @@
+"""Void-tidal field alignment: |cos theta| between the voids' major (minor) axes and the tidal field's stretching
+(strongest compression) axes, its histogram, the band of its mean under random pairings, and the redshift evolution.
+
+Draws 'lamina fieldstats --tidal' tables (lamina.fieldstats_of); this script only lays them out.
+"""
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from pathlib import Path
 
@@ -8,7 +13,6 @@ from dtfelib.figures import save_figure
 from dtfelib.cli import make_parser
 from dtfelib import config
 from dtfelib import figures as style
-from dtfelib import pipeline
 from dtfelib import lamina
 
 style.apply()
@@ -16,7 +20,6 @@ style.apply()
 OUTPUT_DIR = config.figures_path('tidal')
 
 N_PERM = config.CORRELATION_N_PERMUTATIONS
-BAND_LO, BAND_HI = config.CORRELATION_BAND_PERCENTILES
 
 COMBOS = {
     'major_t3': dict(
@@ -28,54 +31,19 @@ COMBOS = {
 }
 
 
-def void_axes(cat):
-    evals = np.asarray(cat['eigenvalues'], dtype=float)
-    evecs = np.asarray(cat['eigenvectors'], dtype=float)
-    n = len(evals)
-    idx_maj = np.argmin(np.abs(evals), axis=1)
-    idx_min = np.argmax(np.abs(evals), axis=1)
-    rows = np.arange(n)
-    major = evecs[rows, :, idx_maj]
-    minor = evecs[rows, :, idx_min]
-    major /= np.linalg.norm(major, axis=1, keepdims=True)
-    minor /= np.linalg.norm(minor, axis=1, keepdims=True)
-    return major, minor
-
-
-def tidal_frame_at(coords, fl):
-    """The tidal tensor's eigenvalues and its strongest-compression (e_t1) and stretching (e_t3) axes at the voids
-    'coords', from a 'lamina fields --tidal' table (lamina.fields_of; numpy.linalg.eigh order: ascending, one
-    eigenvector per column). The table's voids must be the catalogue's."""
-    if not np.array_equal(np.asarray(fl['tidal_coords']), np.asarray(coords)):
-        raise RuntimeError("the tidal frame was measured at other voids than the catalogue's")
-    t_evals, t_evecs = fl['tidal_eigenvalues'], fl['tidal_eigenvectors']
-    e_t1 = t_evecs[:, :, 2]
-    e_t3 = t_evecs[:, :, 0]
-    return t_evals, e_t1, e_t3
-
-
-def alignment_with_band(axis_vec, tidal_vec, perm_rows):
-    cos = np.abs(np.einsum('nk,nk->n', axis_vec, tidal_vec))
-    cos = np.clip(cos, 0.0, 1.0)
-
-    perm_cos = np.abs(np.einsum('bnk,nk->bn', axis_vec[perm_rows], tidal_vec))
-    null_means = perm_cos.mean(axis=1)
-    lo, hi = np.percentile(null_means, [BAND_LO, BAND_HI])
-    return cos, float(lo), float(hi)
-
-
-def plot_alignment_histogram(cos, combo, redshift, snapshot, lo, hi,
-                             output_dir):
+def plot_alignment_histogram(t, combo, redshift, snapshot, output_dir):
     info = COMBOS[combo]
+    mean, lo, hi = t[f'@mean_{combo}'], t[f'@null_lo_{combo}'], t[f'@null_hi_{combo}']
+    edges = t['cos_edges']
     fig, ax = plt.subplots(figsize=style.FIGSIZE['single'])
-    ax.hist(cos, bins=20, range=(0, 1), density=True, alpha=0.75,
+    ax.hist(edges[:-1], bins=edges, weights=t[f'cos_hist_{combo}'], alpha=0.75,
             color=info['color'], edgecolor='black', linewidth=1.0)
     ax.axhline(1.0, color='black', linestyle='--', alpha=0.5, linewidth=1.5,
                label='Isotropic (flat)')
-    mean_label = rf'$\langle|\cos\theta|\rangle$ = {np.mean(cos):.3f}'
+    mean_label = rf'$\langle|\cos\theta|\rangle$ = {mean:.3f}'
     if config.SHOW_NULL_BANDS:
         mean_label += f' (null: {lo:.3f}-{hi:.3f})'
-    ax.axvline(np.mean(cos), color='orange', linestyle='-', linewidth=2.5,
+    ax.axvline(mean, color='orange', linestyle='-', linewidth=2.5,
                label=mean_label)
     ax.set_xlabel(info['label'])
     ax.set_ylabel('Probability Density')
@@ -125,33 +93,21 @@ def analyze_snapshot(snapshot, redshift, output_root, sim, method, prefix=None, 
     output_dir = output_root / f"snapshot_{snapshot}_z{redshift:.2f}"
     output_dir.mkdir(parents=True, exist_ok=True)
     try:
-        p = pipeline.products(snapshot, redshift, sim=sim, method=method, prefix=prefix, data_root=data_root)
-        cat = lamina.voids_of(p)
-        coords = np.asarray(cat['coords'], dtype=int)
-        n = len(coords)
+        t = lamina.fieldstats_of(sim, snapshot, method or 'auto', prefix, data_root, tidal=True,
+                                 seed=config.CORRELATION_SEED + int(snapshot), say=print)
+        n = t['@n_voids']
         if n < 10:
             print(f"  Only {n} voids; skipping")
             return None
-
-        major, minor = void_axes(cat)
         print(f"  Voids: {n}; the tidal tensor at each from lamina")
-        _, e_t1, e_t3 = tidal_frame_at(coords, lamina.fields_of(p, tidal=True))
-        p.release()
-
-        rng = np.random.default_rng(config.CORRELATION_SEED + int(snapshot))
-        perm_rows = np.stack([rng.permutation(n) for _ in range(N_PERM)])
-
         row = {'snapshot': snapshot, 'z': redshift, 'n': n}
-        for combo, axis_vec, tidal_vec in (('major_t3', major, e_t3),
-                                           ('minor_t1', minor, e_t1)):
-            cos, lo, hi = alignment_with_band(axis_vec, tidal_vec, perm_rows)
-            row[combo] = {'mean': float(np.mean(cos)),
-                          'std': float(np.std(cos)), 'lo': lo, 'hi': hi,
-                          'significant': not (lo <= np.mean(cos) <= hi)}
-            plot_alignment_histogram(cos, combo, redshift, snapshot, lo, hi,
-                                     output_dir)
+        for combo in COMBOS:
+            row[combo] = {k: t[f'@{k}_{combo}'] for k in ('mean', 'std')}
+            row[combo].update(lo=t[f'@null_lo_{combo}'], hi=t[f'@null_hi_{combo}'],
+                              significant=bool(t[f'@significant_{combo}']))
+            plot_alignment_histogram(t, combo, redshift, snapshot, output_dir)
             print(f"  {combo}: <|cos|> = {row[combo]['mean']:.3f} "
-                  f"(null {lo:.3f}-{hi:.3f})"
+                  f"(null {row[combo]['lo']:.3f}-{row[combo]['hi']:.3f})"
                   f"{'  SIGNIFICANT' if row[combo]['significant'] else ''}")
         return row
     except FileNotFoundError:

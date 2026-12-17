@@ -3,6 +3,7 @@
 #include <QAbstractItemView>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QGridLayout>
 #include <QHBoxLayout>
 #include <QHeaderView>
 #include <QLabel>
@@ -59,7 +60,7 @@ std::string snap_key(const ex::OutputSet& o) {
     if (!o.sim.empty()) return o.snap ? fmt("%09lld", (long long)*o.snap) : "~" + o.dir;
     return o.dir;
 }
-std::string base(const std::string& p) { return std::filesystem::path(p).filename().string(); }
+std::string base(const std::string& p) { return std::filesystem::path(p).filename().generic_string(); }
 // grids.type_order
 std::tuple<std::string, bool, bool, std::string> type_order(const ex::OutputSet& o, const std::string& pref) {
     const std::string lab = o.estimator_label();
@@ -280,14 +281,9 @@ GridResult make_grid(const GridRequest& q) {
         for (int64_t y = 0; y < it.n1; y++)
             for (int64_t x = 0; x < it.n0; x++)
                 it.img[size_t(y * it.n0 + x)] = it.plane[size_t(x * it.n1 + (it.n1 - 1 - y))];
-        const bool web = p->cmap == ex::kWebCmap;
-        it.log = p->log && !web;
-        it.sym = o.diverging(p->field, p->component) && !it.log && !web;
-        if (web) {
-            it.lo = ex::kWebRange[0], it.hi = ex::kWebRange[1];
-        } else {
-            std::tie(it.lo, it.hi) = ex::value_range(it.img, it.log, q.clip, 100.0 - q.clip, it.sym, true);
-        }
+        it.log = p->log;
+        it.sym = o.diverging(p->field, p->component) && !it.log;
+        std::tie(it.lo, it.hi) = ex::value_range(it.img, it.log, q.clip, 100.0 - q.clip, it.sym, true);
         for (double v : it.img) it.finite = it.finite || (std::isfinite(v) && (!it.log || v > 0));
         it.key = quantity(*p, q.gradient);
         items.push_back(std::move(it));
@@ -303,7 +299,6 @@ GridResult make_grid(const GridRequest& q) {
         for (auto& it : items)
             if (it) groups[it->key].push_back(&*it);
         for (auto& [k, its] : groups) {
-            if (its[0]->p.cmap == ex::kWebCmap) continue;
             std::vector<double> pool;
             for (Item* i : its)
                 if (i->finite || its.size() == 1) pool.insert(pool.end(), i->img.begin(), i->img.end());
@@ -561,8 +556,13 @@ GridPanel::GridPanel(QVBoxLayout* v, QWidget* owner, std::function<GridContext()
     fill_t_ = new QPushButton("This snapshot across outputs");
     fill_t_->setToolTip("Fill the panels with the map's field from every output of this snapshot: the standard DTFE "
                         "and the phase-space runs side by side");
-    for (auto* b : {fill_z_, fill_f_, fill_t_}) frow->addWidget(b);
-    frow->addStretch(1);
+    // (two a row: the three side by side held the Explore column 670 px wide and the map small)
+    auto* fgrid = new QGridLayout;
+    fgrid->addWidget(fill_z_, 0, 0);
+    fgrid->addWidget(fill_f_, 0, 1);
+    fgrid->addWidget(fill_t_, 1, 0);
+    fgrid->setColumnStretch(2, 1);
+    frow->addLayout(fgrid);
     v->addLayout(frow);
     auto* brow = new QHBoxLayout;
     toggle_ = new QPushButton("Show the grid");
@@ -583,11 +583,17 @@ GridPanel::GridPanel(QVBoxLayout* v, QWidget* owner, std::function<GridContext()
         if (on_options) on_options();
     });
     brow->addWidget(options_);
+    brow->addStretch(1);
+    v->addLayout(brow);
+    brow = new QHBoxLayout;               // (the ticks on a row of their own)
     shared_ = new QCheckBox("one colour range per field");
     shared_->setChecked(true);
     shared_->setToolTip("Panels showing the same field share vmin/vmax: all their values pooled and clipped once, so "
                         "the colours compare; unticked, every panel is stretched on its own");
     brow->addWidget(shared_);
+    brow->addStretch(1);
+    v->addLayout(brow);
+    brow = new QHBoxLayout;
     merge_ = new QCheckBox("merge the axes: one colour bar");
     merge_->setToolTip(kMergeTip);
     brow->addWidget(merge_);
@@ -1023,7 +1029,6 @@ std::optional<GridRequest> GridPanel::request() const {
             } else {
                 const auto comps = ex::components(p->field, p->out->ncomp(p->field), p->out->dim);
                 p->cmap = p->out->diverging(p->field, comps.empty() ? "" : comps[0]) ? "RdBu_r"
-                          : ex::is_web_field(p->field)                              ? ex::kWebCmap
                           : p->field == "density" || p->field == "dispersion"      ? "magma"
                                                                                     : "viridis";
                 p->log = p->out->log_default(p->field);
@@ -1143,6 +1148,7 @@ void GridPanel::leave() {
 
 void GridPanel::submit(GridRequest q) {
     q.serial = ++serial_;
+    submitted_ = q.serial;
     {
         std::lock_guard<std::mutex> l(m_);
         pending_ = std::move(q);
@@ -1177,7 +1183,10 @@ void GridPanel::loop() {
                     more = pending_.has_value();
                 }
                 if (r->req.serial != serial_) {          // a newer one follows (or the grid was left)
-                    busy_ = more;
+                    // still busy while a newer request is on its way: the worker may have taken it already (no longer
+                    // pending), and a test reading the grid then saw this stale picture's panels with the newer
+                    // request's notes (the Linux CI's t_qt_grid_point: 'magnified' beside 'point values in 0.0 s')
+                    busy_ = more || r->req.serial < submitted_;
                     return;
                 }
                 busy_ = more;

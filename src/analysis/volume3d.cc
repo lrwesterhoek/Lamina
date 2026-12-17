@@ -3,8 +3,7 @@
 
 #include "meanfield.h"
 
-#include <fcntl.h>
-#include <unistd.h>
+#include "../posix_compat.h"
 
 #include <algorithm>
 #include <cmath>
@@ -28,18 +27,16 @@ namespace {
 
 constexpr double kInf = std::numeric_limits<double>::infinity();
 const std::array<std::array<int, 2>, 6> kTensorIJ{{{0, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}, {2, 2}}};
-constexpr int kMaxClasses = 16;
 constexpr int64_t kChunkCells = int64_t(1) << 20;
 constexpr int64_t kSlopeSamples = 2000000;
 constexpr int kBasinCells = 64;
 
-bool is_class_field(const std::string& n) { return n == "tweb" || n == "vweb"; }
 bool is_mass_field(const std::string& n) { return n == "dispersion" || n == "dispersion_tensor"; }
 
 std::string pass_of(const OutputSet& o, const std::string& name) {
     const FieldFile* f = o.file(name);
     if (!f) return "";
-    const std::string base = std::filesystem::path(f->path).filename().string();
+    const std::string base = std::filesystem::path(f->path).filename().generic_string();
     const std::string rest = base.size() > o.prefix.size() + 1 ? base.substr(o.prefix.size() + 1) : "";
     return rest.rfind("a_", 0) == 0 ? "a_" : "";
 }
@@ -63,7 +60,7 @@ struct RowReader {
     RowReader(const std::string& p, int b, int64_t per_row) : path(p), bytes(b), per(per_row), kept(kept_cube(p)) {
         if (!kept) {
             fd = ::open(path.c_str(), O_RDONLY);
-            if (fd < 0) throw std::runtime_error(std::filesystem::path(path).filename().string() + " cannot be read");
+            if (fd < 0) throw std::runtime_error(std::filesystem::path(path).filename().generic_string() + " cannot be read");
         }
     }
     ~RowReader() {
@@ -77,7 +74,7 @@ struct RowReader {
         const char* src;
         if (kept) {
             if (int64_t(kept->size()) < off + nb)
-                throw std::runtime_error(std::filesystem::path(path).filename().string() +
+                throw std::runtime_error(std::filesystem::path(path).filename().generic_string() +
                                          " is shorter than its grid (an interrupted write?)");
             src = kept->data() + off;
         } else {
@@ -89,7 +86,7 @@ struct RowReader {
                 got += r;
             }
             if (got != nb)
-                throw std::runtime_error(std::filesystem::path(path).filename().string() +
+                throw std::runtime_error(std::filesystem::path(path).filename().generic_string() +
                                          " is shorter than its grid (an interrupted write?)");
             src = buf.data();
         }
@@ -103,7 +100,7 @@ struct RowReader {
             std::memcpy(out.data(), src, size_t(nb));
         }
         if (kept && kept->lost())                   // (a mapped grid whose disk stopped answering: zeros were read)
-            throw std::runtime_error(std::filesystem::path(path).filename().string() +
+            throw std::runtime_error(std::filesystem::path(path).filename().generic_string() +
                                      ": its disk stopped answering while it was read (unplugged?)");
     }
 };
@@ -244,7 +241,7 @@ std::shared_ptr<const OutputSet> coarse_for_volume(const std::shared_ptr<const O
                                                    const V3& lo, const V3& hi, int detail) {
     const FieldFile* ff = o->file(name);
     if (!ff || o->dim != 3 || ff->ncomp != 1 || is_curl_field(name) || name == "caustic" || o->parent) return nullptr;
-    const std::string base = std::filesystem::path(ff->path).filename().string();
+    const std::string base = std::filesystem::path(ff->path).filename().generic_string();
     if (base.size() <= o->prefix.size() + 1 || coarse_mode(base.substr(o->prefix.size() + 1)) != "mean") return nullptr;
     const int64_t n = o->n;
     const auto w = window_of(*o, lo, hi);
@@ -287,6 +284,7 @@ double computed_bytes(const OutputSet& o, const std::string& name) {
 
 std::string computed_why_not(const OutputSet& o, const std::string& name) {
     if (!computed_field(o, name)) return "";
+    if (!o.mean_field_file(name).empty()) return "";      // the pipeline's grid, read: one float32 cube
     if (o.n > kComputedMax)
         return "a computed field's volume needs its whole " + std::to_string(o.n) + "³ grid in memory: grids up to " +
                std::to_string(kComputedMax) + "³ (the Planes style shows it)";
@@ -322,6 +320,45 @@ std::shared_ptr<const std::vector<char>> computed_cube(const OutputSet& o, const
     }
     const int64_t n = o.n, cells = n * n * n;
     const int nc = o.ncomp(name);
+    if (const std::string written = o.mean_field_file(name); !written.empty()) {
+        // the grid the pipeline wrote ('lamina meanfield'): read a plane at a time, nothing computed
+        if (progress) progress->set_stage("reading"), progress->done = 0, progress->total = n;
+        const int fd = ::open(written.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) throw std::runtime_error(written + ": cannot be read");
+        auto out = std::make_shared<std::vector<char>>(static_cast<size_t>(cells) * 4);
+        float* dst = reinterpret_cast<float*>(out->data());
+        const int64_t per = n * n, plane = per * nc * o.bytes;
+        try {
+            parallel_for(n, [&](int64_t i) {
+                std::vector<char> b(static_cast<size_t>(plane));
+                int64_t got = 0;
+                while (got < plane) {
+                    const ssize_t r = ::pread(fd, b.data() + got, size_t(plane - got), off_t(i * plane + got));
+                    if (r <= 0) throw std::runtime_error(written + ": cannot be read");
+                    got += r;
+                }
+                std::vector<double> arr(static_cast<size_t>(per * nc));
+                for (int64_t j = 0; j < per * nc; j++) {
+                    if (o.bytes == 4) {
+                        float f;
+                        std::memcpy(&f, b.data() + j * 4, 4);
+                        arr[size_t(j)] = f;
+                    } else {
+                        std::memcpy(&arr[size_t(j)], b.data() + j * 8, 8);
+                    }
+                }
+                const auto vals = component_values(o, name, arr, per, component);
+                for (int64_t j = 0; j < per; j++) dst[i * per + j] = float(vals[size_t(j)]);
+            }, progress);
+        } catch (...) {
+            ::close(fd);
+            throw;
+        }
+        ::close(fd);
+        std::lock_guard<std::mutex> l(g_computed_lock);
+        g_computed = {key, out};
+        return out;
+    }
     if (progress) progress->set_stage("computing"), progress->done = 0, progress->total = nc + 1;
     std::vector<std::vector<float>> comps(static_cast<size_t>(nc));
     mean_field_components(v->path, n, o.length()[0], o.bytes, name, [&](int c, const void* cube) {
@@ -450,11 +487,9 @@ Average average_window(const std::shared_ptr<const OutputSet>& op, const std::st
     }
     auto out = std::make_shared<std::vector<float>>(static_cast<size_t>(shape[0] * shape[1] * shape[2]));
     if (progress) progress->done = 0, progress->total = shape[0];
-    const bool plain = computed || (srcs.size() == 1 && srcs[0] == name && nc_own == 1 && !curl && factor == 1.0 &&
-                                     !is_class_field(name));
+    const bool plain = computed || (srcs.size() == 1 && srcs[0] == name && nc_own == 1 && !curl && factor == 1.0);
     const bool unit = shape[0] == int64_t(w.idx[0].size()) && shape[1] == int64_t(w.idx[1].size()) &&
                       shape[2] == int64_t(w.idx[2].size());
-    const bool classes = !computed && is_class_field(name) && nc_own == 1;
     const bool mass = !computed && srcs.size() > 1 && is_mass_field(name);
     const bool fold = !computed && name == "caustic" && fold_exact(o);
     const int64_t m1 = int64_t(w.idx[1].size()), m2 = int64_t(w.idx[2].size());
@@ -487,37 +522,6 @@ Average average_window(const std::shared_ptr<const OutputSet>& op, const std::st
             if (full[1] && full[2]) into.swap(raw);
             else take2(raw, n, nc, w.idx[1], w.idx[2], into);
         };
-        if (classes) {
-            // the most common class of each block (ties: the lower class); a block without one keeps its first cell
-            std::vector<std::vector<double>> counts(kMaxClasses, std::vector<double>(static_cast<size_t>(b1 * b2), 0.0));
-            std::vector<bool> seen(kMaxClasses, false);
-            std::vector<double> first(static_cast<size_t>(b1 * b2), NAN), hit;
-            for (int64_t r = r0; r < r1; r++) {
-                row_of(0, r, taken);
-                if (r == r0)
-                    for (int64_t a = 0; a < b1; a++)
-                        for (int64_t b = 0; b < b2; b++) first[size_t(a * b2 + b)] = taken[size_t(edges[1][size_t(a)] * m2 + edges[2][size_t(b)])];
-                if (unit) break;
-                for (int c = 0; c < kMaxClasses; c++) {
-                    hit.assign(taken.size(), 0.0);
-                    bool any = false;
-                    for (size_t i = 0; i < taken.size(); i++)
-                        if (std::isfinite(taken[i]) && std::nearbyint(taken[i]) == double(c)) hit[i] = 1.0, any = true;
-                    if (!any) continue;
-                    seen[size_t(c)] = true;
-                    block_sums2(hit.data(), m1, m2, edges[1], edges[2], tmp, sums.data());
-                    for (size_t i = 0; i < sums.size(); i++) counts[size_t(c)][i] += sums[i];
-                }
-            }
-            for (int64_t i = 0; i < b1 * b2; i++) {
-                double best = -1, top = 0;
-                for (int c = 0; c < kMaxClasses; c++)
-                    if (seen[size_t(c)] && counts[size_t(c)][size_t(i)] > top) best = c, top = counts[size_t(c)][size_t(i)];
-                dst[i] = float(unit ? first[size_t(i)] : best >= 0 ? best : first[size_t(i)]);
-                if (unit) dst[i] += 0.0f;
-            }
-            return;
-        }
         if (mass) {
             // sum rho (sigma^2 + (v - V)(v - V)) / sum rho, V the block's density-weighted velocity
             const size_t si = 0, sd = 1, sv = srcs.size() > 2 ? 2 : size_t(-1);
@@ -619,7 +623,7 @@ Average average_window(const std::shared_ptr<const OutputSet>& op, const std::st
                 if (plain) vals.swap(taken);
                 else vals = component_values(o, name, taken, m1 * m2, component);
             }
-            if ((plain || classes) && unit) {
+            if (plain && unit) {
                 for (int64_t i = 0; i < b1 * b2; i++) dst[i] = float(vals[size_t(i)]) + 0.0f;
                 return;
             }

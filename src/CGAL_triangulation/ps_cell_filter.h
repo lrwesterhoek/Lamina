@@ -12,7 +12,7 @@
 // Geometry of a cell that passed psFilterCell().
 struct PSCellGeometry
 {
-    Real   eulerPos[NO_DIM+1][NO_DIM]; // Eulerian vertex positions, minimum-image wrapped
+    PosReal   eulerPos[NO_DIM+1][NO_DIM]; // Eulerian vertex positions, minimum-image wrapped
     double Ax[NO_DIM][NO_DIM];         // Eulerian edge matrix (rows = vertices 1..NO_DIM relative to vertex 0)
     double cellDet;                    // determinant(Ax)
     double cellAbsDet;                 // |cellDet|
@@ -24,7 +24,7 @@ struct PSCellGeometry
 // drops a zero matrixInverse() (it reads as "inside" for the whole bbox; the Metal kernel mirrors it, keep the two in step).
 // skipOwnership keeps every chart-independent filter but not the ownership tiling (vertex degrees count globally).
 // No early rejection (the default of psFilterCell's last argument).
-struct PSNoEarlyReject { bool operator()(Real const (&)[NO_DIM+1][NO_DIM]) const { return false; } };
+struct PSNoEarlyReject { bool operator()(PosReal const (&)[NO_DIM+1][NO_DIM]) const { return false; } };
 
 // earlyReject(eulerPos) drops a cell on its wrapped positions alone, before the edge matrix (default: none).
 // CellT: a CGAL Cell_handle, or a view with the same reads (cell->vertex(v)->point()[d], ->info().density(), ...), such as a
@@ -131,17 +131,17 @@ inline bool psFilterCell(CellT &cell,
 
     if ( userOptions.periodic )
     {
-        Real boxLen[NO_DIM];
+        PosReal boxLen[NO_DIM];
         for (int d = 0; d < NO_DIM; ++d)
-            boxLen[d] = boxCoordinates[2*d+1] - boxCoordinates[2*d];
+            boxLen[d] = PosReal(boxCoordinates[2*d+1]) - PosReal(boxCoordinates[2*d]);
 
         // Wrap vertices 1..NO_DIM to their nearest image of vertex 0.
         for (int v = 1; v <= NO_DIM; ++v)
             for (int d = 0; d < NO_DIM; ++d)
             {
-                Real diff = g.eulerPos[v][d] - g.eulerPos[0][d];
-                if (diff >  boxLen[d] * Real(0.5)) g.eulerPos[v][d] -= boxLen[d];
-                if (diff < -boxLen[d] * Real(0.5)) g.eulerPos[v][d] += boxLen[d];
+                PosReal diff = g.eulerPos[v][d] - g.eulerPos[0][d];
+                if (diff >  boxLen[d] * PosReal(0.5)) g.eulerPos[v][d] -= boxLen[d];
+                if (diff < -boxLen[d] * PosReal(0.5)) g.eulerPos[v][d] += boxLen[d];
             }
     }
 

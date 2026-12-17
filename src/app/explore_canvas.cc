@@ -1,10 +1,17 @@
 #include "explore_canvas.h"
 
+#include <cstdlib>
+
+#include <iostream>
+
+#include <chrono>
+
 #include <QFontMetricsF>
 #include <QLinearGradient>
 #include <QMouseEvent>
 #include <QNativeGestureEvent>
 #include <QPainter>
+#include <QPolygonF>
 #include <QPainterPathStroker>
 #include <QWheelEvent>
 
@@ -133,6 +140,13 @@ CanvasGeom MapCanvas::geom() const {
     return g;
 }
 
+int MapCanvas::fit_height() const {
+    CanvasGeom g = geom();
+    g.size.setHeight(1 << 20);
+    const QRectF t = canvas_layout(g, w_, h_, axes_.aspect).t;
+    return std::max(minimumHeight(), int(std::ceil(t.height() + kMarginTop + kMarginBottom)));
+}
+
 QRect MapCanvas::source() const { return canvas_layout(geom(), w_, h_, axes_.aspect).src; }
 
 QRectF MapCanvas::target() const { return canvas_layout(geom(), w_, h_, axes_.aspect).t; }
@@ -203,16 +217,38 @@ void MapCanvas::paintEvent(QPaintEvent*) {
     // shrunk by area already, or cells enlarged: drawn without filtering (a cell is a square of one colour)
     p.setRenderHint(QPainter::SmoothPixmapTransform, img.width() < src.width());
     p.drawImage(t, img);
+    if (on_target) on_target(t);
     p.save();
     p.setClipRect(t);
+    // LAMINA_PAINT_TIMES=1: each layer's ms on stderr (where a repaint's time goes)
+    static const bool timed = [] {
+        const char* e = std::getenv("LAMINA_PAINT_TIMES");
+        return e && *e && std::string(e) != "0";
+    }();
+    using clk = std::chrono::steady_clock;
+    clk::time_point t0 = clk::now();
+    std::string times;
+    auto lap = [&](const char* what) {
+        if (!timed) return;
+        const clk::time_point t1 = clk::now();
+        times += std::string(" ") + what + " " + std::to_string(std::chrono::duration<double, std::milli>(t1 - t0).count());
+        t0 = t1;
+    };
+    lap("image");
     draw_contours(p, t);
+    lap("contours");
     draw_arrows(p, t);
+    lap("arrows");
     draw_flow(p, t);
+    lap("flow");
     draw_voids(p, t);
+    lap("voids");
     draw_critical(p, t);
+    lap("critical");
     draw_links(p, t);
     draw_panel_labels(p, t);
     p.restore();
+    if (timed) std::cerr << "paint ms:" << times << std::endl;
     if (!axes_.none) draw_axes(p, t);
     if (const auto br = band_from_ && band_to_ ? band_rect(*band_to_) : std::nullopt) {   // the rectangle being dragged
         const QRectF b = *br;
@@ -300,6 +336,7 @@ void MapCanvas::set_critical(std::optional<CritLayer> crit) {
 void MapCanvas::set_flow(std::optional<FlowLayer> flow, bool own) {
     flow_ = std::move(flow);
     flow_own_ = own;
+    flow_gen_++;
     update();
 }
 
@@ -308,24 +345,88 @@ void MapCanvas::set_flow(std::optional<FlowLayer> flow, bool own) {
 // on screen; a streakline's seed a dot; the colour's key in the top-right corner.
 void MapCanvas::draw_flow(QPainter& p, const QRectF& t) {
     if (!flow_) return;
+    const QRectF f = flow_own_ ? full(t) : ofull(t);
+    const qreal dpr = devicePixelRatioF();
+    const QSize px(int(std::ceil(width() * dpr)), int(std::ceil(height() * dpr)));
+    if (flow_pic_gen_ != flow_gen_ || flow_pic_t_ != t || flow_pic_f_ != f || flow_pic_.size() != px ||
+        flow_pic_.devicePixelRatio() != dpr) {
+        flow_pic_ = QImage(px, QImage::Format_ARGB32_Premultiplied);
+        flow_pic_.setDevicePixelRatio(dpr);
+        flow_pic_.fill(Qt::transparent);
+        // in horizontal bands side by side (each its own picture and painter, the lines that cross it only): the
+        // stroking is most of the time, and it is split between the cores
+        const int bands = int(std::clamp<unsigned>(std::thread::hardware_concurrency(), 1u, 8u));
+        const int band_px = (px.height() + bands - 1) / bands;
+        std::vector<QImage> part(static_cast<size_t>(bands));
+        const QFont font = p.font();
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int b = 0; b < bands; b++) {
+            const int y0 = b * band_px, h = std::min(band_px, px.height() - y0);
+            if (h <= 0) continue;
+            QImage img(px.width(), h, QImage::Format_ARGB32_Premultiplied);
+            img.setDevicePixelRatio(dpr);
+            img.fill(Qt::transparent);
+            QPainter q(&img);
+            q.setFont(font);
+            const QRectF band(0, y0 / dpr, width(), h / dpr);
+            q.translate(0, -y0 / dpr);
+            q.setClipRect(t.intersected(band));
+            draw_flow_now(q, t, band);
+            q.end();
+            part[size_t(b)] = std::move(img);
+        }
+        QPainter q(&flow_pic_);
+        q.setCompositionMode(QPainter::CompositionMode_Source);
+        for (int b = 0; b < bands; b++)
+            if (!part[size_t(b)].isNull()) q.drawImage(QPointF(0, b * band_px / dpr), part[size_t(b)]);
+        q.end();
+        flow_pic_gen_ = flow_gen_, flow_pic_t_ = t, flow_pic_f_ = f;
+    }
+    p.drawImage(QPointF(0, 0), flow_pic_);
+}
+
+void MapCanvas::draw_flow_now(QPainter& p, const QRectF& t, const QRectF& band) {
     const FlowLayer& fl = *flow_;
     const QRectF f = flow_own_ ? full(t) : ofull(t);
     auto at = [&](double fx, double fy) { return QPointF(f.left() + fx * f.width(), f.top() + fy * f.height()); };
     p.save();
     p.setClipRect(t, Qt::IntersectClip);
     p.setRenderHint(QPainter::Antialiasing, true);
-    std::vector<QLineF> ls;
+    // a group's pieces that follow on from each other (one line's, in order) stroked as one polyline: a cap at its
+    // two ends only, not at every piece (the stroker's round caps were most of the time); pieces wholly off the
+    // map (a zoomed view) left out
+    const QRectF keep = t.intersected(band).adjusted(-4, -4, 4, 4);
+    std::vector<QPolygonF> runs;
     for (const auto& g : fl.groups) {
-        ls.clear();
-        for (const QLineF& q : g.segs) ls.emplace_back(at(q.x1(), q.y1()), at(q.x2(), q.y2()));
+        runs.clear();
+        bool joined = false;
+        for (const QLineF& q : g.segs) {
+            const QPointF a = at(q.x1(), q.y1()), b = at(q.x2(), q.y2());
+            if (std::max(a.x(), b.x()) < keep.left() || std::min(a.x(), b.x()) > keep.right() ||
+                std::max(a.y(), b.y()) < keep.top() || std::min(a.y(), b.y()) > keep.bottom()) {
+                joined = false;
+                continue;
+            }
+            if (joined && !runs.empty() && runs.back().back() == a) {
+                // a point closer than half a pixel to the last kept one replaces it (the line's own end stays)
+                QPolygonF& r = runs.back();
+                if (r.size() >= 2 && std::abs(a.x() - r[r.size() - 2].x()) + std::abs(a.y() - r[r.size() - 2].y()) < 0.5)
+                    r.back() = b;
+                else
+                    r.append(b);
+            } else {
+                runs.emplace_back(QPolygonF{a, b});
+            }
+            joined = true;
+        }
         const bool white = g.colour == QColor(Qt::white);     // a coloured line a little wider: its hue must read
         p.setPen(QPen(QColor(0, 0, 0, int(std::lround(150 * g.alpha))), white ? 2.4 : 3.2, Qt::SolidLine,
-                      Qt::RoundCap, Qt::RoundJoin));
-        p.drawLines(ls.data(), int(ls.size()));
+                      Qt::RoundCap, Qt::BevelJoin));
+        for (const QPolygonF& r : runs) p.drawPolyline(r);
         QColor c = g.colour;
         c.setAlpha(int(std::lround(255 * g.alpha)));
-        p.setPen(QPen(c, white ? 1.1 : 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        p.drawLines(ls.data(), int(ls.size()));
+        p.setPen(QPen(c, white ? 1.1 : 1.8, Qt::SolidLine, Qt::RoundCap, Qt::BevelJoin));
+        for (const QPolygonF& r : runs) p.drawPolyline(r);
     }
     std::vector<QLineF> heads;
     for (const auto& [fx, fy, dx, dy, flen] : fl.heads) {
@@ -804,6 +905,12 @@ void ColorBar::set(const std::array<uint8_t, 768>& lut, double lo, double hi, co
     update();
 }
 
+void ColorBar::set_span(double left, double right) {
+    if (left == span_l_ && right == span_r_) return;
+    span_l_ = left, span_r_ = right;
+    update();
+}
+
 void ColorBar::clear() {
     shown_ = false;
     update();
@@ -814,7 +921,9 @@ void ColorBar::paintEvent(QPaintEvent*) {
     QPainter p(this);
     const QFontMetricsF fm(p.font());
     const double key_w = nodata_ > 0 ? fm.horizontalAdvance("no value") + 26 : 0;
-    const QRectF bar(kMarginLeft, 4, std::max(40.0, width() - kMarginLeft - kMarginRight - key_w), 14);
+    const bool span = span_l_ < span_r_ && span_l_ >= 0 && span_r_ <= width();
+    const double l = span ? span_l_ : kMarginLeft, r = span ? span_r_ : width() - kMarginRight;
+    const QRectF bar(l, 4, std::max(40.0, r - l - key_w), 14);
     QImage strip(256, 1, QImage::Format_RGB888);
     for (int i = 0; i < 256; i++) strip.setPixelColor(i, 0, QColor(lut_[size_t(3 * i)], lut_[size_t(3 * i + 1)], lut_[size_t(3 * i + 2)]));
     p.setRenderHint(QPainter::SmoothPixmapTransform, true);
@@ -937,9 +1046,10 @@ QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey
     uchar* bits = layer.bits();                  // (detached once here: the threads' pictures share these bytes)
     const qsizetype bpl = layer.bytesPerLine();
     auto work = [&] {
-        // a thread takes a whole row of tiles, each tile a painter on its own picture over the shared bytes
-        for (int row; (row = next++) < th;)
-            for (int col = 0; col < tw; col++) {
+        // a thread takes one tile at a time (a row at a time left the crowded rows to a few threads: the Mac's
+        // scroll bench, 187 -> 152 ms), each tile a painter on its own picture over the shared bytes
+        for (int idx; (idx = next++) < tw * th;) {
+            const int row = idx / tw, col = idx % tw;
             const QRect dev(col * tile, row * tile, tile, tile);
             const QRect part = dev.intersected(QRect(QPoint(0, 0), size));
             QImage view(bits, size.width(), size.height(), bpl, QImage::Format_ARGB32_Premultiplied);
@@ -1003,8 +1113,8 @@ QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey
             }
         }
     };
-    if (threads <= 0) threads = int(std::max(1u, std::min(8u, std::thread::hardware_concurrency())));
-    threads = std::min(threads, th);
+    if (threads <= 0) threads = int(std::max(1u, std::min(16u, std::thread::hardware_concurrency())));
+    threads = std::min(threads, tw * th);   // (a tile each: capped at the rows, a crowded row kept a few threads busy)
     if (threads <= 1) {
         work();
     } else {

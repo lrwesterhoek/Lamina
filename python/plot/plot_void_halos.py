@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 
-from dtfelib import config, lamina, pipeline
+from dtfelib import config, lamina, settings
 from dtfelib import figures as style
 from dtfelib.cli import make_parser, add_snaps_arg, add_out_arg, add_list_arg, use_data_root
 from dtfelib.figures import save_figure
@@ -218,6 +218,8 @@ def plot_census(t, title, path):
     cx = np.asarray(t["census_x"], float)
     cc = np.asarray(t["census_counts"])               # (nv, ncx, NM)
     rc = np.asarray(t["random_counts"]) if "random_counts" in t else None   # (nv, K, ncx, NM)
+    empty = np.asarray(t["census_empty_fraction"])                           # (ncx, NM)
+    rempty = np.asarray(t["random_empty_fraction"]) if rc is not None else None
     if cc.size == 0:
         return False
     ml = mass_labels(t)
@@ -227,8 +229,8 @@ def plot_census(t, title, path):
         for m in range(len(ml)):
             v = np.sort(cc[:, j, m])
             ax.step(np.concatenate([[0], v]), np.linspace(0, 1, len(v) + 1), where="post", color=colors[m], lw=1.6,
-                    label=f"{ml[m]}: {100 * np.mean(v == 0):.0f}% empty"
-                          + (f" (random {100 * np.mean(rc[:, :, j, m] == 0):.0f}%)" if rc is not None else ""))
+                    label=f"{ml[m]}: {100 * empty[j, m]:.0f}% empty"
+                          + (f" (random {100 * rempty[j, m]:.0f}%)" if rc is not None else ""))
             if rc is not None:
                 r = np.sort(rc[:, :, j, m].ravel())
                 ax.step(np.concatenate([[0], r]), np.linspace(0, 1, len(r) + 1), where="post", color=colors[m],
@@ -252,6 +254,7 @@ def plot_massive(t, title, path):
     above each --massive mass lies (cumulative, in R)."""
     mm, R = np.asarray(t["max_mass_msun"], float), np.asarray(t["r_mpc"], float)
     near, thr = np.asarray(t["nearest_massive_x"], float), np.asarray(t["massive_msun"], float)
+    within2 = np.asarray(t["nearest_massive_within2"], float)
     if len(R) == 0:
         return False
     fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.6))
@@ -266,7 +269,7 @@ def plot_massive(t, title, path):
         v = np.sort(near[:, k][np.isfinite(near[:, k])])
         if len(v):
             a2.step(v, np.arange(1, len(v) + 1) / len(R), where="post", lw=1.6,
-                    label=f"$M\\geq{_mass(m)}\\,M_\\odot$: {100 * np.mean(near[:, k] <= 2):.0f}% within 2 $R$")
+                    label=f"$M\\geq{_mass(m)}\\,M_\\odot$: {100 * within2[k]:.0f}% within 2 $R$")
     a2.set_xlabel("nearest such halo [$R$]")
     a2.set_ylabel("fraction of voids")
     a2.set_xlim(0, None)
@@ -337,10 +340,10 @@ def main(argv=None):
     g.add_argument("--min-count", type=int, default=DEFAULTS["min_count"],
                    help="voids a size bin needs to be stacked (default 5)")
     add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
-    pipeline.add_smoothing_mpc_arg(parser)
+    settings.add_smoothing_mpc_arg(parser)
     args = parser.parse_args(argv)
     style.apply()
-    pipeline.apply_smoothing_args(args, "void-halos")
+    settings.apply_smoothing_args(args, "void-halos")
     use_data_root(args.data_root)
     if args.raw:
         raise SystemExit("--raw: lamina void-halos reads the volume-averaged density only")
@@ -366,7 +369,7 @@ def main(argv=None):
         tag = args.prefix or t["@method"]
         kind = f"{t['@halos']}_{t['@mass']}" + ("" if t["@sample"] == "resolved" else f"_{t['@sample']}") \
             + ("" if t["@radius"] == "r_v" else "_reff") + ("_overlaps" if args.keep_overlaps else "") \
-            + (f"_{pipeline.smoothing_tag()}" if pipeline.smoothing_tag() else "")
+            + (f"_{settings.smoothing_tag()}" if settings.smoothing_tag() else "")
         base = out_dir / f"void_halos_{tag}_{kind}_z{z:.2f}"
         work.replace(f"{base}.h5")
         title = (f"{args.sim}  z = {z:.2f}  {t['@method']}  ({int(t['@n_voids'])} voids, {int(t['@n_halos'])} "

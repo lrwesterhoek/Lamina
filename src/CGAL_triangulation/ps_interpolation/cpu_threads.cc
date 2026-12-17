@@ -123,7 +123,7 @@ static inline void psSlabBinning(PSPassCtx const &passCtx, PSLayoutCtx const &la
             for (size_t i = lo; i < hi; ++i)
             {
                 Cell_handle cell = slabTets[i];
-                Real ep[NO_DIM+1][NO_DIM];
+                PosReal ep[NO_DIM+1][NO_DIM];
                 for (int v = 0; v <= NO_DIM; ++v)
                     for (int d = 0; d < NO_DIM; ++d)
                         ep[v][d] = cell->vertex(v)->info().eulerianPosition(d);
@@ -132,7 +132,7 @@ static inline void psSlabBinning(PSPassCtx const &passCtx, PSLayoutCtx const &la
                         for (int d = 0; d < NO_DIM; ++d)
                         {
                             Real const boxLen = boxCoordinates[2*d+1] - boxCoordinates[2*d];
-                            Real const diff = ep[v][d] - ep[0][d];
+                            PosReal const diff = ep[v][d] - ep[0][d];
                             if (diff >  boxLen * Real(0.5)) ep[v][d] -= boxLen;
                             if (diff < -boxLen * Real(0.5)) ep[v][d] += boxLen;
                         }

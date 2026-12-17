@@ -1,7 +1,6 @@
 // The launcher's Pipeline job (see jobs.h): runspec_pipeline.py's PipelineSpec, and the helpers the Pipeline, Custom
 // and Plots jobs share (the figures folder, typed lists, the plane window and sidecar).
-#include <dirent.h>
-#include <sys/stat.h>
+#include "../posix_compat.h"
 
 #include <algorithm>
 #include <cmath>
@@ -273,8 +272,12 @@ PipelineSpec PipelineSpec::from_dict(const json::object& d) {
     str("run_mode", s.run_mode);
     boolean("caustics", s.caustics);
     boolean("caustic_cusps", s.caustic_cusps);
-    real("lambda_th", s.lambda_th);
     str("tess_cache", s.tess_cache);
+    boolean("keep_tess", s.keep_tess);
+    boolean("brick_grids", s.brick_grids);
+    str("mean_field_extra", s.mean_field_extra);
+    str("stream_twins", s.stream_twins);
+    str("density_weighted", s.density_weighted);
     boolean("start_over", s.start_over);
     str("output_prefix", s.output_prefix);
     str("scratch_dir", s.scratch_dir);
@@ -320,8 +323,12 @@ json::object PipelineSpec::to_dict() const {
     d["run_mode"] = run_mode;
     d["caustics"] = caustics;
     d["caustic_cusps"] = caustic_cusps;
-    d["lambda_th"] = lambda_th;
     d["tess_cache"] = tess_cache;
+    if (!keep_tess) d["keep_tess"] = false;     // (written only when off)
+    if (!brick_grids) d["brick_grids"] = false;
+    if (!mean_field_extra.empty()) d["mean_field_extra"] = mean_field_extra;   // (written only when set)
+    if (!stream_twins.empty()) d["stream_twins"] = stream_twins;               // (written only when set)
+    if (!density_weighted.empty()) d["density_weighted"] = density_weighted;   // (written only when set)
     d["start_over"] = start_over;
     d["output_prefix"] = output_prefix;
     d["scratch_dir"] = scratch_dir;
@@ -345,8 +352,8 @@ json::object PipelineSpec::to_dict() const {
 
 std::string PipelineSpec::memory_key() const {
     std::vector<std::string> ignore = {"sims",         "nu",     "force",  "plan_only", "adaptive",  "plan",
-                                       "plan_key",     "figures_root", "center", "thickness", "lambda_th",
-                                       "start_over"};
+                                       "plan_key",     "figures_root", "center", "thickness",
+                                       "start_over",   "keep_tess", "brick_grids", "mean_field_extra"};
     for (const char* k : kPipelineRenderKeys) ignore.push_back(k);
     return memory_key_of(*this, ignore);
 }
@@ -534,7 +541,8 @@ Problems PipelineSpec::problems() const {
     for (auto& p : scratch_problems(scratch_dir)) out.push_back(p);
     const int64_t pts = plane_points();
     const double pts_gb = double(pts) * 545e-9;
-    const double grids = grids_gb(grid, fields, job_precision(*this), 3, face_route_on(*this));
+    const double grids = grids_gb(grid, fields, job_precision(*this), 3, face_route_on(*this), stream_twins,
+                                  density_weighted);
     if (scratch_dir.empty() && grids + pts_gb > 40) {
         std::string shape = std::to_string(nu) + "^2 image plane";
         if (pts != nu * nu) shape += " (" + fmt("%.0f", double(pts) / 1e6) + "M points)";
@@ -596,7 +604,6 @@ std::pair<std::vector<std::string>, Env> PipelineSpec::command() const {
         env.set("PLANE_WINDOW", joined(t, " "));
     }
     if (!py_strip(center).empty()) env.set("CENTER", py_strip(center));
-    if (lambda_th != kLambdaThDefault) env.set("LAMBDA_TH", g_text(lambda_th));
     env.update(run_option_env(*this));
     if (fields != kDefaultFields) env.set("FIELDS", joined(fields, " "));
     if (output_prefix != "ps_output") env.set("OUTPUT_PREFIX", output_prefix);

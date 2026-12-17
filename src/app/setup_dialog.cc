@@ -3,7 +3,7 @@
 #include "setup_dialog.h"
 
 #include <signal.h>
-#include <sys/statvfs.h>
+#include "../posix_compat.h"
 
 #include <filesystem>
 #include <thread>
@@ -216,7 +216,7 @@ QWidget* SetupDialog::build_programs_page() {
     row->addWidget(build_note_, 1);
     pv->addLayout(row);
     build_double_ = new QCheckBox("Also build the double-precision pair (every position and field in float64; about "
-                                  "twice the memory per run; picked per run on the Custom snapshot tab)");
+                                  "twice the memory per run; picked per run on the Grids tab for a file of your own)");
     connect(build_double_, &QCheckBox::toggled, this, [this] { build_note(); });
     pv->addWidget(build_double_);
     build_2d_ = new QCheckBox("Also build the 2D programs (for snapshots in a plane, whose coordinates have two "
@@ -228,6 +228,14 @@ QWidget* SetupDialog::build_programs_page() {
     build_log_->setReadOnly(true);
     build_log_->setMaximumBlockCount(4000);
     pv->addWidget(build_log_, 1);
+    // an installed app (scripts/package: no Makefile beside the programs) cannot build them: they came with it
+    if (!std::filesystem::exists(jobs::places().repo + "/Makefile")) {
+        for (QWidget* w : {static_cast<QWidget*>(build_btn_), static_cast<QWidget*>(build_double_),
+                           static_cast<QWidget*>(build_2d_), static_cast<QWidget*>(build_log_)})
+            w->setVisible(false);
+        build_note_->setText("These programs came with this installation of Lamina; a newer version comes with "
+                             "the next installer.");
+    }
     return p;
 }
 
@@ -387,6 +395,7 @@ std::vector<std::vector<std::string>> SetupDialog::build_commands() const {
 }
 
 void SetupDialog::build_note() {
+    if (build_btn_->isHidden()) return;     // an installed app: the note says where its programs came from
     std::string runs;
     for (const auto& c : build_commands()) runs += (runs.empty() ? "" : "; then ") + joined(c);
     build_note_->setText(qs("runs: " + runs +

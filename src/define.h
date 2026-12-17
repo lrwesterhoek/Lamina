@@ -25,6 +25,15 @@
     typedef float                          Real;
 #endif
 
+// Particle (Eulerian) positions. PS-DTFE keeps them in double in every build: its exact deposit clips the Eulerian
+// tetrahedra, and near caustics, where tetrahedra collapse to a few parsecs across, a float position (rounded by 4-8 pc
+// at 75 Mpc) moves mass between cells by tens of per cent (the float build's 'needle streaks'). Standard DTFE keeps Real.
+#ifdef PHASE_SPACE
+    typedef double                         PosReal;
+#else
+    typedef Real                           PosReal;
+#endif
+
 
 
 // Per-field component counts, fixed by NO_DIM -- do not modify.

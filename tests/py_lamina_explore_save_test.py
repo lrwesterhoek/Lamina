@@ -97,9 +97,14 @@ def steps(*st, dirs=()):
 
 
 def mine(o):
-    """figsave.options plus the app's own key (critical points), as the app keeps them."""
+    """figsave.options plus the app's own keys (critical points; the flow lines' width and the overlays named in the
+    title, python/plot/figsave.py's), as the app keeps them."""
     out = FS.options(o)
     out["critical"] = o["critical"] if isinstance(o.get("critical"), bool) else True
+    fw = o.get("flow_width")
+    ok = isinstance(fw, (int, float)) and not isinstance(fw, bool) and np.isfinite(fw)
+    out["flow_width"] = float(min(max(fw, 0.1), 2.0)) if ok else 0.5
+    out["title_overlays"] = o["title_overlays"] if isinstance(o.get("title_overlays"), bool) else False
     return out
 
 
@@ -113,7 +118,8 @@ def t_options():
     cases = [{}, {"dpi": 5000, "width": -3, "pad": 9, "font_scale": 0.1}, {"dpi": 150.7, "format": "jpeg"},
              {"kind": "full", "unit": "mpc_h", "voids": 1, "title": False, "nonsense": 3},
              {"dpi": True, "width": 800, "width_unit": "px", "margins": "pad", "pad": 0.25, "critical": False},
-             {"title_text": "My map", "title_for": "x", "font_scale": 2}]
+             {"title_text": "My map", "title_for": "x", "font_scale": 2},
+             {"flow_width": 7, "title_overlays": True}, {"flow_width": 0.25, "title_overlays": 1}]
     st = [{"tab": 5}]
     for c in cases:
         st.append({"save_dialog": {"options": c, "accept": False}})
@@ -317,6 +323,66 @@ def t_voids_csv():
     return f"{len(rows) - 1} voids, columns {len(cols)}"
 
 
+def t_flow_scale():
+    """Flow lines take the same share of the map in a full-resolution file (4096 px) as in the figure with axes, at
+    each Flow line width (Luuk 17 Dec: hairlines in the full-screen file at 25% and 50%, the heads large)."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import importlib.util
+    import sys
+
+    import matplotlib.pyplot as plt
+    plot = str(REPO / "python" / "plot")         # the app's figure script
+    sys.path.insert(0, plot)
+    try:
+        spec = importlib.util.spec_from_file_location("pef_flow", plot + "/plot_explore_figure.py")
+        PEF = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(PEF)
+    finally:
+        sys.path.remove(plot)
+    FSP = PEF.FS
+
+    class UM:
+        k = (1.0, 1.0)
+
+        def x(self, v):
+            return np.asarray(v)
+
+        def y(self, v):
+            return np.asarray(v)
+
+    flow = {"groups": [{"segs": [0.1, 0.5, 0.9, 0.5], "alpha": 1.0, "colour": [1.0, 0.2, 0.2]}]}
+
+    def thick(path):
+        a = (plt.imread(str(path))[..., :3] * 255).astype(int)
+        rows = np.where(((a[..., 0] - a[..., 1]) > 40).any(1))[0]
+        return rows.max() - rows.min() + 1
+
+    out = []
+    for w in (0.25, 1.0):
+        fig, ax = plt.subplots(figsize=(7, 6))
+        im = ax.imshow(np.zeros((8, 8)), extent=[0, 1, 0, 1], cmap="gray", vmin=0, vmax=1)
+        fig.colorbar(im, ax=ax)
+        ax.set_xlim(0, 1)
+        ax.set_ylim(0, 1)
+        PEF.draw_flow(ax, flow, UM(), 6.0, w)
+        fig.savefig(str(TMP / "flow_fig.png"), dpi=400)
+        fig.canvas.draw()
+        side = ax.get_window_extent().width * 400 / fig.dpi
+        plt.close(fig)
+        share_fig = thick(TMP / "flow_fig.png") / side
+
+        def ov(ax, w=w):
+            ax.set_xlim(0, 1)
+            ax.set_ylim(0, 1)
+            PEF.draw_flow(ax, flow, UM(), 6.0, w)
+        FSP.write_pixels(TMP / "flow_full.png", np.zeros((4096, 4096, 3), np.uint8), "png", ov)
+        share_full = thick(TMP / "flow_full.png") / 4096
+        assert 0.7 < share_full / share_fig < 1.4, (w, share_full, share_fig)
+        out.append(f"{w:g}: {share_full * 1000:.2f} vs {share_fig * 1000:.2f} per mille")
+    return "; ".join(out)
+
+
 check("the Save options: figsave's defaults, ranges and presets, the words describing them", t_options)
 check("the Save options dialog: presets, what each kind enables, its note, a cancel keeps the options, a typed "
       "title", t_dialog)
@@ -326,4 +392,5 @@ check("figures: PNG, PDF, SVG, TIFF, a width in pixels, full resolution = the sc
       "picture too large refused", t_figures)
 check("the figure grid saved: figure, full resolution, no margins; its data", t_grid)
 check("the voids' CSV beside a saved map and on its own", t_voids_csv)
+check("flow lines the same share of the map in a full-resolution file as in the figure", t_flow_scale)
 raise SystemExit(summary())

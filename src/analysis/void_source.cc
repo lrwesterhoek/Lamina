@@ -4,7 +4,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <limits>
-#include <unistd.h>
+#include "../posix_compat.h"
 
 #include "extrema.h"
 #include "numpy_ops.h"
@@ -34,7 +34,18 @@ std::string gfmt(double v, int digits = 6) {
 // sigma in cells of a grid of 'cell_mpc' for a smoothing of sigma_mpc (pipeline.set_smoothing: rounded to 1e-9).
 double sigma_cells_for(double sigma_mpc, double cell_mpc) { return py_round(sigma_mpc / cell_mpc, 9); }
 
-bool writable_dir(const fs::path& d) { return access(d.c_str(), W_OK) == 0; }
+bool writable_dir(const fs::path& d) { return access(d.generic_string().c_str(), W_OK) == 0; }
+
+// the memory a build may plan with: --memory-gb, else a share of the machine's RAM (not what happens to be free now:
+// the block average, and so the catalogue, would then depend on what else the machine holds at the time; the same
+// output gave 1024^3 or 512^3 voids from one run to the next)
+constexpr double kRamShare = 0.6;
+double build_memory(const CatalogueOptions& o) {
+    if (o.memory_gb > 0) return o.memory_gb * 1e9;
+    if (const char* f = std::getenv("LAMINA_FREE_GB"); f && *f) return available_memory_bytes();   // (tests)
+    const double ram = physical_memory_bytes();
+    return ram > 0 ? kRamShare * ram : available_memory_bytes();
+}
 
 }  // namespace
 
@@ -49,7 +60,7 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
                   : kProductionCells * (in.full_box_mpc / kProductionGrid);
     const double sigma_mpc = res.sigma_mpc;
     // the block size: given, else the smallest that fits in memory with the smoothing still over 4 cells
-    const double avail = o.memory_gb > 0 ? o.memory_gb * 1e9 : available_memory_bytes();
+    const double avail = build_memory(o);
     const double bytes_per_cell = o.python ? kBytesPerCellPython : kBytesPerCell;
     auto cells_of = [&](int k) { double c = 1; for (int a = 0; a < in.dim; a++) c *= double(in.n / k); return c; };
     auto sigma_at = [&](int k) { return o.smooth_cells > 0 ? o.smooth_cells / k : sigma_cells_for(sigma_mpc, cell * k); };
@@ -66,7 +77,7 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
         if (!k)
             throw CatalogueRefused("no catalogue for " + in.root + ": building it at " + std::to_string(in.n) +
                                    " cells needs about " + gfmt(bytes_per_cell * cells_of(1) / 1e9, 3) + " GB with " +
-                                   gfmt(avail / 1e9, 3) + " GB free, and averaging blocks would leave the smoothing under " +
+                                   gfmt(avail / 1e9, 3) + " GB to plan with (" + (o.memory_gb > 0 ? "--memory-gb" : "60% of the RAM") + "), and averaging blocks would leave the smoothing under " +
                                    gfmt(kCoarseMinSigma, 2) + " cells; give --coarsen or --memory-gb");
     }
     if (in.n % k)
@@ -98,7 +109,7 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
         const size_t h = std::hash<std::string>{}(in.root);
         char hx[20];
         std::snprintf(hx, sizeof hx, "%016zx", h);
-        const fs::path cached = dir / (fs::path(in.root).filename().string() + "_" + hx + tag + ".h5");
+        const fs::path cached = dir / (fs::path(in.root).filename().generic_string() + "_" + hx + tag + ".h5");
         if (o.cache_dir.empty() && writable_dir(near.parent_path())) {
             file = near;
             if (fs::is_regular_file(cached)) near_only = cached;
@@ -117,18 +128,18 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
     want.method = in.method;
     want.prefix = in.prefix;
     std::string why;
-    bool reuse = !o.force && read_catalogue(file.string(), s, want, res.cat, res.src, res.extrema, why);
+    bool reuse = !o.force && read_catalogue(file.generic_string(), s, want, res.cat, res.src, res.extrema, why);
     if (!reuse && !o.force && !near_only.empty()) {   // one beside the data that matches (a run's own build)
         std::string why_near;
-        if (read_catalogue(near_only.string(), s, want, res.cat, res.src, res.extrema, why_near)) {
+        if (read_catalogue(near_only.generic_string(), s, want, res.cat, res.src, res.extrema, why_near)) {
             file = near_only;
             reuse = true;
         }
     }
-    res.file = file.string();
+    res.file = file.generic_string();
     res.cached = reuse;
     if (reuse) {
-        say(who + ": " + file.string() + " (cached)");
+        say(who + ": " + file.generic_string() + " (cached)");
         return res;
     }
     if (o.status_only) {
@@ -157,14 +168,14 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
         if (st.size()) res.extrema.push_back(single_stream_regions(st, nullptr, fr, s.footprint, 2.0));
         clock.mark("field_extrema");
     }
-    write_catalogue(file.string(), res.cat, want, res.extrema);
+    write_catalogue(file.generic_string(), res.cat, want, res.extrema);
     clock.mark("write");
     size_t resolved = 0;
     for (auto w : res.cat.well_resolved) resolved += w;
     std::string ex;
     for (const auto& x : res.extrema) ex += ", " + std::to_string(x.coords.size()) + " " + x.field + " " + x.kind;
     say(who + ": " + std::to_string(res.cat.size()) + " minima, " + std::to_string(resolved) + " resolved" + ex + " -> " +
-        file.string());
+        file.generic_string());
     res.src = want;
     return res;
 }
@@ -174,7 +185,7 @@ double sigma_cells_at(const OutputInput& in, const CatalogueOptions& o, double s
 }
 
 int blocks_that_fit(const OutputInput& in, const CatalogueOptions& o, double bytes_per_cell) {
-    const double avail = o.memory_gb > 0 ? o.memory_gb * 1e9 : available_memory_bytes();
+    const double avail = build_memory(o);
     for (int c : {1, 2, 4, 8}) {
         if (in.n % c) break;
         double cells = 1;
@@ -192,7 +203,7 @@ void add_catalogue_options(po::options_description& opts, CatalogueOptions& o, I
         ("smooth-cells", po::value(&o.smooth_cells), "the smoothing length in cells instead (the footprint stays 11)")
         ("footprint", po::value(&o.footprint), "the minima finder's box in cells (odd; default: the odd number nearest 1.1 sigma)")
         ("coarsen", po::value(&o.coarsen), "average blocks of this many cells a side first (default: 1, or the smallest of 2, 4, 8 that fits in memory)")
-        ("memory-gb", po::value(&o.memory_gb), "the memory the build may use (default: what is free now)")
+        ("memory-gb", po::value(&o.memory_gb), "the memory the build may use (default: 60% of the RAM, the same every run)")
         ("estimator", po::value(&estimator), "a snapshot folder's grids: ps or dtfe (default: PS-DTFE when present)")
         ("box-mpc", po::value(&box_mpc), "the box side in Mpc, when the output does not say it")
         ("cache-dir", po::value(&o.cache_dir), "where catalogues go when the grids' folder is not writable")

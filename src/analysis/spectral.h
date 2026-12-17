@@ -3,8 +3,10 @@
 // 2 pi fftfreq(n, d) rounded to float32, every product formed in float32. SpectrumD transforms the same float32 grid
 // in double precision. A 2D grid (n0, n1, 1) is transformed over its two axes.
 #pragma once
+
 #include <array>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 #include "grid.h"
@@ -15,6 +17,9 @@ using Cell = std::array<int64_t, 3>;
 
 // Threads FFTW may use; call once before the first transform.
 void fftw_threads(int n);
+// 'make' (which plans FFTW transforms) run with the planner at one thread, then back at fftw_threads' count: plans run
+// side by side on threads of their own (each a plane's transform), not each on many
+void plan_one_threaded(const std::function<void()>& make);
 
 // The real-to-complex transform of one grid, kept while quantities are derived from it. Memory: the spectrum, about
 // half the grid's cells as complex R (sizeof(R) bytes per cell), and from the first whole-grid inverse transform on

@@ -203,14 +203,19 @@ class PointStack:
         'shape' (one read call per run: far faster than faulting a memory map's pages in, on an external disk)."""
         out = np.empty(shape, dtype=dt)
         buf = memoryview(out.reshape(-1).view(np.uint8))
-        fd = os.open(self.path / fname, os.O_RDONLY)
+        fd = os.open(self.path / fname, os.O_RDONLY | getattr(os, "O_BINARY", 0))
         try:
             for n, off in enumerate(offsets):
                 piece = buf[n * step:(n + 1) * step]
                 got = os.preadv(fd, [piece], int(off)) if hasattr(os, "preadv") else None
-                if got is None:
+                if got is None and hasattr(os, "readv"):
                     os.lseek(fd, int(off), os.SEEK_SET)
                     got = os.readv(fd, [piece])
+                if got is None:                 # (Windows: neither call)
+                    os.lseek(fd, int(off), os.SEEK_SET)
+                    data = os.read(fd, step)
+                    got = len(data)
+                    piece[:got] = data
                 if got < step:                  # past the end of a file still growing: zeros, as the map reads
                     piece[got:] = b"\0" * (step - got)
         finally:

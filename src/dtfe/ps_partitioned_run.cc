@@ -19,9 +19,23 @@ static Real psCloseOutMoments(DTFE_State &state, Quantities *uQuantities, Quanti
     for (int d = 0; d < NO_DIM; ++d)
         aQuantities->psFaceDims[d] = uQuantities->psFaceDims[d] = state.options.gridSize[d];
     aQuantities->psFaceNoStreams = uQuantities->psFaceNoStreams = state.options.psNoStreamAverage;
-    uQuantities->normalizePhaseSpace( state.options.uField, weightScale );
+    // 'momentum_a': 1 / (rho_bar V_cell) in double, the density's own factor (ps_interpolation.cc)
+    double cellVolumeD = 1.;
+    for (int d = 0; d < NO_DIM; ++d)
+        cellVolumeD *= ( double(state.options.region[2*d+1]) - double(state.options.region[2*d]) )
+                       / double(state.options.gridSize[d]);
+    double const rhoBarD = state.options.rhoBar();
+    double const massToDensity = rhoBarD > 0. ? 1. / ( rhoBarD * cellVolumeD ) : 1. / cellVolumeD;
+    // (the merged grid's cells -- the --grid-window cells, else the full grid (psReserveGrids) --: the exact extras' size,
+    //  whichever sums arrived)
+    size_t mainGrid[NO_DIM];
+    state.options.outputGridSize( mainGrid );
+    size_t gridCells = 1;
+    for (int d = 0; d < NO_DIM; ++d) gridCells *= mainGrid[d];
+    uQuantities->normalizePhaseSpace( state.options.uField, weightScale, 0u, massToDensity, gridCells );
     // (the regular part's twins: the '_a' grids only, as the writer writes them -- DTFE_setup's psStreamsTwins)
-    aQuantities->normalizePhaseSpace( state.options.aField, weightScale, state.options.psStreamsTwins );
+    aQuantities->normalizePhaseSpace( state.options.aField, weightScale, state.options.psStreamsTwins, massToDensity,
+                                      gridCells );
     return cellVolume;
 }
 

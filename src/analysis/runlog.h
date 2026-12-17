@@ -132,6 +132,11 @@ std::string density_output(const RunRecord& rec);
 // per output prefix with any of the three log names, newest first.
 std::vector<RunRecord> scan_runs(const std::string& root, const std::vector<std::string>& extra_dirs = {});
 bool void_candidate(const RunRecord& rec);
+// a finished 3D run with a velocity grid: the Runs tab's 'Write mean-field grids' ('lamina meanfield' on it; standard
+// DTFE for the optional fields only)
+bool meanfield_candidate(const RunRecord& rec);
+// its output '<dir>/<prefix>'
+std::string output_root(const RunRecord& rec);
 
 using Note = std::pair<std::string, std::string>;     // (level, message)
 std::optional<Note> attempt_note(const RunRecord& rec);

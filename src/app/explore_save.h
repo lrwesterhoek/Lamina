@@ -162,10 +162,11 @@ private:
     bool filling_ = false;
     QComboBox *preset_ = nullptr, *format_ = nullptr, *width_unit_ = nullptr, *margins_ = nullptr, *unit_ = nullptr;
     QRadioButton *kind_figure_ = nullptr, *kind_full_ = nullptr;
-    QSpinBox *dpi_ = nullptr, *font_scale_ = nullptr;
+    QSpinBox *dpi_ = nullptr, *font_scale_ = nullptr, *flow_width_ = nullptr;
     QDoubleSpinBox *width_ = nullptr, *pad_ = nullptr;
     QCheckBox *match_ = nullptr, *serif_ = nullptr, *transparent_ = nullptr, *colorbar_ = nullptr,
               *colorbar_label_ = nullptr, *arrows_ = nullptr, *voids_ = nullptr, *critical_ = nullptr,
+              *title_overlays_ = nullptr,
               *title_ = nullptr, *panel_titles_ = nullptr, *frame_ = nullptr, *ticks_ = nullptr,
               *tick_labels_ = nullptr, *axis_names_ = nullptr, *units_ = nullptr;
     QLineEdit* title_edit_ = nullptr;

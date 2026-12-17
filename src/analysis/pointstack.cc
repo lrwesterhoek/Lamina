@@ -5,10 +5,9 @@
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
-#include <fcntl.h>
+#include "../posix_compat.h"
 #include <stdexcept>
 #include <thread>
-#include <unistd.h>
 
 namespace fs = std::filesystem;
 
@@ -101,11 +100,11 @@ std::vector<double> centre_coords(double a0, double a1, int64_t n) {
 }
 
 PointStack::PointStack(const std::string& p) : path(p) {
-    auto v = read_json_file((fs::path(p) / "stack.json").string());
-    if (!v || !v->is_object()) fail((fs::path(p) / "stack.json").string() + " cannot be read");
+    auto v = read_json_file((fs::path(p) / "stack.json").generic_string());
+    if (!v || !v->is_object()) fail((fs::path(p) / "stack.json").generic_string() + " cannot be read");
     side = v->as_object();
     if (!side.contains("format") || !side.at("format").is_string() || json_str(side.at("format")) != kStackFormat)
-        fail((fs::path(p) / "stack.json").string() + " is not a " + kStackFormat + " sidecar");
+        fail((fs::path(p) / "stack.json").generic_string() + " is not a " + kStackFormat + " sidecar");
     axis = json_str(side.at("axis"));
     slices = json_int(side.at("slices"));
     nv = json_int(side.at("nv"));
@@ -139,7 +138,7 @@ std::vector<std::pair<int64_t, uint32_t>> PointStack::overflow() const {
     std::lock_guard<std::mutex> l(overflow_->m);
     if (overflow_->size == size && overflow_->mtime == mt) return overflow_->rec;
     std::vector<uint8_t> raw(static_cast<size_t>(size));
-    FILE* f = std::fopen(p.string().c_str(), "rb");
+    FILE* f = std::fopen(p.generic_string().c_str(), "rb");
     if (!f) return {};
     const size_t got = std::fread(raw.data(), 1, raw.size(), f);
     std::fclose(f);
@@ -162,8 +161,8 @@ std::vector<float> PointStack::read_runs(const std::string& file, const StackFie
     const int64_t per = step / f.item;                     // values per run
     std::vector<float> out(size_t(per) * offsets.size());
     std::vector<uint8_t> buf(f.item == 4 ? 0 : static_cast<size_t>(step));   // (float32 is read straight into 'out')
-    const int fd = ::open((fs::path(path) / file).string().c_str(), O_RDONLY);
-    if (fd < 0) fail((fs::path(path) / file).string() + " cannot be opened");
+    const int fd = ::open((fs::path(path) / file).generic_string().c_str(), O_RDONLY);
+    if (fd < 0) fail((fs::path(path) / file).generic_string() + " cannot be opened");
     for (size_t r = 0; r < offsets.size(); r++) {
         float* o = out.data() + r * size_t(per);
         uint8_t* into = f.item == 4 ? reinterpret_cast<uint8_t*>(o) : buf.data();
@@ -259,7 +258,7 @@ int64_t PointStack::column_cost(const std::string& name) const {
 
 std::vector<uint8_t> PointStack::done() const {
     std::vector<uint8_t> d;
-    FILE* f = std::fopen((fs::path(path) / "done.u8").string().c_str(), "rb");
+    FILE* f = std::fopen((fs::path(path) / "done.u8").generic_string().c_str(), "rb");
     if (f) {
         std::vector<uint8_t> raw(size_t(slices) + 1);
         const size_t got = std::fread(raw.data(), 1, raw.size(), f);
@@ -280,7 +279,7 @@ std::string PointStack::done_key() const {
 
 bool PointStack::columns_ready(const std::string& name) const {
     const std::string base = name == "speed" ? "velocity" : name;
-    auto rec = read_json_file((fs::path(path) / "columns.json").string());
+    auto rec = read_json_file((fs::path(path) / "columns.json").generic_string());
     if (!rec || !rec->is_object()) return false;
     const auto* fl = rec->as_object().if_contains("fields");
     if (!fl || !fl->is_object()) return false;
@@ -297,7 +296,7 @@ std::string PointStack::describe() const {
     for (auto b : done()) n += b;
     std::string fl;
     for (size_t i = 0; i < fields.size(); i++) fl += (i ? ", " : "") + fields[i];
-    return "PointStack(" + fs::path(path).filename().string() + ": " + method + ", " + std::to_string(slices) + " x " +
+    return "PointStack(" + fs::path(path).filename().generic_string() + ": " + method + ", " + std::to_string(slices) + " x " +
            std::to_string(nu) + " x " + std::to_string(nv) + ", axis " + axis + ", " + std::to_string(n) + "/" +
            std::to_string(slices) + " slices written, fields " + fl + ")";
 }
@@ -329,17 +328,17 @@ std::vector<std::pair<std::string, double>> write_columns(const std::string& pat
         const fs::path final = fs::path(path) / (f->file + ".cols");
         const fs::path tmp = fs::path(path) / (f->file + ".cols.tmp");
         const int64_t row = st.slices * st.nv * comps * item;      // one column: all slices of it
-        const int in = open(src.c_str(), O_RDONLY);
-        if (in < 0) fail("cannot open " + src.string());
-        const int fo = open(tmp.c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
+        const int in = open(src.generic_string().c_str(), O_RDONLY);
+        if (in < 0) fail("cannot open " + src.generic_string());
+        const int fo = open(tmp.generic_string().c_str(), O_RDWR | O_CREAT | O_TRUNC, 0644);
         if (fo < 0) {
             close(in);
-            fail("cannot write " + tmp.string());
+            fail("cannot write " + tmp.generic_string());
         }
         if (ftruncate(fo, off_t(st.nu * row)) != 0) {
             close(in);
             close(fo);
-            fail("cannot size " + tmp.string());
+            fail("cannot size " + tmp.generic_string());
         }
         std::vector<uint8_t> raw, blk;
         const int64_t cell = comps * item;
@@ -374,7 +373,7 @@ std::vector<std::pair<std::string, double>> write_columns(const std::string& pat
                     if (w <= 0) {
                         close(in);
                         close(fo);
-                        fail("cannot write " + tmp.string());
+                        fail("cannot write " + tmp.generic_string());
                     }
                     put += w;
                 }
@@ -392,7 +391,7 @@ std::vector<std::pair<std::string, double>> write_columns(const std::string& pat
         close(fo);
         fs::rename(tmp, final);
         json::object rec;
-        if (auto r = read_json_file((fs::path(path) / "columns.json").string()); r && r->is_object()) rec = r->as_object();
+        if (auto r = read_json_file((fs::path(path) / "columns.json").generic_string()); r && r->is_object()) rec = r->as_object();
         if (!rec.contains("format")) rec["format"] = kColumnsFormat;
         if (!rec.contains("fields") || !rec["fields"].is_object()) rec["fields"] = json::object();
         json::object ent;
@@ -400,7 +399,7 @@ std::vector<std::pair<std::string, double>> write_columns(const std::string& pat
         ent["written"] = written0;
         ent["made"] = now_text();
         rec["fields"].as_object()[name] = ent;
-        write_text((fs::path(path) / "columns.json").string(), py_json_dumps(rec, 1) + "\n");
+        write_text((fs::path(path) / "columns.json").generic_string(), py_json_dumps(rec, 1) + "\n");
         out.emplace_back(name, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
     }
     return out;

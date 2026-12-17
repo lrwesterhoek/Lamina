@@ -4,7 +4,8 @@
 
 // THE RULE. K_g = N_g - e_g, with the accumulator's per-cell scale S_g in [2^(e_g - 1), 2^e_g), from the grid's cell
 // sides, rho_bar and one serial pass over the particles (vmax, smax, total mass, count). N_g: 48 for the density, the
-// velocity, the per-tet gradient and the scalar; 61 for the standard face pass; 72 for the vertex star sums. A scale
+// velocity, the per-tet gradient, the scalar and the exact extras (momentum: V vmax; density gradient: V / dx_min); 61 for
+// the standard face pass; 72 for the vertex star sums. A scale
 // not positive and finite falls back to its weight's scale, else 1; K outside [-120, 120] leaves the accumulator on its
 // per-batch rule (has() false), as do the standard scalar grids under '--approx-phase-space-density'.
 
@@ -56,6 +57,7 @@ enum RunUnitGrid
     RU_DENSITY = 0, RU_VELOCITY, RU_GRADIENT, RU_SCALAR, RU_SCALAR_GRADIENT,   // the standard deposits
     RU_FACE,                                                                  // the standard face pass
     RU_VERTEX_VOLUME,                                                         // the vertex star sums
+    RU_MOMENTUM, RU_DENSITY_GRADIENT,   // the exact CPU average's 'momentum_a', 'densityGradient_a' (not in the run log)
     RU_N
 };
 
@@ -134,6 +136,8 @@ struct RunUnits
         S[RU_FACE]                    = pick( 2. * vmax * A, 2. * A );
         double const meanMass = m.n > 0 ? m.totalMass / double( m.n ) : 0.;   // M / n
         S[RU_VERTEX_VOLUME]           = pick( double( NO_DIM + 1 ) * meanMass / rhoBar, 1. );
+        S[RU_MOMENTUM]                = pick( V * vmax, V );          // (rho/rho_bar) v: the velocity's
+        S[RU_DENSITY_GRADIENT]        = pick( V / dxMin, V );         // grad(rho/rho_bar): the density's per cell side
         // c: 32; the standard face pass's per-cell bound holds its sums, so its cap is the limbs' largest, 2^118 (the
         // header comment's cap)
         for (int g = 0; g < RU_N; ++g)
@@ -175,7 +179,8 @@ struct RunUnits
     static char const *name(int const g)
     {
         static char const *const names[RU_N] = {
-            "density", "velocity", "gradient", "scalar", "scalar gradient", "face", "vertex volume" };
+            "density", "velocity", "gradient", "scalar", "scalar gradient", "face", "vertex volume", "momentum",
+            "density gradient" };
         return g >= 0 and g < RU_N ? names[g] : "?";
     }
 

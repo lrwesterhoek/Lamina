@@ -44,15 +44,16 @@ SIMULATION_BOX_MPC = {
 def _box_size_mpc(sim):
     if sim in SIMULATION_BOX_MPC:
         return SIMULATION_BOX_MPC[sim]
+    import math
+    from dtfelib import lamina
     root = sim_dir(sim)
-    for combined in sorted(root.glob("snapdir_*/combined_*.hdf5"), reverse=True):
-        import h5py
-        with h5py.File(combined, "r") as f:
-            return float(f["Header"].attrs["BoxSize"]) / 1000.0   # h-free ckpc -> Mpc
-    raise KeyError(
-        f"unknown simulation {sim!r}: not in config.SIMULATION_BOX_MPC and no "
-        f"combined_*.hdf5 under {root} to read the box size from. Add a table entry "
-        f"(box in h-free Mpc) or merge the snapshots first (./lamina merge).")
+    box = float(lamina.headers_table(root)["@box_mpc"]) if root.is_dir() else math.nan
+    if math.isnan(box):
+        raise KeyError(
+            f"unknown simulation {sim!r}: not in config.SIMULATION_BOX_MPC and no "
+            f"combined_*.hdf5 under {root} to read the box size from. Add a table entry "
+            f"(box in h-free Mpc) or merge the snapshots first (./lamina merge).")
+    return box
 
 
 FIELD_RESOLUTION = 512     # grid of the C++ field outputs; FieldSet.grid_n reads the true value per file
@@ -359,21 +360,18 @@ def get_redshift(snapshot_id):
 
 
 def verify_snapshot_redshifts(base_dir=None, tolerance=0.02):
-    import glob
+    """(snap, z in SNAPSHOT_TO_REDSHIFT, z in its snapdir's header) for every snapshot on disk whose header disagrees
+    by more than 'tolerance' (the headers read by 'lamina redshifts')."""
+    import math
+    from dtfelib import lamina
     base = Path(base_dir) if base_dir else sim_dir(require_sim(SIMULATION))
+    if not base.is_dir():
+        return []
+    t = lamina.headers_table(base)
+    on_disk = {int(s): float(z) for s, z in zip(t["header_snaps"], t["header_redshift"])}
     mismatches = []
-    try:
-        import h5py
-    except ImportError:
-        print("verify_snapshot_redshifts: h5py not available, skipping")
-        return mismatches
     for snap, z_cfg in SNAPSHOT_TO_REDSHIFT.items():
-        pattern = str(base / f"snapdir_{snap}" / "*.hdf5")
-        files = glob.glob(pattern)
-        if not files:
-            continue
-        with h5py.File(files[0], 'r') as f:
-            z_hdr = float(f['Header'].attrs.get('Redshift', float('nan')))
+        z_hdr = on_disk.get(int(snap), math.nan)        # NaN: no header to check against
         if abs(z_hdr - z_cfg) > tolerance:
             mismatches.append((snap, z_cfg, z_hdr))
     return mismatches

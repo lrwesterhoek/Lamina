@@ -1,7 +1,7 @@
 // lamina: the analysis program. Subcommands:
 //   voids   the void catalogue of one output (density minima, radii, ellipsoids) and the extrema of its other fields,
 //           written next to its grids; --json prints what the launcher's Explore map draws.
-//   stack, columns, coarse, plane, meanfield, compare, merge, ics: the tools of tools.h, one file each (tool_*.cc).
+//   stack, columns, coarse, bricks, plane, meanfield, compare, merge, ics: the tools of tools.h, one file each (tool_*.cc).
 //   profiles, environment, population, convergence, fate: what the void analysis measures (void_stats.h, theory.h), as tables.
 #include <cstdio>
 #include <cstdlib>
@@ -9,7 +9,7 @@
 #include <functional>
 #include <iostream>
 #include <string>
-#include <unistd.h>
+#include "../posix_compat.h"
 
 #include <boost/json.hpp>
 #include <boost/program_options.hpp>
@@ -22,6 +22,7 @@
 #include "spectral.h"
 #include "cli.h"
 #include "tools.h"
+#include "util.h"
 #include "void_source.h"
 #include "voids.h"
 
@@ -53,7 +54,7 @@ int run_voids(int argc, char** argv) {
         ("smooth-cells", po::value(&smooth_cells), "the smoothing length in cells instead (the footprint stays 11, as the Python --smooth)")
         ("footprint", po::value(&footprint), "the minima finder's box in cells (odd; default: the odd number nearest 1.1 sigma)")
         ("coarsen", po::value(&coarsen), "average blocks of this many cells a side first (default: 1, or the smallest of 2, 4, 8 that fits in memory)")
-        ("memory-gb", po::value(&memory_gb), "the memory the build may use (default: what is free now)")
+        ("memory-gb", po::value(&memory_gb), "the memory the build may use (default: 60% of the RAM, the same every run)")
         ("estimator", po::value(&estimator), "a snapshot folder's grids: ps or dtfe (default: PS-DTFE when present)")
         ("box-mpc", po::value(&box_mpc), "the box side in Mpc, when the output does not say it")
         ("region", po::value(&region)->multitoken(), "the grid's region in Mpc: x0 x1 y0 y1 [z0 z1]")
@@ -161,6 +162,7 @@ int run_voids(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    lamina::background_process_qos();      // (the app's searches ahead: before OpenMP starts its threads)
     const std::string usage =
         "usage: lamina <command> [options]\n\ncommands:\n"
         "  voids      the void catalogue and field extrema of an output\n"
@@ -168,23 +170,31 @@ int main(int argc, char** argv) {
         "  stack      a whole-box stack of slices, point-evaluated or exact (resumable)\n"
         "  columns    a stack's column copies, for fast planes across the slices\n"
         "  coarse     coarse copies of an output's grids (512^3 and 256^3), for the 3D view and previews\n"
+        "  bricks     fast-read copies of an output's grids (32^3 bricks: any x, y or z plane in a fraction of a second)\n"
         "  plane      an image plane's sample points (PS-DTFE --sample-points)\n"
         "  meanfield  the mean-field divergence and shear of an output's velocity\n"
+        "  diskplan   the files a run and its after-steps will write, and whether they fit (the drivers' disk check)\n"
+        "  field-table  every grid file an output holds: components, units, coarse rule (--json: Python's copy)\n"
+        "  manifest   an output's record of how each part was made (the run, mean-field grids, coarse copies)\n"
         "  compare    compare two grid sets of one snapshot (an A/B of two deposits)\n"
         "  merge      combine a TNG snapshot's chunks into one file (and the group catalogues)\n"
         "  ics        h-free initial conditions (positions in Mpc) from a TNG IC file\n"
         "  profiles   void-centred stacked profiles (density, radial velocity, single-stream fraction) and their fits\n"
         "  environment  void-in-void versus void-in-cloud, by every criterion the grids allow\n"
         "  population   void counts, shapes and abundance, and the size function against linear theory\n"
+        "  shapes       the void shapes (axis ratios, BBKS e, p, triaxiality): statistics, KDEs and theory\n"
         "  convergence  the voids against a coarser grid of the same output, or another estimator's, void by void\n"
         "  fate       what becomes of every void between snapshots, by its member particles (survive, merge, split, ...)\n"
         "  fields     the smoothed contrast's critical points, Hessian eigenvalues and potential, for the field figures\n"
+        "  fieldstats the field figures' numbers: critical points' heights (pdf, fit, cdf, densities), eigenvalue percentiles, tidal alignment\n"
+        "  skeleton   the caustic skeleton: collapse-class fractions, sheet / line / node components, walls around voids\n"
+        "  pointmaps  point-evaluated maps ready to draw: a --sample-points plane's fields, a slice stack's slices and slabs\n"
+        "  redshifts  a simulation's snapshot -> redshift table from the headers on disk\n"
         "  critical   one field's minima, saddles and maxima, ranked by persistence (Explore's critical points)\n"
         "  correlation  the voids' marked shape and orientation correlations with separation, with their random bands\n"
         "  phi-voids    how the potential's maxima sit among the voids: match fraction, separations, stacked profile\n"
         "  veldiv     the velocity divergence against the density contrast: slopes, linear theory, planes\n"
         "  spectrum   the density power spectrum P(k) against linear theory, with its Gaussian error bands\n"
-        "  webstreams stream multiplicity and caustic class by T-web / V-web class\n"
         "  shear      the velocity shear's magnitude and triaxiality on the three middle slices\n"
         "  slices     the three middle slices of the density, velocity, divergence and shear (plot_DTFE's maps)\n"
         "  track      the deepest voids followed back in time: size, shape and alignment at every output\n"
@@ -202,25 +212,33 @@ int main(int argc, char** argv) {
     const std::string cmd = argv[1];
     if (cmd == "voids") return run_voids(argc - 1, argv + 1);
     if (cmd == "coarse") return run_coarse(argc - 1, argv + 1);
+    if (cmd == "bricks") return run_bricks(argc - 1, argv + 1);
     if (cmd == "columns") return run_columns(argc - 1, argv + 1);
     if (cmd == "plane") return run_plane(argc - 1, argv + 1);
     if (cmd == "merge") return run_merge(argc - 1, argv + 1);
     if (cmd == "ics") return run_ics(argc - 1, argv + 1);
     if (cmd == "meanfield") return run_meanfield(argc - 1, argv + 1);
+    if (cmd == "diskplan") return run_diskplan(argc - 1, argv + 1);
+    if (cmd == "field-table") return run_field_table(argc - 1, argv + 1);
+    if (cmd == "manifest") return run_manifest(argc - 1, argv + 1);
     if (cmd == "compare") return run_compare(argc - 1, argv + 1);
     if (cmd == "stack") return run_stack(argc - 1, argv + 1);
     if (cmd == "profiles") return run_profiles(argc - 1, argv + 1);
     if (cmd == "environment") return run_environment(argc - 1, argv + 1);
     if (cmd == "population") return run_population(argc - 1, argv + 1);
+    if (cmd == "shapes") return run_shapes(argc - 1, argv + 1);
     if (cmd == "convergence") return run_convergence(argc - 1, argv + 1);
     if (cmd == "fate") return run_fate(argc - 1, argv + 1);
     if (cmd == "fields") return run_fields(argc - 1, argv + 1);
+    if (cmd == "fieldstats") return run_fieldstats(argc - 1, argv + 1);
+    if (cmd == "skeleton") return run_skeleton(argc - 1, argv + 1);
+    if (cmd == "pointmaps") return run_pointmaps(argc - 1, argv + 1);
+    if (cmd == "redshifts") return run_redshifts(argc - 1, argv + 1);
     if (cmd == "critical") return run_critical(argc - 1, argv + 1);
     if (cmd == "correlation") return run_correlation(argc - 1, argv + 1);
     if (cmd == "phi-voids") return run_phi_voids(argc - 1, argv + 1);
     if (cmd == "veldiv") return run_veldiv(argc - 1, argv + 1);
     if (cmd == "spectrum") return run_spectrum(argc - 1, argv + 1);
-    if (cmd == "webstreams") return run_webstreams(argc - 1, argv + 1);
     if (cmd == "shear") return run_shear(argc - 1, argv + 1);
     if (cmd == "slices") return run_slices(argc - 1, argv + 1);
     if (cmd == "track") return run_track(argc - 1, argv + 1);

@@ -1,6 +1,6 @@
 """The 3D view's volume data in C++ (src/analysis/volume3d.cc, `lamina explore volume`) against the launcher's
 tests/reference/gui/volume3d.py and volume_gl.py: the window's cells averaged down (plain means, components, the curl, the
-exact fold flag, the web classes' mode, the dispersion over the block's mass; whole box, periodic windows across a face,
+exact fold flag, the dispersion over the block's mass; whole box, periodic windows across a face,
 uneven blocks), the levels, their counts and range, the coarse copy, level slopes and percentiles, the default range,
 the transfer function with contour shells, the basin flood, the GPU's empty-space blocks and half cube, and the slice
 plan of the QPainter fallback. Then the ray-march (choice 46), which has no Python original: the CPU's reference
@@ -11,6 +11,7 @@ Usage:  python3 tests/py_lamina_volume3d_test.py      (exit 0 = pass; needs ./la
 import json
 import math
 import os
+import sys
 import random
 import subprocess
 from pathlib import Path
@@ -81,7 +82,7 @@ def build():
     snapshot(s4 / "combined_004.hdf5")
     n = 24
     for sfx, nc, kind in (("a_den", 1, "density"), ("a_vel", 3, "smooth"), ("a_streams", 1, "streams"),
-                          ("a_velDiv", 1, "smooth"), ("a_velVort", 3, "smooth"), ("a_tweb", 1, "class"),
+                          ("a_velDiv", 1, "smooth"), ("a_velVort", 3, "smooth"),
                           ("a_causticClass", 1, "class"), ("a_hidden_streams", 1, "streams"),
                           ("a_velDisp", 1, "smooth"), ("a_caustic", 1, "class")):
         grid(s4 / f"ps_output.{sfx}", n, nc, rng=rng, kind=kind)
@@ -526,7 +527,7 @@ def t_march_missing():
 
 def gpu_env():
     env = dict(os.environ, LC_ALL="C.UTF-8")
-    if os.uname().sysname == "Darwin":
+    if sys.platform in ("darwin", "win32"):     # offscreen: Metal, Direct3D 11
         env["QT_QPA_PLATFORM"] = "offscreen"        # Metal needs no window system
         return env, None
     if env.get("DISPLAY"):

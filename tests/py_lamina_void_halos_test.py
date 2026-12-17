@@ -252,6 +252,14 @@ def compare(t, r):
     for k in NEAR:
         close(k, t[k], r[k])
     close("union volume", t["@union_volume_mpc3"], r["union_volume_mpc3"])
+    # the legend shares plot_void_halos showed by numpy (empty spheres, nearest massive halo within 2 R)
+    cc = t["census_counts"]
+    same("census_empty_fraction", t["census_empty_fraction"], (cc == 0).mean(axis=0))
+    if "random_counts" in t:
+        same("random_empty_fraction", t["random_empty_fraction"], (t["random_counts"] == 0).mean(axis=(0, 1)))
+    else:
+        assert "random_empty_fraction" not in t
+    same("nearest_massive_within2", t["nearest_massive_within2"], (t["nearest_massive_x"] <= 2).mean(axis=0))
 
 
 def void_sample_ok(t, sample="resolved", radius="r_v", distinct=True):

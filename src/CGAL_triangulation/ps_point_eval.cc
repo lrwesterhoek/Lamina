@@ -74,7 +74,7 @@ inline double inverse3x3Unguarded(double const m[NO_DIM][NO_DIM], double inv[NO_
 // Eulerian bounding box of a wrapped tetrahedron -> point-bucket range and rel-space bbox pre-test bounds. The slack covers the
 // canonical-vs-wrapped discrepancy (epsAbs), so no point the exact test could accept is culled. Shared by the PS and standard
 // workers. Returns false when the (non-periodic) range misses every bucket.
-inline bool tetBucketRange(Real const eulerPos[NO_DIM+1][NO_DIM],
+inline bool tetBucketRange(PosReal const eulerPos[NO_DIM+1][NO_DIM],
                            double relLo[NO_DIM], double relHi[NO_DIM],
                            int bLo[NO_DIM], int bHi[NO_DIM])
 {
@@ -123,8 +123,8 @@ inline void canonicalQuery(uint32_t p, double pc[NO_DIM])
 // fineBand; (2) a double classification in the canonical frame outside its own narrower band; (3) the exact predicate. Every
 // tier-1/2 decision equals the exact one. bary[] are the interpolation weights (Ax stores edges as rows: bary = inv^T * rel,
 // note the [i][v] transpose). Shared by the PS and standard workers.
-inline bool pointInTet(uint32_t p, Real const eulerPos[NO_DIM+1][NO_DIM],
-                       Real const rawPos[NO_DIM+1][NO_DIM], TetTest &T, double const band1,
+inline bool pointInTet(uint32_t p, PosReal const eulerPos[NO_DIM+1][NO_DIM],
+                       PosReal const rawPos[NO_DIM+1][NO_DIM], TetTest &T, double const band1,
                        double const inv[NO_DIM][NO_DIM],
                        double const relLo[NO_DIM], double const relHi[NO_DIM],
                        double bary[NO_DIM])
@@ -632,7 +632,7 @@ inline void phaseSpaceCell(CellT &cell, User_options &userOptions, Box &boxCoord
     if ( !psFilterCell(cell, userOptions, boxCoordinates, true, NULL, geo) )
         return;
     bool const useVolumeRatioDensity = geo.useVolumeRatioDensity;
-    Real (&eulerPos)[NO_DIM+1][NO_DIM] = geo.eulerPos;
+    PosReal (&eulerPos)[NO_DIM+1][NO_DIM] = geo.eulerPos;
     double (&Ax)[NO_DIM][NO_DIM] = geo.Ax;
     double const cellAbsDet = geo.cellAbsDet;
 
@@ -703,7 +703,7 @@ inline void phaseSpaceCell(CellT &cell, User_options &userOptions, Box &boxCoord
 
     // stored (unwrapped) Eulerian vertex positions: the exact containment test canonicalizes
     // these, so a periodic copy and its original resolve to the same vertex
-    Real rawPos[NO_DIM+1][NO_DIM];
+    PosReal rawPos[NO_DIM+1][NO_DIM];
     for (int v = 0; v <= NO_DIM; ++v)
         for (int d = 0; d < NO_DIM; ++d)
             rawPos[v][d] = cell->vertex(v)->info().eulerianPosition(d);
@@ -910,7 +910,7 @@ void interpolatePoints_standardOwn(DT &dt, User_options &userOptions, OwnBox con
                          [&](Cell_handle &cell, HitSink &hits)
     {
         double rho[NO_DIM+1], vel[NO_DIM+1][noVelComp];
-        Real eulerPos[NO_DIM+1][NO_DIM], rawPos[NO_DIM+1][NO_DIM];
+        PosReal eulerPos[NO_DIM+1][NO_DIM], rawPos[NO_DIM+1][NO_DIM];
         if ( not standardCell( cell, own, rho, vel, eulerPos, rawPos ) ) { return; }
 
         // Eulerian edge matrix. Unlike the PS worker (whose stream set must equal the grid deposit's), NO tet is dropped for being
@@ -1508,7 +1508,7 @@ bool psPointEvalSavePartitions(std::string const &dir, std::string const &keyHas
         ok = ok and std::fflush( f ) == 0 and ::fsync( ::fileno( f ) ) == 0;
         int const err = errno;
         ok = ( std::fclose( f ) == 0 ) and ok;
-        if ( not ok or std::rename( tmp.c_str(), path.c_str() ) != 0 )
+        if ( not ok or lamina_rename( tmp.c_str(), path.c_str() ) != 0 )
         {
             why = "writing the point records '" + tmp + "' failed: " + std::strerror( ok ? errno : err );
             std::remove( tmp.c_str() );

@@ -15,10 +15,7 @@
 #include <utility>
 #include <vector>
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <sys/statvfs.h>
-#include <unistd.h>
+#include "posix_compat.h"
 #ifdef __linux__
 #include <sys/vfs.h>
 #endif
@@ -166,9 +163,8 @@ inline bool write(Quantities &u, Quantities &a, std::string const &dir, File &ou
     std::string path = dir + "/dtfe_merge_spill_" + std::to_string( long( ::getpid() ) ) + "_XXXXXX";
     std::vector<char> name( path.begin(), path.end() );
     name.push_back( '\0' );
-    int const fd = ::mkstemp( name.data() );
+    int const fd = lamina_mkstemp_unlinked( name.data() );   // the descriptor keeps it alive; any exit reclaims it
     if ( fd < 0 ) { why = std::string( "cannot create a file in '" ) + dir + "': " + std::strerror( errno ); return false; }
-    ::unlink( name.data() );   // the descriptor keeps it alive; any exit reclaims it
     File f;
     f.fd = fd;
     double bytes = 0.;

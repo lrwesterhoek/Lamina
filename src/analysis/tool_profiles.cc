@@ -270,7 +270,7 @@ int run_profiles(int argc, char** argv) {
         const double bytes = 4.0 + (has_vel ? 12.0 : 0.0) + (has_single ? 4.0 : 0.0);
         kp = blocks_that_fit(in, o, bytes);
         if (!kp) {
-            say("lamina profiles: " + in.root + ": the profile grids do not fit in the memory free now; give --memory-gb");
+            say("lamina profiles: " + in.root + ": the profile grids do not fit in 60% of the RAM; give --memory-gb");
             return 1;
         }
         const double cell = in.frame.cell_mpc * kp;
@@ -420,6 +420,21 @@ int run_profiles(int argc, char** argv) {
             put("single", st.single, prof.single);
             tw.f64("interior_x", m.interior_x);
             tw.f64("single_interior", m.interior, {hsize_t(np_), hsize_t(m.interior_x.size())});
+            {   // the log line's mean over the voids at each interior radius (np.nanmean of a column)
+                const size_t nx = m.interior_x.size();
+                std::vector<double> mean(nx, NAN);
+                for (size_t j = 0; j < nx; j++) {
+                    std::vector<double> col;
+                    for (size_t i = 0; i < size_t(np_); i++) {
+                        const double x = m.interior[i * nx + j];
+                        col.push_back(std::isnan(x) ? 0.0 : x);
+                    }
+                    int64_t cnt = 0;
+                    for (size_t i = 0; i < size_t(np_); i++) cnt += !std::isnan(m.interior[i * nx + j]);
+                    if (cnt) mean[j] = pairwise_sum<double>(col.data(), int64_t(col.size())) / double(cnt);
+                }
+                tw.f64("single_interior_mean", mean);
+            }
         }
         if (!overlay.empty()) {
             const Stack& os = ov_st.st;

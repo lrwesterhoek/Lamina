@@ -43,7 +43,8 @@ namespace json = boost::json;
 
 const char* kUsage =
     "usage: lamina explore outputs [--root DIR] [--dir DIR]... | lamina explore fields | lamina explore view\n"
-    "       lamina explore slice|flow|zoom|server|hires|volume [--root DIR] [--dir DIR]... < requests.json | lamina explore voids|tess|view3d|nested < requests.json\n\n"
+    "       lamina explore slice|flow|zoom|server|hires|volume [--root DIR] [--dir DIR]... < requests.json | lamina explore voids|tess|view3d|nested < requests.json\n"
+    "       lamina explore keep-tessellation OUTPUT_ROOT [--root DIR]\n\n"
     "'tess': per request {op (cost | sets | state | globals | occupancy | touches), cache, snapshot, lagrangian,\n"
     "periodic, phase_space, ram, path, bits, region, window} the tessellation cache read without the binary.\n"
     "'outputs': every run with grids under the data root's TNG layout (DIR/SIM/snapdir_NNN/ or DIR/GROUP/SIM/\n"
@@ -58,7 +59,8 @@ const char* kUsage =
     "the drawn ellipsoids, samples, each slice's outlines (pixels and Mpc), extrema, picks and the inspector's texts.\n"
     "'flow': per request {op (compute | series | grid | steps | seeds | mass_seeds), output, mode (stream | path |\n"
     "streak | particles), other (the other end's run), axis, rest, position, lo, hi (the window, Mpc), count, weighting\n"
-    "(mass | volume), seeding (mass | area), half_width (particles: the slab's half width, Mpc), particle_chunk} the\n"
+    "(mass | volume), seeding (mass | area), half_width (particles: the slab's half width, Mpc), resolution (the flow\n"
+    "grid's cells a side at most, default 256), particle_chunk, hold_bytes (path lines: all snapshots held up to this)} the\n"
     "flow lines over the slice (particles: the paths of the slab's dark matter particles, matched by ID): lines, arrowheads, per-point flow across the\n"
     "slice and speed (or offset from it), opacity bands; or the pieces they are made of. 'server': per request {op (plan\n"
     "| points | zoom | failure | progress), output, repo, snapshot, ics, cache_dir, partition, points, axis, index,\n"
@@ -69,7 +71,9 @@ const char* kUsage =
     "float64 values)} the Hi-res slice menu's planes and stacks, a plane's values, geometry and title, a stack's places.\n"
     "'nested': per request {op (order | square | region | sample | regions | gap | links | label), rows, cols, rect,\n"
     "parent, rel, shape, plane, n0, n1, region, res, rels, zoom, merged, T, gap, regions, shown, numbered} the figure\n"
-    "grid's nested zoom geometry.";
+    "grid's nested zoom geometry. 'keep-tessellation': the tessellation Explore's zoom and point values load for a\n"
+    "run's output, built with its compact copies where Explore looks for it (lamina run's KEEP_TESSELLATION); not when\n"
+    "it is there already, or when it would leave less than 15% of its disk free.";
 
 // ---- 'nested': the figure grid's nested zoom geometry (explore_nested.h)
 ex::Square square_of(const json::value& v) {
@@ -264,6 +268,11 @@ json::value view_one(const json::object& r) {
         const auto rows = int64_t(get("rows", 0)), cols = int64_t(get("cols", 0));
         ex::Plane p = ex::make_plane(rows, cols);
         p.v = nums_in(r.if_contains("values"));
+        if (flag("fft")) {                   // (a colour range's planes: smooth_periodic_fft; null when it declines)
+            std::vector<double> out(p.v.size());
+            if (!ex::smooth_periodic_fft(p.v.data(), rows, cols, get("sigma", 0), out.data())) return nullptr;
+            return nums_out(out);
+        }
         ex::smooth(p, get("sigma", 0), text("edges", "wrap") == "wrap");
         return nums_out(p.v);
     }
@@ -405,6 +414,7 @@ json::value flow_one(const std::vector<std::pair<std::string, std::shared_ptr<ex
     st.cache_dir = text("cache_dir", "");
     st.mass_weighted = text("weighting", "mass") != "volume";
     st.particle_chunk = int64_t(num("particle_chunk", 4e6));
+    st.hold_bytes = int64_t(num("hold_bytes", 0));
     const std::string op = text("op", "compute");
     auto pt = [&](const char* k) {
         const auto v = nums_in(r.if_contains(k));
@@ -449,6 +459,7 @@ json::value flow_one(const std::vector<std::pair<std::string, std::shared_ptr<ex
         q.count = int(num("count", 12));
         q.seeding = text("seeding", "mass");
         q.half_width = num("half_width", 0);
+        q.resolution = int64_t(num("resolution", 0));
         if (op == "mass_seeds") {
             const auto g = fl::flow_grid(o);
             const auto sd = fl::mass_seed_points(*g, q.axis, q.position, q.rest, q.lo, q.hi, q.count,
@@ -519,7 +530,8 @@ json::value tess_one(const json::object& r) {
     }
     if (op == "sets") {
         json::object out;
-        for (const auto& [split, parts] : cached_partition_sets(text("cache"), text("snapshot"), text("lagrangian"), periodic)) {
+        const int real = r.if_contains("real") ? int(num_in(r.at("real"))) : 0;
+        for (const auto& [split, parts] : cached_partition_sets(text("cache"), text("snapshot"), text("lagrangian"), periodic, real)) {
             std::string key;
             for (int v : split) key += (key.empty() ? "" : ",") + std::to_string(v);
             json::array ps_;
@@ -841,7 +853,7 @@ json::value slice_one(const std::vector<std::pair<std::string, std::shared_ptr<e
         }
         if (r.contains("lost_check")) {   // a grid file cut short under its mapping: zeros and an error, no crash
             const std::string path = text("lost_check", "");
-            const std::string tmp = std::filesystem::temp_directory_path().string();
+            const std::string tmp = std::filesystem::temp_directory_path().generic_string();
             if (path.rfind(tmp, 0) != 0) return json::object{{"error", "only a file under " + tmp}};
             const int64_t nb = int64_t(std::filesystem::file_size(path));
             const auto c = ex::read_cube(path, nb);
@@ -1137,6 +1149,90 @@ json::value hires_one(const std::vector<std::pair<std::string, std::shared_ptr<e
     return json::object{{"error", "unknown op '" + op + "'"}};
 }
 
+// ---- 'keep-tessellation': a run's tessellation built ahead for Explore (Luuk's choice, 16 Dec: every snapshot, on by
+// default, with a disk guard). The plan is the one the app's tessellation server makes for the output (its cache
+// folder, split and compact copies), so the app's server finds it there and starts without building. Never fails the
+// run: a reason it is not kept is printed instead.
+constexpr double kKeepFreeFraction = 0.15;
+int keep_tessellation_tool(int argc, char** argv) {
+    auto gb = [](double bytes) {
+        char t[32];
+        std::snprintf(t, sizeof t, "%.1f", bytes / 1e9);
+        return std::string(t);
+    };
+    std::string root, data_root;
+    for (int i = 2; i < argc; i++) {
+        const std::string a = argv[i];
+        if (a == "--root" && i + 1 < argc) data_root = argv[++i];
+        else if (root.empty()) root = a;
+    }
+    if (root.empty()) {
+        std::cerr << "usage: lamina explore keep-tessellation OUTPUT_ROOT [--root DIR]" << std::endl;
+        return 2;
+    }
+    std::shared_ptr<const ex::OutputSet> o;
+    const std::string want = canonical_path(root);
+    for (const auto& [t, p] : ex::find_outputs(data_root, {std::filesystem::path(root).parent_path().generic_string()}))
+        if (canonical_path(p->root) == want) o = p;
+    if (!o) o = ex::opened_output(root);
+    if (!o) {
+        std::cout << "  Tessellation not kept: no grids found at " << root << std::endl;
+        return 0;
+    }
+    ex::ServerInputs in;
+    const char* repo = std::getenv("LAMINA_REPO");
+    in.repo = repo && *repo ? std::string(repo) : std::filesystem::path(self_exe_path()).parent_path().generic_string();
+    in.ic_roots = ex::ic_search_roots(data_root);
+    const char* flat = std::getenv("LAMINA_FLAT_MESH");
+    in.flat_mesh = !(flat && std::string(flat) == "0");
+    const ex::ServerPlan plan = ex::server_plan(*o, in);
+    if (!plan.ok()) {
+        std::cout << "  Tessellation not kept: "
+                  << (plan.problem.empty() ? std::string("no snapshot known for this output") : plan.problem)
+                  << std::endl;
+        return 0;
+    }
+    const TessState st = ex::tess_state(plan);
+    if (st.ready) {
+        std::cout << "  Tessellation: kept already in " << plan.cache_dir << " (" << gb(double(st.bytes))
+                  << " GB)" << std::endl;
+        return 0;
+    }
+    // the disk guard: what the cache will hold (the tessellation, and its compact copies half as much again) must
+    // leave kKeepFreeFraction of the disk free
+    const auto cost = server_cost(plan.kw->snapshot, plan.kw->phase_space, machine_ram_bytes());
+    const double need = std::max(0.0, (cost ? cost->cache_gb * 1e9 * (plan.opts.flat_mesh ? 1.5 : 1.0) : 0.0) -
+                                          double(st.bytes));
+    std::filesystem::path probe = plan.cache_dir;
+    std::error_code ec;
+    while (!probe.empty() && !std::filesystem::exists(probe, ec)) probe = probe.parent_path();
+    const auto sp = std::filesystem::space(probe.empty() ? std::filesystem::path(".") : probe, ec);
+    double keep_free = kKeepFreeFraction;
+    if (const char* e = std::getenv("LAMINA_KEEP_TESS_FREE"); e && *e) keep_free = std::atof(e);   // (tests)
+    if (!ec && sp.capacity > 0 && double(sp.available) - need < keep_free * double(sp.capacity)) {
+        std::cout << "  Tessellation not kept: about " << gb(need) << " GB in " << plan.cache_dir
+                  << " would leave less than " << int(keep_free * 100 + 0.5) << "% of its disk free ("
+                  << gb(double(sp.available)) << " of " << gb(double(sp.capacity))
+                  << " GB free); Explore builds it on its first zoom instead" << std::endl;
+        return 0;
+    }
+    std::cout << "  Tessellation: building it for Explore's zoom in " << plan.cache_dir << " (about "
+              << gb(need) << " GB; KEEP_TESSELLATION=0 leaves this out)" << std::endl;
+    try {
+        std::filesystem::create_directories(plan.cache_dir);
+        QueryServer s(plan.options());
+        std::cout << "  " << ex::loaded_text(s, plan.opts.flat_mesh) << std::endl;
+        s.close();
+    } catch (const std::exception& e) {
+        std::cout << "  Tessellation not kept: " << e.what() << std::endl;
+        return 0;
+    }
+    const TessState after = ex::tess_state(plan);
+    std::cout << "  Tessellation kept: " << gb(double(after.bytes)) << " GB in " << plan.cache_dir
+              << std::endl;
+    return 0;
+}
+
 int run_explore(int argc, char** argv) {
     if (argc < 2) {
         std::cerr << kUsage << std::endl;
@@ -1193,6 +1289,7 @@ int run_explore(int argc, char** argv) {
         return 0;
     }
     if (what == "view3d") return view3d_tool();
+    if (what == "keep-tessellation") return keep_tessellation_tool(argc, argv);
     if (what == "nested") {
         const std::string text{std::istreambuf_iterator<char>(std::cin), std::istreambuf_iterator<char>()};
         const json::value req = parse_json(text);

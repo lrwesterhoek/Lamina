@@ -60,7 +60,7 @@ def form_row(form: QFormLayout, label: str) -> int:
 
 
 def field_label(name: str, label: str) -> str:
-    """A field's name in the run tabs: the Explore tab's (grids.FIELD_LABELS: 'density ρ/ρ̄', 'T-web class'),
+    """A field's name in the run tabs: the Explore tab's (grids.FIELD_LABELS: 'density ρ/ρ̄', 'stream count'),
     else runspec's."""
     return G.FIELD_LABELS.get(name[:-2] if name.endswith("_a") else name, label)
 
@@ -538,24 +538,6 @@ class TabsMixin:
         g = QGroupBox(title)
         grid, checks = field_grid([(name, field_label(name, label)) for name, label in rs.PS_FIELDS], 3, self._changed)
         g.setLayout(grid)
-        row = QHBoxLayout()                 # the T-web / V-web eigenvalue threshold: only with a web class ticked
-        lam = QDoubleSpinBox(minimum=0.0, maximum=10.0, decimals=2, singleStep=0.05, value=rs.LAMBDA_TH_DEFAULT)
-        tip(lam, "λ_th of the T-web / V-web classes: an eigenvalue above it counts as collapsing.\n"
-                 "0.3 is the default of the scripts and of the programs themselves.",
-            "A void has no eigenvalue above λ_th, a wall one, a filament two, a node three.")
-        lam.valueChanged.connect(self._changed)
-        row.addWidget(QLabel("T-web / V-web threshold λ_th"))
-        row.addWidget(lam)
-        row.addStretch(1)
-        grid.addLayout(row, (len(rs.PS_FIELDS) + 2) // 3, 0, 1, 3)
-        g.lambda_spin = lam
-
-        def web_on(_on=False):
-            lam.setEnabled(any(checks[w].isChecked() and checks[w].isEnabled() for w in rs.WEB_FIELDS))
-        for w in rs.WEB_FIELDS:
-            checks[w].toggled.connect(web_on)
-        g.sync_lambda = web_on
-        web_on()
         return g, checks
 
     def _more_group(self, tab: str, *rows) -> Collapsible:
@@ -641,8 +623,7 @@ class TabsMixin:
             self.o_dim.addItem(rs.DIM_TEXT[d], d)
         tip(self.o_dim, "3D, or 2D for a snapshot in a plane (its coordinates have two columns).\n"
                         "Set from the file when you choose one (HDF5 and text files say which).",
-            "The 2D programs DTFE-2d and PS-DTFE-2d run a 2D snapshot, on the CPU, with every field (the 2D T-web "
-            "classes: 0 void, 1 filament, 2 node).")
+            "The 2D programs DTFE-2d and PS-DTFE-2d run a 2D snapshot, on the CPU, with every field.")
         self.o_dim.currentIndexChanged.connect(self._changed)
         f.addRow("Dimensions", self.o_dim)
         # the precision picks the program, as the dimensions do: a row only when the double-precision pair is built

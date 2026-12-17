@@ -1,14 +1,15 @@
 """Field maps from POINT EVALUATION of the tessellation ('--sample-points'): the field evaluated at each pixel
 centre, a zero-width cross-section limited only by the tessellation, not the mass-conserving grid deposit of
-plot_PS_DTFE.py. An interpolant, so not for mass-weighted statistics. Shared by plot_PS_DTFE and plot_pointeval."""
+plot_PS_DTFE.py. An interpolant, so not for mass-weighted statistics. Shared by plot_PS_DTFE and plot_pointeval. The
+maps (the plane's fields, sub-samples averaged, the derived fields, the smoothed copies) are 'lamina pointmaps''s;
+this module draws them."""
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.colors as colors
-
-from .io import PointPlane
 
 #: Styling matches the grid slice maps of plot/plot_PS_DTFE.py and plot/plot_DTFE.py (colormaps, colorbar
 #: geometry, fonts), so a point-evaluated map and a grid map are interchangeable. Colormaps: density and shear
@@ -107,47 +108,54 @@ def norm_and_cmap(kind, cmap_name, data, fixed_range=False, lift=0.0):
     return cmap, colors.Normalize(vmin=0.0, vmax=vmax)
 
 
-def find_point_plane(fs, project="plane", plane=None):
-    """PointPlane for this snapshot's '.pts_*' files, or None when there are none. plane: an explicit sidecar path
-    pins the geometry (REQUIRED when several planes share a pixel count); else it is auto-discovered by geometry.
-    The redshift comes from the FieldSet, NOT the sidecar (it records whichever snapshot defined the geometry)."""
-    prefix = fs.snapdir / fs.prefix.rstrip(".")
-    if not Path(f"{prefix}.pts_den").is_file():
-        return None
-    if plane is not None:
-        return PointPlane(prefix, plane, redshift=fs.meta.redshift, project=project)
-    sidecars = sorted(fs.snapdir.parent.glob("pointeval_plane_*.json")) \
-        + sorted(fs.snapdir.parent.glob("hires_plane_*.json"))   # legacy name, still on disk
-    for side in sidecars:
-        try:
-            return PointPlane(prefix, side, redshift=fs.meta.redshift, project=project)
-        except ValueError:
-            continue        # a different plane geometry (other NU/AXIS run): try the next
-    print(f"  point eval: {prefix}.pts_den exists but no matching *_plane_*.json in "
-          f"{fs.snapdir.parent} -- skipping the point-evaluated maps")
-    return None
+@dataclass
+class Output:
+    """An output whose '<snapdir>/<prefix>.pts_*' plane is drawn (a FieldSet serves as well)."""
+    snapdir: Path
+    method: str = "ps"
+    prefix: str = "ps_output."
+
+
+def _maps(root, *args):
+    """'lamina pointmaps plane <root> ...' read back."""
+    import tempfile
+    from . import lamina
+    with tempfile.TemporaryDirectory(prefix="pointmaps_") as work:
+        out = Path(work) / "maps.h5"
+        lamina.run("pointmaps", "plane", root, "-o", out, *args, say=None)
+        return lamina.read_table(out)
 
 
 def render_fields(fs, out_dir, fields=None, label=None, force=True, quiet=False,
                   fixed_range=False, project="plane", smooth=0.0, plane=None,
                   smooth_derivatives=DERIVATIVE_SMOOTH):
-    """Render one figure per available point-evaluated field into out_dir, styled like the grid slice maps. fields
-    restricts the names; force=False skips a PNG newer than its '.pts_*' source; fixed_range: the grid maps' density
-    range; project 'plane' or 'slab'; smooth: Gaussian sigma in OUTPUT PIXELS. Returns (written_paths, n_up_to_date)."""
-    pp = find_point_plane(fs, project=project, plane=plane)
-    if pp is None:
+    """Render one figure per available point-evaluated field into out_dir, styled like the grid slice maps. fs: the
+    output (snapdir, method, prefix: an Output or a FieldSet); fields restricts the names; force=False skips a PNG newer
+    than its '.pts_*' source; fixed_range: the grid maps' density range; project 'plane' or 'slab'; smooth: Gaussian
+    sigma in OUTPUT PIXELS; plane: the sidecar, else the one whose geometry fits. Returns (written_paths, n_up_to_date),
+    n_up_to_date -1 when there is no plane to draw."""
+    root = Path(fs.snapdir) / str(fs.prefix).rstrip(".")
+    if not Path(f"{root}.pts_den").is_file():
+        return [], -1
+    geo = ["--project", project] + (["--plane", plane] if plane is not None else [])
+    try:
+        info = _maps(root, *geo, "--info")
+    except RuntimeError as e:
+        print(f"  point eval: {str(e).replace('lamina pointmaps: ', '')} -- skipping the point-evaluated maps")
         return [], -1
     label = label or ("PS-DTFE" if fs.method == "ps" else "DTFE")
     out_dir = Path(out_dir)
-    side, z = pp.side, fs.meta.redshift
+    z, nu, nv = float(info["@redshift"]), int(info["@nu"]), int(info["@nv"])
+    extent = [float(x) for x in info["extent"]]
     if not quiet:
-        print(f"  point eval: {pp!r}")
+        k = int(info["@supersample"])
+        print(f"  point eval: {Path(info['@prefix']).name} {nu}x{nv}x{info['@planes']}"
+              + (f", {k}x{k} sub-samples" if k > 1 else "") + f", axis={info['@axis']}, project={project}, z={z:.2f}, "
+              f"fields: {', '.join(info['@available'])}")
 
-    plane_name = PLANE_NAME.get(str(side.get("axis", "z")).lower(), "xy_plane")
+    plane_name = PLANE_NAME.get(str(info["@axis"]).lower(), "xy_plane")
     out_dir = out_dir / plane_name
     out_dir.mkdir(parents=True, exist_ok=True)
-
-    from scipy.ndimage import gaussian_filter
 
     def _render(name, data, save_path, sigma):
         title, cmap_name, kind, cb_label = STYLES[name]
@@ -155,7 +163,7 @@ def render_fields(fs, out_dir, fields=None, label=None, force=True, quiet=False,
         lift = 0.0 if (name in NULL_AT_BOTTOM or kind == "signed") else CMAP_LIFT
         cmap, norm = norm_and_cmap(kind, cmap_name, data, fixed_range=fixed_range, lift=lift)
         fig, ax = plt.subplots(figsize=FIGSIZE)
-        im = ax.imshow(data, origin="lower", extent=pp.extent, cmap=cmap, norm=norm,
+        im = ax.imshow(data, origin="lower", extent=extent, cmap=cmap, norm=norm,
                        interpolation="nearest")
         full = f"{label} {title}"
         if z is not None:
@@ -163,8 +171,8 @@ def render_fields(fs, out_dir, fields=None, label=None, force=True, quiet=False,
         elif sigma > 0:
             full += f" (smoothed {sigma:g}px)"
         ax.set_title(full, fontsize=TITLE_FONTSIZE)
-        ax.set_xlabel(f"{side['u_axis'].upper()} [{AXIS_UNITS}]", fontsize=LABEL_FONTSIZE)
-        ax.set_ylabel(f"{side['v_axis'].upper()} [{AXIS_UNITS}]", fontsize=LABEL_FONTSIZE)
+        ax.set_xlabel(f"{info['@u_axis'].upper()} [{AXIS_UNITS}]", fontsize=LABEL_FONTSIZE)
+        ax.set_ylabel(f"{info['@v_axis'].upper()} [{AXIS_UNITS}]", fontsize=LABEL_FONTSIZE)
         cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
         cbar.set_label(cb_label, fontsize=LABEL_FONTSIZE)
         ax.set_aspect("equal")
@@ -172,17 +180,18 @@ def render_fields(fs, out_dir, fields=None, label=None, force=True, quiet=False,
         # native resolution: dpi so the DATA AREA gets >= one output pixel per sample pixel
         # (the axes is only part of the 8-inch figure, hence measuring it after layout)
         ax_w_in = ax.get_position().width * fig.get_size_inches()[0]
-        dpi = max(MIN_DPI, int(np.ceil(pp.nu / max(ax_w_in, 1e-6))))
+        dpi = max(MIN_DPI, int(np.ceil(nu / max(ax_w_in, 1e-6))))
         from .figures import save_figure        # here: figures imports config, which 'import dtfelib' must not
         save_figure(fig, save_path, dpi=dpi, bbox_inches="tight")
         plt.close(fig)
 
     written, up_to_date = [], 0
-    names = [n for n in STYLES if n in pp.available()]
+    names = [n for n in STYLES if n in info["@available"]]
     if fields:
         names = [n for n in names if n in set(fields)]
+    plan = []                                   # (name, path, sigma, the table key)
     for name in names:
-        src = Path(f"{pp.prefix}{PointPlane._PTS_FIELDS.get(name, ('.pts_den',))[0]}")
+        src = Path(info[f"@src_{name}"])
         base = f"{fs.method}_{name}_pointeval_{plane_name}_z{z:.2f}"
         # a non-default rendering gets its own name: under the plane render's, --project
         # slab / --smooth-px / --fixed-range would overwrite it -- or be skipped as 'up to date' against it
@@ -191,12 +200,10 @@ def render_fields(fs, out_dir, fields=None, label=None, force=True, quiet=False,
         # the raw (primary) output, plus -- for the faceted gradient fields -- a smoothed
         # companion. A user-supplied global --smooth-px applies to the primary and suppresses
         # the auto companion (they asked for one specific smoothing).
-        variants = [(out_dir / f"{base}.png", smooth)]
+        variants = [(out_dir / f"{base}.png", smooth, name)]
         if name in DERIVATIVE_FIELDS and smooth_derivatives > 0 and smooth == 0:
-            variants.append((out_dir / f"{base}_smooth{smooth_derivatives:g}.png",
-                             smooth_derivatives))
-        todo = []
-        for path, sigma in variants:
+            variants.append((out_dir / f"{base}_smooth{smooth_derivatives:g}.png", smooth_derivatives, f"{name}_smooth"))
+        for path, sigma, key in variants:
             fresh = (not force and path.is_file() and src.is_file()
                      and path.stat().st_mtime > src.stat().st_mtime)
             if fresh:
@@ -204,16 +211,16 @@ def render_fields(fs, out_dir, fields=None, label=None, force=True, quiet=False,
                 if not quiet:
                     print(f"    skip {path.name} (up to date)")
             else:
-                todo.append((path, sigma))
-        if not todo:
-            continue
-        data = pp.field(name)                       # read + derive once, reuse for both
-        for path, sigma in todo:
-            d = gaussian_filter(data, sigma=sigma, mode="wrap") if sigma > 0 else data
-            _render(name, d, path, sigma)
-            written.append(path)
-            if not quiet:
-                print(f"    wrote {path}  ({pp.nu} x {pp.nv} samples)")
+                plan.append((name, path, sigma, key))
     if not names:
         return [], -1                       # plane exists but holds no renderable field
+    if plan:
+        need = sorted({n for n, *_ in plan}, key=names.index)
+        t = _maps(root, *geo, "--fields", *need, "--smooth", repr(float(smooth)),
+                  "--derivative-smooth", repr(float(smooth_derivatives) if smooth == 0 else 0.0))
+        for name, path, sigma, key in plan:
+            _render(name, np.asarray(t[key]), path, sigma)
+            written.append(path)
+            if not quiet:
+                print(f"    wrote {path}  ({nu} x {nv} samples)")
     return written, up_to_date

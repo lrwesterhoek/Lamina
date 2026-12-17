@@ -54,7 +54,7 @@ if __name__ == "__main__":
 from dtfelib import config                                                       # noqa: E402
 from dtfelib.cli import SMOOTH_MPC_ENV, new_parser, add_out_arg, add_list_arg  # noqa: E402
 
-# Core figure set only: the tracking scripts (plot_PS_DTFE, plot_cosmic_web,
+# Core figure set only: the tracking scripts (plot_PS_DTFE,
 # plot_halo_tracking, plot_void_tracking, plot_void_population)
 # need PS-DTFE grids and/or merger-tree data and are run separately.
 PLOT_SCRIPTS = [
@@ -154,14 +154,15 @@ def check_data():
 
 def compute(snaps):
     import numpy as np
-    from dtfelib import pipeline, lamina
+    from dtfelib import settings, lamina
     from dtfelib import figures as style
+    from dtfelib.cli import snapdir_path
 
     # ids as config spells them ('99' -> '099'); an id config does not know is reported, not skipped quietly.
     # No ids: the ladder's snapshots ON DISK, the absent ones said (an id given and absent still fails)
     absent = []
     if snaps:
-        snaps = [pipeline.canonical_snapshot_id(s) for s in snaps]
+        snaps = [settings.canonical_snapshot_id(s) for s in snaps]
     else:
         snaps, absent = snapshots_on_disk()
     print(f"Phase 1 compute: {len(snaps)} snapshot(s)"
@@ -169,7 +170,7 @@ def compute(snaps):
     print(f"  sigma = {config.SMOOTHING_SIGMA_CELLS} cells "
           f"({config.SMOOTHING_SIGMA_MPC:.2f} Mpc), footprint = "
           f"{config.FOOTPRINT_SIZE}, criterion = {config.VOID_EIGENVALUE_CRITERION}")
-    print(f"  cache: {pipeline.cache_dir()}\n")
+    print(f"  cache: {settings.cache_dir()}\n")
 
     per_snap = {}                       # this run's amplitudes; the series' limits come from the store
     t_total = time.time()
@@ -183,16 +184,16 @@ def compute(snaps):
             continue
         print(f"snapshot {snap} (z={z:.2f})")
         t0 = time.time()
-        p = pipeline.products(snap, z)
-        try:
-            p.data_dir                  # builds the FieldSet: raises for a missing snapdir, no grids, no snapshot file,
-        except Exception as e:          # an unreadable one (h5py: OSError)
-            print(f"    data missing or unreadable, skipped: {e}")
+        d = snapdir_path(config.SIMULATION, snap)
+        if not d.is_dir() or not lamina.has_grids(config.SIMULATION, snap):
+            why = "snapshot directory not found" if not d.is_dir() else "no density grid (ps_output.* or output.*)"
+            print(f"    data missing, skipped: {why}: {d}")
             failed.append(snap)
             continue
         try:
-            # what the core scripts read: lamina's field table and, through --tidal, its void catalogue
-            fl = lamina.fields_of(p, tidal=True, say=lambda s: print(f"  {s}"))
+            # what the core scripts read: lamina's field table and, through --tidal, its void catalogue (lamina reads
+            # the grids and the snapshot header: an unreadable one fails here, with its reason)
+            fl = lamina.fields_at(config.SIMULATION, snap, tidal=True, say=lambda s: print(f"  {s}"))
 
             def planes(name):           # the three middle slices, float32 as the field (the table holds them exactly)
                 return [np.asarray(fl[name.format(d=d)], dtype=np.float32) for d in (0, 1, 2)]
@@ -204,13 +205,11 @@ def compute(snaps):
         except Exception as e:
             print(f"    FAILED: {e}")
             failed.append(snap)
-        finally:
-            p.release()
         print(f"    done in {(time.time() - t0) / 60:.1f} min")
 
     # the global limits = the maximum over EVERY snapshot computed so far (the per-snapshot store), not
     # over this run's, so a subset run cannot overwrite the series' limits with its own
-    limits, covered, missing = pipeline.record_limits(per_snap, sim=config.SIMULATION)
+    limits, covered, missing = settings.record_limits(per_snap, sim=config.SIMULATION)
     if limits is not None:
         print(f"\nGlobal cross-epoch limits written for {config.SIMULATION}: {limits}")
         print(f"  from {len(covered)} of {len(covered) + len(missing)} canonical snapshots"
@@ -233,16 +232,17 @@ def export(snaps, out_dir=None, formats=("csv", "hdf5")):
     """One CSV and one HDF5 per snapshot of lamina's void catalogue ('lamina export': built when it is not there yet,
     as the figures take it), with units and the settings it was built with, under figures/void_catalog/<sim>/ (or
     --out). Exit 1 on an unknown id, a failed snapshot or nothing exported (the honest-exit rule)."""
-    from dtfelib import pipeline, lamina
+    from dtfelib import settings, lamina
+    from dtfelib.cli import snapdir_path
     absent = []
     if snaps:
-        snaps = [pipeline.canonical_snapshot_id(s) for s in snaps]
+        snaps = [settings.canonical_snapshot_id(s) for s in snaps]
     else:
         snaps, absent = snapshots_on_disk()         # as compute: the ladder's snapshots on disk
     if absent:
         print(f"Not on disk, left out: {', '.join(absent)}")
     out = Path(out_dir).expanduser() if out_dir else \
-        Path(config.figures_path("void_catalog")) / config.SIMULATION / pipeline.smoothing_tag()   # LAMINA_SMOOTH_MPC: own folder
+        Path(config.figures_path("void_catalog")) / config.SIMULATION / settings.smoothing_tag()   # LAMINA_SMOOTH_MPC: own folder
     print(f"Export: void catalogues of {len(snaps)} snapshot(s) of {config.SIMULATION} -> {out}")
     print(f"  sigma = {config.SMOOTHING_SIGMA_CELLS} cells, footprint = {config.FOOTPRINT_SIZE}; lamina's catalogue rules")
     failed, unknown, written = [], [], []
@@ -253,23 +253,22 @@ def export(snaps, out_dir=None, formats=("csv", "hdf5")):
             print(f"  !! unknown snapshot {snap} (not in config.SNAPSHOT_TO_REDSHIFT), skipped")
             unknown.append(snap)
             continue
-        p = pipeline.products(snap, z)
         t0 = time.time()
-        try:
-            p.data_dir                      # builds the FieldSet: raises for a missing snapdir, no grids, an unreadable file
-        except Exception as e:
-            print(f"  snapshot {snap}: data missing or unreadable, skipped: {e}")
+        d = snapdir_path(config.SIMULATION, snap)
+        method = grid_estimator(d) if d.is_dir() else None
+        if method is None:
+            why = "snapshot directory not found" if not d.is_dir() else "no field grids (ps_output.* or output.*)"
+            print(f"  snapshot {snap}: data missing, skipped: {why}: {d}")
             failed.append(snap)
             continue
         try:
-            stem = f"voids_{p.sim}_{p.fs.method}_{p.snapshot}_z{z:.2f}"
-            paths, n = lamina.export_of(p, out, formats, stem, say=lambda s: print(f"  {s}"))
+            stem = f"voids_{config.SIMULATION}_{method}_{snap}_z{z:.2f}"
+            paths, n = lamina.export_of(lamina.output_of(config.SIMULATION, snap, method), out, formats, stem,
+                                        say=lambda s: print(f"  {s}"))
         except Exception as e:              # lamina's refusal or failure (RuntimeError), no grid, memory
             print(f"  snapshot {snap}: FAILED: {e}")
             failed.append(snap)
             continue
-        finally:
-            p.release()
         written += paths
         print(f"  snapshot {snap} (z={z:.2f}): {n} voids -> {', '.join(q.name for q in paths)} ({time.time() - t0:.1f} s)")
     print(f"\n{len(written)} file(s) under {out}; total {(time.time() - t_total) / 60:.1f} min")
@@ -385,9 +384,9 @@ def main():
         summarize(results, skipped, "Void figures are in per-simulation folders under "
                                     f"{config.LOCAL_FIGURES_ROOT} (void_population/, void_profiles/, ...).")
         return
-    from dtfelib import pipeline as _pl
+    from dtfelib import settings as _settings
     try:
-        gate = _pl.void_gate()
+        gate = _settings.void_gate()
     except ValueError as e:
         sys.exit(f"refused: {e}")
     if gate != 'ellipsoid' and args.mode in ('plot', 'all'):

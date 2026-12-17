@@ -10,13 +10,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dirent.h>
+#include "posix_compat.h"
 #include <mutex>
 #include <signal.h>
 #include <string>
-#include <sys/stat.h>
 #include <thread>
-#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -208,7 +206,7 @@ inline int outputStageCommit()
     if ( not s.begun ) return 0;
     std::vector< std::pair<std::string,std::string> > unplaced;   // (staged part, final path) whose rename failed
     for ( auto const &pf : s.staged )
-        if ( std::rename( pf.first.c_str(), pf.second.c_str() ) != 0 )
+        if ( lamina_rename( pf.first.c_str(), pf.second.c_str() ) != 0 )
             unplaced.push_back( pf );
     s.staged.clear();
     s.begun = false;

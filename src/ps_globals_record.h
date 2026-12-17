@@ -12,8 +12,7 @@
 #include <sstream>
 #include <string>
 #include <vector>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "posix_compat.h"
 
 #include "canonical_path.h"
 #include "user_options.h"
@@ -124,7 +123,7 @@ inline void write(User_options const &u, Record const &r)
         f << text.str();
         if ( not f ) { f.close(); std::remove( tmp.c_str() ); return; }
     }
-    if ( std::rename( tmp.c_str(), p.c_str() ) != 0 ) std::remove( tmp.c_str() );
+    if ( lamina_rename( tmp.c_str(), p.c_str() ) != 0 ) std::remove( tmp.c_str() );
 }
 
 // True with the values when a record for exactly these inputs exists.

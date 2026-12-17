@@ -7,7 +7,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <sys/types.h>
+#include "../posix_compat.h"
 #include <vector>
 
 namespace lamina {
@@ -74,6 +74,7 @@ private:
 std::string which(const std::string& name);
 std::string self_exe_path();
 // stdout of a short command (stderr dropped); nullopt when it cannot run, fails or takes longer than 'timeout' s.
-std::optional<std::string> run_capture(const std::vector<std::string>& argv, double timeout);
+// any_exit: its stdout whatever its exit status (Python's subprocess.run(...).stdout).
+std::optional<std::string> run_capture(const std::vector<std::string>& argv, double timeout, bool any_exit = false);
 
 }  // namespace lamina

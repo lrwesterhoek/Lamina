@@ -85,7 +85,6 @@ class SpecsMixin:
         self.vg_check.setChecked(s.slice_vel_grad)
         self.scratch_edit.setText(s.scratch_dir)
         self.tess_edit.setText(s.tess_cache)
-        self.fields_box.lambda_spin.setValue(s.lambda_th)
         self.prefix_edit.setText(s.output_prefix)
         self.so_check.setChecked(s.start_over)
         self.run_mode_combo.setCurrentIndex(self.run_mode_combo.findData(self._known_mode(s.run_mode)))
@@ -114,7 +113,6 @@ class SpecsMixin:
         self.p_so.setChecked(p.start_over)
         self.p_scratch.setText(p.scratch_dir)
         self.p_tess.setText(p.tess_cache)
-        self.p_fields_box.lambda_spin.setValue(p.lambda_th)
         self.p_prefix.setText(p.output_prefix)
         self.p_run_mode.setCurrentIndex(self.p_run_mode.findData(self._known_mode(p.run_mode)))
         self.p_force.setChecked(p.force)
@@ -160,7 +158,6 @@ class SpecsMixin:
         self.o_name.setText(c.output_name)
         self.o_scratch.setText(c.scratch_dir)
         self.o_tess.setText(c.tess_cache)
-        self.o_fields_box.lambda_spin.setValue(c.lambda_th)
         self.o_run_mode.setCurrentIndex(self.o_run_mode.findData(self._known_mode(c.run_mode)))
         self._own_last_file = c.input_file
         # Plots
@@ -207,7 +204,6 @@ class SpecsMixin:
         s.slice_vel_grad = self.vg_check.isChecked()
         s.scratch_dir = self.scratch_edit.text().strip()
         s.tess_cache = self.tess_edit.text().strip()
-        s.lambda_th = self.fields_box.lambda_spin.value()
         s.output_prefix = self.prefix_edit.text().strip()
         s.start_over = self.so_check.isChecked()
         s.run_mode = self.run_mode_combo.currentData() or "balanced"
@@ -235,7 +231,6 @@ class SpecsMixin:
         p.start_over = self.p_so.isChecked()
         p.scratch_dir = self.p_scratch.text().strip()
         p.tess_cache = self.p_tess.text().strip()
-        p.lambda_th = self.p_fields_box.lambda_spin.value()
         p.output_prefix = self.p_prefix.text().strip()
         p.run_mode = self.p_run_mode.currentData() or "balanced"
         p.force = self.p_force.isChecked()
@@ -286,7 +281,6 @@ class SpecsMixin:
         c.output_name = self.o_name.text().strip()
         c.scratch_dir = self.o_scratch.text().strip()
         c.tess_cache = self.o_tess.text().strip()
-        c.lambda_th = self.o_fields_box.lambda_spin.value()
         c.run_mode = self.o_run_mode.currentData() or "balanced"
         # Plots
         pl.sets = _checked(self.fig_list)

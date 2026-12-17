@@ -9,13 +9,15 @@ slices, a thick-slab mean of a range of slices, or a movie that flies through ev
     python3 plot/plot_pointeval_stack.py STACK --movie --fields density --every 2   # an mp4 (GIF without ffmpeg)
 
 STACK is the stack folder (<snapdir>/pointeval_stack_<axis><nu>x<slices>, or exact_stack_...). Figures go to
-STACK/figures unless -o.
+STACK/figures unless -o. The maps (slices, cuts, slab means, the fold flag, |v|) are 'lamina pointmaps stack''s.
 """
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 import argparse
+import json
 import shutil
 import sys
+import tempfile
 from pathlib import Path
 
 import matplotlib
@@ -24,8 +26,8 @@ import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
 from dtfelib import pointeval as PE  # noqa: E402
+from dtfelib import lamina  # noqa: E402
 from dtfelib.cli import new_parser  # noqa: E402
-from dtfelib.pointstack import PointStack  # noqa: E402
 
 MOVIE_SAMPLE = 16          # slices the movie's fixed colour range is taken from
 
@@ -39,10 +41,39 @@ def style(name: str):
     return title, cmap, kind, label, lift
 
 
-def prepare(name: str, data: np.ndarray) -> np.ndarray:
-    if name == "caustic":                          # the fold flag: both parity bits
-        return ((data.astype(np.int32) & 3) == 3).astype(np.float32)
-    return data.astype(np.float32)
+class Stack:
+    """A stack's geometry and its maps from 'lamina pointmaps stack' (the caustic mask comes as the fold flag)."""
+
+    def __init__(self, path: Path):
+        self.path = Path(path)
+        info = self.maps("--info")
+        self.side = json.loads(info["@side_json"])
+        self.fields = list(info["@stored"])
+        self.slices, self.nu, self.nv = int(info["@n_slices"]), int(info["@nu"]), int(info["@nv"])
+        self.method, self.describe = info["@method"], info["@describe"]
+        self.coords, self._done = np.asarray(info["coords"]), np.asarray(info["done"]).astype(bool)
+        z = self.side.get("redshift")
+        self.redshift = None if z is None else float(z)
+        self.axes = (self.side["axis"], self.side["u_axis"], self.side["v_axis"])
+        self.extent = [self.side["u0"], self.side["u1"], self.side["v0"], self.side["v1"]]
+
+    def maps(self, *args) -> dict:
+        with tempfile.TemporaryDirectory(prefix="pointmaps_stack_") as work:
+            out = Path(work) / "maps.h5"
+            try:
+                lamina.run("pointmaps", "stack", self.path, "-o", out, *map(str, args), say=None)
+            except RuntimeError as e:
+                sys.exit(str(e).replace("lamina pointmaps: ", ""))
+            return lamina.read_table(out)
+
+    def available(self) -> list:
+        return self.fields
+
+    def done(self) -> np.ndarray:
+        return self._done
+
+    def index_of(self, w: float) -> int:
+        return int(np.argmin(np.abs(self.coords - float(w))))
 
 
 def norm_for(name: str, sample: np.ndarray):
@@ -77,7 +108,7 @@ def draw(data, extent, name, title, xlabel, ylabel, path, cmap=None, norm=None, 
     print(f"  wrote {path}  ({data.shape[1]} x {data.shape[0]} samples)")
 
 
-def zlabel(st: PointStack) -> str:
+def zlabel(st: Stack) -> str:
     z = f"redshift {st.redshift:.2f}" if st.redshift is not None else ""
     return f"{z}, exact cell averages" if st.method == "exact" else z
 
@@ -101,15 +132,16 @@ def main(argv=None) -> int:
     p.add_argument("-o", "--out", type=Path, default=None, help="output folder (default STACK/figures)")
     args = p.parse_args(argv)
 
-    st = PointStack(args.stack)
+    st = Stack(args.stack)
     out = args.out or (st.path / "figures")
-    names = args.fields or [n for n in st.available() if n != "velocity"]
-    bad = [n for n in names if n not in st.available()]
+    avail = st.fields + (["speed"] if "velocity" in st.fields else [])
+    names = args.fields or [n for n in avail if n != "velocity"]
+    bad = [n for n in names if n not in avail]
     if bad:
-        sys.exit(f"not in this stack: {', '.join(bad)} (it holds {', '.join(st.available())})")
+        sys.exit(f"not in this stack: {', '.join(bad)} (it holds {', '.join(avail)})")
     w, u, v = st.axes
     done = st.done()
-    print(st)
+    print(st.describe)
 
     if args.movie:
         return movie(st, names, out, args)
@@ -130,8 +162,9 @@ def main(argv=None) -> int:
             extent, xl, tag = [s["v0"], s["v1"], s["w0"], s["w1"]], f"{v.upper()} [Mpc]", f"{u}{pos:.2f}"
         if not done.all():
             print(f"  note: {int((~done).sum())} of {st.slices} slices are not written yet; they show as the floor colour")
+        t = st.maps("--cut", f"{key}={frac!r}", "--fields", *names)
         for n in names:
-            data = prepare(n, st.cut(n, **{key: frac}))
+            data = np.asarray(t[n])
             draw(data, extent, n, f"PS-DTFE {style(n)[0]} ({tag.replace(u, u + ' = ').replace(v, v + ' = ')}, {zlabel(st)})",
                  xl, f"{w.upper()} [Mpc]", out / f"stack_{n}_cut_{tag}.png")
         return 0
@@ -142,8 +175,9 @@ def main(argv=None) -> int:
             sys.exit(f"--project needs 0 <= K0 < K1 <= {st.slices}")
         c = st.coords
         span = f"{w} {c[k0]:.2f}..{c[k1 - 1]:.2f}"
+        t = st.maps("--mean", k0, k1, "--fields", *names)
         for n in names:
-            data = prepare(n, st.project(n, k0, k1)) if n != "caustic" else prepare(n, st.project(n, k0, k1))
+            data = np.asarray(t[n])
             draw(data, st.extent, n, f"PS-DTFE {style(n)[0]} (mean of slices {k0}..{k1 - 1}, {span}, {zlabel(st)})",
                  f"{u.upper()} [Mpc]", f"{v.upper()} [Mpc]", out / f"stack_{n}_project_{k0}_{k1}.png")
         return 0
@@ -153,14 +187,18 @@ def main(argv=None) -> int:
         sys.exit(f"slice {k} is outside 0..{st.slices - 1}")
     if not done[k]:
         sys.exit(f"slice {k} is not written yet ({int(done.sum())} of {st.slices} are)")
+    t = st.maps("--slice", k, "--fields", *names)
     for n in names:
-        data = prepare(n, st.slice(n, k))
+        data = np.asarray(t[f"{n}_{k}"])
         draw(data, st.extent, n, f"PS-DTFE {style(n)[0]} ({w} = {st.coords[k]:.3f} Mpc, {zlabel(st)})",
              f"{u.upper()} [Mpc]", f"{v.upper()} [Mpc]", out / f"stack_{n}_slice{k:04d}.png")
     return 0
 
 
-def movie(st: PointStack, names, out: Path, args) -> int:
+FRAME_BATCH = 16          # the movie's slices read per lamina call
+
+
+def movie(st: Stack, names, out: Path, args) -> int:
     """A fly-through: one frame per written slice (every --every), each field its own movie, a colour range fixed from a
     sample of the slices so the frames compare."""
     from matplotlib import animation
@@ -174,12 +212,23 @@ def movie(st: PointStack, names, out: Path, args) -> int:
     for n in names:
         sample_ks = ks[:: max(1, len(ks) // MOVIE_SAMPLE)]
         step = max(1, st.nu // 1024)                        # the range from a thinned sample: enough for percentiles
-        sample = np.concatenate([prepare(n, st.slice(n, k))[::step, ::step].ravel() for k in sample_ks])
+        ts = st.maps("--slice", *sample_ks, "--fields", n)
+        sample = np.concatenate([np.asarray(ts[f"{n}_{k}"])[::step, ::step].ravel() for k in sample_ks])
+        cache = {}
+
+        def frame_data(k, n=n):
+            if k not in cache:                              # the next batch of frames, read in one call
+                cache.clear()
+                i = ks.index(k)
+                batch = ks[i:i + FRAME_BATCH]
+                tb = st.maps("--slice", *batch, "--fields", n)
+                cache.update({kk: np.asarray(tb[f"{n}_{kk}"]) for kk in batch})
+            return cache[k]
         cmap, norm = norm_for(n, sample)
         h_px = int(args.movie_px)
         fig = plt.figure(figsize=(h_px / 100 * 1.15, h_px / 100), dpi=100)
         ax = fig.add_axes([0.06, 0.07, 0.78, 0.86])
-        first = prepare(n, st.slice(n, ks[0]))
+        first = frame_data(ks[0])
         im = ax.imshow(first, origin="lower", extent=st.extent, cmap=cmap, norm=norm, interpolation="antialiased")
         ax.set_xlabel(f"{u.upper()} [Mpc]")
         ax.set_ylabel(f"{v.upper()} [Mpc]")
@@ -189,7 +238,7 @@ def movie(st: PointStack, names, out: Path, args) -> int:
 
         def frame(i):
             k = ks[i]
-            im.set_data(prepare(n, st.slice(n, k)))
+            im.set_data(frame_data(k))
             ttl.set_text(f"PS-DTFE {style(n)[0]}  {w} = {st.coords[k]:7.3f} Mpc  ({zlabel(st)})")
             return im, ttl
 

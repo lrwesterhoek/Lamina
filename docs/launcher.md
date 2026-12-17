@@ -11,7 +11,8 @@ scripts/install_gui_app.sh        # Lamina in Applications and on the Desktop (L
 
 On macOS the installed Lamina asks once for Full Disk Access (iCloud Drive and external drives are protected) and runs
 the app inside its own bundle, `~/Library/Application Support/Lamina/Lamina.app`, refreshed from `./lamina-app`
-after each rebuild (`--standalone` copies Qt and every library it loads into it instead, through macdeployqt and `scripts/bundle_fixup.py`, so it runs without Homebrew).
+after each rebuild only (a stamp beside the bundle, `Lamina.app.from`, names the build it holds, so a launch with
+nothing rebuilt copies and signs nothing; `--standalone` copies Qt and every library it loads into it instead, through macdeployqt and `scripts/bundle_fixup.py`, so it runs without Homebrew).
 
 It downloads and merges TNG data, runs either program on a TNG snapshot or on any snapshot file, runs the pipeline
 and the plot scripts, and shows the grids as maps and in 3D with the voids of the analysis catalogue. Its first
@@ -54,15 +55,55 @@ div = fs.load("divergence", mean_field=True)    # div<v> for both estimators
 
 ## Mean-field grids
 
-A phase-space output's mean-field divergence and shear are computed from its velocity grid, in Explore one plane at
-a time (at 1024^3 every plane is a pass over the 12.9 GB velocity grid). `./lamina meanfield` writes
-them once for the whole grid beside the velocity (`<prefix>.a_velDivMean`, `<prefix>.a_velShearMean` and the stamp
-`<prefix>.meanfield.json`); Explore and `FieldSet` then read them as grids, until the velocity grid is written again.
-A 1024^3 output takes about 17 GB of memory while they are written, 26 GB of disk beside it, and for a while 22 GB in
-the temporary folder (`--stage-dir`), where the shear's components wait.
+An exact phase-space run takes the face gradient: it writes the mean flow's gradient, divergence, shear and vorticity
+itself, from the tessellation (all four are in the default `FIELDS`), and the stream average of each stream's own
+derivatives only where the *Stream-average twins* ticks of the Grids and Pipeline tabs ask (`PS_STREAM_TWINS`, none
+by default; with none no stream average is deposited, which is faster; a twin takes its field's size again on disk).
+The *Density-weighted* ticks (`PS_DENSITY_WEIGHTED`, none by default) add the velocity with each stream weighted by its
+density, Σρ_s v_s / Σρ_s (Hahn, Angulo & Abel 2015; the run's own velocity weighs the streams at a point equally), and
+its divergence, shear and vorticity: `.a_velRho` is the cell's momentum over its mass, the derivatives come from the
+momentum and density through the cell faces. The two velocities agree in single-stream cells (up to the density's
+variation inside a cell); in multi-stream regions the density-weighted one carries vorticity where each stream's own
+has none. They are made by the exact deposit on the CPU only (a run on the GPU leaves them out with a note), and asking
+for them runs a snapshot made without them again.
+A phase-space run without the face gradient stores the stream average of each derivative; the mean field (the
+derivatives of the mean velocity) is a pipeline product of its own. After each PS-DTFE run the driver writes it
+(`MEAN_FIELD_GRIDS=1`, the default; docs/tng.md): `./lamina meanfield` writes the divergence, shear, vorticity and
+full gradient, each its own grid in the velocity grid's precision, beside the velocity (`<prefix>.a_velDivMean`,
+`.a_velShearMean`, `.a_velVortMean`, `.a_velGradMean`, then their record in `<prefix>.manifest.json`). Explore, its 3D
+view and the analysis tools read them as grids, until the velocity grid is written again; only an output without
+them is still computed from the velocity, one plane at a time (at 1024^3 every plane is a pass over the 12.9 GB
+velocity grid). For older runs, the Runs tab's *Write mean-field grids* queues the same job, or run it by hand (only
+the fields not written yet are written; for a face-gradient run only those its `FIELDS` left out). A pipeline rerun
+does not recompute a snapshot only because its grids lack the gradient and vorticity (the default `FIELDS` since 17
+Dec): the Runs tab's *Write mean-field grids* (`lamina meanfield`) makes them. A 1024^3 float32 output takes about 17 GB of memory while they are written,
+77 GB of disk beside it (18 cubes), and for a while 39 GB in the temporary folder (`--stage-dir`), where the nine
+velocity derivatives wait.
 
 ```bash
 ./lamina meanfield /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
+```
+
+Optional fields, none written by default, come with them when asked for: the *Extra mean-field fields* ticks of the
+Grids and Pipeline tabs and of *Write mean-field grids* (the pipeline's `MEAN_FIELD_EXTRA`, docs/tng.md), or
+`--extra` by hand (standard DTFE outputs too; `--no-defaults` writes only these). From the velocity: the Q-criterion
+(`.a_velQ`, (|Ω|² − |S|²)/2 of the gradient), the helicity v·(∇×v) (`.a_velHelicity`), both from the run's own
+gradient grid where the output has one of the mean flow (standard DTFE, the face gradient), and the Helmholtz split into
+the curl-free and rotational velocity (`.a_velCurlFree`, `.a_velRot`; they add up to the velocity). From the density
+contrast δ: the potential φ (`.a_phi`, (km/s)², ∇²φ = 3/2 Ω_m H₀² δ / a with the snapshot's cosmology), the tidal
+tensor ∂ᵢ∂ⱼ∇⁻²δ (`.a_tidal`, its trace δ), the acceleration −∇φ (`.a_accel`), the linear-theory velocity
+−aHf∇∇⁻²δ (`.a_velLin`, km/s, to set beside the velocity), the density gradient ∇δ (`.a_denGrad`) and the momentum
+ρ/ρ̄ v (`.a_momentum`). Asked for in a pipeline run, the last two come from the run itself where its exact deposit runs
+on the CPU: the cell averages of ρ/ρ̄ v and of ∇(ρ/ρ̄) over each cell, exactly (the binaries' `momentum_a` and
+`densityGradient_a`; PS-DTFE's density gradient from the streams' density on the cells' faces, so with the face
+gradient), not the product of two cell averages or a spectral derivative; `lamina meanfield` keeps them as the run
+wrote them and makes them from the grids where the run did not (a GPU deposit, or a snapshot that is up to date
+without them: it is not run again for them). Each is one grid (1, 3 or 6 components) in the run's precision, vouched for by the same stamp
+(those from the density only while the density grid is unchanged), and Explore lists each one written. All of them
+add 27 cubes: 116 GB at 1024^3 float32.
+
+```bash
+./lamina meanfield --extra "potential helmholtz tidal" /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
 ```
 
 ## Explore's zoom and the streams at a point
@@ -74,7 +115,13 @@ conditions (*Snapshot…* and *ICs…* when the launcher cannot find them) and t
 there: "Tessellation: ready, 14 GB", built in part, or not built. *Build tessellation* builds a big snapshot's
 tessellation once, as partitions on disk with a flat copy of each that loads in seconds (PS-DTFE's `--flat-mesh`); a
 click on the map (the streams at that point) and point values then load it by themselves, as they do a small
-snapshot's, which is made in memory. *Unload* gives its memory back.
+snapshot's, which is made in memory. *Unload* gives its memory back. A run builds it there already after each snapshot
+(the Grids tab's *Keep each snapshot's tessellation for Explore's zoom*, on by default; `KEEP_TESSELLATION=0`: not),
+unless it would leave less than 15% of that disk free: the run's log then says so and Explore builds it on its first
+zoom. `./lamina explore keep-tessellation <output root>` does the same for an older output.
+A drag on a *Hi-res slice* (a point-evaluated plane or a stack's) zooms the same way, on the grid slice holding
+the plane: the menu goes back to that slice and the region is evaluated at the zoom's cells per side, at least the
+hi-res slice's own (up to 4096).
 
 ## Explore and the coarse copies
 
@@ -85,14 +132,97 @@ component for every cell; `LAMINA_NO_MMAP=1` reads a private copy instead), said
 loading… n%' beside the slice's place; a y- or z-plane asked for meanwhile waits for that load
 rather than reading the file again. Until then Explore shows the plane from a coarse copy of the grid, marked as a
 preview, and the 3D view averages a coarse copy wherever that gives the same cells.
+
+Explore also works ahead while a map is shown, in memory only and never in the way of the map asked for: the output's
+other grids load one at a time while nothing else loads, each only while it fits the room left in the cache (never
+pushing a kept grid out; 'velocity loading ahead… n%'); the planes either side of the one shown are made, those the
+way the slices are moving first (a velocity derivative's in one pass over the velocity grid, eight at a time); and,
+once the view has settled for a second, the whole-cube colour ranges a map may want next are found: every velocity
+derivative's, the first in the same pass as the plane shown, and the field's at the smoothing a step either side. This
+work pauses while a map is being made or waits for its grid to load, so the disk serves that map first. The maps of
+stored grids shown lately are kept too (a sixteenth of the cache, at least 256 MB): going back to a field or a slice
+seen a moment ago reads nothing again, even when its grid has left the cache for another's. The
+maps and colours are the same as without (`LAMINA_NO_PRELOAD=1`, `LAMINA_NO_GRID_AHEAD=1`, `LAMINA_NO_RANGE_AHEAD=1`
+turn each off).
+
+A map in the whole cube's colours whose range is not known yet is drawn at once in colours at hand and again in its
+own a moment later: after a smoothing change in the range at the nearest smoothing already found, a velocity
+derivative not seen before in the plane's own colours (its range is a pass over the velocity grid, several times the
+plane's). The map's title says so meanwhile ('colours: … until … is found'); `LAMINA_NO_PROVISIONAL=1` waits for the
+range instead. Contour lines on a large map are first traced on at most 256 blocks a side (the detail the Python app
+drew), then at the screen's detail; `LAMINA_NO_QUICK_LINES=1` traces only the second. Switching the contours on or
+off keeps the map as it is and only traces or drops its lines (`LAMINA_NO_MAP_AGAIN=1` makes the map afresh).
+The second drawing of a map first shown in colours at hand colours the same plane again rather than reading and
+smoothing it afresh (`LAMINA_NO_RECOLOUR=1` makes it afresh). A smoothed range's 16 planes are smoothed by one 2D
+FFT each when the smoothing is wider than 2.5 cells on a periodic box (the cost no longer grows with the width; the
+range differs from the direct sums' at rounding level; `LAMINA_NO_RANGE_FFT=1` sums directly), and the range's
+percentiles take one pass over the values. A z-plane of a large grid (over 2 GB) not held in memory whose file
+is all in the file cache (a grid read a moment ago) is gathered from a mapping of the file, without waiting for the grid's load
+(`LAMINA_NO_PLANE_GATHER=1` waits); a file not cached is still read in one pass, which a disk serves faster. A grid
+with a fast-read copy (the Grids and Pipeline tabs' *Keep fast-read copies* tick, `BRICK_GRIDS`; `./lamina bricks`
+for an older run) has its z-planes read off the copy instead, a few MB each (`LAMINA_NO_BRICKS=1`: never).
+
+Two seconds after the view settles, with no grid loading, Explore also finds the voids (at the committed smoothing)
+and then the critical points of the field shown while their ticks are off, one search at a time on a lower priority,
+so that ticking them draws at once; `lamina voids` and `lamina critical` keep the results on disk as well. The
+critical points hide the grid's split points unless *grid's split points* is ticked: the grid's triangulation
+often makes several points of one place. A minimum or maximum within a tenth of the smoothing σ (at least 1.5
+cells) of the saddle that closes its persistence pair goes with it; points within a quarter cell of one another are one spot, whose Euler sum (minima
+and 2-saddles +1, 1-saddles and maxima -1) says whether anything is there, and if so one point of that sign is kept,
+the one whose Hessian agrees with its kind first; then two saddles, or an extremum and a saddle, refined to within
+1.5 cells of each other cancel in pairs. An extremum of persistence 0.1 or more (in the persistence cut's units:
+ln(1+δ) for the density, else standard deviations) is always kept.
+`lamina critical` flags the rest (`split`). The
+critical points are found at the map's own smoothing (a 3D Gaussian of the Smoothing length; an unsmoothed map uses
+the voids' σ), or at the voids' σ when *smoothed as* says so. Each smoothing is a search of its own (the whole grid
+read and smoothed: about a minute at 1024³); while one runs the note under the critical points' rows, and the status
+bar, show how far it is and about how long is left, from the `lamina critical: progress F step (s)` lines that
+`lamina critical` writes to stderr; a smoothing searched before draws at once. A search
+ahead starts only when no DTFE run is going and it fits the free memory with 4 GB to spare, never when it would be a
+long one; `LAMINA_NO_OVERLAYS_AHEAD=1` turns it off. On macOS this work ahead (the searches, which the app starts
+with `LAMINA_BACKGROUND=1`, and the app's own colour ranges and slices ahead) runs at the utility QoS class, below
+the map being made and the clicks, still on the performance cores, except the colour range of the map shown, which
+the map waits for; a pass ahead that a map or the shown colour range comes to wait on goes back to the app's own
+class for the rest of it. `LAMINA_NO_BACKGROUND_QOS=1` leaves it all at the app's own class.
+
+The mean-field velocity derivatives (divergence, shear, vorticity, gradient) of an output without its mean-field
+grids need a pass over the whole velocity grid for each plane and colour range. Where Qt's RHI has a GPU (Metal on macOS, Vulkan on Linux, the app
+on a desktop rather than the offscreen platform), those passes may run on it. Once the grid is in memory it is copied
+to the GPU in the background in 128 MB slabs, when it fits the GPU's share (a quarter of the RAM on a GPU that shares
+it, such as Apple's; 60% of a separate card's own memory; `LAMINA_GPU_SUMS_GB` sets it); the CPU makes the passes
+meanwhile. A map's own pass then runs on the GPU when the GPU is idle (a map never waits for it), and is timed
+against the CPU's; the work ahead (slices, colour ranges, several planes a pass) runs there only when the GPU is
+estimated faster for that many planes (on an M1 Max a kept plane takes ~0.3-0.5 s against the CPU's ~1.1 s, but each
+further plane ~0.5 s more, while the CPU's pass of several planes costs about one). Once a single plane is measured
+slower on the GPU, its copy is freed and the CPU makes every pass. Quitting stops the GPU's work within a few slabs. The GPU sums in float32
+with compensated sums, so a plane agrees with the CPU's to about a millionth of its largest value.
+On macOS the GPU makes no sums unless `LAMINA_GPU_SUMS=auto` (the rules above) or `always` asks: on Apple silicon it
+made no view faster (an M1 Max at 1024^3: Metal copies the grid on its first use, so the first map it makes takes
+12-14 s against the CPU's 0.4 s). `LAMINA_GPU_SUMS=always` puts every pass on the GPU (a grid that does not fit is
+then sent slab by slab in each pass), `LAMINA_GPU_SUMS=never` or `LAMINA_NO_GPU_SUMS=1` none; `LAMINA_GPU_TIMES=1` prints each pass's time and
+where it ran; `lamina-app --gpu-check` compares the two.
+Flow lines are drawn as one polyline per piece of line, split across the cores and kept as a picture while the lines
+and the view stay; `LAMINA_PAINT_TIMES=1` prints each overlay's drawing time.
+
 `./lamina coarse` writes the copies: every grid at 512^3 and 256^3 in `<snapdir>/coarse512/` and
 `<snapdir>/coarse256/` (block means, exact for the cell averages a run writes; a bitwise OR for the bitmasks and
-flags; the most common class for the web classes; for the velocity dispersion the mass-weighted dispersion of the
+flags; for the velocity dispersion the mass-weighted dispersion of the
 block, its cells' own dispersion plus the spread of their mean velocities), with a stamp that vouches for them only while the full grids are
 unchanged. `run_ps_dtfe.sh` runs it after each run of 512^3 or more (`COARSE_GRIDS=0`: not); for older outputs:
 
 ```bash
 ./lamina coarse /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
+```
+
+`./lamina bricks` writes fast-read copies of the density and velocity grids (`BRICK_GRIDS=all`: every grid of the
+output) in `<snapdir>/bricks/`: the same bytes regrouped as 32^3 bricks, so an x, y or z plane or a zoom box is a few
+short reads instead of a pass over the file (a z-plane of a 1024^3 grid reads ~128 MB of the copy, where the grid file
+itself takes all of its 4.3 GB). The output's manifest vouches for each copy only while its grid is unchanged. Both
+drivers run it after each run of 512^3 or more (`BRICK_GRIDS=0`: not), unless the copies (~16 GB at 1024^3) would
+leave less than 15% of the disk free; for older outputs (`--all` every grid, `--read` times a read):
+
+```bash
+./lamina bricks /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
 ```
 
 ## Flow lines
@@ -106,7 +236,17 @@ positions move with dx/da = v / (a² H(a)), that rate interpolated linearly in a
 in space (`src/analysis/explore_flow.cc`; on a Zel'dovich flow the path lines follow the exact trajectories from z = 3 to 0 to
 about 6% of the distance moved). The velocity is read block-averaged to at most 256³ cells, from the 256³ coarse copy
 where there is one; a larger grid without one is a pass over its velocity file once, then kept in
-lamina's cache, `$LAMINA_CACHE_DIR/flow` (else `~/Library/Caches/lamina/flow`, `~/.cache/lamina/flow` on Linux). *Save image* draws the lines with the arrows.
+lamina's cache, `$LAMINA_CACHE_DIR/flow` (else `~/Library/Caches/lamina/flow`, `~/.cache/lamina/flow` on Linux). *Save image* draws the lines with the arrows, at half their screen thickness by default (the save options' *Flow line
+width*, 10-200 %), so the field stays visible, at the same share of the map in a full-resolution file as in the figure; *Name the overlays in the title* adds what is drawn over the field
+('· streamlines', '· path lines z = 1.00–0.00 · void outlines').
+
+*Flow resolution* (the row below) reads the velocity finer: 512³, 1024³ and so on up to the grid's own cells. Each
+choice shows a snapshot's size (a 1024³ velocity grid is 12.9 GB; one Explore already holds is copied from memory).
+While every snapshot of a path line fits in a third of the RAM they are all held; past that, path lines and streaklines
+hold only the two snapshots around the time being stepped and read the others as the lines get there (the same lines
+bit for bit; every snapshot's fastest speed, which sets the steps, is read first and kept in `flow/vmax`), so each new
+slice reads them again. Seeds by mass take the quick grid's density. The progress line names the snapshot being read
+and the seconds so far. `LAMINA_FLOW_N` sets the quick level (tests).
 
 *Particle paths* draw the simulation's own dark-matter particles instead of the mean flow: those within half a grid
 cell of the slice (inside the window) at the snapshot shown, up to count² of them picked by a hash of their ID, found
@@ -126,4 +266,4 @@ IDs are read once per draw, in chunks of 4 million.
 | `LAMINA_PY_RAM_GB`, `LAMINA_PY_LOAD_FRAC` | the RAM `FieldSet.load` sees; the share one grid may take before it is memory-mapped | detected, 0.5 |
 | `LAMINA_FATE_CHUNK` | the particles per read of `lamina fate --chunk` in `plot_void_fate.py` and `plot_void_tracking.py --link particles` | 8000000 |
 | `LAMINA_BIN_DIR` | the folder holding the programs, for `Estimator` | the repository root, then `PATH` |
-| `LAMINA_GUI_CUBE_GB` | the memory in GB Explore keeps whole grids in | a quarter of the memory, 1.5 GB to 16 GiB |
+| `LAMINA_GUI_CUBE_GB` | the memory in GB Explore keeps whole grids in | half the memory, at least 1.5 GB |

@@ -32,10 +32,16 @@ HOST="${HOST_APP}/Contents/MacOS/lamina-app"
 if [ "$(uname -s)" = "Darwin" ] && [ -x "${HOST}" ]; then
     # the bundle runs a copy (an executable outside its bundle would be named by its file, not the bundle):
     # refreshed whenever ./lamina-app was rebuilt, unless the bundle carries its own Qt (install_gui_app.sh
-    # --standalone: its copy is linked against that Qt, and a fresh build would load a second one)
-    if [ ! -e "${HOST_APP}/Contents/Resources/standalone" ] && ! cmp -s ./lamina-app "${HOST}"; then
+    # --standalone: its copy is linked against that Qt, and a fresh build would load a second one). The signing
+    # changes the copy, so the build it came from is told by a stamp (size, time, inode of ./lamina-app), not by
+    # comparing the files: a launch with nothing rebuilt copies and signs nothing (the stamp sits beside the bundle:
+    # a file added inside it after the signing would break the signature's seal)
+    STAMP="${HOST_APP%/}.from"
+    FROM="$(stat -f '%z %m %i' ./lamina-app 2>/dev/null || true)"
+    if [ ! -e "${HOST_APP}/Contents/Resources/standalone" ] && [ "$(cat "${STAMP}" 2>/dev/null || true)" != "${FROM}" ]; then
         cp ./lamina-app "${HOST}.new" && mv -f "${HOST}.new" "${HOST}"
         codesign --force --sign - "${HOST_APP}" >/dev/null 2>&1 || true
+        printf '%s\n' "${FROM}" > "${STAMP}" 2>/dev/null || true
     fi
     exec "${HOST}" "$@"
 fi

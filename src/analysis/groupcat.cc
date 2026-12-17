@@ -35,7 +35,7 @@ std::vector<fs::path> chunks(const fs::path& dir, const std::string& head) {
     std::vector<std::pair<int64_t, fs::path>> v;
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(dir, ec)) {
-        const std::string n = e.path().filename().string();
+        const std::string n = e.path().filename().generic_string();
         if (n.size() <= head.size() + 6 || n.rfind(head + ".", 0) != 0 || e.path().extension() != ".hdf5") continue;
         const int64_t k = snap_number(n.substr(head.size() + 1, n.size() - head.size() - 6));
         if (k >= 0) v.emplace_back(k, e.path());
@@ -117,7 +117,7 @@ std::map<int64_t, double> redshift_table(const fs::path& root) {
     std::vector<fs::path> groups, snapdirs;
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(root, ec)) {
-        const std::string n = e.path().filename().string();
+        const std::string n = e.path().filename().generic_string();
         if (n.rfind("groups_", 0) == 0) groups.push_back(e.path());
         if (n.rfind("snapdir_", 0) == 0) snapdirs.push_back(e.path());
     }
@@ -126,7 +126,7 @@ std::map<int64_t, double> redshift_table(const fs::path& root) {
     // a group catalogue's header counts when it has what groupcat.header reads (BoxSize, HubbleParam, Time too)
     auto header_z = [](const fs::path& p, double& z, bool groupcat = false) {
         try {
-            const h5::Id file = h5::open_file(p.string());
+            const h5::Id file = h5::open_file(p.generic_string());
             const h5::Id h = h5::open_group(file, "Header");
             if (groupcat)
                 for (const char* a : {"BoxSize", "HubbleParam", "Time"})
@@ -138,17 +138,17 @@ std::map<int64_t, double> redshift_table(const fs::path& root) {
         }
     };
     for (const fs::path& d : groups) {
-        const int64_t s = snap_number(d.filename().string().substr(7));
+        const int64_t s = snap_number(d.filename().generic_string().substr(7));
         if (s < 0) continue;
         const std::vector<std::string> files = groupcat_files(root, s);
         double z;
         if (!files.empty() && header_z(files[0], z, true)) anchors[s] = z;
     }
     for (const fs::path& d : snapdirs) {
-        const int64_t s = snap_number(d.filename().string().substr(8));
+        const int64_t s = snap_number(d.filename().generic_string().substr(8));
         if (s < 0 || anchors.count(s)) continue;
         std::vector<std::string> names;
-        for (const auto& e : fs::directory_iterator(d, ec)) names.push_back(e.path().filename().string());
+        for (const auto& e : fs::directory_iterator(d, ec)) names.push_back(e.path().filename().generic_string());
         std::sort(names.begin(), names.end());
         const std::string raw = "snap_" + nnn(s) + ".", comb = "combined_" + nnn(s) + ".hdf5";
         std::vector<std::string> pick;
@@ -190,7 +190,7 @@ double box_ckpc_h(const fs::path& root, const fs::path& snapdir, int64_t snap) {
         std::vector<std::string> names;
         std::error_code ec;
         for (const auto& e : fs::directory_iterator(dir, ec)) {
-            const std::string n = e.path().filename().string();
+            const std::string n = e.path().filename().generic_string();
             if (n.size() >= head.size() + tail.size() && n.rfind(head, 0) == 0 &&
                 n.compare(n.size() - tail.size(), tail.size(), tail) == 0)
                 names.push_back(n);
@@ -199,7 +199,7 @@ double box_ckpc_h(const fs::path& root, const fs::path& snapdir, int64_t snap) {
         return names.empty() ? fs::path() : dir / names[0];
     };
     auto attr = [](const fs::path& p, const std::string& name) {
-        const h5::Id file = h5::open_file(p.string());
+        const h5::Id file = h5::open_file(p.generic_string());
         const h5::Id h = h5::open_group(file, "Header");
         return h5::attr_doubles(h, name).at(0);
     };
@@ -218,16 +218,16 @@ std::vector<std::string> groupcat_files(const fs::path& root, int64_t snap) {
     const fs::path d = root / ("groups_" + nnn(snap));
     const fs::path combined = d / ("combined_fof_subhalo_tab_" + nnn(snap) + ".hdf5");
     std::error_code ec;
-    if (fs::exists(combined, ec)) return {combined.string()};
+    if (fs::exists(combined, ec)) return {combined.generic_string()};
     std::vector<std::string> out;
-    for (const fs::path& p : chunks(d, "fof_subhalo_tab_" + nnn(snap))) out.push_back(p.string());
+    for (const fs::path& p : chunks(d, "fof_subhalo_tab_" + nnn(snap))) out.push_back(p.generic_string());
     return out;
 }
 
 GroupcatHeader groupcat_header(const fs::path& root, int64_t snap) {
     const std::vector<std::string> files = groupcat_files(root, snap);
     if (files.empty())
-        throw DataMissing("no fof_subhalo_tab_" + nnn(snap) + ".*.hdf5 in " + (root / ("groups_" + nnn(snap))).string());
+        throw DataMissing("no fof_subhalo_tab_" + nnn(snap) + ".*.hdf5 in " + (root / ("groups_" + nnn(snap))).generic_string());
     const h5::Id f = h5::open_file(files[0]);
     const h5::Id h = h5::open_group(f, "Header");
     GroupcatHeader g;
@@ -243,7 +243,7 @@ std::vector<std::pair<int64_t, int64_t>> subhalo_particle_ranges(const fs::path&
                                                                  const std::vector<int64_t>& sids) {
     const std::vector<std::string> files = groupcat_files(root, snap);
     if (files.empty())
-        throw DataMissing("no fof_subhalo_tab_" + nnn(snap) + ".*.hdf5 in " + (root / ("groups_" + nnn(snap))).string());
+        throw DataMissing("no fof_subhalo_tab_" + nnn(snap) + ".*.hdf5 in " + (root / ("groups_" + nnn(snap))).generic_string());
     CatColumn grnr(files, "Subhalo/SubhaloGrNr", 0), slen(files, "Subhalo/SubhaloLenType", kDM),
         glen(files, "Group/GroupLenType", kDM), first(files, "Group/GroupFirstSub", 0);
     for (size_t k = 0; k < files.size(); k++) {
@@ -296,15 +296,15 @@ std::vector<std::pair<int64_t, int64_t>> subhalo_particle_ranges(const fs::path&
 
 // ------------------------------------------------------------------ the snapshot's particles
 SnapshotParticles::SnapshotParticles(const fs::path& snapdir, int64_t snap) {
-    for (const fs::path& p : chunks(snapdir, "snap_" + nnn(snap))) files_.push_back(p.string());
+    for (const fs::path& p : chunks(snapdir, "snap_" + nnn(snap))) files_.push_back(p.generic_string());
     if (files_.empty()) {
         const fs::path combined = snapdir / ("combined_" + nnn(snap) + ".hdf5");
         std::error_code ec;
         if (!fs::exists(combined, ec))
-            throw DataMissing("no snap_" + nnn(snap) + ".*.hdf5 in " + snapdir.string() +
+            throw DataMissing("no snap_" + nnn(snap) + ".*.hdf5 in " + snapdir.generic_string() +
                               " (download with download_snapshots.sh -c?)");
-        files_.push_back(combined.string());
-        const h5::Id f = open_or_missing(combined.string());
+        files_.push_back(combined.generic_string());
+        const h5::Id f = open_or_missing(combined.generic_string());
         h_rescale_ = h5::attr_doubles(h5::open_group(f, "Header"), "HubbleParam").at(0);
     }
     count_.assign(files_.size(), -1);

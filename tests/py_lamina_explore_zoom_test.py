@@ -167,7 +167,8 @@ def t_dtfe_and_gone():
 
 def t_estimate():
     """The time estimate and question before a long exact zoom (explore_zoom.exact_zoom_estimate, _confirm_exact): a
-    2x2x2 split with nothing cached (every partition built), then after that run (loaded or skipped by occupancy)."""
+    2x2x2 split with nothing cached (every partition built), then after that run (loaded or skipped by occupancy), then
+    with twins of another Eulerian padding beside them (counted once) and alone (loaded, nothing rebuilt)."""
     import explore  # noqa: F401
     import explore_zoom as XZ
     build()
@@ -195,6 +196,40 @@ def t_estimate():
         assert e["text"] == asked[0].replace("while the a large", "while a large"), (e["text"], asked[0])
         seen.append(f"{e['n_build']} built / {e['n_load']} loaded / {e['n_skip']} skipped")
     assert seen[0].startswith("8 built") and not seen[1].startswith("8 built"), seen
+    # twins: each cached partition again as another Eulerian padding's run writes it (another 'padding=' line, another
+    # name; a stack's padding 50 against the zoom's default). Counted once; then with only the twins left the run loads
+    # them (cache_key_lines.h cacheMatchKey) and writes no tessellation of its own
+    def twin_desc(b: bytes) -> bytes:
+        i = b.index(b"\npadding=") + 9
+        j = b.index(b"\n", i)
+        return b[:i] + bytes((c - 48 + 1) % 10 + 48 if 48 <= c <= 57 else c for c in b[i:j]) + b[j:]
+    own = sorted(cache.glob("tess_*.tess"))
+    assert len(own) == 8 and all(b"\nlagPadding=" in f.read_bytes()[:4096] for f in own), own
+    for i, f in enumerate(own):
+        for suffix in ("", ".occ"):
+            src = Path(str(f) + suffix)
+            if src.is_file():
+                n = int.from_bytes(src.read_bytes()[8:12], "little")
+                raw = src.read_bytes()
+                Path(cache / f"tess_twin{i:011d}_p-1.tess{suffix}").write_bytes(raw[:12] + twin_desc(raw[12:12 + n])
+                                                                                 + raw[12 + n:])
+    for step in range(2):
+        py = XZ.exact_zoom_plan(o, 2, 12, [0, 1], a, a, 8, None, str(cache), 8)
+        shutil.rmtree(Path(py["root"]).parent, ignore_errors=True)
+        want = XZ.ZoomMixin.exact_zoom_estimate(None, py)
+        me = zoom(req("ps_output", a0=list(a), a1=list(a), res=8, cache_dir=str(cache), server_partitions=8,
+                      run=step == 1, fields=[["density", ""]]))[0]
+        e = me["estimate"]
+        for k in ("n_total", "n_skip", "n_load", "n_build", "read_skipped"):
+            assert e[k] == want[k], (k, e[k], want[k])
+        assert e["n_build"] == 0 and e["n_load"] + e["n_skip"] == 8, e
+        seen.append(f"twins: {e['n_load']} loaded / {e['n_skip']} skipped" + (" (run)" if step else ""))
+        if step == 0:
+            for f in own:                  # only the twins left
+                for suffix in ("", ".occ", ".flat"):
+                    Path(str(f) + suffix).unlink(missing_ok=True)
+    left = sorted(p.name for p in cache.glob("tess_*.tess"))
+    assert left == [f"tess_twin{i:011d}_p-1.tess" for i in range(8)], left     # loaded, nothing rebuilt
     return "; then ".join(seen)
 
 
@@ -287,6 +322,34 @@ def t_qt_magnify_back_slab():
     return f"magnified x2 then back; slab zoom {s['n0']}x{s['n1']}"
 
 
+def t_qt_beside_dtfe():
+    """A run going beside the app (a process named PS-DTFE: pgrep's pattern): an exact zoom asks 'Start it anyway?'
+    (heavy_ok). Under --explore-steps the question is answered yes and noted on the step, never a dialog nobody sees
+    (17 Dec: the Mac's suite hung an hour on it beside a TNG300 PS run)."""
+    import shutil
+    import signal
+    import sys
+    if sys.platform == "win32" or not shutil.which("pgrep"):
+        raise Skip("no pgrep here")
+    fake = TMP / "fake_run"
+    fake.mkdir(exist_ok=True)
+    exe = fake / "PS-DTFE"
+    shutil.copy(shutil.which("sleep"), exe)
+    if sys.platform == "darwin":        # macOS kills a copy of a system program unless it is signed again (ad hoc)
+        subprocess.run(["codesign", "-f", "-s", "-", str(exe)], check=True, capture_output=True)
+    run = subprocess.Popen([str(exe), "600"])
+    try:
+        d = app({"set": SLICE}, {"drag": DRAG, "dump": True})
+    finally:
+        run.send_signal(signal.SIGTERM)
+        run.wait()
+    z = d[-1]
+    asked = z.get("asked_heavy", "")
+    assert "Exact zoom" in asked and "A DTFE run is going (PS-DTFE pid" in asked, asked[:300]
+    assert z["drawn"] and z["map"]["zoomed"], z["zoom"]
+    return asked.split("\n")[0][:90]
+
+
 check("a square region one cell thick: explore_zoom.py's command, and its grids read back the same (density, "
       "velocity, divergence, folds, speed)", t_python_parity)
 check("choice 31: square cells (PS-DTFE's virtual grid, standard DTFE's region about the dragged centre)", t_square_cells)
@@ -373,7 +436,44 @@ def t_qt_flow_zoom():
     return z["flow"]["key"].split("|")[5:7]
 
 
-check("the estimate and question before a long exact zoom (nothing cached, then loaded or skipped by occupancy), as "
+def t_qt_hires_zoom():
+    """A rectangle dragged on a hi-res slice (Luuk, 17 Dec: it said 'already at its own resolution'): the same exact
+    zoom as on the grid slice holding the plane, at least the hi-res slice's own side per side (96 here, the zoom
+    asked for 64), the menu back on the grid slice at the plane's axis and cell, the hi-res map's colours kept."""
+    d = build()
+    o = outputs()["ps_output"]
+    lo, ln = [float(v) for v in o.lo], [float(v) for v in o.length]
+    side = 96
+    cell = ln[2] / N
+    center = lo[2] + 12.5 * cell
+    rng = np.random.default_rng(9)
+    (np.exp(0.2 * rng.normal(size=side * side))).astype(np.float64).tofile(str(d / "ps_output.pts_den"))
+    sidecar = ROOT / SIM / "hires_plane_z12.json"
+    sidecar.write_text(json.dumps({"axis": "z", "u_axis": "x", "v_axis": "y", "u0": lo[0], "u1": lo[0] + ln[0],
+                                   "v0": lo[1], "v1": lo[1] + ln[1], "nu": side, "nv": side, "supersample": 1,
+                                   "center": center, "thickness": 0.0, "planes": 1, "redshift": 0.0, "box": ln[0]}))
+    try:
+        h, z = app({"set": {"field": "density", "axis": 2, "index": 3, "zoom_kind_exact": True, "zoom_res": 64}},
+                   {"set": {"hires": str(sidecar)}, "dump": True}, {"drag": [24.0, 20.0, 56.0, 52.0], "dump": True})
+    finally:
+        sidecar.unlink()
+        (d / "ps_output.pts_den").unlink()
+    assert h["map"]["w"] == side and h["map"]["h"] == side, (h["map"]["w"], h["map"]["h"], h["hires"], h["title"])
+    assert z["hires"]["data"] == "", z["hires"]
+    m = z["map"]
+    s = z["zoom"]["shown"]
+    assert z["drawn"] and m["zoomed"] and s["exact"] and s["thickness"] == 1, z["zoom"]
+    assert max(s["n0"], s["n1"]) == side, (s["n0"], s["n1"])
+    assert abs(s["a0"][0] - (lo[0] + 24 / side * ln[0])) < 1e-6 and abs(s["a0"][1] - (lo[0] + 56 / side * ln[0])) < 1e-6, s
+    assert abs(s["a1"][0] - (lo[1] + 44 / side * ln[1])) < 1e-6 and abs(s["a1"][1] - (lo[1] + 76 / side * ln[1])) < 1e-6, s
+    assert (m["lo"], m["hi"]) == (h["map"]["lo"], h["map"]["hi"]), (m["lo"], m["hi"], h["map"]["lo"], h["map"]["hi"])
+    me = zoom(req("ps_output", a0=s["a0"], a1=s["a1"], res=side, fields=[["density", ""]]))[0]
+    np.testing.assert_array_equal(mplane(m), plane(me, 0))
+    return f"{s['n0']} x {s['n1']} exact cells of slice 12; {z['zoom']['state'][:50]}…"
+
+
+check("the estimate and question before a long exact zoom (nothing cached, then loaded or skipped by occupancy, then "
+      "another padding's twins counted once and loaded), as "
       "explore_zoom.py", t_estimate)
 check("the Qt tab: an exact zoom of a dragged square (the same cells as lamina explore zoom), the map's colours kept "
       "(32) or stretched, from memory, Zoom out, the zoom left when the slice changes", t_qt_exact)
@@ -381,6 +481,9 @@ check("the Qt tab: Magnify, Back through the view and the zoom level, a 3-cell s
 check("the Qt tab: the figure grid's nested zoom evaluated by exact runs (the cells of lamina explore zoom), none "
       "started by a slice step, from the store, Evaluate", t_qt_grid_exact)
 check("the Qt tab: a zoom's flow lines seeded over the zoomed region", t_qt_flow_zoom)
+check("the Qt tab: a rectangle dragged on a hi-res slice is zoomed with exact cell averages, at least the slice's own "
+      "side per side, on the grid slice holding it", t_qt_hires_zoom)
 check("the Qt tab: a zoom window carried to another output: magnified from its grid when not evaluated, from memory "
       "back on the first, dropped with the slice", t_qt_carry)
+check("the Qt tab: an exact zoom beside a DTFE run: the question answered in a test, not a dialog", t_qt_beside_dtfe)
 raise SystemExit(summary())

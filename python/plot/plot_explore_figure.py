@@ -40,9 +40,7 @@ def values(folder: Path, p: dict) -> np.ndarray:
 
 def cmap_of(name: str):
     """The colour map; NaN cells (no value: a log map's <= 0) in the screen's grey (choice 13)."""
-    cm = G.mpl_cmap(name)
-    cm = matplotlib.colormaps[cm] if isinstance(cm, str) else cm
-    cm = cm.copy()
+    cm = matplotlib.colormaps[name].copy()
     cm.set_bad((0.5, 0.5, 0.5, 1.0))
     return cm
 
@@ -141,11 +139,28 @@ def draw_arrows(ax, a, um, size: float) -> None:
                      color="white", labelcolor="white", fontproperties={"size": size}, zorder=6)
 
 
-def draw_flow(ax, f, um, size: float) -> None:
+FLOW_REF_IN = 4.34   # the map's side in inches in the standard figure (7 x 6 in, colour bar): flow line widths as set
+
+
+def flow_scale(ax) -> float:
+    """How much larger the map is than in the standard figure: the flow lines' widths (points) are multiplied by it,
+    so a full-resolution file (the map alone, 100 px an inch) or a bare figure shows them at the same share of the
+    map as the figure with axes; the heads (shares of the axes' width) already scale so."""
+    ax.apply_aspect()
+    p = ax.get_position()
+    fw, fh = ax.figure.get_size_inches()
+    side = float(np.sqrt(max(p.width * fw, 1e-6) * max(p.height * fh, 1e-6)))
+    return side / FLOW_REF_IN
+
+
+def draw_flow(ax, f, um, size: float, width: float = 1.0) -> None:
     """The flow lines as on screen: each piece in its colour over a dark edge at its opacity; arrowheads; a
-    streakline's release points; the colour's key at the top right."""
+    streakline's release points; the colour's key at the top right. 'width' scales the lines, heads and dots (the
+    save option flow_width: thinner keeps the field underneath visible)."""
     if not f:
         return
+    w = float(width)
+    k = flow_scale(ax)                            # points to the map's size: the same look in every format
     from matplotlib.collections import LineCollection
     for g in f.get("groups") or ():
         segs = np.asarray(g["segs"], float).reshape(-1, 2, 2)
@@ -155,9 +170,10 @@ def draw_flow(ax, f, um, size: float) -> None:
         a = float(g["alpha"])
         col = tuple(g["colour"]) + (a,)
         white = all(float(v) > 0.99 for v in g["colour"])
-        ax.add_collection(LineCollection(segs, colors=[(0, 0, 0, 0.55 * a)], linewidths=1.6 if white else 2.0,
+        ax.add_collection(LineCollection(segs, colors=[(0, 0, 0, 0.55 * a)],
+                                         linewidths=(1.6 if white else 2.0) * w * k,
                                          capstyle="round", zorder=4))
-        ax.add_collection(LineCollection(segs, colors=[col], linewidths=0.7 if white else 1.1, capstyle="round",
+        ax.add_collection(LineCollection(segs, colors=[col], linewidths=(0.7 if white else 1.1) * w * k, capstyle="round",
                                          zorder=5))
     if f.get("heads"):
         h = np.asarray(f["heads"], float)
@@ -168,14 +184,17 @@ def draw_flow(ax, f, um, size: float) -> None:
         ok = norm > 0
         x0, x1 = ax.get_xlim()
         span = abs(x1 - x0)
-        sz = np.minimum(0.012 * span, 0.4 * h[ok, 4] * k0)
+        hw = np.sqrt(w)                           # the heads shrink less than the lines: still readable
+        sz = np.minimum(0.012 * span * hw, 0.4 * h[ok, 4] * k0)
         d = d[ok] / norm[ok, None] * sz[:, None]
         ax.quiver(hx[ok], hy[ok], d[:, 0], d[:, 1], angles="xy", scale_units="xy", scale=1.0, pivot="tip",
-                  color="white", edgecolor="black", linewidth=0.3, width=0.0025, headwidth=4.5, headlength=5,
-                  headaxislength=4.5, zorder=6)
+                  color="white", edgecolor="black", linewidth=0.3 * w * k, width=0.0025 * w, headwidth=4.5 / hw,
+                  headlength=5 / hw, headaxislength=4.5 / hw, zorder=6)
     if f.get("dots"):
         dts = np.asarray(f["dots"], float)
-        ax.scatter(um.x(dts[:, 0]), um.y(dts[:, 1]), s=5, c="white", edgecolors="black", linewidths=0.3, zorder=6)
+        ax.scatter(um.x(dts[:, 0]), um.y(dts[:, 1]), s=5 * (w * k) ** 2, c="white", edgecolors="black",
+                   linewidths=0.3 * w * k,
+                   zorder=6)
     key = f.get("key")
     if key:
         from matplotlib.patches import FancyBboxPatch
@@ -248,7 +267,7 @@ def overlays(ax, p: dict, opts: dict, um, raw_opts: dict, size: float = 6.0) -> 
     draw_labels(ax, ov.get("labels"), um, size)
     if opts["arrows"]:
         draw_arrows(ax, ov.get("arrows"), um, size)
-        draw_flow(ax, ov.get("flow"), um, size)
+        draw_flow(ax, ov.get("flow"), um, size, opts.get("flow_width", 1.0))
     if opts["voids"]:
         draw_voids(ax, ov.get("voids"), um)
     if raw_opts.get("critical", True):
@@ -274,6 +293,16 @@ def shown_title(b: dict, opts: dict, um) -> tuple[str, str]:
                         length=np.asarray([s["length"]] * 2, float))
     val, name = FS.position(o, 0, float(s["pos"]), opts["unit"], b.get("hubble") if opts["unit"] == "mpc_h" else None)
     return auto, auto.replace(s["text"], f"{s['name']} = {val:.2f} {name}")
+
+
+def overlay_words(b: dict, opts: dict, raw_opts: dict) -> str:
+    """' · streamlines · void outlines': what the save draws over the field, in the app's words (overlay_words), when
+    the title is to name them (title_overlays); '' otherwise."""
+    if not opts.get("title_overlays"):
+        return ""
+    on = {"contours": True, "arrows": opts["arrows"], "voids": opts["voids"], "critical": raw_opts.get("critical", True)}
+    words = [str(w) for k, w in (b.get("overlay_words") or ()) if on.get(k, True) and w]
+    return "".join(" · " + w for w in words)
 
 
 # ---------------------------------------------------------------------- the map
@@ -331,7 +360,7 @@ def map_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
                 if opts["title"]:
                     auto, shown = shown_title(b, opts, um)
                     # the axis names' size (Luuk's choice 30; explore_save.py's was 8 * font scale)
-                    t = ax.set_title(FS.title_text(opts, auto, shown), fontsize="medium")
+                    t = ax.set_title(FS.title_text(opts, auto, shown) + overlay_words(b, opts, raw), fontsize="medium")
                     if opts["width"] > 0 or s != 1.0 or opts["match_data"]:
                         t.set_wrap(True)
                     fit_title(fig, ax, t)
@@ -339,8 +368,6 @@ def map_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
                     cb = fig.colorbar(im, ax=ax, label=p["bar_label"]) if opts["colorbar_label"] else \
                         fig.colorbar(im, ax=ax)
                     mark_levels(cb, (p.get("overlay") or {}).get("contours"), p["lo"], p["hi"])
-                    if p["cmap"] == G.WEB_CMAP:
-                        G.class_colorbar_mpl(cb, int(p.get("dim", 3)))
             ax.set_xlim(vext[0], vext[1])
             ax.set_ylim(vext[2], vext[3])
             overlays(ax, p, opts, um, raw, 6.0 * s)
@@ -529,8 +556,6 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
                         cb.set_label(p["bar_label"], fontsize=8 * fs)
                     cb.ax.tick_params(labelsize=7 * fs)
                     mark_levels(cb, (p.get("overlay") or {}).get("contours"), p["lo"], hi)
-                    if p["cmap"] == G.WEB_CMAP:
-                        G.class_colorbar_mpl(cb, int(p.get("dim", 3)))
         auto = b.get("title", "")
         shown = auto
         s = b.get("slice")
@@ -566,8 +591,6 @@ def grid_file(folder: Path, b: dict, out: str, fmt: str, opts: dict) -> str:
                 cax = fig.add_axes([cb_x, top - (i + 1) * hh - i * gap, cb_w, hh])
                 cb = fig.colorbar(im, cax=cax)
                 mark_levels(cb, (p.get("overlay") or {}).get("contours"), p["lo"], p["hi"])
-                if p["cmap"] == G.WEB_CMAP:
-                    G.class_colorbar_mpl(cb, int(p.get("dim", 3)))
                 size = 8 * fs * float(np.clip(hh * H / 1.6, 0.6, 1.0))
                 if opts["colorbar_label"]:
                     cb.set_label(p["bar_label_merged"], fontsize=size)

@@ -1,20 +1,24 @@
 #!/usr/bin/env python3
-"""'lamina run ps|dtfe' plans a batch exactly as scripts/run_ps_dtfe.sh and scripts/run_dtfe.sh do with DRY_RUN=1:
-each case runs the bash driver and 'lamina run <driver> --as <the script>' with the same arguments and environment and
-compares everything they print (stdout and stderr in one stream, in order) and the exit status. The cases cover the
+"""'lamina run ps|dtfe' plans a batch exactly as the bash drivers scripts/run_ps_dtfe.sh and scripts/run_dtfe.sh did
+with DRY_RUN=1: each case runs 'lamina run <driver> --as <the script>' and compares everything it prints (stdout and
+stderr in one stream, in order) and the exit status with tests/golden/lamina_run.json, recorded while the bash steps
+still printed the same bytes (tests/_golden.py; LAMINA_GOLDEN_UPDATE=1 records a deliberate change). The cases cover the
 options (short, clustered, long, '--name=value', the errors), the knobs (switch spellings, the cell-average rule,
 FIELDS and SCALAR_DATASET, the prefix, the precision), the data layouts (flat, per family, -d, a relative -d), the
 Lagrangian positions (an IC file, the snapshot's own, none, an unreadable file), the resume checkpoint (beside the
 outputs and in a scratch folder), missing snapshots, --help / --version and quoting of odd paths. Nothing is run: every
-case is a dry run or stops before running (real runs: tests/run_scripts_check.sh with LAMINA_RUN=1).
+case is a dry run or stops before running (real runs: tests/run_scripts_check.sh).
 Usage:  python3 tests/py_lamina_run_test.py      (exit 0 = pass; ./lamina, ./DTFE and ./PS-DTFE are built)"""
 
 import os
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
 
+from _golden import Golden
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_run_", paths=("python", "tests"), mpl_agg=True))
@@ -24,10 +28,9 @@ ROOT = TMP / "data root (x)"
 # every knob the drivers read: cleared, so the caller's environment never leaks into a case
 KNOBS = """LAMINA_DATA_ROOT LAMINA_SIM GRID_SIZE PADDING SPACE_CHECK PARTITION MAX_CONCURRENT SUBSAMPLES THREADS SCRATCH_DIR
 SAMPLE_POINTS PTS_VEL_GRAD GPU_SHARE PS_MERGE LAMINA_RESUME AUTO_TUNE_REPORT PS_VERTEX_MASS PS_CAUSTICS PS_CAUSTIC_CUSPS
-PS_MASS_FLUX PS_STREAM_AVERAGE COARSE_GRIDS VOIDS TESSELLATION_CACHE LAMINA_EXACT_AVERAGE FACE_GRADIENT
-PARALLEL_TRIANGULATION PS_LAGRANGIAN_PADDING PS_LAGRANGIAN_INPUT OUTPUT_PREFIX DRY_RUN FIELDS SCALAR_DATASET LAMBDA_TH
-LAMINA_PRECISION LAMINA_GPU LAMINA_RUN_MODE OMP_NUM_THREADS CLICOLOR_FORCE SLURM_JOB_ID PBS_JOBID LAMINA_REPO LAMINA_RUN
-LAMINA_BIN""".split()
+PS_MASS_FLUX PS_STREAM_AVERAGE PS_STREAM_TWINS PS_DENSITY_WEIGHTED MEAN_FIELD_GRIDS MEAN_FIELD_EXTRA COARSE_GRIDS BRICK_GRIDS VOIDS TESSELLATION_CACHE LAMINA_EXACT_AVERAGE FACE_GRADIENT
+PARALLEL_TRIANGULATION PS_LAGRANGIAN_PADDING PS_LAGRANGIAN_INPUT OUTPUT_PREFIX DRY_RUN FIELDS SCALAR_DATASET
+LAMINA_PRECISION LAMINA_GPU LAMINA_RUN_MODE OMP_NUM_THREADS CLICOLOR_FORCE SLURM_JOB_ID PBS_JOBID LAMINA_REPO LAMINA_BIN""".split()
 
 
 def snapshot(path, ic=False, dataset=False):
@@ -71,7 +74,7 @@ for pfx in ("ps_output", "output"):
 SCR = TMP / "scratch"
 snapshot(ROOT / "SCR" / "snapdir_099" / "combined_099.hdf5", ic=True)
 for pfx in ("ps_output", "output"):
-    out = str(ROOT / "SCR" / "snapdir_099" / pfx)
+    out = (ROOT / "SCR" / "snapdir_099" / pfx).as_posix()   # (the programs hash the path with "/" on Windows too)
     ck = SCR / f"{pfx}.{fnv(out)}.runlog.checkpoint"
     ck.mkdir(parents=True)
     (ck / "checkpoint").write_text("x")
@@ -81,34 +84,37 @@ snapshot(ODD / "snapdir_099" / "combined_099.hdf5", ic=True)
 SCRIPTS = {"ps": "scripts/run_ps_dtfe.sh", "dtfe": "scripts/run_dtfe.sh"}
 
 
-def run_both(driver, env, args, cwd=REPO, script=None):
+GOLDEN = Golden(REPO / "tests" / "golden" / "lamina_run.json", [(TMP, "<TMP>"), (REPO, "<REPO>")])
+
+
+def run_lamina(driver, env, args, cwd=REPO, script=None):
     base = {k: v for k, v in os.environ.items() if k not in KNOBS}
-    base.update({"LAMINA_DATA_ROOT": str(ROOT)})
+    base.update({"LAMINA_DATA_ROOT": str(ROOT), "LAMINA_BIN": str(LAMINA), "LC_ALL": "C"})
+    # LC_ALL=C: the golden's collation (sorted lists) and quoting (printf %q of a non-ASCII name) on every machine
     base.update(env)
     base = {k: v for k, v in base.items() if v is not None}
     script = script or SCRIPTS[driver]
-    got = []
-    for argv, side in (([script, *args], {"LAMINA_RUN": "0"}),
-                       ([str(LAMINA), "run", driver, "--as", script, *args], {"LAMINA_BIN": str(LAMINA)})):
-        p = subprocess.run(argv, cwd=cwd, env={**base, **side}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           timeout=120)
-        got.append((p.returncode, p.stdout.decode("utf-8", "replace")))
-    return got
+    p = subprocess.run([str(LAMINA), "run", driver, "--as", script, *args], cwd=cwd, env=base,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120)
+    return p.returncode, p.stdout.decode("utf-8", "replace")
 
 
 def same(driver, env, args, label, rc=None, cwd=REPO, script=None, must=()):
     def fn():
         if not LAMINA.is_file():
             raise Skip(f"{LAMINA} is not built (make lamina)")
-        (brc, bout), (lrc, lout) = run_both(driver, env, args, cwd, script)
-        if bout != lout or brc != lrc:
-            import difflib
-            diff = "\n".join(difflib.unified_diff(bout.splitlines(), lout.splitlines(), "bash", "lamina", lineterm=""))
-            raise AssertionError(f"exit {brc} (bash) vs {lrc} (lamina)\n{diff}")
+        # LAMINA_PRECISION=double runs the -double pair, which a checkout need not have built (the recording was made
+        # where it was): without it lamina run stops before the plan, so the case is skipped
+        if (env.get("LAMINA_PRECISION") or "").lower() == "double":
+            binary = REPO / ("PS-DTFE-double" if driver == "ps" else "DTFE-double")
+            if not binary.is_file():
+                raise Skip(f"{binary.name} is not built (make DTFE PS-DTFE DOUBLE=1)")
+        lrc, lout = run_lamina(driver, env, args, cwd, script)
+        GOLDEN.compare(f"{driver}: {label}", lrc, lout)
         if rc is not None:
-            assert brc == rc, f"exit {brc}, expected {rc}:\n{bout[-1500:]}"
+            assert lrc == rc, f"exit {lrc}, expected {rc}:\n{lout[-1500:]}"
         for m in must:
-            assert m in bout, f"{m!r} not printed:\n{bout[-1500:]}"
+            assert m in lout, f"{m!r} not printed:\n{lout[-1500:]}"
     check(f"{driver}: {label}", fn)
 
 
@@ -152,20 +158,22 @@ for drv in ("ps", "dtfe"):
             ({"OMP_NUM_THREADS": "2", "LAMINA_GPU": "0"}, "OMP_NUM_THREADS, LAMINA_GPU"),
             ({"FACE_GRADIENT": "1"}, "FACE_GRADIENT=1"),
             ({"FACE_GRADIENT": "off"}, "FACE_GRADIENT=off"),
-            ({"PARTITION": " 2  2 2", "MAX_CONCURRENT": "3", "GRID_SIZE": "24", "PADDING": "20", "LAMBDA_TH": "0.5"},
-             "PARTITION, MAX_CONCURRENT, GRID_SIZE, PADDING, LAMBDA_TH"),
+            ({"PARTITION": " 2  2 2", "MAX_CONCURRENT": "3", "GRID_SIZE": "24", "PADDING": "20"},
+             "PARTITION, MAX_CONCURRENT, GRID_SIZE, PADDING"),
             ({"SCRATCH_DIR": str(TMP / "nowhere"), "SAMPLE_POINTS": "pts file", "PTS_VEL_GRAD": "TRUE"},
              "SCRATCH_DIR, SAMPLE_POINTS, PTS_VEL_GRAD"),
             ({"TESSELLATION_CACHE": str(TMP / "tess cache")}, "TESSELLATION_CACHE (a dry run makes no folder)"),
             ({"AUTO_TUNE_REPORT": "1"}, "AUTO_TUNE_REPORT"),
-            ({"FIELDS": "density_a\tvorticity_a  tweb_a"}, "FIELDS with tabs and runs of blanks"),
+            ({"FIELDS": "density_a\tvorticity_a  shear_a"}, "FIELDS with tabs and runs of blanks"),
             ({"SCALAR_DATASET": "Potential", "FIELDS": "velocity_a", "OUTPUT_PREFIX": "pot"}, "SCALAR_DATASET"),
             ({"FIELDS": "scalar_a"}, "a scalar field without SCALAR_DATASET"),
             ({"FIELDS": "density_a -x"}, "an option in FIELDS"),
             ({"SCALAR_DATASET": "a/b"}, "a SCALAR_DATASET with a slash"),
             ({"LAMINA_PRECISION": "triple"}, "LAMINA_PRECISION=triple"),
             ({"LAMINA_PRECISION": "double"}, "LAMINA_PRECISION=double"),
-            ({"DRY_RUN": "yes", "LAMINA_RESUME": "1"}, "DRY_RUN=yes")):
+            ({"DRY_RUN": "yes", "LAMINA_RESUME": "1"}, "DRY_RUN=yes"),
+            ({"MEAN_FIELD_EXTRA": "potential, helmholtz"}, "MEAN_FIELD_EXTRA"),
+            ({"MEAN_FIELD_EXTRA": "all tweb"}, "an unknown MEAN_FIELD_EXTRA refused")):
         same(drv, {**D, **env}, ["-s", "HASIC", "-g", "16", "99"], label)
     assert not (TMP / "tess cache").exists(), "a dry run made the tessellation cache"
     # the resume checkpoint, beside the outputs and in a scratch folder
@@ -180,6 +188,17 @@ for env, label in (
         ({"PS_CAUSTIC_CUSPS": "on"}, "PS_CAUSTIC_CUSPS=on"),
         ({"PS_MASS_FLUX": "0", "PS_STREAM_AVERAGE": "no", "PARALLEL_TRIANGULATION": "yes",
           "PS_LAGRANGIAN_PADDING": "0"}, "the face-gradient and triangulation knobs"),
+        ({"PS_STREAM_TWINS": "divergence,shear"}, "PS_STREAM_TWINS: two twins"),
+        ({"PS_STREAM_TWINS": "all"}, "PS_STREAM_TWINS=all: the binary's default"),
+        ({"PS_STREAM_TWINS": "all", "PS_STREAM_AVERAGE": "0"}, "PS_STREAM_AVERAGE=0 beside PS_STREAM_TWINS=all"),
+        ({"PS_STREAM_TWINS": "curl"}, "an unknown PS_STREAM_TWINS refused"),
+        ({"PS_STREAM_TWINS": "none shear"}, "PS_STREAM_TWINS none with another word refused"),
+        ({"PS_DENSITY_WEIGHTED": "divergence,vorticity"}, "PS_DENSITY_WEIGHTED: two fields"),
+        ({"PS_DENSITY_WEIGHTED": "all"}, "PS_DENSITY_WEIGHTED=all"),
+        ({"PS_DENSITY_WEIGHTED": "all", "FIELDS": "density_a velocity_a shearRho_a"},
+         "PS_DENSITY_WEIGHTED beside a FIELDS naming one: the caller's FIELDS"),
+        ({"PS_DENSITY_WEIGHTED": "curl"}, "an unknown PS_DENSITY_WEIGHTED refused"),
+        ({"PS_DENSITY_WEIGHTED": "none velocity"}, "PS_DENSITY_WEIGHTED none with another word refused"),
         ({"GPU_SHARE": "mixed", "PS_MERGE": "completion-order"}, "GPU_SHARE, PS_MERGE"),
         ({"PS_MERGE": "staged"}, "a PS_MERGE that does not exist"),
         ({"FACE_GRADIENT": "1", "LAMINA_EXACT_AVERAGE": "0"}, "FACE_GRADIENT=1 with the sampled deposit"),
@@ -203,7 +222,7 @@ for env, label in (
         ({"OUTPUT_PREFIX": "output_mc", "SCRATCH_DIR": str(TMP / "s")}, "another prefix, the scratch banner"),
         ({"FIELDS": "dispersion_a"}, "--help after the FIELDS note")):
     same("dtfe", {**D, **env}, ["-s", "HASIC", "-g", "16", "99"] if "help" not in label else ["--help"], label)
-# '--dry-run' is DRY_RUN=1 (real runs are run_scripts_check.sh's, LAMINA_RUN=1 sends its drivers through lamina)
+# '--dry-run' is DRY_RUN=1 (real runs are run_scripts_check.sh's)
 def t_dry_run_option():
     if not LAMINA.is_file():
         raise Skip("not built")
@@ -219,38 +238,52 @@ def t_dry_run_option():
 check("lamina run --dry-run plans; an unknown driver is refused", t_dry_run_option)
 
 
-# The scripts hand over to lamina run by default (LAMINA_RUN unset, or 1) with their arguments untouched ('--': an
-# argument spelled like one of lamina run's own options is still the driver's): the same call prints the same as the
-# bash steps (LAMINA_RUN=0); with no lamina built an unset LAMINA_RUN runs the bash steps, LAMINA_RUN=1 is refused
+# The scripts are wrappers of lamina run: they hand their arguments over untouched ('--': an argument spelled like one
+# of lamina run's own options is still the driver's), so a script prints what 'lamina run <driver> --as <script>'
+# prints; with no lamina at LAMINA_BIN they stop with exit 2 and say so
+def sh(argv):
+    """argv to start a bash script with: as it is, or behind MSYS2's bash on Windows (no #! there; a bare 'bash' would
+    be System32's WSL launcher)"""
+    if sys.platform == "win32" and str(argv[0]).endswith(".sh"):
+        return [shutil.which("bash") or "bash", str(argv[0]).replace("\\", "/"), *argv[1:]]
+    return list(argv)
+
+
 def t_hand_over():
     if not LAMINA.is_file():
         raise Skip("not built")
     env = {k: v for k, v in os.environ.items() if k not in KNOBS}
     env.update({"LAMINA_DATA_ROOT": str(ROOT), "DRY_RUN": "1"})
-    none = str(TMP / "none")
-    for script in ("scripts/run_ps_dtfe.sh", "scripts/run_dtfe.sh"):
+    for script, driver in (("scripts/run_ps_dtfe.sh", "ps"), ("scripts/run_dtfe.sh", "dtfe")):
         for args in (["-s", "HASIC", "-g", "16", "99"], ["-s", "HASIC", "--dry-run", "99"], ["--as", "x", "99"],
                      ["-s", "HASIC", "--", "99"], ["--help"]):
             got = []
-            for extra in ({"LAMINA_RUN": "0"}, {"LAMINA_BIN": str(LAMINA)}, {"LAMINA_RUN": "1", "LAMINA_BIN": str(LAMINA)},
-                          {"LAMINA_BIN": none}):
-                p = subprocess.run([script, *args], cwd=REPO, env={**env, **extra}, stdout=subprocess.PIPE,
+            for cmd, extra in ((sh([script, *args]), {"LAMINA_BIN": str(LAMINA)}),
+                               ([str(LAMINA), "run", driver, "--as", script, "--", *args], {})):
+                p = subprocess.run(cmd, cwd=REPO, env={**env, **extra}, stdout=subprocess.PIPE,
                                    stderr=subprocess.STDOUT, timeout=120)
                 got.append((p.returncode, p.stdout.decode("utf-8", "replace")))
-            assert got[1] == got[0] and got[2] == got[0] and got[3] == got[0], f"{script} {args}: {got}"
-        p = subprocess.run([script, "99"], cwd=REPO, env={**env, "LAMINA_RUN": "1", "LAMINA_BIN": none},
+            assert got[0] == got[1] and "Error: no lamina" not in got[0][1], f"{script} {args}: {got}"
+    for script in ("scripts/run_ps_dtfe.sh", "scripts/run_dtfe.sh", "scripts/run_ps_pipeline.sh"):
+        p = subprocess.run(sh([script, "99"]), cwd=REPO, env={**env, "LAMINA_BIN": str(TMP / "none")},
                            capture_output=True, text=True, timeout=60)
-        assert p.returncode == 2 and "no lamina at" in p.stderr, (p.returncode, p.stderr)
-    # a lamina that is not this one: proof the hand-over happens (unset and 1), and that 0 and 'off' skip it
+        assert p.returncode == 2 and "no lamina at" in p.stderr and not p.stdout, (script, p.returncode, p.stderr)
+    # a lamina that is not this one: the arguments arrive untouched, with LAMINA_REPO naming this checkout
+    if sys.platform == "win32":
+        return   # (MSYS2's bash names the checkout /d/...: the wrappers' own hand-over is checked on Linux and macOS)
     fake = TMP / "fake_lamina"
-    fake.write_text("#!/bin/sh\necho handed over: \"$@\"\n")
+    fake.write_text('#!/bin/sh\necho "handed over: $* (repo $LAMINA_REPO)"\n')
     fake.chmod(0o755)
-    for extra, over in (({}, True), ({"LAMINA_RUN": "1"}, True), ({"LAMINA_RUN": "yes"}, True),
-                        ({"LAMINA_RUN": "0"}, False), ({"LAMINA_RUN": "Off"}, False)):
-        p = subprocess.run(["scripts/run_ps_dtfe.sh", "--version"], cwd=REPO,
-                           env={**env, **extra, "LAMINA_BIN": str(fake)}, capture_output=True, text=True, timeout=60)
-        assert ("handed over: run ps --as scripts/run_ps_dtfe.sh -- --version" in p.stdout) == over, (extra, p.stdout)
+    for script, driver in (("scripts/run_ps_dtfe.sh", "ps"), ("scripts/run_dtfe.sh", "dtfe"),
+                           ("scripts/run_ps_pipeline.sh", "pipeline")):
+        p = subprocess.run([script, "--version", "-x", "a b"], cwd=REPO, env={**env, "LAMINA_BIN": str(fake)},
+                           capture_output=True, text=True, timeout=60)
+        want = f"handed over: run {driver} --as {script} -- --version -x a b (repo {REPO})"
+        assert p.returncode == 0 and p.stdout.strip() == want, (script, p.returncode, p.stdout, p.stderr)
 
 
-check("the scripts hand over to lamina run by default, with their arguments untouched (LAMINA_RUN=0: bash)", t_hand_over)
+check("the scripts are wrappers: lamina run gets their arguments untouched; no lamina: exit 2", t_hand_over)
+note = GOLDEN.save()
+if note:
+    print(f"  ({note})")
 raise SystemExit(summary())

@@ -187,8 +187,18 @@ void Quantities::finalizeHiddenStreams()
 // after all partitions are summed (averaging is non-linear). The weight is the mass_weight grid or, when the partitions
 // aliased it to the density field, density * weightFromDensityScale (undoing the rho/rho_bar conversion).
 void Quantities::normalizePhaseSpace(Field const &field, Real const weightFromDensityScale,
-                                     unsigned const streamsTwins)
+                                     unsigned const streamsTwins, double const massToDensity,
+                                     size_t const gridCells)
 {
+    // 'momentum_a', 'densityGradient_a': from the sums, ahead of the returns below (they need no moment weight)
+    {
+        size_t const nx = gridCells > 0 ? gridCells
+                        : not this->density.empty() ? this->density.size()
+                        : not this->disp_velocity.empty() ? this->disp_velocity.size()
+                        : not this->face_density.empty() ? this->face_density.size()
+                        : not this->face_density_lo.empty() ? this->face_density_lo.size() : this->mass_weight.size();
+        psExactExtras( field, nx, massToDensity, this->disp_velocity, this->disp_weight );
+    }
     bool const fromDensity = this->mass_weight.empty();
     if ( fromDensity and (weightFromDensityScale <= Real(0.) or this->density.empty()) )
         return;   // no weighted moment was deferred (or nothing to reconstruct the weight from)
@@ -266,6 +276,85 @@ void Quantities::normalizePhaseSpace(Field const &field, Real const weightFromDe
     std::vector<Real>().swap( this->mass_weight );
     std::vector<Real>().swap( this->disp_weight );
     std::vector< Pvector<Real,noVelComp> >().swap( this->disp_velocity );
+}
+
+
+void Quantities::psExactExtras(Field const &field, size_t const n, double const massToDensity,
+                               std::vector< Pvector<Real,noVelComp> > const &massVelocity,
+                               std::vector<Real> const &massWeight)
+{
+    // (a grid asked for whose sums did not arrive is this program's bug: an error, never a grid of zeros or none)
+    if ( ( field.momentum or field.density_gradient ) and n == 0 )
+        throwError( "internal: the size of the grid of '", field.momentum ? "momentum_a" : "densityGradient_a",
+                    "' is unknown; nothing is written (please report this run's command)." );
+    if ( field.momentum and n > 0 and massVelocity.size() != n )
+        throwError( "internal: 'momentum_a' has ", massVelocity.size(), " cells of mass-weighted velocity sums for ",
+                    std::to_string( n ) + " cells; nothing is written (please report this run's command)." );
+    if ( field.density_gradient and n > 0 and not psFaceDensityOn() )
+        throwError( "internal: 'densityGradient_a' has no face sums of the density; nothing is written (please report "
+                    "this run's command)." );
+    if ( field.velocity_rho and n > 0 and ( massVelocity.size() != n or massWeight.size() != n ) )
+        throwError( "internal: 'velocityRho_a' has " + std::to_string( massVelocity.size() ) + " cells of mass-weighted "
+                    "velocity sums and " + std::to_string( massWeight.size() ) + " of mass sums for " + std::to_string( n )
+                    + " cells; nothing is written (please report this run's command)." );
+    bool const rhoDerivs = field.divergence_rho or field.shear_rho or field.vorticity_rho;
+    if ( rhoDerivs and n > 0 and ( not psFaceDensityOn() or ( face_momentum3.empty() and face_momentum3_lo.empty() ) ) )
+        throwError( "internal: the density-weighted derivatives have no face sums of the momentum and the density; nothing "
+                    "is written (please report this run's command)." );
+    if ( field.momentum and n > 0 )
+    {   // the cell average of (rho/rho_bar) v: sum over the streams' pieces of m_s <v_s>, over rho_bar V_cell
+        this->momentum.assign( n, Pvector<Real,noVelComp>::zero() );
+        if ( massVelocity.size() == n )
+            poolRanges( n, size_t(1) << 16, CorePool::total(), [&](size_t const lo, size_t const hi)
+            {
+                for (size_t i = lo; i < hi; ++i)
+                    for (size_t j = 0; j < noVelComp; ++j)
+                        this->momentum[i][j] = Real( double( massVelocity[i][j] ) * massToDensity );
+            } );
+    }
+    if ( field.density_gradient and n > 0 )
+    {   // the cell average of grad(rho/rho_bar) by Gauss: the face sums' difference over the cell volume
+        this->density_gradient.assign( n, Pvector<Real,NO_DIM>::zero() );
+        if ( psFaceDensityOn() )
+            poolRanges( n, size_t(1) << 16, CorePool::total(), [&](size_t const lo, size_t const hi)
+            {
+                for (size_t i = lo; i < hi; ++i) psFaceDensityGradientCell( i );
+            } );
+    }
+    if ( field.velocity_rho and n > 0 )
+    {   // the density-weighted velocity: sum m_s <v_s> / sum m_s, the cell's momentum over its mass (0 in an empty cell)
+        this->velocity_rho.assign( n, Pvector<Real,noVelComp>::zero() );
+        poolRanges( n, size_t(1) << 16, CorePool::total(), [&](size_t const lo, size_t const hi)
+        {
+            for (size_t i = lo; i < hi; ++i)
+            {
+                double const m = double( massWeight[i] );
+                if ( !( m > 0. ) ) continue;
+                for (size_t j = 0; j < noVelComp; ++j)
+                    this->velocity_rho[i][j] = Real( double( massVelocity[i][j] ) / m );
+            }
+        } );
+    }
+    if ( rhoDerivs and n > 0 )
+    {   // its derivatives from the face sums (psFaceRhoGradientCell); the shear and vorticity by web_fields.cc's functions
+        if ( field.divergence_rho ) this->velocity_divergence_rho.assign( n, Real(0.) );
+        if ( field.shear_rho ) this->velocity_shear_rho.assign( n, Pvector<Real,noShearComp>::zero() );
+        if ( field.vorticity_rho ) this->velocity_vorticity_rho.assign( n, Pvector<Real,noVortComp>::zero() );
+        poolRanges( n, size_t(1) << 16, CorePool::total(), [&](size_t const lo, size_t const hi)
+        {
+            for (size_t i = lo; i < hi; ++i)
+            {
+                Pvector<Real,noGradComp> g = psFaceRhoGradientCell( i );
+                if ( field.divergence_rho ) this->velocity_divergence_rho[i] = g[0] + g[NO_DIM+1] + g[2*NO_DIM+2];
+                if ( field.shear_rho ) this->velocity_shear_rho[i] = velocityShear( g );
+                if ( field.vorticity_rho ) this->velocity_vorticity_rho[i] = velocityVorticity( g );
+            }
+        } );
+    }
+    std::vector< Pvector<Real,2*NO_DIM> >().swap( this->face_density );
+    std::vector< Pvector<Real,NO_DIM> >().swap( this->face_density_lo );
+    std::vector< Pvector<Real,2*NO_DIM*noVelComp> >().swap( this->face_momentum3 );
+    std::vector< Pvector<Real,NO_DIM*noVelComp> >().swap( this->face_momentum3_lo );
 }
 
 

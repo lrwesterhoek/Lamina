@@ -229,7 +229,22 @@ def _grid_result():
             "n_resolved": int(b["well_resolved"].sum()), "summary": cv.match_summary(m, SIGMA), "match": m}
     est = {"box": BOX, "n": 64, "match": m, "summary": cv.match_summary(m, SIGMA), "r_v_ps": lev0["r_v"],
            "r_v_dtfe": lev1["r_v"], "pos_ps": np.asarray(a["coords"], float)[ra], "snap": 99}
+    # what lamina convergence's table adds (the figure and the summary draw these, the script computes nothing)
+    for lev in (lev0, lev1):
+        lev["dn"], lev["r_v_median"] = _dn(lev["r_v"]), float(np.median(lev["r_v"])) if lev["r_v"].size else np.nan
+        mean = lev["stack"]["density"]["mean"][0]
+        lev["stack"]["density_max"] = ((float(np.nanmax(mean)), float(lev["stack"]["bins"][int(np.nanargmax(mean))]))
+                                       if np.isfinite(mean).any() else (np.nan, np.nan))
+    m["ratio"] = np.where(m["test"] >= 0, m["r_v_test"] / np.where(m["r_v_ref"] != 0, m["r_v_ref"], np.nan), np.nan)
+    est.update(dn_ps=_dn(est["r_v_ps"]), dn_dtfe=_dn(est["r_v_dtfe"]))
     return {"box": BOX, "n": 64, "sigma": SIGMA, "levels": [lev0, lev1]}, est
+
+
+def _dn(r):
+    from dtfelib import catalog
+    edges = np.geomspace(0.3 * SIGMA, 30.0 * SIGMA, 16)
+    dn, err, cnt = catalog.void_dn_dlnr(r, BOX, edges)
+    return {"edges": edges, "dn": dn, "err": err, "count": cnt}
 
 
 def t_figure_and_table():
@@ -269,7 +284,11 @@ def t_crossbox_and_missing():
                         r_v_count=np.array([5, 5]), r_v_pct=np.tile([5.6, 7.0, 8.4], (2, 1)),
                         pz_target=np.array([0.0]), pz_bins=np.linspace(0.1, 3, 30),
                         pz_density_mean=np.ones((1, 30)), pz_density_lo=np.ones((1, 30)), pz_density_hi=np.ones((1, 30)),
-                        pz_count=np.array([5]))
+                        pz_count=np.array([5]), resolved_fraction=np.full(2, 0.5), counted_per_mpc3=np.full(2, 5e-6),
+                        counted_per_mpc3_err=np.full(2, 2e-6), total_per_mpc3=np.full(2, 1e-5),
+                        rv_all_per_mpc3=np.full(2, 8e-6), dn_edges_mpc=np.tile(np.geomspace(0.65, 65, 16), (2, 1)),
+                        dn_dlnr=np.full((2, 15), 1e-6), dn_dlnr_err=np.full((2, 15), 5e-7),
+                        dn_count=np.ones((2, 15), dtype=np.int64))
     cross = pc.load_crossbox(args)
     assert len(cross) == 1 and cross[0]["sim"] == "SYN-1"
     # an UNGATED run reads the ungated per-box files (plot_void_crossbox.sigma_tag's

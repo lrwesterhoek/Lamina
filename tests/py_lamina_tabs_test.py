@@ -14,9 +14,10 @@ import subprocess
 import textwrap
 from pathlib import Path
 
-from _harness import REPO, Skip, check, setup, summary
+from _harness import REPO, Skip, check, hide_dtfe_runs, setup, summary
 
 TMP = Path(setup("lamina_tabs_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+hide_dtfe_runs(TMP)                      # a run of the machine's own is not part of these checks
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 os.environ.pop("LAMINA_DATA_ROOT", None)
@@ -313,7 +314,7 @@ def dump_widget(w):
     return o
 
 
-def python_tabs(qa, A, jobs, which, advanced=None, check=None, load_run=None):
+def python_tabs(qa, A, jobs, which, advanced=None, check=None, load_run=None, click=None):
     w = A.MainWindow(rs.RunSpec.from_dict(jobs["spec"]), remember=False,
                      pipeline=rs.PipelineSpec.from_dict(jobs["pipeline"]), plots=rs.PlotSpec.from_dict(jobs["plots"]),
                      data=rs.DataSpec.from_dict(jobs["data"]), custom=rs.CustomSpec.from_dict(jobs["custom"]))
@@ -321,6 +322,14 @@ def python_tabs(qa, A, jobs, which, advanced=None, check=None, load_run=None):
     qa.processEvents()
     if advanced is not None:            # View > Advanced Settings, by the user
         w.advanced_action.setChecked(advanced)
+        qa.processEvents()
+    if click is not None:               # a page shown, then its button clicked
+        from PySide6.QtWidgets import QPushButton
+        w.tabs.setCurrentIndex(click["tab"])
+        qa.processEvents()
+        for b in w.findChildren(QPushButton):
+            if b.text() == click["text"]:
+                b.click()
         qa.processEvents()
     loaded = ""
     if load_run is not None:            # the Runs tab's Load settings on one run
@@ -372,9 +381,10 @@ def python_tabs(qa, A, jobs, which, advanced=None, check=None, load_run=None):
                                            "check": json.loads(json.dumps(checked)), "loaded": loaded})
 
 
-def app_tabs(jobs, which, tmp, advanced=None, check=None, env=None, load_run=None):
+def app_tabs(jobs, which, tmp, advanced=None, check=None, env=None, load_run=None, click=None):
     req = tmp / "tabs.json"
     req.write_text(json.dumps({"jobs": jobs, "tabs": which, **({} if advanced is None else {"advanced": advanced}),
+                               **({} if click is None else {"click": click}),
                                **({} if check is None else {"check": check}),
                                **({} if load_run is None else {"load_run": load_run})}))
     pr = subprocess.run([str(APP), "--dump-tabs", str(req)], capture_output=True, text=True, timeout=300,
@@ -442,7 +452,7 @@ def tab_cases(root, own):
     for d in base.values():
         if "data_root" in d:
             d["data_root"] = str(root)
-    base["spec"].update(sim=sim, snapshots=[4, 33], slice_plane=plane, fields=["density_a", "tweb_a"])
+    base["spec"].update(sim=sim, snapshots=[4, 33], slice_plane=plane, fields=["density_a", "vorticity_a"])
     base["plots"].update(sim=sim, snapshots=[33], sets=["fields", "voidcat"])
     base["pipeline"].update(sims=[sim], planes=4, supersample=2)
     base["data"].update(sim=sim, snapshots=[50, 99], download_groupcats=True, merge_trees=True)
@@ -492,6 +502,37 @@ def t_tabs(qa, A, tmp):
         bad.extend(d[:6])
     assert not bad, f"{len(bad)} differences (C++, Python): " + "\n".join(repr(b)[:400] for b in bad[:24])
     print(f"        {n} panels compared")
+
+
+def t_tng_file(qa, A, tmp):
+    """A file of one's own on the Grids tab that is a snapshot of a simulation in the data root: the note under the
+    File row says which, and its button puts the Grids page on that simulation with that snapshot ticked; a file
+    elsewhere has no note (the Qt app == the launcher with the Grids tab's two inputs)."""
+    root, own = tab_root(tmp)
+    base = tab_cases(root, own)[1][1]
+    bad = []
+    for name, file, click in (("a TNG snapshot", root / "TNG50" / "TNG50-3-Dark" / "snapdir_099" / "combined_099.hdf5",
+                               None),
+                              ("its button", root / "TNG50" / "TNG50-3-Dark" / "snapdir_099" / "combined_099.hdf5",
+                               {"tab": 2, "text": "Use the simulation"}),
+                              ("a file elsewhere", own / "snap.hdf5", None)):
+        jobs = json.loads(json.dumps(base))
+        jobs["custom"]["input_file"] = str(file)
+        want = python_tabs(qa, A, jobs, [2, 1], click=click)
+        got = app_tabs(jobs, [2, 1], tmp, click=click)
+        for wt, gt in zip(want["tabs"], got["tabs"]):
+            for part in ("bar", "data_panel", "page", "panel"):
+                bad.extend(diff(gt[part], wt[part], f"{name}: tab {wt['tab']} {part}")[:4])
+        bad.extend(diff(got["jobs"], want["jobs"], f"{name}: jobs read back")[:6])
+        note = got["tabs"][0]["data_panel"]["layout"][-1]
+        shown = not note["field"]["hidden"]
+        assert shown == (name != "a file elsewhere"), (name, note)       # (tab 2 dumped first: the file's page)
+        if shown:
+            assert note["field"]["layout"][0]["text"] == "This is snapshot 099 of TNG50-3-Dark in the data root.", note
+        if click:
+            assert got["jobs"]["spec"]["sim"] == "TNG50-3-Dark" and got["jobs"]["spec"]["snapshots"] == [99], \
+                got["jobs"]["spec"]
+    assert not bad, f"{len(bad)} differences (C++, Python): " + "\n".join(repr(b)[:400] for b in bad[:24])
 
 
 def check_snapshot(own):
@@ -637,7 +678,7 @@ def t_load_settings(qa, A, tmp):
 
 def t_menus(qa, A, tmp):
     """The menu bar: File, Edit, View, Run, Queue, Figures, Runs and Help hold the launcher's items, in its order, with
-    its shortcuts (the Runs menu adds 'Build Void Catalogue', the Explore menu 'Open Output Folder…')."""
+    its shortcuts (the Runs menu adds 'Build Void Catalogue' and 'Write Mean-Field Grids', the Explore menu 'Open Output Folder…')."""
     from PySide6.QtGui import QKeySequence
     jobs = tab_cases(*tab_root(tmp))[0][1]
     req = tmp / "menus.json"
@@ -660,7 +701,7 @@ def t_menus(qa, A, tmp):
     w.deleteLater()
     qa.processEvents()
     assert list(got) == list(want), (list(got), list(want))
-    got["Runs"] = [it for it in got["Runs"] if it == "-" or it[0] != "Build Void Catalogue"]
+    got["Runs"] = [it for it in got["Runs"] if it == "-" or it[0] not in ("Build Void Catalogue", "Write Mean-Field Grids")]
     got["Explore"] = [it for it in got["Explore"] if it == "-" or it[0] != "Open Output Folder…"]   # (the app's own)
     bad = [(t, got[t], want[t]) for t in got if got[t] != want[t]]
     assert not bad, "menus differ (C++, Python): " + "\n".join(repr(b) for b in bad)
@@ -733,12 +774,17 @@ def app_part():
     from PySide6.QtWidgets import QApplication
     qa = QApplication.instance() or QApplication([])
     import app as A
+    _reference_patches.apply_app(A)       # (the Grids tab's two inputs, as the Qt app lays them out)
     tmp = TMP / "app"
     tmp.mkdir(exist_ok=True)
-    check("the five job tabs, the data panel and the run panel's checks: the Qt app's widgets == the launcher's, "
-          "widget by widget (fresh, a data root with a simulation, standard DTFE / Fast / 2D / plan only, a slice "
-          "stack, the Advanced groups loaded, switched on and off), and the jobs read back from the widgets",
+    check("the job tabs (the Grids tab's two inputs: its pages for a TNG simulation and for a file of one's own), the "
+          "data panel and the run panel's checks: the Qt app's widgets == the launcher's, widget by widget (fresh, a "
+          "data root with a simulation, standard DTFE / Fast / 2D / plan only, a slice stack, the Advanced groups "
+          "loaded, switched on and off), and the jobs read back from the widgets",
           lambda: t_tabs(qa, A, tmp), required=True)
+    check("a file of one's own that is a snapshot of a simulation in the data root: the note under the File row, its "
+          "button (that simulation and snapshot on the Grids page), no note for a file elsewhere (the Qt app == the "
+          "launcher)", lambda: t_tng_file(qa, A, tmp), required=True)
     check("Check memory on the Custom snapshot, Grids and Pipeline tabs (the programs' own reports at a fixed budget: "
           "fits, over budget, a failed pass, nothing to check): status, records, log, plan, the tab's checks after it "
           "(the Qt app == the launcher)", lambda: t_check(qa, A, tmp), required=True)

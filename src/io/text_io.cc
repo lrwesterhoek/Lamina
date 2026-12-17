@@ -49,7 +49,7 @@ void readTextFile(std::string filename,
     // each particle line is: posX, posY, posZ, weight(=mass). Velocity/scalar arrays are NOT
     // requested: they would be flagged assigned but never filled, and transferData would copy
     // the uninitialized buffers into the particles (the particles' zero defaults apply instead).
-    Real *positions = readData->position(noParticles);
+    PosReal *positions = readData->position(noParticles);
     Real *weights = readData->weight(noParticles);    // weights = particle/galaxy masses
 
 
@@ -83,7 +83,7 @@ void readTextFile_positions(std::string filename,
         inputFile >> userOptions->boxCoordinates[i];
 
     // assumes each particle line is: posX, posY, posZ
-    Real *positions = readData->position(noParticles);
+    PosReal *positions = readData->position(noParticles);
 
     for (int i=0; i<noParticles; ++i)
     {

@@ -1,6 +1,6 @@
 /*  Resume for a killed partitioned run (PS-DTFE and standard DTFE): the partition loop CHECKPOINTS its merged
     accumulators after each merge (under the merge mutex) to <output>.runlog.checkpoint/checkpoint or, with --scratch-dir,
-    <scratch>/<basename>.<FNV-1a hash of the absolute output path>.runlog.checkpoint/checkpoint (config.sh mirrors it). */
+    <scratch>/<basename>.<FNV-1a hash of the absolute output path>.runlog.checkpoint/checkpoint (lamina run and tests/lib.sh mirror it). */
 
 // ATOMIC: one file holds the manifest (a text header) and the grids, written as 'checkpoint.tmp.<pid>' and renamed over
 // 'checkpoint', so a kill never leaves a manifest that disagrees with its grids (the resume would add partitions
@@ -31,15 +31,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <dirent.h>
+#include "posix_compat.h"
 #include <fstream>
 #include <functional>
 #include <signal.h>
 #include <sstream>
 #include <string>
-#include <sys/stat.h>
-#include <sys/statvfs.h>
-#include <unistd.h>
 #include <vector>
 
 #include "define.h"
@@ -90,10 +87,10 @@ inline void forEachAccumulator(Quantities &q, F &&f)
 // the output path made absolute with the current directory (not resolved: the output need not exist yet)
 inline std::string absoluteOutput(std::string const &out)
 {
-    if ( not out.empty() and out[0] == '/' ) return out;
+    if ( lamina_is_abs( out ) ) return lamina_slashes( out );
     char buf[4096];
     if ( ::getcwd( buf, sizeof(buf) ) == nullptr ) return out;
-    return std::string( buf ) + "/" + out;
+    return std::string( buf ) + "/" + lamina_slashes( out );
 }
 
 inline uint64_t fnv1a(std::string const &s)
@@ -110,7 +107,7 @@ inline std::string hexOf(uint64_t h)
     return buf;
 }
 
-// where this run's checkpoint lives (the header comment); config.sh ps_checkpoint_dir mirrors this
+// where this run's checkpoint lives (the header comment); lamina run's checkpoint_dir and tests/lib.sh's mirror this
 inline std::string directoryFor(User_options const &u)
 {
     if ( u.scratchDir.empty() )
@@ -493,7 +490,7 @@ inline bool write(Quantities &u, Quantities &a, std::string &why)
     ok = ok and std::fflush( f ) == 0 and ::fsync( ::fileno( f ) ) == 0;
     int const err = errno;
     ok = ( std::fclose( f ) == 0 ) and ok;
-    if ( not ok or std::rename( tmp.c_str(), ( c.dir + "/checkpoint" ).c_str() ) != 0 )
+    if ( not ok or lamina_rename( tmp.c_str(), ( c.dir + "/checkpoint" ).c_str() ) != 0 )
     {
         why = std::string( "writing '" ) + tmp + "' failed: " + std::strerror( ok ? errno : err );
         std::remove( tmp.c_str() );
@@ -710,7 +707,11 @@ inline void afterMerge(int const pi, bool const skipped, Quantities &u, Quantiti
     if ( hookNow )
     {   // the test hook: die here as a SIGKILL would, the checkpoint just written
         std::fflush( nullptr );
+#ifdef _WIN32
+        std::_Exit( 128 + SIGKILL );   // (Windows has no SIGKILL to raise)
+#else
         ::raise( SIGKILL );
+#endif
     }
 }
 

@@ -52,9 +52,9 @@ std::vector<double> ladder(double anchor, double step, double lo, double hi, int
 }  // namespace
 
 std::string why_not(const std::string& field, const std::string& cmap, bool /*compare*/) {
-    if (field == "hidden_streams" || field == "caustic" || field == "caustic_class" || field == "tweb" || field == "vweb")
-        return "No contours on a class map (T-web or V-web class, caustic flags): its colours are classes";
-    if (cmap == "tab10" || cmap == "web classes")
+    if (field == "hidden_streams" || field == "caustic" || field == "caustic_class")
+        return "No contours on a class map (caustic flags): its colours are classes";
+    if (cmap == "tab10")
         return "No contours with a colour map of discrete colours (" + cmap + "): choose a continuous one";
     return "";
 }
@@ -208,6 +208,30 @@ struct Tracer {
         t = std::isfinite(t) ? std::min(std::max(t, 0.0), 1.0) : 0.5;
         return {double(i) + t * double(qi - i), double(j) + t * double(qj - j)};
     }
+    // the pieces of level L in the cell (I, J) with corners a, b, c, d (finite), appended to out
+    static void cell_pieces(double a, double b, double c, double d, double L, int64_t I, int64_t J, int64_t nc,
+                            std::vector<std::array<int64_t, 2>>& out) {
+        const int cs = int(a >= L) + 2 * int(b >= L) + 4 * int(c >= L) + 8 * int(d >= L);
+        if (cs == 0 || cs == 15) return;
+        auto key = [&](int edge) {
+            switch (edge) {
+                case 0: return 2 * (I * nc + J);
+                case 1: return 2 * ((I + 1) * nc + J) + 1;
+                case 2: return 2 * (I * nc + J + 1);
+                default: return 2 * (I * nc + J) + 1;
+            }
+        };
+        if (cs == 5 || cs == 10) {
+            // the asymptotic decider: the bilinear surface's value at its saddle says which corners connect
+            const double den = a + c - b - d;
+            const double saddle = den != 0 ? (a * c - b * d) / den : 0.25 * (a + b + c + d);
+            const bool x = (cs == 5) == (saddle >= L);        // cut off b and d
+            out.push_back({key(x ? 0 : 3), key(x ? 1 : 0)});
+            out.push_back({key(x ? 2 : 1), key(x ? 3 : 2)});
+        } else {
+            out.push_back({key(kFirst[cs][0]), key(kFirst[cs][1])});
+        }
+    }
     std::vector<std::array<int64_t, 2>> pieces() const {
         std::vector<std::array<int64_t, 2>> out;
         auto at = [&](int64_t i, int64_t j) { return v[size_t(i * nc + j)]; };
@@ -215,22 +239,57 @@ struct Tracer {
             for (int64_t J = 0; J + 1 < nc; J++) {
                 const double a = at(I, J), b = at(I + 1, J), c = at(I + 1, J + 1), d = at(I, J + 1);
                 if (!(std::isfinite(a) && std::isfinite(b) && std::isfinite(c) && std::isfinite(d))) continue;
-                const int cs = int(a >= L) + 2 * int(b >= L) + 4 * int(c >= L) + 8 * int(d >= L);
-                if (cs == 0 || cs == 15) continue;
-                if (cs == 5 || cs == 10) {
-                    // the asymptotic decider: the bilinear surface's value at its saddle says which corners connect
-                    const double den = a + c - b - d;
-                    const double saddle = den != 0 ? (a * c - b * d) / den : 0.25 * (a + b + c + d);
-                    const bool x = (cs == 5) == (saddle >= L);        // cut off b and d
-                    out.push_back({key(x ? 0 : 3, I, J), key(x ? 1 : 0, I, J)});
-                    out.push_back({key(x ? 2 : 1, I, J), key(x ? 3 : 2, I, J)});
-                } else {
-                    out.push_back({key(kFirst[cs][0], I, J), key(kFirst[cs][1], I, J)});
-                }
+                cell_pieces(a, b, c, d, L, I, J, nc, out);
             }
         return out;
     }
 };
+
+// Every level's pieces in one pass over the cells (the same pieces in the same order as Tracer::pieces per level): a
+// level crosses a cell only when min < L <= max of its corners, so a cell is looked at once whatever the number of
+// levels (a map's 20-odd levels each scanning the whole grid cost most of a contoured slice's time). Rows in chunks
+// side by side, each chunk's pieces appended in chunk order.
+using Pieces = std::vector<std::array<int64_t, 2>>;
+std::vector<Pieces> all_pieces(const std::vector<double>& v, int64_t nr, int64_t nc, const std::vector<double>& levels,
+                               const std::atomic<bool>* cancel) {
+    const size_t nl = levels.size();
+    std::vector<size_t> order;                     // the finite levels, ascending
+    for (size_t k = 0; k < nl; k++)
+        if (std::isfinite(levels[k])) order.push_back(k);
+    std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return levels[x] < levels[y]; });
+    std::vector<double> sorted;
+    for (size_t k : order) sorted.push_back(levels[k]);
+    std::vector<Pieces> out(nl);
+    if (nr < 2 || nc < 2 || order.empty()) return out;
+    const int64_t rows = nr - 1;
+    const int64_t chunks = std::min<int64_t>(rows, 64);
+    std::vector<std::vector<Pieces>> part(static_cast<size_t>(chunks), std::vector<Pieces>(nl));
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int64_t ch = 0; ch < chunks; ch++) {
+        if (cancel && cancel->load(std::memory_order_relaxed)) continue;
+        auto& mine = part[size_t(ch)];
+        for (int64_t I = ch * rows / chunks; I < (ch + 1) * rows / chunks; I++) {
+            const double* r0 = v.data() + I * nc;
+            const double* r1 = r0 + nc;
+            for (int64_t J = 0; J + 1 < nc; J++) {
+                const double a = r0[J], b = r1[J], c = r1[J + 1], d = r0[J + 1];
+                if (!(std::isfinite(a) && std::isfinite(b) && std::isfinite(c) && std::isfinite(d))) continue;
+                const double lo = std::min(std::min(a, b), std::min(c, d)), hi = std::max(std::max(a, b), std::max(c, d));
+                // the levels with lo < L <= hi
+                size_t q = size_t(std::upper_bound(sorted.begin(), sorted.end(), lo) - sorted.begin());
+                for (; q < sorted.size() && sorted[q] <= hi; q++)
+                    Tracer::cell_pieces(a, b, c, d, sorted[q], I, J, nc, mine[order[q]]);
+            }
+        }
+    }
+    for (size_t k = 0; k < nl; k++) {
+        size_t n = 0;
+        for (const auto& pc : part) n += pc[k].size();
+        out[k].reserve(n);
+        for (const auto& pc : part) out[k].insert(out[k].end(), pc[k].begin(), pc[k].end());
+    }
+    return out;
+}
 
 // the pieces chained into lines: open ones from an end, then the closed loops. On a periodic grid a line runs on across
 // the edge (its points unwrapped: they leave the grid and come back a period on); a loop round the torus stays open.
@@ -272,8 +331,7 @@ private:
     std::vector<std::array<int64_t, 2>> two_;
 };
 
-std::vector<Polyline> chain(const Tracer& tr) {
-    const auto pcs = tr.pieces();
+std::vector<Polyline> chain(const Tracer& tr, const Pieces& pcs) {
     const EdgeIndex at_edge(tr, pcs);
     std::vector<char> used(pcs.size(), 0);
     std::vector<Polyline> out;
@@ -316,6 +374,7 @@ std::vector<Polyline> chain(const Tracer& tr) {
         if (!used[p]) out.push_back(walk(int64_t(p), pcs[p][0]));
     return out;
 }
+std::vector<Polyline> chain(const Tracer& tr) { return chain(tr, tr.pieces()); }
 
 // an unwrapped line folded back onto the grid: cut where it crosses a periodic edge, each part carrying the
 // neighbouring point from across the edge so both sides are drawn up to it
@@ -410,7 +469,8 @@ Traced trace(const std::vector<double>& plane, int64_t rows, int64_t cols, const
         t.lines.resize(levels.size());
         return t;
     }
-    const int64_t f = std::max<int64_t>(1, std::max(r1 - r0, c1 - c0) / std::max<int64_t>(1, o.target));
+    int64_t f = std::max<int64_t>(1, std::max(r1 - r0, c1 - c0) / std::max<int64_t>(1, o.target));
+    if (o.max_side > 0) f = std::max(f, (std::max(r1 - r0, c1 - c0) + o.max_side - 1) / o.max_side);
     t.factor = f;
     // one block of margin past the window (the lines run on to its edge), on block boundaries from the plane's origin
     r0 = std::max<int64_t>(0, (r0 / f - 1) * f), c0 = std::max<int64_t>(0, (c0 / f - 1) * f);
@@ -434,13 +494,14 @@ Traced trace(const std::vector<double>& plane, int64_t rows, int64_t cols, const
             a[size_t(I * nc + J)] = cnt ? sum / double(cnt) : std::numeric_limits<double>::quiet_NaN();
         }
     const double off_r = double(r0) + 0.5 * double(f - 1), off_c = double(c0) + 0.5 * double(f - 1);
-    t.lines.resize(levels.size());          // the levels traced side by side (each its own lines: the same result)
+    t.lines.resize(levels.size());          // the levels chained side by side (each its own lines: the same result)
+    const std::vector<Pieces> pcs = all_pieces(a, nr, nc, levels, o.cancel);
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t k = 0; k < levels.size(); k++) {
         const double L = levels[k];
         std::vector<Polyline> lines;
-        if (nr >= 2 && nc >= 2 && std::isfinite(L))
-            for (auto& ln : chain(Tracer{a, nr, nc, L, wrap_r ? br : 0, wrap_c ? bc : 0})) {
+        if (nr >= 2 && nc >= 2 && std::isfinite(L) && !(o.cancel && o.cancel->load(std::memory_order_relaxed)))
+            for (auto& ln : chain(Tracer{a, nr, nc, L, wrap_r ? br : 0, wrap_c ? bc : 0}, pcs[k])) {
                 chaikin(ln, o.smooth);
                 for (auto& part : fold(std::move(ln), wrap_r ? br : 0, wrap_c ? bc : 0)) {
                     for (auto& p : part.pts) p = {off_r + p[0] * double(f), off_c + p[1] * double(f)};
@@ -601,6 +662,7 @@ std::optional<MapLines> map_lines(const std::vector<double>& plane, int64_t rows
     m.colours = colours(m.levels, lo, hi, cmap);
     m.styles = styles(m.plan, m.levels, o.diverging, log);
     Traced t = trace(scaled(plane, log), rows, cols, m.levels, o);
+    if (o.cancel && o.cancel->load()) return std::nullopt;       // (cut short: thrown away)
     m.lines = std::move(t.lines);
     m.factor = t.factor;
     const int64_t wr = (o.window.r1 < 0 ? rows : o.window.r1) - o.window.r0;

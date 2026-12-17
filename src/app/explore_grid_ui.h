@@ -64,7 +64,7 @@ struct GridContext {
     bool log = false, smooth3d = false, contours = false;
     int axis = 0, detail = 0;
     int64_t index = 0;
-    double clip = 1.0, smooth_mpc = 0;
+    double clip = 0.0, smooth_mpc = 0;
     std::string position;              // the map's place as text ('x = 17.50 Mpc'; '' for a 2D output)
     // the map's hi-res slice stack ('' none) and the stack's cell shown; 'index' is then the grid's cell holding it
     std::string stack;
@@ -108,7 +108,7 @@ struct GridRequest {
     std::vector<std::optional<GridPanelSpec>> panels;
     int rows = 1, cols = 2, axis = 0, detail = 0;
     double position = 0, rel = 0.5;     // the map's slice: its place along the axis (Mpc), and as a fraction
-    double clip = 1.0, smooth_mpc = 0;
+    double clip = 0.0, smooth_mpc = 0;
     bool smooth3d = false, shared = true, merged = false, contours = false;
     std::string gradient = "stored", position_text;
     int64_t max_tile = 1024;
@@ -325,6 +325,7 @@ private:
     std::vector<std::shared_ptr<const explore::OutputSet>> outputs_;
     std::map<int, std::array<std::string, 3>> type_pref_;    // a row's chosen type: (prefix, estimator, root)
     uint64_t serial_ = 0;
+    uint64_t submitted_ = 0;                            // the serial of the last request submitted
     std::shared_ptr<GridResult> last_;
 
     std::mutex m_;

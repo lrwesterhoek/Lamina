@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Finish a macOS app bundle after macdeployqt, so it loads nothing from outside itself and the system.
 
-Usage: scripts/bundle_fixup.py <App.app> [<library dir> ...]
+Usage: scripts/bundle_fixup.py [--rpath] <App.app> [<library dir> ...]
 
 macdeployqt copies Qt and the libraries it can find, but misses ones that a copied library loads through @rpath or
 @loader_path (Homebrew's boost program_options loads libboost_container that way), and copies plugins the app never
@@ -13,6 +13,10 @@ uses (svg icons, pdf, the virtual keyboard), whose own libraries it then cannot 
   3. gives the copies ids inside the bundle and drops rpaths outside it, then removes the frameworks and libraries
      nothing in the bundle loads any more;
   4. exits 1, naming them, when a reference still points outside the bundle.
+--rpath (the installer's bundle, scripts/package/macos_pkg.sh, whose programs DTFE, PS-DTFE and lamina live in
+Contents/Resources/lamina): the copies are referenced as @rpath/<name> instead of @executable_path/../Frameworks/,
+and every executable of the bundle gets an rpath to Contents/Frameworks relative to itself (@loader_path/...), so a
+program started from anywhere in the bundle finds them.
 The caller signs the bundle again afterwards (install_name_tool breaks the signatures)."""
 import os
 import shutil
@@ -89,12 +93,21 @@ def resolve(ref: str, origin: Path, origin_rpaths, dirs):
     return None
 
 
+def is_executable(p: Path) -> bool:
+    r = subprocess.run(["otool", "-hv", str(p)], capture_output=True, text=True)
+    return " EXECUTE " in r.stdout
+
+
 def main():
-    if len(sys.argv) < 2:
+    args = sys.argv[1:]
+    use_rpath = "--rpath" in args
+    args = [a for a in args if a != "--rpath"]
+    if not args:
         print(__doc__)
         return 2
-    app = Path(sys.argv[1]).resolve()
-    dirs = sys.argv[2:]
+    app = Path(args[0]).resolve()
+    dirs = args[1:]
+    ref_pre = "@rpath/" if use_rpath else "@executable_path/../Frameworks/"
     fw = app / "Contents" / "Frameworks"
     fw.mkdir(parents=True, exist_ok=True)
     exe_dir = app / "Contents" / "MacOS"
@@ -106,6 +119,7 @@ def main():
             print(f"removed unused plugin {p.relative_to(app)}")
     # 2. copy what is loaded from outside, until nothing new is
     origin = {}                                 # a copy in the bundle -> where it came from
+    copied = {}                                 # and back: a library's real file -> its copy
     changed = True
     while changed:
         changed = False
@@ -120,15 +134,20 @@ def main():
                 found = resolve(ref, src, src_rp, dirs)
                 if found is None:
                     continue                            # (named at the end, if its binary is still there)
-                dest = fw / found.name
+                # the copy is named as the reference names it (libhdf5.320.dylib, not the file the link points at,
+                # libhdf5.320.1.0.dylib), which is the name macdeployqt gives its copies: one library, one copy. Two
+                # copies of one library are two instances of it in a process (HDF5's ids from one are unknown to
+                # the other: PS-DTFE then finds no attributes in any snapshot)
+                dest = copied.get(found) or fw / Path(ref).name
                 if not dest.exists():
                     shutil.copy2(found, dest)
                     os.chmod(dest, 0o755)
-                    subprocess.run(["install_name_tool", "-id", f"@executable_path/../Frameworks/{dest.name}",
+                    subprocess.run(["install_name_tool", "-id", f"{ref_pre}{dest.name}",
                                     str(dest)], check=True, capture_output=True)
                     origin[dest] = found
+                    copied[found] = dest
                     print(f"copied {found} -> Contents/Frameworks/{dest.name}")
-                subprocess.run(["install_name_tool", "-change", ref, f"@executable_path/../Frameworks/{dest.name}",
+                subprocess.run(["install_name_tool", "-change", ref, f"{ref_pre}{dest.name}",
                                 str(b)], check=True, capture_output=True)
                 changed = True
     # 2b. ids and rpaths that still name places outside the bundle (harmless to dyld, but they leak build paths)
@@ -141,6 +160,26 @@ def main():
         for rp in rpaths(b):
             if rp.startswith("/") and not rp.startswith(str(app)):
                 subprocess.run(["install_name_tool", "-delete_rpath", rp, str(b)], capture_output=True)
+    # 2c. --rpath: every executable finds Contents/Frameworks from where it is, and what macdeployqt wrote as
+    # @executable_path/../Frameworks/ (right only for Contents/MacOS) becomes @rpath/ too: a library both sides load
+    # is then found from Contents/Resources/lamina's programs as well
+    if use_rpath:
+        exe_pre = "@executable_path/../Frameworks/"
+        for b in binaries(app):
+            for ref in deps(b):
+                if ref.startswith(exe_pre):
+                    subprocess.run(["install_name_tool", "-change", ref, "@rpath/" + ref[len(exe_pre):], str(b)],
+                                   check=True, capture_output=True)
+            own = subprocess.run(["otool", "-D", str(b)], capture_output=True, text=True).stdout.splitlines()[1:]
+            if own and own[0].startswith(exe_pre):
+                subprocess.run(["install_name_tool", "-id", "@rpath/" + own[0][len(exe_pre):], str(b)],
+                               check=True, capture_output=True)
+        for b in binaries(app):
+            if str(b).startswith(str(fw)) or not is_executable(b):
+                continue
+            want = "@loader_path/" + os.path.relpath(fw, b.parent)
+            if want not in rpaths(b):
+                subprocess.run(["install_name_tool", "-add_rpath", want, str(b)], check=True, capture_output=True)
     # 3. drop what nothing loads (the unused plugins' frameworks)
     def key(ref):
         for pre in ("@executable_path/../Frameworks/", "@rpath/", "@loader_path/../Frameworks/"):

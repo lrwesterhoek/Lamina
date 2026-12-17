@@ -99,8 +99,20 @@ def build_cache(rng):
     write_tess(d / "tess_g00_p0.tess", desc(snap, lag, ((2, 2, 2), 0), fmt="2"))      # an old format
     write_tess(d / "tess_h00_p0.tess", desc(snap, lag, ((2, 2, 2), 1)), body=b"BROKEN!!")
     (d / "tess_i00_p0.tess").write_bytes(b"garbage")
-    write_flat(d / "tess_j00_p0.tess.flat", desc(snap, lag, ((5, 1, 1), 0)), fmt=2)  # a flat mesh of another format
+    write_flat(d / "tess_j00_p0.tess.flat", desc(snap, lag, ((5, 1, 1), 0)), fmt=3)  # a flat mesh of another format
     write_tess(d / "tess_k00_p0.tess", desc(snap, None, ((2, 2), 0), region=(0, 40, 0, 40)))   # a 2D split
+    # a 4x4x4 split of Lagrangian-padded partitions (a 'lagPadding=' line) written by two runs of another Eulerian
+    # '--padding' (the binary loads either twin: cache_key_lines.h cacheMatchKey), and a double build's partitions
+    for k in range(6):
+        reg = (k, 40 + k, 0, 40, 0, 40)
+        for pad, tag in (("29.3", "m"), ("2.93", "n")):
+            if tag == "n" and k >= 4:
+                continue
+            write_tess(d / f"tess_{tag}{k:02d}_p-1.tess", desc(snap, lag, ((4, 4, 4), -1), region=reg,
+                                                              extra=f"\ndim=3 real=4 velComp=3\npadding={pad},\nlagPadding=8"))
+    for k in range(3):
+        write_tess(d / f"tess_o{k:02d}_p-1.tess", desc(snap, lag, ((4, 4, 4), -1), region=(k, 40 + k, 0, 40, 0, 40),
+                                                       extra="\ndim=3 real=8 velComp=3\npadding=29.3,\nlagPadding=8"))
     (d / "globals_1.txt").write_text(f"input={os.path.realpath(snap)} {stamp(snap)}\n"
                                      f"lagrange={os.path.realpath(lag)} {stamp(lag)}\nend\n")
     (d / "globals_2.txt").write_text(f"input={os.path.realpath(other)} {stamp(other)}\n")   # no 'end'
@@ -137,12 +149,17 @@ def t_sets_state_globals():
                     q = {"cache": str(d), "snapshot": str(s), "lagrangian": str(lg) if lg else ""}
                     if per is not None:
                         q["periodic"] = per
-                    me = tess(dict(q, op="sets"))[0]
-                    py = G.cached_partition_sets(d, s, lg, per)
-                    want = {",".join(map(str, k)): [{"tess": str(e["tess"]), "occ": str(e["occ"]) if e["occ"] else None,
-                                                     "bytes": e["bytes"], "region": e["region"],
-                                                     "periodic": e["periodic"]} for e in v] for k, v in py.items()}
-                    assert me == want, (me, want)
+                    for real in (0, 4, 8):
+                        me = tess(dict(q, op="sets", real=real))[0]
+                        py = G.cached_partition_sets(d, s, lg, per, real)
+                        want = {",".join(map(str, k)): [{"tess": str(e["tess"]), "occ": str(e["occ"]) if e["occ"] else
+                                                         None, "bytes": e["bytes"], "region": e["region"],
+                                                         "periodic": e["periodic"]} for e in v] for k, v in py.items()}
+                        assert me == want, (me, want)
+                        if s == snap and lg == lag and per is not False:
+                            # twins once (6 partitions, 4 of them cached twice), the double build's only when asked
+                            m = [Path(e["tess"]).name[5] for e in py.get((4, 4, 4), [])]
+                            assert m == {0: ["m"] * 6 + ["o"] * 3, 4: ["m"] * 6, 8: ["o"] * 3}[real], (real, m)
                     for ps in (True, False):
                         me = tess(dict(q, op="state", phase_space=ps))[0]
                         py = G.tessellation_state(d, s, lg, per, ps)
@@ -186,7 +203,8 @@ def t_touches():
 
 
 check("server_cost: a query server's particles, memory, budget, split and cache size, as grids.py", t_cost)
-check("cached_partition_sets, tessellation_state, globals_recorded and read_occupancy on made-up cache folders, as "
-      "grids.py", t_sets_state_globals)
+check("cached_partition_sets (twins of another padding once, a precision filter), tessellation_state, globals_recorded and "
+      "read_occupancy on made-up cache folders, as grids.py", t_sets_state_globals,
+      windows="grids.py (the launcher's Python reference) records and compares the snapshot's path as Windows' Python spells it")
 check("occupancy_touches on random maps and windows (periodic or not), as grids.py", t_touches)
 raise SystemExit(summary())

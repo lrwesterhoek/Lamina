@@ -23,7 +23,13 @@ struct PSFxState
     bool faceCompact = false;
     // '--ps-no-mass-flux': no momentum words (faceP stays empty)
     bool faceMomentum = true;
+    // which face sums: the velocity's (faceS, faceN, faceP: the face gradient) and the density's ('densityGradient_a':
+    // faceR, the cell's mean density gradient by Gauss); and the whole momentum vector's (faceM: with faceR the
+    // density-weighted velocity's derivatives, 'divergenceRho_a' ...)
+    bool faceVelocity = false, faceDensity = false, faceMomentum3 = false;
     PSFxWords faceS, faceN, faceP;   // (faceP: the normal momentum through each face, the mass flux)
+    PSFxWords faceR;                 // (the stream density rho_s/rho_bar integrated over each face)
+    PSFxWords faceM;                 // (the momentum rho_s v_s,j integrated over each face, 3 per face)
     Real const *gridDx = nullptr;
     // the bounds the GPU extraction summed for this pass (same tets, same block order), kept for the face sums' units so no
     // second bound walk runs after a GPU deposit (psFxBoundsFromGpu says when they stand in for the walk's)
@@ -39,7 +45,7 @@ struct PSFxState
     // forgets the face words and their units (a walk beside the GPU deposit that is thrown away)
     void faceRelease()
     {
-        for (PSFxWords *const p : { &faceS, &faceN, &faceP }) p->release();
+        for (PSFxWords *const p : { &faceS, &faceN, &faceP, &faceR, &faceM }) p->release();
     }
 
     // the Real accumulator of grid g, allocated (zeroed) if the pass has none yet: a grid that is not a fixed-point
@@ -242,8 +248,8 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
     Box &boxCoordinates = passCtx.boxCoordinates;
     size_t const noTotalCells = passCtx.noTotalCells;
     bool const windowMode = passCtx.windowMode;
-    auto windowTouched = [&passCtx](Real const (&ep)[NO_DIM+1][NO_DIM]) { return psWindowTouched( passCtx, ep ); };
-    auto const outsideWindow = [&](Real const (&ep)[NO_DIM+1][NO_DIM]) { return windowMode && !windowTouched(ep); };
+    auto windowTouched = [&passCtx](PosReal const (&ep)[NO_DIM+1][NO_DIM]) { return psWindowTouched( passCtx, ep ); };
+    auto const outsideWindow = [&](PosReal const (&ep)[NO_DIM+1][NO_DIM]) { return windowMode && !windowTouched(ep); };
     size_t const BLK = 256;
     size_t const nBlocks = passCtx.noTotalCellsFile / BLK + 1;   // (a window-loaded partition: the file's blocks)
     double const profT0 = PSCpuProfile::on() ? PSCpuProfile::now() : 0.;   // LAMINA_CPU_PROFILE: the walk's time
@@ -298,7 +304,7 @@ static PSFixedBounds psFxBoundWalk(PSPassCtx const &passCtx, PSFxState const &fx
                     KeptPart &K = keptPart[th];
                     PSKeptList const &P = *kept;
                     if ( !psFilterCell( cell, userOptions, boxCoordinates, true, &K.nDeg, geo, false,
-                                        [&P](Real const (&ep)[NO_DIM+1][NO_DIM])
+                                        [&P](PosReal const (&ep)[NO_DIM+1][NO_DIM])
                                         { return psEarlyWindowOut( ep, P.boxL, P.dxL, P.nGridL, P.periodic, P.subOriginL,
                                                                    P.subDimsL ); } ) )
                         continue;
@@ -423,7 +429,8 @@ static void psFaceWalk(PSPassCtx const &passCtx, PSFxState &fx, bool const psVer
     auto faceRun = [&](size_t const th)
     {
         FixedShareDropSinkScope const sink( dropsOut ? &dropPart[th * FX_DROP_SLOTS] : nullptr );
-        PSFxSink const S = fx.faceS.sink( th ), N = fx.faceN.sink( th ), P = fx.faceP.sink( th );
+        PSFxSink const S = fx.faceS.sink( th ), N = fx.faceN.sink( th ), P = fx.faceP.sink( th ), R = fx.faceR.sink( th ),
+                       M = fx.faceM.sink( th );
         size_t idx = 0;
         for (auto it = PS_FINITE_CELLS_BEGIN; it != PS_FINITE_CELLS_END; ++it, ++idx)
         {
@@ -433,7 +440,7 @@ static void psFaceWalk(PSPassCtx const &passCtx, PSFxState &fx, bool const psVer
             // (the span test as the filter's early reject: on the wrapped positions the loop tests, before the inverse;
             // with the loop's face-only case, a tetrahedron outside the grid that owns an upper boundary section)
             if ( !psFilterCell(cell, userOptions, boxCoordinates, true, NULL, geo, false,
-                               [&](Real const (&ep)[NO_DIM+1][NO_DIM])
+                               [&](PosReal const (&ep)[NO_DIM+1][NO_DIM])
                                { return !psLoopSpanReaches( ep, boxL, dxL, nGridL, periodic, windowMode, subOriginL, subDimsL )
                                         && !psOwnsUpperBoundarySection( ep, boxL, dxL, nGridL, periodic,
                                                                         windowMode ); }) )
@@ -468,7 +475,7 @@ static void psFaceWalk(PSPassCtx const &passCtx, PSFxState &fx, bool const psVer
             double const vTet = double(geo.cellAbsDet) / double(factorial(NO_DIM));
             double const rhoTet = ( vTet > 0. && avgDensity > 0. ) ? tetMass / ( vTet * avgDensity ) : 0.;
             psDepositFaces( geo.eulerPos, boxL, dxL, nGridL, periodic, subOriginL, subDimsL, 0L, LONG_MAX,
-                            velGrad, v0, S, N, P, rhoTet, atomic, fx.faceCompact );
+                            velGrad, v0, S, N, P, R, M, rhoTet, atomic, fx.faceCompact );
         }
     };
     {

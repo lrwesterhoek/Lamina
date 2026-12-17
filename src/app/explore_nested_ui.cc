@@ -85,9 +85,12 @@ constexpr const char* kGridZoomKindTip =
 // ------------------------------------------------------------------------------------------------ the controls
 void GridPanel::build_zoom(QVBoxLayout* v) {
     auto* zrow = new QHBoxLayout;
-    zoom_tick_ = new QCheckBox("nested zoom: drag a square on a panel, the next one shows it");
+    zoom_tick_ = new QCheckBox("nested zoom: a square dragged on a panel");
     zoom_tick_->setToolTip(kGridZoomTip);
     zrow->addWidget(zoom_tick_);
+    zrow->addStretch(1);
+    v->addLayout(zrow);
+    zrow = new QHBoxLayout;               // (the button below the tick: side by side they held the column wide)
     zoom_reset_ = new QPushButton("Reset the squares");
     zoom_reset_->setToolTip("Every square back to the middle third of the panel before it");
     zoom_reset_->setEnabled(false);

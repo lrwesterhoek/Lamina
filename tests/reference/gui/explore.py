@@ -69,13 +69,12 @@ HEAVY_HEADROOM_GB = 4.0
 # the choice of a phase-space output's velocity derivatives (grids.py, GRADIENT_FIELDS): its items and tip
 PS_GRADIENT_ITEMS = (("mean field ∇⟨v⟩: from the mean velocity, as standard DTFE", "mean-field"),
                      ("stored grids: the stream average ⟨∇v⟩ (an Exact run stores ∇⟨v⟩)", "stored"))
-PS_GRADIENT_TIP = ("How a phase-space output's velocity divergence, shear, vorticity, gradient and V-web are "
+PS_GRADIENT_TIP = ("How a phase-space output's velocity divergence, shear, vorticity and gradient are "
                    "shown. Mean field (the default, as in the figure scripts): the derivatives of its mean "
                    "velocity grid, ∇⟨v⟩, the quantity standard DTFE stores, computed slice by slice from the "
-                   "velocity grid, or read whole where 'lamina meanfield' wrote the divergence and "
-                   "shear (the V-web at the run's own threshold). Stream average: the grids the program "
+                   "velocity grid, or read whole where 'lamina meanfield' wrote them. Stream average: the grids the program "
                    "stored, the average of each stream's own gradient ⟨∇v⟩, which differs in multi-stream cells "
-                   "(its divergence does not average to zero over the box, its V-web finds few filaments): a Fast "
+                   "(its divergence does not average to zero over the box): a Fast "
                    "run's, and an Exact run's in 2D or with the halo release. A standard-DTFE output, and a "
                    "phase-space Exact one in 3D (its derivatives from exact face sums), is always shown as "
                    "stored: its grids are the mean field. The hi-res slices and the point zooms are point "
@@ -114,7 +113,7 @@ SMOOTH3D_TIP = ("Smooth the whole cube in 3D instead of this slice: the slice of
                 "scrolling the layers is instant. The contours and the 3D view's planes follow it. A slice smoothed "
                 "in 2D is another field: its dark patches are not the sections of the 3D minima")
 
-CMAPS = ["viridis", "magma", "inferno", "cividis", "plasma", "RdBu_r", "coolwarm", "gray", "tab10", G.WEB_CMAP]
+CMAPS = ["viridis", "magma", "inferno", "cividis", "plasma", "RdBu_r", "coolwarm", "gray", "tab10"]
 AXES = ["x", "y", "z"]
 # the left pane's tabs under the always-shown Output and Map groups, in order
 PAGE_NAMES = ("Display", "Overlays", "Compare", "Zoom", "3D")
@@ -1723,8 +1722,8 @@ class ExploreControls(View3DMixin, VoidsMixin, CriticalMixin, SaveMixin, GridMix
     @staticmethod
     def _default_cmap(o, name: str, component: str) -> str:
         """A map's colours when its field or component is picked: RdBu_r about 0 for a signed quantity (not a norm),
-        the web classes' for a T-web / V-web class, magma for the density and the dispersion, else viridis."""
-        return "RdBu_r" if G.diverging(o, name, component) else G.WEB_CMAP if name in G.WEB_FIELDS else \
+        magma for the density and the dispersion, else viridis."""
+        return "RdBu_r" if G.diverging(o, name, component) else \
             "magma" if name in ("density", "dispersion") else "viridis"
 
     def _component_changed(self, *_):
@@ -2185,7 +2184,7 @@ class ExploreControls(View3DMixin, VoidsMixin, CriticalMixin, SaveMixin, GridMix
         j = self.compare.findData(keep) if keep is not None else 0
         self.compare.setCurrentIndex(max(j, 0))
         self.compare.blockSignals(False)
-        signed = G.diverging(o, name) or name in ("velocity", "tweb", "vweb")
+        signed = G.diverging(o, name) or name == "velocity"
         self.compare_mode.model().item(1).setEnabled(not signed)      # log A/B: positive fields only
         if signed:
             self.compare_mode.blockSignals(True)
@@ -2411,7 +2410,7 @@ class ExploreControls(View3DMixin, VoidsMixin, CriticalMixin, SaveMixin, GridMix
                 return self._position_text(req, units)
         else:
             self.view.colorbar.set(req["cmap"], res["vrange"], G.colourbar_label(label, req), req["log"],
-                                   levels=self._contour_marks(), classes=G.web_classes(o.dim))
+                                   levels=self._contour_marks())
             head = f"<b>{label}{comp}</b> — {o.title} — "
             sd, fct = self._pts_side, res.get("pts_factor") or 1
 
@@ -2632,8 +2631,7 @@ class ExploreControls(View3DMixin, VoidsMixin, CriticalMixin, SaveMixin, GridMix
         self.view.canvas.set_rgb(res["rgb"])
         label = self._gradient_label(full)
         comp = G.component_suffix(req["component"])
-        self.view.colorbar.set(req["cmap"], res["vrange"], G.colourbar_label(label, full), req["log"],
-                               classes=G.web_classes(3))
+        self.view.colorbar.set(req["cmap"], res["vrange"], G.colourbar_label(label, full), req["log"])
         head = (f"<b>{label}{comp}</b> — {o.title} — ")
         tail = f" — <i>coarse {c.n}³ preview while the full grid is read</i>"
         self._title_make = lambda units=None: head + self._position_text(full, units) + tail
@@ -2660,8 +2658,7 @@ class ExploreControls(View3DMixin, VoidsMixin, CriticalMixin, SaveMixin, GridMix
         o = full["output"]
         label = self._gradient_label(full)
         comp = G.component_suffix(req["component"])
-        self.view.colorbar.set(req["cmap"], res["vrange"], G.colourbar_label(label, full), req["log"],
-                               classes=G.web_classes(3))
+        self.view.colorbar.set(req["cmap"], res["vrange"], G.colourbar_label(label, full), req["log"])
         head = f"<b>{label}{comp}</b> — {o.title} — "
         h, w = res["rgb"].shape[:2]
         tail = f" — <i>quick {w}×{h} preview while the full slice is made</i>"

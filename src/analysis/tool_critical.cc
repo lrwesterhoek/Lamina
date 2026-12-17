@@ -2,6 +2,7 @@
 // (critical.h: the 'morse' rule by default, the thesis's with --method thesis), with each point's position, value,
 // nu = (value - mean) / std, the Hessian's eigenvalues, its persistence (morse) and whether it is also the extremum of its
 // footprint box (the void catalogue's rule). One JSON line on stdout (Explore reads it), kept in --cache-dir.
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
@@ -29,7 +30,7 @@ namespace fs = std::filesystem;
 
 namespace {
 
-constexpr const char* kFormat = "lamina-critical-2";
+constexpr const char* kFormat = "lamina-critical-9";   // 7: persistence partners first; 8: strong in the cut's units; 9: partner radius 0.1 sigma, matched copy
 // the fields that have critical points worth drawing: smooth scalars (not counts, flags or vectors)
 constexpr const char* kFields[] = {"density", "potential", "divergence", "dispersion", "mass_flux_divergence", "scalar"};
 
@@ -128,9 +129,9 @@ int run_critical(int argc, char** argv) {
             std::snprintf(hx, sizeof hx, "%016zx", std::hash<std::string>{}(id.str()));
             keep = fs::path(cache_dir) / "critical" / (std::string(hx) + ".json");
             if (!force && fs::is_regular_file(keep)) {
-                const std::string text = read_text(keep.string());
+                const std::string text = read_text(keep.generic_string());
                 if (text.find("\"id\":" + json_quote(id.str())) != std::string::npos) {
-                    say("lamina critical: " + keep.string() + " (kept)");
+                    say("lamina critical: " + keep.generic_string() + " (kept)");
                     std::cout << text << std::flush;
                     return 0;
                 }
@@ -139,9 +140,27 @@ int run_critical(int argc, char** argv) {
         say("lamina critical: " + in.root + ": " + field + ", " + std::to_string(in.n) + "^3 cells, sigma " +
             fmt_g(sigma, 4) + " cells = " + fmt_g(sigma_mpc, 4) + " Mpc, " + method);
         StageClock clock;
+        // progress lines for the app ('lamina critical: progress 0.42 smooth'): each step's share of the whole,
+        // measured on 512^3 and 1024^3 grids (the Mac's and the cloud's), the steps done so far summed
+        const std::vector<std::pair<std::string, double>> share = {
+            {"read", 0.14}, {"smooth", 0.27}, {"classify", 0.06}, {"polish", 0.005}, {"minima pairs", 0.24},
+            {"maxima pairs", 0.24}, {"boxes", 0.01}, {"split", 0.005}, {"write", 0.03}};
+        const auto t_start = std::chrono::steady_clock::now();
+        auto progress = [&](const char* step) {
+            double f = 0;
+            for (const auto& [name, w] : share) {
+                f += w;
+                if (name == step) break;
+            }
+            const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count();
+            char b[120];
+            std::snprintf(b, sizeof b, "lamina critical: progress %.3f %s (%.1f s)", std::min(1.0, f), step, secs);
+            say(b);
+        };
         Grid<float> g;
         if (field == "density" || field == "potential") {
             g = read_density(in, 1);
+            progress("read");
             const float rho_mean = density_contrast_inplace(g);
             gaussian_filter(g, sigma, periodic ? Edge::wrap : Edge::reflect);
             if (field == "potential") {
@@ -152,9 +171,11 @@ int run_critical(int argc, char** argv) {
         } else {
             g = read_field(in, field, 1);
             if (g.n0 == 0) return say("lamina critical: " + in.root + " has no " + field + " grid"), 1;
+            progress("read");
             gaussian_filter(g, sigma, periodic ? Edge::wrap : Edge::reflect);
         }
         clock.mark("smooth");
+        progress("smooth");
         critical::Options co;
         co.method = method;
         co.footprint = fp;
@@ -162,6 +183,9 @@ int run_critical(int argc, char** argv) {
         co.periodic = periodic;
         co.python_precision = python;
         co.persistence = !no_persistence;
+        co.log_persistence = field == "density";   // (the Explore cut's units, as the JSON's "persistence")
+        co.smooth_cells = sigma;
+        if (method == "morse") co.step = progress;
         const critical::Result r = critical::find(g, co);
         clock.mark("critical points");
         // the field's range, for the persistence of the global extrema
@@ -268,18 +292,24 @@ int run_critical(int argc, char** argv) {
                 if (i) o += ',';
                 o += ps[i].box_extremum ? '1' : '0';
             }
+            o += "],\"split\":[";
+            for (size_t i = 0; i < ps.size(); i++) {
+                if (i) o += ',';
+                o += ps[i].split ? '1' : '0';
+            }
             o += "]}";
         }
         o += "}}\n";
         if (!keep.empty()) {
             fs::create_directories(keep.parent_path());
-            const fs::path tmp = keep.string() + ".part";
+            const fs::path tmp = keep.generic_string() + ".part";
             {
                 std::ofstream f(tmp, std::ios::binary);
                 f << o;
             }
             fs::rename(tmp, keep);
         }
+        progress("write");
         std::cout << o << std::flush;
         say("lamina critical: " + std::to_string(r.points[0].size()) + " minima, " + std::to_string(r.points[1].size()) +
             " 1-saddles, " + std::to_string(r.points[2].size()) + " 2-saddles, " + std::to_string(r.points[3].size()) +

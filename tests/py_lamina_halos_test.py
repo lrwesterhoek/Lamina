@@ -6,10 +6,10 @@ secondary progenitors with branches of their own whose mass peaks in the past, c
 with LastProgenitorID and as the merged file with h-free floats and without it; FoF/Subfind catalogues in chunks (one
 without groups) and merged; group-ordered particles in raw chunks (float32 and float64, a missing last chunk, none at
 all) and in a merged h-free snapshot; PS-DTFE and DTFE grids (float32 and float64, another grid set, an unaveraged one,
-a velocity grid for the mean flow's V-web, a damaged grid, a folder without the units header):
+a damaged grid, a folder without the units header):
   * every per-snapshot number of every tracked halo: size (float32 as numpy kept it), shape, orientation, spin,
     mergers, environment; the halos chosen (n-halos most massive centrals, or --subhalos with one not in the trees);
-  * --min-ratio, --max-particles, --no-environment, --prefix/--raw, --ps-gradient stored, --estimator dtfe;
+  * --min-ratio, --max-particles, --no-environment, --prefix/--raw, --estimator dtfe;
   * a start snapshot without a group catalogue (the header from a snapshot file); refusals;
   * plot_halo_tracking.py draws the table and keeps its .npz files as before.
 Usage:  python3 tests/py_lamina_halos_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
@@ -22,7 +22,7 @@ from pathlib import Path
 
 import numpy as np
 
-from _harness import REPO, Skip, check, setup, summary
+from _harness import REPO, Skip, check, same_floats, setup, summary
 
 TMP = Path(setup("lamina_halos_", paths=("python", "python/plot", "tests"), mpl_agg=True))
 os.environ["LAMINA_FIGURES_ROOT"] = str(TMP / "figures")
@@ -273,18 +273,11 @@ def write_grids(sim, s, rng):
                 h["NumPart_ThisFile"], h["MassTable"] = np.array([0, NG ** 3, 0, 0, 0, 0]), np.array([0, 1.0, 0, 0, 0, 0])
     g = lambda: ndimage.gaussian_filter(rng.standard_normal((NG, NG, NG)), 1.5, mode="wrap")
     rho = lambda: np.exp(1.4 * g() / g().std()) * 3.7
-    web = lambda: rng.integers(0, 4, (NG, NG, NG)).astype(np.float32)
     if s == 99:
         rho().astype(np.float32).tofile(d / "ps_output.a_den")
-        web().tofile(d / "ps_output.a_tweb")
-        web().tofile(d / "ps_output.a_velVweb")
-        np.stack([g() * 300 for _ in range(3)], axis=-1).astype(np.float32).tofile(d / "ps_output.a_vel")
         rho().astype(np.float32).tofile(d / "ps_caustic.a_den")
         rho().astype(np.float32).tofile(d / "ps_caustic.den")
-        web().tofile(d / "ps_caustic.tweb")
         rho().astype(np.float32).tofile(d / "output.a_den")
-        web().tofile(d / "output.a_tweb")
-        web().tofile(d / "output.a_velVweb")
     elif s == 84:
         rho().astype(np.float64).tofile(d / "ps_output.a_den")          # a DOUBLE=1 run
     elif s == 50:
@@ -362,7 +355,7 @@ def compare(t, ref, environment=True, label=""):
         for q in EXACT:
             a, b = np.asarray(t[pre + q]), np.asarray(r[q])
             assert a.dtype == b.dtype or q in ("snap", "subfind_id"), (label, q, a.dtype, b.dtype)
-            assert np.array_equal(a, b, equal_nan=True), (label, sid, q, a, b)
+            assert same_floats(a, b) if q == "redshift" else np.array_equal(a, b, equal_nan=True), (label, sid, q, a, b)
         assert np.array_equal(np.asarray(t[pre + "central"]).astype(bool), r["central"]), (label, sid, "central")
         for q in CLOSE:
             a, b = np.asarray(t[pre + q]), np.asarray(r[q])
@@ -381,10 +374,10 @@ def compare(t, ref, environment=True, label=""):
         assert np.array_equal(t[pre + "merger_sec_subfind"], ev["sec_subfind"].astype(np.int64)), (label, sid)
         use_z = np.isfinite(r["redshift"]).any()
         x = np.asarray(t[pre + "merger_redshift"]) if use_z else np.asarray(t[pre + "merger_snap"], float)
-        assert np.array_equal(x, r["merger_x"], equal_nan=True), (label, sid, "merger_x")
+        assert same_floats(x, r["merger_x"]), (label, sid, "merger_x")
         n_merge += len(ev["snap"])
         if environment:
-            for q in ("env_density", "env_tweb", "env_vweb"):
+            for q in ("env_density",):
                 assert np.array_equal(t[pre + q], r[q], equal_nan=True), (label, sid, q, t[pre + q], r[q])
         else:
             assert pre + "env_density" not in t
@@ -403,8 +396,7 @@ def t_default():
     assert n_shapes >= 10 and n_merge >= 5, (n_shapes, n_merge)
     tracks = ref[0]
     env_ok = sum(int(np.isfinite(r["env_density"]).sum()) for r in tracks.values())
-    vweb = sum(int(np.isfinite(r["env_vweb"]).sum()) for r in tracks.values())
-    assert env_ok >= 8 and vweb >= 8, (env_ok, vweb)
+    assert env_ok >= 8, env_ok
     assert any(np.isfinite(r["r200c_ckpc"]).any() and np.isnan(r["r200c_ckpc"]).any() for r in tracks.values())
     assert any(len(r["_missing"]) for r in tracks.values())
     assert "particle shapes at" in p.stderr and "merger(s) >= 1:10" in p.stderr and "environment sampled at" in p.stderr
@@ -429,10 +421,9 @@ def t_options():
     assert all(np.isfinite(r["b_over_a"][0]) for r in edge), [r["b_over_a"] for r in edge]
     # the script tracked a SubfindID asked twice once (its dict)
     compare(t, ref, environment=False, label="options")
-    # another grid set, unaveraged; the stored PS V-web; the DTFE grids
+    # another grid set, unaveraged; the DTFE grids
     for extra, kw in ((["--prefix", "ps_caustic", "--raw"], dict(prefix="ps_caustic", raw=True)),
                       (["--prefix", "ps_caustic"], dict(prefix="ps_caustic")),
-                      (["--ps-gradient", "stored"], dict(mean_field=False)),
                       (["--estimator", "dtfe"], dict(method="dtfe"))):
         out = TMP / f"env_{'_'.join(extra).strip('-')}.h5"
         lamina("--sim", SIMNAME, "--data-root", TMP, "--n-halos", "5", "-o", out, *extra)
@@ -492,7 +483,7 @@ def t_script():
             for k in want:
                 assert z[k].dtype == r[k].dtype and z[k].shape == r[k].shape, (k, z[k].dtype, r[k].dtype)
                 if k not in ("b_over_a", "c_over_a", "triaxiality", "major_axis_cos", "spin_cos"):
-                    assert np.array_equal(z[k], r[k], equal_nan=True), k
+                    assert same_floats(z[k], r[k]), k
         assert "Done." in buf.getvalue()
     print(f"    figures and branches in {outdir}")
 

@@ -2,6 +2,8 @@
 (tests/py_lamina_analysis_test.py checks that): tables of the same layout from hand-made catalogues and grids, so
 plot_void_environment.py's bookkeeping, names and text are tested on known answers."""
 
+import warnings
+
 import numpy as np
 
 from dtfelib import catalog, classify
@@ -41,6 +43,12 @@ def env_table(e, method="ps", prefix="", redshift=0.0, sigma_mpc=1.0, n_boot=100
         for b in classify.CRITERIA[i + 1:]:
             frac, nb = pairs.get((a, b), (float("nan"), 0))
             t[f"@agree_{a}__{b}"], t[f"@agree_{a}__{b}_n"] = frac, nb
+    for typ, sel in (("R", ~vic), ("S", vic)):
+        if sel.any():
+            with np.errstate(all="ignore"), warnings.catch_warnings():
+                warnings.simplefilter("ignore", RuntimeWarning)            # an all-NaN bin: NaN
+                t[f"profile_mean_{typ}"] = np.nanmean(t["profile"][sel], axis=0)
+                t[f"profile_enclosed_mean_{typ}"] = np.nanmean(t["profile_enclosed"][sel], axis=0)
     for key in QUANTITIES:
         for typ, sel in (("R", ~vic), ("S", vic)):
             x = np.asarray(t[key], dtype=float)[sel]

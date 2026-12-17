@@ -104,7 +104,11 @@ inline void corr_sym_rows(const double* x, int64_t lane, int64_t len, const doub
 // lines through one row of the fastest axis, so a pass reads whole rows.
 template <class T, class Op>
 void along_axis(Grid<T>& g, int axis, int64_t ext_lo, int64_t ext_hi, Edge edge, Op op) {
-    const int64_t n0 = g.n0, n1 = g.n1, n2 = g.n2;
+    int64_t n0 = g.n0, n1 = g.n1, n2 = g.n2;
+    if (n2 == 1 && axis < 2) {          // a plane (n2 1): rows n0 x n1 taken as 1 x n0 x n1, so a pass along its rows
+        n2 = n1, n1 = n0, n0 = 1;       // reads whole rows side by side, not a column a value at a time (the same
+        axis += 1;                      // sums: only the order the lines are visited in changes)
+    }
     if (axis == 2) {
         const int64_t len = n2;
 #pragma omp parallel
@@ -123,15 +127,18 @@ void along_axis(Grid<T>& g, int axis, int64_t ext_lo, int64_t ext_hi, Edge edge,
     }
     const int64_t len = axis == 0 ? n0 : n1;
     const int64_t outer = axis == 0 ? n1 : n0;           // the other slow axis
-    const int64_t lane = n2;                             // bundle width: a whole row of the fastest axis
+    // bundle width: a part of a row of the fastest axis (at most kLane values), so there are bundles for every thread
+    constexpr int64_t kLane = 256;
+    const int64_t width = std::min<int64_t>(n2, kLane), parts = (n2 + width - 1) / width;
 #pragma omp parallel
     {
-        std::vector<double> buf(size_t((len + ext_lo + ext_hi) * lane)), out{};
-        out.resize(size_t(len * lane));
+        std::vector<double> buf(size_t((len + ext_lo + ext_hi) * width)), out{};
+        out.resize(size_t(len * width));
 #pragma omp for schedule(static)
-        for (int64_t o = 0; o < outer; o++) {
+        for (int64_t op_i = 0; op_i < outer * parts; op_i++) {
+            const int64_t o = op_i / parts, k0 = (op_i % parts) * width, lane = std::min(width, n2 - k0);
             auto at = [&](int64_t i) -> T* {
-                return axis == 0 ? &g.v[size_t((i * n1 + o) * n2)] : &g.v[size_t((o * n1 + i) * n2)];
+                return (axis == 0 ? &g.v[size_t((i * n1 + o) * n2)] : &g.v[size_t((o * n1 + i) * n2)]) + k0;
             };
             for (int64_t i = -ext_lo; i < len + ext_hi; i++) {
                 const T* row = at(extend_index(i, len, edge));

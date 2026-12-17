@@ -3,7 +3,7 @@
 #   A miss then hit   A2 body deflated, header plaintext   B hit outputs bit-identical   C another grid still hits
 #   D touched input or --mean-density misses   E partitions cached separately   E2 partition padding is part of the identity
 #   F partitioned hit bit-identical   G standard binary caches thread sub-domains   G2 ... and per partition
-#   H chunked format=3, format 2 misses   I block-wise reader/writer match CGAL   J symlinked or relative input name hits
+#   H chunked format=4, format 2 misses (and a float format 3)   I block-wise reader/writer match CGAL   J symlinked or relative input name hits
 #   K libdeflate and zlib read each other's files   L concurrent writers   M dead writers' temp files removed   N canonical vertex order
 # Usage: tests/ps_tessellation_cache_check.sh [--no-build]
 
@@ -230,7 +230,7 @@ else
 fi
 
 echo ""
-echo "(H) the CHUNKED body (parallel inflate), format 3, and a file of format 2"
+echo "(H) the CHUNKED body (parallel inflate), format 4, and a file of format 2 (or a single build's format 3)"
 tessfile=$(ls -1 "${CACHE}"/*.tess 2>/dev/null | head -1)
 chunked=$("${PY}" -c "
 import struct, sys
@@ -266,14 +266,16 @@ FCACHE="${CACHE}-format"; rm -rf "${FCACHE}"; mkdir -p "${FCACHE}"
 run "${TMP}/ptc_fmt_cold" "${GRID}" --tessellation-cache "${FCACHE}"
 ffile=$(ls -1 "${FCACHE}"/*.tess 2>/dev/null | head -1 || true)
 fcur=""; [ -n "${ffile}" ] && fcur="$(fmt_of "${ffile}" || true)"
-check_yes "$([ "${fcur}" = 3 ] && echo 1 || echo 0)" "a new cache file is of format 3 (its descriptor: 'format=${fcur:-?}')"
-if [ -n "${ffile}" ] && set_fmt "${ffile}" 3 2; then
+# (PS-DTFE format 4 since 17 Dec: the Eulerian positions stored in double; a double build's format 3 is read as a twin,
+# a single build's is built again: its positions were rounded to float)
+check_yes "$([ "${fcur}" = 4 ] && echo 1 || echo 0)" "a new cache file is of format 4 (its descriptor: 'format=${fcur:-?}')"
+if [ -n "${ffile}" ] && set_fmt "${ffile}" 4 2; then
     run "${TMP}/ptc_fmt_miss" "${GRID}" --tessellation-cache "${FCACHE}"
     check_yes "$([ "$(hits)" = "0" ] && echo 1 || echo 0)" \
           "a file of format 2 (the new file, its format line rewritten; the same name) is a MISS"
     nf=$(ls -1 "${FCACHE}"/*.tess 2>/dev/null | wc -l | tr -d ' ' || true)
-    check_yes "$([ "$(fmt_of "${ffile}")" = 3 ] && [ "${nf}" = "1" ] && echo 1 || echo 0)" \
-          "... and is rebuilt: the run rewrites it as format 3 (${nf} file in the folder)"
+    check_yes "$([ "$(fmt_of "${ffile}")" = 4 ] && [ "${nf}" = "1" ] && echo 1 || echo 0)" \
+          "... and is rebuilt: the run rewrites it as format 4 (${nf} file in the folder)"
     same=1
     for f in "${TMP}"/ptc_out_nocache.*; do
         ext="${f##*ptc_out_nocache}"; cmp -s "${f}" "${TMP}/ptc_fmt_miss${ext}" || same=0
@@ -281,8 +283,16 @@ if [ -n "${ffile}" ] && set_fmt "${ffile}" 3 2; then
     check_yes "${same}" "... and that run reproduces the uncached run bit-for-bit"
     run "${TMP}/ptc_fmt_hit" "${GRID}" --tessellation-cache "${FCACHE}"
     check_yes "$([ "$(hits)" -ge "1" ] && echo 1 || echo 0)" "... and the next run hits the rebuilt file"
+    # a single build's format 3 (float positions) is a miss too; a double build's would be read with the format-3
+    # layout, which this relabelled format-4 file does not have, so the double pass leaves it out
+    if ! precision_double && set_fmt "${ffile}" 4 3; then
+        run "${TMP}/ptc_fmt_f3" "${GRID}" --tessellation-cache "${FCACHE}"
+        nf=$(ls -1 "${FCACHE}"/*.tess 2>/dev/null | wc -l | tr -d ' ' || true)
+        check_yes "$([ "$(hits)" = "0" ] && [ "$(fmt_of "${ffile}")" = 4 ] && [ "${nf}" = "1" ] && echo 1 || echo 0)" \
+              "a single build's file of format 3 (float positions) is a MISS, rebuilt as format 4 (${nf} file)"
+    fi
 else
-    check_yes 0 "a new cache file with a 'format=3' line to rewrite as format 2"
+    check_yes 0 "a new cache file with a 'format=4' line to rewrite as format 2"
 fi
 rm -rf "${FCACHE}"
 
@@ -368,19 +378,26 @@ echo ""
 echo "(J) one key per FILE: a symlinked or relative name of the input hits the cache its absolute name wrote"
 # The descriptor stores the input's realpath (canonical_path.h), so '/tmp/x' and '/private/tmp/x' or 'x' run
 # from its folder are one key, not three (two needless rebuilds of the same tessellation).
-LINKDIR="${TMP}_link"; rm -f "${LINKDIR}"; ln -s "${TMP}" "${LINKDIR}"
+LINKDIR="${TMP}_link"; rm -f "${LINKDIR}"
 nbefore=$(ls -1 "${CACHE}"/*.tess 2>/dev/null | wc -l | tr -d ' ')
-RUN_OUT="$( "${BIN}" "${LINKDIR}/$(basename "${SNAP}")" "${TMP}/ptc_sym" --grid "${GRID}" "${COMMON[@]}" \
-            --tessellation-cache "${CACHE}" --verbose 3 2>&1 || true )"
-check_yes "$([ "$(hits)" -ge 1 ] && echo 1 || echo 0)" "a path through a symlinked folder HITS"
+if on_windows; then     # (MSYS2's ln -s copies the folder: no link to follow)
+    windows_skip "a path through a symlinked folder HITS" "no symbolic links for a test to make"
+else
+    ln -s "${TMP}" "${LINKDIR}"
+    RUN_OUT="$( "${BIN}" "${LINKDIR}/$(basename "${SNAP}")" "${TMP}/ptc_sym" --grid "${GRID}" "${COMMON[@]}" \
+                --tessellation-cache "${CACHE}" --verbose 3 2>&1 || true )"
+    check_yes "$([ "$(hits)" -ge 1 ] && echo 1 || echo 0)" "a path through a symlinked folder HITS"
+fi
 ABSBIN="$(pwd)/${PS_BIN#./}"
 RUN_OUT="$( cd "${TMP}" && "${ABSBIN}" "$(basename "${SNAP}")" "${TMP}/ptc_rel" --grid "${GRID}" "${COMMON[@]}" \
             --tessellation-cache "${CACHE}" --verbose 3 2>&1 || true )"
 check_yes "$([ "$(hits)" -ge 1 ] && echo 1 || echo 0)" "a relative path HITS"
 same=1
+SAME_AS=("${TMP}/ptc_rel")
+on_windows || SAME_AS+=("${TMP}/ptc_sym")
 for f in "${TMP}"/ptc_out_hit.*; do
     ext="${f##*ptc_out_hit}"
-    for g in "${TMP}/ptc_sym${ext}" "${TMP}/ptc_rel${ext}"; do cmp -s "${f}" "${g}" || same=0; done
+    for g in "${SAME_AS[@]}"; do cmp -s "${f}" "${g}${ext}" || same=0; done
 done
 check_yes "${same}" "... both bit-identical to the absolute-path hit"
 nafter=$(ls -1 "${CACHE}"/*.tess 2>/dev/null | wc -l | tr -d ' ')
@@ -447,12 +464,14 @@ victim=$(ls -1 "${CC}"/*.tess 2>/dev/null | head -1)
 other=$(ls -1 "${CC}"/*.tess 2>/dev/null | sed -n 2p)
 if [ -n "${victim}" ] && [ -n "${other}" ]; then
     sh -c 'exit 0' & dead=$!; wait "${dead}" || true
-    sleep 60 & live=$!
+    sleep 60 & livesh=$!; live="${livesh}"
+    # on Windows the binary asks Windows about the pid: name the sleep by its Windows process id (MSYS2's $! is its own)
+    if on_windows && [ -r "/proc/${livesh}/winpid" ]; then live="$(cat "/proc/${livesh}/winpid")"; fi
     echo "dead writer" > "${victim}.part.${dead}"; echo "live writer" > "${victim}.part.${live}"
     echo "old shared name" > "${victim}.part"; echo "dead writer" > "${other}.part.${dead}"
     rm -f "${victim}"                                       # its partition misses, so it is saved again
     run "${TMP}/ptc_stale" "${GRID}" --tessellation-cache "${CC}" --partition 2 2 2
-    kill "${live}" 2>/dev/null || true; wait "${live}" 2>/dev/null || true
+    kill "${livesh}" 2>/dev/null || true; wait "${livesh}" 2>/dev/null || true
     check_yes "$([ "$(hits)" = "7" ] && [ -f "${victim}" ] && echo 1 || echo 0)" "the deleted partition misses and is saved again (hits $(hits) of 8)"
     check_yes "$([ ! -e "${victim}.part.${dead}" ] && echo 1 || echo 0)" "... the dead writer's '.part.${dead}' beside it is removed"
     check_yes "$([ -f "${victim}.part.${live}" ] && echo 1 || echo 0)" "... a live writer's '.part.${live}' is kept"

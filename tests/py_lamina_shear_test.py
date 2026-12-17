@@ -234,9 +234,20 @@ def t_cube():
     assert t2["@cube_mean_magnitude"] == t["@cube_mean_magnitude"] and t2["@sigma_stats"] == t["@sigma_stats"]
     t3 = lamina_table(d, "--estimator", "dtfe", "--sigma-stats-mpc", "5.0", name="cmpc5.h5")
     assert t3["@sigma_stats"] == 4.0 and t3["@sigma_stats_mpc"] == 5.0, (t3["@sigma_stats"], t3["@sigma_stats_mpc"])
-    # --stats slices: the slices alone, no cube
+    # --sigma-stats-grid: cells of another grid of the box (plot_shear_triaxial without a configured simulation)
+    t4 = lamina_table(d, "--estimator", "dtfe", "--sigma-stats", "10", "--sigma-stats-grid", "512", name="cgrid.h5")
+    assert t4["@sigma_stats_mpc"] == 10.0 * BOX / 512 and t4["@sigma_stats"] == t["@sigma_stats"], (
+        t4["@sigma_stats_mpc"], t4["@sigma_stats"])
+    # --stats slices: the slices alone, no cube; the slices' statistics (doubles) against numpy in float64
     t = lamina_table(d, "--estimator", "dtfe", "--sigma-stats", "2.0", "--stats", "slices", name="csl.h5")
     assert t["@stats_over"] == "slices" and "@cube_mean_magnitude" not in t
+    mag = np.concatenate([t[f"stats_{k}_magnitude"].ravel() for k in (0, 1, 2)]).astype(np.float64)
+    tri = np.concatenate([t[f"stats_{k}_triaxiality"].ravel() for k in (0, 1, 2)]).astype(np.float64)
+    want = {"mean_magnitude": np.mean(mag), "std_magnitude": np.std(mag), "p995_magnitude": np.percentile(mag, 99.5),
+            "max_magnitude": np.max(mag), "mean_triaxiality": np.mean(tri), "std_triaxiality": np.std(tri)}
+    for k, v in want.items():
+        assert abs(t[f"@slice_{k}"] - v) <= 1e-12 * max(1.0, abs(v)), (k, t[f"@slice_{k}"], v)
+    assert t["@slice_cells"] == mag.size
     print(f"    9-component cube: mean |S| {ref['mean_magnitude']:.3f}; default sigma {want_mpc:.4f} Mpc = "
           f"{want_mpc / (BOX / 32):g} cells of the 32^3 grid")
 

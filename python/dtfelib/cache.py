@@ -5,6 +5,7 @@ may be using the cache (cache_users)."""
 import os
 import re
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -38,6 +39,8 @@ def _human(nbytes):
 
 
 def _pid_alive(pid):
+    if sys.platform == "win32":     # (os.kill(pid, 0) would END the process there: TerminateProcess)
+        return _pid_alive_windows(pid)
     try:
         os.kill(int(pid), 0)
     except ProcessLookupError:
@@ -45,6 +48,28 @@ def _pid_alive(pid):
     except (PermissionError, ValueError, OverflowError):
         return True                                 # another user's process, or not a pid: not ours to call dead
     return True
+
+
+def _pid_alive_windows(pid):
+    """Windows: the process 'pid' still running (OpenProcess + GetExitCodeProcess); a process this user may not open
+    counts as alive, as a PermissionError does elsewhere."""
+    import ctypes
+    try:
+        pid = int(pid)
+    except (TypeError, ValueError):
+        return True
+    if pid <= 0 or pid > 0xFFFFFFFF:
+        return True
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.OpenProcess.restype = ctypes.c_void_p
+    h = k32.OpenProcess(0x1000, False, pid)        # PROCESS_QUERY_LIMITED_INFORMATION
+    if not h:
+        return ctypes.get_last_error() == 5         # ERROR_ACCESS_DENIED: there, but not ours; else no such process
+    try:
+        code = ctypes.c_ulong()
+        return not k32.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code)) or code.value == 259  # STILL_ACTIVE
+    finally:
+        k32.CloseHandle(ctypes.c_void_p(h))
 
 
 FIXED_R_CELLS = (10.0, 5.0, 3.0, 2.0)     # see cache_inventory
@@ -59,8 +84,8 @@ def cache_inventory(root=None, keep_mpc=(), keep_cells=()):
     out = []
     if not root.is_dir():
         return out
-    from dtfelib import pipeline
-    m_now = re.match(NAMESPACE_RE, pipeline._param_hash())
+    from dtfelib import settings
+    m_now = re.match(NAMESPACE_RE, settings._param_hash())
     sig0, fp0 = config.PRODUCTION_SMOOTHING
     # the fixed-R size function's catalogues (plot_void_population.FIXED_R_SMOOTH_CELLS 10 5 3, and the 3 2 a coarse
     # box like TNG300 is run at: FIXED_R_CELLS) and its --size-smooth 5 are live too
@@ -70,10 +95,7 @@ def cache_inventory(root=None, keep_mpc=(), keep_cells=()):
     env_mpc = smooth_mpc_env()                      # LAMINA_SMOOTH_MPC
     if env_mpc:
         mpcs.append(float(env_mpc))
-    try:
-        from dtfelib.lagrangian import LINK_VERSION
-    except ImportError:                             # h5py / scipy missing: the link check is left out, not guessed
-        LINK_VERSION = None
+    from dtfelib.names import LINK_VERSION
     for d in sorted(p for p in root.iterdir() if p.is_dir()):
         m = re.match(NAMESPACE_RE, d.name)
         nbytes, nfiles = _dir_size(d)

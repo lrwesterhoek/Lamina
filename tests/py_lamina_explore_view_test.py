@@ -1,6 +1,6 @@
 """How the Explore tab draws a plane, in C++ (src/analysis/explore_view.cc, `lamina explore view`) against the
 launcher's tests/reference/gui/grids.py: the colour tables, the log scale and the colour range from percentiles (NaN, the
-infinities, zeros and negatives, symmetric maps, fixed ranges, the web classes), the colours themselves, the periodic
+infinities, zeros and negatives, symmetric maps, fixed ranges), the colours themselves, the periodic
 2D smoothing, and the round ticks of the axes and the colour bar with their labels.
 Usage:  python3 tests/py_lamina_explore_view_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
@@ -19,7 +19,7 @@ LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 
 import grids as G  # noqa: E402
 
-CMAPS = ["viridis", "magma", "inferno", "cividis", "plasma", "RdBu_r", "coolwarm", "gray", "tab10", G.WEB_CMAP]
+CMAPS = ["viridis", "magma", "inferno", "cividis", "plasma", "RdBu_r", "coolwarm", "gray", "tab10"]
 
 
 def enc(v):
@@ -118,7 +118,7 @@ def t_colour():
         # numpy's log10 (its own SIMD code on x86) and libm's differ by an ulp in some values: a pixel whose colour
         # index sits on a bin edge may then fall in the next bin -- allowed there only
         v = np.array([dec(x) for x in r["values"]])
-        log = r["log"] and r["cmap"] != G.WEB_CMAP
+        log = r["log"]
         data = G._scaled(v, log)
         f = (data - w["vmin"]) / (w["vmax"] - w["vmin"]) * 255.0
         gp, wp = np.asarray(g["rgb"]).reshape(-1, 3), np.asarray(w["rgb"]).reshape(-1, 3)
@@ -197,6 +197,62 @@ def t_smooth():
     return f"{len(want)} planes; {exact} bit-equal, the rest within {worst:.1e} of the largest value"
 
 
+def t_smooth_fft():
+    """a colour range's planes smoothed by one 2D FFT (smooth_periodic_fft): scipy's 'wrap' sums at rounding level,
+    also a kernel wider than the plane; a plane holding NaN or an infinity declined (the direct sums keep it local)"""
+    from scipy import ndimage
+    rng = random.Random(11)
+    reqs, want = [], []
+    for k in range(40):
+        r, c = rng.choice([1, 3, 8, 17, 64, 96]), rng.choice([1, 4, 8, 33, 64, 100])
+        a = np.random.default_rng(rng.randint(0, 10**6)).lognormal(0, 1.5, (r, c)) * 10.0 ** rng.randint(-2, 3)
+        sigma = rng.choice([0.0, 0.7, 2.6, 4.7, 10.0, 30.0])
+        reqs.append({"op": "smooth", "rows": r, "cols": c, "values": a.ravel().tolist(), "sigma": sigma, "fft": True})
+        want.append(ndimage.gaussian_filter(a, sigma, mode="wrap").ravel() if sigma > 0 else a.ravel())
+    bad = np.ones((8, 8))
+    bad[3, 4] = np.nan
+    reqs.append({"op": "smooth", "rows": 8, "cols": 8, "values": [enc(x) for x in bad.ravel()], "sigma": 3.0,
+                 "fft": True})
+    got = view(reqs)
+    assert got[-1] is None, got[-1]
+    worst = max(float(np.max(np.abs(np.asarray(g) - w) / np.maximum(1e-300, np.max(np.abs(w)))))
+                for g, w in zip(got[:-1], want))
+    assert worst < 1e-13, worst
+    return f"{len(want)} planes within {worst:.1e} of scipy's largest value; a NaN plane declined"
+
+
+def t_large_range():
+    """the colour range of more than 2^20 values (a whole-cube range's 16 planes): the one-pass selection gives
+    numpy's percentiles exactly (log, symmetric, NaN, infinities, zeros and negatives, a narrow clip)"""
+    rng = np.random.default_rng(5)
+    n = (1 << 20) + 4097
+    cases = []
+    v = rng.lognormal(0, 2, n)
+    v[rng.integers(0, n, 5000)] = 0.0
+    v[rng.integers(0, n, 300)] = np.nan
+    cases.append((v, True, (1.0, 99.0), False))
+    v = rng.normal(0.3, 5, n)
+    v[rng.integers(0, n, 300)] = np.inf
+    v[rng.integers(0, n, 300)] = -np.inf
+    cases.append((v, False, (1.0, 99.0), True))
+    cases.append((rng.integers(-3, 4, n).astype(float), False, (0.1, 99.9), False))
+    cases.append((np.repeat(rng.normal(0, 1, 64), n // 64 + 1)[:n], False, (5.0, 95.0), False))
+    reqs, want = [], []
+    for v, log, clip, sym in cases:
+        reqs.append({"op": "value_range", "values": [enc(x) for x in v], "log": log, "symmetric": sym,
+                     "clip": list(clip)})
+        finite = v[np.isfinite(v) & ((v > 0) if log else True)]
+        lo, hi = np.percentile(np.log10(finite) if log else finite, clip)
+        if sym:
+            m = max(abs(lo), abs(hi))
+            lo, hi = -m, m
+        want.append((float(lo), float(hi)))
+    got = view(reqs)
+    for g, w in zip(got, want):
+        assert close_pair([dec(x) for x in g], list(w)), (g, w)
+    return f"{len(cases)} ranges of {n} values: numpy's percentiles"
+
+
 def t_downscale():
     """a large picture shrunk by area: each target pixel the mean of the source area it covers (fractional edges);
     a 1-pixel stripe pattern becomes grey within a few levels (sampling it leaves stripes of ±55)"""
@@ -261,10 +317,14 @@ def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
     check("colour tables, log scales, ranges and colours of 600 random maps (NaN, infinities, zeros, symmetric, fixed "
-          "ranges, web classes) == grids.colorize / value_range", t_colour, required=True)
+          "ranges) == grids.colorize / value_range", t_colour, required=True)
     check("log maps: cells <= 0 and NaN grey, out of the colour range", t_nodata, required=True)
     check("pictures shrunk by area (no moire)", t_downscale, required=True)
     check("2D smoothing of 80 random planes: wrapped == grids.smoothed, mirrored == scipy reflect", t_smooth,
+          required=True)
+    check("a colour range's planes smoothed by 2D FFT == scipy wrap at rounding level; NaN declined", t_smooth_fft,
+          required=True)
+    check("colour ranges of more than 2^20 values (one-pass selection) == numpy's percentiles", t_large_range,
           required=True)
     check("round ticks, tick labels, colour-bar ticks (log and linear) and scale-bar lengths of 1500 random ranges == "
           "grids.py", t_ticks, required=True)

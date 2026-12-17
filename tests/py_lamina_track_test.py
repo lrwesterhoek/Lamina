@@ -522,6 +522,82 @@ def t_script():
     print(f"    figures and tracks for both links in {outdir}")
 
 
+def t_redshifts():
+    """lamina redshifts (the figure scripts' lamina.redshift_table) == groupcat.redshift_table: the headers' redshifts
+    and, for a snapshot folder with no header, the log(a) interpolation."""
+    from dtfelib import groupcat as gc, lamina
+    from dtfelib.cli import use_data_root
+    use_data_root(TMP)
+    snaps = sorted(int(d.name.split("_")[1]) for d in SIM.glob("snapdir_*"))
+    gap = next((s for s in range(snaps[0] + 1, snaps[-1]) if s not in snaps), None) if len(snaps) > 1 else None
+    extra = SIM / f"snapdir_{gap:03d}" if gap is not None else None
+    try:
+        if extra is not None:
+            extra.mkdir()                                       # no header: interpolated
+        gc.redshift_table.cache_clear()
+        want = gc.redshift_table(SIMNAME)
+        got = lamina.redshift_table(SIMNAME, TMP)
+        # equal up to numpy's own (SIMD) log / exp: the last bit or two of the interpolated ones
+        assert len(want) >= 2 and sorted(got) == sorted(want), (sorted(got), sorted(want))
+        bad = {s: (got[s], want[s]) for s in want if abs(got[s] - want[s]) > 1e-14 * max(1.0, abs(want[s]))}
+        assert not bad, bad
+        assert extra is None or gap in got, (gap, got)
+    finally:
+        if extra is not None:
+            extra.rmdir()
+        gc.redshift_table.cache_clear()
+
+
+def t_headers():
+    """lamina redshifts' header columns, which dtfelib.config reads instead of opening headers itself: every
+    snapdir's own redshift (its first *.hdf5 by name), the newest combined_*.hdf5's box (config._box_size_mpc), the
+    ladder check (config.verify_snapshot_redshifts) and the refusal without a combined file."""
+    import math
+    import h5py
+    from dtfelib import config, lamina
+    from dtfelib.cli import use_data_root
+    root = TMP / "headers_root"
+    sim = root / "Fake-1-Dark"
+    hdr = {"000": ("snap_000.1.hdf5", 20.05, None), "004": ("snap_004.0.hdf5", 9.0, None),
+           "008": ("combined_snap_008.hdf5", 8.01, 51.6e3), "017": ("combined_snap_017.hdf5", 6.0, 75.0e3)}
+    for snap, (name, z, box) in hdr.items():
+        d = sim / f"snapdir_{snap}"
+        d.mkdir(parents=True, exist_ok=True)
+        with h5py.File(d / name, "w") as f:
+            g = f.create_group("Header")
+            g.attrs["Redshift"] = z
+            if box is not None:
+                g.attrs["BoxSize"] = box
+    with h5py.File(sim / "snapdir_000" / "snap_000.0.hdf5", "w") as f:
+        f.create_group("Header")                                    # first by name, no Redshift: NaN
+    (sim / "snapdir_013").mkdir()                                   # no file: not in the header columns
+    try:
+        t = lamina.headers_table(sim)
+        assert list(t["header_snaps"]) == [0, 4, 8, 17], t["header_snaps"]
+        assert math.isnan(t["header_redshift"][0]) and list(t["header_redshift"][1:]) == [9.0, 8.01, 6.0], t
+        assert t["@box_mpc"] == 75.0, t["@box_mpc"]
+        use_data_root(root)
+        assert config._box_size_mpc("Fake-1-Dark") == 75.0
+        mism = config.verify_snapshot_redshifts(sim)
+        want = [(s, config.SNAPSHOT_TO_REDSHIFT[s], z) for s, z in (("004", 9.0), ("017", 6.0))
+                if abs(z - config.SNAPSHOT_TO_REDSHIFT[s]) > 0.02]
+        assert mism == want and len(want) == 2, (mism, want)
+        for f in sim.glob("snapdir_*/combined_*.hdf5"):
+            f.unlink()
+        t = lamina.headers_table(sim)
+        assert math.isnan(t["@box_mpc"]), t["@box_mpc"]
+        try:
+            config._box_size_mpc("Fake-1-Dark")
+        except KeyError as e:
+            assert "no combined_*.hdf5" in str(e), e
+        else:
+            raise AssertionError("no box without a combined file")
+    finally:
+        use_data_root(TMP)
+        import shutil
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     print("lamina track: void tracking against plot_void_tracking's tracker")
     check("--link trees: pool, tracers, branches, walked centre, matches and every quantity; the redshift table and "
@@ -532,6 +608,8 @@ def main():
     check("lamina's default catalogue: the tracked sizes follow its half-depth rule (resolved: its semi-axes)", t_size_rule)
     check("refusals: --exclusive with trees, a bad --link, time order, no trees", t_errors)
     check("plot_void_tracking.py draws the table (both links) and keeps its .npz files", t_script)
+    check("lamina redshifts: the headers' redshift table, a header-less snapshot interpolated", t_redshifts)
+    check("lamina redshifts: each snapdir's header redshift and the box, for dtfelib.config", t_headers)
     return summary()
 
 

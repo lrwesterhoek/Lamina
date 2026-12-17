@@ -78,6 +78,7 @@ for s in ('a_velDivStreams', 'a_velGradStreams', 'a_velShearStreams', 'a_velVort
     r = np.sqrt((a**2).mean()) if a.size else 0.0
     ok = ok and a.size > 0 and a.size == b.size == c.size and max(abs(a-b).max(), abs(a-c).max()) <= 1e-12*(r or 1.0)
 print(int(ok))")
+    streams_ok="${streams_ok%$'\r'}"    # (Windows: Python's CRLF)
 else
     streams_ok=0; same_div_shear f2.0 t10 && same_div_shear f2.0 slab && streams_ok=1
 fi
@@ -285,6 +286,43 @@ for s, w in want.items():
 sys.exit(0 if ok else 1)
 PY
 
+echo ">> --ps-stream-twins: only the twins named, the mean flow's grids unchanged"
+# P20: the P15 clump again with 'divergence shear' (no gradient or vorticity twin) and 'none' (no twin at all); every
+# other grid byte-identical to the run that wrote all four
+for t in "divergence shear" none; do
+    o="$TMP/lin_${t// /_}"
+    # shellcheck disable=SC2086
+    OMP_NUM_THREADS=1 "${PS_BIN}" "$TMP/lin.hdf5" "$o" --grid 32 --box 30 70 30 70 30 70 --input-format 105 \
+        --mpc-unit 1 --field density_a velocity_a gradient_a divergence_a shear_a vorticity_a --exact \
+        --face-gradient --ps-stream-twins $t > "$o.log" 2>&1 || { echo "FAIL: run lin --ps-stream-twins $t (see $o.log)"; FAIL=1; }
+done
+"$PY" - "$TMP" <<'PY' || FAIL=1
+import filecmp, os, sys
+tmp = sys.argv[1]
+ok = True
+for tag, kept in (("divergence_shear", {"a_velDivStreams", "a_velShearStreams"}), ("none", set())):
+    twins = {"a_velDivStreams", "a_velGradStreams", "a_velShearStreams", "a_velVortStreams"}
+    have = {t for t in twins if os.path.exists(f"{tmp}/lin_{tag}.{t}")}
+    same = all(filecmp.cmp(f"{tmp}/lin.{s}", f"{tmp}/lin_{tag}.{s}", shallow=False)
+               for s in sorted(kept | {"a_den", "a_vel", "a_velGrad", "a_velDiv", "a_velShear", "a_velVort", "a_massFluxDiv"}))
+    good = have == kept and same
+    print(("   PASS  " if good else "   FAIL  ") + f"P20 --ps-stream-twins {tag.replace('_', ' ')}: twins {sorted(have)}, "
+          "the other grids byte-identical to the run with all four")
+    ok = ok and good
+sys.exit(0 if ok else 1)
+PY
+refuse_twins() {   # an unknown word and 'none' beside another are refused
+    local o="$TMP/lin_bad"
+    if OMP_NUM_THREADS=1 "${PS_BIN}" "$TMP/lin.hdf5" "$o" --grid 8 --input-format 105 --mpc-unit 1 --field density_a \
+        "$@" > "$o.log" 2>&1 || ! grep -q -e "--ps-stream-twins" "$o.log"; then
+        echo "   FAIL  P20 --ps-stream-twins $* refused"; FAIL=1
+    else
+        echo "   PASS  P20 --ps-stream-twins ${*:2} refused"
+    fi
+}
+refuse_twins --ps-stream-twins curl
+refuse_twins --ps-stream-twins none shear
+
 echo ">> refusals"
 refuse() {   # refuse <what> <expected message part> [args ...]
     local what="$1" msg="$2"; shift 2
@@ -436,7 +474,7 @@ lo = hi - 28.125
 assert float(np.float32(lo)) == lo and hi - lo == 28.125, (lo, hi)
 print(repr(lo), repr(hi))
 EOF
-read -r XLO XHI < "$TMP/edge.txt"
+read -r XLO XHI < <(tr -d '\r' < "$TMP/edge.txt")   # (Windows: Python ends its lines with CRLF)
 B=(--grid 32 --input-format 105 --mpc-unit 1 --field density_a velocity_a divergence_a shear_a --exact
    --face-gradient)
 runb() { local C=("${B[@]}"); run "$@"; }   # 'run' without --periodic

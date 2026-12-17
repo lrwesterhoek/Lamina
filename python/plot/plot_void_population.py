@@ -14,14 +14,13 @@ import matplotlib.pyplot as plt
 from matplotlib.ticker import FormatStrFormatter
 
 from dtfelib import config
-from dtfelib import pipeline, catalog, theory, raw_radius, lamina
+from dtfelib import lamina, names, settings
 from dtfelib.cli import make_parser, use_data_root, snapshot_ladder
 from dtfelib import figures as style
-from dtfelib import groupcat as gc
 
 FIGURE_ROOT = Path(config.figures_path("void_population"))
 PCT = (16, 50, 84)   # band percentiles
-SIZE_FUNCTION_RV = "delta08"     # the R_v definition of the size function (catalog.R_V_DEFINITIONS): the
+SIZE_FUNCTION_RV = "delta08"     # the R_v definition of the size function (names.R_V_DEFINITIONS): the
                                  # theory's radius is where the enclosed contrast reaches DELTA_V_NONLINEAR = -0.8
 RAW_RV = "delta08raw"            # the enclosed -0.8 radius on the RAW density about the same centres (dtfelib.raw_radius):
 SIZE_RV_CHOICES = ("crossing", "delta08", "ridge", RAW_RV)
@@ -89,13 +88,13 @@ def population_table(sim, snap, method, prefix, work, args, extra=(), tag="") ->
 def used_of(t) -> tuple:
     """(method, prefix) of a table's grids, the prefix as io names it ('ps_output.' for PS-DTFE's own)."""
     m = str(t["@method"])
-    return m, (f"{t['@prefix']}." if t["@prefix"] else catalog.DEFAULT_PREFIX.get(m, ""))
+    return m, (f"{t['@prefix']}." if t["@prefix"] else names.DEFAULT_PREFIX.get(m, ""))
 
 
 def size_function_figure(stats, panel, ztab, box, args, methods, path) -> dict:
     """The arrays for population_stats.npz."""
     tabs = {s: stats[s]["table"] for s in panel}
-    sig = float(stats[panel[0]]["sigma_mpc"]) if panel else pipeline.smoothing_length_mpc()
+    sig = float(stats[panel[0]]["sigma_mpc"]) if panel else settings.smoothing_length_mpc()
     edges = tabs[panel[0]]["edges_mpc"] if panel else np.geomspace(0.3 * sig, 30.0 * sig, 16)
     mid = np.sqrt(edges[1:] * edges[:-1])
     radii = tabs[panel[0]]["radii_mpc"] if panel else np.geomspace(0.3 * sig, 30.0 * sig, 40)
@@ -174,7 +173,7 @@ def size_function_figure(stats, panel, ztab, box, args, methods, path) -> dict:
                  + (f"\nR_v: {out['size_function_rv']} ({args.size_rv} not in the catalogue)"
                     if args.size_rv not in defs else f"\nR_v: {out['size_function_rv']}")
                  + ("\nraw density, step "
-                    f"{raw_radius.RAW_STEP_CELLS:g} cells, reach {raw_radius.RAW_REACH_FRAC:g} L; defined for "
+                    f"{names.RAW_STEP_CELLS:g} cells, reach {names.RAW_REACH_FRAC:g} L; defined for "
                     + ", ".join(f"{stats[s].get('frac_sf_defined', np.nan):.0%}" for s in panel)
                     + "\nof the distinct voids" if RAW_RV in defs else ""),
                  transform=axes[1].transAxes, fontsize=7, color="0.3")
@@ -184,8 +183,8 @@ def size_function_figure(stats, panel, ztab, box, args, methods, path) -> dict:
     if caveat:
         fig.text(0.5, 0.01, caveat, ha="center", va="bottom", fontsize=8, color="0.25", wrap=True)
     style.set_suptitle(fig, f"{args.sim}: void size function ({'/'.join(methods)}, distinct well-resolved voids) "
-                            f"against {SIZE_FUNCTION_MODEL.upper()} (delta_v = {theory.DELTA_V_LINEAR}, "
-                            f"delta_c = {theory.DELTA_C})")
+                            f"against {SIZE_FUNCTION_MODEL.upper()} (delta_v = {names.DELTA_V_LINEAR}, "
+                            f"delta_c = {names.DELTA_C})")
     fig.tight_layout(rect=(0, 0.07 if caveat else 0, 1, 1))
     style.save_figure(fig, path)
     plt.close(fig)
@@ -194,12 +193,12 @@ def size_function_figure(stats, panel, ztab, box, args, methods, path) -> dict:
 
 @contextlib.contextmanager
 def smoothing_cells(cells=None, mpc=None):
-    """The process's smoothing set to 'cells' (pipeline.set_smoothing in cells: the production footprint) or to 'mpc'
+    """The process's smoothing set to 'cells' (settings.set_smoothing in cells: the production footprint) or to 'mpc'
     (its footprint following it, as --smooth-mpc) for the block, restored after it whatever happens -- the size
     function's catalogue."""
     saved = (config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE, config.SMOOTHING_SIGMA_MPC)
     try:
-        pipeline.set_smoothing(cells=cells, mpc=mpc)
+        settings.set_smoothing(cells=cells, mpc=mpc)
         yield
     finally:
         config.SMOOTHING_SIGMA_CELLS, config.FOOTPRINT_SIZE, config.SMOOTHING_SIGMA_MPC = saved
@@ -284,7 +283,7 @@ def fixed_r_samples(args, snaps, smooths, work, recentre=None, distinct=None) ->
     entries, box, used = [], {}, {}
     for k, (kind, value, _sig) in enumerate(smooths):
         with smoothing_cells(**{kind: value}):
-            sig = pipeline.smoothing_length_mpc()
+            sig = settings.smoothing_length_mpc()
             ent = {"kind": kind, "value": float(value), "sigma_mpc": float(sig), "label": fixed_r_label(kind, value, sig),
                    "tables": {}, "catalogues": {}, "rc": {}, "n_dup": {}}
             print(f"  size function at fixed R: catalogues at {ent['label']}")
@@ -306,12 +305,12 @@ def fixed_r_samples(args, snaps, smooths, work, recentre=None, distinct=None) ->
                     ent["rc"][s] = {"offset_cells": off, "offset_sigma": np.asarray(t["fixed_r_rc_offset_sigma"]),
                                     "r0_mpc": r0, "r_mpc": r}
                     ent["n_dup"][s] = int(t.get("@fixed_r_n_dup", 0))
-                    grown = np.isfinite(r0) & (r > r0 * (1 + 1e-9))
-                    with np.errstate(invalid="ignore", divide="ignore"):
-                        print(f"    snap {s:3d}: re-centred {r.size} distinct voids: median offset "
-                              f"{np.median(off):.2f} cells = {np.median(off) * float(t['@cell_mpc']) / float(sig):.2f} "
-                              f"sigma, median R/R0 {np.nanmedian(r / r0):.3f}, radius grew for {grown.mean():.0%}, "
-                              f"{ent['n_dup'][s]} duplicate centres dropped, {int((~np.isfinite(r0)).sum())} had no R0")
+                    print(f"    snap {s:3d}: re-centred {r.size} distinct voids: median offset "
+                          f"{float(t['@fixed_r_rc_offset_median_cells']):.2f} cells = "
+                          f"{float(t['@fixed_r_rc_offset_median_sigma']):.2f} sigma, median R/R0 "
+                          f"{float(t['@fixed_r_rc_r_over_r0_median']):.3f}, radius grew for "
+                          f"{float(t['@fixed_r_rc_grown_fraction']):.0%}, {ent['n_dup'][s]} duplicate centres dropped, "
+                          f"{int(t['@fixed_r_rc_no_r0'])} had no R0")
         entries.append(ent)
     return entries, box, used
 
@@ -479,7 +478,7 @@ def fixed_r_main(args, ztab) -> Path:
     """--size-fixed-r: only the fixed-R size function figure and its npz. Refuses unless
     LAMINA_VOID_GATE=none: gated, the ellipsoid gate truncates the large voids differently at each smoothing (TNG100
     z = 0, R = 3 Mpc: 0.015 / 0.108 / 0 of Vdn at 10 / 5 / 3 cells), so there is nothing to converge."""
-    if pipeline.void_gate() != "none":
+    if settings.void_gate() != "none":
         raise SystemExit("the size function at fixed R is defined on the UNGATED voids: run it as "
                          f"LAMINA_VOID_GATE=none LAMINA_SIM={args.sim} python3 plot/plot_void_population.py --size-fixed-r")
     smooths = fixed_r_smoothings(args.fixed_r_smooth, args.fixed_r_smooth_mpc)
@@ -492,9 +491,9 @@ def fixed_r_main(args, ztab) -> Path:
             raise SystemExit(f"no {args.method} field grids for {args.sim} at snapshots {snaps} -- nothing to analyse")
         fstats = fixed_r_statistics(entries, ztab, snaps, work, args.fixed_r_range)
     methods = sorted({m for m, _p in used.values()})
-    name_tag = catalog.output_tag(used.values())
+    name_tag = names.output_tag(used.values())
     with smoothing_cells(cells=config.PRODUCTION_SMOOTHING[0]):
-        outdir = FIGURE_ROOT / args.sim / pipeline.smoothing_tag()        # 'gatenone': the ungated products' folder
+        outdir = FIGURE_ROOT / args.sim / settings.smoothing_tag()        # 'gatenone': the ungated products' folder
     outdir.mkdir(parents=True, exist_ok=True)
     tag = name_tag + fixed_r_tag(smooths, args.fixed_r_range)
     if recentre != FIXED_R_RECENTRE:
@@ -575,7 +574,7 @@ def build_parser():
     parser.add_argument("--fixed-r-range", type=float, nargs=2, default=None, metavar=("LO", "HI"),
                         help="fixed R: the radius range in Mpc instead of the common complete one (one range for a "
                              "cross-box comparison)")
-    pipeline.add_smoothing_mpc_arg(parser)
+    settings.add_smoothing_mpc_arg(parser)
     return parser
 
 
@@ -748,15 +747,15 @@ def size_function_and_table(args, stats, panel, ztab, box, snaps, z, methods, me
         # the size function on its own, less smoothed catalogue; its axes, cut and labels in that sigma
         with smoothing_cells(args.size_smooth):
             print(f"  size function: catalogue at {config.SMOOTHING_SIGMA_CELLS:g} cells = "
-                  f"{pipeline.smoothing_length_mpc():.3g} Mpc")
+                  f"{settings.smoothing_length_mpc():.3g} Mpc")
             sf_stats = size_function_stats(args, panel, work)
             sf = size_function_figure(sf_stats, [s for s in panel if s in sf_stats], ztab, box, args, methods, sf_path)
             sf["size_function_smooth_cells"] = float(config.SMOOTHING_SIGMA_CELLS)
-            sf["size_function_smooth_mpc"] = float(pipeline.smoothing_length_mpc())
+            sf["size_function_smooth_mpc"] = float(settings.smoothing_length_mpc())
     else:
         sf = size_function_figure(stats, panel, ztab, box, args, methods, sf_path)
         sf["size_function_smooth_cells"] = float(config.SMOOTHING_SIGMA_CELLS)
-        sf["size_function_smooth_mpc"] = float(pipeline.smoothing_length_mpc())
+        sf["size_function_smooth_mpc"] = float(settings.smoothing_length_mpc())
 
     np.savez_compressed(
         outdir / f"population_stats{name_tag}{sf_tag}.npz",
@@ -779,10 +778,10 @@ def size_function_and_table(args, stats, panel, ztab, box, snaps, z, methods, me
 def main():
     args = build_parser().parse_args()
     style.apply()
-    pipeline.apply_smoothing_args(args, "void-population")
+    settings.apply_smoothing_args(args, "void-population")
 
     use_data_root(args.data_root)      # --data-root for the trees, group catalogues and ladder too
-    ztab = gc.redshift_table(args.sim)
+    ztab = lamina.redshift_table(args.sim)
     if args.size_fixed_r:              # only that figure: its own smoothings, snapshots and gate
         fixed_r_main(args, ztab)
         return
@@ -806,11 +805,11 @@ def main():
                   f"R_eff={st['r_eff_pct'][1]:5.2f} Mpc  e={st['e_pct'][1]:.3f}  "
                   f"p={st['p_pct'][1]:+.3f}  delta={st['delta_pct'][1]:+.3f}")
 
-        outdir = FIGURE_ROOT / args.sim / pipeline.smoothing_tag()     # a non-default sigma: its own folder
+        outdir = FIGURE_ROOT / args.sim / settings.smoothing_tag()     # a non-default sigma: its own folder
         outdir.mkdir(parents=True, exist_ok=True)
         # the names say what they hold: untagged for PS-DTFE's default grids; another
         # estimator, a --prefix or --keep-overlaps is tagged so it never overwrites those (as the pk / profile files are)
-        name_tag = catalog.output_tag(((m, prefix_used[s]) for s, m in method_used.items()), args.keep_overlaps)
+        name_tag = names.output_tag(((m, prefix_used[s]) for s, m in method_used.items()), args.keep_overlaps)
 
         evolution_figure(args, stats, snaps, z, methods, outdir, name_tag)
         panel = distribution_figure(args, stats, ztab, methods, outdir, name_tag)

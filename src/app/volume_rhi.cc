@@ -268,7 +268,8 @@ void main() {
 QShader bake(const char* src, QShader::Stage stage, std::string& err) {
     QShaderBaker b;
     b.setGeneratedShaderVariants({QShader::StandardShader});
-    b.setGeneratedShaders({{QShader::SpirvShader, 100}, {QShader::GlslShader, 330}, {QShader::MslShader, 12}});
+    b.setGeneratedShaders({{QShader::SpirvShader, 100}, {QShader::GlslShader, 330}, {QShader::MslShader, 12},
+                           {QShader::HlslShader, 50}});
     b.setSourceString(src, stage);
     QShader s = b.bake();
     if (!s.isValid()) err = "the volume shader did not compile: " + b.errorMessage().toStdString();
@@ -517,6 +518,14 @@ VolumeGpu::VolumeGpu() : d(std::make_unique<Impl>()) {
             return d->rhi != nullptr;
         }
 #endif
+#if defined(Q_OS_WIN)
+        if (name == "d3d11") {
+            QRhiD3D11InitParams p;
+            d->rhi = QRhi::create(QRhi::D3D11, &p);
+            d->backend = "Direct3D 11";
+            return d->rhi != nullptr;
+        }
+#endif
 #ifdef LAMINA_RHI_VULKAN
         if (name == "vulkan") {
             // the offscreen and minimal platforms have no Vulkan: QVulkanInstance::create() would abort the app there
@@ -557,6 +566,8 @@ VolumeGpu::VolumeGpu() : d(std::make_unique<Impl>()) {
     else {
 #if defined(Q_OS_MACOS)
         order = {"metal"};
+#elif defined(Q_OS_WIN)
+        order = {"d3d11", "vulkan", "opengl"};
 #else
         order = {"vulkan", "opengl"};
 #endif

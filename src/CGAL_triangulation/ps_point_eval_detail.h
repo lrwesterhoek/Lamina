@@ -46,10 +46,8 @@ typedef DT::Finite_cells_iterator PSFiniteCellIterator;
 #include <string>
 #include <thread>
 #include <vector>
-#include <unistd.h>
+#include "../posix_compat.h"
 #include <sstream>
-#include <dirent.h>
-#include <sys/stat.h>
 #ifdef OPEN_MP
 #include <omp.h>
 #endif
@@ -339,8 +337,8 @@ namespace psPointEvalDetail {
 // also its neighbours' tets in its padding, and exactly ONE copy (centroid in 'own') is kept, so a point near a boundary
 // receives one record from each physical tetrahedron.
 inline bool standardCell(Cell_handle &cell, OwnBox const &own, double rho[NO_DIM+1],
-                         double vel[NO_DIM+1][noVelComp], Real eulerPos[NO_DIM+1][NO_DIM],
-                         Real rawPos[NO_DIM+1][NO_DIM])
+                         double vel[NO_DIM+1][noVelComp], PosReal eulerPos[NO_DIM+1][NO_DIM],
+                         PosReal rawPos[NO_DIM+1][NO_DIM])
 {
 #ifdef TEST_PADDING
     // skip cells touching a dummy padding-test vertex
@@ -359,14 +357,14 @@ inline bool standardCell(Cell_handle &cell, OwnBox const &own, double rho[NO_DIM
 
     for (int v = 0; v <= NO_DIM; ++v)
         for (int d = 0; d < NO_DIM; ++d)
-            rawPos[v][d] = eulerPos[v][d] = Real( cell->vertex(v)->point()[d] );
+            rawPos[v][d] = eulerPos[v][d] = PosReal( cell->vertex(v)->point()[d] );
     if ( g_pe.ctx.periodic )
         for (int v = 1; v <= NO_DIM; ++v)
             for (int d = 0; d < NO_DIM; ++d)
             {
-                Real const diff = eulerPos[v][d] - eulerPos[0][d];
-                if (diff >  Real(0.5) * Real(g_pe.ctx.boxLen[d])) eulerPos[v][d] -= Real(g_pe.ctx.boxLen[d]);
-                if (diff < -Real(0.5) * Real(g_pe.ctx.boxLen[d])) eulerPos[v][d] += Real(g_pe.ctx.boxLen[d]);
+                PosReal const diff = eulerPos[v][d] - eulerPos[0][d];
+                if (diff >  PosReal(0.5) * PosReal(g_pe.ctx.boxLen[d])) eulerPos[v][d] -= PosReal(g_pe.ctx.boxLen[d]);
+                if (diff < -PosReal(0.5) * PosReal(g_pe.ctx.boxLen[d])) eulerPos[v][d] += PosReal(g_pe.ctx.boxLen[d]);
             }
     if ( own.on )
     {

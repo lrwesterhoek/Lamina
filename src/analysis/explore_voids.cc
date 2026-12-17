@@ -540,7 +540,7 @@ std::string field_extrema_kind(const std::string& field) {
     static const std::map<std::string, std::string> kinds = {
         {"divergence", "velocity_divergence_maxima"}, {"divergence_streams", "velocity_divergence_maxima"},
         {"streams", "single_stream_regions"},         {"hidden_streams", "single_stream_regions"},
-        {"tweb", "potential_maxima"},                 {"tweb_eigenvalues", "potential_maxima"}};
+        {"potential", "potential_maxima"}};
     auto it = kinds.find(field);
     return it == kinds.end() ? "" : it->second;
 }

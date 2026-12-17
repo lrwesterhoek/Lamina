@@ -345,9 +345,22 @@ int run_veldiv(int argc, char** argv) {
             t.f64("sample_divergence", r.sample_div);
             for (int ax = 0; ax < 3; ax++) {
                 const std::string s = std::to_string(ax);
-                t.f64("delta_slice" + s, middle_plane(d, n, ax), {hsize_t(n), hsize_t(n)});
-                t.f64("divergence_slice" + s, middle_plane(v, n, ax), {hsize_t(n), hsize_t(n)});
-                t.f64("residual_slice" + s, middle_plane(v, n, ax, &d, r.slope), {hsize_t(n), hsize_t(n)});
+                const std::vector<double> planes[3] = {middle_plane(d, n, ax), middle_plane(v, n, ax),
+                                                       middle_plane(v, n, ax, &d, r.slope)};
+                const char* names[3] = {"delta", "divergence", "residual"};
+                for (int k = 0; k < 3; k++) {
+                    const std::string name = std::string(names[k]) + "_slice" + s;
+                    t.f64(name, planes[k], {hsize_t(n), hsize_t(n)});
+                    // the summary's ranges (np.min / np.max: NaN when the plane holds one)
+                    const auto& p = planes[k];
+                    double lo = p.empty() ? std::nan("") : p[0], hi = lo;
+                    for (double x : p) {
+                        if (std::isnan(x)) { lo = hi = x; break; }
+                        lo = std::min(lo, x), hi = std::max(hi, x);
+                    }
+                    t.attr(name + "_min", lo);
+                    t.attr(name + "_max", hi);
+                }
             }
             t.attr("slope_full", double(r.slope_full));
             t.attr("slope", double(r.slope));

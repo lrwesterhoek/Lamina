@@ -1,5 +1,5 @@
-// The opt-in Advanced settings of the run tabs (Grids, Custom snapshot, Pipeline): the View menu's switch, off by
-// default, and while it is on a folded group 'Advanced' on each run tab after the tab's own groups, a row per override
+// The opt-in Advanced settings of the run pages (Grids on a TNG simulation or a file of one's own, Pipeline): the
+// View menu's switch, off by default, and while it is on a folded group 'Advanced' on each run tab after the tab's own groups, a row per override
 // key the tab's job takes, and a grey 'Advanced: ...' line under the tab's 'Runs on' line. The Qt port of
 // tests/reference/gui/app_advanced.py (AdvancedMixin).
 #include <algorithm>

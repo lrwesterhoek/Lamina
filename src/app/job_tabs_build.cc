@@ -24,6 +24,7 @@
 #include "../analysis/jobs_detail.h"
 #include "../analysis/launcher_text.h"
 #include "job_tabs.h"
+#include "mean_field_extras.h"
 #include "widgets.h"
 
 namespace lamina::app {
@@ -39,6 +40,15 @@ QWidget* JobTabs::build_data_panel() {
     auto* g = new QGroupBox;
     auto* f = new QFormLayout(g);
     data_form_ = f;
+    // the Grids tab's input: a TNG simulation of the data root (the GRIDS page) or a file of one's own (OWN)
+    source_ = new ChoiceRadios(
+        {{"tng", "IllustrisTNG simulation",
+          "A simulation in the data root (the Data tab downloads them): its snapshots by number, slice stacks and "
+          "sample planes"},
+         {"file", "Snapshot file of your own",
+          "Any snapshot file (Gadget HDF5, Gadget binary or text): its format, units, box and output folder are set "
+          "below"}});
+    f->addRow("Input", source_);
     root_edit_ = new QLineEdit;
     connect(root_edit_, &QLineEdit::editingFinished, this, [this] { root_changed(); });
     QHBoxLayout* root = dir_row(root_edit_, [this] { browse_root(); });
@@ -47,13 +57,13 @@ QWidget* JobTabs::build_data_panel() {
     connect(setup_btn_, &QPushButton::clicked, this, [this] { if (run_setup) run_setup(); });
     root->addWidget(setup_btn_);
     f->addRow("Data root", root);
+    root_row_ = root;
     sim_combo_ = new QComboBox;
     connect(sim_combo_, &QComboBox::currentTextChanged, this, [this](const QString&) { sim_changed(); });
     f->addRow("Simulation", sim_combo_);
     snap_list_ = new QListWidget;
     snap_list_->setFont(mono());
-    snap_list_->setMinimumHeight(150);
-    snap_list_->setMaximumHeight(190);
+    snap_list_->setFixedHeight(150);              // (fill_snaps fits it to its rows)
     connect(snap_list_, &QListWidget::itemChanged, this, [this](QListWidgetItem*) { changed(); });
     f->addRow("Snapshots", snap_list_);
     all_btn_ = new QPushButton(L("select_all"));
@@ -64,6 +74,28 @@ QWidget* JobTabs::build_data_panel() {
     connect(mark_btn_, &QPushButton::clicked, this, [this] { select_snaps("mark"); });
     QHBoxLayout* row = button_row({all_btn_, none_btn_, mark_btn_});
     f->addRow("", row);
+    snap_buttons_ = row;
+    o_file_ = new QLineEdit;
+    o_file_->setPlaceholderText("choose a snapshot file");
+    connect(o_file_, &QLineEdit::editingFinished, this, [this] { own_file_changed(); });
+    file_row_ = dir_row(o_file_, [this] {
+        browse_file(o_file_, "Your snapshot file");
+        own_file_changed();
+    });
+    f->addRow("File", file_row_);
+    // a file that is a snapshot of a simulation in the data root: said, with the way to the simulation's own page
+    own_tng_ = new QWidget;
+    auto* tl = new QHBoxLayout(own_tng_);
+    tl->setContentsMargins(0, 0, 0, 0);
+    own_tng_note_ = note();
+    own_tng_note_->setWordWrap(true);
+    auto* use = new QPushButton("Use the simulation");
+    use->setToolTip("Switch the input to IllustrisTNG simulation, with this file's simulation and snapshot ticked "
+                    "(its slice stacks, sample planes and the Pipeline then apply)");
+    connect(use, &QPushButton::clicked, this, [this] { run_as_tng(); });
+    tl->addWidget(own_tng_note_, 1);
+    tl->addWidget(use);
+    f->addRow("", own_tng_);
     return g;
 }
 
@@ -93,7 +125,8 @@ QWidget* JobTabs::build_data_tab() {
     QHeaderView* head = d_table_->horizontalHeader();
     head->setSectionResizeMode(QHeaderView::Stretch);
     for (int c : {0, 1}) head->setSectionResizeMode(c, QHeaderView::ResizeToContents);
-    d_table_->setMinimumHeight(230);
+    d_table_->setMinimumHeight(230);              // (fill_data_table fits it to its rows)
+    d_table_->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     connect(d_table_, &QTableWidget::itemChanged, this, [this](QTableWidgetItem*) { changed(); });
     v->addWidget(d_table_, 1);
     std::vector<QWidget*> buttons;
@@ -247,37 +280,9 @@ FieldsBox JobTabs::fields_group() {
     FieldGrid grid = field_grid(nl, 3, [this] { changed(); });
     fb.box->setLayout(grid.grid);
     fb.checks = grid.checks;
-    auto* row = new QHBoxLayout;
-    auto* lam = new QDoubleSpinBox;
-    lam->setDecimals(2);
-    lam->setMinimum(0.0);
-    lam->setMaximum(10.0);
-    lam->setSingleStep(0.05);
-    lam->setValue(jobs::kLambdaThDefault);
-    set_tip(lam,
-            "λ_th of the T-web / V-web classes: an eigenvalue above it counts as collapsing.\n"
-            "0.3 is the default of the scripts and of the programs themselves.",
-            "A void has no eigenvalue above λ_th, a wall one, a filament two, a node three.");
-    connect(lam, &QDoubleSpinBox::valueChanged, this, [this](double) { changed(); });
-    row->addWidget(new QLabel(QString::fromUtf8("T-web / V-web threshold λ_th")));
-    row->addWidget(lam);
-    row->addStretch(1);
-    grid.grid->addLayout(row, int(tx::ps_fields().size() + 2) / 3, 0, 1, 3);
-    fb.lambda = lam;
-    for (const char* w : tx::kWebFields)
-        connect(fb.checks[w], &QCheckBox::toggled, this, [fb](bool) { fb.sync_lambda(); });
-    fb.sync_lambda();
     return fb;
 }
 
-void FieldsBox::sync_lambda() const {
-    bool on = false;
-    for (const char* w : texts::kWebFields) {
-        auto it = checks.find(w);
-        if (it != checks.end() && it->second->isChecked() && it->second->isEnabled()) on = true;
-    }
-    lambda->setEnabled(on);
-}
 
 Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
     auto* g = new Collapsible(L("more"), tab + ".more", remember ? settings_ : nullptr,
@@ -290,13 +295,15 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
         connect(prefix, &QLineEdit::editingFinished, this, [this] { changed(); });
         f->addRow("Output prefix", prefix);
         sh.prefix = prefix;
-        auto* start_over = new QCheckBox("Start over: do not resume a killed run's checkpoint");
+        auto* start_over = new QCheckBox("Start over: run again from the beginning, even if up to date");
         set_tip(start_over,
-                "Ticked, the run starts from the beginning and replaces the checkpoint of a killed run\n"
-                "(LAMINA_RESUME=0, both run scripts).",
+                "Ticked, every snapshot is run from the beginning: a killed run's checkpoint is replaced\n"
+                "(LAMINA_RESUME=0) and a snapshot already made with these settings is run again (FORCE=1), both run "
+                "scripts.",
                 "A partitioned run that was killed keeps a checkpoint of its finished partitions, and the next run of "
-                "the same job continues from it. Starting over is needed when the settings changed since, as the "
-                "program then refuses to resume.");
+                "the same job continues from it; a snapshot whose run log, settings and files say it is up to date is "
+                "skipped. Starting over is needed when the settings changed since, as the program then refuses to "
+                "resume, or to remake grids that are up to date.");
         connect(start_over, &QCheckBox::toggled, this, [this](bool) { changed(); });
         f->addRow("", start_over);
         sh.start_over = start_over;
@@ -315,6 +322,85 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
             "The tessellation is the dominant fixed cost of a rerun with other fields, grids or sample points.");
     connect(tess, &QLineEdit::editingFinished, this, [this] { changed(); });
     f->addRow("Tessellation cache", dir_row(tess, [this, tess] { browse_dir(tess, "Tessellation cache folder"); }));
+    if (tab != "custom") {
+        auto* keep = new QCheckBox("Keep each snapshot's tessellation for Explore's zoom");
+        keep->setChecked(true);
+        set_tip(keep,
+                "Ticked, after each snapshot the run builds the tessellation that Explore's zoom and point values\n"
+                "load, where Explore looks for it, so the app never waits for it (KEEP_TESSELLATION, both run scripts).",
+                "It is left out when it is there already, or when it would leave less than 15% of its disk free (the "
+                "run then says so, and Explore builds it on its first zoom). A split tessellation takes about 0.6 kB "
+                "a particle, its compact copies half as much again.");
+        connect(keep, &QCheckBox::toggled, this, [this](bool) { changed(); });
+        f->addRow("", keep);
+        sh.keep_tess = keep;
+        // the density's and velocity's fast-read copies for Explore (BRICK_GRIDS; Luuk's OK of 17 Dec, ~16 GB at 1024³)
+        auto* bricks = new QCheckBox("Keep fast-read copies of the density and velocity for Explore");
+        bricks->setChecked(true);
+        set_tip(bricks,
+                "Ticked, after each snapshot of 512³ or more the run writes the density and velocity again as 32³\n"
+                "bricks (BRICK_GRIDS, both run scripts), from which Explore reads any z-plane at once.",
+                "A z-plane of a grid file is a pass over all of it (seconds on a disk); off the copy it is a few MB. "
+                "The copies take as much room as the grids (about 16 GB at 1024³ in float32) and are left out when "
+                "they would leave less than 15% of their disk free; ./lamina bricks writes them for older runs.");
+        connect(bricks, &QCheckBox::toggled, this, [this](bool) { changed(); });
+        f->addRow("", bricks);
+        sh.brick_grids = bricks;
+        // the optional mean-field fields written after each snapshot (MEAN_FIELD_EXTRA; Luuk's choice of 16 Dec: none
+        // by default, a tick each), 3 to a row
+        auto* box = new QWidget;
+        auto* grid = new QGridLayout(box);
+        grid->setContentsMargins(0, 0, 0, 0);
+        int i = 0;
+        for (const auto& x : kMeanFieldExtras) {
+            auto* cb = new QCheckBox(QString::fromUtf8(x.label));
+            set_tip(cb, x.tip,
+                    "Written after each snapshot beside the mean-field grids, none by default (MEAN_FIELD_EXTRA, both "
+                    "run scripts; ./lamina meanfield --extra), in the run's precision: a cube is 4.3 GB at 1024³ "
+                    "float32. Explore lists each one written.");
+            connect(cb, &QCheckBox::toggled, this, [this](bool) { changed(); });
+            grid->addWidget(cb, i / 3, i % 3);
+            sh.mf_extra.emplace_back(x.option, cb);
+            i++;
+        }
+        f->addRow("Extra mean-field fields", box);
+        // the face gradient's stream-average twins, per field (PS_STREAM_TWINS; Luuk's choice of 16 Dec: none by
+        // default, a tick each)
+        auto* tbox = new QWidget;
+        auto* trow = new QHBoxLayout(tbox);
+        trow->setContentsMargins(0, 0, 0, 0);
+        for (const auto& x : kStreamTwins) {
+            auto* cb = new QCheckBox(QString::fromUtf8(x.label));
+            set_tip(cb, x.tip,
+                    "PS-DTFE with the exact deposit (the face gradient) writes the mean flow's derivatives; a tick also "
+                    "writes the average of each stream's own beside it, none by default (PS_STREAM_TWINS, "
+                    "run_ps_dtfe.sh). A twin takes its field's size again on disk and in memory to the output. With "
+                    "none ticked no stream average is deposited at all, which is faster.");
+            connect(cb, &QCheckBox::toggled, this, [this](bool) { changed(); });
+            trow->addWidget(cb);
+            sh.twins.emplace_back(x.option, cb);
+        }
+        trow->addStretch(1);
+        f->addRow("Stream-average twins", tbox);
+        // PS-DTFE's density-weighted velocity and its derivatives (PS_DENSITY_WEIGHTED; Luuk's choice of 17 Dec: optional
+        // ticks, none by default)
+        auto* rbox = new QWidget;
+        auto* rrow = new QHBoxLayout(rbox);
+        rrow->setContentsMargins(0, 0, 0, 0);
+        for (const auto& x : kDensityWeighted) {
+            auto* cb = new QCheckBox(QString::fromUtf8(x.label));
+            set_tip(cb, x.tip,
+                    "PS-DTFE weighs the streams at a point equally in its velocity; a tick also writes the velocity with "
+                    "each stream weighted by its density (Hahn, Angulo & Abel 2015), or its derivative, none by default "
+                    "(PS_DENSITY_WEIGHTED, run_ps_dtfe.sh). Made by the exact deposit on the CPU only: a run on the "
+                    "GPU (Speed) leaves them out. Asking for them runs a snapshot made without them again.");
+            connect(cb, &QCheckBox::toggled, this, [this](bool) { changed(); });
+            rrow->addWidget(cb);
+            sh.rho.emplace_back(x.option, cb);
+        }
+        rrow->addStretch(1);
+        f->addRow("Density-weighted", rbox);
+    }
     if (extra) f->addRow("Extra options", extra);
     sh.scratch = scratch;
     sh.tess = tess;
@@ -414,18 +500,13 @@ QGroupBox* JobTabs::stack_group() {
     return g;
 }
 
-// ================================================================ Custom snapshot tab
+// ================================================================ the Grids tab on a file of one's own (page OWN)
+// The file itself is chosen in the data panel (its File row); this page holds what the file needs said about it
+// (format, units, box, initial positions) and then the groups of the Grids page in the same order.
 QWidget* JobTabs::build_own_tab() {
     auto* col = new QVBoxLayout;
     auto* g = new QGroupBox("Snapshot");
     auto* f = new QFormLayout(g);
-    o_file_ = new QLineEdit;
-    o_file_->setPlaceholderText("choose a snapshot file");
-    connect(o_file_, &QLineEdit::editingFinished, this, [this] { own_file_changed(); });
-    f->addRow("File", dir_row(o_file_, [this] {
-                  browse_file(o_file_, "Your snapshot file");
-                  own_file_changed();
-              }));
     o_type_ = new QComboBox;
     for (const auto& [t, text] : tx::input_types()) o_type_->addItem(qs(text), qlonglong(t));
     connect(o_type_, &QComboBox::currentIndexChanged, this, [this](int) { changed(); });
@@ -435,8 +516,7 @@ QWidget* JobTabs::build_own_tab() {
     set_tip(o_dim_,
             "3D, or 2D for a snapshot in a plane (its coordinates have two columns).\n"
             "Set from the file when you choose one (HDF5 and text files say which).",
-            "The 2D programs DTFE-2d and PS-DTFE-2d run a 2D snapshot, on the CPU, with every field (the 2D T-web "
-            "classes: 0 void, 1 filament, 2 node).");
+            "The 2D programs DTFE-2d and PS-DTFE-2d run a 2D snapshot, on the CPU, with every field.");
     connect(o_dim_, &QComboBox::currentIndexChanged, this, [this](int) { changed(); });
     f->addRow("Dimensions", o_dim_);
     o_prec_ = new QComboBox;
@@ -499,10 +579,6 @@ QWidget* JobTabs::build_own_tab() {
     o_init_pos_->setWhatsThis(qs(tx::tooltip("vertex_mass")));
     o_init_pos_->on_changed.push_back([this] { changed(); });
     f->addRow("Initial positions", o_init_pos_);
-    col->addWidget(g);
-
-    g = new QGroupBox("Estimator");
-    f = new QFormLayout(g);
     auto* est = new QHBoxLayout;
     o_ps_ = new QRadioButton("PS-DTFE (phase space: streams, caustics)");
     o_dtfe_ = new QRadioButton("Standard DTFE");
@@ -513,7 +589,6 @@ QWidget* JobTabs::build_own_tab() {
     est->addWidget(o_ps_);
     est->addWidget(o_dtfe_);
     est->addStretch(1);
-    f->addRow("", est);
     auto* lg = new QVBoxLayout;
     o_lag_file_ = new QRadioButton("Initial positions stored in the snapshot ('InitialCoordinates')");
     o_lag_sep_ = new QRadioButton("Initial positions in a separate snapshot (matched by particle ID):");
@@ -538,7 +613,10 @@ QWidget* JobTabs::build_own_tab() {
     col->addWidget(g);
 
     col->addWidget(preset_group("custom"));
-    col->addWidget(quality_group("custom", L("quality_grid")));
+    col->addWidget(quality_group("custom", L("estimator_quality"), "Estimator", est));
+    FieldsBox fb = fields_group();
+    shared_["custom"].fields = fb;
+    col->addWidget(fb.box);
     auto* hr = new QHBoxLayout;
     o_halo_ = new QDoubleSpinBox;
     o_halo_->setDecimals(0);
@@ -580,9 +658,6 @@ QWidget* JobTabs::build_own_tab() {
     f->addRow("Grid window (Mpc)", o_window_);
     o_points_box_ = g;
     col->addWidget(g);
-    FieldsBox fb = fields_group();
-    shared_["custom"].fields = fb;
-    col->addWidget(fb.box);
 
     g = new QGroupBox("Output");
     f = new QFormLayout(g);
@@ -614,7 +689,7 @@ QWidget* JobTabs::build_pipeline_tab() {
     auto* g = new QGroupBox("Simulations");
     auto* v = new QVBoxLayout(g);
     p_sims_ = new QListWidget;
-    p_sims_->setMaximumHeight(100);
+    p_sims_->setFixedHeight(60);                  // (fill_sims fits it to its rows)
     connect(p_sims_, &QListWidget::itemChanged, this, [this](QListWidgetItem*) { changed(); });
     p_sims_->setDragDropMode(QAbstractItemView::InternalMove);
     p_sims_->setToolTip("Tick the simulations to run. They run from the top down: drag one to change the order");
@@ -797,7 +872,6 @@ QWidget* JobTabs::build_plots_tab() {
     auto* g = new QGroupBox("Figure sets");
     auto* v = new QVBoxLayout(g);
     fig_list_ = new QListWidget;
-    fig_list_->setMaximumHeight(200);
     const auto& table = jobs::figure_table();
     for (const auto& fs : table.sets) {
         auto* it = new QListWidgetItem(qs(fs.title));
@@ -806,11 +880,12 @@ QWidget* JobTabs::build_plots_tab() {
         it->setCheckState(Qt::Unchecked);
         fig_list_->addItem(it);
     }
+    fit_rows(fig_list_, 3, 40);              // (every set at once: no list scrolling inside the page)
     connect(fig_list_, &QListWidget::itemChanged, this, [this](QListWidgetItem*) { changed(); });
     v->addWidget(fig_list_);
-    fig_stack_ = new QStackedWidget;
+    fig_stack_ = new PageStack;            // (the chosen set's options only: no empty room under a short page)
     for (const auto& fs : table.sets) fig_stack_->addWidget(figure_page(fs));
-    connect(fig_list_, &QListWidget::currentRowChanged, fig_stack_, &QStackedWidget::setCurrentIndex);
+    connect(fig_list_, &QListWidget::currentRowChanged, fig_stack_, [this](int i) { fig_stack_->setCurrentIndex(i); });
     v->addWidget(fig_stack_);
     col->addWidget(g);
 

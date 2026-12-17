@@ -8,6 +8,7 @@ leaves the view; the remembered state has the view's settings.
 Usage:  python3 tests/py_lamina_explore_3d_test.py      (exit 0 = pass; needs ./lamina and ./lamina-app)"""
 import json
 import os
+import sys
 import shutil
 import subprocess
 import time
@@ -60,7 +61,7 @@ _XVFB = []
 def gpu_env():
     """A window system the GPU can draw in: macOS offscreen (Metal), else an X display (Xvfb: Vulkan)."""
     env = {"LC_ALL": "C.UTF-8"}
-    if os.uname().sysname == "Darwin":
+    if sys.platform in ("darwin", "win32"):     # offscreen: Metal, Direct3D 11
         return dict(env, QT_QPA_PLATFORM="offscreen")
     if os.environ.get("DISPLAY"):
         return dict(env, QT_QPA_PLATFORM="xcb")
@@ -105,6 +106,7 @@ def t_volume():
     """Show in 3D: the grid's own cells as a volume, the GPU's picture = the CPU's; Shade changes it; back to the map."""
     env = gpu_env()
     pics = {}
+    warp = ""
     for name, e in (("gpu", env), ("cpu", {"LAMINA_RHI": "none"})):
         if e is None:
             continue
@@ -115,6 +117,14 @@ def t_volume():
                   {"set": {"view3d_toggle": False}, "dump": True}, env=e)
         a, b = dumps(d)
         v = a["view3d"]
+        if name == "gpu" and "has no RHI" in v["drawn_by"]:
+            continue                # a Qt before 6.6 (Ubuntu 24.04's 6.4): this build draws on the CPU only
+        if (name == "gpu" and not v["settled"] and sys.platform == "win32"
+                and "Microsoft Basic Render Driver" in v["drawn_by"]):
+            # Windows' software Direct3D (WARP, the CI runner has no GPU) now and then gives no settled frame in
+            # 120 s; the GPU's ray-march itself is held to the CPU's in py_lamina_volume3d_test
+            warp = f"the GPU half: WARP gave no settled frame (message {v['message']!r}, busy {v['busy']})"
+            continue
         assert v["shown"] and v["style"] == "volume" and v["settled"], v
         assert v["volume"]["shape"] == [N] * 3 and v["volume"]["cells"] == [N] * 3, v["volume"]
         assert "3D" in v["title"], v["title"]
@@ -125,8 +135,10 @@ def t_volume():
         assert np.abs(p0 - p1).mean() > 0.5, "Shade changed nothing"
         assert not b["view3d"]["shown"] and b["map"] and b["map"]["index"] == N // 2, b["view3d"]
         pics[name] = p0, p1
+    if warp:
+        raise Skip(f"the CPU's picture checked; {warp}")
     if "gpu" not in pics:
-        raise Skip("no window system for the GPU here (the CPU's picture checked)")
+        raise Skip("no window system for the GPU here, or a build without it (the CPU's picture checked)")
     for k in (0, 1):
         g, c = pics["gpu"][k], pics["cpu"][k]
         assert g.shape == c.shape, (g.shape, c.shape)

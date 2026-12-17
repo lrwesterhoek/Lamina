@@ -47,13 +47,16 @@ DEFAULTS = {
     "colorbar_label": True,
     "arrows": True,             # as on screen: drawn when the map shows them
     "voids": True,              # as on screen: drawn when the map outlines them
+    "flow_width": 0.5,          # flow lines, their heads and dots: this share of the on-screen thickness
+    "title_overlays": False,    # the title names what is drawn over the field ('· streamlines · void outlines')
 }
 # a typed title belongs to the map it was typed for ('title_for' = that map's own title): kept for the session,
 # never remembered between sessions, and a new map (another field, slice, output) gets its own title again
 SESSION_KEYS = ("title_text", "title_for")
 _CHOICES = {"kind": ("figure", "full"), "format": tuple(FORMATS), "width_unit": ("in", "px"),
             "margins": tuple(m for m, _ in MARGINS), "unit": tuple(u for u, _ in UNITS)}
-_RANGES = {"dpi": (DPI_MIN, DPI_MAX), "width": (0.0, 100000.0), "pad": (0.0, 2.0), "font_scale": (0.5, 3.0)}
+_RANGES = {"dpi": (DPI_MIN, DPI_MAX), "width": (0.0, 100000.0), "pad": (0.0, 2.0), "font_scale": (0.5, 3.0),
+           "flow_width": (0.1, 2.0)}
 
 _BARE = {"kind": "full", "margins": "none", "title": False, "panel_titles": False, "frame": False, "ticks": False,
          "tick_labels": False, "axis_names": False, "colorbar": False, "colorbar_label": False, "arrows": False,

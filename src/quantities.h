@@ -87,10 +87,12 @@ struct Quantities
     std::vector< Pvector<Real,noDispComp> >   velocity_dispersion;  // dispersion tensor sigma_ij (symmetric, upper-triangle row-major; trace = dispersion scalar)
     std::vector< Pvector<Real,noScalarComp> > scalar;
     std::vector< Pvector<Real,noScalarGradComp> > scalar_gradient;
-    std::vector<Real>                         velocity_tweb;        // T-web classification label (0=void, 1=wall, 2=filament, 3=node)
-    std::vector< Pvector<Real,NO_DIM> >       velocity_tweb_eigenvalues; // T-web eigenvalues (sorted descending)
-    std::vector<Real>                         velocity_vweb;        // V-web classification label (0=void, 1=wall, 2=filament, 3=node)
-    std::vector< Pvector<Real,NO_DIM> >       velocity_vweb_eigenvalues; // V-web eigenvalues (sorted descending)
+    // 'momentum_a', 'densityGradient_a' (3D, the exact CPU deposit): the cell averages of (rho/rho_bar) v and of
+    // grad(rho/rho_bar) (per Mpc). Standard DTFE sums them in the deposit (the pieces' integrals); PS-DTFE makes them in
+    // normalizePhaseSpace, the momentum from the mass-weighted sums disp_weight / disp_velocity, the density gradient
+    // from the face sums face_density
+    std::vector< Pvector<Real,noVelComp> >    momentum;
+    std::vector< Pvector<Real,NO_DIM> >       density_gradient;
 #ifdef PHASE_SPACE
     std::vector<Real>                         stream_count;       // stream multiplicity: the sampled deposit's sample-mean, or --exact's volume-weighted value; a FLOAT: compare with PS_STREAM_TOL, never ==/> 1
     std::vector<Real>                         tet_touch;          // --exact only: raw INTEGER count of tetrahedra touching the cell ('.tetTouch'); a geometric multiplicity, not a stream count
@@ -110,6 +112,9 @@ struct Quantities
     // ... and the momentum through each face: face_momentum[side*NO_DIM + a] = the integral of sum_s rho_s v_s,a
     // (rho/rho_bar times velocity, times area); its cell difference over the volume is the mass flux divergence
     std::vector< Pvector<Real,2*NO_DIM> >          face_momentum;
+    // ... and the streams' density over each face ('densityGradient_a'): face_density[side*NO_DIM + a] = the integral of
+    // sum_s rho_s / rho_bar over that face; its cell difference over the volume is the cell average of grad(rho/rho_bar)
+    std::vector< Pvector<Real,2*NO_DIM> >          face_density;
     // ... the same sums held ONCE per face (a periodic box without '--grid-window': ps_interpolation.cc fx.faceCompact):
     // each cell keeps only its LOWER face per axis, face_velocity_lo[i][a*3 + j], face_coverage_lo[i][a],
     // face_momentum_lo[i][a]; its upper face is the next cell's lower face along that axis (periodic). Half the bytes of
@@ -119,10 +124,26 @@ struct Quantities
     std::vector< Pvector<Real,NO_DIM*noVelComp> >  face_velocity_lo;
     std::vector< Pvector<Real,NO_DIM> >            face_coverage_lo;
     std::vector< Pvector<Real,NO_DIM> >            face_momentum_lo;
+    std::vector< Pvector<Real,NO_DIM> >            face_density_lo;
+    // ... the density-weighted fields' face sums ('divergenceRho_a', 'shearRho_a', 'vorticityRho_a'): the WHOLE momentum
+    // vector through each face, face_momentum3[(side*NO_DIM + a)*3 + j] = the integral of sum_s rho_s v_s,j over that
+    // face (face_momentum is its normal component j = a alone); with face_density the face's density-weighted mean
+    // velocity, M_j / R. The compact layout as the others' (face_momentum3_lo[i][a*3 + j]). Never written.
+    std::vector< Pvector<Real,2*NO_DIM*noVelComp> > face_momentum3;
+    std::vector< Pvector<Real,NO_DIM*noVelComp> >  face_momentum3_lo;
+    // PS-DTFE's density-weighted velocity and its derivatives ('velocityRho_a' ... 'vorticityRho_a'; Field::velocity_rho):
+    // the cell's momentum over its mass (the mass-weighted sums 'momentum_a' is made from), and the derivatives of the
+    // face-averaged density-weighted velocity (psFaceRhoGradientCell), written as '.a_velRho', '.a_velDivRho',
+    // '.a_velShearRho', '.a_velVortRho'. Made in the normalization (psExactExtras)
+    std::vector< Pvector<Real,noVelComp> >    velocity_rho;
+    std::vector<Real>                         velocity_divergence_rho;
+    std::vector< Pvector<Real,noShearComp> >  velocity_shear_rho;
+    std::vector< Pvector<Real,noVortComp> >   velocity_vorticity_rho;
     Real psFaceDx[NO_DIM] = {};   // the grid spacing the gradient divides by (set before the normalization)
     size_t psFaceDims[NO_DIM] = {};   // the compact layout's grid (the full periodic grid), for a cell's upper neighbours
     bool psFaceNoStreams = false;     // '--ps-no-stream-average': no regular part, so no '.a_velDivStreams'
     bool psFaceOn() const { return not face_velocity.empty() or not face_velocity_lo.empty(); }
+    bool psFaceDensityOn() const { return not face_density.empty() or not face_density_lo.empty(); }
     // the compact layout: the cell after i along each axis, wrapped (psFaceDims, C order)
     inline void psFaceNext(size_t const i, size_t (&nb)[NO_DIM]) const
     {
@@ -191,6 +212,51 @@ struct Quantities
             }
         }
     }
+    // 'densityGradient_a': cell i's average of grad(rho/rho_bar), (the density through the upper face - the lower) / the
+    // cell volume per axis (Gauss). A no-op without the face density sums.
+    inline void psFaceDensityGradientCell(size_t const i)
+    {
+        bool const compact = not face_density_lo.empty();
+        if ( ( face_density.empty() and not compact ) or density_gradient.empty() ) return;
+        size_t nb[NO_DIM] = {};
+        if ( compact ) psFaceNext( i, nb );
+        Real vol = Real(1.);
+        for (int a = 0; a < NO_DIM; ++a) vol *= psFaceDx[a];
+        for (int a = 0; a < NO_DIM; ++a)
+        {
+            Real const up = compact ? face_density_lo[nb[a]][a] : face_density[i][NO_DIM + a];
+            Real const lo = compact ? face_density_lo[i][a] : face_density[i][a];
+            density_gradient[i][a] = vol > Real(0.) ? ( up - lo ) / vol : Real(0.);
+        }
+    }
+    // the density-weighted velocity's gradient in cell i ([j*NO_DIM + a] = d v_j / d x_a, as velocity_gradient), from the
+    // face sums of the momentum and the density: along each axis (M_up/R_up - M_lo/R_lo) / dx, the face-averaged
+    // density-weighted velocity's difference across the cell (the mean flow's face gradient with S/N in its place). An
+    // axis with a face no stream crosses (R = 0: outside a window's tetrahedra) is left 0.
+    inline Pvector<Real,noGradComp> psFaceRhoGradientCell(size_t const i) const
+    {
+        Pvector<Real,noGradComp> g = Pvector<Real,noGradComp>::zero();
+        bool const compact = not face_momentum3_lo.empty();
+        if ( not compact and face_momentum3.empty() ) return g;
+        if ( compact ? face_density_lo.empty() : face_density.empty() ) return g;
+        size_t nb[NO_DIM] = {};
+        if ( compact ) psFaceNext( i, nb );
+        for (int a = 0; a < NO_DIM; ++a)
+        {
+            double const rLo = double( compact ? face_density_lo[i][a] : face_density[i][a] );
+            double const rUp = double( compact ? face_density_lo[nb[a]][a] : face_density[i][NO_DIM + a] );
+            if ( !( rLo > 0. && rUp > 0. ) || !( psFaceDx[a] > Real(0.) ) ) continue;
+            for (size_t j = 0; j < noVelComp; ++j)
+            {
+                double const mUp = double( compact ? face_momentum3_lo[nb[a]][size_t(a)*noVelComp + j]
+                                                   : face_momentum3[i][size_t(NO_DIM + a)*noVelComp + j] );
+                double const mLo = double( compact ? face_momentum3_lo[i][size_t(a)*noVelComp + j]
+                                                   : face_momentum3[i][size_t(a)*noVelComp + j] );
+                g[j*NO_DIM + size_t(a)] = Real( ( mUp / rUp - mLo / rLo ) / double( psFaceDx[a] ) );
+            }
+        }
+        return g;
+    }
     // before / after the cells: the regular part's divergence grid sized -- and its gradient, shear and vorticity as
     // 'twins' asks (bits 0, 1, 2: User_options::psStreamsTwins) --, the face sums released
     inline void psFaceGradientBegin(size_t const n, unsigned const twins = 0u)
@@ -213,6 +279,10 @@ struct Quantities
         std::vector< Pvector<Real,NO_DIM*noVelComp> >().swap( face_velocity_lo );
         std::vector< Pvector<Real,NO_DIM> >().swap( face_coverage_lo );
         std::vector< Pvector<Real,NO_DIM> >().swap( face_momentum_lo );
+        std::vector< Pvector<Real,2*NO_DIM> >().swap( face_density );
+        std::vector< Pvector<Real,NO_DIM> >().swap( face_density_lo );
+        std::vector< Pvector<Real,2*NO_DIM*noVelComp> >().swap( face_momentum3 );
+        std::vector< Pvector<Real,NO_DIM*noVelComp> >().swap( face_momentum3_lo );
     }
     // BIT 1 = multi-stream volume that '.streams' does not show (a folded tetrahedron overlaps the cell while '.streams' reads
     // single-stream; exact in a periodic box). BIT 2 = the cell got MASS from a tetrahedron with no sub-sample in it
@@ -263,10 +333,6 @@ struct Quantities
         f( FieldInfo{ "velocity_dispersion", &Field::velocity_dispersion, SIZE_FIELD }, sum, &Q::velocity_dispersion );
         f( FieldInfo{ "scalar", &Field::scalar, SIZE_FIELD }, sum, &Q::scalar );
         f( FieldInfo{ "scalar_gradient", &Field::scalar_gradient, SIZE_FIELD }, sum, &Q::scalar_gradient );
-        f( FieldInfo{ "velocity_tweb", &Field::velocity_tweb, SIZE_FIELD }, derived, &Q::velocity_tweb );
-        f( FieldInfo{ "velocity_tweb_eigenvalues", &Field::velocity_tweb, SIZE_FIELD }, sum, &Q::velocity_tweb_eigenvalues );
-        f( FieldInfo{ "velocity_vweb", &Field::velocity_vweb, SIZE_FIELD }, derived, &Q::velocity_vweb );
-        f( FieldInfo{ "velocity_vweb_eigenvalues", &Field::velocity_vweb, SIZE_FIELD }, sum, &Q::velocity_vweb_eigenvalues );
 #ifdef PHASE_SPACE
         f( FieldInfo{ "stream_count", nullptr, SIZE_PS_ANY }, sum, &Q::stream_count );
         f( FieldInfo{ "tet_touch", nullptr, SIZE_PS_EXACT }, sum, &Q::tet_touch );
@@ -283,8 +349,25 @@ struct Quantities
         f( FieldInfo{ "face_momentum_lo", nullptr, SIZE_AT_MERGE }, sum, &Q::face_momentum_lo );
         f( FieldInfo{ "caustic_bits", nullptr, SIZE_PS_CAUSTICS }, orMask, &Q::caustic_bits );
         f( FieldInfo{ "hidden_streams", nullptr, SIZE_PS_ANY }, orMask, &Q::hidden_streams );
+        // (the face density sums: 'densityGradient_a'; last, so the older grids keep their places)
+        f( FieldInfo{ "face_density", nullptr, SIZE_AT_MERGE }, sum, &Q::face_density );
+        f( FieldInfo{ "face_density_lo", nullptr, SIZE_AT_MERGE }, sum, &Q::face_density_lo );
+        // PS-DTFE makes the two exact extras after the merge (normalizePhaseSpace): never pre-sized in a partition
+        f( FieldInfo{ "momentum", &Field::momentum, SIZE_AT_MERGE }, sum, &Q::momentum );
+        f( FieldInfo{ "density_gradient", &Field::density_gradient, SIZE_AT_MERGE }, sum, &Q::density_gradient );
+        // the density-weighted fields' momentum face sums, and the fields, made after the merge as the two above
+        // (last: the older grids keep their places)
+        f( FieldInfo{ "face_momentum3", nullptr, SIZE_AT_MERGE }, sum, &Q::face_momentum3 );
+        f( FieldInfo{ "face_momentum3_lo", nullptr, SIZE_AT_MERGE }, sum, &Q::face_momentum3_lo );
+        f( FieldInfo{ "velocity_rho", &Field::velocity_rho, SIZE_AT_MERGE }, sum, &Q::velocity_rho );
+        f( FieldInfo{ "velocity_divergence_rho", &Field::divergence_rho, SIZE_AT_MERGE }, sum, &Q::velocity_divergence_rho );
+        f( FieldInfo{ "velocity_shear_rho", &Field::shear_rho, SIZE_AT_MERGE }, sum, &Q::velocity_shear_rho );
+        f( FieldInfo{ "velocity_vorticity_rho", &Field::vorticity_rho, SIZE_AT_MERGE }, sum, &Q::velocity_vorticity_rho );
 #else
         (void)orMask;
+        // standard DTFE sums them in the deposit, as the other '_a' grids (last: the older grids keep their places)
+        f( FieldInfo{ "momentum", &Field::momentum, SIZE_FIELD }, sum, &Q::momentum );
+        f( FieldInfo{ "density_gradient", &Field::density_gradient, SIZE_FIELD }, sum, &Q::density_gradient );
 #endif
     }
 
@@ -304,8 +387,18 @@ struct Quantities
     // dispersion by its own mass normalizer where disp_weight holds it. If the partitions aliased the weight to the
     // density grid (no mass_weight filled), pass weightFromDensityScale = cellVolume * averageDensity to rebuild the
     // per-cell mass; 0 normalizes by the mass_weight grid only. streamsTwins: the regular part's twins of a face pass.
+    // massToDensity = 1 / (rho_bar V_cell) in double: the factor 'momentum_a' takes its mass-weighted sums by (psExactExtras).
+    // gridCells: the merged grid's cell count (the extras' size; 0 = inferred from the grids present)
     void normalizePhaseSpace(Field const &field, Real const weightFromDensityScale = Real(0.),
-                             unsigned const streamsTwins = 0u);
+                             unsigned const streamsTwins = 0u, double const massToDensity = 0., size_t const gridCells = 0);
+    // 'momentum_a', 'densityGradient_a': the two exact extras of n cells from their sums, before those are freed -- the
+    // momentum the mass-weighted velocity sums (sum m_s v_s over the cell, in mass units) times massToDensity, the density
+    // gradient the face density sums (psFaceDensityGradientCell, which are freed here). And the density-weighted fields:
+    // the velocity the same sums over the mass sums (massWeight, sum m_s), the derivatives from the momentum and density
+    // face sums (psFaceRhoGradientCell, freed here). A no-op for a field without them.
+    void psExactExtras(Field const &field, size_t const n, double const massToDensity,
+                       std::vector< Pvector<Real,noVelComp> > const &massVelocity,
+                       std::vector<Real> const &massWeight);
     void addFromSubgrid(Quantities const &other, size_t const *fullGrid, size_t const *mainOrigin = nullptr, size_t const *mainDims = nullptr);   // mainOrigin/mainDims: this grid is itself a window of the full grid (--grid-window); maps each cell of 'other' (its Eulerian box only) into the full grid
     void finalizeHiddenStreams();   // after the merge: clear '.hidden_streams' bit 1 where '.streams' reads multi-stream (idempotent)
 #endif

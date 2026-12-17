@@ -3,11 +3,8 @@
 // left-to-right scan finds the match Python's re finds.
 #include "runlog.h"
 
-#include <dirent.h>
-#include <pwd.h>
+#include "../posix_compat.h"
 #include <signal.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -20,7 +17,9 @@
 #include <locale>
 #include <map>
 #include <mutex>
+#ifndef _WIN32
 #include <poll.h>
+#endif
 #include <set>
 #include <sstream>
 #include <unordered_map>
@@ -299,7 +298,15 @@ std::optional<std::vector<std::string>> shlex_split(std::string_view s) {
     return out;
 }
 
-std::string expand_user(const std::string& p) {
+std::string expand_user(const std::string& p_in) {
+#ifdef _WIN32
+    // one separator, '/', as on Linux and macOS: the paths are joined, split and compared as text
+    std::string p = p_in;
+    for (char& c : p)
+        if (c == '\\') c = '/';
+#else
+    const std::string& p = p_in;
+#endif
     if (p.empty() || p[0] != '~') return p;
     size_t i = p.find('/', 1);
     if (i == std::string::npos) i = p.size();
@@ -439,6 +446,13 @@ std::string local_time_text(double t, const char* fmt) {
 }
 
 std::optional<std::pair<int, std::string>> capture(const std::vector<std::string>& argv, double timeout) {
+#ifdef _WIN32
+    if (!argv.empty() && argv[0] == "ps") {               // (no ps on Windows: the process table, as ps prints it)
+        std::string out;
+        const int rc = ps_emulate(argv, out);
+        return std::make_pair(rc, out);
+    }
+#endif
     try {
         ChildSpec spec;
         spec.argv = argv;
@@ -1237,7 +1251,7 @@ std::vector<std::string> run_inputs(const RunRecord& rec) {
     std::set<std::string> found;
     for (const auto& w : words) {
         std::string f = py_path(expand_user(py_path(w)));
-        if (f.empty() || f[0] != '/') f = join(dir, f);
+        if (!lamina_is_abs(f)) f = join(dir, f);
         if (is_file(f)) found.insert(canonical_path(f));
     }
     return {found.begin(), found.end()};
@@ -1333,6 +1347,15 @@ bool void_candidate(const RunRecord& rec) {
         if (ends_with(p, ".a_den") || ends_with(p, ".den")) return true;
     return false;
 }
+
+bool meanfield_candidate(const RunRecord& rec) {
+    if (!rec.ok || rec.dim() != 3) return false;     // standard DTFE too: its optional fields (lamina meanfield --extra)
+    for (const auto& p : rec.outputs)
+        if (ends_with(p, ".a_vel") || ends_with(p, ".vel")) return true;
+    return false;
+}
+
+std::string output_root(const RunRecord& rec) { return join(parent_of(rec.path), rec.prefix); }
 
 // ===================================================================================================== scanning
 namespace {

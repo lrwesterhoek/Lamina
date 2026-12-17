@@ -331,9 +331,10 @@ inline double autoTunePSCopyCell(User_options &u, AutoTunePS &ps)
     {
         if ( not f->selected() ) continue;
         double const R = double(sizeof(Real));
-        bool const massFx = ps.phaseSpace and sizeof(Real) == 4 and ( f->density or f->velocity_tweb );   // as fxCell
+        bool const massFx = ps.phaseSpace and sizeof(Real) == 4 and f->density;   // as fxCell
         double const fxPass = ( ps.phaseSpace and sizeof(Real) == 4 ) ? autoTuneFxMomentBytes(*f, ps) : 0.;
-        double const facePass = autoTuneFaceOn(*f, ps) ? autoTuneFaceBytes(*f, ps) + ( ps.noMassFlux ? 0. : R ) : 0.;   // (+ the mass flux's grid)
+        double const facePass = autoTuneFaceOn(*f, ps) ? autoTuneFaceBytes(*f, ps) + ( ps.noMassFlux ? 0. : R )   // (+ the mass flux's grid)
+                              : autoTuneFaceDensity(*f, ps) ? autoTuneFaceBytes(*f, ps) : 0.;
         // the exact multiplicity is a Real sum every thread copies where the moments are Real sums, the double build
         // (exactMult in accBytes; it becomes the stream count, the slot the count bytes take out, only at the export)
         double const exactCopy = ( ps.phaseSpace and ps.exactDeposit and not ( sizeof(Real) == 4 ) ) ? R : 0.;

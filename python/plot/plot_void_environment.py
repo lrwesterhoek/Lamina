@@ -13,18 +13,17 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from dtfelib import config
-from dtfelib import pipeline, catalog, classify, lamina
-from dtfelib.catalog import output_tag
+from dtfelib import lamina, names, settings
+
 from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, add_snaps_arg, add_rv_definition_arg
-from dtfelib import groupcat as gc
 from dtfelib import figures as style
 from dtfelib import cli
 
-# --criterion's spellings at the command line (words joined by '-') against classify.CRITERIA's names, which stay
+# --criterion's spellings at the command line (words joined by '-') against names.CRITERIA's names, which stay
 # what they are inside: the npz keys (f_vic_<c>, agree_<a>__<b>, the stored 'criterion') and the figure tags.
-CRITERION_ARGS = tuple(c.replace("_", "-") for c in classify.CRITERIA)
+CRITERION_ARGS = tuple(c.replace("_", "-") for c in names.CRITERIA)
 criterion_arg = cli.choice_type("--criterion", CRITERION_ARGS,
-                                internal={c.replace("_", "-"): c for c in classify.CRITERIA})
+                                internal={c.replace("_", "-"): c for c in names.CRITERIA})
 
 FOLDER = "void_environment"
 PCT = (16, 50, 84)
@@ -50,11 +49,11 @@ UNTAGGED_CRITERION = "density_raw"
 CRIT_STYLE = {"velocity": "-", "density_smoothed": "--", "density_raw": ":"}
 
 
-def criterion_text(criterion, factor=classify.ENV_FACTOR):
+def criterion_text(criterion, factor=names.ENV_FACTOR):
     """The criterion and its shell in words for the figures (no option syntax): 'mean v_r(2-3 R_v) < 0' etc."""
     if criterion == "density_raw":
         return f"raw Delta(<{float(factor):g} R_v) > 0"
-    return classify.CRITERION_LABEL[criterion]
+    return names.CRITERION_LABEL[criterion]
 
 
 def agree_key(a, b):
@@ -66,8 +65,8 @@ def summary_of(t):
     (1000 resamples, seed 0), every criterion's fraction and their agreement, per type the 16/50/84% of every
     quantity."""
     keys = ["n", "n_S", "n_R", "f_vic", "f_vic_lo", "f_vic_hi", "dropped"]
-    keys += [f"{p}_{c}" for c in classify.CRITERIA for p in ("f_vic", "n")]
-    keys += [agree_key(a, b) + sfx for i, a in enumerate(classify.CRITERIA) for b in classify.CRITERIA[i + 1:]
+    keys += [f"{p}_{c}" for c in names.CRITERIA for p in ("f_vic", "n")]
+    keys += [agree_key(a, b) + sfx for i, a in enumerate(names.CRITERIA) for b in names.CRITERIA[i + 1:]
              for sfx in ("", "_n")]
     out = {k: t[f"@{k}"] for k in keys}
     for key, _lab, _rng in QUANTITIES:
@@ -112,17 +111,17 @@ def centres_table(sim, snap, method, prefix, rows, args, work):
 
 
 def name_tag(method_used, prefix_used, keep_overlaps, factor, definition="crossing",
-             criterion=classify.DEFAULT_CRITERION):
+             criterion=names.DEFAULT_CRITERION):
     """plot_void_population's rule (untagged for PS-DTFE's default grids), plus '_x<factor>' off the default,
     '_rv<definition>' for an R_v other than the crossing one and '_<criterion>' for every criterion but
     UNTAGGED_CRITERION (density_raw), the default velocity included."""
-    return (output_tag(((m, prefix_used[s]) for s, m in method_used.items()), keep_overlaps)
-            + ("" if float(factor) == classify.ENV_FACTOR else f"_x{float(factor):g}")
+    return (names.output_tag(((m, prefix_used[s]) for s, m in method_used.items()), keep_overlaps)
+            + ("" if float(factor) == names.ENV_FACTOR else f"_x{float(factor):g}")
             + ("" if definition == "crossing" else f"_rv{definition}")
             + ("" if criterion == UNTAGGED_CRITERION else f"_{criterion}"))
 
 
-def plot_evolution(sims, z, summ, sim, methods, factor, path, criterion=classify.DEFAULT_CRITERION):
+def plot_evolution(sims, z, summ, sim, methods, factor, path, criterion=names.DEFAULT_CRITERION):
     fig, axes = plt.subplots(5, 1, figsize=(8, 17), sharex=True)
     x = 1.0 + np.asarray(z)
     f = np.array([summ[s]["f_vic"] for s in sims])
@@ -131,7 +130,7 @@ def plot_evolution(sims, z, summ, sim, methods, factor, path, criterion=classify
     ax = axes[0]
     ax.plot(x, f, "o-", color="k", ms=4, label=f"void-in-cloud: {criterion_text(criterion, factor)}")
     ax.fill_between(x, lo, hi, color="0.5", alpha=0.25, label="16-84% bootstrap")
-    for c in classify.CRITERIA:                 # the other criteria, for comparison
+    for c in names.CRITERIA:                 # the other criteria, for comparison
         fc = np.array([summ[s].get(f"f_vic_{c}", np.nan) for s in sims], dtype=float)
         if c != criterion and np.isfinite(fc).any():
             ax.plot(x, fc, "s" + CRIT_STYLE[c], color="0.45", ms=3, lw=1.0, label=criterion_text(c, factor))
@@ -145,7 +144,7 @@ def plot_evolution(sims, z, summ, sim, methods, factor, path, criterion=classify
                          (axes[4], "v_shell_norm", r"$\bar v_r(2$-$3R_v)\,/\,(H a R_v)$")):
         for t in ("R", "S"):
             pct = np.array([summ[s].get(f"{key}_{t}_pct", np.full(3, np.nan)) for s in sims], dtype=float)
-            ax.plot(x, pct[:, 1], "o-", ms=4, color=TYPE_COLORS[t], label=f"{classify.TYPE_NAMES[t]} ({t})")
+            ax.plot(x, pct[:, 1], "o-", ms=4, color=TYPE_COLORS[t], label=f"{names.TYPE_NAMES[t]} ({t})")
             ax.fill_between(x, pct[:, 0], pct[:, 2], color=TYPE_COLORS[t], alpha=0.15)
             if key == "e":
                 pp = np.array([summ[s][f"p_{t}_pct"] for s in sims])
@@ -164,7 +163,7 @@ def plot_evolution(sims, z, summ, sim, methods, factor, path, criterion=classify
     plt.close(fig)
 
 
-def plot_snapshot(envd, summ, z, sim, factor, path, criterion=classify.DEFAULT_CRITERION):
+def plot_snapshot(envd, summ, z, sim, factor, path, criterion=names.DEFAULT_CRITERION):
     vic = np.asarray(envd["vic"], dtype=bool)
     fig, axes = plt.subplots(3, 4, figsize=(18, 12))
     flat = axes.ravel()
@@ -179,7 +178,7 @@ def plot_snapshot(envd, summ, z, sim, factor, path, criterion=classify.DEFAULT_C
             v = v[np.isfinite(v)]
             if v.size:
                 ax.hist(v, bins=edges, histtype="step", lw=1.6, color=TYPE_COLORS[t],
-                        label=f"{t}: n={v.size}, median {np.median(v):.3g}")
+                        label=f"{t}: n={v.size}, median {summ[f'{key}_{t}_pct'][1]:.3g}")
         if key in DECIDING.values():
             ax.axvline(0.0, color="k", lw=1.2 if key == deciding else 0.6, ls="-" if key == deciding else ":")
         ax.set_xlabel(lab.replace("2R_v", f"{factor:g}R_v") if key == "delta_enclosed" else lab)
@@ -189,11 +188,10 @@ def plot_snapshot(envd, summ, z, sim, factor, path, criterion=classify.DEFAULT_C
         ax.grid(alpha=0.3)
     ax = flat[len(QUANTITIES)]
     bins = np.asarray(envd["bins"])
-    for t, sel in (("R", ~vic), ("S", vic)):
-        if sel.any():
-            prof = np.asarray(envd["profile"])[sel]
-            ax.plot(bins, np.nanmean(prof, axis=0), color=TYPE_COLORS[t], lw=1.6, label=f"{classify.TYPE_NAMES[t]}: rho")
-            ax.plot(bins, np.nanmean(np.asarray(envd["profile_enclosed"])[sel], axis=0) + 1.0, color=TYPE_COLORS[t],
+    for t in ("R", "S"):
+        if f"profile_mean_{t}" in envd:                 # lamina's mean over the type's voids
+            ax.plot(bins, envd[f"profile_mean_{t}"], color=TYPE_COLORS[t], lw=1.6, label=f"{names.TYPE_NAMES[t]}: rho")
+            ax.plot(bins, np.asarray(envd[f"profile_enclosed_mean_{t}"]) + 1.0, color=TYPE_COLORS[t],
                     lw=1.2, ls="--", label=r"$1 + \Delta(<r)$")
     ax.axhline(1, color="0.6", lw=0.7, ls=":")
     ax.set_xlabel(r"$r / R_v$"); ax.set_ylabel(r"raw $\rho/\bar\rho$ (mean over voids)"); ax.legend(fontsize=7)
@@ -221,12 +219,12 @@ def plot_snapshot(envd, summ, z, sim, factor, path, criterion=classify.DEFAULT_C
     ax.axis("off")
     # the type's criterion stated in the panel too: the suptitle is off when config.SHOW_TITLES is
     lines = [f"z = {z:.2f}, type by {criterion_text(criterion, factor)}", "", "void-in-cloud fraction"]
-    for c in classify.CRITERIA:
+    for c in names.CRITERIA:
         lines.append(f"  {criterion_text(c, factor)}: {summ.get(f'f_vic_{c}', float('nan')):.2f}"
                      f" (n = {summ.get(f'n_{c}', 0)})" + ("  <- chosen" if c == criterion else ""))
     lines.append("agreement (same label)")
-    for i, a in enumerate(classify.CRITERIA):
-        for b in classify.CRITERIA[i + 1:]:
+    for i, a in enumerate(names.CRITERIA):
+        for b in names.CRITERIA[i + 1:]:
             lines.append(f"  {a} / {b}: {summ.get(agree_key(a, b), float('nan')):.2f}"
                          f" (n = {summ.get(agree_key(a, b) + '_n', 0)})")
     ax.text(0.0, 1.0, "\n".join(lines), va="top", ha="left", family="monospace", fontsize=8, transform=ax.transAxes)
@@ -241,7 +239,7 @@ def plot_snapshot(envd, summ, z, sim, factor, path, criterion=classify.DEFAULT_C
 def default_tracking_dir(sim):
     """plot_void_tracking's folder for 'sim' at this smoothing, under the figure root (--tracking-dir names
     another one)."""
-    return Path(config.figures_path("void_tracking")) / sim / pipeline.smoothing_tag()
+    return Path(config.figures_path("void_tracking")) / sim / settings.smoothing_tag()
 
 
 def tracking_files(tdir, tag=""):
@@ -301,7 +299,7 @@ def classify_tracks(files, sim, method, prefix, args, work_dir):
     return out
 
 
-def plot_tracking(typed, sim, factor, path, criterion=classify.DEFAULT_CRITERION):
+def plot_tracking(typed, sim, factor, path, criterion=names.DEFAULT_CRITERION):
     fig, axes = plt.subplots(2, 2, figsize=(12, 9), sharex=True)
     specs = ((axes[0, 0], "r_v", r"$R_v$ [Mpc]"), (axes[0, 1], "delta_min", r"central $\delta$"),
              (axes[1, 0], "e", "BBKS e"), (axes[1, 1], "p", "BBKS p"))
@@ -313,7 +311,7 @@ def plot_tracking(typed, sim, factor, path, criterion=classify.DEFAULT_CRITERION
             ok = np.isfinite(y) & np.isfinite(x)
             lab = None
             if (t["type"], key) not in seen and ax is axes[0, 0]:
-                lab = f"{classify.TYPE_NAMES[t['type']]} ({t['type']})"
+                lab = f"{names.TYPE_NAMES[t['type']]} ({t['type']})"
             seen.add((t["type"], key))
             ax.plot(x[ok], y[ok], "o-", ms=3, lw=1.2, color=TYPE_COLORS[t["type"]], alpha=0.8, label=lab)
         axes[0, 0].annotate(f"{k}", (x[np.isfinite(t['r_v'])][0], t["r_v"][np.isfinite(t["r_v"])][0])
@@ -336,16 +334,16 @@ def main(argv=None):
     parser = make_parser("Void-in-void versus void-in-cloud across the snapshots (by default: net infall in the "
                          "2-3 R_v shell), with the sizes, depths and shapes of the two types, the agreement of the "
                          "criteria and the tracked voids' trajectories by type.")
-    parser.add_argument("--criterion", type=criterion_arg, default=classify.DEFAULT_CRITERION,
+    parser.add_argument("--criterion", type=criterion_arg, default=names.DEFAULT_CRITERION,
                         metavar="{" + ",".join(CRITERION_ARGS) + "}",
                         help="what makes a void void-in-cloud: velocity (default; the mean peculiar radial velocity "
                              "of the 2-3 R_v shell is negative), density-smoothed (the smoothed density contrast "
                              "within 3 R_v is positive) or density-raw (the raw one within 2 R_v, Ceccarelli et al. "
                              "2013); every criterion is measured and compared, this one sets the type")
-    parser.add_argument("--factor", type=float, default=classify.ENV_FACTOR,
+    parser.add_argument("--factor", type=float, default=names.ENV_FACTOR,
                         help=f"the raw density criterion's radius: its enclosed contrast is taken within this many "
-                             f"R_v (default {classify.ENV_FACTOR:g}, Ceccarelli et al. 2013)")
-    add_rv_definition_arg(parser, catalog.R_V_DEFINITIONS,
+                             f"R_v (default {names.ENV_FACTOR:g}, Ceccarelli et al. 2013)")
+    add_rv_definition_arg(parser, names.R_V_DEFINITIONS,
                           "which R_v: crossing (the mean, default), delta08 (enclosed contrast -0.8) or ridge (the "
                           "compensation ridge); a catalogue without it is rebuilt by the pipeline or gives no void",
                           dest="r_v_definition")
@@ -356,12 +354,12 @@ def main(argv=None):
                         help="folder of plot_void_tracking's void<K>_track.npz files (default: void_tracking/<sim> "
                              "under the figure root)")
     parser.add_argument("--tracking-tag", default="", help="the tracking set's file tag (default: the untagged set)")
-    pipeline.add_smoothing_mpc_arg(parser)
+    settings.add_smoothing_mpc_arg(parser)
     args = parser.parse_args(argv)
     style.apply()
-    pipeline.apply_smoothing_args(args, "void-environment")
+    settings.apply_smoothing_args(args, "void-environment")
     use_data_root(args.data_root)
-    ztab = gc.redshift_table(args.sim)
+    ztab = lamina.redshift_table(args.sim)
     ladder = snapshot_ladder(args.sim)
     if args.snaps:
         ladder = [s for s in ladder if s in set(args.snaps)]
@@ -378,7 +376,7 @@ def main(argv=None):
             refused.append(s)
             continue
         method_used[s] = str(e["@method"])
-        prefix_used[s] = f"{e['@prefix']}." if e["@prefix"] else catalog.DEFAULT_PREFIX.get(method_used[s], "")
+        prefix_used[s] = f"{e['@prefix']}." if e["@prefix"] else names.DEFAULT_PREFIX.get(method_used[s], "")
         zs[s] = float(ztab.get(s, e["@redshift"]))
         envs[s], summ[s] = e, summary_of(e)
         st = summ[s]
@@ -386,16 +384,16 @@ def main(argv=None):
               f"void-in-void: f_vic = {st['f_vic']:.3f} [{st['f_vic_lo']:.3f}, {st['f_vic_hi']:.3f}]"
               f"  median R_v R {st['r_v_mpc_R_pct'][1]:.2f} / S {st['r_v_mpc_S_pct'][1]:.2f} Mpc"
               + (f"  ({st['dropped']} beyond the wrap rule)" if st["dropped"] else ""))
-        print("             f_vic " + ", ".join(f"{c} {st[f'f_vic_{c}']:.3f}" for c in classify.CRITERIA)
-              + "; agree " + ", ".join(f"{a}/{b} {st[agree_key(a, b)]:.3f}" for i, a in enumerate(classify.CRITERIA)
-                                       for b in classify.CRITERIA[i + 1:]))
+        print("             f_vic " + ", ".join(f"{c} {st[f'f_vic_{c}']:.3f}" for c in names.CRITERIA)
+              + "; agree " + ", ".join(f"{a}/{b} {st[agree_key(a, b)]:.3f}" for i, a in enumerate(names.CRITERIA)
+                                       for b in names.CRITERIA[i + 1:]))
     if not envs:
         raise SystemExit(f"no {args.method} field grids for {args.sim} -- nothing to classify"
                          + (f" ({len(refused)} snapshot(s) left out, see above)" if refused else ""))
     snaps = sorted(envs, key=lambda s: -zs[s])            # high z first
     methods = sorted(set(method_used.values()))
     tag = name_tag(method_used, prefix_used, args.keep_overlaps, args.factor, args.r_v_definition, args.criterion)
-    outdir = Path(config.figures_path(FOLDER)) / args.sim / pipeline.smoothing_tag()
+    outdir = Path(config.figures_path(FOLDER)) / args.sim / settings.smoothing_tag()
     outdir.mkdir(parents=True, exist_ok=True)
 
     plot_evolution(snaps, [zs[s] for s in snaps], summ, args.sim, methods, args.factor,
@@ -421,14 +419,14 @@ def main(argv=None):
 
     arrays = {"snaps": np.array(snaps), "redshift": np.array([zs[s] for s in snaps]),
               "method": np.array([method_used[s] for s in snaps]), "prefix": np.array([prefix_used[s] for s in snaps]),
-              "factor": np.float64(args.factor), "vic_threshold": np.float64(classify.VIC_THRESHOLD),
+              "factor": np.float64(args.factor), "vic_threshold": np.float64(names.VIC_THRESHOLD),
               "distinct": not args.keep_overlaps, "criterion": np.str_(args.criterion),
               "criterion_shell": np.asarray(envs[snaps[0]]["shell"], dtype=np.float64),
               "sigma_mpc": np.float64(envs[snaps[0]]["@sigma_mpc"])}
-    pair_keys = [agree_key(a, b) + sfx for i, a in enumerate(classify.CRITERIA) for b in classify.CRITERIA[i + 1:]
+    pair_keys = [agree_key(a, b) + sfx for i, a in enumerate(names.CRITERIA) for b in names.CRITERIA[i + 1:]
                  for sfx in ("", "_n")]
     for key in ("n", "n_S", "n_R", "f_vic", "f_vic_lo", "f_vic_hi", "dropped",
-                *[f"f_vic_{c}" for c in classify.CRITERIA], *[f"n_{c}" for c in classify.CRITERIA], *pair_keys):
+                *[f"f_vic_{c}" for c in names.CRITERIA], *[f"n_{c}" for c in names.CRITERIA], *pair_keys):
         arrays[key] = np.array([summ[s][key] for s in snaps])
     for key, _lab, _rng in QUANTITIES:
         for t in ("R", "S"):

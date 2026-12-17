@@ -16,7 +16,7 @@ from pathlib import Path
 
 import numpy as np
 
-from _harness import REPO, Skip, check, setup, summary
+from _harness import REPO, Skip, check, same_floats, setup, summary
 
 TMP = Path(setup("lamina_convergence_", paths=("python", "python/plot", "tests"), mpl_agg=True))
 os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
@@ -109,7 +109,7 @@ def frame():
 def same(name, a, b):
     a, b = np.asarray(a), np.asarray(b)
     assert a.shape == b.shape, f"{name}: shape {a.shape} vs {b.shape}"
-    ok = np.array_equal(a, b, equal_nan=True) if a.dtype.kind == "f" else np.array_equal(a, b)
+    ok = same_floats(a, b) if a.dtype.kind == "f" else np.array_equal(a, b)
     if not ok:
         bad = ~((a == b) | (np.isnan(a) & np.isnan(b))) if a.dtype.kind == "f" else a != b
         i = np.argwhere(bad)[0]
@@ -283,6 +283,33 @@ def t_script_rows():
     same("pair r_v_dtfe", est["r_v_dtfe"], tp["r_v_pair"])
     same("pair pos", est["pos_ps"], tp["pos_ref_mpc"])
     assert est["summary"]["n_ref"] == int(tp["@n_ref"]) and est["box"] == BOX
+    # the numbers the figure and the summary quote, made by lamina: dn/dlnR_v, the median R_v, the ratios, the peaks
+    from dtfelib import catalog
+    edges = np.geomspace(0.3 * SIGMA, 30.0 * SIGMA, 16)
+    for L, lev in enumerate(g["levels"]):
+        d = lev["dn"]
+        assert np.allclose(d["edges"], edges, rtol=1e-14, atol=0), (d["edges"], edges)
+        dn, err, cnt = catalog.void_dn_dlnr(lev["r_v"], BOX, d["edges"])
+        same(f"level{L} dn count", d["count"], cnt)
+        same(f"level{L} dn", d["dn"], dn)
+        same(f"level{L} dn err", d["err"], err)
+        same(f"level{L} median", lev["r_v_median"], np.median(lev["r_v"]) if lev["r_v"].size else np.nan)
+        for k in ("density", "v_r"):
+            mean = lev["stack"][k]["mean"][0]
+            mx, at = lev["stack"][f"{k}_max"]
+            if np.isfinite(mean).any():
+                assert mx == np.nanmax(mean) and at == lev["stack"]["bins"][int(np.nanargmax(mean))], (k, mx, at)
+            else:
+                assert np.isnan(mx) and np.isnan(at)
+        if L:
+            m = lev["match"]
+            ok = m["test"] >= 0
+            same(f"level{L} ratio", m["ratio"][ok], m["r_v_test"][ok] / m["r_v_ref"][ok])
+            assert np.isnan(m["ratio"][~ok]).all()
+    for key, r in (("dn_ps", est["r_v_ps"]), ("dn_dtfe", est["r_v_dtfe"])):
+        dn, err, cnt = catalog.void_dn_dlnr(r, BOX, est[key]["edges"])
+        same(f"pair {key}", est[key]["dn"], dn)
+        same(f"pair {key} count", est[key]["count"], cnt)
 
 
 def t_refusals():

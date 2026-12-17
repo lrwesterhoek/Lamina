@@ -4,6 +4,7 @@
 // contours.py traced a copy block-averaged to 256 a side, split saddles by the centre mean and drew loose pieces.
 #pragma once
 #include <array>
+#include <atomic>
 #include <cstdint>
 #include <optional>
 #include <string>
@@ -89,6 +90,8 @@ struct TraceOptions {
     int smooth = 0;                           // Chaikin passes
     bool labels = true;
     double min_px = 0;                        // thin crowded levels below this screen spacing (0: keep all; thin())
+    int64_t max_side = 0;                     // > 0: traced on at most this many blocks a side (a quick first look)
+    const std::atomic<bool>* cancel = nullptr;    // raised: stop early (the lines then incomplete: thrown away)
 };
 struct Traced {
     std::vector<std::vector<Polyline>> lines;  // per level

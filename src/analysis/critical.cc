@@ -431,6 +431,7 @@ Result find_morse(const Grid<float>& f, const Options& o) {
     for (auto& pl : per_plane)
         for (int t = 0; t < 4; t++) at_cells[size_t(t)].insert(at_cells[size_t(t)].end(), pl[size_t(t)].begin(), pl[size_t(t)].end());
     per_plane.clear();
+    if (o.step) o.step("classify");
     Result r;
     for (int t = 0; t < 4; t++) {
         auto& v = r.points[size_t(t)];
@@ -438,6 +439,7 @@ Result find_morse(const Grid<float>& f, const Options& o) {
 #pragma omp parallel for schedule(static)
         for (size_t q = 0; q < v.size(); q++) v[q] = polished(f, at_cells[size_t(t)][q], per);
     }
+    if (o.step) o.step("polish");
     if (o.persistence) {
         for (const bool up : {false, true}) {
             const Pairs pp = basins(f, per, up);
@@ -460,6 +462,33 @@ Result find_morse(const Grid<float>& f, const Options& o) {
                 const size_t u = used[c]++;
                 if (u < ps.size()) r.points[size_t(sad)][q].persistence = ps[u];
             }
+            // each extremum's partner: the saddle at the cell closing its pair (of several copies there, the one given this
+            // pair's persistence, else the nearest)
+            std::unordered_map<int64_t, std::vector<size_t>> sad_at;
+            for (size_t q = 0; q < at_cells[size_t(sad)].size(); q++) sad_at[at_cells[size_t(sad)][q]].push_back(q);
+            for (size_t q = 0; q < at_cells[size_t(ext)].size(); q++) {
+                const auto it = pp.birth.find(at_cells[size_t(ext)][q]);
+                if (it == pp.birth.end() || it->second.second < 0) continue;
+                const auto sit = sad_at.find(it->second.second);
+                if (sit == sad_at.end()) continue;
+                Point& p = r.points[size_t(ext)][q];
+                double best = std::numeric_limits<double>::infinity();
+                bool matched = false;
+                for (size_t u : sit->second) {
+                    const bool same = r.points[size_t(sad)][u].persistence == p.persistence;
+                    if (matched && !same) continue;
+                    double d2 = 0;
+                    for (int d = 0; d < 3; d++) {
+                        const int64_t nd = d == 0 ? f.n0 : d == 1 ? f.n1 : f.n2;
+                        double x = r.points[size_t(sad)][u].pos[size_t(d)] - p.pos[size_t(d)];
+                        if (per) x -= double(nd) * std::nearbyint(x / double(nd));
+                        d2 += x * x;
+                    }
+                    if (same && !matched) matched = true, best = std::numeric_limits<double>::infinity();
+                    if (d2 < best) best = d2, p.partner = int64_t(u);
+                }
+            }
+            if (o.step) o.step(up ? "maxima pairs" : "minima pairs");
         }
     }
     if (o.footprint > 0 && !has_nan(f)) {
@@ -474,6 +503,7 @@ Result find_morse(const Grid<float>& f, const Options& o) {
             const std::vector<uint8_t> m = box_mask(f, o.footprint, per, t == 3);
             for (Point& p : r.points[size_t(t)]) p.box_extremum = m[size_t(f.idx(p.cell[0], p.cell[1], p.cell[2]))] != 0;
         }
+    if (o.step) o.step("boxes");
     return r;
 }
 
@@ -614,12 +644,199 @@ void mean_std(const Grid<float>& g, double& mean, double& std_dev) {
     std_dev = double(std::sqrt(var));
 }
 
+// Point::split, in three steps. 1. Each minimum / maximum within max(kPairCells, kPartnerSigma sigma) of its own
+// persistence partner (the
+// saddle closing its pair: a basin or peak that small is the grid's, not the field's) is cancelled with it, closest
+// first. 2. Each stack of the points left within kRepeatCells of one another (any kinds, linked in a chain) is resolved
+// as a whole: its Euler sum E (minima and 2-saddles +1, 1-saddles and maxima -1) says what is really there, so E = 0
+// keeps nothing and any other E one point of its sign (one place, one point drawn): a strong extremum first, then the
+// one whose Hessian's signs agree with its kind, then an extremum, then the larger persistence, then the deeper minimum
+// / higher maximum, then the first. 3. Index-adjacent points within kPairCells of each other are cancelled in pairs,
+// closest first, the saddle pairs before the extremum-saddle ones. A strong extremum (persistence at least kStrong in
+// the Explore cut's units: ln(1 + delta) for the density, else standard deviations; the field's own, whatever the
+// grid does near it) is never split.
+// Steps 1 and 3 keep the Euler sum; step 2 keeps it but for stacks of |E| > 1 or a strong extremum kept besides.
+constexpr double kStrong = 0.1, kPartnerSigma = 0.1;
+constexpr double kPairCells = 1.5, kRepeatCells = 0.25;
+void mark_split(Result& r, const Grid<float>& f, bool periodic, bool log_persistence, double smooth_cells) {
+    struct Ref {
+        int kind;
+        size_t i;
+    };
+    std::vector<Ref> all;
+    for (int t = 0; t < 4; t++)
+        for (size_t i = 0; i < r.points[size_t(t)].size(); i++) all.push_back({t, i});
+    if (all.empty()) return;
+    const int64_t n[3] = {f.n0, f.n1, f.n2};
+    auto pos = [&](const Ref& a) -> const std::array<double, 3>& { return r.points[size_t(a.kind)][a.i].pos; };
+    auto dist = [&](const Ref& a, const Ref& b) {
+        double s = 0;
+        for (int d = 0; d < 3; d++) {
+            double x = pos(a)[size_t(d)] - pos(b)[size_t(d)];
+            if (periodic) x -= double(n[d]) * std::nearbyint(x / double(n[d]));
+            s += x * x;
+        }
+        return std::sqrt(s);
+    };
+    // buckets at least B cells wide (B >= the pair distance; the last one along an axis takes the cells left over, so an
+    // odd n has no narrow bucket at the seam): the pairs closer than B are in neighbouring buckets
+    constexpr int64_t B = 2;
+    static_assert(double(B) >= kPairCells, "a bucket holds the pair distance");
+    int64_t nb[3];
+    for (int d = 0; d < 3; d++) nb[d] = std::max<int64_t>(1, n[d] / B);
+    auto key = [&](const std::array<double, 3>& p, const int o[3]) {
+        int64_t c[3];
+        for (int d = 0; d < 3; d++) {
+            c[d] = std::clamp<int64_t>(int64_t(std::floor(p[size_t(d)] / double(B))), 0, nb[d] - 1) + o[d];
+            if (periodic) c[d] = ((c[d] % nb[d]) + nb[d]) % nb[d];
+        }
+        return ((c[0] + 1) * (nb[1] + 2) + c[1] + 1) * (nb[2] + 2) + c[2] + 1;     // (-1 .. nb each)
+    };
+    std::unordered_map<int64_t, std::vector<size_t>> bucket;
+    const int zero[3] = {0, 0, 0};
+    for (size_t q = 0; q < all.size(); q++) bucket[key(pos(all[q]), zero)].push_back(q);
+    struct Near {
+        double d;
+        size_t a, b;
+    };
+    std::vector<Near> pairs, close;
+    std::vector<int64_t> seen;                    // (fewer than 3 buckets along an axis: one bucket is two neighbours)
+    for (size_t q = 0; q < all.size(); q++) {
+        seen.clear();
+        for (int o0 = -1; o0 <= 1; o0++)
+            for (int o1 = -1; o1 <= 1; o1++)
+                for (int o2 = -1; o2 <= 1; o2++) {
+                    const int o[3] = {o0, o1, o2};
+                    const int64_t kq = key(pos(all[q]), o);
+                    if (std::find(seen.begin(), seen.end(), kq) != seen.end()) continue;
+                    seen.push_back(kq);
+                    const auto it = bucket.find(kq);
+                    if (it == bucket.end()) continue;
+                    for (size_t w : it->second) {
+                        if (w <= q) continue;
+                        const double d = dist(all[q], all[w]);
+                        if (d < kRepeatCells) close.push_back({d, q, w});
+                        else if (std::abs(all[q].kind - all[w].kind) == 1 && d < kPairCells) pairs.push_back({d, q, w});
+                    }
+                }
+    }
+    auto order = [](const Near& x, const Near& y) {
+        return x.d != y.d ? x.d < y.d : (x.a != y.a ? x.a < y.a : x.b < y.b);
+    };
+    std::vector<uint8_t> gone(all.size(), 0);
+    auto persistence = [&](const Ref& a) {      // (NaN, not paired: as 0)
+        const double v = r.points[size_t(a.kind)][a.i].persistence;
+        return std::isnan(v) ? 0.0 : v;
+    };
+    // an extremum of persistence at least kStrong in the Explore cut's units: ln(1 + v) for the density (a void's depth
+    // below its rim as a ratio of densities: nu squeezes the voids, delta >= -1), else standard deviations; the pair's
+    // ends from the grid value at the point's cell, as lamina critical writes them
+    auto strong = [&](const Ref& a) {
+        if (a.kind != 0 && a.kind != 3) return false;
+        const Point& pt = r.points[size_t(a.kind)][a.i];
+        const double p = pt.persistence;
+        if (std::isnan(p)) return false;
+        if (std::isinf(p)) return true;
+        if (!log_persistence) return r.std > 0 && p >= kStrong * r.std;
+        const double v = double(f.v[size_t(f.idx(pt.cell[0], pt.cell[1], pt.cell[2]))]);
+        const double hi = a.kind == 0 ? v + p : v, lo = a.kind == 0 ? v : v - p;
+        return hi > -1.0 && lo > -1.0 && std::log1p(hi) - std::log1p(lo) >= kStrong;
+    };
+    // 1. extrema and their persistence partners
+    // (within a tenth of the smoothing, at least kPairCells: closer than that a basin or peak is below what the
+    // smoothing resolves; TNG100-3 at the default 20 cells: 2 cells, where spurious minima sat 1.6-1.8 cells from
+    // their saddles beside strong ones)
+    const double partner_cells = std::max(kPairCells, kPartnerSigma * smooth_cells);
+    {
+        std::array<size_t, 4> first{};             // each kind's first place in 'all'
+        for (size_t q = all.size(); q-- > 0;) first[size_t(all[q].kind)] = q;
+        std::vector<Near> partners;
+        for (size_t q = 0; q < all.size(); q++) {
+            const Ref& a = all[q];
+            if ((a.kind != 0 && a.kind != 3) || strong(a)) continue;
+            const int64_t u = r.points[size_t(a.kind)][a.i].partner;
+            if (u < 0) continue;
+            const size_t w = first[size_t(a.kind == 0 ? 1 : 2)] + size_t(u);
+            const double d = dist(a, all[w]);
+            if (d < partner_cells) partners.push_back({d, q, w});
+        }
+        std::sort(partners.begin(), partners.end(), [](const Near& x, const Near& y) {
+            return x.d != y.d ? x.d < y.d : (x.a != y.a ? x.a < y.a : x.b < y.b);
+        });
+        for (const Near& p : partners)
+            if (!gone[p.a] && !gone[p.b]) gone[p.a] = gone[p.b] = 1;
+    }
+    // 2. the stacks: chains of points left closer than kRepeatCells (union-find)
+    std::vector<size_t> up(all.size());
+    for (size_t q = 0; q < up.size(); q++) up[q] = q;
+    auto root = [&](size_t q) {
+        while (up[q] != q) q = up[q] = up[up[q]];
+        return q;
+    };
+    for (const Near& p : close) {
+        if (gone[p.a] || gone[p.b]) continue;
+        const size_t x = root(p.a), y = root(p.b);
+        if (x != y) up[std::max(x, y)] = std::min(x, y);
+    }
+    std::unordered_map<size_t, std::vector<size_t>> stacks;
+    for (const Near& p : close)
+        if (!gone[p.a] && !gone[p.b]) stacks[root(p.a)];
+    for (size_t q = 0; q < all.size(); q++)
+        if (!gone[q])
+            if (auto it = stacks.find(root(q)); it != stacks.end()) it->second.push_back(q);
+    auto agrees = [&](const Ref& a) {          // as many negative eigenvalues as its index
+        int neg = 0;
+        for (double e : r.points[size_t(a.kind)][a.i].eig) neg += e < 0;
+        return neg == a.kind;
+    };
+    auto value = [&](const Ref& a) { return r.points[size_t(a.kind)][a.i].value; };
+    for (auto& [top, members] : stacks) {
+        (void)top;
+        int e = 0;
+        for (size_t q : members) e += all[q].kind % 2 == 0 ? 1 : -1;
+        size_t best = SIZE_MAX;
+        if (e != 0) {
+            const int want = e > 0 ? 0 : 1;         // the kinds' parity: 0 and 2, or 1 and 3
+            auto better = [&](size_t x, size_t y) {   // x before y
+                const Ref &a = all[x], &b = all[y];
+                if (strong(a) != strong(b)) return strong(a);
+                if (agrees(a) != agrees(b)) return agrees(a);
+                const bool ea = a.kind == 0 || a.kind == 3, eb = b.kind == 0 || b.kind == 3;
+                if (ea != eb) return ea;
+                const double pa = persistence(a), pb = persistence(b);
+                if (pa != pb) return pa > pb;
+                if (a.kind == b.kind && a.kind == 0 && value(a) != value(b)) return value(a) < value(b);
+                if (a.kind == b.kind && a.kind == 3 && value(a) != value(b)) return value(a) > value(b);
+                return x < y;
+            };
+            for (size_t q : members)
+                if (all[q].kind % 2 == want && (best == SIZE_MAX || better(q, best))) best = q;
+        }
+        for (size_t q : members)
+            if (q != best && !strong(all[q])) gone[q] = 1;
+    }
+    // 3. index-adjacent pairs: the two saddles first, then an extremum and a saddle
+    std::sort(pairs.begin(), pairs.end(), order);
+    for (const bool saddles : {true, false})
+        for (const Near& p : pairs) {
+            const bool ss = all[p.a].kind + all[p.b].kind == 3 && all[p.a].kind != 0 && all[p.b].kind != 0;
+            if (!saddles && (strong(all[p.a]) || strong(all[p.b]))) continue;
+            if (ss == saddles && !gone[p.a] && !gone[p.b]) gone[p.a] = gone[p.b] = 1;
+        }
+    for (size_t q = 0; q < all.size(); q++)
+        if (gone[q]) r.points[size_t(all[q].kind)][all[q].i].split = true;
+}
+
 Result find(const Grid<float>& f, const Options& o) {
     if (f.dim != 3 || f.n2 < 2) throw std::invalid_argument("critical points need a 3D grid");
     Result r = o.method == "thesis" ? (o.python_precision ? find_thesis<float>(f, o) : find_thesis<double>(f, o))
              : o.method == "morse" ? find_morse(f, o)
                                     : throw std::invalid_argument("unknown method '" + o.method + "' (morse, thesis)");
     mean_std(f, r.mean, r.std);
+    if (o.method == "morse") {
+        mark_split(r, f, o.periodic, o.log_persistence, o.smooth_cells);
+        if (o.step) o.step("split");
+    }
     return r;
 }
 

@@ -1,4 +1,4 @@
-# Sourced by scripts/config.sh and tests/lib.sh. h5py_python prints the python for numpy + h5py: $PYTHON when set,
+# Sourced by tests/lib.sh. h5py_python prints the python for numpy + h5py: $PYTHON when set,
 # else the first of the python3 on PATH, Homebrew's and /usr/local's that imports both, else python3.
 h5py_python() {
     if [ -n "${PYTHON:-}" ]; then echo "${PYTHON}"; return 0; fi

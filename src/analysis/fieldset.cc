@@ -1,5 +1,7 @@
 #include "fieldset.h"
 #include "../env_knobs.h"
+#include "../field_table.h"
+#include "manifest.h"
 
 #include <algorithm>
 #include <cmath>
@@ -9,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <regex>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 
@@ -22,45 +25,43 @@ namespace {
 
 [[noreturn]] void fail(const std::string& why) { throw std::runtime_error(why); }
 
-constexpr double kDefaultLambdaTh = 0.3;          // io.DEFAULT_LAMBDA_TH
 
 const std::vector<std::string> kNoAvgVariant{"caustic", "caustic_class", "tet_touch"};
-const std::map<std::string, std::string> kMeanFieldFiles{{"divergence", "DivMean"}, {"shear", "ShearMean"}};
-const std::vector<std::string> kCoarseMode{"tweb", "velVweb"};
-const std::vector<std::string> kCoarseOr{"hidden_streams", "caustic", "causticClass"};
-const std::vector<std::string> kCoarseMass{"velDisp", "velDispTensor"};
+// the field table's rows of a group (src/field_table.h: one table for the binaries, lamina, Python and the app)
+std::vector<const fieldtable::Row*> rows_of(fieldtable::Group g) {
+    std::vector<const fieldtable::Row*> out;
+    for (const auto& r : fieldtable::kRows)
+        if (r.group == g) out.push_back(&r);
+    return out;
+}
+// the four mean-field grids' files: '<velocity>' + the row's suffix after its 'vel' ('.a_vel' -> '.a_velDivMean')
+const std::map<std::string, std::string> kMeanFieldFiles = [] {
+    std::map<std::string, std::string> m;
+    for (const auto* r : rows_of(fieldtable::kMean)) m[r->name] = std::string(r->suffix).substr(3);
+    return m;
+}();
+// the suffixes a coarse copy takes by a rule other than the mean: bitmasks and flags ("or"), the dispersion ("mass")
+std::vector<std::string> coarse_rule_suffixes(const char* rule) {
+    std::vector<std::string> out;
+    for (const auto& r : fieldtable::kRows)
+        if (fieldtable::same(r.coarse, rule)) out.push_back(r.suffix);
+    return out;
+}
+const std::vector<std::string> kCoarseOr = coarse_rule_suffixes("or");
+const std::vector<std::string> kCoarseMass = coarse_rule_suffixes("mass");
 
 bool contains(const std::vector<std::string>& v, const std::string& s) { return std::find(v.begin(), v.end(), s) != v.end(); }
 
-std::string name_of(const std::string& p) { return fs::path(p).filename().string(); }
+std::string name_of(const std::string& p) { return fs::path(p).filename().generic_string(); }
 
 }  // namespace
 
 const std::vector<FieldInfo>& fields_table() {
-    static const std::vector<FieldInfo> t{
-        {"density", "den", 1, false},
-        {"velocity", "vel", 3, false},
-        {"streams", "streams", 1, true},
-        {"hidden_streams", "hidden_streams", 1, true},
-        {"caustic", "caustic", 1, true},
-        {"caustic_class", "causticClass", 1, true},
-        {"tet_touch", "tetTouch", 1, true},
-        {"dispersion", "velDisp", 1, true},
-        {"dispersion_tensor", "velDispTensor", 6, true},
-        {"divergence", "velDiv", 1, false},
-        {"shear", "velShear", 5, false},
-        {"vorticity", "velVort", 3, false},
-        {"gradient", "velGrad", 9, false},
-        {"tweb", "tweb", 1, false},
-        {"tweb_eigenvalues", "twebEig", 3, false},
-        {"vweb", "velVweb", 1, false},
-        {"vweb_eigenvalues", "velVwebEig", 3, false},
-        {"divergence_streams", "velDivStreams", 1, true},
-        {"gradient_streams", "velGradStreams", 9, true},
-        {"shear_streams", "velShearStreams", 5, true},
-        {"vorticity_streams", "velVortStreams", 3, true},
-        {"mass_flux_divergence", "massFluxDiv", 1, true},
-    };
+    static const std::vector<FieldInfo> t = [] {
+        std::vector<FieldInfo> v;
+        for (const auto* r : rows_of(fieldtable::kGrid)) v.push_back({r->name, r->suffix, r->ncomp, r->ps_only});
+        return v;
+    }();
     return t;
 }
 
@@ -71,13 +72,11 @@ const FieldInfo* field_info(const std::string& name) {
 }
 
 std::optional<double> velocity_scale_exp(const std::string& name) {
-    static const std::map<std::string, double> e{
-        {"velocity", 0.5}, {"divergence", 0.5}, {"shear", 0.5}, {"vorticity", 0.5}, {"gradient", 0.5},
-        {"divergence_streams", 0.5}, {"gradient_streams", 0.5}, {"shear_streams", 0.5}, {"vorticity_streams", 0.5},
-        {"mass_flux_divergence", 0.5}, {"dispersion", 1.0}, {"dispersion_tensor", 1.0}};
-    auto it = e.find(name);
-    if (it == e.end()) return std::nullopt;
-    return it->second;
+    // the field table's 'velocity_exp' (a mean row has its run field's); the extras made from the density (potential
+    // ...) are physical, -1 there
+    for (const auto& r : fieldtable::kRows)
+        if (name == r.name && r.velocity_exp >= 0) return r.velocity_exp;
+    return std::nullopt;
 }
 
 std::string output_estimator(const std::string& root) {
@@ -92,48 +91,162 @@ std::string output_estimator(const std::string& root) {
 }
 
 // ------------------------------------------------------------------ mean-field grids
-std::map<std::string, std::string> mean_field_paths(const std::string& velocity) {
-    std::map<std::string, std::string> out;
-    for (const auto& [nm, sfx] : kMeanFieldFiles) out[nm] = velocity + sfx;
+const std::vector<ExtraField>& extra_fields() {
+    static const std::vector<ExtraField> t = [] {
+        std::vector<ExtraField> v;
+        for (const auto* r : rows_of(fieldtable::kExtra)) v.push_back({r->name, r->suffix, r->ncomp, r->from_density});
+        return v;
+    }();
+    return t;
+}
+
+const ExtraField* extra_field(const std::string& name) {
+    for (const auto& f : extra_fields())
+        if (f.name == name) return &f;
+    return nullptr;
+}
+
+const std::vector<std::pair<std::string, std::vector<std::string>>>& extra_options() {
+    static const std::vector<std::pair<std::string, std::vector<std::string>>> t = [] {
+        std::vector<std::pair<std::string, std::vector<std::string>>> v;
+        for (const char* opt : fieldtable::kExtraOptions) {   // each option: the extra rows it names ('helmholtz': two)
+            std::vector<std::string> names;
+            for (const auto* r : rows_of(fieldtable::kExtra))
+                if (fieldtable::same(r->word, opt)) names.push_back(r->name);
+            v.emplace_back(opt, names);
+        }
+        return v;
+    }();
+    return t;
+}
+
+std::vector<std::string> extra_fields_of(const std::string& options) {
+    std::vector<std::string> want;
+    std::string word;
+    auto take = [&] {
+        if (word.empty()) return;
+        bool found = false;
+        for (const auto& [opt, fields] : extra_options())
+            if (word == "all" || word == opt) {
+                found = true;
+                for (const auto& f : fields)
+                    if (!contains(want, f)) want.push_back(f);
+            }
+        if (!found) {
+            std::string names;
+            for (const auto& [opt, _] : extra_options()) names += (names.empty() ? "" : ", ") + opt;
+            fail("unknown mean-field extra '" + word + "' (one of " + names + ", or all)");
+        }
+        word.clear();
+    };
+    for (char c : options) {
+        if (c == ' ' || c == ',' || c == '\t' || c == '\n') take();
+        else word += c;
+    }
+    take();
+    std::vector<std::string> out;                     // in extra_fields' order
+    for (const auto& f : extra_fields())
+        if (contains(want, f.name)) out.push_back(f.name);
     return out;
 }
 
-std::string mean_field_stamp_path(const std::string& velocity) {
-    const fs::path v(velocity);
-    return (v.parent_path() / (v.stem().string() + ".meanfield.json")).string();
+std::map<std::string, std::string> mean_field_paths(const std::string& velocity) {
+    std::map<std::string, std::string> out;
+    for (const auto& [nm, sfx] : kMeanFieldFiles) out[nm] = velocity + sfx;
+    // the extras: the velocity's name with its 'vel' replaced ('<prefix>.a_vel' -> '<prefix>.a_phi')
+    const std::string base = ends_with(velocity, "vel") ? velocity.substr(0, velocity.size() - 3) : velocity + "_";
+    for (const auto& f : extra_fields()) out[f.name] = base + f.suffix;
+    return out;
 }
 
-void write_mean_field_stamp(const std::string& velocity, double box_mpc, const std::vector<std::string>& names) {
+std::string mean_field_old_stamp_path(const std::string& velocity) {
+    const fs::path v(velocity);
+    return (v.parent_path() / (v.stem().generic_string() + ".meanfield.json")).generic_string();
+}
+
+std::string mean_field_stamp_path(const std::string& velocity) {
+    const std::string root = root_of_grid(velocity);
+    return manifest_section(root, "meanfield") ? manifest_path(root) : mean_field_old_stamp_path(velocity);
+}
+
+std::optional<json::object> mean_field_record(const std::string& velocity) {
+    if (auto s = manifest_section(root_of_grid(velocity), "meanfield")) return s;
+    const auto v = read_json_file(mean_field_old_stamp_path(velocity));
+    if (!v || !v->is_object()) return std::nullopt;
+    return v->as_object();
+}
+
+void clear_mean_field_stamp(const std::string& velocity) {
+    std::error_code ec;
+    fs::remove(mean_field_old_stamp_path(velocity), ec);
+    if (fs::exists(manifest_path(root_of_grid(velocity)), ec))
+        set_manifest_section(root_of_grid(velocity), "meanfield", std::nullopt);
+}
+
+void write_mean_field_stamp(const std::string& velocity, double box_mpc, const std::vector<std::string>& names,
+                            const std::string& density, const std::string& gradient,
+                            const std::vector<std::string>& from_gradient) {
     const FileStamp st = file_stamp(velocity);
     json::object o;
     o["velocity"] = name_of(velocity);
     o["size"] = st.size;
     o["mtime_ns"] = st.mtime_ns;
     o["box_mpc"] = double(box_mpc);
+    if (!density.empty()) {
+        const FileStamp ds = file_stamp(density);
+        json::object d;
+        d["name"] = name_of(density);
+        d["size"] = ds.size;
+        d["mtime_ns"] = ds.mtime_ns;
+        o["density"] = d;
+    }
+    if (!gradient.empty() && !from_gradient.empty()) {
+        const FileStamp gs = file_stamp(gradient);
+        json::object g;
+        g["name"] = name_of(gradient);
+        g["size"] = gs.size;
+        g["mtime_ns"] = gs.mtime_ns;
+        json::array made;
+        for (const auto& nm : from_gradient) made.emplace_back(nm);
+        g["fields"] = made;
+        o["gradient"] = g;
+    }
     json::object f;
     const auto paths = mean_field_paths(velocity);
     for (const auto& nm : names) f[nm] = name_of(paths.at(nm));
     o["fields"] = f;
-    write_text_atomic(mean_field_stamp_path(velocity), py_json_dumps(o, 1) + "\n");
+    set_manifest_section(root_of_grid(velocity), "meanfield", o);
+    std::error_code ec;
+    fs::remove(mean_field_old_stamp_path(velocity), ec);   // the manifest holds it now
 }
 
-std::map<std::string, std::string> mean_field_files(const std::string& velocity, double box_mpc) {
+std::vector<std::string> mean_field_from_gradient(const json::object& record) {
+    std::vector<std::string> out;
+    if (const auto* g = record.if_contains("gradient"); g && g->is_object())
+        if (const auto* f = g->as_object().if_contains("fields"); f && f->is_array())
+            for (const auto& v : f->as_array())
+                if (v.is_string()) out.push_back(std::string(v.as_string()));
+    return out;
+}
+
+std::map<std::string, std::string> run_exact_extras(const std::string& velocity) {
     std::map<std::string, std::string> out;
     try {
-        auto s = read_json_file(mean_field_stamp_path(velocity));
-        if (!s || !s->is_object()) return out;
-        const auto& o = s->as_object();
-        const FileStamp st = file_stamp(velocity);
-        if (!st.ok() || json_str(o.at("velocity")) != name_of(velocity) || json_int(o.at("size")) != st.size ||
-            json_int(o.at("mtime_ns")) != st.mtime_ns ||
-            std::fabs(json_num(o.at("box_mpc")) - box_mpc) > 1e-9 * std::fabs(box_mpc))
-            return out;
-        const auto want = mean_field_paths(velocity);
-        for (const auto& kv : o.at("fields").as_object()) {
-            const std::string nm(kv.key());
-            auto it = want.find(nm);
-            if (it != want.end() && kv.value().is_string() && json_str(kv.value()) == name_of(it->second) &&
-                fs::is_regular_file(it->second))
+        const auto run = manifest_section(root_of_grid(velocity), "run");
+        if (!run) return out;
+        const auto* files = run->if_contains("files");
+        if (!files || !files->is_object()) return out;
+        const std::string prefix = name_of(root_of_grid(velocity)) + ".";
+        const auto paths = mean_field_paths(velocity);
+        for (const char* nm : {"momentum", "density_gradient"}) {
+            const auto it = paths.find(nm);
+            if (it == paths.end()) continue;
+            const std::string sfx = name_of(it->second).substr(prefix.size());
+            const auto* rec = files->as_object().if_contains(sfx);
+            if (!rec || !rec->is_object()) continue;
+            const FileStamp st = file_stamp(it->second);
+            if (st.ok() && json_int(rec->as_object().at("size")) == st.size &&
+                json_int(rec->as_object().at("mtime_ns")) == st.mtime_ns)
                 out[nm] = it->second;
         }
     } catch (const std::exception&) {
@@ -142,10 +255,113 @@ std::map<std::string, std::string> mean_field_files(const std::string& velocity,
     return out;
 }
 
+std::map<std::string, std::string> mean_field_files(const std::string& velocity, double box_mpc) {
+    std::map<std::string, std::string> out = run_exact_extras(velocity);
+    try {
+        const auto rec = mean_field_record(velocity);
+        if (!rec) return out;
+        const auto& o = *rec;
+        const FileStamp st = file_stamp(velocity);
+        if (!st.ok() || json_str(o.at("velocity")) != name_of(velocity) || json_int(o.at("size")) != st.size ||
+            json_int(o.at("mtime_ns")) != st.mtime_ns ||
+            (box_mpc > 0 && std::fabs(json_num(o.at("box_mpc")) - box_mpc) > 1e-9 * std::fabs(box_mpc)))
+            return out;
+        // the extras made from the density: only while the density grid is as stamped
+        bool density_ok = false;
+        if (const auto* d = o.if_contains("density"); d && d->is_object()) {
+            const auto& dobj = d->as_object();
+            const std::string dpath = (fs::path(velocity).parent_path() / json_str(dobj.at("name"))).generic_string();
+            const FileStamp ds = file_stamp(dpath);
+            density_ok = ds.ok() && json_int(dobj.at("size")) == ds.size && json_int(dobj.at("mtime_ns")) == ds.mtime_ns;
+        }
+        // the fields made from the run's own gradient grid: only while it is as stamped
+        bool gradient_ok = false;
+        if (const auto* g = o.if_contains("gradient"); g && g->is_object()) {
+            const auto& gobj = g->as_object();
+            const std::string gpath = (fs::path(velocity).parent_path() / json_str(gobj.at("name"))).generic_string();
+            const FileStamp gs = file_stamp(gpath);
+            gradient_ok = gs.ok() && json_int(gobj.at("size")) == gs.size && json_int(gobj.at("mtime_ns")) == gs.mtime_ns;
+        }
+        const std::vector<std::string> from_gradient = mean_field_from_gradient(o);
+        const auto want = mean_field_paths(velocity);
+        for (const auto& kv : o.at("fields").as_object()) {
+            const std::string nm(kv.key());
+            if (const ExtraField* x = extra_field(nm); x && x->density && !density_ok) continue;
+            if (!gradient_ok && contains(from_gradient, nm)) continue;
+            auto it = want.find(nm);
+            if (it != want.end() && kv.value().is_string() && json_str(kv.value()) == name_of(it->second) &&
+                fs::is_regular_file(it->second))
+                out[nm] = it->second;
+        }
+    } catch (const std::exception&) {
+        out = run_exact_extras(velocity);
+    }
+    return out;
+}
+
+// the default four (io.MEAN_FIELD_FILES), in the stamp's order
+const std::vector<std::pair<std::string, int>>& mean_field_defaults() {
+    static const std::vector<std::pair<std::string, int>> f = [] {
+        std::vector<std::pair<std::string, int>> v;
+        for (const auto* r : rows_of(fieldtable::kMean)) v.emplace_back(r->name, r->ncomp);
+        return v;
+    }();
+    return f;
+}
+
+std::vector<std::string> MeanFieldWork::names() const {
+    std::vector<std::string> out = grad_names;
+    out.insert(out.end(), helm_names.begin(), helm_names.end());
+    out.insert(out.end(), den_names.begin(), den_names.end());
+    return out;
+}
+
+MeanFieldWork mean_field_work(bool defaults, const std::vector<std::string>& run_wrote,
+                              const std::vector<std::string>& extras, const std::map<std::string, std::string>& have,
+                              bool run_gradient) {
+    MeanFieldWork w;
+    auto ncomp = [](const std::string& nm) {
+        for (const auto& [f, k] : mean_field_defaults())
+            if (f == nm) return k;
+        return extra_field(nm)->ncomp;
+    };
+    auto want = [&](const std::string& nm, std::vector<std::string>& into) {
+        if (have.count(nm)) return;
+        into.push_back(nm);
+        w.comps += ncomp(nm);
+    };
+    if (defaults)
+        for (const auto& [nm, _] : mean_field_defaults())
+            if (!contains(run_wrote, nm)) want(nm, w.grad_names);
+    for (const auto& x : extras) {
+        if (!extra_field(x)) throw std::runtime_error("unknown mean-field extra " + x);
+        want(x, x == "qcriterion" || x == "helicity"                       ? w.grad_names
+                : x == "velocity_curl_free" || x == "velocity_rotational" ? w.helm_names
+                                                                          : w.den_names);
+    }
+    // the stage: the nine g_ab of the gradient pass (none when they come from the run's own gradient grid), else one
+    // output's components (the tidal tensor's six at most)
+    w.staged_cubes = w.grad_names.empty() || run_gradient ? 0 : 9;
+    for (const auto& nm : w.helm_names) w.staged_cubes = std::max(w.staged_cubes, ncomp(nm));
+    for (const auto& nm : w.den_names)
+        if (nm != "momentum") w.staged_cubes = std::max(w.staged_cubes, ncomp(nm));
+    return w;
+}
+
 // ------------------------------------------------------------------ coarse copies
+std::vector<std::string> coarse_grid_suffixes() {
+    std::set<std::string> base;                       // the field table's rows with a coarse rule
+    for (const auto& r : fieldtable::kRows)
+        if (r.coarse[0] != '\0') base.insert(r.suffix);
+    std::set<std::string> out;
+    for (const auto& s : base)
+        for (const char* p : {"a_", ""}) out.insert(std::string(p) + s);
+    return {out.begin(), out.end()};
+}
+
 std::string coarse_mode(const std::string& suffix) {
     const std::string s = starts_with(suffix, "a_") ? suffix.substr(2) : suffix;
-    return contains(kCoarseMode, s) ? "mode" : contains(kCoarseOr, s) ? "or" : contains(kCoarseMass, s) ? "mass" : "mean";
+    return contains(kCoarseOr, s) ? "or" : contains(kCoarseMass, s) ? "mass" : "mean";
 }
 
 std::string copy_mode(const std::string& root, const std::string& sfx) {
@@ -163,7 +379,7 @@ namespace {
 std::string stamped_mode(const std::string& sfx, const json::object& rec) {
     if (rec.contains("mode")) return json_str(rec.at("mode"));
     const std::string s = starts_with(sfx, "a_") ? sfx.substr(2) : sfx;
-    return contains(kCoarseMode, s) ? "ngp" : contains(kCoarseOr, s) ? "or" : "mean";
+    return contains(kCoarseOr, s) ? "or" : "mean";
 }
 // the other full grids a copy was weighted by (the density, the velocity) as the stamp names them
 bool deps_unchanged(const std::string& root, const json::object& rec) {
@@ -179,25 +395,73 @@ bool deps_unchanged(const std::string& root, const json::object& rec) {
 }  // namespace
 
 std::string coarse_dir(const std::string& root, int level) {
-    return (fs::path(root).parent_path() / ("coarse" + std::to_string(level))).string();
+    return (fs::path(root).parent_path() / ("coarse" + std::to_string(level))).generic_string();
 }
 
+std::string coarse_old_stamp_path(const std::string& root, int level) {
+    return (fs::path(coarse_dir(root, level)) / (name_of(root) + ".coarse.json")).generic_string();
+}
+
+namespace {
+std::optional<json::object> manifest_coarse_level(const std::string& root, int level) {
+    const auto c = manifest_section(root, "coarse");
+    const json::value* l = c ? c->if_contains(std::to_string(level)) : nullptr;
+    if (!l || !l->is_object()) return std::nullopt;
+    return l->as_object();
+}
+}  // namespace
+
 std::string coarse_stamp_path(const std::string& root, int level) {
-    return (fs::path(coarse_dir(root, level)) / (name_of(root) + ".coarse.json")).string();
+    return manifest_coarse_level(root, level) ? manifest_path(root) : coarse_old_stamp_path(root, level);
+}
+
+std::optional<json::object> coarse_record(const std::string& root, int level) {
+    if (auto l = manifest_coarse_level(root, level)) return l;
+    const auto v = read_json_file(coarse_old_stamp_path(root, level));
+    if (!v || !v->is_object()) return std::nullopt;
+    return v->as_object();
+}
+
+void write_coarse_record(const std::string& root, int level, const json::object& record) {
+    update_manifest(root, [&](json::object& m) {
+        json::object c = m.contains("coarse") && m.at("coarse").is_object() ? m.at("coarse").as_object() : json::object{};
+        c[std::to_string(level)] = record;
+        json::object sorted;                              // the levels from the finest down
+        std::vector<int> levels;
+        for (const auto& kv : c) levels.push_back(std::atoi(std::string(kv.key()).c_str()));
+        std::sort(levels.rbegin(), levels.rend());
+        for (int lv : levels) sorted[std::to_string(lv)] = c.at(std::to_string(lv));
+        m["coarse"] = sorted;
+    });
+    std::error_code ec;
+    fs::remove(coarse_old_stamp_path(root, level), ec);   // the manifest holds it now
+}
+
+void clear_coarse_record(const std::string& root, int level) {
+    std::error_code ec;
+    fs::remove(coarse_old_stamp_path(root, level), ec);
+    if (!manifest_coarse_level(root, level)) return;
+    update_manifest(root, [&](json::object& m) {
+        if (!m.contains("coarse") || !m.at("coarse").is_object()) return;
+        json::object c = m.at("coarse").as_object();
+        c.erase(std::to_string(level));
+        if (c.empty()) m.erase("coarse");
+        else m["coarse"] = c;
+    });
 }
 
 std::map<std::string, std::string> coarse_files(const std::string& root, int level) {
     std::map<std::string, std::string> out;
     try {
-        auto s = read_json_file(coarse_stamp_path(root, level));
-        if (!s || !s->is_object()) return out;
-        const auto& o = s->as_object();
+        const auto rec = coarse_record(root, level);
+        if (!rec) return out;
+        const auto& o = *rec;
         if (int(json_num(o.at("level"))) != level || json_str(o.at("prefix")) != name_of(root)) return out;
         const int64_t n = json_int(o.at("n")), item = json_int(o.at("itemsize"));
         for (const auto& kv : o.at("files").as_object()) {
             const std::string sfx(kv.key());
             const std::string full = root + "." + sfx;
-            const std::string copy = (fs::path(coarse_dir(root, level)) / (name_of(root) + "." + sfx)).string();
+            const std::string copy = (fs::path(coarse_dir(root, level)) / (name_of(root) + "." + sfx)).generic_string();
             const FileStamp st = file_stamp(full), cst = file_stamp(copy);
             if (!st.ok() || !cst.ok()) continue;
             const int64_t ncomp = st.size / (n * n * n * item);
@@ -227,26 +491,6 @@ bool run_face_gradient(const std::string& runlog) {
     return found && face;
 }
 
-// io.run_lambda_th: the last '--lambda-th X' in the run log, else the binary's '(lambda_th = X)', else 0.3
-double run_lambda_th(const std::string& runlog) {
-    const std::string text = read_text(runlog);
-    if (text.empty()) return kDefaultLambdaTh;
-    for (const char* pat : {R"(--lambda-th[ =]+([-+0-9.eE]+))", R"(lambda_th = ([-+0-9.eE]+))"}) {
-        const std::regex re(pat);
-        std::string last;
-        for (auto it = std::sregex_iterator(text.begin(), text.end(), re); it != std::sregex_iterator(); ++it)
-            last = (*it)[1].str();
-        if (last.empty()) continue;
-        try {
-            size_t used = 0;
-            const double v = std::stod(last, &used);
-            return used == last.size() ? v : kDefaultLambdaTh;     // Python's float() takes the whole word or fails
-        } catch (const std::exception&) {
-            return kDefaultLambdaTh;
-        }
-    }
-    return kDefaultLambdaTh;
-}
 
 std::pair<int64_t, int> grid_shape_of(const std::string& path, int ncomp) {
     const FileStamp st = file_stamp(path);
@@ -262,8 +506,8 @@ std::string first_combined_in(const std::string& dir) {
     std::vector<std::string> found;
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(dir, ec)) {
-        const std::string nm = e.path().filename().string();
-        if (starts_with(nm, "combined_") && ends_with(nm, ".hdf5")) found.push_back(e.path().string());
+        const std::string nm = e.path().filename().generic_string();
+        if (starts_with(nm, "combined_") && ends_with(nm, ".hdf5")) found.push_back(e.path().generic_string());
     }
     std::sort(found.begin(), found.end());
     return found.empty() ? "" : found.front();
@@ -311,7 +555,7 @@ std::string require_sim(const std::string& sim) {
         auto has_snapdir = [](const fs::path& d) {
             std::error_code e2;
             for (const auto& c : fs::directory_iterator(d, e2))
-                if (starts_with(c.path().filename().string(), "snapdir_")) return true;
+                if (starts_with(c.path().filename().generic_string(), "snapdir_")) return true;
             return false;
         };
         std::vector<fs::path> cands;
@@ -323,7 +567,7 @@ std::string require_sim(const std::string& sim) {
         }
         for (const auto& d : cands) {
             std::error_code e4;
-            if (fs::is_directory(d, e4) && has_snapdir(d)) names.push_back(d.filename().string());
+            if (fs::is_directory(d, e4) && has_snapdir(d)) names.push_back(d.filename().generic_string());
         }
         std::sort(names.begin(), names.end());
         names.erase(std::unique(names.begin(), names.end()), names.end());
@@ -335,6 +579,11 @@ std::string require_sim(const std::string& sim) {
 }
 
 SnapshotMeta read_snapshot_meta(const std::string& combined) {
+    {
+        H5Quiet q;
+        if (H5Fis_hdf5(combined.c_str()) <= 0)       // say why (h5py's words), not only that the header is missing
+            fail(combined + ": unable to open the snapshot header (file signature not found: not an HDF5 file)");
+    }
     auto need = [&](const char* nm) {
         auto v = h5_attr(combined, "Header", nm);
         if (!v || v->empty()) fail(combined + ": no Header/" + nm);
@@ -409,7 +658,7 @@ FieldSet::FieldSet(const std::string& dir, const std::string& meth, bool avg, co
 bool FieldSet::has_fields(const std::string& pfx) const {
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(snapdir, ec)) {
-        const std::string nm = e.path().filename().string();
+        const std::string nm = e.path().filename().generic_string();
         if (!starts_with(nm, pfx)) continue;
         std::string rest = nm.substr(pfx.size());
         if (starts_with(rest, "a_")) rest = rest.substr(2);
@@ -424,7 +673,7 @@ std::string FieldSet::field_path(const std::string& name) const {
     if (!f) fail("unknown field '" + name + "'");
     if (f->ps_only && method != "ps") fail("field '" + name + "' is only produced by PS-DTFE (method='ps')");
     const std::string avg = averaged && !contains(kNoAvgVariant, name) ? "a_" : "";
-    return (fs::path(snapdir) / (prefix + avg + f->suffix)).string();
+    return (fs::path(snapdir) / (prefix + avg + f->suffix)).generic_string();
 }
 
 bool FieldSet::has(const std::string& name) const {
@@ -435,12 +684,13 @@ bool FieldSet::has(const std::string& name) const {
     }
 }
 
-std::string FieldSet::root() const { return (fs::path(snapdir) / prefix.substr(0, prefix.size() - 1)).string(); }
+std::string FieldSet::root() const { return (fs::path(snapdir) / prefix.substr(0, prefix.size() - 1)).generic_string(); }
 
 bool FieldSet::face_gradient() const {
     if (method != "ps") return false;
     if (fs::exists(field_path("divergence_streams"))) return true;
-    return !averaged && run_face_gradient((fs::path(snapdir) / (prefix + "runlog")).string());
+    if (averaged && fs::exists(field_path("mass_flux_divergence"))) return true;   // (written only by the face gradient)
+    return run_face_gradient((fs::path(snapdir) / (prefix + "runlog")).generic_string());
 }
 
 int64_t FieldSet::grid_n() const {
@@ -545,7 +795,7 @@ std::string FieldSet::describe() const {
 
 std::pair<std::string, std::string> run_velocity_weighting(const std::string& method, const std::string& runlog) {
     if (method != "ps") return {"volume", "standard DTFE: the volume average"};
-    const std::string name = fs::path(runlog).filename().string();
+    const std::string name = fs::path(runlog).filename().generic_string();
     std::ifstream f(runlog, std::ios::binary);
     if (!f) return {"volume", "no " + name + ": the volume weighting (PS-DTFE's) assumed"};
     std::stringstream ss;

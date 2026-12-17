@@ -177,6 +177,10 @@ public:
     std::function<void(int, int)> on_click;
     std::function<void(double, double)> on_click_at;   // the click in image coordinates (not rounded to a pixel)
     std::function<void()> on_view_changed;             // the view zoom or pan moved
+    // where the shown picture was drawn (canvas coordinates), told on every paint: the colour bar keeps to its width
+    std::function<void(const QRectF&)> on_target;
+    // the height that shows the picture at the canvas's whole width (no more is of use; at least the minimum height)
+    int fit_height() const;
 
     // the part shown, as fractions of the picture (x0, y0, x1, y1 from the top-left)
     std::array<double, 4> view() const { return view_; }
@@ -206,6 +210,7 @@ private:
     void draw_voids(QPainter& p, const QRectF& t);
     void draw_critical(QPainter& p, const QRectF& t);
     void draw_flow(QPainter& p, const QRectF& t);
+    void draw_flow_now(QPainter& p, const QRectF& t, const QRectF& band);   // (the lines crossing 'band' only)
     void draw_panel_labels(QPainter& p, const QRectF& t);
     void draw_links(QPainter& p, const QRectF& t);
     std::optional<QRectF> band_rect(const QPointF& pos) const;   // the rectangle dragged out to 'pos' (view coords)
@@ -228,6 +233,10 @@ private:
     std::optional<CritLayer> crit_;
     std::optional<FlowLayer> flow_;
     bool flow_own_ = false;
+    // the flow lines as last drawn (a repaint with the same lines, map rectangle and size blits them)
+    QImage flow_pic_;
+    uint64_t flow_gen_ = 0, flow_pic_gen_ = ~uint64_t(0);
+    QRectF flow_pic_t_, flow_pic_f_;
     std::vector<PanelLabel> panel_labels_;
     std::vector<std::array<double, 4>> link_rects_, link_lines_;
     std::vector<std::array<int, 4>> drag_tiles_;
@@ -246,6 +255,9 @@ public:
     void set(const std::array<uint8_t, 768>& lut, double lo, double hi, const QString& label, bool log,
              int64_t nodata_cells, std::vector<std::pair<double, QColor>> level_marks = {});
     void clear();
+    // the bar's ends in this widget's coordinates (the map's left and right edge below it); left > right: the
+    // widget's own margins
+    void set_span(double left, double right);
     QSize sizeHint() const override { return {400, 58}; }
 
 protected:
@@ -258,6 +270,7 @@ private:
     bool log_ = false, shown_ = false;
     int64_t nodata_ = 0;
     std::vector<std::pair<double, QColor>> marks_;
+    double span_l_ = 1, span_r_ = 0;
 };
 
 }  // namespace lamina::app

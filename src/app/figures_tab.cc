@@ -32,7 +32,7 @@ std::string lower_text(std::string s) {
     return s;
 }
 std::string suffix_upper(const std::string& p) {
-    std::string e = fs::path(p).extension().string();
+    std::string e = fs::path(p).extension().generic_string();
     if (!e.empty()) e.erase(0, 1);
     for (auto& c : e) c = char(std::toupper(static_cast<unsigned char>(c)));
     return e;
@@ -135,7 +135,7 @@ int FiguresTab::reload() {
             const fs::path root = fs::weakly_canonical(r, ec);
             const fs::path rp = fs::path(p).lexically_relative(root);
             if (!rp.empty() && *rp.begin() != "..") {
-                rel = rp.string();
+                rel = rp.generic_string();
                 break;
             }
         }
@@ -205,7 +205,7 @@ void FiguresTab::reveal_current() {
 #ifdef __APPLE__
     QProcess::startDetached("open", {"-R", QString::fromStdString(current_)});
 #else
-    QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(fs::path(current_).parent_path().string())));
+    QDesktopServices::openUrl(QUrl::fromLocalFile(QString::fromStdString(fs::path(current_).parent_path().generic_string())));
 #endif
 }
 

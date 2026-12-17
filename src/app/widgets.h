@@ -26,6 +26,7 @@ class QLineEdit;
 class QListWidget;
 class QRadioButton;
 class QScrollArea;
+class QTabWidget;
 class QSettings;
 class QCheckBox;
 class QSpinBox;
@@ -71,6 +72,10 @@ QHBoxLayout* dir_row(QLineEdit* edit, const std::function<void()>& on_browse);
 QFont mono();
 QLabel* note(const QString& text = QString());
 QScrollArea* scroll(QWidget* inner);
+// only the page shown counts for the tab widget's size (otherwise its widest and tallest page's)
+void size_by_current_page(QTabWidget* tabs);
+// a list as tall as its rows, from 'least' to 'most' rows (more scroll)
+void fit_rows(QListWidget* list, int least, int most);
 void grow_fields(QWidget* root);
 QListWidget* checkable(QListWidget* view);
 void checkable_view(QWidget* view);                     // a list or table: CheckDelegate
@@ -181,6 +186,23 @@ class CheckDelegate : public QStyledItemDelegate {
 public:
     using QStyledItemDelegate::QStyledItemDelegate;
     void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override;
+};
+
+// a stack of pages as big as the page shown: the others hidden in a column (a QStackedWidget is as big as its biggest
+// page: its layout's height for a width asks every page, whatever their size policies), so a short page leaves no empty
+// room under it
+class PageStack : public QWidget {
+public:
+    explicit PageStack(QWidget* parent = nullptr);
+    void addWidget(QWidget* page);
+    void setCurrentIndex(int i);
+    int currentIndex() const { return current_; }
+    int count() const { return int(pages_.size()); }
+    QWidget* widget(int i) const { return i >= 0 && i < count() ? pages_[size_t(i)] : nullptr; }
+
+private:
+    std::vector<QWidget*> pages_;
+    int current_ = -1;
 };
 
 }  // namespace lamina::app

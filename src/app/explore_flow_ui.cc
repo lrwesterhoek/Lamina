@@ -36,7 +36,9 @@ std::string fmt(const char* f, A... a) {
     return b;
 }
 
-constexpr int kDefaultCount = 24;          // FLOW_DEFAULT_COUNT
+constexpr int kDefaultCount = 32;          // lines a side, any whole number from kMinCount to kMaxCount (Luuk 17 Dec)
+constexpr int kMinCount = 1, kMaxCount = 128;
+constexpr int kMaxParticleCount = 256;  // particle paths: each line one particle's track (Luuk 17 Dec); slow past 128
 constexpr int kColourBins = 32;            // a coloured line's pieces: this many colours over the key's range
 const char* const kModes[][2] = {{"off", ""}, {"streamlines", "stream"}, {"path lines", "path"},
                                  {"streaklines", "streak"}, {"particle paths", "particles"}};
@@ -61,13 +63,23 @@ const char* kFromTip =
     "velocity of every snapshot in between is used. An earlier one shows where the matter on the slice came from, a "
     "later one where it goes";
 const char* kCountTip =
-    "How many lines: seeds on a lattice of this many a side over the map (streaklines: half as many a side); for "
-    "streamlines, their spacing";
+    "How many lines: seeds on a lattice of this many a side over the map (streaklines: half as many a side, at least "
+    "3); for streamlines, their spacing. Any whole number from 1 to 128 (Page Up/Down step by 10). Path lines and "
+    "particle paths take time in proportion to its square: twice as many a side take about four times as long. Lines "
+    "closer than about two cells of the Flow resolution follow the same flow, so 128 a side pays off on a whole-box "
+    "map or at a finer Flow resolution. Particle paths go up to 256 a side (65,536 particles), marked slow past 128";
 const char* kColourTip =
     "The lines' colour. Across the slice: streamlines by the velocity through the slice there (blue into it, red out "
     "of it, along the axis the slice is cut across), path lines and streaklines by how far the matter is from the "
     "slice there (a path drawn on the slice may run well in front of or behind it). Speed: streamlines by the speed "
     "of the flow. White: as the launcher drew them. The key is in the map's top-right corner";
+const char* kResTip =
+    "How finely the flow lines read the velocity: each snapshot's velocity grid averaged to at most this many cells a "
+    "side. The quick default is coarse but every snapshot fits in memory, so scrolling is quick. Finer follows "
+    "narrower filaments but each snapshot is larger: a 1024³ velocity grid is 12.9 GB, read from disk (about 13 s "
+    "from the internal disk), and path lines and streaklines then hold two snapshots at a time and read them again "
+    "for each new slice. Seeds by mass come from the quick grid's density. Particle paths use the particles, not "
+    "these grids";
 const char* kSeedsTip =
     "Where path lines start. By mass: drawn in proportion to the density over the slice (each of count² equal shares "
     "of the mass gets one), so the lines follow where the matter is and where it goes. Even: on a jittered lattice "
@@ -77,6 +89,7 @@ const char* kSeedsTip =
 struct FlowPanel::Job {
     fl::Request req;
     std::string key, place;                // the whole request, and all of it but the slice's place
+    std::string kind;                      // ... and but the part of the plane shown (lo, hi): lines of the same kind
     fl::Progress prog;
     std::mutex m;
     std::string said = "computing";
@@ -95,7 +108,7 @@ FlowPanel::FlowPanel(QFormLayout* form, QWidget* owner) : QObject(owner), form_(
     from_->setToolTip(kFromTip);
     row->addWidget(from_, 1);
     count_ = new QSpinBox;
-    count_->setRange(4, 64);
+    count_->setRange(kMinCount, kMaxCount);
     count_->setValue(kDefaultCount);
     count_->setSuffix("/side");
     count_->setKeyboardTracking(false);
@@ -116,6 +129,13 @@ FlowPanel::FlowPanel(QFormLayout* form, QWidget* owner) : QObject(owner), form_(
     row2->addWidget(seeds_);
     row2->addStretch(1);
     form->addRow("Coloured", row2);
+    auto* row3 = new QHBoxLayout;
+    reso_ = new QComboBox;
+    reso_->setSizeAdjustPolicy(QComboBox::AdjustToContents);
+    reso_->setToolTip(kResTip);
+    row3->addWidget(reso_);
+    row3->addStretch(1);
+    form->addRow("Flow resolution", row3);
     note_ = new QLabel;
     note_->setWordWrap(true);
     note_->setStyleSheet("color: gray");
@@ -134,8 +154,15 @@ FlowPanel::FlowPanel(QFormLayout* form, QWidget* owner) : QObject(owner), form_(
             if (b->root == ss(from_->currentData().toString()) && b->redshift) z_pref_ = *b->redshift;
         again();
     });
-    connect(count_, qOverload<int>(&QSpinBox::valueChanged), this, again);
+    connect(count_, qOverload<int>(&QSpinBox::valueChanged), this, [this, again](int v) {
+        count_pref_ = v;                       // kept across a mode whose maximum is lower
+        again();
+    });
     connect(seeds_, qOverload<int>(&QComboBox::currentIndexChanged), this, again);
+    connect(reso_, qOverload<int>(&QComboBox::activated), this, [this] {
+        reso_pref_ = reso_->currentData().toLongLong();
+    });
+    connect(reso_, qOverload<int>(&QComboBox::currentIndexChanged), this, again);
     connect(colour_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
         if (changed) changed();                // the same lines, coloured anew
     });
@@ -156,7 +183,8 @@ FlowPanel::~FlowPanel() {
 
 QWidget* FlowPanel::widget(const std::string& name) const {
     const std::map<std::string, QWidget*> w{{"flow_mode", mode_},     {"flow_from", from_}, {"flow_count", count_},
-                                            {"flow_colour", colour_}, {"flow_seeds", seeds_}};
+                                            {"flow_colour", colour_}, {"flow_seeds", seeds_},
+                                            {"flow_res", reso_}};
     auto it = w.find(name);
     return it == w.end() ? nullptr : it->second;
 }
@@ -185,6 +213,45 @@ void FlowPanel::set_output(std::shared_ptr<const ex::OutputSet> o, const fl::Out
                 if (b->root == ss(from_->itemData(i).toString()) && std::fabs(*b->redshift - *z_pref_) < 1e-3) j = i;
     if (j < 0 && from_->count()) j = 0;        // the earliest (the series runs earliest first)
     from_->setCurrentIndex(j);
+    // the flow resolutions: the quick default, then doubling up to the largest grid of the run
+    {
+        const QSignalBlocker rb(reso_);
+        reso_->clear();
+        int64_t top = out_ ? out_->n : 0;
+        for (const auto& b : chain_) top = std::max(top, b->n);
+        const int64_t quick = fl::settings().flow_n;
+        std::vector<int64_t> levels{quick};
+        while (levels.back() * 2 <= top) levels.push_back(levels.back() * 2);
+        if (top > levels.back()) levels.push_back(top);
+        const bool d3 = !out_ || out_->dim == 3;
+        for (int64_t L : levels) {
+            if (L > quick && (!out_ || L > top)) break;
+            const std::string cube = std::to_string(L) + (d3 ? "³" : "²");
+            const double gb = out_ ? double(fl::flow_grid_bytes(out_, L)) / 1e9 : 0.0;
+            std::string label, tip;
+            if (L == quick) {
+                label = cube + " · quick";
+                tip = "The default: each snapshot's velocity averaged to at most " + cube + " cells (" +
+                      fmt("%.2f GB", gb) + "), read once and kept";
+            } else {
+                const bool slow = gb > 4.0;
+                label = cube + (L >= top ? " (the grid's own)" : "") + fmt(" · %.1f GB a snapshot", gb) +
+                        (slow ? " · slow" : " · slower");
+                tip = "Each snapshot's velocity at " + cube + " cells: " + fmt("%.1f GB", gb) +
+                      " a snapshot, read from disk the first time (about 1 s per GB from the internal disk, longer "
+                      "from an external one). " +
+                      (slow ? "Path lines and streaklines then hold two snapshots at a time and read them again "
+                              "whenever the slice or the view changes; streamlines keep their one snapshot."
+                            : "Every snapshot of a run is kept in memory, so the next slice is quick.");
+            }
+            reso_->addItem(qs(label), QVariant(qlonglong(L)));
+            reso_->setItemData(reso_->count() - 1, qs(tip), Qt::ToolTipRole);
+        }
+        int k = 0;
+        for (int i = 0; i < reso_->count(); i++)
+            if (reso_->itemData(i).toLongLong() <= std::max<int64_t>(reso_pref_, quick)) k = i;
+        reso_->setCurrentIndex(k);
+    }
     sync();
 }
 
@@ -196,7 +263,15 @@ void FlowPanel::sync() {
     const bool on = why.empty() && !mode.empty();
     from_->setEnabled(on && from_->count() > 0 && mode != "stream");
     count_->setEnabled(on);
+    const int top = mode == "particles" ? kMaxParticleCount : kMaxCount;
+    if (count_->maximum() != top || count_->value() != std::min(count_pref_, top)) {
+        const QSignalBlocker quiet(count_);    // the mode's change recomputes anyway
+        count_->setMaximum(top);
+        count_->setValue(std::min(count_pref_, top));
+    }
+    count_->setSuffix(count_->value() > kMaxCount ? "/side · slow" : "/side");
     seeds_->setEnabled(on && mode == "path");
+    reso_->setEnabled(on && mode != "particles" && reso_->count() > 1);
     colour_->setEnabled(on);
     // speed: streamlines only (a path line's colour is its distance from the slice)
     if (auto* m = qobject_cast<QStandardItemModel*>(colour_->model())) {
@@ -236,12 +311,15 @@ std::shared_ptr<FlowPanel::Job> FlowPanel::request() const {
     q.count = count_->value();
     q.seeding = ss(seeds_->currentData().toString());
     q.half_width = 0;                          // particles: half a cell of the output shown
+    q.resolution = mode == "particles" || reso_->count() == 0 ? 0 : reso_->currentData().toLongLong();
     q.progress = &j->prog;
     const std::string other = q.other ? q.other->root : "";
-    j->place = fmt("%s|%s|%s|%d|%d,%d|%.9g,%.9g|%.9g,%.9g|%d|%s", mode.c_str(), out_->root.c_str(), other.c_str(),
+    j->place = fmt("%s|%s|%s|%d|%d,%d|%.9g,%.9g|%.9g,%.9g|%d|%s|%lld", mode.c_str(), out_->root.c_str(), other.c_str(),
                    q.axis, q.rest[0], q.rest[1], q.lo[0], q.lo[1], q.hi[0], q.hi[1], q.count,
-                   mode == "path" ? q.seeding.c_str() : "");
+                   mode == "path" ? q.seeding.c_str() : "", (long long)q.resolution);
     j->key = j->place + fmt("|%.9f", q.position);
+    j->kind = fmt("%s|%s|%s|%d|%d,%d|%d|%s|%lld", mode.c_str(), out_->root.c_str(), other.c_str(), q.axis, q.rest[0],
+                  q.rest[1], q.count, mode == "path" ? q.seeding.c_str() : "", (long long)q.resolution);
     return j;
 }
 
@@ -260,7 +338,9 @@ std::optional<FlowLayer> FlowPanel::layer(const std::optional<SliceGeom>& g) {
         return std::nullopt;
     }
     if (req->key != key_) {
-        if (!key_.empty() && (!res_job_ || res_job_->place != req->place)) clear(true);   // another map's lines
+        // another map's lines go; lines of the same kind (the slice scrolled, the view zoomed or moved) stay on
+        // screen until their own are made
+        if (!key_.empty() && (!res_job_ || res_job_->kind != req->kind)) clear(true);
         if (job_ && job_->key == req->key) {
             next_.reset();
         } else if (job_) {
@@ -344,7 +424,7 @@ void FlowPanel::progress() {
         std::lock_guard<std::mutex> l(job_->m);
         t = job_->said;
     }
-    say("flow lines: " + t + "…");
+    say("flow lines: " + t + "… " + fmt("%.0f s", now_s() - job_->t0));
 }
 
 void FlowPanel::say(const std::string& text) {
@@ -361,6 +441,21 @@ void FlowPanel::clear(bool keep_job) {
     res_.reset();
     res_job_.reset();
     if (!keep_job) say("");
+}
+
+std::string FlowPanel::title_words() const {
+    if (!res_) return "";
+    const fl::Result& r = *res_;
+    std::string w = r.mode == "stream"      ? "streamlines"
+                    : r.mode == "path"      ? "path lines"
+                    : r.mode == "streak"    ? "streaklines"
+                    : r.mode == "particles" ? "particle paths"
+                                            : r.mode;
+    if (r.mode != "stream" && r.z.size() == 2 && r.z[0] && r.z[1])
+        w += fmt(" z = %.2f–%.2f", *r.z[0], *r.z[1]);
+    const int64_t at = res_job_ ? res_job_->req.resolution : 0;
+    if (r.mode != "particles" && at > fl::settings().flow_n) w += fmt(" (%lld³ flow)", (long long)at);
+    return w;
 }
 
 std::string FlowPanel::text(const fl::Result& r) const {
@@ -394,7 +489,13 @@ std::string FlowPanel::text(const fl::Result& r) const {
 std::optional<FlowLayer> FlowPanel::build() const {
     if (!res_ || !res_job_) return std::nullopt;
     const fl::Result& r = *res_;
-    const fl::Pt lo = res_job_->req.lo, hi = res_job_->req.hi;
+    // placed in the part of the plane on screen now (the last lines stay over a zoomed or moved view until its own
+    // are made)
+    fl::Pt lo = res_job_->req.lo, hi = res_job_->req.hi;
+    if (geom_ && geom_->axis == res_job_->req.axis && geom_->rest == res_job_->req.rest) {
+        lo = {geom_->lo[0], geom_->lo[1]};
+        hi = {geom_->hi[0], geom_->hi[1]};
+    }
     FlowLayer L;
     // the colour: its values per point and the key's range
     std::string colour = ss(colour_->currentData().toString());
@@ -490,6 +591,15 @@ json::object FlowPanel::dump() const {
     d["from_root"] = ss(from_->currentData().toString());
     d["from_enabled"] = from_->isEnabled();
     d["count"] = count_->value();
+    d["count_max"] = count_->maximum();
+    d["count_suffix"] = ss(count_->suffix());
+    d["resolution"] = reso_->count() ? int64_t(reso_->currentData().toLongLong()) : int64_t(0);
+    d["resolution_enabled"] = reso_->isEnabled();
+    json::array levels;
+    for (int i = 0; i < reso_->count(); i++)
+        levels.push_back(json::object{{"n", int64_t(reso_->itemData(i).toLongLong())}, {"text", ss(reso_->itemText(i))},
+                                      {"tip", ss(reso_->itemData(i, Qt::ToolTipRole).toString())}});
+    d["resolutions"] = levels;
     d["colour"] = ss(colour_->currentData().toString());
     d["seeds"] = ss(seeds_->currentData().toString());
     d["seeds_enabled"] = seeds_->isEnabled();

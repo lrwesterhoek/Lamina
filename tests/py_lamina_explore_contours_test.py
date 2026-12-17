@@ -59,7 +59,7 @@ def t_levels():
         detail = int(rng.integers(-40, 41)) if rng.random() < 0.7 else 0
         cases.append({"op": "level_plan", "field": field, "lo": lo, "hi": hi, "log": log, "compare": compare,
                       "detail": detail, "stop": float(rng.uniform(-4, 4)), "raw": float(10 ** rng.uniform(-8, 8)),
-                      "cmap": str(rng.choice(["viridis", "tab10", "magma", "web classes"]))})
+                      "cmap": str(rng.choice(["viridis", "tab10", "magma", "coolwarm"]))})
     got = lamina_view(cases)
     bad = []
     for r, g in zip(cases, got):

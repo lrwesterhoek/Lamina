@@ -69,8 +69,8 @@ def set_suptitle(fig, *args, **kwargs) -> None:
 
 
 def z_title(text: str, redshift: float | None) -> str:
-    """'text (z=0.50)', or the text alone without a redshift: the map titles of plot_DTFE, plot_PS_DTFE and
-    plot_cosmic_web (drawn only under config.SHOW_TITLES)."""
+    """'text (z=0.50)', or the text alone without a redshift: the map titles of plot_DTFE and plot_PS_DTFE
+    (drawn only under config.SHOW_TITLES)."""
     return f"{text} (z={redshift:.2f})" if redshift is not None else text
 
 
@@ -327,11 +327,11 @@ def save_figure(fig, path: str | Path, dpi: float | None = None, **kwargs) -> No
 
 
 # ---------------------------------------------------------------- slice maps in the house style
-# plot_DTFE.py, plot_PS_DTFE.py and plot_cosmic_web.py draw their maps as thin calls of slice_map / slice_row,
+# plot_DTFE.py and plot_PS_DTFE.py draw their maps as thin calls of slice_map / slice_row,
 # sharing one font, SHOW_TITLES, the colour maps and ranges, and the axis-label and DPI constants. Style: serif
 # text, no titles, lowercase axis letters from config.SLICE_PLANES, ONE rule per quantity, and the density/streams
 # colour floors (set_bad / set_under at the map's lowest colour).
-from .io import STREAM_TOL as _STREAM_TOL
+from .names import STREAM_TOL as _STREAM_TOL
 
 MAP_LABELS = {
     'density': r'$\rho / \bar\rho$',
@@ -347,20 +347,6 @@ MAP_LABELS = {
 MAP_CMAPS = {'density': 'plasma', 'divergence': 'RdBu_r', 'shear': 'plasma', 'streams': 'inferno',
              'streams_single': 'viridis', 'velDisp': 'magma', 'velDispTensor': 'magma', 'velMag': 'magma',
              'velocity': 'viridis', 'eigenvalue': 'RdBu_r'}
-WEB_NAMES = ('Void', 'Wall', 'Filament', 'Node')
-WEB_COLORS = ['#1a1a2e', '#e0c97f', '#d4563e', '#f5f5dc']       # void, wall, filament, node (plot_cosmic_web's)
-RESIDUAL_COLORS = ['#08306b', '#2171b5', '#6baed6', '#f0f0f0', '#fb6a4a', '#cb181d', '#67000d']   # T-web - V-web, -3..3
-
-
-def web_cmap_norm() -> tuple[_mcolors.ListedColormap, _mcolors.BoundaryNorm]:
-    """The categorical colour map and norm of a web classification (0 void .. 3 node)."""
-    return _mcolors.ListedColormap(WEB_COLORS), _mcolors.BoundaryNorm([-0.5, 0.5, 1.5, 2.5, 3.5], 4)
-
-
-def residual_cmap_norm() -> tuple[_mcolors.ListedColormap, _mcolors.BoundaryNorm]:
-    """The colour map and norm of a class difference (-3 .. 3)."""
-    return _mcolors.ListedColormap(RESIDUAL_COLORS), _mcolors.BoundaryNorm(_np.arange(-3.5, 4.5, 1.0), 7)
-
 
 def cmap_floored(name: str) -> _mcolors.Colormap:
     """A copy of the named colour map whose 'bad' (NaN) and 'under' colours are its lowest colour: an empty

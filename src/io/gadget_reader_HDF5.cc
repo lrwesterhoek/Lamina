@@ -36,6 +36,41 @@ using namespace H5;
 #else
 #define REAL_H5_TYPE PredType::NATIVE_FLOAT
 #endif
+// the positions' buffer (PosReal, define.h): double in PS-DTFE whatever Real is
+#define POS_H5_TYPE ( sizeof(PosReal) == sizeof(double) ? PredType::NATIVE_DOUBLE : PredType::NATIVE_FLOAT )
+
+
+// A file HDF5 cannot open ends the run with an error that names it, not an abort: 'not an HDF5 file' when none of the
+// places a superblock may start (0, 512, 1024, ...) holds the HDF5 signature, else an HDF5 file that is cut short or
+// damaged (an interrupted download). HDF5's own error stack is printed above it.
+H5File *HDF5_openReadOnly(std::string const &filename, std::string const &what)
+{
+    try
+    {
+        return new H5File( filename.c_str(), H5F_ACC_RDONLY );
+    }
+    catch ( H5::Exception const &e )
+    {
+        std::string why = "it does not exist or cannot be read";
+        if ( FILE *f = std::fopen( filename.c_str(), "rb" ) )
+        {
+            static unsigned char const magic[8] = { 0x89, 'H', 'D', 'F', '\r', '\n', 0x1a, '\n' };
+            bool signature = false;
+            for ( long at = 0; at <= (1L << 20) and not signature; at = at == 0 ? 512 : 2 * at )
+            {
+                unsigned char head[8] = {0};
+                if ( std::fseek( f, at, SEEK_SET ) != 0 or std::fread( head, 1, 8, f ) != 8 ) break;
+                signature = std::memcmp( head, magic, 8 ) == 0;
+            }
+            std::fclose( f );
+            why = signature ? "it is an HDF5 file that is cut short or damaged (an interrupted download? fetch it again)"
+                            : "it is not an HDF5 file (no HDF5 signature: an incomplete download, or another file under "
+                              "that name)";
+        }
+        throwError( "HDF5 cannot open the " + what + " '" + filename + "' (" + e.getDetailMsg() + "): " + why + "." );
+    }
+    return nullptr;
+}
 
 
 // Returns true if the HDF5 object 'obj_id' has an attribute named 'name'.
@@ -90,9 +125,7 @@ static void HDF5_checkParticleDataset(DataSet const &dataset, char const *group,
 void HDF5_readGadgetHeader(std::string filename,
                            Gadget_header *gadgetHeader)
 {
-    const H5std_string FILE_NAME( filename );
-
-    H5File *file = new H5File( FILE_NAME, H5F_ACC_RDONLY );
+    H5File *file = HDF5_openReadOnly( filename, "snapshot file" );
     Group *group = new Group( file->openGroup("/Header") );
 
 
@@ -162,8 +195,8 @@ static void HDF5_readCoordinatesBlock(H5File *file,
                                       MESSAGE::Message &message)
 {
     if ( not userOptions.readParticleData[0] ) return;
-    Real *positions = readData->position();
-    size_t dataOffset = numberParticlesRead * NO_DIM;   // offset (in floats) where new data starts
+    PosReal *positions = readData->position();
+    size_t dataOffset = numberParticlesRead * NO_DIM;   // offset (in values) where new data starts
     message << "\t reading the particles positions ... " << MESSAGE::Flush;
     for(int type=0; type<6; type++)
     {
@@ -175,7 +208,7 @@ static void HDF5_readCoordinatesBlock(H5File *file,
         DataSet dataset = group->openDataSet("Coordinates");
         HDF5_checkParticleDataset( dataset, buf, "Coordinates", gadgetHeader.npart[type], NO_DIM, file->getFileName().c_str() );
 
-        dataset.read( &(positions[dataOffset]), REAL_H5_TYPE );
+        dataset.read( &(positions[dataOffset]), POS_H5_TYPE );
         delete group;
 
         dataOffset += gadgetHeader.npart[type] * NO_DIM;
@@ -359,8 +392,7 @@ void HDF5_readGadgetData(std::string filename,
             gadgetHeader.npart[i] = 0;
 
 
-    const H5std_string FILE_NAME( filename );
-    H5File *file = new H5File( FILE_NAME, H5F_ACC_RDONLY );
+    H5File *file = HDF5_openReadOnly( filename, "snapshot file" );
     Group *group;
 
 
@@ -613,9 +645,9 @@ void HDF5_readGadgetData_HI(std::string filename,
             gadgetHeader.npart[i] = 0;
 
 
-    H5File *file = new H5File( filename.c_str(), H5F_ACC_RDONLY );   // gas data
+    H5File *file = HDF5_openReadOnly( filename, "snapshot file" );        // gas data
     Group *group;
-    H5File *file2 = new H5File( h1FileName.c_str(), H5F_ACC_RDONLY ); // HI fraction
+    H5File *file2 = HDF5_openReadOnly( h1FileName, "HI fraction file" ); // HI fraction
 
 
     HDF5_readCoordinatesBlock( file, readData, gadgetHeader, userOptions, *numberParticlesRead, message );

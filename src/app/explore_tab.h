@@ -7,6 +7,8 @@
 // the latest request. Still in the launcher: the figure grid, zooms, hi-res slices and stacks, voids, critical
 // points, flow lines, Save, the 3D view.
 #pragma once
+
+#include <chrono>
 #include <QWidget>
 
 #include <array>
@@ -50,6 +52,7 @@ struct MapRequest;
 struct MapResult;
 class MapWorker;
 class StackAhead;
+class RangeAhead;
 class CritPanel;
 class FlowPanel;
 class GridPanel;
@@ -116,6 +119,17 @@ public:
     boost::json::object scroll_state() const;
     // tests: wait (processing events) until the map asked for last is drawn; false on a time-out
     bool wait_drawn(int ms = 60000);
+    // tests: when a map was first drawn in colours for now (the whole cube's range still coming), or with its quick
+    // contour lines (the screen's detail still coming), since mark_first_look
+    void mark_first_look() { first_look_.reset(); }
+    std::optional<std::chrono::steady_clock::time_point> first_look() const { return first_look_; }
+    void finish_lines();               // the shown map's contour lines, when still being traced, traced now (Save)
+    // tests: maps drawn and contour lines put on them so far; the serials asked and drawn; lines still to come
+    int64_t drawn_count() const { return drawn_count_; }
+    int64_t lines_count() const { return lines_count_; }
+    uint64_t serial() const { return serial_; }
+    uint64_t drawn_serial() const { return drawn_serial_; }
+    bool lines_pending() const;
     // tests: the widgets by name (field, component, axis, index, thickness, cmap, log, range_mode, smooth, ...)
     QWidget* widget(const std::string& name) const;
 
@@ -137,6 +151,7 @@ public:
     // ---- Zoom (explore_zoom_ui.h)
     // a rectangle dragged on the picture (image pixels from the top-left): Magnify, or the zoom's evaluation
     void dragged(double x0, double y0, double x1, double y1);
+    void hires_dragged(const MapResult& r, double x0, double y0, double x1, double y1);   // ... on a hi-res slice
     void zoom_back();                             // Back: the view zoom before, else a zoom level up, else the slice
     void zoom_out();                              // the whole slice again
     ZoomPanel* zoom_panel() const { return zoom_; }
@@ -160,6 +175,8 @@ private:
     void render();
     void schedule_render(int ms = 0);
     void drawn(std::shared_ptr<MapResult> r, uint64_t serial);
+    void lines_drawn(std::shared_ptr<MapResult> r, uint64_t serial);  // its contour lines, traced after it
+    void show_lines(const MapResult& r);
     void failed(const std::string& why, uint64_t serial);
     void hover(int x, int y);
     void server_click(int x, int y);              // the streams at the clicked point (ServerMixin._click)
@@ -223,6 +240,7 @@ private:
     // the map's whole grid loaded in the background (explore.py FullLoadWorker / _maybe_load_full)
     std::unique_ptr<class FullLoader> loader_;
     QLabel* load_note_ = nullptr;                 // '... planes loading… N%' beside the slice's place
+    void preload_next();                  // the output's other grids loaded ahead (while none loads)
     void maybe_load_full(const MapRequest& q);
     void load_note();
     void grid_shown(std::shared_ptr<GridResult> r);
@@ -248,7 +266,16 @@ private:
     void hires_fill();                            // the menu for the output shown
     void hires_sync();                            // the controls for what the menu shows
     void stack_controls(const std::string& data); // the slice spin box and slider over a stack's cells (or the grid's)
-    std::unique_ptr<StackAhead> ahead_;           // a stack's neighbouring planes made in the background (choice 42)
+    std::unique_ptr<RangeAhead> range_ahead_;     // colour ranges found ahead (ranges_ahead)
+    void ranges_ahead(const MapRequest& q, bool provisional = false);
+    void provisional_found(bool ok);
+    QTimer* overlays_ahead_ = nullptr;            // the voids and critical points found ahead (overlays_ahead)
+    void overlays_ahead();
+    // the map shown in its own colours until the whole cube's range is found (provisional_first); when it was drawn
+    bool provisional_ = false;
+    std::optional<std::chrono::steady_clock::time_point> first_look_;
+    std::unique_ptr<RangeAhead> range_now_;       // the range of the map shown in colours for now (provisional)
+        std::unique_ptr<StackAhead> ahead_;           // a stack's neighbouring planes made in the background (choice 42)
 
     // Save
     boost::json::object save_options_;
@@ -284,6 +311,7 @@ private:
     std::string pic_key_;                         // the picture on screen: its output, axis, hi-res data and zoom
     int pic_w_ = 0, pic_h_ = 0;
     uint64_t serial_ = 0, drawn_serial_ = 0;
+    int64_t drawn_count_ = 0, lines_count_ = 0;
     bool render_pending_ = false;
     bool building_ = false;                       // several controls set at once: one map for the end result
     std::vector<double> view_last_;               // the canvas view the contours were traced for

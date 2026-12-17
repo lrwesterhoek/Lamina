@@ -3,6 +3,7 @@
 #include <unordered_set>
 
 #include <array>
+#include <map>
 
 namespace lamina {
 
@@ -226,6 +227,134 @@ std::vector<double> np_percentiles(std::vector<double>& v, const std::vector<dou
 }
 
 double np_percentile(std::vector<double> v, double q) { return np_percentiles(v, {q})[0]; }
+
+std::vector<double> finite_percentiles(const double* v, int64_t n, const std::vector<double>& q, bool positive,
+                                       double (*f)(double)) {
+    // (f increasing and finite on the values kept, as log10 on the positive finite ones: the k-th of f of them is f of
+    // their k-th, so the places are found among the values themselves)
+    constexpr int64_t kSmall = int64_t(1) << 20;
+    auto keep = [positive](double x) { return std::isfinite(x) && (!positive || x > 0); };
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    std::map<int64_t, double> at;              // place -> its value (before f)
+    int64_t nf = 0;
+    std::vector<int64_t> need;
+    auto places = [&] {
+        for (double qq : q) {
+            const double vi = double(nf - 1) * (qq / 100.0);
+            if (vi >= double(nf - 1)) need.push_back(nf - 1);
+            else if (vi < 0) need.push_back(0);
+            else need.push_back(int64_t(std::floor(vi))), need.push_back(int64_t(std::floor(vi)) + 1);
+        }
+        std::sort(need.begin(), need.end());
+        need.erase(std::unique(need.begin(), need.end()), need.end());
+    };
+    auto plain = [&] {                         // every kept value copied and the places put in order
+        std::vector<double> w;
+        w.reserve(size_t(n));
+        for (int64_t i = 0; i < n; i++)
+            if (keep(v[i])) w.push_back(v[i]);
+        nf = int64_t(w.size());
+        need.clear();
+        at.clear();
+        if (!nf) return;
+        places();
+        int64_t from = 0;
+        for (int64_t k : need) {
+            std::nth_element(w.begin() + from, w.begin() + k, w.end());
+            at[k] = w[size_t(k)];
+            from = k + 1;
+        }
+    };
+    auto selected = [&]() -> bool {            // false: the sample misled (then plain)
+        // a sample of the kept values at scattered places (a fixed stride could follow a pattern in the values, as a
+        // tiled field's), sorted: each percentile's places lie between two of them, found from the sample alone (the
+        // share q of the kept values), so one pass over the values counts them, the values below each bracket and
+        // keeps those inside it
+        constexpr uint64_t kSample = 65536;
+        std::vector<double> sample;
+        for (uint64_t j = 0; j < kSample; j++) {
+            const double x = v[(j * 0x9E3779B97F4A7C15ull) % uint64_t(n)];
+            if (keep(x)) sample.push_back(x);
+        }
+        std::sort(sample.begin(), sample.end());
+        const int64_t m = int64_t(sample.size());
+        const double inf = std::numeric_limits<double>::infinity();
+        const size_t nb = q.size();
+        std::vector<double> lo_of(nb), hi_of(nb);
+        for (size_t g = 0; g < nb; g++) {
+            // (the sample's place of a share s strays by about sqrt(m s (1 - s)) places: 8 of those either side)
+            const double share = std::min(1.0, std::max(0.0, q[g] / 100.0));
+            const int64_t margin = int64_t(8.0 * std::sqrt(double(std::max<int64_t>(m, 1)) * share * (1.0 - share))) + 32;
+            const int64_t p = m > 0 ? int64_t(share * double(m - 1)) : 0;
+            lo_of[g] = p - margin <= 0 || m == 0 ? -inf : sample[size_t(p - margin)];
+            hi_of[g] = p + margin >= m - 1 || m == 0 ? inf : sample[size_t(p + margin)];
+        }
+        std::vector<int64_t> below(nb, 0);
+        std::vector<std::vector<double>> mid(nb);
+        int64_t kept = 0;
+#pragma omp parallel
+        {
+            std::vector<std::vector<double>> mine(nb);
+            std::vector<int64_t> lt(nb, 0);
+            int64_t k_mine = 0;
+#pragma omp for schedule(static) nowait
+            for (int64_t i = 0; i < n; i++) {
+                const double x = v[i];
+                if (!keep(x)) continue;
+                k_mine++;
+                for (size_t g = 0; g < nb; g++) {
+                    if (x < lo_of[g]) lt[g]++;
+                    else if (x <= hi_of[g]) mine[g].push_back(x);
+                }
+            }
+#pragma omp critical
+            {
+                kept += k_mine;
+                for (size_t g = 0; g < nb; g++) {
+                    below[g] += lt[g];
+                    mid[g].insert(mid[g].end(), mine[g].begin(), mine[g].end());
+                }
+            }
+        }
+        nf = kept;
+        if (!nf) return true;
+        places();
+        for (size_t g = 0; g < nb; g++) {      // the places inside each bracket put in order, the lowest first
+            int64_t from = 0;
+            for (int64_t k : need) {
+                const int64_t kk = k - below[g];
+                if (at.count(k) || kk < from || kk >= int64_t(mid[g].size())) continue;
+                std::nth_element(mid[g].begin() + from, mid[g].begin() + kk, mid[g].end());
+                at[k] = mid[g][size_t(kk)];
+                from = kk + 1;
+            }
+        }
+        for (int64_t k : need)
+            if (!at.count(k)) return false;
+        return true;
+    };
+    if (n < kSmall || !selected()) plain();
+    if (!nf) return std::vector<double>(q.size(), nan);
+    auto val = [&](int64_t k) { return f ? f(at[k]) : at[k]; };
+    std::vector<double> out;
+    for (double qq : q) {
+        const double vi = double(nf - 1) * (qq / 100.0);   // (n - 1) * quantiles, np_percentiles' rule
+        if (vi >= double(nf - 1)) {
+            out.push_back(val(nf - 1));
+            continue;
+        }
+        if (vi < 0) {
+            out.push_back(val(0));
+            continue;
+        }
+        const double lo = std::floor(vi);
+        const double t = vi - lo;
+        const double aa = val(int64_t(lo)), bb = val(int64_t(lo) + 1);
+        const double diff = bb - aa;
+        out.push_back(t >= 0.5 ? bb - diff * (1.0 - t) : aa + diff * t);   // numpy's _lerp
+    }
+    return out;
+}
 
 std::vector<double> np_nanpercentiles(const std::vector<double>& v, const std::vector<double>& q) {
     std::vector<double> f;

@@ -6,11 +6,12 @@
 | --- | --- |
 | `src/` | The C++ programs: `DTFE.cpp` and `main.cpp`, the tessellation and deposits in `CGAL_triangulation/`, partitioned runs in `dtfe/`, readers in `io/`, the memory planner in `auto_tune/` |
 | `metal/` | The Metal GPU kernels (Apple Silicon) |
-| `python/dtfelib/` | The Python package: loaders, the point server client, analysis |
+| `python/dtfelib/` | The Python package: loaders (`FieldSet`, `PointPlane`, `PointStack`), the point server client (`Estimator`), what the figure scripts share; `dtfelib.lamina` runs `./lamina` |
 | `src/analysis/` | `./lamina` (C++20): voids and extrema, the analysis tables, slice stacks, coarse copies, image planes, merges, and the app's data side |
 | `src/app/` | `./lamina-app`, the desktop app (Qt 6) |
-| `python/plot/`, `python/tools/` | The figure scripts (they draw `./lamina`'s tables) |
+| `python/plot/` | The figure scripts (they draw `./lamina`'s tables); `python/analyze.py` runs them |
 | `tests/reference/gui/` | The old Python launcher, kept frozen as the reference the app's parity tests compare with |
+| `tests/oracle/` | The old Python analysis (`dtfelib` modules) and the launcher's `void_outlines.py`, the reference `./lamina`'s tests compare with; `tests/_harness.py` adds them to `dtfelib` |
 | `scripts/` | Install scripts and the IllustrisTNG batch drivers |
 | `tests/` | The test suites; `tests/dev/` holds the local tools CI does not run |
 | `third_party/` | r3d (exact polyhedron clipping) and metal-cpp |
@@ -80,12 +81,13 @@ Tuning and diagnostic variables of the programs, for comparisons and profiling; 
 | `LAMINA_MASS_AUDIT` | `1`: PS-DTFE prints its deposit's mass bookkeeping per pass and per run (stderr; changes no output) | off |
 | `LAMINA_FACE_CHECK` | `1`: standard DTFE compares the face gradient with the per-tetrahedron one, one `FACE-CHECK` line per sub-domain | off |
 | `LAMINA_FLAT_MESH` | `0`: Explore's point values reload the partitions' cached tessellations instead of mapping their flat meshes (`--flat-mesh`; the same answers) | 1 |
+| `LAMINA_RANGE_TIMES`, `LAMINA_CONTOUR_TIMES` | `1`: Explore prints the stage times of each whole-cube colour range and of each map's contour lines (stderr; changes no output) | off |
 | `LAMINA_TIMING` | `1`: `./lamina voids` (and the tools that build catalogues) prints the seconds of each stage, `timing <stage> <s>` on stderr (changes no output) | off |
 
 Test hooks, set only by the suites: `LAMINA_TEST_EXACT_R3D=1` (the exact deposit clips with r3d instead of the projection),
 `LAMINA_TEST_NO_WINDOW_CROP=1` (each partition keeps the whole `--grid-window`), `LAMINA_TEST_CHECK_WINDOW_CROP`,
 `LAMINA_TEST_WALK`, `LAMINA_TEST_DEGREES` and `LAMINA_TEST_FX_BOUNDS` (internal consistency checks), `LAMINA_GPU_FAULT_AT`
-(a simulated GPU fault).
+(a simulated GPU fault), `LAMINA_KEEP_TESS_FREE` (the share of the disk `keep-tessellation` leaves free).
 
 ## Upstream
 

@@ -46,7 +46,6 @@ struct Choice {
     std::string key, text, tip;
 };
 const std::vector<std::pair<std::string, std::string>>& ps_fields();    // (name, label) in the tabs' order
-inline const char* const kWebFields[] = {"tweb_a", "vweb_a"};
 std::string quality_tip(const std::string& q);
 std::string quality_text(const std::string& estimator, const std::string& q);
 extern const char* const kQualityTextPsFastSamples;

@@ -14,6 +14,7 @@
 #include <tuple>
 
 #include "util.h"
+#include "../posix_compat.h"
 
 namespace fs = std::filesystem;
 
@@ -140,8 +141,8 @@ double pts_redshift(const OutputSet& o, const json::object& side) {
     std::vector<std::string> snaps;
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(o.dir, ec)) {
-        const std::string n = e.path().filename().string();
-        if (starts_with(n, "combined_") && ends_with(n, ".hdf5")) snaps.push_back(e.path().string());
+        const std::string n = e.path().filename().generic_string();
+        if (starts_with(n, "combined_") && ends_with(n, ".hdf5")) snaps.push_back(e.path().generic_string());
     }
     std::sort(snaps.begin(), snaps.end());
     if (!snaps.empty())
@@ -309,7 +310,7 @@ std::optional<std::string> pts_points_file(const OutputSet& o) {
         }
     }
     if (path.empty()) return std::nullopt;
-    if (path[0] != '/') path = (fs::path(o.dir) / path).string();
+    if (!lamina_is_abs(path)) path = (fs::path(o.dir) / path).generic_string();
     return path;
 }
 
@@ -323,8 +324,8 @@ std::vector<PtsEntry> find_pts_planes(const OutputSet& o, bool python) {
         std::vector<std::string> g;
         std::error_code e2;
         for (const auto& e : fs::directory_iterator(dir, e2)) {
-            const std::string n = e.path().filename().string();
-            if (pred(n)) g.push_back(e.path().string());
+            const std::string n = e.path().filename().generic_string();
+            if (pred(n)) g.push_back(e.path().generic_string());
         }
         std::sort(g.begin(), g.end());
         cands.insert(cands.end(), g.begin(), g.end());
@@ -347,7 +348,7 @@ std::vector<PtsEntry> find_pts_planes(const OutputSet& o, bool python) {
             e.sidecar = c;
             e.label = std::to_string(json_int(d.at("nu"))) + "×" + std::to_string(json_int(d.at("nv"))) + " " +
                       str_at(d, "axis", "?") + "-plane at " + fmt("%.1f", num_at(d, "center", 0.0)) + " Mpc (" +
-                      fs::path(c).stem().string() + ")";
+                      fs::path(c).stem().generic_string() + ")";
             out.push_back(e);
         } catch (const std::exception&) {
             continue;
@@ -574,9 +575,9 @@ std::vector<std::string> snapshot_dirs(const OutputSet& o, const std::vector<std
         if (!fs::is_directory(d, ec)) continue;
         const auto key = fs::canonical(d, ec);
         if (ec) continue;
-        if (std::find(seen.begin(), seen.end(), key.string()) != seen.end()) continue;
-        seen.push_back(key.string());
-        out.push_back(d.string());
+        if (std::find(seen.begin(), seen.end(), key.generic_string()) != seen.end()) continue;
+        seen.push_back(key.generic_string());
+        out.push_back(d.generic_string());
     }
     return out;
 }
@@ -588,8 +589,8 @@ std::vector<std::pair<std::string, std::string>> stack_entries(const OutputSet& 
         std::vector<std::string> folders;
         std::error_code ec;
         for (const auto& e : fs::directory_iterator(d, ec)) {
-            const std::string n = e.path().filename().string();
-            if (starts_with(n, "pointeval_stack_") || starts_with(n, "exact_stack_")) folders.push_back(e.path().string());
+            const std::string n = e.path().filename().generic_string();
+            if (starts_with(n, "pointeval_stack_") || starts_with(n, "exact_stack_")) folders.push_back(e.path().generic_string());
         }
         std::sort(folders.begin(), folders.end());
         for (const auto& f : folders) {
@@ -605,9 +606,9 @@ std::vector<std::pair<std::string, std::string>> stack_entries(const OutputSet& 
             const fs::path p(f);
             if (p.parent_path() != fs::path(o.dir)) {
                 std::vector<std::string> parts;
-                for (const auto& x : p) parts.push_back(x.string());
+                for (const auto& x : p) parts.push_back(x.generic_string());
                 where = parts.size() > 2 && parts[1] == "Volumes" ? ", on " + parts[2]
-                                                                   : ", in " + p.parent_path().string();
+                                                                   : ", in " + p.parent_path().generic_string();
             }
             out.emplace_back(std::to_string(st->nu) + "×" + std::to_string(st->nv) + " " + stack_kind(*st) + ", " +
                                  std::to_string(st->slices) + " " + st->axis + "-slices" +

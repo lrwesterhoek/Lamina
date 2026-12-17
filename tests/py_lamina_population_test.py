@@ -332,7 +332,42 @@ def t_refusals():
     assert p.returncode == 1 and "--fixed-r sample" in p.stderr, p.stderr
 
 
+def t_crossbox_numbers():
+    """--shape-boot / --grf (plot_void_crossbox's worker before: median_ci, grf_shapes, the all-minima percentiles and
+    e's pdf) and the figures' densities."""
+    import _crossbox_ref as XB
+    from dtfelib import theory
+    out = TMP / "pop_crossbox.h5"
+    lamina("-o", out, "--shape-boot", 50, "--shape-seed", 7, "--grf", "--grf-redshift", repr(Z))
+    c = read_table(out)
+    same("e_med", c["e_med"], XB.median_ci(c["e"], 50, 7))
+    same("p_med", c["p_med"], XB.median_ci(c["p"], 50, 8))
+    sig = float(c["@grf_sigma_mpc"])
+    assert sig == float(c["@sigma_cells"]) * float(c["@cell_mpc"]), sig
+    ge, gp = XB.grf_shapes(c["delta_valid"], Z, sig)
+    close("grf_heights_e_pct", c["grf_heights_e_pct"], ge)
+    close("grf_heights_p_pct", c["grf_heights_p_pct"], gp)
+    gamma = theory.bbks_gamma(sig)[0]
+    close("grf_gamma", c["@grf_gamma"], gamma)
+    pdf = theory.minima_shape_pdf(-np.asarray(c["delta_valid"]) / theory.spectral_moments(sig, Z)[0], gamma)
+    close("grf_pdf_e_x", c["grf_pdf_e_x"], pdf["e"])
+    close("grf_pdf_e", c["grf_pdf_e"], pdf["pdf_e"], 1e-7)
+    vol = BOX ** 3
+    nt, nr, nc = int(c["@n_total"]), int(c["@n_resolved"]), int(c["@n_counted"])
+    same("resolved_fraction", c["@resolved_fraction"], nr / max(nt, 1))
+    same("counted_per_mpc3", c["@counted_per_mpc3"], nc / vol)
+    same("counted_per_mpc3_err", c["@counted_per_mpc3_err"], np.sqrt(nc) / vol)
+    same("total_per_mpc3", c["@total_per_mpc3"], nt / vol)
+    same("rv_all_per_mpc3", c["@rv_all_per_mpc3"], int(c["@n_rv_all"]) / vol)
+    # no redshift: NaN at the heights, the all-minima numbers still there
+    lamina("-o", out, "--grf", "--grf-redshift", "nan")
+    c = read_table(out)
+    assert np.isnan(c["grf_heights_e_pct"]).all() and c["grf_pdf_e"].size == 0 and np.isfinite(c["grf_e_pct"]).all()
+
+
 for name, fn in (("samples, counts, percentiles, abundance and ratio_at as snapshot_stats, for each radius", t_snapshot_stats),
+                 ("the cross-box worker's numbers: e, p medians with their bootstrap, the Gaussian-field shapes, "
+                  "densities", t_crossbox_numbers),
                  ("linear theory: Vdn / SvdW size function, bin averages, n(>R), Gaussian minima shapes", t_theory),
                  ("the snapshot header's cosmology reaches the size function's theory", t_header_cosmology),
                  ("fixed R: samples (distinct, re-centred, raw spheres, ungated) and fixed_r_statistics", t_fixed_r),

@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 
-from _harness import Skip, check as _check, setup, summary
+from _harness import Skip, check as _check, same_floats, setup, summary
 
 # the figure root is inherited by the scripts run in fresh interpreters
 setup("dtfelib_figs_", paths=("python",), mpl_agg=False)
@@ -425,7 +425,7 @@ def t_velocity_single_stream_float_mask():
 
 
 def t_sim_dir_layouts():
-    """dtfelib.cli.sim_dir / find_sims resolve BOTH data layouts exactly like config.sh."""
+    """dtfelib.cli.sim_dir / find_sims resolve BOTH data layouts exactly like lamina run and scripts/config.sh."""
     import shutil
     import tempfile
 
@@ -517,19 +517,19 @@ def t_series_driver():
 
 
 def t_runlog_readers():
-    """dtfelib.io's three run-log readers (run_lambda_th, run_velocity_weighting, run_face_gradient) read a log as
-    written: (1) a log in current names, its command line and the header lines a PS-DTFE run prints: the threshold
-    of '--lambda-th', the weighting and the gradient's route of the header lines."""
-    from dtfelib.io import DEFAULT_LAMBDA_TH, run_face_gradient, run_lambda_th, run_velocity_weighting
+    """dtfelib.io's two run-log readers (run_velocity_weighting, run_face_gradient) read a log as written: a log in
+    current names, its command line and the header lines a PS-DTFE run prints: the weighting and the gradient's route
+    of the header lines."""
+    from dtfelib.io import run_face_gradient, run_velocity_weighting
     moments = "\t velocity moments       : volume-weighted (the dispersion mass-weighted)\n"
     face = "\t velocity gradient      : from EXACT FACE sums, the gradient of the volume-weighted MEAN velocity\n"
     stream = "\t velocity gradient      : the stream average of each stream's own gradient (--per-tet-gradient)\n"
-    logs = {"current": ("RUNNING: /x/PS-DTFE in out --grid 64 --periodic --field density_a vweb_a --lambda-th 0.2 "
+    logs = {"current": ("RUNNING: /x/PS-DTFE in out --grid 64 --periodic --field density_a divergence_a "
                         "--exact --face-gradient\n" + moments + face),
-            "headers": moments + stream + "... the T-web from the tidal tensor of the density (lambda_th = 0.25) ...\n",
+            "headers": moments + stream,
             "production": ("RUNNING: ./PS-DTFE in out --grid 512 --padding 50 --periodic --ps-merge index-order "
                            "--input-format 105 --mpc-unit 1000 --field density_a velocity_a divergence_a shear_a "
-                           "--lambda-th 0.3 --exact --ps-vertex-mass --ps-volume-weighted --ps-caustics\n")}
+                           "--exact --ps-vertex-mass --ps-volume-weighted --ps-caustics\n")}
     root = Path(tempfile.mkdtemp(prefix="dtfe_runlog_"))
     try:
         got = {}
@@ -537,9 +537,9 @@ def t_runlog_readers():
             log = root / f"{key.replace(' ', '_')}.runlog"
             if text is not None:
                 log.write_text(text)
-            got[key] = (run_lambda_th(log), run_velocity_weighting("ps", log)[0], run_face_gradient(log))
-        want = {"current": (0.2, "volume", True), "headers": (0.25, "volume", False),
-                "production": (0.3, "volume", False), "no log": (DEFAULT_LAMBDA_TH, "volume", False)}
+            got[key] = (run_velocity_weighting("ps", log)[0], run_face_gradient(log))
+        want = {"current": ("volume", True), "headers": ("volume", False),
+                "production": ("volume", False), "no log": ("volume", False)}
         assert got == want, got
         assert run_velocity_weighting("ps", root / "production.runlog")[1].endswith(": --ps-volume-weighted")
     finally:
@@ -549,7 +549,8 @@ def t_runlog_readers():
 def t_face_gradient_unaveraged():
     """FieldSet.face_gradient of the unaveraged ('_u') grids, which no file marks (the binary writes
     '.a_velDivStreams' for the '_a' pass only): the run log's last 'velocity gradient' header line decides
-    (io.run_face_gradient), one route for both passes; the '_a' grids keep their own marker whatever the log says."""
+    (io.run_face_gradient), one route for both passes; the '_a' grids too when neither of their markers
+    ('.a_velDivStreams', '.a_massFluxDiv') is there (a run without the stream-average twins, PS_STREAM_TWINS=none)."""
     import shutil
     import tempfile
 
@@ -580,9 +581,9 @@ def t_face_gradient_unaveraged():
                           ("two headers, the face last", stream + "RUNNING: again\n" + face)):
             log.write_text(text)
             got[key] = routes()
-        want = {"no log": (False, False), "face": (True, False), "stream": (False, False),
+        want = {"no log": (False, False), "face": (True, True), "stream": (False, False),
                 "older binary": (False, False), "a pass fell back": (False, False),
-                "two headers, the face last": (True, False)}
+                "two headers, the face last": (True, True)}
         assert got == want, got
         assert not run_face_gradient(d / "ps_output.missing") and run_face_gradient(log)
         # a face run's '_u' grids: the mean field is the stored grid; the unaveraged pass wrote no stream average
@@ -733,7 +734,8 @@ def t_outofcore_loading():
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
-        shutil.rmtree(d)
+        # (Windows: the memory maps still open here hold their files; the temporary folder is left behind)
+        shutil.rmtree(d, ignore_errors=sys.platform == "win32")
 
 
 def t_estimator_command():
@@ -1379,14 +1381,14 @@ def t_void_cache_frame():
 
 
 def t_export_driver():
-    """analyze.py export with pipeline.products stubbed over synthetic snapshot folders (its numbers: 'lamina export',
+    """analyze.py export over synthetic snapshot folders (a data root of its own, simulation SYN) (its numbers: 'lamina export',
     tests/py_lamina_export_test.py): an id given as '0' is config's '000', each exit clause alone, the summary line,
     --format, a void-less catalogue, the default folder."""
-    import io as _io, shutil, sys as _sys, tempfile, types
+    import io as _io, shutil, sys as _sys, tempfile
     from contextlib import redirect_stdout
     import h5py
     from dtfelib import config
-    from dtfelib import pipeline, catalog
+    from dtfelib import catalog, cli
     from dtfelib import lamina as _lam
     try:
         _lam.binary()
@@ -1416,27 +1418,15 @@ def t_export_driver():
     snapdir(k0, rho)
     snapdir(k1, rho.ravel()[:-5])                                    # k1: a density file of no square or cube: refused
     snapdir(k3, np.ones((n, n, n)))                                  # k3: a flat field, no minimum kept: 0 voids
-    released = []
-
-    class _Stub:
-        sim, prefix, coarsen = "SYN", None, 1
-        def __init__(self, snap, z, missing=False):
-            self.snapshot, self.redshift, self._missing, self.data_root = snap, z, missing, data
-            self.fs = types.SimpleNamespace(method="ps")
-        @property
-        def data_dir(self):
-            if self._missing:
-                raise FileNotFoundError(f"snapshot directory not found: snapdir_{self.snapshot}")
-            return data / "SYN" / f"snapdir_{self.snapshot}"
-        def release(self):
-            released.append(self.snapshot)
 
     def stem(k):
         return f"voids_SYN_ps_{k}_z{config.get_redshift(k):.2f}"
 
-    old_products, old_cache, old_figs, old_argv = pipeline.products, config.CACHE_DIR, config.LOCAL_FIGURES_ROOT, list(_sys.argv)
+    old_sim, old_cache, old_figs, old_argv = config.SIMULATION, config.CACHE_DIR, config.LOCAL_FIGURES_ROOT, list(_sys.argv)
+    old_root = cli._data_root_override
     old_lcache = os.environ.get("LAMINA_CACHE_DIR")
-    pipeline.products = lambda snapshot, redshift=None, **kw: _Stub(snapshot, redshift, missing=(snapshot == k2))
+    config.SIMULATION = "SYN"                                        # k2 has no snapshot folder: data missing
+    cli.use_data_root(data)
     config.CACHE_DIR = root / "cache"
     config.LOCAL_FIGURES_ROOT = str(root / "figures")
     os.environ["LAMINA_CACHE_DIR"] = str(root / "lcache")
@@ -1465,8 +1455,7 @@ def t_export_driver():
         assert nv >= 2 and int(ph["n_voids"]) == nv and str(ph["snapshot"]) == k0 and str(ph["sim"]) == "SYN", (nv, ph)
         said_k0 = f"snapshot {k0} (z={config.get_redshift(k0):.2f}): {nv} voids -> {both[0]}, {both[1]}"   # the summary line
         assert said_k0 in text and "Unknown snapshot ids: 999" in text and f"Failed snapshots: {k1}, {k2}" in text, text[-800:]
-        assert f"snapshot {k1}: FAILED: lamina export:" in text and "data missing or unreadable" in text, text[-800:]
-        assert {k0, k1} <= set(released), released                   # every product that loaded data is released
+        assert f"snapshot {k1}: FAILED: lamina export:" in text and f"snapshot {k2}: data missing" in text, text[-800:]
         # the catalogue lamina builds next to the grids (and reuses), under its default rules; the table names it
         assert Path(ph["catalogue_file"]).parent == data / "SYN" / f"snapdir_{k0}" and str(ph["rules"]) == "default", ph
         # each exit clause on its own (the good snapshot written every time): unknown id, lamina's refusal, missing
@@ -1494,7 +1483,8 @@ def t_export_driver():
         code, text, files = run([k0], None, look=Path(config.LOCAL_FIGURES_ROOT) / "void_catalog" / config.SIMULATION)
         assert code == 0 and files == both, (code, files, text[-400:])
     finally:
-        pipeline.products, config.CACHE_DIR, config.LOCAL_FIGURES_ROOT = old_products, old_cache, old_figs
+        config.SIMULATION, config.CACHE_DIR, config.LOCAL_FIGURES_ROOT = old_sim, old_cache, old_figs
+        cli._data_root_override = old_root
         _sys.argv = old_argv
         if old_lcache is None:
             os.environ.pop("LAMINA_CACHE_DIR", None)
@@ -1896,7 +1886,9 @@ def t_void_scripts():
             assert rr.size, tag
             want = catalog.void_abundance(rr, box, st["abundance_radii_mpc"])[:2] + catalog.void_dn_dlnr(rr, box, st["abundance_edges_mpc"])[:2]
             for part, w in zip(parts, want):
-                assert np.array_equal(st[f"abundance_99{tag}_{part}"], w), (tag, part, st[f"abundance_99{tag}_{part}"][:4], w[:4])
+                # same_floats: equal, or within a few ULP on Windows (lamina's C runtime log vs numpy's)
+                got = st[f"abundance_99{tag}_{part}"]
+                assert same_floats(got, w), (tag, part, got.dtype, np.asarray(w).dtype, got[np.flatnonzero(got != w)[:4]], np.asarray(w)[np.flatnonzero(got != w)[:4]])
         # the names: the run above read PS-DTFE's default grids, so its four files are untagged and its npz
         # says which grids per snapshot; --keep-overlaps and another estimator write their own four, the untagged untouched
         assert list(st["method"]) == ["ps", "ps"] and list(st["prefix"]) == ["ps_output.", "ps_output."], (st["method"], st["prefix"])
@@ -1937,7 +1929,7 @@ def t_void_crossbox_outlines():
     from dtfelib import groupcat as gc
     n, box = 64, 64.0
     here = Path(__file__).resolve().parent.parent / "python"
-    dirs = [str(here / "plot"), str(here / "tools")]
+    dirs = [str(here / "plot"), str(Path(__file__).resolve().parent / "oracle" / "tools")]
     _sys.path[:0] = dirs
     try:
         import plot_void_crossbox as xb
@@ -2574,7 +2566,7 @@ def t_caustic_crossed_waves():
 def t_caustic_skeleton_script():
     """plot_caustic_skeleton.py: summary_text prints '--' and why for the cusp / swallowtail rows of a grid without
     bit 7/8 (only those rows), percentages when it has them, mass apart from volume."""
-    import io as _io, json, shutil, sys as _sys, tempfile, types, warnings
+    import io as _io, json, shutil, sys as _sys, tempfile
     from contextlib import redirect_stdout
     import matplotlib
     from dtfelib import config
@@ -2589,7 +2581,7 @@ def t_caustic_skeleton_script():
         if plot_dir not in _sys.path:
             _sys.path.insert(0, plot_dir)
         import plot_caustic_skeleton as pcs                 # BEFORE config is patched: OUTPUT_DIR is set at import
-        saved = (pcs.OUTPUT_DIR, pcs.pipeline, pcs.style, pcs.lamina)
+        saved = (pcs.OUTPUT_DIR, pcs.style)
         config.LOCAL_FIGURES_ROOT, config.CACHE_DIR = str(root / "local"), root / "cache"
         pcs.OUTPUT_DIR = root / "default_out"               # never the repo's figures/ (a run without --out lands here)
         with matplotlib.rc_context():                       # main() calls style.apply(): rcParams back afterwards
@@ -2615,34 +2607,6 @@ def t_caustic_skeleton_script():
             rows2 = {ln.split()[0]: ln.split()[1:] for ln in txt2.splitlines() if ln.strip()}
             assert rows2["cusp"] == ["0.195%", "0.174%"] and rows2["swallowtail"] == ["0.000%", "0.000%"] and "no bit 7/8" not in txt2, txt2
             assert rows2["umbilic"] == ["0.195%", "0.347%"], txt2
-            # void_block: well_resolved picks the rows; no resolved void, every void beyond the cut-out -> None medians,
-            # strict JSON, no RuntimeWarning; a normal set -> the medians of the finite values
-            cell_c = 12.5
-            cat = {"well_resolved": np.array([True, False, True]), "coords": np.array([[4, 4, 4], [6, 6, 6], [2, 4, 4]]),
-                   "semi_axes": np.full((3, 3), 2.0 * cell_c, np.float32)}                # R_eff = 2 cells
-            far = {"well_resolved": np.array([True, True]), "coords": np.array([[6, 1, 1], [6, 5, 6]]),
-                   "semi_axes": np.full((2, 3), 2.0 * cell_c, np.float32)}                # 4 cells from the wall
-            none_ = dict(cat, well_resolved=np.zeros(3, bool))
-            with warnings.catch_warnings():
-                warnings.simplefilter("error")
-                v, s = pcs.void_block(cc, cat, cell_c, n, 3)
-                assert list(v["index"]) == [0, 2] and len(v["fold"]) == 2 and list(v["dist_cells"]) == [2.0, 0.0], v
-                assert s["n"] == 2 and s["beyond_cutout"] == 0 and s["fold_shell_median"] == float(np.median(v["fold"])) > 0, s
-                assert abs(s["dist_reff_median"] - 0.5) < 1e-6, s                     # 2 and 0 cells over R_eff = 2 (float32 axes)
-                assert np.allclose(v["dist_reff"], [1.0, 0.0], rtol=0, atol=1e-6) and np.allclose(v["r_eff_cells"], 2.0, rtol=0, atol=1e-6), v
-                # the void sits on its CELL CENTRE (4.5, not 4): the wall's cell x in [2, 3) is the band dx in [-2.5, -1.5] of
-                # shells r = 2 .. 2.6, Archimedes' hat-box (min(2.5, r) - 1.5) / 2r -> 0.166 (from the corner: 0.215); on the
-                # wall, dx in [-0.5, 0.5] -> 1 / 2r, 0.219
-                for row, band in ((0, (1.5, 2.5)), (1, (-0.5, 0.5))):
-                    hat = np.mean([(min(band[1], 2 * x) - max(band[0], -2 * x)) / (4 * x) for x in (1.0, 1.1, 1.2, 1.3)])
-                    assert abs(v["fold"][row] - hat) < 0.02 and v["sheet"][row] == v["fold"][row], (row, v["fold"], hat)
-                v, s = pcs.void_block(cc, none_, cell_c, n, 3)
-                assert s == {"n": 0, "fold_shell_median": None, "dist_reff_median": None, "beyond_cutout": 0} and len(v["index"]) == 0, s
-                json.dumps(s, allow_nan=False)
-                v, s = pcs.void_block(cc, far, cell_c, n, 2)                            # x 4..8: the wall at 2 is outside
-                assert s == {"n": 2, "fold_shell_median": 0.0, "dist_reff_median": None, "beyond_cutout": 2} and v["bounded"].all(), s
-                json.dumps(s, allow_nan=False)
-                assert pcs._median_or_none([np.nan, 1.0, 3.0, np.inf]) == 2.0 and pcs._median_or_none([]) is None
             # main(), in process: a snapshot with the grid (z = 0.5), one with no caustic_class (99), none at all (97)
             data = root / "data"
             d50 = _synthetic_snapdir(data, "SYN", 50, 0.5, n=n, grids=("den",))
@@ -2689,32 +2653,19 @@ def t_caustic_skeleton_script():
             code, text, names = run(["--snaps", "50", "99", "97"])
             assert code == 1 and names == base and "failed: [99, 97]" in text, (code, names, text[-600:])
             assert "no caustic_class grid" in text, text[-600:]
-            # --per-void asked for and refused (the header's 100 Mpc / 8 cell is not config.CELL_SIZE: the frame guard)
-            assert abs(100.0 / n - config.CELL_SIZE) > 1e-3 * config.CELL_SIZE, config.CELL_SIZE
-            code, text, names = run(["--snaps", "50", "--per-void", "--radius", "r_eff", "--keep-overlaps"])
-            assert code == 1 and names == files("_reff_overlaps") and "failed: [50]" in text and "voids: FAILED" in text, (code, names, text[-600:])
-            j = strict(root / "out" / "caustic_skeleton_z0.50_reff_overlaps.json")
-            assert "cell" in j.get("voids_error", "") and "voids" not in j, j.get("voids_error")
-            assert not list((root / "cache").rglob("*.npz"))                     # no catalogue written (into the temp cache)
-
-            # --per-void delivered: a catalogue in config's frame (a stub of pipeline.products for this script only)
-            class _FS:
-                grid_n = n
-                meta = types.SimpleNamespace(box_mpc=config.CELL_SIZE * n, redshift=0.5)
-
-            class _Prod:
-                sim, fs = "SYN", _FS()
-                def voids(self):                # + the frame, depths and an R_v (row 0) a built catalogue carries: the r_v runs
-                    return dict(far, semi_axes=np.full((2, 3), 2.0 * config.CELL_SIZE, np.float32),
-                                well_resolved=np.array([True, False]), cell_mpc=config.CELL_SIZE, r_v_cells=np.array([2.0, np.nan]),
-                                delta_values=np.array([-0.6, -0.4], np.float32))
-                def release(self):
-                    pass
-            real = saved[1]
-            pcs.pipeline = types.SimpleNamespace(products=lambda *a, **kw: _Prod(), add_smoothing_mpc_arg=real.add_smoothing_mpc_arg,
-                                                 apply_smoothing_args=real.apply_smoothing_args,
-                                                 smoothing_length_mpc=real.smoothing_length_mpc, smoothing_tag=real.smoothing_tag)
-            pcs.lamina = types.SimpleNamespace(voids_of=lambda prod, **kw: prod.voids())   # the stub's catalogue, as lamina's
+            # --per-void: lamina builds the catalogue of the (flat) density: no void, every median undefined (None, strict
+            # JSON), the null skipped; the set's own tag and _voids.npz. The numbers: tests/py_lamina_skeleton_test.py
+            code, text, names = run(["--snaps", "50", "--per-void", "--radius", "r_eff", "--keep-overlaps", "--cutout", "2"])
+            tag = "_reff_overlaps_cut2"
+            assert code == 0 and names == sorted(files(tag) + [f"caustic_skeleton_z0.50{tag}_voids.npz"]), (code, names, text[-600:])
+            j = strict(root / "out" / f"caustic_skeleton_z0.50{tag}.json")
+            v = j["voids"]
+            assert (v["n"], v["fold_shell_median"], v["dist_reff_median"], v["radius"], v["shells"], v["distinct"]) == \
+                (0, None, None, "r_eff", [1.0, 1.1, 1.2, 1.3], False) and "null" not in j and "voids_error" not in j, j
+            with np.load(root / "out" / f"caustic_skeleton_z0.50{tag}_voids.npz") as zv:
+                assert sorted(zv.files) == ["bounded", "dist_cells", "dist_reff", "fold", "index", "r_eff_cells", "radius", "sheet",
+                                            "shells"] and len(zv["index"]) == 0, zv.files
+            assert not (root / "default_out").exists()
 
             class _TitleSpy:                    # dtfelib.figures as the script sees it, every set_title text recorded
                 def __init__(self, real_style):
@@ -2724,27 +2675,12 @@ def t_caustic_skeleton_script():
                 def set_title(self, ax, text, *a, **k):
                     self.titles.append(text)
                     return self.real.set_title(ax, text, *a, **k)
-            pcs.style = spy = _TitleSpy(saved[2])
-            with warnings.catch_warnings():             # undefined medians: None, not an all-NaN / empty (nan)median;
-                # only numpy's two messages: matplotlib's own autoscaling on the all-NaN column is not under test
-                warnings.filterwarnings("error", category=RuntimeWarning, message=r"(All-NaN slice|Mean of empty slice)")
-                code, text, names = run(["--snaps", "50", "--per-void", "--cutout", "2", "--radius", "r_eff", "--keep-overlaps"])
-            tag = "_reff_overlaps_cut2"
-            assert code == 0 and names == sorted(files(tag) + [f"caustic_skeleton_z0.50{tag}_voids.npz"]), (code, names, text[-600:])
-            j = strict(root / "out" / f"caustic_skeleton_z0.50{tag}.json")
-            assert j["voids"] == {"n": 1, "fold_shell_median": 0.0, "dist_reff_median": None, "beyond_cutout": 1, "radius": "r_eff",
-                                  "shells": [1.0, 1.1, 1.2, 1.3], "distinct": False, "sigma_mpc": real.smoothing_length_mpc(),
-                                  "footprint_cells": config.FOOTPRINT_SIZE} and "voids_error" not in j, j
-            with np.load(root / "out" / f"caustic_skeleton_z0.50{tag}_voids.npz") as zv:
-                assert sorted(zv.files) == ["bounded", "dist_cells", "dist_reff", "fold", "index", "r_eff_cells", "radius", "sheet",
-                                            "shells"], zv.files
-                assert list(zv["index"]) == [0] and bool(zv["bounded"][0]) and np.isnan(zv["dist_cells"][0]) and np.isnan(zv["dist_reff"][0])
-            assert not (root / "default_out").exists()
+            pcs.style = spy = _TitleSpy(saved[1])
             # the names. The default --per-void set is untagged; a plain run into the same folder rewrites the three
             # files and removes that set's _voids.npz (an earlier run's, not this one's); other shells are '_shells...'
             code, text, names = run(["--snaps", "50", "--per-void"])
             assert code == 0 and names == sorted(base + ["caustic_skeleton_z0.50_voids.npz"]), (code, names, text[-600:])
-            assert strict(root / "out" / "caustic_skeleton_z0.50.json")["voids"]["n"] == 1         # row 0 has an R_v of 2 cells
+            assert strict(root / "out" / "caustic_skeleton_z0.50.json")["voids"]["n"] == 0
             code, text, names = run(["--snaps", "50"], fresh=False)
             assert code == 0 and names == base, (code, names, text[-400:])
             code, text, names = run(["--snaps", "50", "--per-void", "--shells", "0.8,1.0,1.2"])
@@ -2759,18 +2695,17 @@ def t_caustic_skeleton_script():
                 assert code == 0 and len(said) == 1 and ("distinct" in said[0]) == distinct, (args, said, text[-300:])
     finally:
         if saved is not None:
-            pcs.OUTPUT_DIR, pcs.pipeline, pcs.style, pcs.lamina = saved
+            pcs.OUTPUT_DIR, pcs.style = saved
         config.LOCAL_FIGURES_ROOT, config.CACHE_DIR = old_cfg
         _sys.argv = old_argv
         _sys.path[:] = old_path
         shutil.rmtree(root, ignore_errors=True)
 
 
-def _synthetic_snapdir(root, sim, snap, z, n=8, grids=("tweb", "velVweb", "streams", "hidden_streams", "den"), prefix="ps_output",
+def _synthetic_snapdir(root, sim, snap, z, n=8, grids=("streams", "hidden_streams", "den"), prefix="ps_output",
                        extra=()):
     """A flat-layout snapshot folder with a minimal combined_NNN.hdf5 header (box 100 Mpc, redshift z) and constant-
-    ish n^3 float32 grids: the T-web by plane (0..3), the V-web the reverse, streams 1 except a multi-stream plane,
-    no hidden bits."""
+    ish n^3 float32 grids: streams 1 except a multi-stream plane, no hidden bits."""
     import h5py
     d = Path(root) / sim / f"snapdir_{snap:03d}"
     d.mkdir(parents=True, exist_ok=True)
@@ -2779,141 +2714,17 @@ def _synthetic_snapdir(root, sim, snap, z, n=8, grids=("tweb", "velVweb", "strea
         h["BoxSize"], h["Redshift"], h["HubbleParam"], h["HFreeUnits"] = 100000.0, float(z), 0.6774, 1
         h["NumPart_ThisFile"], h["MassTable"] = np.array([0, n ** 3, 0, 0, 0, 0]), np.array([0, 1.0, 0, 0, 0, 0])
     idx = np.indices((n, n, n))[0]
-    data = {"tweb": (idx * 4 // n).astype(np.float32), "velVweb": (3 - idx * 4 // n).astype(np.float32),
-            "streams": np.where(idx == n - 1, 3.0, 1.0).astype(np.float32), "hidden_streams": np.zeros((n, n, n), np.float32),
+    data = {"streams": np.where(idx == n - 1, 3.0, 1.0).astype(np.float32), "hidden_streams": np.zeros((n, n, n), np.float32),
             "den": np.ones((n, n, n), np.float32)}
     for g in grids:
         data[g].tofile(str(d / f"{prefix}.a_{g}"))
     rng = np.random.default_rng(11)
     for suffix, ncomp in extra:
         arr = rng.uniform(0.1, 2.0, size=(n, n, n, ncomp) if ncomp > 1 else (n, n, n)).astype(np.float32)
-        if suffix in ("velDiv", "twebEig", "velVwebEig"):
+        if suffix == "velDiv":
             arr -= 1.0                                      # signed fields
         arr.tofile(str(d / f"{prefix}.a_{suffix}"))
     return d
-
-
-def t_webstreams_script():
-    """plot_web_streams.py end to end (in-process, its outputs pointed at temp dirs): two redshifts give two sets of
-    files (z0.50 and z0.00); the tables sum to 1; a truncated V-web grid at one snapshot keeps that snapshot. The sums
-    are 'lamina webstreams''s (the numbers: tests/py_lamina_webstreams_test.py)."""
-    import io as _io, shutil, sys as _sys, tempfile
-    from dtfelib import lamina as _lam
-    try:
-        _lam.binary()
-    except FileNotFoundError as e:
-        raise Skip(str(e))
-    from contextlib import redirect_stdout
-    import json
-    import matplotlib as mpl
-    from dtfelib import config
-    root = Path(tempfile.mkdtemp(prefix="dtfe_wsrun_"))
-    old_figs, old_argv = config.LOCAL_FIGURES_ROOT, list(_sys.argv)
-    plot_dir = str(Path(__file__).resolve().parent.parent / "python" / "plot")
-    _sys.path.insert(0, plot_dir)
-    pws = old_pws = None
-    try:
-        with mpl.rc_context():                      # main() applies the house style: it must not outlive the test
-            import plot_web_streams as pws          # BEFORE config is patched: the import-time paths restored below are the real ones
-            old_pws = pws.OUTPUT_DIR
-            config.LOCAL_FIGURES_ROOT = str(root / "figures")
-            pws.OUTPUT_DIR = root / "figures" / "web_streams"   # a run that ignored --out lands here, not in the repo
-            data = root / "data"
-            _synthetic_snapdir(data, "SYN", 50, 0.5)
-            _synthetic_snapdir(data, "SYN", 99, 0.0)
-            _synthetic_snapdir(data, "SYN", 98, 0.01)
-            (data / "SYN" / "snapdir_098" / "ps_output.a_velVweb").write_bytes(b"\0" * 100)   # truncated
-            _synthetic_snapdir(data, "SYN", 97, 0.25)
-            (data / "SYN" / "snapdir_097" / "combined_097.hdf5").write_bytes(b"not an hdf5 file" * 16)   # grids fine, header unreadable
-
-            def run(args):
-                out = root / "out"
-                buf = _io.StringIO()
-                _sys.argv = ["plot_web_streams.py", "--sim", "SYN", "--data-root", str(data), "--out", str(out),
-                             "--ps-gradient", "stored"] + args
-                with redirect_stdout(buf):
-                    try:
-                        pws.main()
-                        code = 0
-                    except SystemExit as e:
-                        code = int(e.code or 0)
-                    except Exception as e:                  # an escaped error is the script's crash: say which
-                        code = f"{type(e).__name__}: {e}"
-                return code, buf.getvalue(), out
-            code, text, out = run(["--snaps", "50", "99"])
-            names = sorted(q.name for q in out.iterdir())
-            assert code == 0, text[-600:]
-            for z in ("0.00", "0.50"):
-                for w in ("tweb", "vweb_stored"):
-                    assert f"web_streams_{w}_z{z}.json" in names and f"web_streams_{w}_z{z}.png" in names and f"web_streams_{w}_z{z}.txt" in names, names
-            assert json.loads((out / "web_streams_vweb_stored_z0.50.json").read_text())["vweb_source"] == "stored"
-            # the series over 2 of the 4 snapdirs on disk is named by them: it does not replace the full series
-            assert "single_stream_vs_z_tweb_snaps50-99.png" in names and "single_stream_vs_z_vweb_stored_snaps50-99.png" in names \
-                and "4 table(s) written" in text and not any(q.startswith("single_stream_vs_z_tweb.") for q in names), (names, text[-300:])
-            t = json.loads((out / "web_streams_tweb_z0.50.json").read_text())
-            assert abs(sum(e["volume_fraction"] for e in t["classes"].values()) - 1.0) < 1e-12 and t["redshift"] == 0.5 and t["web"] == "T-web"
-            assert abs(t["classes"]["node"]["stream_bins"]["1 < s <= 3"]["volume"] - 0.5) < 1e-12      # the multi-stream plane is half of class 3
-            assert not (Path(pws.OUTPUT_DIR) / "SYN").exists(), \
-                ("--out wrote into the default folder", sorted(str(q.relative_to(root)) for q in root.rglob("*.png") if out not in q.parents))
-            shutil.rmtree(out)
-            code, text, out = run(["--snaps", "99", "98"])
-            names = sorted(q.name for q in out.iterdir())
-            assert code == 1 and "web_streams_tweb_z0.01.json" in names and "web_streams_vweb_stored_z0.01.json" not in names, (code, names)
-            assert "V-web failed: " in text and "for 098" in text and "3 table(s) written" in text, text[-400:]
-            shutil.rmtree(out)
-            # the garbage header BETWEEN two good snapshots: 97 failed, 99 and 50 written, the series still drawn
-            code, text, out = run(["--snaps", "99", "97", "50"])
-            names = sorted(q.name for q in out.iterdir()) if out.is_dir() else []
-            assert code == 1, (code, text[-600:])
-            for z in ("0.00", "0.50"):
-                for w in ("tweb", "vweb_stored"):
-                    assert f"web_streams_{w}_z{z}.json" in names, (w, z, names)
-            assert not any("z0.25" in q for q in names), names                  # nothing for the unreadable one
-            # named by the snapshots ASKED for, sorted (the failed 97 too)
-            assert "single_stream_vs_z_tweb_snaps50-97-99.png" in names and "single_stream_vs_z_vweb_stored_snaps50-97-99.png" in names, names
-            assert "4 table(s) written" in text and "no table for snapshot(s) [97]" in text, text[-400:]
-            l097 = [l for l in text.splitlines() if l.startswith("  snapshot 097: ")]
-            assert len(l097) == 1 and "signature" in l097[0], text[-600:]           # h5py's own reason, on 097's line
-            shutil.rmtree(out)
-            # the whole ladder on disk asked for (97 and 98's V-web failing): the untagged series
-            code, text, out = run(["--snaps", "99", "98", "97", "50"])
-            names = sorted(q.name for q in out.iterdir())
-            assert code == 1 and "single_stream_vs_z_tweb.png" in names and "single_stream_vs_z_vweb_stored.png" in names \
-                and not any("_snaps" in q for q in names), (code, names)
-            # another grid set at 99 (--prefix ps_caustic): its own names; the default set's z = 0 tables untouched
-            _synthetic_snapdir(data, "SYN", 99, 0.0, prefix="ps_caustic")
-            kept = {q.name: q.stat().st_mtime_ns for q in out.glob("web_streams_tweb_z0.00.*")}
-            assert len(kept) == 3, kept
-            code, text, out = run(["--snaps", "99", "--prefix", "ps_caustic", "--web", "tweb"])
-            names = sorted(q.name for q in out.iterdir())
-            assert code == 0 and all(f"web_streams_tweb_ps_caustic_z0.00.{e}" in names for e in ("json", "png", "txt")), (code, names, text[-300:])
-            assert {q.name: q.stat().st_mtime_ns for q in out.glob("web_streams_tweb_z0.00.*")} == kept
-            assert json.loads((out / "web_streams_tweb_ps_caustic_z0.00.json").read_text())["prefix"] == "ps_caustic."
-            # the raw (unaveraged) grids: '_raw'
-            d99 = data / "SYN" / "snapdir_099"
-            for g in ("tweb", "streams", "hidden_streams", "den"):
-                shutil.copy(d99 / f"ps_output.a_{g}", d99 / f"ps_output.{g}")
-            code, text, out = run(["--snaps", "99", "--raw", "--web", "tweb"])
-            names = sorted(q.name for q in out.iterdir())
-            assert code == 0 and all(f"web_streams_tweb_raw_z0.00.{e}" in names for e in ("json", "png", "txt")), (code, names, text[-300:])
-            assert {q.name: q.stat().st_mtime_ns for q in out.glob("web_streams_tweb_z0.00.*")} == kept
-            shutil.rmtree(out)
-            code, text, out = run(["--snaps", "99", "--web", "vweb"])
-            assert code == 0 and sorted(q.name for q in out.iterdir()) == ["web_streams_vweb_stored_z0.00.json", "web_streams_vweb_stored_z0.00.png", "web_streams_vweb_stored_z0.00.txt"]
-            (data / "SYN" / "snapdir_099" / "ps_output.a_velVweb").unlink()
-            shutil.rmtree(out)
-            code, text, out = run(["--snaps", "99", "--web", "vweb"])
-            assert code == 1 and "no table for snapshot(s) [99]" in text, (code, text[-300:])
-            code, text, out = run(["--snaps", "99"])                                   # under 'both' a missing web is a skip
-            assert code == 0 and "V-web no grid for 099" in text, (code, text[-300:])
-    finally:
-        if old_pws is not None:
-            pws.OUTPUT_DIR = old_pws
-        config.LOCAL_FIGURES_ROOT = old_figs
-        _sys.argv = old_argv
-        if plot_dir in _sys.path:
-            _sys.path.remove(plot_dir)
-        shutil.rmtree(root, ignore_errors=True)
 
 
 def t_compute_missing_data():
@@ -2922,17 +2733,18 @@ def t_compute_missing_data():
     import io as _io, shutil, tempfile
     from contextlib import redirect_stdout
     from dtfelib import config
-    from dtfelib import pipeline
+    from dtfelib import cli
+    from dtfelib.cli import use_data_root
     import analyze
     root = Path(tempfile.mkdtemp(prefix="dtfe_compute_"))
-    old_cache, old_sim_dir = config.CACHE_DIR, pipeline.sim_dir
+    old_cache, old_root = config.CACHE_DIR, cli._data_root_override
     config.CACHE_DIR = root / "cache"
-    pipeline.sim_dir = lambda sim, data_root=None: root / "data" / sim
+    use_data_root(root / "data")
     try:
         d = root / "data" / config.SIMULATION / "snapdir_099"
         d.mkdir(parents=True)
-        np.ones(8, np.float32).tofile(str(d / "output.a_den"))
-        (d / "combined_099.hdf5").write_bytes(b"garbage" * 20)                 # unreadable: h5py raises OSError
+        np.ones(8 ** 3, np.float32).tofile(str(d / "output.a_den"))
+        (d / "combined_099.hdf5").write_bytes(b"garbage" * 20)                 # unreadable: lamina says why
         buf = _io.StringIO()
         with redirect_stdout(buf):
             try:
@@ -2948,22 +2760,22 @@ def t_compute_missing_data():
             heads = [i for i, l in enumerate(lines) if l.startswith(f"snapshot {snap} ")]
             assert len(heads) == 1 and heads[0] + 1 < len(lines), (snap, text[-800:])
             return lines[heads[0] + 1]
-        l050, l099 = own_line("050"), own_line("099")
-        prefix = "    data missing or unreadable, skipped:"
-        assert l050.startswith(prefix) and l099.startswith(prefix), (l050, l099)
-        assert "snapshot directory not found" in l050, l050                  # no snapdir at all
-        assert "signature" in l099 and "no combined_" not in l099 and "FAILED" not in l099, l099   # h5py opened the garbage
+        l050 = own_line("050")
+        assert l050.startswith("    data missing, skipped:") and "snapshot directory not found" in l050, l050
+        fail99 = [l for l in lines if l.startswith("    FAILED:")]
+        assert len(fail99) == 1 and "not a readable HDF5 file" in fail99[0], text[-800:]   # lamina opened the garbage header
         assert "Failed snapshots: 050, 099" in text and "Nothing computed" in text, text[-400:]
         assert not list((root / "cache").rglob("global_limits_*.json"))
     finally:
-        config.CACHE_DIR, pipeline.sim_dir = old_cache, old_sim_dir
+        config.CACHE_DIR = old_cache
+        cli._data_root_override = old_root
         shutil.rmtree(root, ignore_errors=True)
 
 
 def t_slice_maps():
     """Figures' slice-map helpers -- the fixed density range wins, a symmetric norm, the stream rule, an empty log
-    slice skipped, no title under the house style, a footnote and ticks, a row of panels -- and the three map
-    scripts run in process on a synthetic snapshot, writing their 53 files."""
+    slice skipped, no title under the house style, a footnote and ticks, a row of panels -- and the two map
+    scripts run in process on a synthetic snapshot, writing their 30 files."""
     import io as _io, shutil, sys as _sys, tempfile
     from contextlib import redirect_stdout
     import matplotlib as mpl
@@ -2979,10 +2791,9 @@ def t_slice_maps():
     patched = []                                                            # (module, attribute, old value)
     try:
         with mpl.rc_context():                  # the scripts' style.apply() (at import, in main) must not outlive the test
-            import plot_DTFE, plot_PS_DTFE, plot_cosmic_web                 # BEFORE config is patched: finally restores their REAL paths
+            import plot_DTFE, plot_PS_DTFE                                  # BEFORE config is patched: finally restores their REAL paths
             out = root / "out"
-            for mod, attr, val in ((plot_DTFE, "OUTPUT_DIR", out / "dtfe"), (plot_PS_DTFE, "FIGURE_ROOT", out / "ps"),
-                                   (plot_cosmic_web, "OUTPUT_DIR", out / "web")):
+            for mod, attr, val in ((plot_DTFE, "OUTPUT_DIR", out / "dtfe"), (plot_PS_DTFE, "FIGURE_ROOT", out / "ps")):
                 patched.append((mod, attr, getattr(mod, attr)))
                 setattr(mod, attr, val)
             config.LOCAL_FIGURES_ROOT, config.CACHE_DIR = str(root / "figures"), root / "cache"
@@ -3010,16 +2821,17 @@ def t_slice_maps():
             config.SHOW_TITLES = True
             fig, ax = plt.subplots(); style.set_title(ax, "t"); assert ax.get_title() == "t"; plt.close(fig)
             config.SHOW_TITLES = False
-            cmap, norm = style.web_cmap_norm()
+            cmap = mcolors.ListedColormap(['#1a1a2e', '#e0c97f', '#d4563e', '#f5f5dc'])        # a categorical map
+            norm = mcolors.BoundaryNorm([-0.5, 0.5, 1.5, 2.5, 3.5], 4)
             rw = style.slice_row([dict(data=np.zeros((8, 8), int), cmap=cmap, norm=norm, interpolation='nearest', cbar_ticks=[0, 1, 2, 3],
-                                       cbar_ticklabels=list(style.WEB_NAMES), title="T"),
+                                       cbar_ticklabels=["a", "b", "c", "d"], title="T"),
                                   dict(data=div, cmap='RdBu_r', norm=style.norm_symmetric(div), title="d")],
                                  100.0, 0, path=root / "row.png", suptitle="row", footnote="under")
             assert rw["path"].is_file() and len(rw["ranges"]) == 2 and rw["ranges"][0] == (-0.5, 3.5)
-            # the three scripts, in process, on a synthetic snapshot: their 53 files
+            # the two scripts, in process, on a synthetic snapshot: their 30 files
             n, z = 8, 0.5
             data = root / "data"
-            extra = (("vel", 3), ("velDiv", 1), ("velShear", 5), ("velDisp", 1), ("velDispTensor", 6), ("twebEig", 3), ("velVwebEig", 3))
+            extra = (("vel", 3), ("velDiv", 1), ("velShear", 5), ("velDisp", 1), ("velDispTensor", 6))
             snapdir = _synthetic_snapdir(data, "SYN", 50, z, n=n, extra=extra)
             _synthetic_snapdir(data, "SYN", 50, z, n=n, prefix="output", grids=("den",), extra=(("vel", 3), ("velDiv", 1), ("velShear", 5)))
             i, j, k = np.indices((n, n, n))
@@ -3042,9 +2854,7 @@ def t_slice_maps():
                 old_save(fig, path)
             style._save = spy
             for mod, argv in ((plot_DTFE, ["--sim", "SYN", "--data-root", str(data), "--snaps", "50"]),
-                              (plot_PS_DTFE, ["--sim", "SYN", "--data-root", str(data), "--snap", "50"]),
-                              (plot_cosmic_web, ["--sim", "SYN", "--data-root", str(data), "--snap", "50",
-                                                 "--ps-gradient", "stored"])):   # the stored PS V-web pinned below
+                              (plot_PS_DTFE, ["--sim", "SYN", "--data-root", str(data), "--snap", "50"])):
                 _sys.argv = [mod.__name__ + ".py"] + argv
                 buf = _io.StringIO()
                 with redirect_stdout(buf):
@@ -3055,31 +2865,24 @@ def t_slice_maps():
                 assert code == 0 and "Error" not in buf.getvalue(), (mod.__name__, code, buf.getvalue()[-500:])
             style._save = old_save
             files = sorted(str(q.relative_to(out)) for q in out.rglob("*") if q.is_file())
-            assert len(files) == 53, (len(files), files)
+            assert len(files) == 30, (len(files), files)
             dtfe_maps = [f for f in files if f.startswith("dtfe/")]
             assert len(dtfe_maps) == 12 and all(f.endswith("_z0.50.png") for f in files)
-            assert sum(f.startswith("ps/fields/SYN/snap050/") for f in files) == 24 and sum(f.startswith("web/") for f in files) == 17
-            assert "web/snapshot_050_z0.50/xy_plane/tweb_vweb_residual_xy_plane_z0.50.png" in files
+            assert sum(f.startswith("ps/fields/SYN/snap050/") for f in files) == 18
             assert "ps/fields/SYN/snap050/xy_plane/ps_comparison_xy_plane_z0.50.png" in files
 
             # ---- what the spy saw: one record per slice_map / slice_row figure
-            def kind(rel):                                                  # 'dtfe:density', 'ps:velDisp', 'web:residual', ...
+            def kind(rel):                                                  # 'dtfe:density', 'ps:velDisp', ...
                 top, name = rel.split("/")[0], Path(rel).name
                 if top == "dtfe":
                     return "dtfe:" + name.split("_")[0]
-                if top == "ps":
-                    return "ps:" + name.split("_")[1]
-                return "web:residual" if name.startswith("tweb_vweb_residual") else "web:" + name.split("_")[1]
-
-            def web_of(rel):                                                # the file's web (the residual row has both)
-                return "V" if Path(rel).name.startswith(("vweb_", "ps_vwebEig")) else "T"
+                return "ps:" + name.split("_")[1]
             sizes = {"dtfe:density": (8, 7), "dtfe:divergence": (8, 7), "dtfe:shear": (8, 7),
                      "ps:density": (8, 7), "ps:streams": (8, 7), "ps:velDisp": (10, 8.5), "ps:velDispTensor": (10, 8.5),
-                     "ps:velMag": (10, 8.5), "ps:twebEig": (21, 6.5), "ps:vwebEig": (21, 6.5), "ps:comparison": (16, 7),
-                     "web:classification": (8, 7), "web:eigenvalues": (20, 6), "web:residual": (22, 6)}
-            n_panels = {"ps:twebEig": 3, "ps:vwebEig": 3, "web:eigenvalues": 3, "web:residual": 3, "ps:comparison": 2}
-            assert len(seen) == 48 and sorted({kind(s["path"]) for s in seen}) == sorted(sizes), (len(seen), sorted({kind(s["path"]) for s in seen}))
-            assert len({s["path"] for s in seen}) == 48 and {s["path"] for s in seen} <= set(files)    # one record per written map
+                     "ps:velMag": (10, 8.5), "ps:comparison": (16, 7)}
+            n_panels = {"ps:comparison": 2}
+            assert len(seen) == 27 and sorted({kind(s["path"]) for s in seen}) == sorted(sizes), (len(seen), sorted({kind(s["path"]) for s in seen}))
+            assert len({s["path"] for s in seen}) == 27 and {s["path"] for s in seen} <= set(files)    # one record per written map
             plane_of = {config.SLICE_PLANES[d]['name']: d for d in config.SLICE_PLANES}
 
             def mid(field, d):                                              # the mid-plane, as imshow wants it (rows vertical)
@@ -3088,7 +2891,6 @@ def t_slice_maps():
             def grid(prefix, suffix, ncomp=1, exp=None):                    # the grid on disk, in FieldSet's units (a^exp: u-units -> km/s)
                 g = np.fromfile(str(snapdir / f"{prefix}.a_{suffix}"), np.float32).reshape((n, n, n) + ((ncomp,) if ncomp > 1 else ()))
                 return g * np.float32((1.0 / (1.0 + z)) ** exp) if exp else g
-            raw = {"T": grid("ps_output", "twebEig", 3), "V": grid("ps_output", "velVwebEig", 3)}
             div_dtfe = grid("output", "velDiv", 1, 0.5)
             sh = grid("output", "velShear", 5, 0.5)                         # xx xy xz yy yz, zz = -(xx + yy): traceless
             sxx, sxy, sxz, syy, syz = (sh[..., c] for c in range(5))
@@ -3099,32 +2901,24 @@ def t_slice_maps():
             txx, txy, txz, tyy, tyz, tzz = (t6[..., c] for c in range(6))
             vdisp_mag = np.sqrt(txx ** 2 + tyy ** 2 + tzz ** 2 + 2 * (txy ** 2 + txz ** 2 + tyz ** 2))
             vmag = np.sqrt((grid("ps_output", "vel", 3, 0.5) ** 2).sum(axis=-1))
-            cls = {"T": np.indices((n, n, n))[0] * 4 // n}
-            cls["V"] = 3 - cls["T"]
             streams = np.where(np.indices((n, n, n))[0] == n - 1, 3.0, 1.0).astype(np.float32)
-            expect = {"dtfe:density": lambda d, w: [mid(den_dtfe, d)],          # per kind: the array of each panel
-                      "dtfe:divergence": lambda d, w: [mid(div_dtfe, d)],
-                      "dtfe:shear": lambda d, w: [mid(shear_mag, d)],
-                      "ps:density": lambda d, w: [mid(den_ps, d)],
-                      "ps:streams": lambda d, w: [mid(streams, d)],
-                      "ps:velDisp": lambda d, w: [mid(vdisp, d)],
-                      "ps:velDispTensor": lambda d, w: [mid(vdisp_mag, d)],
-                      "ps:velMag": lambda d, w: [mid(vmag, d)],
-                      "ps:comparison": lambda d, w: [mid(den_ps, d), mid(streams, d)],
-                      "ps:twebEig": lambda d, w: [mid(raw["T"][..., c], d) for c in range(3)],
-                      "ps:vwebEig": lambda d, w: [mid(raw["V"][..., c], d) for c in range(3)],
-                      "web:classification": lambda d, w: [mid(cls[w], d)],
-                      "web:eigenvalues": lambda d, w: [mid(raw[w][..., c], d) for c in range(3)],
-                      "web:residual": lambda d, w: [mid(cls["T"], d), mid(cls["V"], d), mid(cls["T"] - cls["V"], d)]}
+            expect = {"dtfe:density": lambda d: [mid(den_dtfe, d)],             # per kind: the array of each panel
+                      "dtfe:divergence": lambda d: [mid(div_dtfe, d)],
+                      "dtfe:shear": lambda d: [mid(shear_mag, d)],
+                      "ps:density": lambda d: [mid(den_ps, d)],
+                      "ps:streams": lambda d: [mid(streams, d)],
+                      "ps:velDisp": lambda d: [mid(vdisp, d)],
+                      "ps:velDispTensor": lambda d: [mid(vdisp_mag, d)],
+                      "ps:velMag": lambda d: [mid(vmag, d)],
+                      "ps:comparison": lambda d: [mid(den_ps, d), mid(streams, d)]}
             assert set(expect) == set(sizes)                                # every kind's orientation is pinned
             house_label = {"dtfe:density": 'density', "dtfe:divergence": 'divergence', "dtfe:shear": 'shear', "ps:density": 'density',
                            "ps:streams": 'streams', "ps:velDisp": 'velDisp', "ps:velDispTensor": 'velDispTensor', "ps:velMag": 'velMag'}
             floored = {"dtfe:density": (0,), "ps:density": (0,), "ps:streams": (0,), "ps:comparison": (0, 1)}
             density_panels = {"dtfe:density": 0, "ps:density": 0, "ps:comparison": 0}
-            eig_kinds = ("ps:twebEig", "ps:vwebEig", "web:eigenvalues")
             for s in seen:
                 kd, rel = kind(s["path"]), s["path"]
-                d, w = plane_of[Path(rel).parent.name], web_of(rel)
+                d = plane_of[Path(rel).parent.name]
                 assert s["size"] == sizes[kd], (rel, s["size"], sizes[kd])          # plot_scalar_log is (10, 8.5)
                 assert len(s["panels"]) == n_panels.get(kd, 1), (rel, len(s["panels"]))
                 assert s["suptitle"] == "" and all(p["title"] == "" for p in s["panels"]), (rel, s["suptitle"], [p["title"] for p in s["panels"]])
@@ -3135,23 +2929,6 @@ def t_slice_maps():
                     assert labels == [style.MAP_LABELS[house_label[kd]]], (rel, labels)
                 if kd == "ps:comparison":
                     assert labels == [style.MAP_LABELS['density'], style.MAP_LABELS['streams']], (rel, labels)
-                if kd in eig_kinds:                                         # panel i is lambda_(i+1) of THIS file's web
-                    other = {"T": "V", "V": "T"}[w]
-                    assert all(rf"\lambda_{ip + 1}" in lab and f"{w}-web" in lab and f"{other}-web" not in lab
-                               for ip, lab in enumerate(labels)), (rel, labels)
-                if kd == "web:residual":                                    # T-web | V-web | T-web - V-web, in that order
-                    lt, lv, lr = labels
-                    assert "T-web" in lt and "V-web" not in lt and "V-web" in lv and "T-web" not in lv, (rel, labels)
-                    assert "T-web" in lr and "V-web" in lr and lr.index("T-web") < lr.index("V-web"), (rel, labels)
-                if kd in eig_kinds:
-                    for p in s["panels"]:
-                        nm, a = p["norm"], p["data"][np.isfinite(p["data"])]
-                        fixed = config.FIELD_LIMITS.get('eigenvalue')
-                        vmax = float(fixed) if fixed is not None else float(np.percentile(np.abs(a), config.PERCENTILE_CLIP[1]))
-                        ov = config.SYMLOG_LINTHRESH_OVERRIDES.get('eigenvalue')
-                        lin = min(ov, vmax / 2) if ov is not None else config.SYMLOG_LINTHRESH_FRAC * vmax
-                        assert isinstance(nm, mcolors.SymLogNorm) and nm.vmin == -nm.vmax, (rel, type(nm).__name__, nm.vmin, nm.vmax)
-                        assert abs(nm.vmax - vmax) <= 1e-9 * vmax and abs(nm.linthresh - lin) <= 1e-9 * lin, (rel, nm.vmax, vmax, nm.linthresh, lin)
                 if kd == "dtfe:divergence":                                 # linear, centred on 0 (white = no divergence) at the |div| percentile
                     nm, a = s["panels"][0]["norm"], np.abs(s["panels"][0]["data"])
                     m = float(np.percentile(a, config.PERCENTILE_CLIP[1]))
@@ -3167,7 +2944,7 @@ def t_slice_maps():
                 for ip in floored.get(kd, ()):
                     cm = s["panels"][ip]["cmap"]
                     assert np.allclose(cm.get_bad(), cm(0)) and np.allclose(cm.get_under(), cm(0)), (rel, ip, cm.get_bad(), cm(0))   # the floor
-                for ip, want in enumerate(expect[kd](d, w)):                # orientation: the slice on disk, transposed
+                for ip, want in enumerate(expect[kd](d)):                # orientation: the slice on disk, transposed
                     got = s["panels"][ip]["data"]
                     assert got.shape == want.shape and np.allclose(got, want, rtol=1e-6, atol=0), (rel, ip, got[:2], want[:2])
             # an empty slice is skipped with a note, not drawn (nor crashed on); no streams at all: the comparison's
@@ -3178,9 +2955,9 @@ def t_slice_maps():
             buf = _io.StringIO()
             with redirect_stdout(buf):
                 plot_DTFE.plot_shear(np.zeros((n, n), np.float32), 2, 100.0, z, empty / "shear.png")   # a slice (lamina slices)
-                plot_PS_DTFE.plot_density(zeros, 2, 100.0, z, empty / "ps_density.png")
-                plot_PS_DTFE.plot_streams(zeros, 2, 100.0, z, empty / "ps_streams.png")
-                plot_PS_DTFE.plot_density_comparison(np.ones((n, n, n), np.float32), zeros, 2, 100.0, z, empty / "cmp.png")
+                plot_PS_DTFE.plot_density(zeros[:, :, n // 2], 2, 100.0, z, empty / "ps_density.png")   # slices (lamina slices)
+                plot_PS_DTFE.plot_streams(zeros[:, :, n // 2], 2, 100.0, z, empty / "ps_streams.png")
+                plot_PS_DTFE.plot_density_comparison(np.ones((n, n), np.float32), zeros[:, :, n // 2], 2, 100.0, z, empty / "cmp.png")
             style._save = old_save
             text = buf.getvalue()
             assert "shear: no positive value in this slice, map skipped" in text, text
@@ -3318,12 +3095,18 @@ def t_pointeval_supersample_and_estimator():
         __import__("sys").path.insert(0, str(plot))
         try:
             import plot_pointeval_panels as ppp
-            got_den, got_st = ppp.load_planes(d / "ps_output", json.loads(side.read_text()))
+            from dtfelib import lamina as _lam
+            try:
+                _lam.binary()
+            except FileNotFoundError as e:
+                raise Skip(str(e))
+            got = ppp.load_maps(d / "ps_output", side)                   # lamina pointmaps --panels
+            got_den, got_st = np.asarray(got["density"]), np.asarray(got["streams"])
         finally:
             __import__("sys").path[:] = _sys_path
-        want_den = den.reshape(1, nv, k, nu, k).mean(axis=(2, 4))
-        want_st = streams.reshape(1, nv, k, nu, k).max(axis=(2, 4))
-        assert got_den.shape == (1, nv, nu) and np.allclose(got_den, want_den, rtol=0, atol=0) \
+        want_den = den.reshape(1, nv, k, nu, k).mean(axis=(2, 4))[0]
+        want_st = streams.reshape(1, nv, k, nu, k).max(axis=(2, 4))[0]
+        assert got_den.shape == (nv, nu) and np.allclose(got_den, want_den, rtol=1e-15, atol=0) \
             and np.array_equal(got_st, want_st), (got_den.shape, got_st.shape)
         out = root / "panels.png"
         rc, log = _run_py([plot / "plot_pointeval_panels.py", "--root", d / "ps_output", "--plane", side, "-o", out,
@@ -3775,7 +3558,7 @@ def t_cache_atomic():
         assert saves == [vp.name] and buf.getvalue() == "" and np.array_equal(again["coords"], cat["coords"]), (saves, buf.getvalue())
         assert not list(Path(config.CACHE_DIR).rglob("*.tmp.npz"))
         # tools/void_outlines.py: a damaged member (BadZipFile, which _cached cannot see) is the clean exit, not a traceback
-        tools = str(Path(__file__).resolve().parent.parent / "python" / "tools")
+        tools = str(Path(__file__).resolve().parent / "oracle" / "tools")
         _sys.path.insert(0, tools)
         try:
             import void_outlines as vo
@@ -3820,7 +3603,7 @@ def t_cache_atomic():
 _VOID_OUTLINES_SIM_DRIVER = r'''
 import os, sys
 py = sys.argv[1]
-sys.path[:0] = [py, os.path.join(py, "tools")]
+sys.path[:0] = [py, os.path.join(os.path.dirname(py), "tests", "oracle", "tools")]
 if os.environ.get("FIRST_SIM"):
     os.environ["LAMINA_SIM"] = os.environ["FIRST_SIM"]
     from dtfelib import config
@@ -3858,12 +3641,13 @@ def t_void_outlines_sim():
         assert code == 1 and "run with LAMINA_SIM=TNG100-3-Dark: " in err and "imported for TNG50-4-Dark" in err \
             and "probe" not in err, (code, err[-600:])
         # the script itself, as the launcher runs it but without LAMINA_SIM: the grids are missing, said cleanly
-        code, err = run([_sys.executable, str(py / "tools" / "void_outlines.py")] + argv)
+        tool = py.parent / "tests" / "oracle" / "tools" / "void_outlines.py"
+        code, err = run([_sys.executable, str(tool)] + argv)
         assert code == 1 and err.strip().startswith("no void catalogue for TNG100-3-Dark snapshot 99: ") \
             and str(root / "TNG100-3-Dark") in err and "Traceback" not in err, (code, err[-600:])
         # a simulation config has no box for (not in its table, no snapshot header): importing config raises, and that
         # is the same one-line exit, not a traceback
-        code, err = run([_sys.executable, str(py / "tools" / "void_outlines.py"), "--sim", "TYPO", "--snap", "99"])
+        code, err = run([_sys.executable, str(tool), "--sim", "TYPO", "--snap", "99"])
         assert code == 1 and len(err.strip().splitlines()) == 1 \
             and err.startswith("no void catalogue for TYPO snapshot 99: ") and "unknown simulation 'TYPO'" in err, \
             (code, err[-600:])
@@ -4006,24 +3790,32 @@ def t_analyze_ladder_on_disk():
         (root / "data" / sim / "snapdir_050" / "ps_output.a_velShear").unlink()
         code, text, lines = check()
         assert code == 1 and "INCOMPLETE (PS-DTFE): missing ps_output.a_velShear" in lines["snapdir_050"] and "Re-run DTFE for: 050" in text, (code, text[-600:])
-        # compute / export without ids: only 050 and 099 are asked for, the 14 others named (products stubbed: no data read)
+        # compute / export without ids: only 050 and 099 are asked for, the 14 others named (lamina stubbed: no data read)
         asked = []
 
-        class _NoData:
-            def __init__(self, snap):
-                asked.append(snap)
-                self.snapshot = snap
-            @property
-            def data_dir(self):
-                raise FileNotFoundError(f"stub: no grids read for {self.snapshot}")
-            def release(self):
-                pass
-        pipeline.products = lambda snap, z=None, **kw: _NoData(snap)
+        def no_fields(sim, snap, *a, **kw):                     # compute's lamina fields, stubbed the same way
+            asked.append(snap)
+            raise FileNotFoundError(f"stub: no grids read for {snap}")
+        from dtfelib import lamina as _lamina
+        real_fields = _lamina.fields_at
+        _lamina.fields_at = no_fields
         absent = ", ".join(s for s in config.SNAPSHOT_TO_REDSHIFT if s not in ("050", "099"))
-        code, text = call(lambda: analyze.compute([]))
+        try:
+            code, text = call(lambda: analyze.compute([]))
+        finally:
+            _lamina.fields_at = real_fields
         assert code == 1 and asked == ["050", "099"] and f"Phase 1 compute: 2 snapshot(s); not on disk, left out: {absent}" in text, (code, asked, text[-600:])
         del asked[:]
-        code, text = call(lambda: analyze.export([], root / "export"))
+
+        def no_export(out, *a, **kw):                          # export's lamina run, stubbed the same way
+            asked.append(out.snapshot)
+            raise FileNotFoundError(f"stub: no grids read for {out.snapshot}")
+        real_export = _lamina.export_of
+        _lamina.export_of = no_export
+        try:
+            code, text = call(lambda: analyze.export([], root / "export"))
+        finally:
+            _lamina.export_of = real_export
         assert code == 1 and asked == ["050", "099"] and f"Not on disk, left out: {absent}" in text, (code, asked, text[-600:])
     finally:
         config.SIMULATION, old_root, config.CACHE_DIR, config.LOCAL_FIGURES_ROOT, pipeline.products, _sys.argv = old
@@ -4180,11 +3972,10 @@ def main():
     check("analyze.py cache --prune lists the '_v1' and unreachable-smoothing namespaces, old fate links and dead temp files (dry run by default), --yes deletes exactly those, --keep-mpc (synthetic)", t_cache_prune)
     check("caustic skeleton: classes, periodic merge across a face/edge/corner, 6/18/26-connectivity, components, cusp vs swallowtail bits and 'not computed', the parity-only refusal, json_safe, per-void shells + the wall distance (synthetic)", t_caustic_skeleton)
     check("the geometric fold flag: caustic_is_fold with streams/hidden, its slabs and checks, FieldSet.fold_mask on a sample-flagged grid and its fallbacks (synthetic)", t_caustic_fold_exact)
-    check("plot_caustic_skeleton.py end to end: files per redshift, strict JSON, '--' cusp rows, --connectivity, nothing in the default folder under --out, no grid / parity-only / failed --per-void exit 1, void_block with no or censored voids, the option name tags, the stale _voids.npz removed, the 'distinct' title (synthetic)", t_caustic_skeleton_script)
-    check("plot_web_streams.py end to end: files per redshift, a truncated web, an unreadable snapshot file mid-series, the exit rule, the _snaps / _<prefix> / _raw name tags (synthetic)", t_webstreams_script)
+    check("plot_caustic_skeleton.py end to end (lamina skeleton's tables): files per redshift, strict JSON, '--' cusp rows, --connectivity, nothing in the default folder under --out, no grid / no snapshot exit 1, --per-void with no void, the option name tags, the stale _voids.npz removed, the 'distinct' title (synthetic)", t_caustic_skeleton_script)
     check("analyze.py compute: a missing snapdir and an unreadable snapshot file are counted failed, each with its own reason (synthetic)", t_compute_missing_data)
     check("analyze.py check / compute / export on the snapdirs on disk: PS-DTFE grids complete, absent = 'not on disk' (no failure), incomplete or nothing at all exit 1, the default ids (synthetic)", t_analyze_ladder_on_disk)
-    check("slice maps: the house-style helpers' ranges and rules; the three map scripts write the same 53 files with the house norms, floors, panel labels, orientation and sizes; empty slices skipped (synthetic)", t_slice_maps)
+    check("slice maps: the house-style helpers' ranges and rules; the two map scripts write the same 30 files with the house norms, floors, panel labels, orientation and sizes; empty slices skipped (synthetic)", t_slice_maps)
     check("point-eval maps: one look and one path from plot_PS_DTFE (--pointeval-only and full) and plot_pointeval.py, fresh interpreters (synthetic)", t_pointeval_style)
     check("point-eval maps: slab / smooth / fixed-range renders get their own names, not 'up to date' against the plane render (synthetic)", t_pointeval_name_tags)
     check("plot_pointeval_panels.py reads a K > 1 plane (KxK blocks: density averaged, streams the largest); plot_pointeval.py renders a standard-DTFE slice beside PS-DTFE grids (--estimator dtfe, and auto following the slice) (synthetic)", t_pointeval_supersample_and_estimator)

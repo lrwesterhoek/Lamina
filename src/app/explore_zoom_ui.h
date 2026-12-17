@@ -76,12 +76,14 @@ public:
     void set_kind(const std::string& k);
     int res() const;
     bool stretch() const;                    // the zoom's own colour range (else the map's: choice 32)
-    // a rectangle dragged on the map or on the zoom shown: evaluate it ('view' is the caller's: the canvas magnifies)
+    // a rectangle dragged on the map or on the zoom shown: evaluate it ('view' is the caller's: the canvas magnifies),
+    // at the cells per side asked for, at least 'least_res' (a hi-res slice's own side)
     void dragged(std::shared_ptr<const explore::OutputSet> o, const explore::ZoomRegion& z,
-                 std::optional<ZoomColours> colours);
+                 std::optional<ZoomColours> colours, int least_res = 0);
     std::shared_ptr<const ZoomShot> shown() const { return shown_; }
     bool running() const { return running_; }
     void cancel();
+    void load_ended(const std::string& why);   // the load a point zoom waited for failed or was cancelled
     // a zoom window carried from another output (explore_zoom._carry_zoom): shown on 'o' from memory (an exact zoom
     // first when 'exact_first'), else point values when its tessellation is loaded here; never an exact run. false:
     // neither (the caller magnifies the grid instead: Luuk's choice of 16 Dec)
@@ -136,6 +138,7 @@ private:
     std::shared_ptr<explore::ExactRun> run_;
     ServerPanel* server_ = nullptr;
     bool point_running_ = false;
+    bool load_waiting_ = false;              // a point zoom waits for the tessellation's load
     std::shared_ptr<std::atomic<bool>> point_stop_;     // the point zoom going: its cancel flag
     std::thread thread_;
     bool running_ = false;

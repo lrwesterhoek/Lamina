@@ -1,4 +1,6 @@
-"""The caustic skeleton of a '--ps-caustics' run: walls, filaments and nodes from the caustic_class grid."""
+"""The caustic skeleton of a '--ps-caustics' run: walls, filaments and nodes from the caustic_class grid. The numbers
+are 'lamina skeleton''s (fractions, components, per-void shells and wall distances, the random-sphere null); this
+script writes them out (.json, .txt, _voids.npz) and draws them."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from dtfelib import config
@@ -11,14 +13,14 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
 
-from dtfelib import FieldSet, skeleton as sk, catalog, pipeline
-from dtfelib import lamina
+from dtfelib import lamina, settings
 from dtfelib.cli import make_parser, snapdir_path, snapshot_ladder
 from dtfelib.cli import add_snaps_arg, add_out_arg
 from dtfelib import figures as style
 
 OUTPUT_DIR = Path(config.figures_path("caustic_skeleton"))
 CLASS_COLORS = ["#f2f2f2", "#d9e6f2", "#f2b134", "#e4572e", "#7b1e3b"]   # none, k=0, k=1, k=2, k=3
+CUMULATIVE = ("sheet", "line", "node")
 
 
 def summary_text(summ, title=""):
@@ -74,47 +76,68 @@ def _finite(v):
     return v is not None and bool(np.isfinite(v))
 
 
-def _median_or_none(a):
-    """The median of the finite entries; None (JSON null, no RuntimeWarning) when there are none."""
-    a = np.asarray(a, dtype=float)
-    a = a[np.isfinite(a)]
-    return float(np.median(a)) if a.size else None
+def _num(v):
+    """A table number as the JSON summary keeps it: None for NaN / infinity."""
+    return float(v) if v is not None and np.isfinite(v) else None
 
 
-def void_block(cc, cat, cell_c, n_grid, cutout, shells=(1.0, 1.1, 1.2, 1.3), radius="r_eff", distinct=False,
-               masks=None):
-    """The keys keep their names ('dist_reff', 'r_eff_cells') whatever the radius: 'radius' says which. Returns (the
-    arrays for the _voids.npz, the summary's 'voids' entry -- medians None when undefined: no well-resolved void,
-    or every one beyond the cut-out)."""
-    r_all = catalog.r_v_mpc(cat) if radius == "r_v" else catalog.r_eff_mpc(cat)
-    res = np.asarray(cat["well_resolved"]).astype(bool) & np.isfinite(r_all)
-    if distinct:
-        res = catalog.distinct_mask(cat, res, n_grid)
-    coords = np.asarray(cat["coords"])[res]
-    r_eff = r_all[res] / cell_c
-    sh = sk.void_shell_fractions(cc, (coords + 0.5) / n_grid, r_eff, shells=tuple(shells), masks=masks)
-    sheet = masks["sheet"] if masks is not None else sk.class_masks(cc)["cumulative"]["sheet"]
-    dist, bounded = sk.nearest_wall_distance(sheet, coords,
-                                             cutout_cells=min(int(cutout), int(n_grid) // 2))
-    voids = {"fold": sh["fold"], "sheet": sh["sheet"], "dist_cells": dist, "dist_reff": dist / r_eff, "bounded": bounded,
-             "index": np.nonzero(res)[0], "r_eff_cells": r_eff, "radius": radius, "shells": np.asarray(shells, float)}
-    summary = {"n": int(res.sum()), "fold_shell_median": _median_or_none(sh["fold"]),
-               "dist_reff_median": _median_or_none(dist / r_eff), "beyond_cutout": int(bounded.sum())}
-    return voids, summary
+def summary_of(t: dict) -> dict:
+    """The summary dict (the .json) of a 'lamina skeleton' table."""
+    groups, names = list(t["@fraction_groups"]), list(t["@fraction_names"])
+    fr = {"exclusive": {}, "indicator": {}, "cumulative": {}}
+    for g, nm, v, m in zip(groups, names, t["fraction_volume"], t["fraction_mass"]):
+        fr[g][nm] = {"volume": float(v), "mass": _num(m)}
+    comp = {}
+    for nm in CUMULATIVE:
+        top = [int(x) for x in np.asarray(t[f"{nm}_top_cells"]).ravel()]
+        mass = t.get(f"{nm}_top_mass_fraction")
+        comp[nm] = {"n": int(t[f"@{nm}_n"]), "largest_fraction": _num(t[f"@{nm}_largest_fraction"]), "top_cells": top,
+                    "top_volume_mpc3": [float(x) for x in np.asarray(t[f"{nm}_top_volume_mpc3"]).ravel()],
+                    "top_mass_fraction": None if mass is None else [_num(x) for x in np.asarray(mass).ravel()]}
+    summ = {"fractions": fr, "cell_mpc": float(t["@cell_mpc"]), "connectivity": int(t["@connectivity"]), "components": comp,
+            "cusp_bits_present": bool(t["@cusp_bits_present"])}
+    if "@sheet_min_density" in t:
+        summ["sheet_min_density"] = float(t["@sheet_min_density"])
+    if "@filter_n" in t:
+        summ["sheet_filter"] = {"n": int(t["@filter_n"]), "kept": int(t["@filter_kept"]),
+                                "cells_removed": int(t["@filter_cells_removed"]), "min_cells": int(t["@filter_min_cells"]),
+                                "min_mass_fraction": float(t["@filter_min_mass_fraction"])}
+    if "@n_voids" in t:
+        summ["voids"] = {"n": int(t["@n_voids"]), "fold_shell_median": _num(t["@fold_shell_median"]),
+                         "dist_reff_median": _num(t["@dist_r_median"]), "beyond_cutout": int(t["@beyond_cutout"]),
+                         "radius": t["@radius"], "shells": [float(x) for x in t["shells"]], "distinct": bool(t["@distinct"]),
+                         "sigma_mpc": float(t["@sigma_mpc"]), "footprint_cells": int(t["@footprint_cells"])}
+    if "@null_draws" in t:
+        summ["null"] = {"draws": int(t["@null_draws"]), "seed": int(t["@null_seed"]),
+                        "metrics": {k: {"void": _num(t[f"@null_{k}_void"]), "null_mean": _num(t[f"@null_{k}_mean"]),
+                                        "null_std": _num(t[f"@null_{k}_std"]), "z": _num(t[f"@null_{k}_z"]),
+                                        "draws": int(t[f"@null_{k}_draws"])} for k in NULL_LABELS},
+                        "box_fold_volume": float(t["@box_fold_volume"]), "box_sheet_volume": float(t["@box_sheet_volume"]),
+                        "bounded_fraction_mean": float(t["@bounded_fraction_mean"])}
+    return summ
 
 
-def plot_skeleton(cc, summ, fold, voids, title, path):
-    n = cc.shape[0]
-    kmax = sk.class_masks(cc)["exclusive"]
-    cls = np.full((n, n, n), 0, np.int8)
-    for i, name in enumerate(("k=0", "k=1", "k=2", "k=3"), start=1):
-        cls[kmax[name]] = i
+def voids_of(t: dict):
+    """The per-void arrays of the _voids.npz (the keys keep their names, 'dist_reff' and 'r_eff_cells', whatever the
+    radius: 'radius' says which); None without --per-void."""
+    if "@n_voids" not in t:
+        return None
+    return {"fold": np.asarray(t["void_fold"]), "sheet": np.asarray(t["void_sheet"]), "dist_cells": np.asarray(t["void_dist_cells"]),
+            "dist_reff": np.asarray(t["void_dist_r"]), "bounded": np.asarray(t["void_bounded"]).astype(bool),
+            "index": np.asarray(t["void_index"]), "r_eff_cells": np.asarray(t["void_r_cells"]), "radius": t["@radius"],
+            "shells": np.asarray(t["shells"], float)}
+
+
+def plot_skeleton(t, summ, voids, title, path):
+    """The class map of the middle z slice with the fold outlined, the components' sizes by rank, and per void the
+    shell fold fraction against the nearest sheet (with the random spheres' band)."""
     ncol = 3 if voids is not None else 2
     fig, axes = plt.subplots(1, ncol, figsize=(5.2 * ncol, 4.6))
     ax = axes[0]
-    mid = n // 2
-    im = ax.imshow(cls[:, :, mid].T, origin="lower", cmap=ListedColormap(CLASS_COLORS), vmin=-0.5, vmax=4.5, interpolation="nearest")
-    ax.contour(fold[:, :, mid].T.astype(float), levels=[0.5], colors="k", linewidths=0.4)
+    mid = int(t["@slice_index"])
+    im = ax.imshow(np.asarray(t["class_slice"]).T, origin="lower", cmap=ListedColormap(CLASS_COLORS), vmin=-0.5, vmax=4.5,
+                   interpolation="nearest")
+    ax.contour(np.asarray(t["fold_slice"]).T.astype(float), levels=[0.5], colors="k", linewidths=0.4)
     cb = fig.colorbar(im, ax=ax, ticks=range(5), fraction=0.046)
     cb.set_ticklabels(["none", "k=0", "k=1 wall", "k=2 filament", "k=3 node"])
     ax.set_xlabel("x [cells]"); ax.set_ylabel("y [cells]")
@@ -159,13 +182,13 @@ def plot_skeleton(cc, summ, fold, voids, title, path):
 
 
 def caustic_snapshots(sim, data_root, method, prefix):
-    """The snapshots of 'sim' whose snapdir holds a caustic_class grid under 'prefix' (--all-caustic)."""
-    def has_caustics(d):
-        try:
-            return FieldSet(d, method=method, prefix=prefix).has("caustic_class")
-        except (FileNotFoundError, ValueError, OSError):
-            return False
-    return snapshot_ladder(sim, data_root, require=has_caustics)
+    """The snapshots of 'sim' whose snapdir holds a caustic_class grid under 'prefix' (--all-caustic); the grid is
+    written once, averaged or not ('<prefix>.causticClass'), in a snapshot folder with its header."""
+    if method == "dtfe":
+        return []
+    stem = str(prefix or "ps_output").rstrip(".")
+    return snapshot_ladder(sim, data_root, require=lambda d: (Path(d) / f"{stem}.causticClass").is_file()
+                           and any(Path(d).glob("combined_*.hdf5")))
 
 
 def skeleton_tag(args, prefix, default_shells):
@@ -186,7 +209,7 @@ def skeleton_tag(args, prefix, default_shells):
         tag += "" if args.min_component <= 1 else f"_min{args.min_component}"
         tag += "" if not args.min_component_mass > 0 else f"_minm{args.min_component_mass:g}"
         tag += "" if not args.sheet_min_density > 0 else f"_dens{args.sheet_min_density:g}"
-        tag += f"_{pipeline.smoothing_tag()}" if pipeline.smoothing_tag() else ""   # a non-default sigma: its own files
+        tag += f"_{settings.smoothing_tag()}" if settings.smoothing_tag() else ""   # a non-default sigma: its own files
     return tag
 
 
@@ -225,11 +248,11 @@ def main():
     parser.add_argument("--all-caustic", action="store_true",
                         help="every snapshot of the simulation that has a caustic_class grid under this prefix "
                              "(instead of --snap / --snaps)")
-    pipeline.add_smoothing_mpc_arg(parser)
+    settings.add_smoothing_mpc_arg(parser)
     add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
     args = parser.parse_args()
     style.apply()
-    pipeline.apply_smoothing_args(args, "caustic-skeleton")    # --smooth / --smooth-mpc: the --per-void catalogue's
+    settings.apply_smoothing_args(args, "caustic-skeleton")    # --smooth / --smooth-mpc: the --per-void catalogue's
     default_shells = "0.8,0.9,1.0,1.1,1.2" if args.radius == "r_v" else "1.0,1.1,1.2,1.3"
     if args.shells is None:
         args.shells = default_shells
@@ -242,72 +265,44 @@ def main():
         if len(snaps) < 2:
             print("  one snapshot shows where the walls are, not when they form at R_v: a --ps-caustics rerun of more "
                   "snapshots (050 and 033, z = 1 and 2; 25-40 min each for TNG100-3-Dark at 512^3) would add that epoch")
+    extra = ["--connectivity", args.connectivity, "--radius", args.radius, "--shells", args.shells]
+    if args.voids:
+        extra += ["--per-void", "--null-draws", args.null_draws, "--null-seed", args.null_seed,
+                  "--min-component", args.min_component, "--min-component-mass", repr(float(args.min_component_mass)),
+                  "--sheet-min-density", repr(float(args.sheet_min_density))]
+        if args.keep_overlaps:
+            extra.append("--keep-overlaps")
+        if args.cutout is not None:
+            extra += ["--cutout", args.cutout]
     failed, written = [], []
     for snap in snaps:
-        snapdir = snapdir_path(args.sim, snap, args.data_root)
         try:
-            fs = FieldSet(snapdir, method=method, prefix=args.prefix)
-            if not fs.has("caustic_class"):
-                raise FileNotFoundError(f"no caustic_class grid in {snapdir} (a --ps-caustics run writes one)")
-            cc = np.rint(fs.load("caustic_class")).astype(np.int32)
-            fold = fs.fold_mask()                           # the geometric fold, exact for older grids too
-            den = fs.density(units="mean")
-            z, cell = fs.meta.redshift, fs.cell_mpc
-        except (FileNotFoundError, ValueError, OSError) as e:
+            if not (snapdir_path(args.sim, snap, args.data_root)).is_dir():
+                raise FileNotFoundError(f"no snapshot folder {snap:03d} of {args.sim}")
+            t = lamina.output_table("skeleton", args.sim, snap, method, args.prefix, args.data_root, *extra,
+                                    catalogue=args.voids, say=None)
+        except (FileNotFoundError, RuntimeError) as e:
             print(f"  snapshot {snap:03d}: {e}")
             failed.append(snap)
             continue
-        summ = sk.skeleton_summary(cc, den, cell_mpc=cell, connectivity=args.connectivity, fold=fold)
-        # what the fold was built from (FieldSet.fold_mask): 'streams > 1 | hidden_streams bit 1 | ...' is the exact flag
-        fold_from = [what for what, grid in (("streams > 1", "streams"), ("hidden_streams bit 1", "hidden_streams"),
-                                             ("caustic_class parity", "caustic_class")) if fs.has(grid)]
-        summ.update(sim=args.sim, snapshot=int(snap), redshift=float(z), prefix=fs.prefix, fold_source=" | ".join(fold_from))
-        voids = None
-        if args.voids:
-            p = pipeline.products(snap, z, sim=args.sim, method=method, prefix=args.prefix, data_root=args.data_root)
-            try:
-                cell_c, _box, n_grid, _src = catalog.frame_of(p)
-                cat = lamina.voids_of(p)
-                cutout = args.cutout if args.cutout is not None else int(round(10 * pipeline.smoothing_length_mpc() / cell_c))
-                shells = [float(x) for x in args.shells.split(",") if x.strip()]
-                cm = sk.class_masks(cc, fold)
-                masks = {"fold": cm["indicator"]["fold"], "sheet": cm["cumulative"]["sheet"]}
-                if args.sheet_min_density > 0:          # before the components: a dense wall, not a flake, is kept
-                    masks["sheet"] = masks["sheet"] & (np.asarray(den) > args.sheet_min_density)
-                    summ["sheet_min_density"] = float(args.sheet_min_density)
-                if args.min_component > 1 or args.min_component_mass > 0:
-                    masks["sheet"], summ["sheet_filter"] = sk.filter_components(
-                        masks["sheet"], args.min_component, den, args.min_component_mass, args.connectivity)
-                voids, summ["voids"] = void_block(cc, cat, cell_c, n_grid, cutout, shells=shells, radius=args.radius,
-                                                  distinct=not args.keep_overlaps, masks=masks)
-                if args.null_draws > 0 and len(voids["index"]):
-                    cut = min(int(cutout), int(n_grid) // 2)
-                    nul = sk.random_sphere_null(masks, voids["r_eff_cells"], n_grid, shells, cut,
-                                                n_draws=args.null_draws, seed=args.null_seed)
-                    summ["null"] = {"draws": int(args.null_draws), "seed": int(args.null_seed),
-                                    "metrics": sk.null_zscores({"fold": voids["fold"], "sheet": voids["sheet"],
-                                                                "dist_r": voids["dist_reff"]}, nul),
-                                    "box_fold_volume": float(masks["fold"].mean()),
-                                    "box_sheet_volume": float(masks["sheet"].mean()),
-                                    "bounded_fraction_mean": float(np.mean(nul["bounded_fraction"]))}
-                summ["voids"].update(radius=args.radius, shells=shells, distinct=not args.keep_overlaps,
-                                     sigma_mpc=pipeline.smoothing_length_mpc(), footprint_cells=int(config.FOOTPRINT_SIZE))
-            except (FileNotFoundError, ValueError, OSError) as e:   # asked for and not delivered: a failed snapshot, exit 1
-                print(f"    voids: FAILED: {e}")
-                summ["voids_error"] = str(e)
-                failed.append(snap)
-            finally:
-                p.release()
-        base = out_dir / (f"caustic_skeleton_z{z:.2f}" + skeleton_tag(args, fs.prefix, default_shells))  # suffixes APPENDED
+        z = float(t["@redshift"])
+        summ = summary_of(t)
+        summ.update(sim=args.sim, snapshot=int(snap), redshift=z, prefix=t["@prefix"], fold_source=t["@fold_source"])
+        voids = voids_of(t)
+        if "@voids_error" in t:                     # asked for and not delivered: a failed snapshot, exit 1
+            print(f"    voids: FAILED: {t['@voids_error']}")
+            summ["voids_error"] = t["@voids_error"]
+            failed.append(snap)
+        base = out_dir / (f"caustic_skeleton_z{z:.2f}" + skeleton_tag(args, t["@prefix"], default_shells))  # suffixes APPENDED
         base.parent.mkdir(parents=True, exist_ok=True)
-        title = f"{args.sim}  z = {z:.2f}  caustic skeleton (prefix {fs.prefix.rstrip('.')})"
-        Path(f"{base}.json").write_text(json.dumps(sk.json_safe(summ), indent=1))   # no bare NaN in the JSON
+        title = f"{args.sim}  z = {z:.2f}  caustic skeleton (prefix {t['@prefix'].rstrip('.')})"
+        Path(f"{base}.json").write_text(json.dumps(summ, indent=1, allow_nan=False))
         Path(f"{base}.txt").write_text(summary_text(summ, title))
         if voids is not None:
             np.savez_compressed(f"{base}_voids.npz", **voids)
         else:                                       # no --per-void, or they failed: an earlier run's file is not this set's
             Path(f"{base}_voids.npz").unlink(missing_ok=True)
-        plot_skeleton(cc, summ, fold, voids, title, Path(f"{base}.png"))
+        plot_skeleton(t, summ, voids, title, Path(f"{base}.png"))
         print(summary_text(summ, title))
         written.append(base)
     print(f"\n{len(written)} snapshot(s) under {out_dir}" + (f"; failed: {failed}" if failed else ""))

@@ -33,11 +33,8 @@ std::vector<std::string> components(const std::string& name, int ncomp, int dim 
 bool is_gradient_field(const std::string& name);          // the velocity derivatives (MEAN_FIELD_NAMES)
 bool is_curl_field(const std::string& name);
 bool is_vector_field(const std::string& name);
-bool is_web_field(const std::string& name);
-bool is_eigen_field(const std::string& name);
 bool log_default_name(const std::string& name);           // LOG_DEFAULT
 bool diverging_name(const std::string& name);             // DIVERGING
-std::vector<std::string> web_classes(int dim = 3);
 std::string component_suffix(const std::string& component);
 std::string colourbar_label(const std::string& label, const std::string& field, const std::string& component, bool log);
 inline constexpr const char* kPsPrefix = "ps_output";
@@ -94,6 +91,11 @@ public:
     bool face_gradient() const;
     std::string gradient_family(const std::string& name, const std::string& gradient = "stored") const;
     bool from_velocity(const std::string& name, const std::string& gradient = "stored") const;
+    // the mean-field grid of 'name' the pipeline ('lamina meanfield') wrote for this velocity grid, when it did (its
+    // stamp vouches for it and the file has the grid's size); empty otherwise
+    std::string mean_field_file(const std::string& name) const;
+    // from_velocity and no such grid written: the map is computed from the velocity grid, plane by plane
+    bool computes_mean_field(const std::string& name, const std::string& gradient = "stored") const;
     double velocity_factor(const std::string& name) const;
     std::string scalar_dataset() const;
     std::pair<double, std::string> scalar_units() const;
@@ -112,6 +114,7 @@ private:
     mutable std::optional<std::pair<double, std::string>> scalar_units_;
     mutable std::optional<std::optional<double>> hubble_, header_h_;
     mutable std::optional<std::vector<std::pair<std::string, int>>> derived_;
+    mutable std::optional<bool> face_;
 };
 
 std::optional<json::object> sidecar(const std::string& root);               // '<root>.gui.json'

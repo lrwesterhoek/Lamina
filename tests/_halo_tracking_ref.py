@@ -14,7 +14,7 @@ from dtfelib.fields import unit_cos
 BRANCH_FIELDS = ["SubhaloMass", "SubhaloPos", "SubhaloHalfmassRad", "SubhaloSpin",
                  "Group_R_Crit200", "SubhaloID", "FirstSubhaloInFOFGroupID", "SubhaloGrNr"]
 
-ENV_FIELDS = ("density", "tweb", "vweb")
+ENV_FIELDS = ("density",)
 
 
 def track_one(ts: TreeSet, sim: str, snap0: int, subfind0: int, hubble: float,

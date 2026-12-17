@@ -1,6 +1,6 @@
 #include "running_tab.h"
 
-#include <signal.h>
+#include "../posix_compat.h"
 
 #include <cerrno>
 #include <cstring>

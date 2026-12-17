@@ -25,7 +25,7 @@ inline void moments1( Polygon const &p, double m[3] )
     m[0] = m[1] = m[2] = 0.;
     for (int i = 0; i < p.n; ++i)
     {
-        int const j = ( i + 1 ) % p.n;
+        int const j = i + 1 < p.n ? i + 1 : 0;
         double const c = p.x[i] * p.y[j] - p.x[j] * p.y[i];
         m[0] += c;
         m[1] += ( p.x[i] + p.x[j] ) * c;
@@ -33,6 +33,36 @@ inline void moments1( Polygon const &p, double m[3] )
     }
     m[0] /= 2.; m[1] /= 6.; m[2] /= 6.;
     if ( m[0] < 0. ) { m[0] = -m[0]; m[1] = -m[1]; m[2] = -m[2]; }
+}
+
+/* A monotone stand-in for atan2(y, x), with atan2's range and cut: -2 < p <= 2, increasing with the angle, -2 at the
+   direction (-1, -0) and 2 at (-1, +0); its slope against the angle is between 1/2 and 1. NaN where x = y = 0. */
+inline double pseudoAngle( double const y, double const x )
+{
+    double const r = y / ( std::fabs( x ) + std::fabs( y ) );
+    if ( !( x < 0. ) ) return r;                 // [-pi/2, pi/2] -> [-1, 1]
+    return std::signbit( y ) ? -2. - r : 2. - r; // (-pi, -pi/2) -> (-2, -1), [pi/2, pi] -> [1, 2]
+}
+
+/* order[0..n): the corners (u[i], w[i]) by increasing atan2( w - mw, u - mu ), ties in index order (an insertion sort).
+   The pseudo-angles sort them first; when every neighbouring pair differs by more than 1e-9 (their own rounding is ~1e-15
+   and the angles then differ by more than 1e-9, far beyond atan2's ulp) the order is atan2's, else atan2 sorts them. */
+inline void sortedByAngle( double const *u, double const *w, int const n, double const mu, double const mw, int *order )
+{
+    double key[6];
+    for (int i = 0; i < n; ++i) { key[i] = pseudoAngle( w[i] - mw, u[i] - mu ); order[i] = i; }
+    for (int i = 1; i < n; ++i)              // insertion sort of at most four
+        for (int j = i; j > 0 && key[order[j]] < key[order[j-1]]; --j)
+        { int const t = order[j]; order[j] = order[j-1]; order[j-1] = t; }
+    bool apart = true;
+    for (int i = 0; i < n; ++i) apart = apart && key[i] == key[i];   // (a corner at the mean: NaN)
+    for (int i = 1; i < n && apart; ++i) apart = key[order[i]] - key[order[i-1]] > 1e-9;
+    if ( apart ) return;
+    double ang[6];
+    for (int i = 0; i < n; ++i) { ang[i] = std::atan2( w[i] - mw, u[i] - mu ); order[i] = i; }
+    for (int i = 1; i < n; ++i)
+        for (int j = i; j > 0 && ang[order[j]] < ang[order[j-1]]; --j)
+        { int const t = order[j]; order[j] = order[j-1]; order[j-1] = t; }
 }
 
 /* The section of the tetrahedron p[4][3] by the plane x_axis = c, counter-clockwise in (u, w). d[4]: the vertices'
@@ -64,16 +94,13 @@ inline bool section( double const p[4][3], int const axis, double const d[4], Po
                 ++n;
             }
     if ( n < 3 ) return false;
-    // the corners of a convex polygon, counter-clockwise: by angle around their mean (at most four)
+    // the corners of a convex polygon, counter-clockwise: by angle around their mean (at most four), the angle
+    // being atan2's. sortedByAngle takes a cheaper angle of the same order first (pseudoAngle).
     double mu = 0., mw = 0.;
     for (int i = 0; i < n; ++i) { mu += cu[i]; mw += cw[i]; }
     mu /= n; mw /= n;
-    double ang[6];
     int order[6];
-    for (int i = 0; i < n; ++i) { ang[i] = std::atan2( cw[i] - mw, cu[i] - mu ); order[i] = i; }
-    for (int i = 1; i < n; ++i)              // insertion sort of at most four
-        for (int j = i; j > 0 && ang[order[j]] < ang[order[j-1]]; --j)
-        { int const t = order[j]; order[j] = order[j-1]; order[j-1] = t; }
+    sortedByAngle( cu, cw, n, mu, mw, order );
     for (int i = 0; i < n; ++i) { out.x[i] = cu[order[i]]; out.y[i] = cw[order[i]]; }
     out.n = n;
     double m[3];
@@ -103,7 +130,9 @@ inline void sweep( Polygon const &sec, int const lo[2], int const hi[2], Bounds 
         if ( sec.x[i] < uMin ) uMin = sec.x[i];
         if ( sec.x[i] > uMax ) uMax = sec.x[i];
     }
-    Polygon a, strip, cell;
+    // (a clip that keeps every vertex returns the polygon as it is, so it is skipped where the extent shows it would:
+    // the clipped polygon's coordinates along the clip axis are its input's or the bound)
+    Polygon a, strip, b, cell;
     int idx[2];
     long loc[2];
     for (idx[0] = lo[0]; idx[0] < hi[0]; ++idx[0])
@@ -113,14 +142,16 @@ inline void sweep( Polygon const &sec, int const lo[2], int const hi[2], Bounds 
         if ( uMax <= blo ) break;                    // the strips only move further away
         if ( uMin >= bhi ) continue;
         if ( (loc[0] = local( 0, idx[0] )) < 0 ) continue;
-        psClip2d::clipHalfPlane( sec, 0, blo,  1., a );
-        psClip2d::clipHalfPlane( a,   0, bhi, -1., strip );
-        if ( strip.n < 3 ) continue;
-        double wMin = strip.y[0], wMax = strip.y[0];
-        for (int i = 1; i < strip.n; ++i)
+        Polygon const *s0 = &sec;
+        if ( !( uMin >= blo ) ) { psClip2d::clipHalfPlaneAxis<0>( sec, blo, 1., a ); s0 = &a; }
+        Polygon const *st = s0;
+        if ( !( uMax <= bhi ) ) { psClip2d::clipHalfPlaneAxis<0>( *s0, bhi, -1., strip ); st = &strip; }
+        if ( st->n < 3 ) continue;
+        double wMin = st->y[0], wMax = st->y[0];
+        for (int i = 1; i < st->n; ++i)
         {
-            if ( strip.y[i] < wMin ) wMin = strip.y[i];
-            if ( strip.y[i] > wMax ) wMax = strip.y[i];
+            if ( st->y[i] < wMin ) wMin = st->y[i];
+            if ( st->y[i] > wMax ) wMax = st->y[i];
         }
         for (idx[1] = lo[1]; idx[1] < hi[1]; ++idx[1])
         {
@@ -129,11 +160,13 @@ inline void sweep( Polygon const &sec, int const lo[2], int const hi[2], Bounds 
             if ( wMax <= clo ) break;
             if ( wMin >= chi ) continue;
             if ( (loc[1] = local( 1, idx[1] )) < 0 ) continue;
-            psClip2d::clipHalfPlane( strip, 1, clo,  1., a );
-            psClip2d::clipHalfPlane( a,     1, chi, -1., cell );
-            if ( cell.n < 3 ) continue;
+            Polygon const *c0 = st;
+            if ( !( wMin >= clo ) ) { psClip2d::clipHalfPlaneAxis<1>( *st, clo, 1., b ); c0 = &b; }
+            Polygon const *cp = c0;
+            if ( !( wMax <= chi ) ) { psClip2d::clipHalfPlaneAxis<1>( *c0, chi, -1., cell ); cp = &cell; }
+            if ( cp->n < 3 ) continue;
             double m[3];
-            moments1( cell, m );
+            moments1( *cp, m );
             if ( m[0] > 0. ) visit( idx, loc, m );
         }
     }

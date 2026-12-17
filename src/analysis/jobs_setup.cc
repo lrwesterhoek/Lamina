@@ -1,8 +1,6 @@
 // The first-run setup's facts (setup_wizard.py's functions, config.py's iCloud cache offer): what is built, the build
 // commands, the analysis Python, the TNG API key file. No Qt: the app's Setup dialog shows them.
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "../posix_compat.h"
 
 #include <cerrno>
 #include <cstring>
@@ -38,7 +36,9 @@ Status binary_status(const std::string& name) {
         return {false, name + ": not built" + why};
     }
     std::string ver;
-    if (auto out = run_capture({exe, "--version"}, 10.0)) ver = py_strip(*out);
+    // its stdout whatever the exit status, as setup_wizard.py's subprocess.run(...).stdout
+    for (int attempt = 0; attempt < 2 && ver.empty(); attempt++)   // (once more when a start gave nothing)
+        if (auto out = run_capture({exe, "--version"}, 10.0, true)) ver = py_strip(*out);
     const std::string est = name.rfind("PS-DTFE", 0) == 0 ? "ps" : "dtfe";
     const std::string backend = gpu_backend(est, precision, dim);
     const std::string gpu = backend.empty() ? "CPU only" : "with GPU (" + backend + ")";
@@ -135,7 +135,7 @@ void save_api_key(const std::string& key_text, const std::string& path) {
 bool in_icloud(const std::string& path) {
     std::error_code ec;
     const auto p = std::filesystem::weakly_canonical(std::filesystem::absolute(expanded(path), ec), ec);
-    return p.string().find("Mobile Documents/com~apple~CloudDocs") != std::string::npos;
+    return p.generic_string().find("Mobile Documents/com~apple~CloudDocs") != std::string::npos;
 }
 
 std::string local_cache_dir() {

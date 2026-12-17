@@ -27,6 +27,7 @@ struct Settings {
     // (false: flow.py's rule; its cached grids are then shared)
     bool mass_weighted = true;
     int64_t particle_chunk = 4'000'000;   // particle paths: the particles read at a time
+    int64_t hold_bytes = 0;               // path lines hold every snapshot up to this much, else two at a time (0: RAM/3)
 };
 Settings& settings();
 
@@ -74,15 +75,21 @@ public:
     std::vector<double> sample_rho(const std::vector<double>& x) const;     // the density there (empty: none)
 };
 
-int64_t flow_level(int64_t n);
+// the flow grid's cells a side for an n-cell grid: at most 'at_most' (0: settings().flow_n), a divisor of n
+int64_t flow_level(int64_t n, int64_t at_most = 0);
 struct Source {
     std::shared_ptr<const OutputSet> src;
     int64_t f = 1;
     std::string words;
 };
-Source flow_source(const std::shared_ptr<const OutputSet>& o);
+Source flow_source(const std::shared_ptr<const OutputSet>& o, int64_t at_most = 0);
 std::string flow_why(const OutputSet* o, bool across = false);
-std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>& o, Progress* prog = nullptr);
+std::shared_ptr<const FlowGrid> flow_grid(const std::shared_ptr<const OutputSet>& o, Progress* prog = nullptr,
+                                          int64_t at_most = 0);
+int64_t flow_grid_bytes(const std::shared_ptr<const OutputSet>& o, int64_t at_most = 0);   // its memory, before reading
+// the grid's fastest speed (FlowGrid::vmax), kept in the user cache once known (a large grid's path lines read their
+// snapshots one pair at a time, and their steps need every snapshot's speed first)
+double flow_vmax(const std::shared_ptr<const OutputSet>& o, Progress* prog = nullptr, int64_t at_most = 0);
 void drop_flow_grids();
 int64_t flow_memo_bytes();
 std::string cache_dir();
@@ -97,8 +104,12 @@ Outputs between(const Outputs& chain, double z0, double z1);
 class Flow {
 public:
     Flow(std::vector<std::shared_ptr<const FlowGrid>> grids, const Cosmology& c);
-    std::vector<std::shared_ptr<const FlowGrid>> grids;
-    std::vector<double> a, k;
+    // Snapshots read when a step needs them: only the two around the time being stepped are held (grids too large
+    // to hold all at once). 'outs' any order; vmax[i] is outs[i]'s fastest speed (flow_vmax).
+    Flow(const std::vector<std::shared_ptr<const OutputSet>>& outs, const std::vector<double>& vmax, int64_t at_most,
+         const Cosmology& c, std::function<std::shared_ptr<const FlowGrid>(const std::shared_ptr<const OutputSet>&)> load);
+    mutable std::vector<std::shared_ptr<const FlowGrid>> grids;   // (lazy: null where not held)
+    std::vector<double> a, k, vmax;
     int d;
     std::array<double, 3> lo{}, length{};
     bool periodic;
@@ -107,6 +118,13 @@ public:
     std::vector<double> steps(double a0, double a1) const;
     // one midpoint step from a to b; 'alive' (one per position) is updated in a non-periodic box
     std::vector<double> advance(const std::vector<double>& x, double a, double b, std::vector<char>* alive) const;
+    // lazy: the grids a step between a0 and a1 needs read, the others let go
+    void ensure(double a0, double a1) const;
+    bool lazy() const { return bool(load_); }
+
+private:
+    std::vector<std::shared_ptr<const OutputSet>> outs_;
+    std::function<std::shared_ptr<const FlowGrid>(const std::shared_ptr<const OutputSet>&)> load_;
 };
 
 // (k, P, d) positions, earliest first; P = points per path
@@ -181,6 +199,7 @@ struct Request {
     int count = 12;
     std::string seeding = "mass";         // path lines' seeds: mass | area (flow.py's even lattice)
     double half_width = 0;                // particle paths: the slab's half width in Mpc (0: half a grid cell)
+    int64_t resolution = 0;               // the flow grid's cells a side at most (0: settings().flow_n)
     Progress* progress = nullptr;
 };
 struct Result {

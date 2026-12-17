@@ -1,6 +1,8 @@
 // A widget tree as JSON (widget_dump.h).
 #include "widget_dump.h"
 
+#include "widgets.h"
+
 #include <algorithm>
 #include <tuple>
 
@@ -204,6 +206,13 @@ json::object dump_widget(const QWidget* w) {
         o["current"] = st->currentIndex();
         json::array pages;
         for (int i = 0; i < st->count(); i++) pages.push_back(dump_widget(st->widget(i)));
+        o["pages"] = pages;
+        return o;
+    } else if (auto* ps = dynamic_cast<const PageStack*>(w)) {     // (pages in a column, the others hidden)
+        o["kind"] = "stack";
+        o["current"] = ps->currentIndex();
+        json::array pages;
+        for (int i = 0; i < ps->count(); i++) pages.push_back(dump_widget(ps->widget(i)));
         o["pages"] = pages;
         return o;
     } else if (auto* tb = qobject_cast<const QTabBar*>(w)) {

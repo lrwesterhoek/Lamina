@@ -9,10 +9,18 @@
 
 namespace lamina {
 
+// What the binary's cache lookup matches of a tessellation's descriptor (cache_key_lines.h cacheMatchKey, KEEP IN STEP):
+// the descriptor without its 'padding=' line where a 'lagPadding=' line is in force. A Lagrangian-padded partition is the
+// same tessellation whatever the Eulerian '--padding' (a padding-50 stack's and a padding-5 zoom's), so its twins are
+// one cached partition: the binary loads either, and the lists below count it once.
+std::string cache_match_key(const std::string& desc);
+
 // The partition split (nx, ny, nz) of the periodic 3D tessellations of 'combined' (with the Lagrangian input 'ics',
 // '' = any) in the cache folder 'cache': the split with the largest share of its partitions cached, then the most;
-// nullopt when none is (tool_stack's choice for a stack's exact runs, explore_zoom's for an exact zoom).
-std::optional<std::array<int, 3>> cached_split(const std::string& cache, const std::string& combined, const std::string& ics);
+// nullopt when none is (tool_stack's choice for a stack's exact runs, explore_zoom's for an exact zoom). real_bytes 4 or
+// 8: only the tessellations of that build's precision (the descriptor's 'real='; 0 = any).
+std::optional<std::array<int, 3>> cached_split(const std::string& cache, const std::string& combined, const std::string& ics,
+                                               int real_bytes = 0);
 
 // ---- grids.py's reading of the tessellation cache without the binary (the query server's Source line, the exact
 // zoom's estimate)
@@ -29,7 +37,8 @@ std::optional<ServerCost> server_cost(const std::string& snapshot, bool phase_sp
 double machine_ram_bytes();
 
 // One cached partition of a split (grids.cached_partition_sets): its tessellation, its occupancy map ('' = none), size,
-// region (6 numbers: lo, hi per axis as the descriptor lists them) and periodicity.
+// region (6 numbers: lo, hi per axis as the descriptor lists them) and periodicity. A partition cached twice (twins,
+// cache_match_key) is listed once, the first by name; real_bytes as cached_split's.
 struct CachedPartition {
     std::string tess, occ;
     uint64_t bytes = 0;
@@ -40,7 +49,8 @@ struct CachedPartition {
 std::map<std::vector<int>, std::vector<CachedPartition>> cached_partition_sets(const std::string& cache,
                                                                               const std::string& snapshot,
                                                                               const std::string& lagrangian = "",
-                                                                              std::optional<bool> periodic = std::nullopt);
+                                                                              std::optional<bool> periodic = std::nullopt,
+                                                                              int real_bytes = 0);
 
 // grids.tessellation_state: the most complete split (or one whole tessellation: split empty) of this snapshot there
 struct TessState {

@@ -1,6 +1,10 @@
-"""Hessian eigenvalue slice maps + per-snapshot statistics + evolution summary."""
+"""Hessian eigenvalue slice maps + per-snapshot statistics + evolution summary.
+
+Draws 'lamina fields' slices and 'lamina fieldstats' percentiles (lamina.fieldstats_of); this script only lays them
+out (the colour scale is the series' own, settings.series_vmax)."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
+import math
 from pathlib import Path
 
 import numpy as np
@@ -8,7 +12,7 @@ import matplotlib.pyplot as plt
 from dtfelib.figures import save_figure
 from dtfelib import config
 from dtfelib import figures as style
-from dtfelib import pipeline
+from dtfelib import settings
 from dtfelib import lamina
 from dtfelib.cli import make_parser
 from dtfelib.cli import snapshot_series, run_series, report_series
@@ -32,7 +36,7 @@ def visualize_eigenvalue_slice(eigenvalue_slice, field_name, slice_dim, box_size
 
     norm = style.norm_signed_log(
         data=eigenvalue_slice, field='eigenvalue',
-        vmax=pipeline.series_vmax('eigenvalue', eigenvalue_slice, sim=sim))   # this simulation's series limits
+        vmax=settings.series_vmax('eigenvalue', eigenvalue_slice, sim=sim))   # this simulation's series limits
 
     fig, ax = plt.subplots(figsize=(8, 7))
     im = ax.imshow(eigenvalue_slice.T, origin='lower', cmap=colormap,
@@ -67,22 +71,17 @@ def process_snapshot(snapshot, redshift, sim, method, prefix=None, data_root=Non
     snapshot_output_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        p = pipeline.products(snapshot, redshift, sim=sim, method=method, prefix=prefix, data_root=data_root)
-        box_size = p.fs.meta.box_mpc
-        fl = lamina.fields_of(p)
+        st = lamina.fieldstats_of(sim, snapshot, method or 'auto', prefix, data_root, say=print)
+        fl = lamina.read_table(st['@fields'])
+        box_size = st['@box_mpc']
         eig_slices = {d: {k: np.asarray(fl[f'eig{d}_{k}'], dtype=np.float32)
                           for k in ('lambda1', 'lambda2', 'lambda3', 'trace', 'det')} for d in (0, 1, 2)}
-        p.release()
 
         stats_row = {'snapshot': snapshot, 'z': redshift}
         lines = ["Eigenvalue statistics (cached slices, all 3 planes)",
                  f"Snapshot {snapshot}, z = {redshift:.2f}", "=" * 50]
-        for k in ('lambda1', 'lambda2', 'lambda3'):
-            v = np.concatenate([np.ravel(eig_slices[d][k]) for d in eig_slices])
-            v = v[np.isfinite(v)]
-            p05, p50, p995 = np.percentile(v, [0.5, 50, 99.5])
-            abs995 = float(np.percentile(np.abs(v), 99.5))
-            stats_row[k] = abs995
+        for k, (p05, p50, p995, abs995) in zip(('lambda1', 'lambda2', 'lambda3'), st['eigen_percentiles']):
+            stats_row[k] = float(abs995)
             lines.append(f"{k}: p0.5={p05:.3e}  median={p50:.3e}  "
                          f"p99.5={p995:.3e}  |.|p99.5={abs995:.3e}")
         (snapshot_output_dir / f'eigenvalue_stats_z{redshift:.2f}.txt'
@@ -190,11 +189,10 @@ def main():
     if args.snap is not None and snapshot_items[0][1] is None:   # not on config's ladder: the snapshot's own z
         snap_id = snapshot_items[0][0]
         try:
-            z = pipeline.products(snap_id, sim=args.sim, method=args.method, prefix=args.prefix,
-                                  data_root=args.data_root).redshift
+            z = lamina.fieldstats_of(args.sim, snap_id, args.method or 'auto', args.prefix, args.data_root)['@redshift']
         except FileNotFoundError:
             z = None
-        if z is None:
+        if z is None or not math.isfinite(z):
             print(f"skipping snapshot {snap_id} (no {args.method} fields)")
             return
         snapshot_items = [(snap_id, z)]

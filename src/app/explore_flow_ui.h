@@ -38,10 +38,12 @@ public:
     // the map on screen (nullopt: none, or no flow lines over it): asks for its lines; the layer to draw now
     std::optional<FlowLayer> layer(const std::optional<SliceGeom>& g);
     bool busy() const { return job_ != nullptr; }
+    bool shows_lines() const { return res_ != nullptr; }        // lines on screen (maybe the last ones, while busy)
     std::string mode() const;                                   // "" (off), "stream", "path", "streak", "particles"
     std::function<void()> changed;                             // new lines (or none): redraw
     boost::json::object dump() const;                          // tests
-    QWidget* widget(const std::string& name) const;            // flow_mode, flow_from, flow_count, flow_colour, flow_seeds
+    std::string title_words() const;   // the lines shown, for a saved figure's title: "streamlines", "path lines z = 1.00–0.00"
+    QWidget* widget(const std::string& name) const;   // flow_mode, flow_from, flow_count, flow_colour, flow_seeds, flow_res
 
 private:
     struct Job;
@@ -57,8 +59,10 @@ private:
     std::optional<FlowLayer> build() const;                    // the canvas layer of the lines shown
 
     QFormLayout* form_;
-    QComboBox *mode_ = nullptr, *from_ = nullptr, *colour_ = nullptr, *seeds_ = nullptr;
+    QComboBox *mode_ = nullptr, *from_ = nullptr, *colour_ = nullptr, *seeds_ = nullptr, *reso_ = nullptr;
+    int64_t reso_pref_ = 0;                   // the flow resolution chosen (0: the quick default)
     QSpinBox* count_ = nullptr;
+    int count_pref_ = 32;                     // the lines a side chosen (clamped to the mode's maximum)
     QLabel* note_ = nullptr;
     QTimer* tick_ = nullptr;
 

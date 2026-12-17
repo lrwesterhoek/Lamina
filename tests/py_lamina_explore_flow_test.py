@@ -427,6 +427,37 @@ def t_paths_mass():
     return f"{len(reqs)} path/streak requests with mass seeds and the flow grid by mass run, offsets per point"
 
 
+def t_resolution():
+    """The flow resolution: path lines and streaklines read two snapshots at a time (hold_bytes) equal the ones that
+    hold every snapshot, also by mass; 'resolution' at flow_n equals the default, above it the grid's own cells."""
+    rng = np.random.default_rng(41)
+    base = [r for r in compute_requests(rng, ("path", "streak")) if r["other"]][:6]
+    base += [dict(r, **MASS) for r in base[:3]]
+    held = lamina(ARGS, base)
+    two = lamina(ARGS, [dict(r, hold_bytes=1) for r in base])
+    for r, a, b in zip(base, held, two):
+        assert "error" not in a and "error" not in b, (r, a.get("error"), b.get("error"))
+        assert len(a["lines"]) == len(b["lines"]) > 0, r
+        for la, lb in zip(a["lines"], b["lines"]):
+            assert eq(arr(la), arr(lb)), (r, "two at a time != all held")
+        assert all("two held at a time" in g for g in b["grids"]) and not any("two held" in g for g in a["grids"]), \
+            (a["grids"], b["grids"])
+    # again: the fastest speeds now come from the cache
+    again = lamina(ARGS, [dict(r, hold_bytes=1) for r in base[:2]])
+    for a, b in zip(held, again):
+        assert all(eq(arr(la), arr(lb)) for la, lb in zip(a["lines"], b["lines"]))
+    o = next(o for o in OUTS if o.n == 32 and not F.flow_why(o))
+    r0 = dict(SETTINGS, op="compute", mode="stream", output=str(o.root), axis=2, rest=[0, 1],
+              position=float(o.lo[2] + 0.4 * o.length[2]), lo=[float(o.lo[0]), float(o.lo[1])],
+              hi=[float(o.lo[0] + o.length[0]), float(o.lo[1] + o.length[1])], count=8)
+    d, same, full = lamina(ARGS, [r0, dict(r0, resolution=FLOW_N), dict(r0, resolution=32)])
+    assert d["grids"] == same["grids"] and all(eq(arr(x), arr(y)) for x, y in zip(d["lines"], same["lines"]))
+    assert "32³" in full["grids"][0] and "averaged" not in full["grids"][0], full["grids"]
+    assert len(full["lines"]) > 0
+    return f"{len(base)} path/streak requests equal two at a time (vmax cached), stream at {FLOW_N} = default, at 32: " \
+           f"{full['grids'][0]}"
+
+
 # ---------------------------------------------------------------------- particle paths (matched by ID)
 P_H, P_OM, P_OL, P_BOX = 0.6774, 0.3089, 0.6911, 35000.0       # the merged files' h-free kpc box
 
@@ -582,6 +613,7 @@ def main():
     check("seeds placed by mass", t_mass_seeds)
     check("evenly spaced streamlines: follow the flow, keep apart, fill the window, close around a vortex", t_even_streamlines)
     check("path lines and streaklines with seeds and the flow grid by mass, offsets from the slice", t_paths_mass)
+    check("the flow resolution: two snapshots at a time = all held; resolution above flow_n", t_resolution)
     check("particle paths: the slab's particles matched by ID through the snapshot files, Hermite curves in a", t_particles)
     raise SystemExit(summary())
 

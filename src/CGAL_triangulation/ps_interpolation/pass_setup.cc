@@ -23,9 +23,9 @@ static inline void psSubgridBox(PSPassCtx const &passCtx, size_t &psKeptCells)
             Cell_handle cell = itC;
             PSCellGeometry geo;   // dummy/ownership/hull/degeneracy filters (no inverse check here)
             if ( !psFilterCell(cell, userOptions, boxCoordinates, false, NULL, geo) ) continue;
-            Real (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
+            PosReal (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
             ++psKeptCells;
-            Real eLo[NO_DIM],eHi[NO_DIM];
+            PosReal eLo[NO_DIM],eHi[NO_DIM];
             for (int d=0;d<NO_DIM;++d){eLo[d]=ep[0][d];eHi[d]=ep[0][d];}
             for (int v=1;v<=NO_DIM;++v) for (int d=0;d<NO_DIM;++d){ if(ep[v][d]<eLo[d])eLo[d]=ep[v][d]; if(ep[v][d]>eHi[d])eHi[d]=ep[v][d]; }
             for (int d=0;d<NO_DIM;++d)
@@ -96,7 +96,7 @@ static inline void psSubgridBox(PSPassCtx const &passCtx, size_t &psKeptCells)
             Cell_handle cell = itC;
             PSCellGeometry geo;
             if ( !psFilterCell(cell, userOptions, boxCoordinates, true, NULL, geo) ) continue;
-            Real (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
+            PosReal (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
             long lo[NO_DIM], hi[NO_DIM];
             bool reaches = true;
             for (int d = 0; d < NO_DIM && reaches; ++d)
@@ -434,18 +434,37 @@ static inline bool psFaceScales(PSFixedBounds const &fb, float (&sc)[3], bool co
 // no unit.
 static inline bool psFaceUnits(PSFxState &fx, PSFixedBounds const &fb, size_t const totalGrid)
 {
-    float sc[3];
-    if ( !psFaceScales( fb, sc, fx.faceMomentum ) ) return false;
+    float sc[3] = { 0.f, 0.f, 0.f }, sR = 0.f;
+    if ( fx.faceVelocity && !psFaceScales( fb, sc, fx.faceMomentum ) ) return false;
+    // 'densityGradient_a': the face density's unit (its bound: the density times the section area, PSFixedBounds::addFace)
+    if ( fx.faceDensity && !( psMomentFixedScale( fb.faceR, sR ) && sR > 0.f ) ) return false;
+    // the density-weighted derivatives' whole momentum vector: the normal momentum's bound holds every component (vMax
+    // bounds each), so its unit
+    float sM = 0.f;
+    if ( fx.faceMomentum3 && !( psMomentFixedScale( fb.faceP, sM ) && sM > 0.f ) ) return false;
     float const sS = sc[0], sN = sc[1], sP = sc[2];
     size_t const faces = fx.faceCompact ? NO_DIM : 2 * NO_DIM;   // per cell: its lower faces, or lower and upper
-    fx.faceS.scale = sS;
-    fx.faceS.w.assign( totalGrid * faces * noVelComp, 0 );
-    fx.faceN.scale = sN;
-    fx.faceN.w.assign( totalGrid * faces, 0 );
-    if ( fx.faceMomentum )
+    if ( fx.faceVelocity )
     {
-        fx.faceP.scale = sP;
-        fx.faceP.w.assign( totalGrid * faces, 0 );
+        fx.faceS.scale = sS;
+        fx.faceS.w.assign( totalGrid * faces * noVelComp, 0 );
+        fx.faceN.scale = sN;
+        fx.faceN.w.assign( totalGrid * faces, 0 );
+        if ( fx.faceMomentum )
+        {
+            fx.faceP.scale = sP;
+            fx.faceP.w.assign( totalGrid * faces, 0 );
+        }
+    }
+    if ( fx.faceDensity )
+    {
+        fx.faceR.scale = sR;
+        fx.faceR.w.assign( totalGrid * faces, 0 );
+    }
+    if ( fx.faceMomentum3 )
+    {
+        fx.faceM.scale = sM;
+        fx.faceM.w.assign( totalGrid * faces * noVelComp, 0 );
     }
     return true;
 }
@@ -553,6 +572,10 @@ static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &g
     if ( fx.face && !fx.faceWalked )
     {
         bool const units = psFaceUnits( fx, bounds(), totalGrid );
+        if ( !units && fx.faceDensity )
+            throwError( std::string( "PS-DTFE: the face sums' bounds give no fixed-point unit, so " )
+                        + ( fx.faceMomentum3 ? "the density-weighted derivatives" : "'densityGradient_a'" )
+                        + " cannot be made (a non-finite position, velocity or mass is the usual cause)." );
         if ( !units && userOptions.psNoStreamAverage )
             throwError( "PS-DTFE: the face sums' bounds give no fixed-point unit, and '--ps-no-stream-average' left no "
                         "stream-average gradient to fall back on: run without '--ps-no-stream-average'." );

@@ -20,12 +20,17 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <omp.h>
 
 #include "cli.h"
 #include "fieldset.h"
+#include "grid.h"
+#include "ndfilter.h"
+#include "npstats.h"
+#include "numpy_ops.h"
 #include "meanfield.h"
 #include "midslices.h"
 #include "spectral.h"
@@ -100,16 +105,32 @@ void check_shape(const std::string& path, int64_t n, int64_t nc, int bytes) {
 struct Writer {
     TableWriter& t;
     int64_t n;
+    std::map<std::string, std::vector<double>> kept;    // the planes the arrows need (weight_<d>, velocity_<d>)
     template <class T>
     void put(const std::string& name, const std::vector<T>& v, int64_t nc = 1) {
         std::vector<hsize_t> dims{hsize_t(n), hsize_t(n)};
         if (nc > 1) dims.push_back(hsize_t(nc));
         if constexpr (sizeof(T) == 4) t.f32(name, v, dims);
         else t.f64(name, v, dims);
+        if (name.rfind("weight_", 0) == 0 || name.rfind("velocity_", 0) == 0) kept[name].assign(v.begin(), v.end());
     }
 };
 
 // The density's three slices in rho/rho_bar, smoothed at sigma (0: as stored), and the unsmoothed ones when 'weights'.
+// FieldSet.density(units='mean'): the grid read as rho/rho_bar ('mean') or divided by rho_bar ('physical'), by its
+// sampled mean m (every 997th value)
+std::string density_units_of(double m, double rho_bar, bool warn) {
+    if (m > 0.2 && m < 5.0) return "mean";
+    if (m / rho_bar > 0.2 && m / rho_bar < 5.0) return "physical";
+    const double ratio = m / rho_bar;
+    const std::string conv =
+        std::fabs(std::log10(std::max(m, 1e-30))) < std::fabs(std::log10(std::max(ratio, 1e-30))) ? "mean" : "physical";
+    if (warn)
+        say("lamina slices: WARNING: the density grid's mean " + fmt_g(m, 4) +
+            " matches neither rho/rho_bar (~1) nor the physical mean; read as units='" + conv + "'");
+    return conv;
+}
+
 template <class T>
 void density_slices(const FieldSet& fset, int64_t n, double sigma, bool weights, Writer& w) {
     const std::string path = fset.field_path("density");
@@ -123,17 +144,7 @@ void density_slices(const FieldSet& fset, int64_t n, double sigma, bool weights,
         for (int64_t q = (997 - base % 997) % 997; q < n * n; q += 997, cnt++) s += double(plane[q]);
         sl.take_plane(i, plane);
     });
-    const double m = cnt ? s / double(cnt) : 1.0;
-    std::string conv;
-    if (m > 0.2 && m < 5.0) conv = "mean";
-    else if (m / fset.meta.rho_bar > 0.2 && m / fset.meta.rho_bar < 5.0) conv = "physical";
-    else {
-        const double ratio = m / fset.meta.rho_bar;
-        conv = std::fabs(std::log10(std::max(m, 1e-30))) < std::fabs(std::log10(std::max(ratio, 1e-30))) ? "mean"
-                                                                                                          : "physical";
-        say("lamina slices: WARNING: the density grid's mean " + fmt_g(m, 4) +
-            " matches neither rho/rho_bar (~1) nor the physical mean; read as units='" + conv + "'");
-    }
+    const std::string conv = density_units_of(cnt ? s / double(cnt) : 1.0, fset.meta.rho_bar, true);
     if (conv == "physical") {
         const T rb = T(fset.meta.rho_bar);
         for (auto* v : {&sl.b0, &sl.b1, &sl.b2})
@@ -170,7 +181,7 @@ MidPlanes<T> derivative_planes(const FieldSet& fset, int64_t n, const std::strin
         const auto written = mean_field_files(vel, fset.meta.box_mpc);
         if (written.count(name)) {
             file = written.at(name);
-            source = "mean field ('lamina meanfield' grid " + fs::path(file).filename().string() + ")";
+            source = "mean field ('lamina meanfield' grid " + fs::path(file).filename().generic_string() + ")";
         } else {
             check_shape(vel, n, 3, int(sizeof(T)));
             mean_field_components(vel, n, fset.meta.box_mpc, int(sizeof(T)), name, [&](int c, const void* cube) {
@@ -218,6 +229,169 @@ bool can_load(const FieldSet& fset, const std::string& name, bool mean_field) {
     return fset.has(name);
 }
 
+// ---- whole cubes (plot_PS_DTFE's raw fields: each component smoothed over the whole periodic cube first, as
+// fields.smooth_components did, then the magnitude; the cube's statistics the script printed)
+
+constexpr double kStreamTol = 1e-3;     // dtfelib.STREAM_TOL: '.streams' is a float multiplicity
+
+// component c of an nc-component field, scaled as FieldSet.load, smoothed at sigma cells (periodic)
+template <class T>
+Grid<T> cube_component(const FieldSet& fset, const std::string& name, int64_t n, int64_t nc, int64_t c, double sigma) {
+    const std::string path = fset.field_path(name);
+    check_shape(path, n, nc, int(sizeof(T)));
+    Grid<T> g(3, n, n, n);
+    read_planes<T>(path, n, nc, [&](int64_t i, const T* plane) {
+        T* dst = g.v.data() + size_t(i * n * n);
+        for (int64_t jk = 0; jk < n * n; jk++) dst[jk] = plane[jk * nc + c];
+    });
+    const float fac = fset.scale_factor32(name);
+    if (fac != 1.0f)
+        for (auto& x : g.v) x = T(x * T(fac));
+    if (sigma > 0) gaussian_filter(g, sigma, Edge::wrap);
+    return g;
+}
+
+// the three middle planes of a cube (extract_2d_slice), into component c of mp
+template <class T>
+void take_cube(MidPlanes<T>& mp, const Grid<T>& g, int c = -1) {
+    const int64_t n = g.n0;
+    for (int64_t i = 0; i < n; i++) mp.take(i, g.v.data() + size_t(i * n * n), c);
+}
+
+template <class T>
+struct CubeStats {
+    double min = NAN, max = NAN, mean = NAN;
+};
+
+template <class T>
+CubeStats<T> cube_stats(const Grid<T>& g) {
+    CubeStats<T> s;
+    if (g.v.empty()) return s;
+    T lo = g.v[0], hi = g.v[0];
+    for (T x : g.v) lo = std::min(lo, x), hi = std::max(hi, x);
+    s.min = double(lo);
+    s.max = double(hi);
+    s.mean = double(T(double(pairwise_sum<T, T>(g.v.data(), g.size())) / double(g.size())));   // numpy's mean
+    return s;
+}
+
+template <class T>
+void put_mid(Writer& w, const std::string& stem, const MidPlanes<T>& mp) {
+    for (int d = 0; d < 3; d++) w.put(stem + "_" + std::to_string(d), mp.pl[size_t(d)], mp.nc);
+}
+
+// a scalar field: its smoothed middle slices and the cube's min / max / mean (streams: also the multi-stream share of
+// the cube and of each slice)
+template <class T>
+void scalar_cube(const FieldSet& fset, const std::string& name, const std::string& stem, int64_t n, double sigma,
+                 Writer& w) {
+    const Grid<T> g = cube_component<T>(fset, name, n, 1, 0, sigma);
+    MidPlanes<T> mp(n, 1);
+    take_cube(mp, g);
+    put_mid(w, stem, mp);
+    const auto st = cube_stats(g);
+    w.t.attr(stem + "_min", st.min);
+    w.t.attr(stem + "_max", st.max);
+    w.t.attr(stem + "_mean", st.mean);
+    if (name == "streams") {
+        int64_t multi = 0;
+        for (T x : g.v) multi += double(x) > 1.0 + kStreamTol;
+        w.t.attr("streams_multi_percent", 100.0 * double(multi) / double(g.size()));
+        for (int d = 0; d < 3; d++) {
+            const auto& v = mp.pl[size_t(d)];
+            int64_t m = 0;
+            double mx = -INFINITY;
+            for (T x : v) m += double(x) > 1.0 + kStreamTol, mx = std::max(mx, double(x));
+            w.t.attr("streams_slice_max_" + std::to_string(d), mx);
+            w.t.attr("streams_slice_multi_percent_" + std::to_string(d), 100.0 * double(m) / double(v.size()));
+        }
+    }
+}
+
+// |v| (sqrt of the components' squares summed in order) or the dispersion tensor's magnitude sqrt(xx^2 + yy^2 + zz^2 +
+// 2 (xy^2 + xz^2 + yz^2)), each component smoothed first; the slices and the cube's mean
+template <class T>
+void magnitude_cube(const FieldSet& fset, const std::string& name, const std::string& stem, int64_t n, double sigma,
+                    Writer& w) {
+    const bool tensor = name == "dispersion_tensor";
+    const int64_t nc = tensor ? 6 : 3;
+    Grid<T> diag(3, n, n, n), off;
+    if (tensor) off = Grid<T>(3, n, n, n);
+    for (int64_t c = 0; c < nc; c++) {
+        const Grid<T> g = cube_component<T>(fset, name, n, nc, c, sigma);
+        // the tensor's components: xx, xy, xz, yy, yz, zz; diagonal (0, 3, 5) and off-diagonal (1, 2, 4) sums in order
+        const bool is_off = tensor && (c == 1 || c == 2 || c == 4);
+        Grid<T>& acc = is_off ? off : diag;
+        const bool first = tensor ? (c == 0 || c == 1) : c == 0;
+#pragma omp parallel for schedule(static)
+        for (int64_t q = 0; q < g.size(); q++) {
+            const T sq = g.v[size_t(q)] * g.v[size_t(q)];
+            acc.v[size_t(q)] = first ? sq : T(acc.v[size_t(q)] + sq);
+        }
+    }
+#pragma omp parallel for schedule(static)
+    for (int64_t q = 0; q < diag.size(); q++)
+        diag.v[size_t(q)] = std::sqrt(tensor ? T(diag.v[size_t(q)] + T(T(2) * off.v[size_t(q)])) : diag.v[size_t(q)]);
+    MidPlanes<T> mp(n, 1);
+    take_cube(mp, diag);
+    put_mid(w, stem, mp);
+    const auto st = cube_stats(diag);
+    w.t.attr(stem + "_mean", st.mean);
+    w.t.attr(stem + "_max", st.max);
+}
+
+
+// plot_DTFE's arrows (fields.block_mean_slice): per middle slice the in-plane velocity averaged over step x step
+// blocks of cells (edge blocks hold the remainder; density-weighted where the run deposited mass-weighted velocities,
+// the plain mean where a block's weights sum to 0), in the map's orientation (rows along the second in-plane axis),
+// the blocks' centres in Mpc, the arrows' lengths and the quiver scale (half their 95th percentile)
+void quiver_arrows(Writer& w, int64_t n, int step, double box) {
+    const int64_t nb = (n + step - 1) / step;
+    for (int d = 0; d < 3; d++) {
+        const std::string sd = std::to_string(d);
+        const auto vit = w.kept.find("velocity_" + sd);
+        if (vit == w.kept.end()) continue;
+        const std::vector<double>& vel = vit->second;            // (u, v, 3): u, v the in-plane axes in order
+        const auto wit = w.kept.find("weight_" + sd);
+        const std::vector<double>* wt = wit == w.kept.end() ? nullptr : &wit->second;
+        const int a = d == 0 ? 1 : 0, b = d == 2 ? 1 : 2;        // the in-plane velocity components
+        const size_t nbs = static_cast<size_t>(nb);
+        std::vector<double> U(nbs * nbs), V(nbs * nbs), mag(nbs * nbs), xc(nbs), yc(nbs);
+        for (int64_t q = 0; q < nb; q++) {
+            const int64_t lo = q * step, hi = std::min(n, lo + step);
+            xc[size_t(q)] = (double(lo) + 0.5 * double(hi - lo)) * box / double(n);
+            yc[size_t(q)] = xc[size_t(q)];
+        }
+        for (int64_t by = 0; by < nb; by++)               // rows: the second in-plane axis (the map's y)
+            for (int64_t bx = 0; bx < nb; bx++) {
+                double su = 0, sv = 0, sw = 0, swu = 0, swv = 0;
+                int64_t cnt = 0;
+                for (int64_t yv = by * step; yv < std::min(n, (by + 1) * step); yv++)
+                    for (int64_t xu = bx * step; xu < std::min(n, (bx + 1) * step); xu++) {
+                        const size_t cell = size_t(xu * n + yv);
+                        const double u = vel[cell * 3 + size_t(a)], v = vel[cell * 3 + size_t(b)];
+                        su += u, sv += v, cnt++;
+                        if (wt) {
+                            const double ww = (*wt)[cell];
+                            sw += ww, swu += ww * u, swv += ww * v;
+                        }
+                    }
+                const size_t k = size_t(by * nb + bx);
+                U[k] = su / double(cnt);
+                V[k] = sv / double(cnt);
+                if (wt && sw > 0) U[k] = swu / sw, V[k] = swv / sw;
+                mag[k] = std::sqrt(U[k] * U[k] + V[k] * V[k]);
+            }
+        w.t.f64("quiver_u_" + sd, U, {hsize_t(nb), hsize_t(nb)});
+        w.t.f64("quiver_v_" + sd, V, {hsize_t(nb), hsize_t(nb)});
+        w.t.f64("quiver_mag_" + sd, mag, {hsize_t(nb), hsize_t(nb)});
+        w.t.f64("quiver_x_" + sd, xc);
+        w.t.f64("quiver_y_" + sd, yc);
+        w.t.attr("quiver_scale_" + sd, np_percentile(mag, 95.0) * 0.5);
+    }
+    w.t.attr("quiver_step", int64_t(step));
+}
+
 }  // namespace
 
 int run_slices(int argc, char** argv) {
@@ -225,7 +399,8 @@ int run_slices(int argc, char** argv) {
     std::vector<std::string> fields{"density", "velocity", "divergence", "shear"};
     double smooth = 0.0;
     int threads = 0;
-    bool raw = false;
+    bool raw = false, cube_stats_on = false;
+    int quiver_step = 0;
     po::options_description opts(
         "lamina slices <snapshot dir> -o <table.h5> [options]\n\n"
         "The three middle slices of an output's density (rho/rho_bar, optionally smoothed), velocity, velocity "
@@ -233,7 +408,12 @@ int run_slices(int argc, char** argv) {
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
-        ("fields", po::value(&fields)->multitoken(), "any of density velocity divergence shear (default all four)")
+        ("fields", po::value(&fields)->multitoken(), "any of density velocity divergence shear (default those four) "
+         "and plot_PS_DTFE's: streams dispersion dispersion_tensor velmag "
+         "(smoothed at --smooth over the whole cube, component by component, with the cube's statistics)")
+        ("quiver-step", po::value(&quiver_step), "with velocity: plot_DTFE's arrows, block means over this many "
+         "cells (default 0: none)")
+        ("stats", po::bool_switch(&cube_stats_on), "also the density cube's min / max / mean (rho/rho_bar, smoothed)")
         ("smooth", po::value(&smooth), "the density's Gaussian sigma in cells (default 0: as stored)")
         ("ps-gradient", po::value(&gradient), "PS-DTFE: mean-field (default: the mean flow's derivatives) or stored")
         ("estimator", po::value(&method), "auto (default), ps or dtfe")
@@ -256,10 +436,12 @@ int run_slices(int argc, char** argv) {
         return say("lamina slices: give the snapshot folder and -o <table.h5> ('lamina slices --help')"), 2;
     if (gradient != "mean-field" && gradient != "stored") return say("lamina slices: --ps-gradient is mean-field or stored"), 2;
     if (!std::isfinite(smooth) || smooth < 0) return say("lamina slices: --smooth is a number of cells, at least 0"), 2;
-    const std::set<std::string> known{"density", "velocity", "divergence", "shear"};
+    const std::set<std::string> known{"density", "velocity", "divergence", "shear", "streams", "dispersion",
+                                      "dispersion_tensor", "velmag"};
     std::set<std::string> want;
     for (const auto& f : fields) {
-        if (!known.count(f)) return say("lamina slices: --fields takes density, velocity, divergence and shear, not '" + f + "'"), 2;
+        if (!known.count(f)) return say("lamina slices: --fields takes density, velocity, divergence, shear, streams, "
+                                        "dispersion, dispersion_tensor and velmag, not '" + f + "'"), 2;
         want.insert(f);
     }
     if (threads > 0) omp_set_num_threads(threads);
@@ -303,6 +485,42 @@ int run_slices(int argc, char** argv) {
             }
             t.attr(name + "_source", source);
             done.push_back(name);
+        }
+        if (has_vel && quiver_step > 0) quiver_arrows(w, n, quiver_step, fset.meta.box_mpc);
+        // plot_PS_DTFE's raw fields, whole cubes
+        auto by_type = [&](const std::string& field, auto fn) {
+            if (fset.dtype_bytes(field) == 8) fn(double{});
+            else fn(float{});
+        };
+        if (cube_stats_on && fset.has("density")) {
+            by_type("density", [&](auto z) {
+                using T = decltype(z);
+                Grid<T> g = cube_component<T>(fset, "density", n, 1, 0, 0.0);
+                double sm = 0;
+                int64_t cnt = 0;
+                for (int64_t q = 0; q < g.size(); q += 997, cnt++) sm += double(g.v[size_t(q)]);
+                if (density_units_of(cnt ? sm / double(cnt) : 1.0, fset.meta.rho_bar, false) == "physical") {
+                    const T rb = T(fset.meta.rho_bar);
+                    for (auto& x : g.v) x = x / rb;
+                }
+                if (smooth > 0) gaussian_filter(g, smooth, Edge::wrap);
+                const auto st = cube_stats(g);
+                t.attr("density_min", st.min);
+                t.attr("density_max", st.max);
+                t.attr("density_mean", st.mean);
+            });
+        }
+        for (const auto& [field, stem] : std::vector<std::pair<std::string, std::string>>{
+                 {"streams", "streams"}, {"dispersion", "velDisp"}}) {
+            if (!want.count(field) || !fset.has(field)) continue;
+            by_type(field, [&](auto z) { scalar_cube<decltype(z)>(fset, field, stem, n, smooth, w); });
+            done.push_back(field);
+        }
+        for (const auto& [field, src, stem] : std::vector<std::tuple<std::string, std::string, std::string>>{
+                 {"dispersion_tensor", "dispersion_tensor", "velDispMag"}, {"velmag", "velocity", "velMag"}}) {
+            if (!want.count(field) || !fset.has(src)) continue;
+            by_type(src, [&](auto z) { magnitude_cube<decltype(z)>(fset, src, stem, n, smooth, w); });
+            done.push_back(field);
         }
         t.attr("format", kFormat);
         t.attr("snapdir", snapdir);

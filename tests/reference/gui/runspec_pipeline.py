@@ -11,7 +11,7 @@ from pathlib import Path
 import runspec as _rs
 from dtfelib.cli import FIGURES_ROOT
 from dtfelib.io import plane_geometry_matches
-from runspec import (LAMBDA_TH_DEFAULT, POINTEVAL_DERIVATIVE_SMOOTH,   # the dataclass defaults
+from runspec import (POINTEVAL_DERIVATIVE_SMOOTH,   # the dataclass defaults
                      PS_DEFAULT_FIELDS, QUALITY_DEFAULT)
 
 
@@ -50,7 +50,6 @@ class PipelineSpec:
     run_mode: str = "balanced"      # DTFE_RUN_MODE (run_ps_pipeline.sh hands it on to run_ps_dtfe.sh), see RunSpec
     caustics: bool = True           # PS_CAUSTICS (on: run_ps_dtfe.sh's default, the production runs')
     caustic_cusps: bool = False     # PS_CAUSTIC_CUSPS
-    lambda_th: float = LAMBDA_TH_DEFAULT   # LAMBDA_TH
     tess_cache: str = ""            # TESSELLATION_CACHE (run_ps_pipeline.sh forwards it to run_ps_dtfe.sh)
     start_over: bool = False        # DTFE_RESUME=0 (inherited the same way), see RunSpec
     output_prefix: str = "ps_output"
@@ -131,7 +130,7 @@ class PipelineSpec:
     # ------------------------------------------------------------------ memory check
     def memory_key(self) -> str:
         return _rs._memory_key(self, ("sims", "nu", "force", "plan_only", "adaptive", "plan", "plan_key",
-                                      "figures_root", "center", "thickness", "lambda_th", "start_over")
+                                      "figures_root", "center", "thickness", "start_over")
                                + _rs.PIPELINE_RENDER_KEYS)
 
     def check_step(self, sim: str, snaps: list[int], nu: int) -> _rs.Step:
@@ -229,7 +228,8 @@ class PipelineSpec:
         out += _rs._scratch_problems(self.scratch_dir)
         pts = self.plane_points()
         pts_gb = pts * 545e-9
-        grids = _rs.grids_gb(self.grid, self.fields, _rs.job_precision(self), face=_rs.face_route_on(self))
+        grids = _rs.grids_gb(self.grid, self.fields, _rs.job_precision(self), face=_rs.face_route_on(self),
+                             twins=getattr(self, "stream_twins", ""))
         gb = grids + pts_gb
         if not self.scratch_dir and gb > 40:
             shape = f"{self.nu}^2 image plane" + (f" ({pts / 1e6:.0f}M points)" if pts != self.nu ** 2 else "")
@@ -280,8 +280,6 @@ class PipelineSpec:
             env["PLANE_WINDOW"] = " ".join(_rs._num(v) for v in w)
         if self.center.strip():
             env["CENTER"] = self.center.strip()
-        if self.lambda_th != LAMBDA_TH_DEFAULT:
-            env["LAMBDA_TH"] = f"{self.lambda_th:g}"
         env.update(_rs._run_option_env(self))
         if self.fields != PS_DEFAULT_FIELDS:
             env["FIELDS"] = " ".join(self.fields)

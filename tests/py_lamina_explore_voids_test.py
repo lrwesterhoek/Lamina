@@ -187,7 +187,7 @@ def requests(path, rng, box):
                        "half": float(rng.uniform(0.2, 2.0)), "shape": shape, "dashed": bool(rng.random() < 0.5),
                        "radius": str(rng.choice(["", "_r_v", "_r_ell"])) or None,
                        "rmin": float(rng.choice([0.0, 0.0, 3.0])), "rmax": float(rng.choice([0.0, 10.0])),
-                       "field": str(rng.choice(["density", "divergence", "streams", "tweb"])),
+                       "field": str(rng.choice(["density", "divergence", "streams", "hidden_streams"])),
                        "picks": rng.uniform(0, max(n0, n1), (25, 2)).tolist()})
     scale = [[float(rng.uniform(1, 20)), float(rng.uniform(0.5, 1)) * 10, float(rng.uniform(-180, 180)),
               float(rng.uniform(0.5, 2)), float(rng.choice([1.0, rng.uniform(0.5, 2)]))] for _ in range(20)]

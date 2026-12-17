@@ -1,6 +1,6 @@
 """Velocity divergence vs density contrast analysis across snapshots. The numbers (the slopes, the Pearson
 coefficient, the residual spread, linear theory's slope, the scatter sample and the middle planes) come from
-'lamina veldiv'; this script draws its table. The grids are named through dtfelib.FieldSet, so the script is
+'lamina veldiv'; this script draws its table. lamina finds and reads the grids, so the script is
 method- (DTFE / PS-DTFE), simulation- and snapshot-agnostic. Snapshots without fields on disk are skipped."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
@@ -11,9 +11,8 @@ import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.colors as colors
 from dtfelib.figures import save_figure
-from dtfelib import FieldSet
 from dtfelib import lamina
-from dtfelib.cli import make_parser, snapdir_path, add_ps_gradient_arg, mean_field_wanted
+from dtfelib.cli import make_parser, snapdir_path, add_ps_gradient_arg
 from dtfelib.cli import snapshot_series, run_series, report_series
 from dtfelib import config
 from dtfelib import figures as style
@@ -34,18 +33,19 @@ SLICE_PLANES_TO_PLOT = [0, 1, 2]
 SLICE_PLANES = config.SLICE_PLANES
 
 
-def veldiv_table(fs, redshift, args, work):
-    """'lamina veldiv' for the grids fs names, with this script's settings (smoothing, threshold, linear regime,
-    linear theory at 'redshift' in the snapshot header's cosmology (Planck 2015 for what the header lacks), the scatter
-    sample of SAMPLE_SIZE drawn with the seed CORRELATION_SEED): its table,
-    the planes and the sample in the grids' own precision."""
+def veldiv_table(snapdir, redshift, args, work):
+    """'lamina veldiv' for the snapshot folder's grids (--estimator/--prefix/--raw as given), with this script's
+    settings (smoothing, threshold, linear regime, linear theory at 'redshift' in the snapshot header's cosmology
+    (Planck 2015 for what the header lacks), the scatter sample of SAMPLE_SIZE drawn with the seed CORRELATION_SEED):
+    its table, the planes and the sample in the grids' own precision."""
     out = Path(work) / "veldiv.h5"
-    lamina.run("veldiv", fs.snapdir, "-o", out, "--estimator", fs.method, "--prefix", fs.prefix.rstrip("."),
-               *(["--raw"] if not fs.averaged else []), "--ps-gradient", args.ps_gradient,
+    lamina.run("veldiv", snapdir, "-o", out, "--estimator", args.method,
+               *(["--prefix", args.prefix.rstrip(".")] if args.prefix else []),
+               *(["--raw"] if args.raw else []), "--ps-gradient", args.ps_gradient,
                "--smooth", repr(float(args.smooth)), "--threshold", repr(float(THRESHOLD)),
                "--linear-lo", repr(float(LINEAR_REGIME_RANGE[0])), "--linear-hi", repr(float(LINEAR_REGIME_RANGE[1])),
                "--redshift", repr(float(redshift)), "--sample", str(int(SAMPLE_SIZE)),
-               "--seed", str(int(config.CORRELATION_SEED)))
+               "--seed", str(int(config.CORRELATION_SEED)), say=None)
     t = lamina.read_table(out)
     dtype = np.float32 if t["@grid_bytes"] == 4 else np.float64
     for k, v in t.items():
@@ -173,57 +173,26 @@ def create_residual_plot(residual_slice, slice_dim, box_size, residual_norm, red
     save_figure(fig, filepath, bbox_inches='tight', facecolor='white')
     plt.close(fig)
 
-def _ps_divergence_source(args, fs=None):
-    """Which divergence a PS-DTFE run of this script uses, for the log and the summary file. fs: the grids read; a
-    face-gradient run's stored grid is the mean field itself, read with either '--ps-gradient' choice."""
-    choice = "mean-field" if mean_field_wanted(args) else "stored"
-    if fs is not None and fs.face_gradient:
-        return (f"mean field div<v> (the binary's grid, from exact face sums: a face-gradient run; "
-                f"--ps-gradient {choice})")
-    if mean_field_wanted(args):
-        return "mean field div<v> (FFT divergence of the velocity grid; --ps-gradient mean-field)"
-    return "stored stream average <div v> (the binary's grid; --ps-gradient stored)"
-
-
 def process_snapshot(snapshot, redshift, args):
     print(f"\nProcessing snapshot {snapshot} (z={redshift:.2f})")
 
     snapdir = snapdir_path(args.sim, snapshot, args.data_root)   # flat or per-family layout
 
+    print("Loading fields, computing the regression slopes and linear theory (lamina veldiv)")
     try:
-        try:
-            fs = FieldSet(snapdir, method=args.method, averaged=not args.raw, prefix=args.prefix)
-        except ValueError:
-            if args.method != 'auto':
-                raise
-            # both ps_output.* and output.* on disk: keep this script's historical
-            # default (standard DTFE) so a plain run reproduces previous behavior
-            print("  both PS and DTFE fields present; using --estimator dtfe")
-            fs = FieldSet(snapdir, method='dtfe', averaged=not args.raw)
-        print("Loading fields")
-        # the density (rho/rho_bar for BOTH methods) and the mean-field div<v> for BOTH methods by default: standard
-        # DTFE's stored grid, PS's stored one of a face-gradient run, else computed from its velocity grid;
-        # '--ps-gradient stored' reads the PS grid as stored (the stream average of a run without the face gradient)
-        for name, mean_field in (('density', False), ('divergence', mean_field_wanted(args))):
-            if not fs.has(name, mean_field=mean_field):
-                source = 'velocity' if mean_field and fs.method == 'ps' and not fs.face_gradient else name
-                raise FileNotFoundError(f"{fs._field_path(source)} (field {source!r}, method {fs.method!r})")
-        if fs.method == 'ps':
-            print(f"  PS divergence: {_ps_divergence_source(args, fs)}")
-    except FileNotFoundError as e:
+        with tempfile.TemporaryDirectory(prefix="veldiv_") as work:
+            t, dtype = veldiv_table(snapdir, redshift, args, work)
+    except RuntimeError as e:                 # lamina's own message: no folder, no density or divergence grid...
         print(f"skipping snapshot {snapshot} (no {args.method} fields): {e}")
         return None
-
-    box_size = fs.meta.box_mpc
 
     output_path = Path(OUTPUT_DIR) / f'snapshot_{snapshot}_z{redshift:.2f}'
     output_path.mkdir(parents=True, exist_ok=True)
 
     try:
-        print("Computing cosmological parameters")
-        print("Computing regression slopes")
-        with tempfile.TemporaryDirectory(prefix="veldiv_") as work:
-            t, dtype = veldiv_table(fs, redshift, args, work)
+        box_size, method = float(t['@box_mpc']), str(t['@method'])
+        if method == 'ps':
+            print(f"  PS divergence: {t['@divergence_source']}")
         a_scale = t['@a']
         H_z = t['@H_z']
         f_growth = t['@f_growth']
@@ -264,19 +233,15 @@ def process_snapshot(snapshot, redshift, args):
         create_linear_fit_plot(delta_sample, velDiv_sample, slope_reg, slope_theory,
                              LINEAR_REGIME_RANGE, redshift, output_path)
 
-        delta_slice_stats = t['delta_slice0']
-        velDiv_slice_stats = t['divergence_slice0']
-        residual_slice_stats = t['residual_slice0']
-
         summary_file = output_path / f'analysis_summary_z{redshift:.2f}.txt'
         with open(summary_file, 'w') as f:
             f.write("Velocity Divergence-Density Analysis Summary\n")
             f.write(f"Snapshot: {snapshot}, Redshift: {redshift:.2f}\n")
             # what the numbers were made from: the folder is shared by every simulation and estimator
-            f.write(f"Simulation: {args.sim}, estimator: {fs.method}, grids: {fs.prefix.rstrip('.')}*"
+            f.write(f"Simulation: {args.sim}, estimator: {method}, grids: {str(t['@prefix']).rstrip('.')}*"
                     f"{', raw' if args.raw else ''}\n")
-            if fs.method == 'ps':                   # (a standard-DTFE summary is unchanged: its grid is the mean field)
-                f.write(f"Divergence: {_ps_divergence_source(args, fs)}\n")
+            if method == 'ps':                      # (a standard-DTFE summary is unchanged: its grid is the mean field)
+                f.write(f"Divergence: {t['@divergence_source']}\n")
             f.write(f"{'='*50}\n\n")
             f.write("Cosmological Parameters:\n")
             f.write(f"  Scale factor a = {a_scale:.4f}\n")
@@ -290,9 +255,9 @@ def process_snapshot(snapshot, redshift, args):
             f.write(f"  Linear-regime Pearson r = {pearson_r:.4f}\n")
             f.write(f"  Residual RMS (linear regime) = {residual_rms:.2f} km/s/Mpc\n\n")
             f.write("Field Statistics (from YZ plane slice):\n")
-            f.write(f"  Delta range: [{np.min(delta_slice_stats):.3f}, {np.max(delta_slice_stats):.3f}]\n")
-            f.write(f"  VelDiv range: [{np.min(velDiv_slice_stats):.1f}, {np.max(velDiv_slice_stats):.1f}] km/s/Mpc\n")
-            f.write(f"  Residual range: [{np.min(residual_slice_stats):.1f}, {np.max(residual_slice_stats):.1f}] km/s/Mpc\n")
+            f.write(f"  Delta range: [{t['@delta_slice0_min']:.3f}, {t['@delta_slice0_max']:.3f}]\n")
+            f.write(f"  VelDiv range: [{t['@divergence_slice0_min']:.1f}, {t['@divergence_slice0_max']:.1f}] km/s/Mpc\n")
+            f.write(f"  Residual range: [{t['@residual_slice0_min']:.1f}, {t['@residual_slice0_max']:.1f}] km/s/Mpc\n")
         
         print(f"Completed snapshot {snapshot}")
         # this snapshot's numbers for the evolution summary, at the precision its summary file carries (the

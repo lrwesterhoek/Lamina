@@ -1,241 +1,127 @@
+"""The critical points' heights per kind: pdf with a Gaussian fit, cdf, number density above a threshold, summary.
+
+Draws 'lamina fieldstats' tables (lamina.fieldstats_of): every number (histograms, fits, cdfs, densities, the Morse
+sum, the summary's statistics) comes from lamina; this script only lays them out.
+"""
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
-from scipy.optimize import curve_fit
-from scipy.stats import norm
-import warnings
 from dtfelib.figures import save_figure
 from dtfelib.cli import make_parser, sim_dir
 from dtfelib.cli import run_series, report_series
 from dtfelib import config
 from dtfelib import figures as style
-from dtfelib import pipeline
 from dtfelib import lamina
 
 style.apply()
-warnings.filterwarnings('ignore')
 
 OUTPUT_DIR = config.figures_path('critical_points')
 
+# (table name, label, colour, marker) in the order the pdf and cdf figures draw them
+KINDS = [('minima', 'Minima', 'blue', 'o'), ('saddle1', '1-saddle', 'green', 's'),
+         ('saddle2', '2-saddle', 'purple', '^'), ('maxima', 'Maxima', 'red', 'd')]
+# the summary's names (the old script's keys)
+NAMES = {'minima': 'Minima', 'saddle1': '1saddle', 'saddle2': '2saddle', 'maxima': 'Maxima'}
 
 
+def _finish(ax, title, redshift, output_path, legend_loc):
+    if redshift is not None:
+        title += f' (z={redshift:.2f})'
+    style.set_title(ax, title, fontsize=16)
+    ax.legend(loc=legend_loc, framealpha=0.7)
+    ax.grid(True, linestyle='--', alpha=0.3)
+    plt.tight_layout()
+    if output_path:
+        save_figure(plt.gcf(), output_path, bbox_inches='tight')
+        plt.close()
+    else:
+        plt.show()
 
-def compute_pdf(values, bins):
-    if len(values) == 0:
-        bin_centers = 0.5 * (bins[:-1] + bins[1:])
-        return bin_centers, np.zeros_like(bin_centers)
-    
-    counts, bin_edges = np.histogram(values, bins=bins, density=True)
-    bin_centers = 0.5 * (bin_edges[:-1] + bin_edges[1:])
-    counts = np.nan_to_num(counts, nan=0.0, posinf=0.0, neginf=0.0)
-    
-    return bin_centers, counts
 
-def compute_cdf(values, bins):
-    if len(values) == 0:
-        return bins[1:], np.zeros(len(bins)-1)
-    
-    counts, bin_edges = np.histogram(values, bins=bins)
-    cdf = np.cumsum(counts) / len(values)
-    
-    return bin_edges[1:], cdf
-
-def gaussian(x, A, mu, sigma):
-    return A * np.exp(-(x - mu)**2 / (2 * sigma**2))
-
-def fit_gaussian(x_vals, y_vals):
-    if len(x_vals) == 0 or len(y_vals) == 0:
-        return [0.0, 0.0, 1.0], None
-    
-    valid_mask = np.isfinite(x_vals) & np.isfinite(y_vals) & (y_vals >= 0)
-    if not np.any(valid_mask):
-        return [0.0, 0.0, 1.0], None
-    
-    x_clean = x_vals[valid_mask]
-    y_clean = y_vals[valid_mask]
-    
-    if len(x_clean) < 3 or np.max(y_clean) == 0:
-        return [0.0, 0.0, 1.0], None
-    
-    A_guess = np.max(y_clean)
-    mu_guess = x_clean[np.argmax(y_clean)]
-    sigma_guess = 1.0
-    p0 = [A_guess, mu_guess, sigma_guess]
-    
-    try:
-        popt, pcov = curve_fit(gaussian, x_clean, y_clean, p0=p0)
-        return popt, pcov
-    except (RuntimeError, ValueError):
-        return p0, None
-
-def plot_pdfs(nu_values, redshift=None, output_path=None):
-    nbins = 200
-    bins = np.linspace(-4, 4, nbins+1)
-    
-    bin_centers_minima, pdf_minima = compute_pdf(nu_values['minima'], bins)
-    bin_centers_maxima, pdf_maxima = compute_pdf(nu_values['maxima'], bins)
-    bin_centers_1saddle, pdf_1saddle = compute_pdf(nu_values['1saddle'], bins)
-    bin_centers_2saddle, pdf_2saddle = compute_pdf(nu_values['2saddle'], bins)
-    
-    popt_min, _ = fit_gaussian(bin_centers_minima, pdf_minima)
-    popt_max, _ = fit_gaussian(bin_centers_maxima, pdf_maxima)
-    popt_1s, _ = fit_gaussian(bin_centers_1saddle, pdf_1saddle)
-    popt_2s, _ = fit_gaussian(bin_centers_2saddle, pdf_2saddle)
-    
-    xfine = np.linspace(-4, 4, 400)
-    fit_minima = gaussian(xfine, *popt_min)
-    fit_maxima = gaussian(xfine, *popt_max)
-    fit_1saddle = gaussian(xfine, *popt_1s)
-    fit_2saddle = gaussian(xfine, *popt_2s)
-    
+def plot_pdfs(t, redshift=None, output_path=None):
     fig, ax = plt.subplots(figsize=(12, 8))
-    
-    if len(nu_values['minima']) > 0:
-        ax.plot(bin_centers_minima, pdf_minima, marker="o", ls="", ms=3, color='blue', alpha=0.5)
-        ax.plot(xfine, fit_minima, color="blue", lw=2.0, 
-                label=f"Minima Fit (N={len(nu_values['minima'])}, μ={popt_min[1]:.3f}, σ={popt_min[2]:.3f})")
-    
-    if len(nu_values['1saddle']) > 0:
-        ax.plot(bin_centers_1saddle, pdf_1saddle, marker="s", ls="", ms=3, color='green', alpha=0.5)
-        ax.plot(xfine, fit_1saddle, color="green", lw=2.0, 
-                label=f"1-saddle Fit (N={len(nu_values['1saddle'])}, μ={popt_1s[1]:.3f}, σ={popt_1s[2]:.3f})")
-    
-    if len(nu_values['2saddle']) > 0:
-        ax.plot(bin_centers_2saddle, pdf_2saddle, marker="^", ls="", ms=3, color='purple', alpha=0.5)
-        ax.plot(xfine, fit_2saddle, color="purple", lw=2.0, 
-                label=f"2-saddle Fit (N={len(nu_values['2saddle'])}, μ={popt_2s[1]:.3f}, σ={popt_2s[2]:.3f})")
-    
-    if len(nu_values['maxima']) > 0:
-        ax.plot(bin_centers_maxima, pdf_maxima, marker="d", ls="", ms=3, color='red', alpha=0.5)
-        ax.plot(xfine, fit_maxima, color="red", lw=2.0, 
-                label=f"Maxima Fit (N={len(nu_values['maxima'])}, μ={popt_max[1]:.3f}, σ={popt_max[2]:.3f})")
-    
+    for k, label, color, marker in KINDS:
+        n = t[f'@n_{k}']
+        if not n:
+            continue
+        _a, mu, sigma = t[f'fit_{k}']
+        ax.plot(t['pdf_centres'], t[f'pdf_{k}'], marker=marker, ls="", ms=3, color=color, alpha=0.5)
+        ax.plot(t['fine_x'], t[f'fit_curve_{k}'], color=color, lw=2.0,
+                label=f"{label} Fit (N={n}, μ={mu:.3f}, σ={sigma:.3f})")
     ax.set_xlabel("Normalized Density Threshold ν")
     ax.set_ylabel("Probability Density")
     ax.set_xlim(-4, 4)
     ax.set_ylim(0, None)
-    
-    title = "Probability Density Functions of Critical Points"
-    if redshift is not None:
-        title += f' (z={redshift:.2f})'
-    style.set_title(ax, title, fontsize=16)
-    ax.legend(loc='upper right', framealpha=0.7)
-    ax.grid(True, linestyle='--', alpha=0.3)
-    
-    plt.tight_layout()
-    
-    if output_path:
-        save_figure(plt.gcf(), output_path, bbox_inches='tight')
-        plt.close()
-    else:
-        plt.show()
-    
-    return {
-        'minima': popt_min,
-        '1saddle': popt_1s,
-        '2saddle': popt_2s,
-        'maxima': popt_max
-    }
+    _finish(ax, "Probability Density Functions of Critical Points", redshift, output_path, 'upper right')
 
-def plot_cdfs(nu_values, redshift=None, output_path=None):
-    nbins = 200
-    bins = np.linspace(-4, 4, nbins+1)
-    
-    bin_edges_minima, cdf_minima = compute_cdf(nu_values['minima'], bins)
-    bin_edges_maxima, cdf_maxima = compute_cdf(nu_values['maxima'], bins)
-    bin_edges_1saddle, cdf_1saddle = compute_cdf(nu_values['1saddle'], bins)
-    bin_edges_2saddle, cdf_2saddle = compute_cdf(nu_values['2saddle'], bins)
-    
+
+def plot_cdfs(t, redshift=None, output_path=None):
     fig, ax = plt.subplots(figsize=(12, 8))
-    
-    if len(nu_values['minima']) > 0:
-        ax.plot(bin_edges_minima, cdf_minima, label=f"Minima (N={len(nu_values['minima'])})", color='blue', lw=2.0)
-    if len(nu_values['1saddle']) > 0:
-        ax.plot(bin_edges_1saddle, cdf_1saddle, label=f"1-saddle (N={len(nu_values['1saddle'])})", color='green', lw=2.0)
-    if len(nu_values['2saddle']) > 0:
-        ax.plot(bin_edges_2saddle, cdf_2saddle, label=f"2-saddle (N={len(nu_values['2saddle'])})", color='purple', lw=2.0)
-    if len(nu_values['maxima']) > 0:
-        ax.plot(bin_edges_maxima, cdf_maxima, label=f"Maxima (N={len(nu_values['maxima'])})", color='red', lw=2.0)
-    
-    xfine = np.linspace(-4, 4, 400)
-    ax.plot(xfine, norm.cdf(xfine), label="Standard Normal", color='black', lw=1.5, ls='--')
-    
+    x = t['pdf_edges'][1:]
+    for k, label, color, _marker in KINDS:
+        if t[f'@n_{k}']:
+            ax.plot(x, t[f'cdf_{k}'], label=f"{label} (N={t[f'@n_{k}']})", color=color, lw=2.0)
+    ax.plot(t['fine_x'], t['normal_cdf'], label="Standard Normal", color='black', lw=1.5, ls='--')
     ax.set_xlabel("Normalized Density Threshold ν")
     ax.set_ylabel("Cumulative Probability")
     ax.set_xlim(-4, 4)
     ax.set_ylim(0, 1.05)
-    
-    title = "Cumulative Distribution Functions of Critical Points"
-    if redshift is not None:
-        title += f' (z={redshift:.2f})'
-    style.set_title(ax, title, fontsize=16)
-    ax.legend(loc='lower right', framealpha=0.7)
-    ax.grid(True, linestyle='--', alpha=0.3)
     ax.axhline(y=0.5, color='black', linestyle=':', alpha=0.5)
-    
-    plt.tight_layout()
-    
-    if output_path:
-        save_figure(plt.gcf(), output_path, bbox_inches='tight')
-        plt.close()
-    else:
-        plt.show()
+    _finish(ax, "Cumulative Distribution Functions of Critical Points", redshift, output_path, 'lower right')
 
-def plot_number_density_vs_threshold(nu_values, box_size_mpc, redshift=None, output_path=None):
-    volume = box_size_mpc**3
-    thresholds = np.linspace(-4, 4, 100)
-    
-    maxima_density = np.zeros_like(thresholds)
-    minima_density = np.zeros_like(thresholds)
-    saddle1_density = np.zeros_like(thresholds)
-    saddle2_density = np.zeros_like(thresholds)
-    
-    for i, threshold in enumerate(thresholds):
-        if len(nu_values['maxima']) > 0:
-            maxima_density[i] = np.sum(nu_values['maxima'] > threshold) / volume
-        if len(nu_values['minima']) > 0:
-            minima_density[i] = np.sum(nu_values['minima'] > threshold) / volume
-        if len(nu_values['1saddle']) > 0:
-            saddle1_density[i] = np.sum(nu_values['1saddle'] > threshold) / volume
-        if len(nu_values['2saddle']) > 0:
-            saddle2_density[i] = np.sum(nu_values['2saddle'] > threshold) / volume
-    
+
+def plot_number_density_vs_threshold(t, redshift=None, output_path=None):
     fig, ax = plt.subplots(figsize=(12, 8))
-    
-    if len(nu_values['maxima']) > 0:
-        ax.plot(thresholds, maxima_density, color='red', lw=2.0, label=f"Maxima (N={len(nu_values['maxima'])})")
-    if len(nu_values['1saddle']) > 0:
-        ax.plot(thresholds, saddle1_density, color='green', lw=2.0, label=f"1-Saddle (N={len(nu_values['1saddle'])})")
-    if len(nu_values['2saddle']) > 0:
-        ax.plot(thresholds, saddle2_density, color='purple', lw=2.0, label=f"2-Saddle (N={len(nu_values['2saddle'])})")
-    if len(nu_values['minima']) > 0:
-        ax.plot(thresholds, minima_density, color='blue', lw=2.0, label=f"Minima (N={len(nu_values['minima'])})")
-    
-    total_density = maxima_density + minima_density + saddle1_density + saddle2_density
-    total_count = sum(len(nu_values[k]) for k in nu_values)
-    ax.plot(thresholds, total_density, color='black', lw=3.0, ls='--', label=f"Total (N={total_count})")
-    
+    x = t['threshold_x']
+    for k, label, color in (('maxima', 'Maxima', 'red'), ('saddle1', '1-Saddle', 'green'),
+                            ('saddle2', '2-Saddle', 'purple'), ('minima', 'Minima', 'blue')):
+        if t[f'@n_{k}']:
+            ax.plot(x, t[f'number_density_{k}'], color=color, lw=2.0, label=f"{label} (N={t[f'@n_{k}']})")
+    ax.plot(x, t['number_density_total'], color='black', lw=3.0, ls='--', label=f"Total (N={t['@n_total']})")
     ax.set_xlabel("Normalized Density Threshold ν")
     ax.set_ylabel("Number Density (Mpc$^{-3}$)")
     ax.set_xlim(-4, 4)
     ax.set_yscale('log')
+    _finish(ax, "Number Density of Critical Points vs. Density Threshold", redshift, output_path, 'upper right')
 
-    title = "Number Density of Critical Points vs. Density Threshold"
-    if redshift is not None:
-        title += f' (z={redshift:.2f})'
-    style.set_title(ax, title, fontsize=16)
-    ax.legend(loc='upper right', framealpha=0.7)
-    ax.grid(True, linestyle='--', alpha=0.3)
-    
-    plt.tight_layout()
-    
-    if output_path:
-        save_figure(plt.gcf(), output_path, bbox_inches='tight')
-        plt.close()
-    else:
-        plt.show()
+
+def write_summary(t, snapshot, redshift, sim, path):
+    total = t['@n_total']
+    lines = ["Critical Point Analysis Summary",
+             f"Snapshot: {snapshot}, Redshift: {redshift:.2f}",
+             # what the numbers were made from: the folder is shared by every simulation and estimator
+             f"Simulation: {sim}, estimator: {t['@method']}, grids: {t['@grids']}*",
+             "=" * 50, "",
+             "Parameters:",
+             f"  Box size: {t['@box_mpc']:g} Mpc",
+             f"  Grid resolution: {t['@n_grid']}³",
+             f"  Smoothing sigma: {t['@sigma_cells']:g} cells ({t['@sigma_mpc']:.4g} Mpc)",
+             f"  Gradient threshold (saddles): {t['@gradient_threshold']:g}",
+             f"  Footprint / dedup distance: {t['@footprint']}",
+             "  Detection: unified pipeline catalog (extrema via footprint filters,",
+             "             saddles via gradient candidates + eigenvalue signature)", "",
+             "Critical Point Counts:"]
+    for k in ('maxima', 'minima', 'saddle1', 'saddle2'):
+        lines.append(f"  {NAMES[k].capitalize()}: {t[f'@n_{k}']} ({t[f'@percent_{k}']:.1f}%, "
+                     f"{t[f'@density_{k}']:.6e} Mpc⁻³)")
+    lines += [f"  Total: {total} ({t['@density_total']:.6e} Mpc⁻³)", "",
+              "Morse alternating sum (minima - 1saddle + 2saddle - maxima):",
+              f"  chi = {t['@chi']}   (expected ~ 0 on a periodic box; |chi|/total = {t['@chi_fraction']:.3f})"
+              if total else f"  chi = {t['@chi']}", "",
+              "Data statistics of nu per type (non-parametric):"]
+    order = ('minima', 'saddle1', 'saddle2', 'maxima')
+    for k in order:
+        if t[f'@n_{k}']:
+            lines.append(f"  {NAMES[k].capitalize()}: mean={t[f'@nu_mean_{k}']:.4f}, "
+                         f"std={t[f'@nu_std_{k}']:.4f}, median={t[f'@nu_median_{k}']:.4f}")
+    lines += ["", "Gaussian Fit Parameters (PDF):"]
+    for k in order:
+        a, mu, sigma = t[f'fit_{k}']
+        lines.append(f"  {NAMES[k].capitalize()}: A={a:.4f}, μ={mu:.4f}, σ={sigma:.4f}")
+    path.write_text("\n".join(lines) + "\n")
+
 
 def process_snapshot(snapshot, redshift, args):
 
@@ -245,91 +131,22 @@ def process_snapshot(snapshot, redshift, args):
     output_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        p = pipeline.products(snapshot, redshift, sim=args.sim, method=args.method, prefix=args.prefix,
-                              data_root=args.data_root)
-        fl = lamina.fields_of(p)
-        box_size = p.fs.meta.box_mpc
-        grid_n = p.fs.grid_n
-        p.release()
-
-        # the smoothed contrast's float32 values (the table holds them exactly as float64), in units of its spread
-        mean, std = fl['@field_mean'], fl['@field_std']
-        nu_values = {name: (np.asarray(fl[f'{t}_values'], dtype=np.float32) - mean) / std
-                     for name, t in (('minima', 'minima'), ('maxima', 'maxima'),
-                                     ('1saddle', 'saddle1'), ('2saddle', 'saddle2'))}
+        t = lamina.fieldstats_of(args.sim, snapshot, args.method or 'auto', args.prefix, args.data_root, say=print)
 
         print("  Creating visualizations")
-        
-        pdf_params = plot_pdfs(
-            nu_values, redshift=redshift,
-            output_path=output_dir / f"critical_point_pdfs_z{redshift:.2f}.png"
-        )
-        
-        plot_cdfs(
-            nu_values, redshift=redshift,
-            output_path=output_dir / f"critical_point_cdfs_z{redshift:.2f}.png"
-        )
-
+        plot_pdfs(t, redshift=redshift, output_path=output_dir / f"critical_point_pdfs_z{redshift:.2f}.png")
+        plot_cdfs(t, redshift=redshift, output_path=output_dir / f"critical_point_cdfs_z{redshift:.2f}.png")
         plot_number_density_vs_threshold(
-            nu_values, box_size_mpc=box_size, redshift=redshift,
-            output_path=output_dir / f"number_density_vs_threshold_z{redshift:.2f}.png"
-        )
-        
-        summary_file = output_dir / f'critical_point_analysis_summary_z{redshift:.2f}.txt'
-        
-        total_counts = {
-            'maxima': len(nu_values['maxima']),
-            'minima': len(nu_values['minima']),
-            '1saddle': len(nu_values['1saddle']),
-            '2saddle': len(nu_values['2saddle'])
-        }
-        total_count = sum(total_counts.values())
-        volume = box_size**3
+            t, redshift=redshift, output_path=output_dir / f"number_density_vs_threshold_z{redshift:.2f}.png")
+        write_summary(t, snapshot, redshift, args.sim,
+                      output_dir / f'critical_point_analysis_summary_z{redshift:.2f}.txt')
 
-        with open(summary_file, 'w') as f:
-            f.write("Critical Point Analysis Summary\n")
-            f.write(f"Snapshot: {snapshot}, Redshift: {redshift:.2f}\n")
-            # what the numbers were made from: the folder is shared by every simulation and estimator
-            f.write(f"Simulation: {args.sim}, estimator: {p.fs.method}, grids: {p.fs.prefix.rstrip('.')}*\n")
-            f.write(f"{'='*50}\n\n")
-            f.write("Parameters:\n")
-            f.write(f"  Box size: {box_size:g} Mpc\n")
-            f.write(f"  Grid resolution: {grid_n}³\n")
-            f.write(f"  Smoothing sigma: {fl['@sigma_cells']:g} cells ({fl['@sigma_mpc']:.4g} Mpc)\n")
-            f.write(f"  Gradient threshold (saddles): {fl['@gradient_threshold']:g}\n")
-            f.write(f"  Footprint / dedup distance: {fl['@footprint']}\n")
-            f.write("  Detection: unified pipeline catalog (extrema via footprint filters,\n")
-            f.write("             saddles via gradient candidates + eigenvalue signature)\n\n")
-            f.write("Critical Point Counts:\n")
-            for cp_type, count in total_counts.items():
-                percentage = 100.0 * count / total_count if total_count > 0 else 0.0
-                density = count / volume
-                f.write(f"  {cp_type.capitalize()}: {count} ({percentage:.1f}%, {density:.6e} Mpc⁻³)\n")
-            f.write(f"  Total: {total_count} ({total_count/volume:.6e} Mpc⁻³)\n\n")
-            chi = (total_counts['minima'] - total_counts['1saddle']
-                   + total_counts['2saddle'] - total_counts['maxima'])
-            f.write("Morse alternating sum "
-                    "(minima - 1saddle + 2saddle - maxima):\n")
-            f.write(f"  chi = {chi}   (expected ~ 0 on a periodic box; "
-                    f"|chi|/total = {abs(chi)/total_count:.3f})\n\n" if total_count
-                    else f"  chi = {chi}\n\n")
-            f.write("Data statistics of nu per type (non-parametric):\n")
-            for cp_type in ['minima', '1saddle', '2saddle', 'maxima']:
-                v = nu_values[cp_type]
-                if len(v):
-                    f.write(f"  {cp_type.capitalize()}: mean={np.mean(v):.4f}, "
-                            f"std={np.std(v):.4f}, median={np.median(v):.4f}\n")
-            f.write("\nGaussian Fit Parameters (PDF):\n")
-            for cp_type in ['minima', '1saddle', '2saddle', 'maxima']:
-                if cp_type in pdf_params:
-                    params = pdf_params[cp_type]
-                    f.write(f"  {cp_type.capitalize()}: A={params[0]:.4f}, μ={params[1]:.4f}, σ={params[2]:.4f}\n")
-        
-        print(f"  Found {total_count} critical points")
+        total = t['@n_total']
+        print(f"  Found {total} critical points")
         # this snapshot's numbers for the evolution summary, at the precision its summary file carries (the
         # same figures as a summary rebuilt from those files)
-        frac = {k: float(f"{100.0 * c / total_count if total_count > 0 else 0.0:.1f}") for k, c in total_counts.items()}
-        return {"redshift": redshift, "total_density": float(f"{total_count / volume:.6e}"), **frac}
+        frac = {NAMES[k].lower(): float(f"{t[f'@percent_{k}']:.1f}") for k in ('maxima', 'minima', 'saddle1', 'saddle2')}
+        return {"redshift": redshift, "total_density": float(f"{t['@density_total']:.6e}"), **frac}
 
     except FileNotFoundError:
         method_label = 'ps/dtfe' if args.method == 'auto' else args.method

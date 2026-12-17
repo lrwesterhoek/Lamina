@@ -201,18 +201,14 @@ def get_cosmology_params(z, H0=67.74, Omega_m0=0.3089, Omega_Lambda0=0.6911):
 # ---------------------------------------------------------------- mean-field velocity derivatives
 # Standard DTFE stores the gradient of its single-valued velocity field, PS-DTFE the stream average <grad v>. These
 # give a PS output the standard quantity by spectral (FFT) differentiation of the velocity GRID on the periodic box,
-# in the binary's conventions (gradient c = a*3 + b holds dv_a/dx_b; V-web eigenvalues DESCENDING of
-# -sqrt(a)/(2 H0) (g + g^T), Hoffman et al. 2012). Units: per Mpc; pass the RAW u-unit grid (scaled=False) for the binary's.
-MEAN_FIELD_NAMES = ("gradient", "divergence", "shear", "vorticity", "vweb", "vweb_eigenvalues")
-_MF_NCOMP = {"gradient": 9, "divergence": 1, "shear": 5, "vorticity": 3, "vweb": 1, "vweb_eigenvalues": 3}
-_VWEB_PAIRS = ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))     # symmetricEigenvalues3x3's argument order
-_EIG_SLAB_CELLS = 1 << 20     # cells per eigenvalue slab (bounds Cardano's float64 temporaries)
+# in the binary's conventions (gradient c = a*3 + b holds dv_a/dx_b). Units: per Mpc; pass the RAW u-unit grid (scaled=False) for the binary's.
+MEAN_FIELD_NAMES = ("gradient", "divergence", "shear", "vorticity")
+_MF_NCOMP = {"gradient": 9, "divergence": 1, "shear": 5, "vorticity": 3}
 
 
 def _velgrad_terms(name: str) -> list:
     """The output components of 'name' as linear combinations of g_ab = dv_a/dx_b: one list of (a, b, coef) per
-    component, in the binary's component order. 'vweb_tensor' = g_ab + g_ba over _VWEB_PAIRS (the V-web's
-    -sqrt(a)/(2 H0) is applied with the eigenvalues)."""
+    component, in the binary's component order."""
     if name == "gradient":
         return [[(a, b, 1.0)] for a in range(3) for b in range(3)]
     if name == "divergence":
@@ -228,8 +224,6 @@ def _velgrad_terms(name: str) -> list:
         return out
     if name == "vorticity":
         return [[(i, j, 0.5), (j, i, -0.5)] for i in range(3) for j in range(i + 1, 3)]
-    if name == "vweb_tensor":
-        return [[(a, a, 2.0)] if a == b else [(a, b, 1.0), (b, a, 1.0)] for a, b in _VWEB_PAIRS]
     raise KeyError(f"no mean-field derivative {name!r}; known: {', '.join(MEAN_FIELD_NAMES)}")
 
 
@@ -243,52 +237,16 @@ def _wavenumbers(n: int, box_mpc: float, half: bool) -> np.ndarray:
     return k
 
 
-def symmetric_eigenvalues3(a00, a01, a02, a11, a12, a22) -> np.ndarray:
-    """Eigenvalues of the symmetric 3x3 matrices [[a00 a01 a02] [a01 a11 a12] [a02 a12 a22]], DESCENDING along a new
-    last axis, in float64: the binary's symmetricEigenvalues3x3 (Cardano's formula in double, the acos argument
-    clamped to [-1, 1]), vectorized. Inputs broadcast; any float dtype."""
-    a00, a01, a02, a11, a12, a22 = (np.asarray(x, dtype=np.float64) for x in (a00, a01, a02, a11, a12, a22))
-    p1 = a01 * a01 + a02 * a02 + a12 * a12
-    q = (a00 + a11 + a22) / 3.0
-    b00, b11, b22 = a00 - q, a11 - q, a22 - q
-    p = np.sqrt((b00 * b00 + b11 * b11 + b22 * b22 + 2.0 * p1) / 6.0)
-    iso = p < 1.0e-15
-    inv_p = 1.0 / np.where(iso, 1.0, p)
-    B00, B01, B02, B11, B12, B22 = b00 * inv_p, a01 * inv_p, a02 * inv_p, b11 * inv_p, a12 * inv_p, b22 * inv_p
-    det = B00 * (B11 * B22 - B12 * B12) - B01 * (B01 * B22 - B12 * B02) + B02 * (B01 * B12 - B11 * B02)
-    phi = np.arccos(np.clip(det / 2.0, -1.0, 1.0)) / 3.0
-    e0 = q + 2.0 * p * np.cos(phi)
-    e2 = q + 2.0 * p * np.cos(phi + 2.0 * np.pi / 3.0)
-    e1 = 3.0 * q - e0 - e2                                  # the trace identity, as the binary
-    ev = np.stack([np.where(iso, a00, e0), np.where(iso, a11, e1), np.where(iso, a22, e2)], axis=-1)
-    return -np.sort(-ev, axis=-1)                           # descending (the binary's three swaps)
-
-
-def _vweb_norm(scale_factor, hubble_h) -> float:
-    """The V-web's -sqrt(a)/(2 H0), H0 = 100 h, with the binary's fallbacks (a or h None or <= 0: 1)."""
-    sqrt_a = float(np.sqrt(scale_factor)) if scale_factor is not None and scale_factor > 0 else 1.0
-    h0 = 100.0 * float(hubble_h) if hubble_h is not None and hubble_h > 0 else 1.0
-    return -sqrt_a / (2.0 * h0)
-
-
-def classify_web(eigenvalues, lambda_th: float) -> np.ndarray:
-    """The web label of web_fields.cc classifyWeb: how many eigenvalues (last axis) exceed lambda_th -- 0 void, 1 wall,
-    2 filament, 3 node -- as float32, the binary's on-disk type of the '.velVweb' / '.tweb' grids."""
-    return (np.asarray(eigenvalues) > float(lambda_th)).sum(axis=-1).astype(np.float32)
-
-
 def _mf_jobs(names) -> list:
     """The inverse FFTs of mean_field_derivatives(names), in order: (result name, component index or None for a
-    one-component result, terms). The V-web's names share one 'vweb_tensor' job set, last."""
+    one-component result, terms)."""
     jobs, seen = [], set()
     for nm in names:
-        if nm in ("vweb", "vweb_eigenvalues") or nm in seen:
+        if nm in seen:
             continue
         seen.add(nm)
         terms = _velgrad_terms(nm)
         jobs += [(nm, None if len(terms) == 1 else c, t) for c, t in enumerate(terms)]
-    if any(nm in ("vweb", "vweb_eigenvalues") for nm in names):
-        jobs += [("vweb_tensor", c, t) for c, t in enumerate(_velgrad_terms("vweb_tensor"))]
     return jobs
 
 
@@ -308,23 +266,15 @@ def _mf_max_spectra(jobs) -> int:
 
 def mean_field_peak_bytes(n: int, names, itemsize: int = 4, streamed: bool = False) -> int:
     """The peak memory of mean_field_derivatives(names) on an n^3 grid of itemsize-byte floats, an estimate: the
-    larger of the FFT stage and the V-web's eigenvalue pass. Checked against the process's peak footprint at
-    256^3 and 320^3. 'streamed': mean_field_components' (no result kept, one more spectrum for the inverse FFT's
-    work; names without the V-web), 4.45 GB measured at 512^3."""
+    velocity spectra alive at once, the inverse FFT's work and the results. Checked against the process's peak
+    footprint at 256^3 and 320^3. 'streamed': mean_field_components' (no result kept, one more spectrum for the
+    inverse FFT's work), 4.45 GB measured at 512^3."""
     names = (names,) if isinstance(names, str) else tuple(names)
     cells = int(n) ** 3
     spec = int(n) * int(n) * (int(n) // 2 + 1) * 2 * itemsize
     spectra = _mf_max_spectra(_mf_jobs(names))
-    plain = 0 if streamed else \
-        sum(_MF_NCOMP[nm] for nm in names if nm not in ("vweb", "vweb_eigenvalues")) * cells * itemsize
-    web = any(nm in ("vweb", "vweb_eigenvalues") for nm in names)
-    tensor = 6 * cells * itemsize if web else 0
-    fft_stage = spectra * spec + (3 if streamed else 2) * spec + 2 * cells * itemsize + plain + tensor
-    if not web:
-        return fft_stage
-    web_out = (3 * cells * itemsize if "vweb_eigenvalues" in names else 0) + (cells * 4 if "vweb" in names else 0)
-    # the slab's temporaries: ~48 float64 arrays of numpy's own, about as much again in the allocator's caches
-    return max(fft_stage, plain + tensor + web_out + 96 * min(cells, _EIG_SLAB_CELLS) * 8)
+    plain = 0 if streamed else sum(_MF_NCOMP[nm] for nm in set(names)) * cells * itemsize
+    return spectra * spec + (3 if streamed else 2) * spec + 2 * cells * itemsize + plain
 
 
 def _mf_check(velocity, names) -> tuple:
@@ -342,7 +292,7 @@ def _mf_check(velocity, names) -> tuple:
 
 def mean_field_components(velocity, box_mpc: float, names=("divergence",), *, workers: int | None = None):
     """mean_field_derivatives' inverse FFTs one at a time: (name, component index or None for a one-component
-    result, (N,N,N) grid) in _mf_jobs' order -- the V-web's g + g^T as 'vweb_tensor' -- each grid a new array the
+    result, (N,N,N) grid) in _mf_jobs' order, each grid a new array the
     caller keeps or drops, so a writer never holds more than one (as 'lamina meanfield' does)."""
     from scipy import fft as sfft
 
@@ -356,7 +306,7 @@ def mean_field_components(velocity, box_mpc: float, names=("divergence",), *, wo
           (1j * _wavenumbers(n, box_mpc, True)).astype(cplx).reshape(1, 1, nh)]
     jobs = _mf_jobs(names)
     # each velocity component's spectrum is made when first needed and dropped after its last use (_mf_max_spectra:
-    # 'divergence' alone holds one at a time, the V-web two, the shear three)
+    # 'divergence' alone holds one at a time, the shear three)
     uses = [sum(1 for _, _, t in jobs for a, _, _ in t if a == comp) for comp in range(3)]
     spec = [None, None, None]
     acc = np.empty((n, n, nh), dtype=cplx)
@@ -376,49 +326,23 @@ def mean_field_components(velocity, box_mpc: float, names=("divergence",), *, wo
         del res
 
 
-def mean_field_derivatives(velocity, box_mpc: float, names=("divergence",), *, scale_factor: float | None = 1.0,
-                           hubble_h: float | None = None, lambda_th: float = 0.3, workers: int | None = None) -> dict:
+def mean_field_derivatives(velocity, box_mpc: float, names=("divergence",), *, workers: int | None = None) -> dict:
     """{name: grid} of the MEAN-FIELD velocity derivatives: the spectral gradient of the periodic (N,N,N,3) 'velocity'
-    grid of a box_mpc box (h-free Mpc), in the binary's component order. names: any of MEAN_FIELD_NAMES; 'vweb' and
-    'vweb_eigenvalues' need scale_factor and hubble_h (None or <= 0 = 1) and use lambda_th. May be a memmap."""
+    grid of a box_mpc box (h-free Mpc), in the binary's component order. names: any of MEAN_FIELD_NAMES. May be a
+    memmap."""
     names, n = _mf_check(velocity, names)
     real = np.float64 if np.dtype(getattr(velocity, "dtype", np.float32)) == np.float64 else np.float32
-
-    # the results (mean_field_components); the V-web's tensor goes into a (6,N,N,N) work array
-    jobs = _mf_jobs(names)
-    want_web = any(nm == "vweb_tensor" for nm, _, _ in jobs)
     out = {}
-    for nm, c, _ in jobs:
-        if nm != "vweb_tensor" and nm not in out:
+    for nm, c, _ in _mf_jobs(names):
+        if nm not in out:
             k = _MF_NCOMP[nm]
             out[nm] = np.empty((n, n, n) if k == 1 else (n, n, n, k), dtype=real)
-    tensor = np.empty((6, n, n, n), dtype=real) if want_web else None
     for nm, c, res in mean_field_components(velocity, box_mpc, names, workers=workers):
-        if nm == "vweb_tensor":
-            tensor[c] = res
-        elif c is None:
+        if c is None:
             out[nm][...] = res
         else:
             out[nm][..., c] = res
         del res
-
-    if want_web:
-        norm = _vweb_norm(scale_factor, hubble_h)          # Sigma = norm (g + g^T): tensor holds g + g^T already
-        eig = np.empty((n, n, n, 3), dtype=real) if "vweb_eigenvalues" in names else None
-        lab = np.empty((n, n, n), dtype=np.float32) if "vweb" in names else None
-        step = max(1, _EIG_SLAB_CELLS // (n * n))
-        for s in range(0, n, step):
-            e = min(n, s + step)
-            ev = symmetric_eigenvalues3(*(norm * tensor[i, s:e].astype(np.float64) for i in range(6)))
-            if eig is not None:
-                eig[s:e] = ev
-            if lab is not None:
-                lab[s:e] = classify_web(ev.astype(real), lambda_th)
-        del tensor
-        if eig is not None:
-            out["vweb_eigenvalues"] = eig
-        if lab is not None:
-            out["vweb"] = lab
     return out
 
 
@@ -488,8 +412,7 @@ def mean_field_gradient_plane(velocity, box_mpc: float, axis: int, index: int, *
     return g
 
 
-def mean_field_from_gradient(g, names=("divergence",), *, real=np.float32, scale_factor: float | None = 1.0,
-                             hubble_h: float | None = None, lambda_th: float = 0.3) -> dict:
+def mean_field_from_gradient(g, names=("divergence",), *, real=np.float32) -> dict:
     """{name: array} of mean_field_derivatives' results from a velocity gradient g[..., a, b] = dv_a/dx_b (any
     leading shape; mean_field_gradient_plane's plane): the same combinations of the components, rounded to
     'real' as the cube's inverse FFTs are. Shapes: g's leading shape, with the components last where several."""
@@ -505,27 +428,17 @@ def mean_field_from_gradient(g, names=("divergence",), *, real=np.float32, scale
 
     out = {}
     for nm in names:
-        if nm in ("vweb", "vweb_eigenvalues") or nm in out:
+        if nm in out:
             continue
         comps = [combine(t) for t in _velgrad_terms(nm)]
         out[nm] = comps[0] if len(comps) == 1 else np.stack(comps, axis=-1)
-    if any(nm in ("vweb", "vweb_eigenvalues") for nm in names):
-        norm = _vweb_norm(scale_factor, hubble_h)
-        tensor = [combine(t) for t in _velgrad_terms("vweb_tensor")]
-        ev = symmetric_eigenvalues3(*(norm * c.astype(np.float64) for c in tensor))
-        if "vweb_eigenvalues" in names:
-            out["vweb_eigenvalues"] = ev.astype(real)
-        if "vweb" in names:
-            out["vweb"] = classify_web(ev.astype(real), lambda_th)
     return {nm: out[nm] for nm in names}
 
 
-def mean_field_plane(velocity, box_mpc: float, names, axis: int, index: int, *, scale_factor: float | None = 1.0,
-                     hubble_h: float | None = None, lambda_th: float = 0.3, slab_bytes: int = 16 << 20) -> dict:
+def mean_field_plane(velocity, box_mpc: float, names, axis: int, index: int, *, slab_bytes: int = 16 << 20) -> dict:
     """{name: plane} of mean_field_derivatives(velocity, box_mpc, names, ...) on the one plane 'index' normal to
     'axis' -- np.take(result, index, axis) to rounding, the same dtype and component order -- in one pass over the
     grid (mean_field_gradient_plane: one slab in memory, never the cube's FFTs)."""
     real = np.float64 if np.dtype(getattr(velocity, "dtype", np.float32)) == np.float64 else np.float32
     g = mean_field_gradient_plane(velocity, box_mpc, axis, index, slab_bytes=slab_bytes)
-    return mean_field_from_gradient(g, names, real=real, scale_factor=scale_factor, hubble_h=hubble_h,
-                                    lambda_th=lambda_th)
+    return mean_field_from_gradient(g, names, real=real)

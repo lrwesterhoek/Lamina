@@ -75,15 +75,28 @@ struct Field
     bool velocity_dispersion;   // PS-DTFE: multi-stream velocity dispersion tensor (trace + full sigma_ij)
     bool scalar;
     bool scalar_gradient;
-    bool velocity_tweb;
-    bool velocity_vweb;
+    // the exact cell averages of the momentum (rho/rho_bar) v and of the density gradient grad(rho/rho_bar), '_a' only:
+    // 'momentum_a', 'densityGradient_a' (3D, the exact CPU deposit; field_table.h "momentum", "density_gradient")
+    bool momentum;
+    bool density_gradient;
+    // PS-DTFE's DENSITY-WEIGHTED velocity and its derivatives, '_a' only (3D, the exact CPU deposit; field_table.h
+    // "velocity_rho" ...): the streams weighted by their density, sum_s rho_s v_s / sum_s rho_s (Hahn, Angulo & Abel
+    // 2015), where 'velocity_a' weights them equally. The velocity is the cell's momentum over its mass; the
+    // divergence, shear and vorticity come from the face sums of the momentum and the density ('--face-gradient'):
+    // the face-averaged density-weighted velocity's difference across the cell, as the mean flow's from its own face sums.
+    // 'velocityRho_a', 'divergenceRho_a', 'shearRho_a', 'vorticityRho_a'
+    bool velocity_rho;
+    bool divergence_rho;
+    bool shear_rho;
+    bool vorticity_rho;
 
     Field()
-    { triangulation = false; density = false; velocity = false; velocity_gradient = false; velocity_divergence = false; velocity_shear = false; velocity_vorticity = false; velocity_std = false; velocity_dispersion = false; scalar = false; scalar_gradient = false; velocity_tweb = false; velocity_vweb = false; }
+    { triangulation = false; density = false; velocity = false; velocity_gradient = false; velocity_divergence = false; velocity_shear = false; velocity_vorticity = false; velocity_std = false; velocity_dispersion = false; scalar = false; scalar_gradient = false; momentum = false; density_gradient = false;
+      velocity_rho = false; divergence_rho = false; shear_rho = false; vorticity_rho = false; }
 
     // Enables the field whose name matches 'choice'; returns false if 'choice' is none of the given names.
     bool updateChoices(std::string choice,
-                       std::string str_triang, std::string str_den, std::string str_vel, std::string str_grad, std::string str_div, std::string str_shear, std::string str_vort, std::string str_velstd, std::string str_scalar, std::string str_scalarGrad, std::string str_tweb, std::string str_vweb, std::string str_veldisp="")
+                       std::string str_triang, std::string str_den, std::string str_vel, std::string str_grad, std::string str_div, std::string str_shear, std::string str_vort, std::string str_velstd, std::string str_scalar, std::string str_scalarGrad, std::string str_veldisp="")
     {
         if ( choice.compare(str_triang)==0 ) triangulation = true;
         else if ( choice.compare(str_den)==0 ) density = true;
@@ -96,28 +109,60 @@ struct Field
         else if ( not str_veldisp.empty() and choice.compare(str_veldisp)==0 ) velocity_dispersion = true;
         else if ( choice.compare(str_scalar)==0 ) scalar = true;
         else if ( choice.compare(str_scalarGrad)==0 ) scalar_gradient = true;
-        else if ( choice.compare(str_tweb)==0 ) velocity_tweb = true;
-        else if ( choice.compare(str_vweb)==0 ) velocity_vweb = true;
         else return false;
         return true;
+    }
+    // the '_a' words of the exact extras (they have no unaveraged form): the two of both binaries, and PS-DTFE's
+    // density-weighted velocity and derivatives
+    bool updateExactExtras(std::string const &choice)
+    {
+        if ( choice == "momentum_a" ) momentum = true;
+        else if ( choice == "densityGradient_a" ) density_gradient = true;
+        else if ( choice == "velocityRho_a" ) velocity_rho = true;
+        else if ( choice == "divergenceRho_a" ) divergence_rho = true;
+        else if ( choice == "shearRho_a" ) shear_rho = true;
+        else if ( choice == "vorticityRho_a" ) vorticity_rho = true;
+        else return false;
+        return true;
+    }
+    // the density-weighted fields; those of them made from the face sums (the derivatives)
+    bool selectedDensityWeighted() const { return velocity_rho or divergence_rho or shear_rho or vorticity_rho; }
+    bool selectedDensityWeightedDerivatives() const { return divergence_rho or shear_rho or vorticity_rho; }
+    void deselectDensityWeighted() { velocity_rho = divergence_rho = shear_rho = vorticity_rho = false; }
+    bool selectedExactExtras() const { return momentum or density_gradient or selectedDensityWeighted(); }
+    // the '--field' words of the selected exact extras, quoted and joined ("'momentum_a' and 'densityGradient_a'")
+    std::string exactExtrasWords() const
+    {
+        std::string out;
+        char const *names[6] = { "momentum_a", "densityGradient_a", "velocityRho_a", "divergenceRho_a", "shearRho_a",
+                                 "vorticityRho_a" };
+        bool const on[6] = { momentum, density_gradient, velocity_rho, divergence_rho, shear_rho, vorticity_rho };
+        int n = 0, total = 0;
+        for (bool const b : on) total += b ? 1 : 0;
+        for (int k = 0; k < 6; ++k)
+        {
+            if ( not on[k] ) continue;
+            ++n;
+            if ( n > 1 ) out += n == total ? " and " : ", ";
+            out += std::string( "'" ) + names[k] + "'";
+        }
+        return out;
     }
 
     // True if any field at all is selected.
     bool selected()
-    { return ( density or velocity or velocity_gradient or velocity_divergence or velocity_shear or velocity_vorticity or velocity_std or velocity_dispersion or scalar or scalar_gradient or velocity_tweb or velocity_vweb ); }
+    { return ( density or velocity or velocity_gradient or velocity_divergence or velocity_shear or velocity_vorticity or velocity_std or velocity_dispersion or scalar or scalar_gradient or momentum or density_gradient or selectedDensityWeighted() ); }
 
-    // True if any field derived from the velocity gradient (divergence/shear/vorticity/web) is selected.
-    // NOTE: velocity_tweb is NOT here -- the T-web is computed from the DENSITY grid (tidal
-    // tensor via FFT Poisson), not from the velocity gradient, so it must not force the gradient.
+    // True if any field derived from the velocity gradient (divergence/shear/vorticity) is selected.
     bool selectedVelocityDerivatives()
-    { return ( velocity_divergence or velocity_shear or velocity_vorticity or velocity_vweb ); }
+    { return ( velocity_divergence or velocity_shear or velocity_vorticity ); }
     void deselectVelocityDerivatives()
-    { velocity_divergence = false; velocity_shear = false; velocity_vorticity = false; velocity_vweb = false; }
+    { velocity_divergence = false; velocity_shear = false; velocity_vorticity = false; }
     // True if any velocity-related field is selected.
     bool selectedVelocity()
-    { return ( velocity or velocity_gradient or velocity_divergence or velocity_shear or velocity_vorticity or velocity_std or velocity_dispersion or velocity_tweb or velocity_vweb ); }
+    { return ( velocity or velocity_gradient or velocity_divergence or velocity_shear or velocity_vorticity or velocity_std or velocity_dispersion or momentum or selectedDensityWeighted() ); }
     void deselectVelocity()
-    { velocity = false; velocity_gradient = false; velocity_divergence = false; velocity_shear = false; velocity_vorticity = false; velocity_std = false; velocity_dispersion = false; velocity_tweb = false; velocity_vweb = false; }
+    { velocity = false; velocity_gradient = false; velocity_divergence = false; velocity_shear = false; velocity_vorticity = false; velocity_std = false; velocity_dispersion = false; momentum = false; deselectDensityWeighted(); }
 
     // True if any scalar-related field is selected.
     bool selectedScalar()
@@ -210,6 +255,8 @@ struct User_options
     static constexpr long parallelInsertMinPoints = 1000000L;   // the default rule's size threshold: a tessellation of at least this many points inserts in parallel where more than one core is free (triangulation.cpp, auto_tune.cc)
     bool   parallelTriangulationForced; // --parallel-triangulation: the parallel insert for every tessellation, whatever its size (the default rule has the threshold)
     bool   sequentialTriangulation;    // --sequential-triangulation: the sequential insert (bit-reproducible run to run) for every tessellation
+    bool   listOutputs;     // --list-outputs: print the files this run would write ('OUTPUT-PLAN' lines, output_plan.h) and
+                            // exit before reading anything (the drivers' disk check)
     bool   autoTuneReport;  // --auto-tune-report: print the auto-tuner's decision and predicted peak memory as ONE machine-readable line after loading the input, then exit (the GUI's memory check)
     bool   maxConcurrentOn; // true if the user gave --max-concurrent explicitly (0 is both the default and a legal value, so presence must be tracked separately for the auto-tuner)
     // the run mode (run_mode.h; resolveRunMode, applyRunMode): how hard the run may lean on the machine, both binaries
@@ -269,10 +316,14 @@ struct User_options
     bool   psNoStreamAverage = false; // --ps-no-stream-average (PS-DTFE face gradient): no per-tetrahedron gradient deposit,
                           // so no '.a_velDivStreams' and no '.a_vel*Streams' twins; an axis whose faces are not both covered
                           // keeps a zero gradient (in a periodic box every face is covered)
+    unsigned psStreamTwinsAllowed = 15u; // --ps-stream-twins (PS-DTFE face gradient): the stream-average twins that may
+                          // be written, bit 0 gradient, 1 shear, 2 vorticity (as below), 3 the divergence's
+                          // '.a_velDivStreams'; default all, 'none' 0
     unsigned psStreamsTwins = 0u; // PS-DTFE face gradient: the regular part's twins the
                           // writer asks for, bit 0 'gradient_a', 1 'shear_a', 2 'vorticity_a'; set by DTFE_setup
-                          // from the user's '_a' fields, never by an option (Quantities::psFaceGradientBegin)
+                          // from the user's '_a' fields and psStreamTwinsAllowed (Quantities::psFaceGradientBegin)
     bool   gpuAlias;      // scratch for the backend-neutral --gpu switch (both binaries); read by checkGpuOptions, where it asks for the GPU before LAMINA_GPU and the program's pick
+    bool   exactExtrasCpuOnly = false;   // '--exact-extras-cpu-only' (both binaries): a GPU deposit drops 'momentum_a' / 'densityGradient_a' (lamina run's MEAN_FIELD_EXTRA)
     // --sample-points point evaluation, BOTH binaries (see ps_point_eval.h): PS-DTFE reports
     // one stream per folded tetrahedron; the standard binary the Eulerian DTFE interpolant
     // (0/1 coverage). --ps-per-stream/--ps-per-stream-ids parse in both but are rejected in the
@@ -331,9 +382,8 @@ struct User_options
     Real   MpcValue;      // the value of 1Mpc in input units
     bool   extensive;     // true if scalar fields are extensive (else intensive); matters for TSC/SPH
     bool   approxPSD;     // compute approximate phase-space density f = rho * g (velocity-space DTFE)
-    Real   lambda_th;    // --lambda-th: eigenvalue threshold for T-web/V-web classification (default 0.3, the drivers' production value)
-    Real   hubbleParam;  // Hubble parameter h for T-web/V-web normalization (-1 = read from header)
-    Real   scaleFactor;  // scale factor a of the snapshot (-1 = read from header 'Time'). Gadget velocities are u = v_pec/sqrt(a), so the V-web gradient needs sqrt(a) to reach peculiar km/s
+    Real   hubbleParam;  // the header's Hubble parameter h (-1 = not read; recorded with the PS globals for a resume)
+    Real   scaleFactor;  // the header's scale factor a ('Time'; -1 = not read; recorded likewise)
     int    verboseLevel;  // verbose level (see 'message.h')
     Real   randomSample;  // size of the random subsample if using only a subset of the data
     size_t poisson;       // if !=0, generate this many random particles instead of reading positions
@@ -434,6 +484,7 @@ private:
     void readPartitionOptions(po::variables_map &vm);    // '--partition', '--partition-index', the merge order
     void readPaddingOptions(po::variables_map &vm);      // '--padding', '--padding-mpc', '--no-padding-test'
     void readAveragingOptions(po::variables_map &vm);    // '--average-method', '--subsamples', '--mean-density', '--seed'
+    void checkExactExtras(po::variables_map &vm);        // 'momentum_a', 'densityGradient_a': where they can be made
     void readRedshiftConeOptions(po::variables_map &vm); // '--redshift-cone', '--cone-origin'
     void readAdditionalOptions(po::variables_map &vm);   // the grid methods, '--interlace', units, '--redshiftSpace'
     void applyMethodFieldRules();                        // the field choice the build and the grid method allow

@@ -14,6 +14,37 @@ REPO = Path(__file__).resolve().parents[1]
 PASS, FAIL, SKIP = [], [], []
 
 
+def _windows_sysconf(name):
+    """os.sysconf for the Python references on Windows, whose Python has none (they read the machine's RAM and cores
+    through it): the page size, the physical pages as GlobalMemoryStatusEx gives them (what lamina reads), the cores."""
+    import ctypes
+    import mmap
+
+    class _Status(ctypes.Structure):
+        _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong)] + \
+                   [(f, ctypes.c_ulonglong) for f in ("total", "avail", "total_pf", "avail_pf", "total_v", "avail_v",
+                                                      "avail_ext")]
+    if name in ("SC_PAGE_SIZE", "SC_PAGESIZE"):
+        return mmap.PAGESIZE
+    if name in ("SC_PHYS_PAGES", "SC_AVPHYS_PAGES"):
+        st = _Status()
+        st.dwLength = ctypes.sizeof(_Status)
+        if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+            raise OSError("GlobalMemoryStatusEx failed")
+        return (st.total if name == "SC_PHYS_PAGES" else st.avail) // mmap.PAGESIZE
+    if name in ("SC_NPROCESSORS_ONLN", "SC_NPROCESSORS_CONF"):
+        return os.cpu_count() or 1
+    raise ValueError(f"unrecognized configuration name: {name}")
+
+
+if sys.platform == "win32" and not hasattr(os, "sysconf"):
+    os.sysconf = _windows_sysconf
+# Windows: lamina takes HOME as the home folder when it is set (MSYS2's bash sets it), USERPROFILE otherwise; Python's
+# Path.home() reads USERPROFILE only. The references then name the same home as lamina.
+if sys.platform == "win32" and os.environ.get("HOME"):
+    os.environ["USERPROFILE"] = os.environ["HOME"]
+
+
 class Skip(Exception):
     """Raised by a check that cannot run here (its data or binary is not on disk): a SKIP line, not a failure."""
 
@@ -24,6 +55,7 @@ def setup(prefix, paths=("python", "python/plot"), mpl_agg=True, figures_sub=Non
     exit. Returns the temp folder."""
     for p in paths:
         sys.path.insert(0, str(REPO / p))
+    _oracle()
     if "tests/reference/gui" in paths:
         _renamed_reference()
     tmp = tempfile.mkdtemp(prefix=prefix)
@@ -37,10 +69,29 @@ def setup(prefix, paths=("python", "python/plot"), mpl_agg=True, figures_sub=Non
     return tmp
 
 
+ORACLE = REPO / "tests" / "oracle"
+
+
+def _oracle():
+    """The old Python analysis, the tests' reference: tests/oracle/dtfelib joins the dtfelib package (its __init__
+    reads LAMINA_TEST_ORACLE, also in every process a test starts) and tests/oracle/tools (void_outlines, the frozen
+    launcher's helper) is importable, here and through PYTHONPATH in child processes."""
+    os.environ["LAMINA_TEST_ORACLE"] = str(ORACLE / "dtfelib")
+    tools = str(ORACLE / "tools")
+    if tools not in sys.path:
+        sys.path.insert(0, tools)
+    pp = os.environ.get("PYTHONPATH", "")
+    if tools not in pp.split(os.pathsep):
+        os.environ["PYTHONPATH"] = tools + (os.pathsep + pp if pp else "")
+    pkg = sys.modules.get("dtfelib")
+    if pkg is not None and str(ORACLE / "dtfelib") not in list(pkg.__path__):
+        pkg.__path__.append(str(ORACLE / "dtfelib"))
+
+
 def _renamed_reference():
     """The frozen reference (tests/reference/gui) predates the DTFE_* -> LAMINA_* rename (python/dtfelib/_legacy_env.py):
     its modules are imported with each renamed variable's old name replaced by the new one, so it reads and writes the
-    variables the app does. The files on disk stay as they were."""
+    variables the app does (and finds void_outlines.py in tests/oracle/tools). The files on disk stay as they were."""
     import importlib.machinery
     import importlib.util
     import re
@@ -53,6 +104,8 @@ def _renamed_reference():
     ref = str(REPO / "tests" / "reference" / "gui") + os.sep
 
     def renamed(src):
+        # and python/tools/void_outlines.py, which lives on as the oracle's (tests/oracle/tools)
+        src = src.replace('"python" / "tools"', '"tests" / "oracle" / "tools"')
         return re.sub(r"\bDTFE_[A-Z0-9_]*[A-Z0-9]\b", lambda m: new_of.get(m.group(0), m.group(0)), src)
 
     class Loader(importlib.machinery.SourceFileLoader):
@@ -72,6 +125,20 @@ def _renamed_reference():
     sys.meta_path.insert(0, Finder)
 
 
+def hide_dtfe_runs(tmp) -> None:
+    """Put a pgrep that finds nothing first on PATH (this process and its children): the suite then sees no DTFE /
+    PS-DTFE run of the machine's own (17 Dec: a TNG300 run's resident memory, read once by the C++ side and once by
+    the Python reference, differed by 0.1 GB in the 'already running' line). Not on Windows (no pgrep there)."""
+    if sys.platform == "win32":
+        return
+    d = Path(tmp) / "no_dtfe_runs"
+    d.mkdir(exist_ok=True)
+    f = d / "pgrep"
+    f.write_text("#!/bin/sh\nexit 1\n")
+    f.chmod(0o755)
+    os.environ["PATH"] = str(d) + os.pathsep + os.environ.get("PATH", "")
+
+
 def data_root():
     """The folder the data-backed checks read: $LAMINA_DATA_ROOT (~ expanded). Unset, the check is a SKIP: the data
     tiers never fail for want of data (dtfelib.cli.require_data_root has no default either)."""
@@ -81,10 +148,39 @@ def data_root():
     return Path(root).expanduser()
 
 
-def check(name, fn, missing=(), data_backed=False, required=False, crash_traceback=True):
+# Windows: numpy's float64 exp/log/pow take its own SIMD code on an AVX-512 processor and the C runtime's elsewhere,
+# while lamina (MinGW) always calls the runtime's; the two differ in the last bit now and then, so a comparison
+# that is bit for bit on Linux and macOS allows this many units in the last place there (by the runner's processor).
+LIBM_ULP = 4 if sys.platform == "win32" else 0
+
+
+def same_floats(a, b):
+    """a == b element by element (NaN == NaN), or within LIBM_ULP units in the last place on Windows."""
+    import numpy as np
+    a, b = np.asarray(a), np.asarray(b)
+    if a.shape != b.shape:
+        return False
+    if np.array_equal(a, b, equal_nan=True):
+        return True
+    if not LIBM_ULP or a.dtype.kind != "f" or b.dtype.kind != "f" or a.dtype != b.dtype:
+        return False
+    if not np.array_equal(np.isnan(a), np.isnan(b)):
+        return False
+    m = ~np.isnan(a)
+    gap = np.abs(a[m] - b[m])
+    return bool(np.all((a[m] == b[m]) | (gap <= LIBM_ULP * np.spacing(np.maximum(np.abs(a[m]), np.abs(b[m]))))))
+
+
+def check(name, fn, missing=(), data_backed=False, required=False, crash_traceback=True, windows=None):
     """Run fn() and print one PASS / SKIP / FAIL line: SKIP on Skip (a FAIL when 'required' and LAMINA_TEST_REQUIRED=1),
     FAIL on an AssertionError. A 'missing'-type exception or NoDataRoot is a SKIP when data_backed, else a FAIL.
-    Any other exception is this check's FAIL, with the traceback's last six lines unless crash_traceback is False."""
+    Any other exception is this check's FAIL, with the traceback's last six lines unless crash_traceback is False.
+    windows: why the check cannot hold on Windows (a POSIX-only setting it builds, or a reference that only runs
+    elsewhere); there it is a SKIP saying so, never run."""
+    if windows and sys.platform == "win32":
+        SKIP.append(name)
+        print(f"  SKIP  {name}  (not on Windows: {windows})")
+        return
     try:
         fn()
         PASS.append(name)
@@ -115,8 +211,13 @@ def check(name, fn, missing=(), data_backed=False, required=False, crash_traceba
             print("".join("        " + line for line in traceback.format_exc().splitlines(True)[-6:]), end="")
 
 
-def check_ok(name, ok, detail=""):
-    """The launcher suites' check of a value: PASS / FAIL by 'ok', the detail shown on a failure only."""
+def check_ok(name, ok, detail="", windows=None):
+    """The launcher suites' check of a value: PASS / FAIL by 'ok', the detail shown on a failure only; windows: as
+    check's (a SKIP there, saying why)."""
+    if windows and sys.platform == "win32":
+        SKIP.append(name)
+        print(f"   SKIP  {name}  (not on Windows: {windows})")
+        return
     (PASS if ok else FAIL).append(name)
     print(f"   {'PASS' if ok else 'FAIL'}  {name}" + (f"  ({detail})" if detail and not ok else ""))
 

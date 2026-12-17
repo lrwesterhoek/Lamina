@@ -12,11 +12,11 @@ drivers read must be documented somewhere a user looks.
      getenv read or macro test (env_reads); a comment, an 'unset', a pop, an assignment or a string that only
      names the variable is no read;
   C) the drivers' knob table (KNOB_DOC, docs/tng.md): each knob it names is read by the code (B's reads), and
-     where the table gives a plain value as the default it equals the scripts' 'VAR="${VAR:-default}"'
-     (scripts/config.sh / run_ps_dtfe.sh / run_dtfe.sh);
-  D) the other way round: every knob of the drivers and the pipeline, and every LAMINA_* variable that
-     scripts/config.sh or python/dtfelib/config.py reads, is named in one of the documents or in a script's --help
-     header (the comment block a script's --help prints);
+     where the table gives a plain value as the default it equals lamina run's (src/analysis/tool_run.cc, the
+     drivers the scripts hand over to: its 'envd("VAR", "default")' reads, run ps's before run dtfe's);
+  D) the other way round: every knob lamina run reads (its env / envd / getenv names, the system's own aside), and
+     every LAMINA_* variable that scripts/config.sh or python/dtfelib/config.py reads, is named in one of the
+     documents or in a script's --help header (the comment block a script's --help prints);
   E) every variable the documents set as 'NAME=value' (a knob, an environment or a make variable) is read by
      the code or a test (B's reads), except a shell variable a document sets and expands itself ('$NAME');
   F) every document of DOCS that lies in a folder .dockerignore leaves out of the Docker image has its own
@@ -39,10 +39,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 DOCS = ("README.md",) + tuple(sorted(str(p.relative_to(ROOT)) for p in (ROOT / "docs").glob("*.md")))
 KNOB_DOC = "docs/tng.md"                            # the document that holds the drivers' knob table (rule C)
-DRIVERS = ("scripts/config.sh", "scripts/run_ps_dtfe.sh", "scripts/run_dtfe.sh")   # the knob table's defaults
-KNOB_SCRIPTS = DRIVERS + ("scripts/run_ps_pipeline.sh",)
+RUN_TOOL = "src/analysis/tool_run.cc"              # lamina run: the drivers' knobs and defaults (rules C and D)
+NOT_KNOBS = {"HOME", "PWD", "TMPDIR"}                # the system's variables lamina run reads: no driver knob
 SKIP_PARTS = {"tmp", "cache", "__pycache__", "figures", "reference"}
-CODE = ("src/**/*.cc", "src/**/*.cpp", "src/**/*.h", "src/**/*.hpp", "src/**/*.metal", "scripts/*.sh",
+CODE = ("src/**/*.cc", "src/**/*.cpp", "src/**/*.h", "src/**/*.hpp", "src/**/*.metal", "scripts/**/*.sh",
         "python/**/*.py", "Makefile", "metal/**/*.cpp")
 TESTS = ("tests/**/*.py", "tests/**/*.sh")
 
@@ -54,7 +54,8 @@ LAMINA_RE = re.compile(r"\bLAMINA_[A-Z0-9_]*[A-Z0-9]\b")
 # flags of other programs the docs quote (xcode-select's, python -m venv's), and the one binary option kept in camelCase
 # on purpose: its 'redshiftSpace=' line is in every tessellation cache and globals record, whose text a later run
 # compares verbatim
-FOREIGN = {"--install", "--system-site-packages"}
+# other programs' options the docs name: pip's, the AppImage runtime's, Apple's notarytool
+FOREIGN = {"--install", "--system-site-packages", "--appimage-extract-and-run", "--wait"}
 KEPT_CAMEL = {"redshiftSpace"}
 CPP = (".cc", ".cpp", ".h", ".hpp", ".metal")
 
@@ -123,8 +124,10 @@ def shell_arms(code):
 
 def declared_flags(texts):
     """Every option name the code DECLARES: an entry of the binaries' option table (src/user_options.cc and
-    ./lamina's: src/analysis/lamina_main.cc and its tool_*.cc, a line
-    '("grid,g", ...)': the names have no dashes there), lamina-app's (src/app/app_main.cc: 'a == "--setup"'), a script's case arm (shell_arms), a python parser's names
+    ./lamina's: src/analysis/lamina_main.cc and its tool_*.cc, a line '("grid,g", ...)': the names have no dashes
+    there), a test of an argument in those parsers ('first == "--version"' in lamina's, 'strcmp(argv[i], "--version")'
+    in the binaries' src/main.cpp), lamina-app's (src/app/app_main.cc: 'a == "--setup"'), a script's case arm
+    (shell_arms), a python parser's names
     (the literal names before the first keyword of an add_argument / add_list_arg / add_*_arg call, make_parser's
     snap_option) and a python test of its own command line ('"--smoke" in sys.argv'). A comment, a help text, a log
     reader, a test of a command built for a program ('"--gpu" in argv') or a command that passes the flag to a
@@ -134,6 +137,9 @@ def declared_flags(texts):
         code = code_lines(name, text)
         if name.endswith(("user_options.cc", "analysis/lamina_main.cc")) or re.search(r"analysis/tool_\w+\.cc$", name):
             flags.update("--" + m for m in re.findall(r'^\s*\(\s*"([A-Za-z][\w-]*)(?:,\w)?"\s*,', code, re.M))
+            flags.update(re.findall(r'\b(?:first|a\[i\])\s*==\s*"(--[A-Za-z][\w-]*)"', code))
+        elif name == "src/main.cpp":                    # the binaries' early '--version' / '--help' tests
+            flags.update(re.findall(r'\bstrcmp\(\s*argv\[\w+\]\s*,\s*"(--[A-Za-z][\w-]*)"\s*\)\s*==\s*0', code))
         elif name.endswith("app/app_main.cc"):            # lamina-app's own parser: 'a == "--setup"'
             flags.update(re.findall(r'\ba == "(--[A-Za-z][\w-]*)"', code))
         elif name.endswith(".sh"):
@@ -151,9 +157,9 @@ def env_reads(texts):
     """The variables the code READS: a script's expansion ('${NAME', '$NAME'), the Makefile's ('$(NAME)', '${NAME}',
     'ifdef NAME'), a python os.environ / getenv read, a C++ or Metal Env:: or getenv read and a macro test ('#ifdef
     NAME', 'defined(NAME)'). A read may go through a constant that holds the name (python 'NAME_ENV = "LAMINA_X"',
-    C++ 'char const *const OFF = "LAMINA_X"') or, in C++, a function that hands its 'char const *' parameter to an
-    Env:: read. A comment, an 'unset', a pop, an assignment or a string that only names the variable is no read."""
-    names, consts, via_const, wrappers, calls = set(), {}, set(), set(), []
+    C++ 'char const *const OFF = "LAMINA_X"') or, in C++, a function that hands its first, 'char const *' parameter
+    to an Env:: or getenv read, or to another such function. A comment, an 'unset', a pop, an assignment or a string that only names the variable is no read."""
+    names, consts, via_const, wrappers, calls, candidates = set(), {}, set(), set(), [], []
     q = r"""["']([A-Za-z_]\w*)["']"""
     for name, text in texts:
         code = code_lines(name, text)
@@ -173,13 +179,21 @@ def env_reads(texts):
             names.update(re.findall(r"\bdefined\s*\(\s*(\w+)\s*\)", code))
             consts.update(re.findall(r"""\b(\w+)\s*=\s*"([A-Za-z_]\w*)"\s*;""", code))
             via_const.update(re.findall(r"\bEnv::\w+\(\s*([A-Za-z_]\w*)\b", code))
-            for m in re.finditer(r"\b(\w+)\s*\(\s*char\s+const\s*\*\s*(\w+)\s*\)\s*\{", code):
-                if re.search(r"\bEnv::\w+\(\s*" + m.group(2) + r"\b", code[m.end():m.end() + 800]):
-                    wrappers.add(m.group(1))
+            for m in re.finditer(r"\b(\w+)\s*\(\s*(?:char\s+const|const\s+char)\s*\*\s*(\w+)\s*(?:,[^;{)]*)?\)\s*\{",
+                                 code):
+                candidates.append((m.group(1), m.group(2), code[m.end():m.end() + 800]))
             calls += re.findall(r"""\b(\w+)\(\s*"([A-Za-z_]\w*)\"""", code)
         else:                                       # the Makefile
             names.update(re.findall(r"\$[({]([A-Za-z_]\w*)[)}:]", code))
             names.update(re.findall(r"^\s*ifn?def\s+(\w+)", code, re.M))
+    grown = True
+    while grown:                                    # a wrapper of a wrapper (lamina run's envd over env) reads too
+        grown = False
+        for fn, param, body in candidates:
+            readers = r"(?:Env::\w+|getenv" + "".join("|" + re.escape(w) for w in sorted(wrappers)) + ")"
+            if fn not in wrappers and re.search(r"\b" + readers + r"\(\s*" + param + r"\b", body):
+                wrappers.add(fn)
+                grown = True
     return names | {consts[c] for c in via_const if c in consts} | {v for f, v in calls if f in wrappers}
 
 
@@ -243,15 +257,15 @@ def short_help_shape(text, prog=""):
     return out
 
 
-def script_defaults(text):
-    """{VAR: default} of every 'VAR="${VAR:-default}"' line."""
+def run_defaults(text):
+    """{VAR: default} of lamina run's knob reads: the first 'envd("VAR", "default")' per name (run ps's come before
+    run dtfe's in tool_run.cc), and "" for a name it reads only without a written default (env, getenv, envd of a
+    variable)."""
     out = {}
-    for m in re.finditer(r'^\s*([A-Z][A-Z0-9_]*)="\$\{\1:?-', text, re.M):
-        i, depth = m.end(), 1
-        while i < len(text) and depth:            # the matching brace of '${VAR:-'
-            depth += {"{": 1, "}": -1}.get(text[i], 0)
-            i += 1
-        out.setdefault(m.group(1), text[m.end():i - 1])
+    for m in re.finditer(r'\benvd\("([A-Z][A-Z0-9_]*)",\s*"((?:[^"\\]|\\.)*)"\)', text):
+        out.setdefault(m.group(1), m.group(2))
+    for name in re.findall(r'\b(?:envd?|getenv)\("([A-Z][A-Z0-9_]*)"', text):
+        out.setdefault(name, "")
     return out
 
 
@@ -329,25 +343,20 @@ def main():
               + (f" -- not read: {' '.join(miss)}" if miss else ""))
 
     print(f"(C) the knob table of {KNOB_DOC} against the drivers")
-    defaults = {}
-    for s in DRIVERS:
-        for k, v in script_defaults(read(s)).items():
-            defaults.setdefault(k, v)
+    defaults = run_defaults(read(RUN_TOOL))
     rows = knob_table(docs[KNOB_DOC])
     check(len(rows) >= 8, f"the knob table is found ({len(rows)} rows)")
     unknown = unread([n for names, _ in rows for n in names], reads)
     check(not unknown, "every knob the table names is read by the code"
           + (f" -- not read: {' '.join(unknown)}" if unknown else ""))
     drift = default_drift(rows, defaults)
-    check(not drift, "every plain default in the table equals the scripts' default"
-          + "".join(f" -- {k}: {KNOB_DOC} {d}, scripts {w}" for k, d, w in drift))
+    check(not drift, "every plain default in the table equals lamina run's default"
+          + "".join(f" -- {k}: {KNOB_DOC} {d}, lamina run {w}" for k, d, w in drift))
 
     print("(D) every driver knob and configuration variable is documented")
-    knobs = set()
-    for s in KNOB_SCRIPTS:
-        knobs |= set(script_defaults(read(s)))
+    knobs = set(defaults) - NOT_KNOBS
     miss = sorted(k for k in knobs if not re.search(r"\b" + k + r"\b", documented))
-    check(not miss, f"{len(knobs)} driver knobs, each in a document or a script's --help"
+    check(len(knobs) >= 40 and not miss, f"{len(knobs)} driver knobs of lamina run, each in a document or a script's --help"
           + (f" -- undocumented: {' '.join(miss)}" if miss else ""))
     env = set(re.findall(r"\$\{(LAMINA_[A-Z0-9_]+)", read("scripts/config.sh")))
     env |= set(re.findall(r"""(?:environ(?:\.get)?\(|environ\[|getenv\()\s*["'](LAMINA_[A-Z0-9_]+)""", read("python/dtfelib/config.py")))
@@ -390,12 +399,15 @@ def main():
     print("(S) the checker itself finds planted drift (synthetic)")
     fake = ("x\n| knob (environment) | meaning | default |\n|---|---|---|\n"
             "| `GRID_SIZE` (or `-g`) | cells | 512 (`config.sh`) |\n"
-            "| `FIELDS`, `OUTPUT_PREFIX`, `LAMBDA_TH` | f | the production set, `ps_out`, 0.3 |\n"
+            "| `FIELDS`, `OUTPUT_PREFIX`, `PADDING` | f | the production set, `ps_out`, 50 |\n"
             "| `PARTITION` | split | auto-tuned |\n\nafter\n")
-    sd = script_defaults('GRID_SIZE="${GRID_SIZE:-1024}"\nOUTPUT_PREFIX="${OUTPUT_PREFIX:-ps_output}"   # c\n'
-                         'LAMBDA_TH="${LAMBDA_TH:-0.3}"\nPARTITION="${PARTITION:-}"\nFIELDS="${FIELDS:-a b}"\n')
-    check(sd == {"GRID_SIZE": "1024", "OUTPUT_PREFIX": "ps_output", "LAMBDA_TH": "0.3", "PARTITION": "", "FIELDS": "a b"},
-          f"script_defaults reads plain, commented and empty defaults ({sd})")
+    sd = run_defaults('a = envd("GRID_SIZE", "1024");\nb = envd("GRID_SIZE", "512");\nc = env("PARTITION");\n'
+                      'o = envd("OUTPUT_PREFIX", "ps_output");  // c\nd = envd("FIELDS", fields);\n'
+                      'p = envd("PADDING", "50");\ne = getenv("PS_LAGRANGIAN_INPUT");\nf = envd("Q", "say \\"x\\"");\n'
+                      'g = envd("lower", "1");\nh = envd("LIST", "a b");\n')
+    check(sd == {"GRID_SIZE": "1024", "OUTPUT_PREFIX": "ps_output", "PADDING": "50", "Q": 'say \\"x\\"', "LIST": "a b",
+                 "PARTITION": "", "FIELDS": "", "PS_LAGRANGIAN_INPUT": ""},
+          f"run_defaults reads the first written default per name, and the names read without one ({sd})")
     got = sorted(default_drift(knob_table(fake), sd))
     check(got == [("GRID_SIZE", "512", "1024"), ("OUTPUT_PREFIX", "ps_out", "ps_output")],
           f"a wrong number and a wrong backticked value are caught, prose and lists are not compared ({got})")
@@ -432,17 +444,22 @@ def main():
                     'bool off = not Env::flag( OFF, true );\n'
                     'inline long team(char const *env) { return Env::integer( env, 0 ); }\n'
                     'long n = team( "LAMINA_READ_F" );\n// Env::flag( "LAMINA_GONE_F" )\n#ifndef MACRO_READ\n#endif\n'),
+        ("src/d.cc", 'std::string env(const char* k) { const char* v = ::Env::value(k); return v ? v : ""; }\n'
+                     'std::string envd(const char* k, const std::string& d) { const std::string v = env(k); return d; }\n'
+                     'std::string show(const char* k) { return k; }\n'
+                     'auto a = envd("WRAPPED_READ", "1"); auto b = show("WRAPPED_GONE");\n'),
         ("Makefile", 'ifeq ($(MAKE_READ),1)\nendif\n# $(MAKE_GONE)\n')])
     want = {"GRID_KNOB", "LAMINA_READ_A", "LAMINA_READ_B", "LAMINA_READ_C", "LAMINA_READ_D", "LAMINA_READ_E", "LAMINA_READ_F",
-            "MACRO_READ", "MAKE_READ"}
+            "MACRO_READ", "MAKE_READ", "WRAPPED_READ"}
     doc = ("Set LAMINA_GONE_A=1 or LAMINA_READ_A=1: `GONE_KNOB=1 GRID_KNOB=8 ./scripts/run_ps_dtfe.sh`, make MAKE_READ=1.\n"
            "SIMDIR=/data/sim\nls $SIMDIR\n")
     gone_knobs = unread([n for names, _ in knob_table(fake.replace("`PARTITION`", "`GONE_KNOB`")) for n in names],
-                        reads | {"FIELDS", "OUTPUT_PREFIX", "LAMBDA_TH", "GRID_SIZE"})
+                        reads | {"FIELDS", "OUTPUT_PREFIX", "PADDING", "GRID_SIZE"})
     check(want <= reads and not [n for n in reads if "GONE" in n]
           and unread(LAMINA_RE.findall(doc), reads) == ["LAMINA_GONE_A"]
           and unread(assigned_knobs(doc), reads) == ["GONE_KNOB", "LAMINA_GONE_A"] and gone_knobs == ["GONE_KNOB"],
-          f"(B, C, E) reads only: expansions, os.environ and Env:: reads (through a constant or a wrapper too), macro "
+          f"(B, C, E) reads only: expansions, os.environ and Env:: reads (through a constant, a wrapper or a wrapper's "
+          f"wrapper too), macro "
           f"and make tests; a comment, an 'unset', a pop, an assignment or a string is none, so a document or the "
           f"knob table naming a variable nothing reads fails, and a document's own shell variable is left out "
           f"({sorted(want - reads)} {unread(assigned_knobs(doc), reads)} {gone_knobs})")

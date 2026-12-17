@@ -131,12 +131,12 @@ static inline bool psSpanTouches(long lo, long hi, long n, bool periodic, long s
 // The deposit loop's early --grid-window cull (psFilterCell's earlyReject): true when the wrapped span,
 // formed in Real as the loop's iMin/iMax block and widened by one cell on each side, misses the sub-box on some axis. The widening
 // keeps it inside the loop's own window test and markFlipped's double bbox: a tet it drops deposits and marks nothing there.
-static inline bool psEarlyWindowOut(Real const (&ep)[NO_DIM+1][NO_DIM], Real const *boxL, Real const *dxL, size_t const *nGridL,
+static inline bool psEarlyWindowOut(PosReal const (&ep)[NO_DIM+1][NO_DIM], Real const *boxL, Real const *dxL, size_t const *nGridL,
                                     bool const periodic, size_t const *subOriginL, size_t const *subDimsL)
 {
     for (int d = 0; d < NO_DIM; ++d)
     {
-        Real eMin = ep[0][d], eMax = ep[0][d];
+        PosReal eMin = ep[0][d], eMax = ep[0][d];
         for (int v = 1; v <= NO_DIM; ++v)
         {
             if (ep[v][d] < eMin) eMin = ep[v][d];
@@ -286,7 +286,7 @@ void interpolateGrid_phaseSpace(DT &dt,
 
     // The centroid-fallback cell of a tetrahedron (psCentroidCell says what and why). The closure holds a COPY of the
     // pass context (a struct of references), so a call through it passes the closure's address as the context.
-    auto centroidCell = [passCtx](Real const (&ep)[NO_DIM+1][NO_DIM], Real (&centroid)[NO_DIM], size_t &flat) -> bool
+    auto centroidCell = [passCtx](PosReal const (&ep)[NO_DIM+1][NO_DIM], Real (&centroid)[NO_DIM], size_t &flat) -> bool
     { return psCentroidCell( passCtx, ep, centroid, flat ); };
 
     // Exact containment of the sub-samples (ps_exact_inside.h): a float tolerance would count a sample near a shared face in
@@ -401,7 +401,7 @@ void interpolateGrid_phaseSpace(DT &dt,
     bool const haveVel = field.velocity;
     // the dispersion always needs the per-sample velocity VALUES (for sum m v_i v_j and its
     // own mean), even when the velocity GRID above is gated away -- keep the two distinct
-    bool const needVelValues = haveVel || field.velocity_dispersion;
+    bool const needVelValues = haveVel || field.velocity_dispersion || field.momentum || field.selectedDensityWeighted();
     psAllocMoments( passCtx, haveVel, fxMomWanted, totalGrid );
 
     // Per-grid-point count of overlapping streams (diagnostic; stream_count). Sampled deposit: +1 per in-simplex sample, divided by
@@ -471,8 +471,10 @@ void interpolateGrid_phaseSpace(DT &dt,
     std::vector<Real> massWeight;
     if ( needWeight && !fxMomWanted ) massWeight.assign(totalGrid, Real(0.));   // (fxMomWanted: fx.ensureReal)
     // The DISPERSION stays mass-weighted (sigma_ij = <v_i v_j>_m - <v_i>_m<v_j>_m) while velocity/gradient are volume-weighted,
-    // so it needs its own mass-weighted mean and normalizer.
-    bool const dispNeedsOwnWeight = field.velocity_dispersion;
+    // so it needs its own mass-weighted mean and normalizer. 'momentum_a' is the density times that mean (sum m_s v_s over
+    // the cell volume, exact with the exact deposit): the same two sums.
+    // The density-weighted velocity ('velocityRho_a') is the same two sums' ratio.
+    bool const dispNeedsOwnWeight = field.velocity_dispersion || field.momentum || field.velocity_rho;
     std::vector<Real> dispWeight;                      // sum(m_s)
     std::vector< Pvector<Real,noVelComp> > dispVel;    // sum(m_s v_s)
     if ( dispNeedsOwnWeight && !fxMomWanted )   // (fxMomWanted: fx.ensureReal)
@@ -495,7 +497,15 @@ void interpolateGrid_phaseSpace(DT &dt,
     // the moment grids' fixed-point state: allocation, units, bounds and the conversion of grid g (PSFxState)
     PSFxState fx{ fxg, fxSel, userOptions, quantities, field, totalGrid, massWeight, exactMult, dispWeight, releasedMult,
                   dispVel, needVelValues || field.velocity_gradient, fxScalSel, fxSGradSel, cellVolume };
-    fx.face = userOptions.faceGradient && psExact && ( field.velocity_gradient || psFaceOnly ) && NO_DIM == 3;
+    bool const rhoDerivs = field.selectedDensityWeightedDerivatives();
+    fx.face = userOptions.faceGradient && psExact
+              && ( field.velocity_gradient || psFaceOnly || field.density_gradient || rhoDerivs ) && NO_DIM == 3;
+    // the velocity's face sums (S, N, P) for the face gradient, and with 'densityGradient_a' the streams' density over
+    // every face (R, Quantities::face_density); either alone when only its field is asked for. The density-weighted
+    // derivatives take R and the whole momentum vector (M, Quantities::face_momentum3)
+    fx.faceVelocity = fx.face && ( field.velocity_gradient || psFaceOnly );
+    fx.faceDensity = fx.face && ( field.density_gradient || rhoDerivs );
+    fx.faceMomentum3 = fx.face && rhoDerivs;
     // each face's sums once (Quantities::face_velocity_lo) where every face has a cell above it in this pass's grid: a
     // periodic box without '--grid-window' (a partition's sub-grid holds the cell above every plane its tetrahedra cut)
     fx.faceCompact = fx.face && userOptions.periodic && !windowMode;
@@ -691,6 +701,7 @@ void interpolateGrid_phaseSpace(DT &dt,
         bool const psVertexMassL = psVertexMass;
         bool const fVGradL = field.velocity_gradient;
         bool const fVDispL = field.velocity_dispersion;
+        bool const fMomL = field.momentum || field.velocity_rho;   // (both from the mass-weighted sums)
         bool const fSGradL = field.scalar_gradient;
         bool const fDenL = field.density;
         bool const fVelL = field.velocity;
@@ -720,9 +731,9 @@ void interpolateGrid_phaseSpace(DT &dt,
         // handle (psFxAdd: the unit, the cap and this thread's carry list)
         int64_t *const massFxL = TH.massFx;
         PSFxSink const massSinkL = massFx.sink( th );
-        bool const massFxAtomicL = nT > 1 && slab < 0;
+        bool massFxAtomicL = nT > 1 && slab < 0;
         // the stream count, the two flags and the caustic mask: the same rule (psAddCount, psSetFlag, psOrMask)
-        bool const countAtomicL = massFxAtomicL;
+        bool countAtomicL = massFxAtomicL;
         // the moment grids' fixed-point words (fxg; null: the grid's Real accumulator), ONE set for every
         // thread, added exactly as the mass words are (the same atomic rule); each share is the float product the
         // Real grid would have added. DW is not accumulated while the mass words are this pass's (massFxOn): it
@@ -745,9 +756,11 @@ void interpolateGrid_phaseSpace(DT &dt,
         PSFxSink const faceSL = faceHereL ? fx.faceS.sink( th ) : PSFxSink();
         PSFxSink const faceNL = faceHereL ? fx.faceN.sink( th ) : PSFxSink();
         PSFxSink const facePL = faceHereL ? fx.faceP.sink( th ) : PSFxSink();
-        int64_t *const faceSWL = faceSL.w;
+        PSFxSink const faceRL = faceHereL ? fx.faceR.sink( th ) : PSFxSink();   // ('densityGradient_a')
+        PSFxSink const faceML = faceHereL ? fx.faceM.sink( th ) : PSFxSink();   // (the density-weighted derivatives)
+        int64_t *const faceSWL = faceSL.w ? faceSL.w : faceRL.w;   // (non-null: this loop makes face sums)
         double const avgDensityL = userOptions.rhoBar();   // rho_bar in double (User_options::rhoBar)
-        (void)faceSL; (void)faceNL; (void)facePL; (void)faceSWL; (void)avgDensityL;
+        (void)faceSL; (void)faceNL; (void)facePL; (void)faceRL; (void)faceML; (void)faceSWL; (void)avgDensityL;
         // slab mode (slab >= 0): this slab's tetrahedra, in the loop's order, and the local x planes it
         // owns -- every write below skips the cells of other planes
         std::vector<uint32_t> const *slabList = slab >= 0 ? &slabTetLists[size_t(slab)] : nullptr;
@@ -764,6 +777,18 @@ void interpolateGrid_phaseSpace(DT &dt,
         PSBlockClaim<Cell_handle const*> *const keptClaimL = deferred ? nullptr : keptClaim;   // ... of the kept list
         Cell_handle const *keptIt = nullptr;
         size_t inBlockL = 0;                                                       // cells left in the claimed block
+        // the dynamic team's first thread adds PLAINLY while it is the team's only thread: it alone starts the helpers (before
+        // its loop, or in its own claims: PSBlockClaim::claim), so every plain add comes before a helper starts; from the
+        // claim on which one starts it adds atomically, as the helpers do. Integer adds commute: the same words either way.
+        size_t const *soloStartedL = th != 0 ? nullptr : claimL ? claimL->started : keptClaimL ? keptClaimL->started : nullptr;
+        auto const soloCheck = [&]()
+        {
+            if ( !soloStartedL ) return;
+            bool const shared = *soloStartedL > 1;
+            massFxAtomicL = countAtomicL = shared;
+            if ( shared ) soloStartedL = nullptr;   // (a team never shrinks while it deposits)
+        };
+        soloCheck();
         for (;;)
         {
             Cell_handle cell;
@@ -775,14 +800,22 @@ void interpolateGrid_phaseSpace(DT &dt,
             }
             else if ( keptClaimL )
             {
-                if ( inBlockL == 0 && !keptClaimL->claim( th, keptIt, inBlockL ) ) break;   // every chunk taken
+                if ( inBlockL == 0 )
+                {
+                    if ( !keptClaimL->claim( th, keptIt, inBlockL ) ) break;   // every chunk taken
+                    soloCheck();
+                }
                 cell = *keptIt;
                 ++keptIt;
                 --inBlockL;
             }
             else if ( claimL )
             {
-                if ( inBlockL == 0 && !claimL->claim( th, itC, inBlockL ) ) break;   // every block taken
+                if ( inBlockL == 0 )
+                {
+                    if ( !claimL->claim( th, itC, inBlockL ) ) break;   // every block taken
+                    soloCheck();
+                }
                 cell = itC;
                 ++itC;
                 --inBlockL;
@@ -813,7 +846,7 @@ void interpolateGrid_phaseSpace(DT &dt,
             bool earlyOut = false;
             bool const keptTet = earlyRejectL
                 ? psFilterCell(cell, userOptions, boxCoordinates, true, &degenerateHere, geo, false,
-                               [&](Real const (&ep)[NO_DIM+1][NO_DIM])
+                               [&](PosReal const (&ep)[NO_DIM+1][NO_DIM])
                                { return earlyOut = psEarlyWindowOut( ep, boxL, dxL, nGridL, periodicL, subOriginL, subDimsL ); })
                 : psFilterCell(cell, userOptions, boxCoordinates, true, &degenerateHere, geo);
             if ( !keptTet )
@@ -831,7 +864,7 @@ void interpolateGrid_phaseSpace(DT &dt,
             auto flipFull = [&]() { markFlipped(geo, flippedFlag, slabLoL, slabHiL, countAtomicL); };
             PSScopeExit<decltype(flipFull)> flipPending{ flipFull, flipLater };
             if ( !metalDeposited && !flipLater ) flipFull();
-            Real (&eulerPos)[NO_DIM+1][NO_DIM] = geo.eulerPos;
+            PosReal (&eulerPos)[NO_DIM+1][NO_DIM] = geo.eulerPos;
             Real (&posMatInv)[NO_DIM][NO_DIM] = geo.posMatInv;
 
             // PS-DTFE per-tetrahedron MASS: each Lagrangian flow element carries a constant mass m = averageDensity * V_lag,
@@ -990,7 +1023,7 @@ void interpolateGrid_phaseSpace(DT &dt,
             // Eulerian bounding box of this cell (from the wrapped positions). psLoopSpanReaches repeats this block's
             // span, "outsideGrid" and window test for psFaceWalk, and psOwnsUpperBoundarySection its face-only case:
             // KEEP THEM IN STEP.
-            Real eMin[NO_DIM], eMax[NO_DIM];
+            PosReal eMin[NO_DIM], eMax[NO_DIM];
             for (int d = 0; d < NO_DIM; ++d)
             {
                 eMin[d] = eulerPos[0][d];
@@ -1045,7 +1078,7 @@ void interpolateGrid_phaseSpace(DT &dt,
                     double const vTet = double(geo.cellAbsDet) / double(factorial(NO_DIM));
                     double const rhoTet = ( vTet > 0. && avgDensityL > 0. ) ? double(tetMass) / ( vTet * avgDensityL ) : 0.;
                     psDepositFaces( geo.eulerPos, boxL, dxL, nGridL, periodicL, subOriginL, subDimsL, slabLoL, slabHiL,
-                                    faceGrad, v0, faceSL, faceNL, facePL, rhoTet, massFxAtomicL, fx.faceCompact );
+                                    faceGrad, v0, faceSL, faceNL, facePL, faceRL, faceML, rhoTet, massFxAtomicL, fx.faceCompact );
                 }
     #endif
                 continue;
@@ -1066,7 +1099,7 @@ void interpolateGrid_phaseSpace(DT &dt,
 
             // Constant velocity gradient (also needed to evaluate the per-stream velocity for the dispersion).
             Real velGrad[NO_DIM][noVelComp];
-            if (fVelL || fVGradL || fVDispL)
+            if (fVelL || fVGradL || fVDispL || fMomL || faceSWL)
             {
                 Vertex_handle base = cell->vertex(0);
                 Real temp[NO_DIM][noVelComp];
@@ -1298,7 +1331,7 @@ void interpolateGrid_phaseSpace(DT &dt,
                     double const vTet = double(geo.cellAbsDet) / double(factorial(NO_DIM));
                     double const rhoTet = ( vTet > 0. && avgDensityL > 0. ) ? double(tetMass) / ( vTet * avgDensityL ) : 0.;
                     psDepositFaces( geo.eulerPos, boxL, dxL, nGridL, periodicL, subOriginL, subDimsL, slabLoL, slabHiL,
-                                    velGrad, v0, faceSL, faceNL, facePL, rhoTet, massFxAtomicL, fx.faceCompact );
+                                    velGrad, v0, faceSL, faceNL, facePL, faceRL, faceML, rhoTet, massFxAtomicL, fx.faceCompact );
                 }
     #endif
 
@@ -1400,14 +1433,16 @@ void interpolateGrid_phaseSpace(DT &dt,
                                     else quantities->velocity_dispersion[flatIdx][c2] += massShare * ( velBar[a] * velBar[b] + Real(gcg) );
                                     ++c2;
                                 }
-                            if ( dispNeedsOwnWeightL )
-                            {
-                                if ( fxWL[PS_FX_DW] ) fxAddL( PS_FX_DW, flatIdx, massShare );
-                                else if ( !dwOffL ) dispWeight[flatIdx] += massShare;
-                                if ( fxWL[PS_FX_DV] )
-                                    for (size_t j = 0; j < noVelComp; ++j) fxAddL( PS_FX_DV, flatIdx*noVelComp + j, velBar[j] * massShare );
-                                else dispVel[flatIdx] += velBar * massShare;
-                            }
+                        }
+                        // the mass-weighted sums (the dispersion's mean, 'momentum_a'): the piece's mass times the
+                        // exact mean of its linear velocity, the integral of rho_s v_s over the piece
+                        if ( dispNeedsOwnWeightL )
+                        {
+                            if ( fxWL[PS_FX_DW] ) fxAddL( PS_FX_DW, flatIdx, massShare );
+                            else if ( !dwOffL ) dispWeight[flatIdx] += massShare;
+                            if ( fxWL[PS_FX_DV] )
+                                for (size_t j = 0; j < noVelComp; ++j) fxAddL( PS_FX_DV, flatIdx*noVelComp + j, velBar[j] * massShare );
+                            else dispVel[flatIdx] += velBar * massShare;
                         }
     #ifdef SCALAR
                         if (fScalL)
@@ -1468,7 +1503,7 @@ void interpolateGrid_phaseSpace(DT &dt,
             else
                 for (int a = 0; a < NO_DIM; ++a)
                     for (int b = 0; b < NO_DIM; ++b) invD[a][b] = 0.;
-            Real rawPos[NO_DIM+1][NO_DIM];
+            PosReal rawPos[NO_DIM+1][NO_DIM];
             bool rawPosReady = false;
             psExactInside::TetTest exactTet;
     #if NO_DIM==2
@@ -1689,14 +1724,14 @@ void interpolateGrid_phaseSpace(DT &dt,
                             if ( fxWL[PS_FX_M2] ) fxAddL( PS_FX_M2, flatIdx*noDispComp + c, massShare * velVal[i] * velVal[j] );
                             else quantities->velocity_dispersion[flatIdx][c] += massShare * velVal[i] * velVal[j];
                         }
-                    if ( dispNeedsOwnWeightL )
-                    {
-                        if ( fxWL[PS_FX_DW] ) fxAddL( PS_FX_DW, flatIdx, massShare );
-                        else if ( !dwOffL ) dispWeight[flatIdx] += massShare;
-                        if ( fxWL[PS_FX_DV] )
-                            for (size_t j = 0; j < noVelComp; ++j) fxAddL( PS_FX_DV, flatIdx*noVelComp + j, velVal[j] * massShare );
-                        else dispVel[flatIdx] += velVal * massShare;
-                    }
+                }
+                if ( dispNeedsOwnWeightL )
+                {
+                    if ( fxWL[PS_FX_DW] ) fxAddL( PS_FX_DW, flatIdx, massShare );
+                    else if ( !dwOffL ) dispWeight[flatIdx] += massShare;
+                    if ( fxWL[PS_FX_DV] )
+                        for (size_t j = 0; j < noVelComp; ++j) fxAddL( PS_FX_DV, flatIdx*noVelComp + j, velVal[j] * massShare );
+                    else dispVel[flatIdx] += velVal * massShare;
                 }
 
     #ifdef SCALAR
@@ -1802,6 +1837,7 @@ void interpolateGrid_phaseSpace(DT &dt,
         blockClaim = useKept ? nullptr : &claim;  // (before the first helper starts: every thread of the team must see the claim)
         keptClaim = useKept ? &kclaim : nullptr;
         size_t started = 1;   // threads started (this one included); thread th takes depT[th]
+        claim.started = kclaim.started = &started;   // (thread 0 adds plainly while it is 1: depositLoop's soloCheck)
         auto start = [&]() -> bool
         {
             try { team.emplace_back( helper, started ); }
@@ -1928,7 +1964,7 @@ void interpolateGrid_phaseSpace(DT &dt,
 #if NO_DIM==3
     // --face-gradient beside the GPU deposit: the face sums of every kept tetrahedron from one CPU walk -- here,
     // after the deposit, or (the default: fx.faceWalked) already made while the device call ran
-    if ( metalDeposited && fx.face && !fx.faceS.w.empty() )
+    if ( metalDeposited && fx.face && ( !fx.faceS.w.empty() || !fx.faceR.w.empty() ) )
     {
         double faceSec = fx.faceWalkSec;
         if ( !fx.faceWalked )

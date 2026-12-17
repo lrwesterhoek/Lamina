@@ -2,9 +2,7 @@
 #include "jobs.h"
 #include "jobs_detail.h"
 
-#include <sys/stat.h>
-#include <sys/statvfs.h>
-#include <unistd.h>
+#include "../posix_compat.h"
 
 #include <algorithm>
 #include <chrono>
@@ -25,9 +23,10 @@ namespace lamina::jobs {
 using runlog::py_space;
 using runlog::py_strip;
 
-const std::vector<std::string> kDefaultFields = {"density_a", "velocity_a", "divergence_a", "shear_a"};
-const std::vector<std::string> kDtfeAllowedFields = {"density_a",  "velocity_a",  "gradient_a", "divergence_a",
-                                                     "shear_a",    "vorticity_a", "tweb_a",     "vweb_a"};
+const std::vector<std::string> kDefaultFields = {"density_a", "velocity_a", "gradient_a", "divergence_a",
+                                                 "shear_a", "vorticity_a"};
+const std::vector<std::string> kDtfeAllowedFields = {"density_a", "velocity_a", "gradient_a",
+                                                     "divergence_a", "shear_a", "vorticity_a"};
 const std::vector<std::string> kStackDefaultFields = {"density", "streams", "caustic"};
 const std::vector<StackField> kStackFields = {
     {"density", "density \xCF\x81/\xCF\x81\xCC\x84", 4}, {"streams", "stream count", 2},
@@ -42,6 +41,10 @@ bool contains(const std::vector<std::string>& v, const std::string& x) {
 
 bool is_file(const std::string& p) {
     struct stat st;
+#ifdef _WIN32
+    // (a program named as on Unix, 'DTFE' or 'lamina', is its .exe there)
+    if (!(::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) && ::stat((p + ".exe").c_str(), &st) == 0) return S_ISREG(st.st_mode);
+#endif
     return ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 bool is_dir(const std::string& p) {
@@ -638,7 +641,7 @@ bool face_route_on(const JobSpec& s) { return s.estimator() == "ps" && face_grad
 
 namespace {
 bool from_gradient(const std::string& f) {
-    return f == "gradient_a" || f == "divergence_a" || f == "shear_a" || f == "vorticity_a" || f == "vweb_a";
+    return f == "gradient_a" || f == "divergence_a" || f == "shear_a" || f == "vorticity_a";
 }
 }  // namespace
 
@@ -694,6 +697,12 @@ Env run_option_env(const JobSpec& s) {
     const double budget = job_memory_budget(s);
     if (budget > 0) env.set("LAMINA_MEM_BUDGET_GB", g_text(budget));
     if (!s.tess_cache.empty()) env.set("TESSELLATION_CACHE", expanded(s.tess_cache));
+    if (!s.keep_tess && !s.is_custom()) env.set("KEEP_TESSELLATION", "0");     // (on: the drivers' default)
+    if (!s.brick_grids && !s.is_custom()) env.set("BRICK_GRIDS", "0");         // (on: the drivers' default)
+    if (!s.mean_field_extra.empty() && !s.is_custom()) env.set("MEAN_FIELD_EXTRA", s.mean_field_extra);
+    if (!s.stream_twins.empty() && !s.is_custom() && s.estimator() == "ps") env.set("PS_STREAM_TWINS", s.stream_twins);
+    if (!s.density_weighted.empty() && !s.is_custom() && s.estimator() == "ps")
+        env.set("PS_DENSITY_WEIGHTED", s.density_weighted);
     return env;
 }
 
@@ -709,6 +718,7 @@ Env ps_run_env(const JobSpec& s) {
     e.set("PARALLEL_TRIANGULATION", m.parallel_triangulation ? "1" : "0");
     e.set("PS_MERGE", m.ordered_merge ? "index-order" : "completion-order");
     e.set("LAMINA_RESUME", s.start_over ? "0" : "1");
+    if (s.start_over) e.set("FORCE", "1");      // (and a snapshot already made with these settings is run again)
     e.set("LAMINA_RUN_MODE", s.run_mode);
     e.set("GPU_SHARE", m.gpu_share);
     return e;
@@ -779,14 +789,22 @@ std::vector<std::string> dtfe_fields(const std::vector<std::string>& fields) {
     return out;
 }
 
-double grids_gb(int64_t grid, const std::vector<std::string>& fields, const std::string& precision, int dim, bool face) {
+double grids_gb(int64_t grid, const std::vector<std::string>& fields, const std::string& precision, int dim, bool face,
+                const std::string& twins, const std::string& density_weighted) {
     static const std::map<std::string, int> bytes = {{"density_a", 4}, {"velocity_a", 12}, {"gradient_a", 0},
                                                      {"divergence_a", 4}, {"shear_a", 20}, {"vorticity_a", 12},
-                                                     {"dispersion_a", 24}, {"tweb_a", 72}, {"vweb_a", 16}};
-    auto post = [](const std::string& f) {
-        return f == "divergence_a" || f == "shear_a" || f == "vorticity_a" || f == "tweb_a" || f == "vweb_a";
+                                                     {"dispersion_a", 24}};
+    auto post = [](const std::string& f) { return f == "divergence_a" || f == "shear_a" || f == "vorticity_a"; };
+    // the stream-average twins the face gradient keeps (PS_STREAM_TWINS; none: no stream average deposited either)
+    std::string spaced = " " + twins + " ";
+    std::replace(spaced.begin(), spaced.end(), ',', ' ');
+    const bool all = spaced.find(" all ") != std::string::npos;
+    const bool none = !all && (spaced.find_first_not_of(' ') == std::string::npos || spaced.find(" none ") != std::string::npos);
+    auto wants = [&](const char* w) { return all || spaced.find(std::string(" ") + w + " ") != std::string::npos; };
+    auto twin = [&](const std::string& f) {
+        return f == "gradient_a" && wants("gradient") ? 36 : f == "shear_a" && wants("shear") ? 20
+               : f == "vorticity_a" && wants("vorticity") ? 12 : 0;
     };
-    auto twin = [](const std::string& f) { return f == "gradient_a" ? 36 : f == "shear_a" ? 20 : f == "vorticity_a" ? 12 : 0; };
     int64_t b = 8;
     for (const auto& f : fields)
         if (!post(f)) b += bytes.count(f) ? bytes.at(f) : 12;
@@ -794,12 +812,28 @@ double grids_gb(int64_t grid, const std::vector<std::string>& fields, const std:
     for (const auto& f : fields)
         if (post(f)) after += bytes.at(f);
     if (std::any_of(fields.begin(), fields.end(), from_gradient)) {
-        b += 36;
-        if (face && dim == 3) {
-            int64_t kept = 2 * 4;
+        const bool face3 = face && dim == 3;
+        b += 36;   // (the gradient grid the derivatives are made from: the mean flow's under the face gradient)
+        if (face3) {
+            int64_t kept = 4 + (wants("divergence") && !none ? 4 : 0);   // the mass flux divergence, the divergence's twin
             for (const auto& f : fields) kept += twin(f);
             before = 15 * 4 + kept + (contains(fields, "velocity_a") ? 0 : 12);
             after += kept;
+        }
+    }
+    // the density-weighted fields (PS_DENSITY_WEIGHTED, 3D): their grids, and while the deposit runs the face sums of
+    // the momentum and the density the derivatives are made from (3 + 1 per face, the faces once: 16 B as Real)
+    if (dim == 3) {
+        std::string dw = " " + density_weighted + " ";
+        std::replace(dw.begin(), dw.end(), ',', ' ');
+        const bool dw_all = dw.find(" all ") != std::string::npos;
+        auto dw_wants = [&](const char* w) { return dw_all || dw.find(std::string(" ") + w + " ") != std::string::npos; };
+        if (dw_wants("velocity")) b += 12;
+        const int64_t derivs = (dw_wants("divergence") ? 4 : 0) + (dw_wants("shear") ? 20 : 0) +
+                               (dw_wants("vorticity") ? 12 : 0);
+        if (derivs > 0) {
+            before += 3 * 16;
+            after += derivs;
         }
     }
     b += std::max(before, after);
@@ -849,7 +883,7 @@ std::string q(const std::string& s) {
 std::string display_path(const std::string& a) {
     const std::string py = places().python;
     if (!py.empty() && a == py && which("python3") == a) return "python3";
-    if (a.empty() || a[0] != '/') return a;
+    if (!lamina_is_abs(a)) return a;
     const std::string p = py_path(a), repo = py_path(places().repo);
     std::string rel;
     if (p == repo) rel = ".";
@@ -1338,9 +1372,12 @@ RunSpec RunSpec::from_dict(const json::object& d) {
     boolean("slice_vel_grad", s.slice_vel_grad);
     str("scratch_dir", s.scratch_dir);
     str("output_prefix", s.output_prefix);
-    if (const json::value* v = d.if_contains("lambda_th"))
-        if (const auto f = runlog::py_float(*v)) s.lambda_th = *f;
     str("tess_cache", s.tess_cache);
+    boolean("keep_tess", s.keep_tess);
+    boolean("brick_grids", s.brick_grids);
+    str("mean_field_extra", s.mean_field_extra);
+    str("stream_twins", s.stream_twins);
+    str("density_weighted", s.density_weighted);
     boolean("start_over", s.start_over);
     str("output", s.output_);
     strs("stack_fields", s.stack_fields, ok);
@@ -1371,8 +1408,12 @@ json::object RunSpec::to_dict() const {
     d["slice_vel_grad"] = slice_vel_grad;
     d["scratch_dir"] = scratch_dir;
     d["output_prefix"] = output_prefix;
-    d["lambda_th"] = lambda_th;
     d["tess_cache"] = tess_cache;
+    if (!keep_tess) d["keep_tess"] = false;     // (written only when off: the default's dict as before)
+    if (!brick_grids) d["brick_grids"] = false;   // (the same)
+    if (!mean_field_extra.empty()) d["mean_field_extra"] = mean_field_extra;   // (written only when set)
+    if (!stream_twins.empty()) d["stream_twins"] = stream_twins;               // (written only when set)
+    if (!density_weighted.empty()) d["density_weighted"] = density_weighted;   // (written only when set)
     d["start_over"] = start_over;
     d["output"] = output_;
     d["stack_fields"] = str_array(stack_fields);
@@ -1401,12 +1442,12 @@ std::string memory_key_of(const JobSpec& s, const std::vector<std::string>& igno
 }
 
 std::string RunSpec::memory_key() const {
-    return memory_key_of(*this, {"snapshots", "lambda_th", "tess_cache", "start_over"});
+    return memory_key_of(*this, {"snapshots", "tess_cache", "keep_tess", "brick_grids", "mean_field_extra", "start_over"});
 }
 
 double RunSpec::grid_gb() const {
     return grids_gb(grid, estimator_ == "ps" ? fields : dtfe_fields(fields), job_precision(*this), 3,
-                    face_route_on(*this));
+                    face_route_on(*this), stream_twins, estimator_ == "ps" ? density_weighted : std::string());
 }
 
 Problems RunSpec::problems() const {
@@ -1471,7 +1512,6 @@ std::pair<std::vector<std::string>, Env> RunSpec::command() const {
     if (part > 0) env.set("PARTITION", std::to_string(part) + " " + std::to_string(part) + " " + std::to_string(part));
     if (conc > 0) env.set("MAX_CONCURRENT", std::to_string(conc));
     if (!scratch_dir.empty()) env.set("SCRATCH_DIR", expanded(scratch_dir));
-    if (lambda_th != kLambdaThDefault) env.set("LAMBDA_TH", g_text(lambda_th));
     env.update(run_option_env(*this));
     env.set("SCALAR_DATASET", "");
     std::vector<int64_t> sn = snapshots;
@@ -1496,6 +1536,7 @@ std::pair<std::vector<std::string>, Env> RunSpec::command() const {
         env.set("LAMINA_RUN_MODE", run_mode);
         env.set("LAMINA_EXACT_AVERAGE", m.deposit == "exact" ? "1" : "0");
         env.set("LAMINA_RESUME", start_over ? "0" : "1");
+        if (start_over) env.set("FORCE", "1");
         env.set("SUBSAMPLES", "");
         env.set("THREADS", "");
         env.set("FACE_GRADIENT", "");

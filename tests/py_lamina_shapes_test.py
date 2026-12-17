@@ -1,0 +1,302 @@
+#!/usr/bin/env python3
+"""Tests for ./lamina shapes (src/analysis/tool_shapes.cc, figstats.cc, theory.cc) against what plot_contour_filter,
+plot_shape_filter and plot_smoothing_comparison computed themselves before they only drew (numpy, scipy's
+gaussian_kde with Scott's bandwidth, dtfelib.theory, dtfelib.figures), on a synthetic snapshot folder:
+  * per void b/a, c/a, e, p, T and the valid masks, the counts, means, spreads and errors, the prolate and oblate
+    fractions by p and by T, the central contrast's range;
+  * the e and p histograms (numpy's bin rule);
+  * the KDEs of (b/a, c/a) on the triangle, of (e, p) on BBKS's wedge, of b/a and c/a alone, their levels enclosing
+    95/68/50% of the voids (figures.sample_hdr_levels) and the mean points: to 1e-9;
+  * BBKS's joint (e, p) pdf of Gaussian-field minima and its levels (theory.minima_shape_joint_pdf,
+    figures.grid_hdr_levels): to 1e-9.
+Usage:  python3 tests/py_lamina_shapes_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
+
+import os
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+from _harness import REPO, Skip, check, setup, summary
+
+TMP = Path(setup("lamina_shapes_", paths=("python", "python/plot", "tests"), mpl_agg=True))
+os.environ["LAMINA_ANALYSIS_CACHE"] = str(TMP / "pycache")      # never the user's analysis cache
+os.environ.setdefault("LAMINA_SIM", "TNG50-4-Dark")
+os.environ.pop("LAMINA_VOID_GATE", None)
+LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
+N, BOX, Z = 96, 96.0, 0.5
+SNAP = TMP / "SIM" / "snapdir_050"
+ROOT = SNAP / "ps_output"
+TOL = 1e-9
+
+
+def make_snapshot():
+    import h5py
+    from scipy import ndimage
+    rng = np.random.default_rng(7)
+    SNAP.mkdir(parents=True)
+    g = ndimage.gaussian_filter(rng.standard_normal((N, N, N)), 2.0, mode="wrap")
+    rho = np.exp(1.5 * g / g.std())
+    (rho / rho.mean()).astype(np.float32).tofile(f"{ROOT}.a_den")
+    with h5py.File(SNAP / "combined_050.hdf5", "w") as f:
+        h = f.create_group("Header")
+        h.attrs["BoxSize"] = BOX * 1000.0
+        h.attrs["Redshift"] = Z
+        h.attrs["HubbleParam"] = 0.6774
+        h.attrs["HFreeUnits"] = 1
+        h.attrs["NumPart_ThisFile"] = np.array([0, N ** 3, 0, 0, 0, 0], dtype=np.int64)
+        h.attrs["MassTable"] = np.array([0, BOX ** 3 / N ** 3 * 10.0, 0, 0, 0, 0])
+
+
+make_snapshot()
+
+
+def shapes(*args, smooth=2.5):
+    if not LAMINA.is_file():
+        raise Skip(f"{LAMINA} is not built (make lamina)")
+    out = TMP / f"shapes{len(list(TMP.glob('shapes*.h5')))}.h5"
+    p = subprocess.run([str(LAMINA), "shapes", str(ROOT), "--smooth-cells", repr(smooth), "-o", str(out), *map(str, args)],
+                       capture_output=True, text=True, timeout=900)
+    assert p.returncode == 0, f"lamina shapes failed ({p.returncode}): {p.stderr.strip()[-600:]}"
+    from dtfelib import lamina
+    return lamina.read_table(out)
+
+
+TABLE = {}
+
+
+def table():
+    if "t" not in TABLE:
+        TABLE["t"] = shapes()
+    return TABLE["t"]
+
+
+def catalogue(t):
+    from dtfelib import lamina
+    return lamina.read_catalogue(t["@catalogue"])
+
+
+def close(a, b, tol=TOL, what=""):
+    a, b = np.asarray(a, float), np.asarray(b, float)
+    assert a.shape == b.shape, (what, a.shape, b.shape)
+    ok = np.isclose(a, b, rtol=tol, atol=tol * max(1e-300, float(np.nanmax(np.abs(b))) if np.isfinite(b).any() else 1.0),
+                    equal_nan=True)
+    assert ok.all(), f"{what}: {np.count_nonzero(~ok)} of {ok.size} differ, e.g. {a[~ok][:3]} vs {b[~ok][:3]}"
+
+
+def valid_axes(ax):
+    """plot_contour_filter.filter_valid_data(..., 'axis_ratios')."""
+    ok = np.isfinite(ax).all(axis=1)
+    ok &= (ax[:, 0] >= 0) & (ax[:, 0] <= 1) & (ax[:, 1] >= 0) & (ax[:, 1] <= 1) & (ax[:, 1] <= ax[:, 0])
+    return ax[ok]
+
+
+def valid_bbks(b):
+    ok = np.isfinite(b).all(axis=1)
+    ok &= (b[:, 0] >= 0) & (b[:, 1] >= -b[:, 0]) & (b[:, 1] <= b[:, 0])
+    return b[ok]
+
+
+def t_columns_and_stats():
+    from dtfelib import theory
+    t = table()
+    cat = catalogue(t)
+    ax, bb = np.asarray(cat["axis_ratios"]), np.asarray(cat["bbks_params"])
+    assert len(ax) > 30, f"too few voids for a test ({len(ax)})"
+    close(t["ba"], ax[:, 0], 0, "b/a")
+    close(t["ca"], ax[:, 1], 0, "c/a")
+    close(t["e"], bb[:, 0], 0, "e")
+    close(t["p"], bb[:, 1], 0, "p")
+    close(t["T"], theory.triaxiality(ax[:, 0], ax[:, 1]), 1e-15, "T")
+    av, bv = valid_axes(ax), valid_bbks(bb)
+    assert t["@n_voids"] == len(ax) and t["@n_axis"] == len(av) and t["@n_bbks"] == len(bv)
+    for name, v in (("ba", av[:, 0]), ("ca", av[:, 1]), ("e", bv[:, 0]), ("p", bv[:, 1])):
+        close(t[f"@mean_{name}"], np.mean(v), 1e-13, f"mean {name}")
+        close(t[f"@std_{name}"], np.std(v), 1e-12, f"std {name}")
+        close(t[f"@sem_{name}"], np.std(v) / np.sqrt(len(v)), 1e-12, f"sem {name}")
+    tt = theory.triaxiality(av[:, 0], av[:, 1])
+    close(t["@mean_T"], np.nanmean(tt), 1e-13, "mean T")
+    pro, obl = theory.shape_fractions(bv[:, 1])
+    tpro, tobl = theory.triaxiality_fractions(av[:, 0], av[:, 1])
+    close([t["@prolate_p"], t["@oblate_p"], t["@prolate_T"], t["@oblate_T"]], [pro, obl, tpro, tobl], 1e-13, "fractions")
+    n = len(bv)
+    close(t["@prolate_p_err"], 100 * np.sqrt(pro / 100 * (1 - pro / 100) / n), 1e-12, "prolate error")
+    d = np.asarray(cat["delta_values"], float)
+    close([t["@mean_delta"], t["@std_delta"], t["@min_delta"], t["@max_delta"]],
+          [np.mean(d), np.std(d), np.min(d), np.max(d)], 1e-12, "delta")
+
+
+def t_histograms():
+    t = table()
+    e, p = t["e"][t["bbks_valid"].astype(bool)], t["p"][t["bbks_valid"].astype(bool)]
+    for name, v, lo in (("e", e, 0.0), ("p", p, -0.55)):
+        edges = np.linspace(lo, 0.55, 23)
+        counts, _ = np.histogram(v, bins=edges)
+        assert np.array_equal(t[f"{name}_hist_edges"], edges), f"{name} edges"
+        assert np.array_equal(t[f"{name}_hist"], counts), f"{name} histogram {t[f'{name}_hist']} vs {counts}"
+
+
+def t_kdes():
+    from scipy.stats import gaussian_kde
+    from dtfelib import figures as style
+    t = table()
+    ok = t["axis_valid"].astype(bool)
+    ba, ca = t["ba"][ok], t["ca"][ok]
+    x = np.linspace(0, 1.0, 200)
+    X, Y = np.meshgrid(x, x)
+    kde = gaussian_kde([ba, ca], bw_method="scott")
+    inside = Y <= X
+    Z = np.full(X.shape, np.nan)
+    Z[inside] = kde(np.vstack([X[inside], Y[inside]]))
+    close(t["kde_axis"], Z, TOL, "KDE of b/a, c/a")
+    close(t["kde_axis_levels"], style.sample_hdr_levels(kde(np.vstack([ba, ca])), (0.95, 0.68, 0.5)), TOL, "axis levels")
+    close(t["kde_axis_mean"], [np.mean(ba), np.mean(ca)], 1e-13, "axis mean")
+    okb = t["bbks_valid"].astype(bool)
+    e, p = t["e"][okb], t["p"][okb]
+    em = 1.1 * max(0.5, float(np.max(e)))
+    E, P = np.meshgrid(np.linspace(0, em, 200), np.linspace(-em, em, 400))
+    kb = gaussian_kde([e, p], bw_method="scott")
+    wedge = (P >= -E) & (P <= E)
+    Zb = np.full(E.shape, np.nan)
+    Zb[wedge] = kb(np.vstack([E[wedge], P[wedge]]))
+    close(t["kde_bbks"], Zb, TOL, "KDE of e, p")
+    close(t["kde_bbks_levels"], style.sample_hdr_levels(kb(np.vstack([e, p])), (0.95, 0.68, 0.5)), TOL, "e, p levels")
+    x1 = np.linspace(0, 1, 400)
+    close(t["kde1_ba"], gaussian_kde(ba, bw_method="scott")(x1), TOL, "KDE of b/a")
+    close(t["kde1_ca"], gaussian_kde(ca, bw_method="scott")(x1), TOL, "KDE of c/a")
+
+
+def t_theory():
+    from dtfelib import theory
+    from dtfelib import figures as style
+    t = table()
+    th = theory.minima_shape_joint_pdf()
+    close(t["theory_e"], th["e"], 0, "theory e")
+    close(t["theory_p"], th["p"], 0, "theory p")
+    close(t["theory_pdf"], th["pdf"], TOL, "theory pdf")
+    close(t["theory_levels"], style.grid_hdr_levels(th["pdf"], (0.95, 0.68, 0.5)), TOL, "theory levels")
+
+
+def t_another_smoothing():
+    """plot_smoothing_comparison's numbers at another smoothing come from the same command."""
+    t2 = shapes(smooth=3.5)
+    assert abs(t2["@sigma_cells"] - 3.5) < 1e-12 and t2["@n_voids"] < table()["@n_voids"], (t2["@sigma_cells"], t2["@n_voids"])
+
+
+def t_scripts():
+    """plot_contour_filter draws the tables: its figures, legend (prolate fractions from the table) and summary
+    table."""
+    import matplotlib.pyplot as plt
+    import plot_contour_filter as C
+    from dtfelib import config
+    ids = sorted(config.SNAPSHOT_TO_REDSHIFT)[-2:]
+    tables = [table(), shapes(smooth=3.5)]
+    out = TMP / "contours"
+    out.mkdir(exist_ok=True)
+    C.OUTPUT_DIR = str(out)
+    seen = {}
+    orig = C.save_figure
+
+    def spy(fig, path, **kw):
+        leg = fig.axes[0].get_legend()
+        seen[Path(path).name] = [x.get_text() for x in leg.get_texts()] if leg else []
+        orig(fig, path, **kw)
+    C.save_figure = spy
+    try:
+        C.create_evolution_summary(tables, ids)
+    finally:
+        C.save_figure = orig
+    plt.close("all")
+    for name in ("axis_ratios_contour.png", "bbks_contour.png", "c_a_distribution.png", "b_a_distribution.png",
+                 "evolution_bbks_parameters.png", "evolution_prolate_fraction.png", "void_shape_table.txt"):
+        assert (out / name).is_file(), name
+    texts = seen["bbks_contour.png"]
+    assert texts[0] == "Gaussian-field minima (BBKS)", texts
+    zs = sorted(((config.SNAPSHOT_TO_REDSHIFT[k], t) for k, t in zip(ids, tables)), key=lambda r: -r[0])
+    for text, (z, t) in zip(texts[1:], zs):
+        assert text.startswith(f"z = {z:.2f}: Pro={t['@prolate_p']:.1f}%, Obl={t['@oblate_p']:.1f}% (p); "
+                               f"T: Pro={t['@prolate_T']:.1f}%"), (text, z)
+    rows = (out / "void_shape_table.txt").read_text().splitlines()[2:]
+    assert len(rows) == 2 and f"{zs[0][1]['@mean_e']:7.3f}" in rows[0], rows
+
+
+def _box_config():
+    """This process's config set to the synthetic box (96 Mpc, 1 Mpc cells, 2.5 cells smoothing); undo with the
+    returned function."""
+    from dtfelib import config, settings
+    keep = (config.BOX_SIZE, config.CELL_SIZE, config.SMOOTHING_SIGMA_CELLS, config.SMOOTHING_SIGMA_MPC,
+            config.FOOTPRINT_SIZE)
+    config.BOX_SIZE, config.CELL_SIZE = BOX, BOX / N
+    settings.set_smoothing(mpc=2.5)
+
+    def undo():
+        (config.BOX_SIZE, config.CELL_SIZE, config.SMOOTHING_SIGMA_CELLS, config.SMOOTHING_SIGMA_MPC,
+         config.FOOTPRINT_SIZE) = keep
+    return undo
+
+
+def t_shape_filter_script():
+    """plot_shape_filter draws the table of the process's catalogue: the scatter and histogram figures, the summary's
+    numbers are the table's."""
+    import matplotlib.pyplot as plt
+    import plot_shape_filter as S
+    from dtfelib import lamina
+    undo = _box_config()
+    try:
+        t = lamina.shapes_of("SIM", "050", "ps", None, TMP, say=None)
+        assert abs(t["@sigma_cells"] - 2.5) < 1e-9, t["@sigma_cells"]
+        out = TMP / "shape_filter"
+        S.OUTPUT_DIR = str(out)
+        S.process_snapshot("050", Z, sim="SIM", method="ps", data_root=TMP)
+    finally:
+        undo()
+        plt.close("all")
+    d = out / "snapshot_050_z0.50"
+    for name in ("void_axis_ratios_z0.50.png", "void_bbks_params_z0.50.png", "void_bbks_histograms_z0.50_e.png",
+                 "void_bbks_histograms_z0.50_p.png"):
+        assert (d / name).is_file(), name
+    text = (d / "void_shape_analysis_summary_z0.50.txt").read_text()
+    for want in (f"Total minima found: {t['@n_voids']}", f"Valid axis ratios (0 <= c/a <= b/a <= 1): {t['@n_axis']}",
+                 f"b/a: {t['@mean_ba']:.3f} ± {t['@std_ba']:.3f}", f"Mean T: {t['@mean_T']:.3f} ± {t['@std_T']:.3f}",
+                 f"Oblate shapes (p > 0.05): {t['@oblate_p']:.1f}%", f"Max density at voids: {t['@max_delta']:.3f}"):
+        assert want in text, (want, text)
+
+
+def t_smoothing_script():
+    """plot_smoothing_comparison draws one table per smoothing: its figures and its table's rows are those tables'."""
+    import sys
+    import matplotlib.pyplot as plt
+    import plot_smoothing_comparison as M
+    from dtfelib import lamina
+    undo = _box_config()
+    argv = sys.argv
+    try:
+        M.OUTPUT_DIR = str(TMP / "smoothing")
+        M.SIGMAS = [2.5, 3.5]
+        sys.argv = ["plot_smoothing_comparison.py", "--sim", "SIM", "--snap", "50", "--estimator", "ps",
+                    "--data-root", str(TMP)]
+        M.main()
+        t2 = lamina.shapes_of("SIM", "050", "ps", None, TMP, sigma_cells=3.5, say=None)
+    finally:
+        sys.argv = argv
+        undo()
+        plt.close("all")
+    out = TMP / "smoothing"
+    for name in ("smoothing_n_voids.png", "smoothing_mean_e.png", "smoothing_mean_p.png", "smoothing_prolate_fraction.png",
+                 "smoothing_prolate_fraction_T.png", "smoothing_mean_ca.png"):
+        assert (out / name).is_file(), name
+    rows = (out / "smoothing_comparison.txt").read_text().splitlines()[2:]
+    assert len(rows) == 2, rows
+    want = (f"{Z:7.2f} {'050':>5} {3.5:6g} {t2['@n_voids']:8d} {t2['@mean_ca']:7.3f} {t2['@mean_e']:7.3f} "
+            f"{t2['@mean_p']:7.3f} {t2['@prolate_p']:9.1f} {t2['@prolate_T']:8.1f}")
+    assert rows[1] == want, (rows[1], want)
+
+
+for name, fn in [("columns, counts, means, fractions", t_columns_and_stats), ("e and p histograms", t_histograms),
+                 ("KDEs and their levels", t_kdes), ("BBKS's theory pdf and levels", t_theory),
+                 ("another smoothing", t_another_smoothing), ("plot_contour_filter draws the tables", t_scripts),
+                 ("plot_shape_filter draws the table", t_shape_filter_script),
+                 ("plot_smoothing_comparison draws the tables", t_smoothing_script)]:
+    check(name, fn)
+
+raise SystemExit(summary())

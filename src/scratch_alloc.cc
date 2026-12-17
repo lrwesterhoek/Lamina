@@ -12,12 +12,11 @@
 #include <cstring>
 #include <new>
 
-#include <fcntl.h>
+#include "posix_compat.h"
 #include <pthread.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <sys/statvfs.h>
-#include <unistd.h>
+#ifdef _WIN32
+#include <malloc.h>     // _aligned_malloc / _aligned_free (no windows.h here: its typedefs clash with -DDOUBLE)
+#endif
 
 namespace
 {
@@ -34,7 +33,8 @@ namespace
     // Deleting an ordinary heap pointer takes no lock (a global one would serialize partitions): slot pointers are
     // atomics published with release ordering BEFORE the mapping is handed out; freeImpl rules a pointer out via
     // [g_lo, g_hi) or a scan of the used slots. The mutex only guards creating or unmapping a mapping.
-    struct Slot { std::atomic<void*> p; std::size_t sz; };   // std::atomic<void*>: trivially destructible
+    struct Slot { std::atomic<void*> p; std::size_t sz; void *h; };   // std::atomic<void*>: trivially destructible
+                                                                     // (h: Windows, the scratch file's handle)
     constexpr int kSlots = 512;
     Slot            g_slots[kSlots] = {};
     std::atomic<int>            g_slotHigh{0};                      // one past the highest slot ever used
@@ -95,6 +95,16 @@ namespace
         std::snprintf( path, sizeof(path), "%s/dtfe_scratch_%ld_%llu.mem",
                        g_dir, long(getpid()),
                        (unsigned long long) g_counter.fetch_add(1) );
+#ifdef _WIN32
+        // Windows: a file that deletes itself once its handle is closed, which this block keeps until it is freed (or
+        // the system at any exit, a crash included), mapped through a section. No zero-fill route (macOS only).
+        bool const zeroFill = false;
+        void *handle = nullptr;
+        void *p = lamina_map_scratch( path, mapSz, &handle );
+        if ( p == nullptr )
+            return nullptr;
+#else
+        void *const handle = nullptr;
         int const fd = ::open( path, O_CREAT | O_EXCL | O_RDWR, 0600 );
         if ( fd < 0 )
             return nullptr;
@@ -120,6 +130,7 @@ namespace
             t_pending[t_nPending++] = Pending{ p, mapSz, fd };
         else
             ::close(fd);
+#endif
 
         {
             MutexGuard lock(g_mtx);
@@ -127,6 +138,7 @@ namespace
                 if ( g_slots[i].p.load(std::memory_order_relaxed) == nullptr )
                 {
                     g_slots[i].sz = mapSz;
+                    g_slots[i].h = handle;
                     std::uintptr_t const a = reinterpret_cast<std::uintptr_t>(p);
                     if ( a < g_lo.load(std::memory_order_relaxed) )
                         g_lo.store(a, std::memory_order_release);
@@ -140,9 +152,14 @@ namespace
                     return p;
                 }
         }
+#ifdef _WIN32
+        lamina_unmap_scratch( p, handle );   // table full: extremely unlikely, but stay correct
+        (void)zeroFill;
+#else
         ::munmap(p, mapSz);   // table full: extremely unlikely, but stay correct
         if ( zeroFill )
             ::close( t_pending[--t_nPending].fd );
+#endif
         return nullptr;
     }
 
@@ -197,7 +214,12 @@ namespace
         for (int i = 0; i < kSlots; ++i)
             if ( g_slots[i].p.load(std::memory_order_relaxed) == p )
             {
+#ifdef _WIN32
+                lamina_unmap_scratch( p, g_slots[i].h );   // (the file deletes itself)
+                g_slots[i].h = nullptr;
+#else
                 ::munmap( p, g_slots[i].sz );
+#endif
                 g_liveBytes -= long(g_slots[i].sz);
                 g_slots[i].p.store(nullptr, std::memory_order_release);
                 g_slots[i].sz = 0;
@@ -219,10 +241,14 @@ namespace
         if ( al <= std::size_t(sysconf(_SC_PAGESIZE)) )
             if ( void *p = scratchTryMap(sz) )
                 return p;
+#ifdef _WIN32
+        return _aligned_malloc( sz ? sz : 1, al < sizeof(void*) ? sizeof(void*) : al );
+#else
         void *p = nullptr;
         if ( posix_memalign( &p, al < sizeof(void*) ? sizeof(void*) : al, sz ? sz : 1 ) != 0 )
             return nullptr;
         return p;
+#endif
     }
 
     inline void freeImpl(void *p)
@@ -230,6 +256,18 @@ namespace
         if ( p == nullptr ) return;
         if ( scratchRelease(p) ) return;
         std::free(p);   // covers malloc AND posix_memalign pointers
+    }
+
+    // the aligned deletes (Windows: _aligned_malloc's blocks need _aligned_free; elsewhere freeImpl)
+    inline void freeAlignedImpl(void *p)
+    {
+#ifdef _WIN32
+        if ( p == nullptr ) return;
+        if ( scratchRelease(p) ) return;
+        _aligned_free(p);
+#else
+        freeImpl(p);
+#endif
     }
 }
 
@@ -301,7 +339,7 @@ void operator delete(void *p, std::size_t) noexcept                      { freeI
 void operator delete[](void *p, std::size_t) noexcept                    { freeImpl(p); }
 void operator delete(void *p, std::nothrow_t const &) noexcept           { freeImpl(p); }
 void operator delete[](void *p, std::nothrow_t const &) noexcept         { freeImpl(p); }
-void operator delete(void *p, std::align_val_t) noexcept                 { freeImpl(p); }
-void operator delete[](void *p, std::align_val_t) noexcept               { freeImpl(p); }
-void operator delete(void *p, std::size_t, std::align_val_t) noexcept    { freeImpl(p); }
-void operator delete[](void *p, std::size_t, std::align_val_t) noexcept  { freeImpl(p); }
+void operator delete(void *p, std::align_val_t) noexcept                 { freeAlignedImpl(p); }
+void operator delete[](void *p, std::align_val_t) noexcept               { freeAlignedImpl(p); }
+void operator delete(void *p, std::size_t, std::align_val_t) noexcept    { freeAlignedImpl(p); }
+void operator delete[](void *p, std::size_t, std::align_val_t) noexcept  { freeAlignedImpl(p); }

@@ -208,7 +208,7 @@ static void psLagrangianPeriodicSetup(DTFE_State &state, User_options &userOptio
         // primary periodic box: the centroid ownership check keeps one image of each cell and tiles the box; overridden per partition in the
         // partition path. It is ONE PERIOD, [seam - L, seam), not the snapshot box [0, L): on a lattice the box edge lies halfway between
         // particle planes, so a straddling tet's centroid is ON the edge and its float-rounded copies can put both images outside (mass lost
-        // on a single-precision lattice; tests/tweb_check.sh). The period ends at the exact seam (psPeriodicSeam) where the padding allows,
+        // on a single-precision lattice). The period ends at the exact seam (psPeriodicSeam) where the padding allows,
         // at the top particle plane otherwise.
         for (int d=0; d<NO_DIM; ++d)
         {

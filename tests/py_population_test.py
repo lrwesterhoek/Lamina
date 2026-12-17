@@ -207,8 +207,8 @@ def t_size_smooth():
 # ---------------------------------------------------------------- the cross-box shape row
 def _crossbox_result(sim, box, seed):
     """A worker result as measure() writes it, two snapshots, the shape keys included."""
-    import plot_void_crossbox as xb
-    from dtfelib import profiles, theory
+    import _crossbox_ref as xb
+    from dtfelib import catalog, profiles, theory
     rng = np.random.default_rng(seed)
     nb = len(profiles.DEFAULT_BINS)
     snaps, zs = np.array([50, 99]), np.array([1.0, 0.0])
@@ -238,6 +238,18 @@ def _crossbox_result(sim, box, seed):
     for k in ("density", "v_r", "single"):
         for part in ("mean", "lo", "hi"):
             res[f"pz_{k}_{part}"] = np.full((1, nb), np.nan)
+    # what lamina population adds per snapshot: densities, dn/dlnR_v, the Gaussian field's e pdf at the heights
+    vol = box ** 3
+    res.update(resolved_fraction=res["n_resolved"] / np.maximum(res["n_total"], 1),
+               counted_per_mpc3=res["n_counted"] / vol, counted_per_mpc3_err=np.sqrt(res["n_counted"]) / vol,
+               total_per_mpc3=res["n_total"] / vol, rv_all_per_mpc3=res["n_rv_all"] / vol)
+    edges = np.geomspace(0.3 * 2.1625, 30.0 * 2.1625, 16)
+    dn = [catalog.void_dn_dlnr(x, box, edges) for x in rv]
+    res.update(dn_edges_mpc=np.array([edges, edges]), dn_dlnr=np.array([d[0] for d in dn]),
+               dn_dlnr_err=np.array([d[1] for d in dn]), dn_count=np.array([d[2] for d in dn]))
+    gamma = res["grf_gamma"]
+    pdfs = [theory.minima_shape_pdf(-d / theory.spectral_moments(2.1625, z)[0], gamma) for d, z in zip(dmin, zs)]
+    res.update(grf_pdf_e_x=pdfs[0]["e"], grf_pdf_e=np.array([q["pdf_e"] for q in pdfs]))
     return res
 
 
@@ -246,11 +258,12 @@ def t_crossbox_shapes():
     from two boxes' results gets its shape row and the table its e, p columns; a legacy result (no shape
     keys) still draws."""
     import plot_void_crossbox as xb
+    import _crossbox_ref as ref
     x = np.random.default_rng(0).normal(0.2, 0.05, 400)
-    m, lo, hi = xb.median_ci(x, 200)
+    m, lo, hi = ref.median_ci(x, 200)
     assert lo < m < hi and hi - lo < 0.02, (m, lo, hi)
-    assert np.isnan(xb.grf_shapes(np.array([-0.5]), np.nan, 2.0)[0]).all()
-    shallow, deep = xb.grf_shapes(np.full(5, -0.2), 0.0, 2.1625), xb.grf_shapes(np.full(5, -3.0), 0.0, 2.1625)
+    assert np.isnan(ref.grf_shapes(np.array([-0.5]), np.nan, 2.0)[0]).all()
+    shallow, deep = ref.grf_shapes(np.full(5, -0.2), 0.0, 2.1625), ref.grf_shapes(np.full(5, -3.0), 0.0, 2.1625)
     assert deep[0][1] < shallow[0][1], (deep[0], shallow[0])
     out = Path(_FIGS_TMP) / "xb"
     out.mkdir(parents=True, exist_ok=True)
@@ -260,9 +273,17 @@ def t_crossbox_shapes():
     assert path.is_file(), path
     lines = xb.summary_lines(results)
     assert any("GRF e" in ln for ln in lines) and any("Gaussian field, all minima" in ln for ln in lines), lines[:3]
-    old = [{k: v for k, v in r.items() if k not in ("e_med", "n_rv_all")} for r in results]
+    old = [{k: v for k, v in r.items() if k not in ("e_med",)} for r in results]
     assert xb.draw(old, 0.0, args, out).is_file()
     assert not any("GRF e" in ln for ln in xb.summary_lines(old))
+    # an .npz from before lamina gave the densities and dn/dlnR: refused by name, not drawn wrong
+    stale = out / "stale.npz"
+    np.savez(stale, **{k: v for k, v in results[0].items() if k not in ("dn_dlnr", "counted_per_mpc3")})
+    try:
+        xb.load(stale)
+        raise AssertionError("an old .npz was loaded")
+    except ValueError as e:
+        assert "older version" in str(e) and "without --replot" in str(e), e
 
 
 # ---------------------------------------------------------------- analyze.py

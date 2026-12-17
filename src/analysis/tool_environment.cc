@@ -204,7 +204,7 @@ int run_environment(int argc, char** argv) {
         }
         const int kp = blocks_that_fit(in, o, 4.0 + (use_smoothed ? 4.0 : 0.0) + (has_vel ? 12.0 : 0.0));
         if (!kp) {
-            say("lamina environment: " + in.root + ": the grids do not fit in the memory free now; give --memory-gb");
+            say("lamina environment: " + in.root + ": the grids do not fit in 60% of the RAM; give --memory-gb");
             return 1;
         }
         const double cell = in.frame.cell_mpc * kp;
@@ -307,6 +307,24 @@ int run_environment(int argc, char** argv) {
         tw.f64("center_frac", centre_frac, {hsize_t(k.size()), 3});
         tw.f64("profile", profile, {hsize_t(k.size()), hsize_t(nb)});
         tw.f64("profile_enclosed", enclosed, {hsize_t(k.size()), hsize_t(nb)});      // Delta(<r) of each profile
+        // the figure's mean profile of each type (np.nanmean over the type's voids, bin by bin: rows summed in order)
+        for (const char* t : {"R", "S"}) {
+            for (const auto& [name, rows] : {std::pair<std::string, const std::vector<double>*>{"profile", &profile},
+                                             {"profile_enclosed", &enclosed}}) {
+                std::vector<double> sum(nb, 0.0), cnt(nb, 0.0);
+                int64_t members = 0;
+                for (size_t i = 0; i < vic.size(); i++) {
+                    if ((t[0] == 'S') != bool(vic[i])) continue;
+                    members++;
+                    for (size_t b = 0; b < nb; b++) {
+                        const double x = (*rows)[i * nb + b];
+                        if (!std::isnan(x)) sum[b] += x, cnt[b] += 1.0;
+                    }
+                }
+                for (size_t b = 0; b < nb; b++) sum[b] = cnt[b] > 0 ? sum[b] / cnt[b] : NAN;
+                if (members) tw.f64(name + "_mean_" + t, sum);
+            }
+        }
         if (given) tw.f64("given_r_v_mpc", r_v);                // every line's R_v, the catalogue's where it was matched
         tw.attr("n", int64_t(vic.size()));
         tw.attr("n_S", n_s);

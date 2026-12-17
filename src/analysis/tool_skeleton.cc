@@ -1,0 +1,655 @@
+// lamina skeleton: the caustic skeleton of a '--ps-caustics' run, the numbers plot_caustic_skeleton draws and writes
+// (it measured them with numpy and scipy before, dtfelib/skeleton.py; it now only draws). From the caustic_class
+// bitmask: the volume and mass fractions of the collapse classes (none, k = 0..3), of the fold / cusp / swallowtail /
+// umbilic indicators and of the cumulative sheet (k >= 1), line (k >= 2) and node (k = 3) masks; each cumulative mask's
+// periodic connected components (6-, 18- or 26-connected), their count, largest share and largest sizes and masses;
+// the class and fold maps on the middle z slice. With --per-void, per distinct well-resolved void of the output's
+// catalogue: the fold and sheet fractions of its shells (nearest cell, 200 directions) and the distance to the nearest
+// sheet cell (an exact periodic distance transform, within the cut-out), their medians, and the random-sphere null
+// (one sphere per void at a random cell with that void's radius, numpy's default_rng(seed) draws) with z-scores.
+// One HDF5 table.
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdint>
+#include <filesystem>
+#include <iostream>
+#include <limits>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include <omp.h>
+
+#include "cli.h"
+#include "fieldset.h"
+#include "grid_input.h"
+#include "npstats.h"
+#include "numpy_ops.h"
+#include "shells.h"
+#include "spectral.h"
+#include "table_io.h"
+#include "tools.h"
+#include "void_source.h"
+#include "void_stats.h"
+
+namespace lamina {
+
+namespace {
+
+namespace po = boost::program_options;
+
+void say(const std::string& s) { std::cerr << s << std::endl; }
+
+constexpr double kStreamTol = 1e-3;                        // io.STREAM_TOL
+constexpr int64_t kParityPair = (1 << 0) | (1 << 1);
+const int64_t kCollapse[4] = {1 << 2, 1 << 3, 1 << 4, 1 << 5};
+constexpr int64_t kDegenerate = 1 << 6, kCusp = 1 << 7, kSwallowtail = 1 << 8;
+constexpr int kShellDirs = 200;                            // skeleton.void_shell_fractions' m
+constexpr int kTop = 10;
+const double kNan = std::numeric_limits<double>::quiet_NaN();
+
+// np.rint(x).astype(np.int32) of a caustic-class value (0 where the cast has no value)
+int64_t class_bits(double x) {
+    const double r = std::nearbyint(x);
+    if (!std::isfinite(r) || std::fabs(r) >= 2147483648.0) return 0;
+    return int64_t(r);
+}
+
+// The mask's periodic connected components: per component (largest first; equal sizes in the order of their first
+// cell in C order) its cells and its mass (np.bincount's sequential sum in C order); 'label' per cell 0 outside the
+// mask, else 1 + the component's rank.
+struct Components {
+    std::vector<int64_t> cells;
+    std::vector<double> mass;                  // empty without a density
+    std::vector<uint32_t> label;
+};
+
+uint32_t find_root(std::vector<uint32_t>& p, uint32_t x) {
+    while (p[x] != x) {
+        p[x] = p[p[x]];
+        x = p[x];
+    }
+    return x;
+}
+
+Components components(const std::vector<uint8_t>& mask, int64_t n, int connectivity, const std::vector<double>* den,
+                      bool want_labels) {
+    const size_t cells = mask.size();
+    if (cells >= size_t(std::numeric_limits<uint32_t>::max()))
+        throw std::runtime_error("the skeleton's components need a grid below 1625^3 cells");
+    std::vector<uint32_t> parent(cells);
+    for (size_t i = 0; i < cells; i++) parent[i] = uint32_t(i);
+    // the forward half of the neighbourhood: 6 -> 3 offsets, 18 -> 9, 26 -> 13
+    std::vector<std::array<int, 3>> offs;
+    for (int a = -1; a <= 1; a++)
+        for (int b = -1; b <= 1; b++)
+            for (int c = -1; c <= 1; c++) {
+                const int nz = (a != 0) + (b != 0) + (c != 0);
+                if (nz == 0 || nz > (connectivity == 6 ? 1 : connectivity == 18 ? 2 : 3)) continue;
+                const int key = a * 9 + b * 3 + c;
+                if (key > 0) offs.push_back({a, b, c});
+            }
+    for (int64_t i = 0; i < n; i++)
+        for (int64_t j = 0; j < n; j++)
+            for (int64_t k = 0; k < n; k++) {
+                const size_t at = size_t((i * n + j) * n + k);
+                if (!mask[at]) continue;
+                for (const auto& o : offs) {
+                    const int64_t ii = (i + o[0] + n) % n, jj = (j + o[1] + n) % n, kk = (k + o[2] + n) % n;
+                    const size_t bt = size_t((ii * n + jj) * n + kk);
+                    if (!mask[bt]) continue;
+                    const uint32_t ra = find_root(parent, uint32_t(at)), rb = find_root(parent, uint32_t(bt));
+                    if (ra != rb) parent[std::max(ra, rb)] = std::min(ra, rb);
+                }
+            }
+    // compact ids in the order of each component's first cell; sizes and masses in C order
+    constexpr uint32_t kNone = std::numeric_limits<uint32_t>::max();
+    std::vector<uint32_t> id(cells, kNone);
+    std::vector<int64_t> count;
+    std::vector<double> mass;
+    for (size_t i = 0; i < cells; i++) {
+        if (!mask[i]) continue;
+        const uint32_t r = find_root(parent, uint32_t(i));
+        if (id[r] == kNone) {
+            id[r] = uint32_t(count.size());
+            count.push_back(0);
+            if (den) mass.push_back(0.0);
+        }
+        const uint32_t c = id[r];
+        count[c]++;
+        if (den) mass[c] += (*den)[i];
+        if (want_labels) id[i] = c;               // a non-root cell's slot is never a root's: its compact id
+    }
+    std::vector<size_t> order(count.size());
+    for (size_t q = 0; q < order.size(); q++) order[q] = q;
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return count[a] > count[b]; });
+    Components out;
+    for (size_t q : order) {
+        out.cells.push_back(count[q]);
+        if (den) out.mass.push_back(mass[q]);
+    }
+    if (want_labels) {
+        std::vector<uint32_t> rank(count.size());
+        for (size_t q = 0; q < order.size(); q++) rank[order[q]] = uint32_t(q + 1);
+        out.label.assign(cells, 0);
+        for (size_t i = 0; i < cells; i++)
+            if (mask[i]) out.label[i] = rank[id[i]];
+    }
+    return out;
+}
+
+// The exact periodic squared Euclidean distance (in cells) of every cell to the nearest set cell of the mask; -1 where
+// the mask is empty. Felzenszwalb & Huttenlocher's lower envelope per axis, the line's images one box either side.
+std::vector<int64_t> periodic_edt(const std::vector<uint8_t>& mask, int64_t n) {
+    constexpr int64_t kInf = std::numeric_limits<int64_t>::max();
+    const size_t cells = mask.size();
+    std::vector<int64_t> d(cells, kInf);
+    // axis 2: the 1D periodic distance
+#pragma omp parallel for schedule(static)
+    for (int64_t line = 0; line < n * n; line++) {
+        const size_t base = size_t(line * n);
+        // forward then backward over two turns of the ring
+        std::vector<int64_t> best(size_t(n), kInf);
+        int64_t last = -1;
+        for (int64_t k = 0; k < 2 * n; k++) {
+            const int64_t kk = k % n;
+            if (mask[base + size_t(kk)]) last = k;
+            if (last >= 0) best[size_t(kk)] = std::min(best[size_t(kk)], k - last);
+        }
+        last = -1;
+        for (int64_t k = 2 * n - 1; k >= 0; k--) {
+            const int64_t kk = k % n;
+            if (mask[base + size_t(kk)]) last = k;
+            if (last >= 0) best[size_t(kk)] = std::min(best[size_t(kk)], last - k);
+        }
+        for (int64_t k = 0; k < n; k++) {
+            const int64_t b = best[size_t(k)];
+            d[base + size_t(k)] = b == kInf ? kInf : b * b;
+        }
+    }
+    // axes 1 and 0: the lower envelope of the parabolas f(q) + (x - q)^2 over the line's three images
+    for (int axis = 1; axis >= 0; axis--) {
+        const int64_t stride = axis == 1 ? n : n * n;
+#pragma omp parallel
+        {
+            std::vector<int64_t> f(static_cast<size_t>(n)), v(static_cast<size_t>(3 * n));
+            std::vector<double> z(size_t(3 * n + 1));
+#pragma omp for schedule(static)
+            for (int64_t line = 0; line < n * n; line++) {
+                // the line along 'axis' through the other two coordinates
+                const int64_t a = line / n, b = line % n;
+                const int64_t base = axis == 1 ? a * n * n + b : a * n + b;
+                bool any = false;
+                for (int64_t q = 0; q < n; q++) {
+                    f[size_t(q)] = d[size_t(base + q * stride)];
+                    any = any || f[size_t(q)] != kInf;
+                }
+                if (!any) continue;
+                int64_t k = -1;
+                for (int64_t qq = -n; qq < 2 * n; qq++) {
+                    const int64_t fq = f[size_t((qq % n + n) % n)];
+                    if (fq == kInf) continue;
+                    double s = 0;
+                    while (k >= 0) {
+                        const int64_t p = v[size_t(k)], fp = f[size_t((p % n + n) % n)];
+                        s = double((fq + qq * qq) - (fp + p * p)) / double(2 * qq - 2 * p);
+                        if (s <= z[size_t(k)]) k--;
+                        else break;
+                    }
+                    k++;
+                    v[size_t(k)] = qq;
+                    z[size_t(k)] = k == 0 ? -std::numeric_limits<double>::infinity() : s;
+                    z[size_t(k + 1)] = std::numeric_limits<double>::infinity();
+                }
+                int64_t j = 0;
+                for (int64_t x = 0; x < n; x++) {
+                    while (z[size_t(j + 1)] < double(x)) j++;
+                    const int64_t p = v[size_t(j)], dx = x - p;
+                    d[size_t(base + x * stride)] = dx * dx + f[size_t((p % n + n) % n)];
+                }
+            }
+        }
+    }
+    for (auto& x : d)
+        if (x == kInf) x = -1;
+    return d;
+}
+
+// skeleton.void_shell_fractions with the masks given: per sphere the mean over 200 directions of the mask at the
+// nearest cell of centre + x r dir, for each shell x, then the mean over the shells.
+std::vector<double> shell_fraction(const std::vector<uint8_t>& mask, int64_t n,
+                                   const std::vector<std::array<double, 3>>& centres, const std::vector<double>& r,
+                                   const std::vector<double>& shells, const std::vector<double>& dirs) {
+    std::vector<double> out(r.size());
+    const double nd = double(n);
+#pragma omp parallel
+    {
+        std::vector<double> buf(kShellDirs), per(shells.size());
+#pragma omp for schedule(dynamic, 16)
+        for (int64_t v = 0; v < int64_t(r.size()); v++) {
+            for (size_t s = 0; s < shells.size(); s++) {
+                const double rad = shells[s] * r[size_t(v)];
+                for (int t = 0; t < kShellDirs; t++) {
+                    int64_t idx[3];
+                    for (int a = 0; a < 3; a++) {
+                        const double p = centres[size_t(v)][size_t(a)] + (rad * dirs[size_t(3 * t + a)]) / nd;
+                        idx[a] = py_mod(int64_t(std::floor(p * nd)), n);
+                    }
+                    buf[size_t(t)] = mask[size_t((idx[0] * n + idx[1]) * n + idx[2])] ? 1.0 : 0.0;
+                }
+                // profiles.shell_means samples a float32 grid: numpy's float32 mean (the 0/1 count exact)
+                per[s] = double(float(pairwise_sum<double>(buf.data(), kShellDirs)) / float(kShellDirs));
+            }
+            out[size_t(v)] = pairwise_sum<double>(per.data(), int64_t(per.size())) / double(per.size());
+        }
+    }
+    return out;
+}
+
+// skeleton.nearest_wall_distance from the distance transform: per centre cell the distance to the nearest sheet cell
+// (0 on the sheet), NaN and 'bounded' beyond the cut-out
+void wall_distance(const std::vector<int64_t>& edt, int64_t n, const std::vector<std::array<int64_t, 3>>& cells,
+                   int64_t cutout, std::vector<double>& dist, std::vector<uint8_t>& bounded) {
+    const double bound = double(std::max<int64_t>(1, cutout));
+    dist.assign(cells.size(), kNan);
+    bounded.assign(cells.size(), 1);
+    for (size_t v = 0; v < cells.size(); v++) {
+        const auto& c = cells[v];
+        const int64_t d2 = edt[size_t((py_mod(c[0], n) * n + py_mod(c[1], n)) * n + py_mod(c[2], n))];
+        if (d2 < 0) continue;
+        const double d = std::sqrt(double(d2));
+        if (d <= bound) dist[v] = d, bounded[v] = 0;
+    }
+}
+
+double median_finite(const std::vector<double>& a) {
+    std::vector<double> f;
+    for (double x : a)
+        if (std::isfinite(x)) f.push_back(x);
+    return f.empty() ? kNan : np_median(f);
+}
+
+std::vector<double> parse_list(const std::string& s) {
+    std::vector<double> out;
+    std::stringstream ss(s);
+    std::string tok;
+    while (std::getline(ss, tok, ','))
+        if (tok.find_first_not_of(" \t") != std::string::npos) out.push_back(std::stod(tok));
+    return out;
+}
+
+}  // namespace
+
+int run_skeleton(int argc, char** argv) {
+    std::string path, out, estimator, radius = "r_v", shells_arg;
+    double box_mpc = 0, min_mass = 0, sheet_min_density = 0;
+    int connectivity = 26, threads = 0, null_draws = 50, min_cells = 0;
+    int64_t cutout = -1;
+    uint64_t null_seed = 0;
+    bool per_void = false, keep_overlaps = false;
+    CatalogueOptions o;
+    InputOverrides ov;
+    po::options_description opts(
+        "lamina skeleton <output> -o <table.h5> [options]\n\n"
+        "The caustic skeleton of a --ps-caustics run (plot_caustic_skeleton): the collapse classes' and indicators' "
+        "volume and mass fractions, the periodic components of the sheet, line and node masks, the class and fold maps "
+        "of the middle z slice; --per-void: each distinct well-resolved void's shell fold and sheet fractions and its "
+        "distance to the nearest sheet, with the random-sphere null.\n\nOptions");
+    opts.add_options()
+        ("help,h", "this help")
+        ("out,o", po::value(&out), "the table to write (HDF5)")
+        ("connectivity", po::value(&connectivity), "6, 18 or 26 (default 26)")
+        ("per-void", po::bool_switch(&per_void), "the per-void shell fractions and wall distances (the catalogue)")
+        ("radius", po::value(&radius), "r_v (default) or r_eff: the radius the shells and distances are in")
+        ("shells", po::value(&shells_arg), "the shells in units of --radius, comma-separated (default 0.8..1.2 R_v, 1.0..1.3 R_eff)")
+        ("cutout", po::value(&cutout), "the farthest wall distance searched, in cells (default 10 smoothing lengths)")
+        ("keep-overlaps", po::bool_switch(&keep_overlaps), "every resolved void, not only the distinct ones")
+        ("null-draws", po::value(&null_draws), "the random-sphere null's realisations (default 50; 0: none)")
+        ("null-seed", po::value(&null_seed), "the null's random seed (default 0)")
+        ("min-component", po::value(&min_cells), "the void metrics' sheet: components of at least this many cells")
+        ("min-component-mass", po::value(&min_mass), "... and at least this fraction of the box's mass")
+        ("sheet-min-density", po::value(&sheet_min_density), "... and only cells denser than this x the mean")
+        ("threads", po::value(&threads), "threads (default: all cores)");
+    add_catalogue_options(opts, o, ov, estimator, box_mpc);
+    po::options_description hidden;
+    hidden.add_options()("path", po::value(&path));
+    po::positional_options_description pos;
+    pos.add("path", 1);
+    po::options_description all;
+    all.add(opts).add(hidden);
+    po::variables_map vm;
+    if (!cli_parse("skeleton", argc, argv, all, pos, vm)) return 2;
+    if (vm.count("help")) {
+        std::cout << opts << std::endl;
+        return 0;
+    }
+    if (path.empty() || out.empty()) return say("lamina skeleton: give the output and -o <table.h5> ('lamina skeleton --help')"), 2;
+    if (connectivity != 6 && connectivity != 18 && connectivity != 26)
+        return say("lamina skeleton: --connectivity must be 6, 18 or 26"), 2;
+    if (radius != "r_v" && radius != "r_eff") return say("lamina skeleton: --radius must be r_v or r_eff"), 2;
+    if (threads > 0) omp_set_num_threads(threads);
+    fftw_threads(omp_get_max_threads());
+    if (box_mpc > 0) ov.box_mpc = box_mpc;
+    if (estimator.empty()) estimator = "ps";
+    ov.estimator = estimator;
+    const std::vector<double> shells = parse_list(
+        shells_arg.empty() ? (radius == "r_v" ? "0.8,0.9,1.0,1.1,1.2" : "1.0,1.1,1.2,1.3") : shells_arg);
+    if (shells.empty()) return say("lamina skeleton: --shells gives no radius"), 2;
+    try {
+        const OutputInput in = find_output(path, ov);
+        if (in.kind != "grids" || in.dim != 3) throw std::runtime_error(in.root + ": the skeleton needs a 3D grid set");
+        const std::filesystem::path root(in.root);
+        const FieldSet fs(root.parent_path().generic_string(), in.method.empty() ? estimator : in.method, true,
+                          root.filename().generic_string() + ".");
+        if (!fs.has("caustic_class"))
+            throw std::runtime_error("no caustic_class grid in " + fs.snapdir + " (a --ps-caustics run writes one)");
+        const int64_t n = fs.grid_n();
+        const size_t cells = size_t(n) * size_t(n) * size_t(n);
+        const double cell = fs.meta.box_mpc / double(n);
+        // the masks: per cell kmax + 1 (0..4) and the indicator bits
+        std::vector<int8_t> kmax(cells);
+        std::vector<uint8_t> fold(cells), cusp(cells), swallow(cells), umbilic(cells);
+        {
+            const std::vector<double> cc = fs.load("caustic_class");
+#pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < int64_t(cells); i++) {
+                const int64_t m = class_bits(cc[size_t(i)]);
+                int k = -1;
+                for (int j = 0; j < 4; j++)
+                    if (m & kCollapse[j]) k = j;
+                kmax[size_t(i)] = int8_t(k);
+                fold[size_t(i)] = (m & kParityPair) == kParityPair;
+                cusp[size_t(i)] = (m & kCusp) != 0;
+                swallow[size_t(i)] = (m & kSwallowtail) != 0;
+                umbilic[size_t(i)] = (m & kDegenerate) != 0;
+            }
+        }
+        // FieldSet.fold_mask: streams > 1 + tol (float32), hidden_streams bit 1, or both parity bits
+        std::vector<std::string> fold_from;
+        if (fs.has("streams")) {
+            fold_from.push_back("streams > 1");
+            const std::vector<double> s = fs.load("streams");
+            const float tolf = float(kStreamTol);
+#pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < int64_t(cells); i++)
+                if ((float(s[size_t(i)]) - 1.0f) > tolf) fold[size_t(i)] = 1;
+            if (fs.has("hidden_streams")) {
+                fold_from.push_back("hidden_streams bit 1");
+                const std::vector<double> h = fs.load("hidden_streams");
+#pragma omp parallel for schedule(static)
+                for (int64_t i = 0; i < int64_t(cells); i++) {
+                    const float r = std::nearbyint(float(h[size_t(i)]));
+                    if (std::isfinite(r) && std::fabs(r) < 2147483648.0f && (int64_t(r) & 1)) fold[size_t(i)] = 1;
+                }
+            }
+        }
+        fold_from.push_back("caustic_class parity");
+        std::string fold_source;
+        for (size_t q = 0; q < fold_from.size(); q++) fold_source += (q ? " | " : "") + fold_from[q];
+        const bool have_den = fs.has("density");
+        std::vector<double> den;
+        double tot = kNan;
+        if (have_den) {
+            den = fs.density_mean();
+            tot = pairwise_sum<double>(den.data(), int64_t(den.size()));
+        }
+        TableWriter t(out);
+        // the fractions (skeleton.fractions): volume = cells / N, mass = the masked density's sum / the box's
+        std::vector<std::string> groups, names;
+        std::vector<double> vol, mass;
+        std::vector<double> gather;
+        auto fraction = [&](const std::string& g, const std::string& name, auto&& in_mask) {
+            int64_t c = 0;
+            gather.clear();
+            for (size_t i = 0; i < cells; i++)
+                if (in_mask(i)) {
+                    c++;
+                    if (have_den) gather.push_back(den[i]);
+                }
+            groups.push_back(g);
+            names.push_back(name);
+            vol.push_back(double(c) / double(cells));
+            mass.push_back(have_den && tot > 0 ? pairwise_sum<double>(gather.data(), int64_t(gather.size())) / tot : kNan);
+        };
+        const char* excl[5] = {"none", "k=0", "k=1", "k=2", "k=3"};
+        for (int k = -1; k <= 3; k++) fraction("exclusive", excl[k + 1], [&](size_t i) { return kmax[i] == k; });
+        fraction("indicator", "fold", [&](size_t i) { return fold[i] != 0; });
+        fraction("indicator", "cusp", [&](size_t i) { return cusp[i] != 0; });
+        fraction("indicator", "swallowtail", [&](size_t i) { return swallow[i] != 0; });
+        fraction("indicator", "umbilic", [&](size_t i) { return umbilic[i] != 0; });
+        fraction("cumulative", "sheet", [&](size_t i) { return kmax[i] >= 1; });
+        fraction("cumulative", "line", [&](size_t i) { return kmax[i] >= 2; });
+        fraction("cumulative", "node", [&](size_t i) { return kmax[i] == 3; });
+        std::vector<double>().swap(gather);
+        t.attr_strings("fraction_groups", groups);
+        t.attr_strings("fraction_names", names);
+        t.f64("fraction_volume", vol);
+        t.f64("fraction_mass", mass);
+        bool cusp_bits = false;
+        for (size_t i = 0; i < cells && !cusp_bits; i++) cusp_bits = cusp[i] || swallow[i];
+        std::vector<uint8_t>().swap(cusp);
+        std::vector<uint8_t>().swap(swallow);
+        std::vector<uint8_t>().swap(umbilic);
+        // the components of the cumulative masks
+        const std::vector<double>* dp = have_den ? &den : nullptr;
+        for (const char* name : {"sheet", "line", "node"}) {
+            const int lo = std::string(name) == "sheet" ? 1 : std::string(name) == "line" ? 2 : 3;
+            std::vector<uint8_t> m(cells);
+            for (size_t i = 0; i < cells; i++) m[i] = kmax[i] >= lo;
+            const Components c = components(m, n, connectivity, dp, false);
+            int64_t sum = 0;
+            for (int64_t x : c.cells) sum += x;
+            const std::string nm(name);
+            t.attr(nm + "_n", int64_t(c.cells.size()));
+            t.attr(nm + "_largest_fraction", c.cells.empty() ? kNan : double(c.cells[0]) / double(sum));
+            std::vector<int64_t> top(c.cells.begin(), c.cells.begin() + std::min<size_t>(kTop, c.cells.size()));
+            std::vector<double> topv, topm;
+            for (size_t q = 0; q < top.size(); q++) {
+                topv.push_back(double(top[q]) * std::pow(cell, 3.0));
+                if (have_den) topm.push_back(tot > 0 ? c.mass[q] / tot : kNan);
+            }
+            t.i64(nm + "_top_cells", top);
+            t.f64(nm + "_top_volume_mpc3", topv);
+            if (have_den) t.f64(nm + "_top_mass_fraction", topm);
+        }
+        // the maps: the collapse class (0 none, 1..4 k = 0..3) and the fold on the middle z slice, [x, y]
+        {
+            const int64_t mid = n / 2;
+            std::vector<int8_t> cls(size_t(n * n));
+            std::vector<uint8_t> fs_(size_t(n * n));
+            for (int64_t i = 0; i < n; i++)
+                for (int64_t j = 0; j < n; j++) {
+                    const size_t at = size_t((i * n + j) * n + mid);
+                    cls[size_t(i * n + j)] = int8_t(kmax[at] + 1);
+                    fs_[size_t(i * n + j)] = fold[at];
+                }
+            t.i8("class_slice", cls, {hsize_t(n), hsize_t(n)});
+            t.u8("fold_slice", fs_, {hsize_t(n), hsize_t(n)});
+            t.attr("slice_index", mid);
+        }
+        // the voids
+        if (per_void) {
+            try {
+                CatalogueResult cr = catalogue_for(in, o, "lamina skeleton", say);
+                const VoidCatalogue& cat = cr.cat;
+                const int64_t nc = cat.frame.n;
+                const double cell_c = cat.frame.cell_mpc;
+                const double sigma_mpc = std::max(cr.sigma_mpc / cell_c, 1.0) * cell_c;   // settings.smoothing_length_mpc
+                if (cutout < 0) cutout = py_round_int(10.0 * sigma_mpc / cell_c);
+                const int64_t cut = std::min<int64_t>(cutout, nc / 2);
+                // the masks the metrics use: the fold and the sheet (denser than --sheet-min-density, components of
+                // --min-component cells and --min-component-mass of the mass)
+                std::vector<uint8_t> sheet(cells);
+                for (size_t i = 0; i < cells; i++) sheet[i] = kmax[i] >= 1;
+                if (sheet_min_density > 0) {
+                    if (!have_den) throw std::runtime_error("--sheet-min-density needs the density grid");
+                    const float thr = float(sheet_min_density);
+                    for (size_t i = 0; i < cells; i++) sheet[i] = sheet[i] && float(den[i]) > thr;
+                    t.attr("sheet_min_density", sheet_min_density);
+                }
+                if (min_cells > 1 || min_mass > 0) {
+                    if (min_mass > 0 && !have_den) throw std::runtime_error("a mass threshold needs the density grid");
+                    int64_t before = 0, after = 0;
+                    for (auto s : sheet) before += s;
+                    const Components c = components(sheet, n, connectivity, min_mass > 0 ? dp : nullptr, true);
+                    std::vector<uint8_t> keep(c.cells.size() + 1, 0);
+                    int64_t kept = 0;
+                    for (size_t q = 0; q < c.cells.size(); q++) {
+                        bool ok = c.cells[q] >= min_cells;
+                        if (min_mass > 0) ok = ok && c.mass[q] / tot >= min_mass;
+                        keep[q + 1] = ok;
+                        kept += ok;
+                    }
+                    for (size_t i = 0; i < cells; i++) {
+                        sheet[i] = keep[c.label[i]];
+                        after += sheet[i];
+                    }
+                    t.attr("filter_n", int64_t(c.cells.size()));
+                    t.attr("filter_kept", kept);
+                    t.attr("filter_cells_removed", before - after);
+                    t.attr("filter_min_cells", int64_t(min_cells));
+                    t.attr("filter_min_mass_fraction", min_mass);
+                }
+                // the sample: well resolved with a radius, distinct unless --keep-overlaps
+                const std::vector<double> r_all = radius == "r_v" ? r_v_mpc_of(cat, "crossing") : r_eff_mpc_of(cat);
+                std::vector<uint8_t> sel(cat.size());
+                for (size_t i = 0; i < cat.size(); i++) sel[i] = cat.well_resolved[i] && std::isfinite(r_all[i]);
+                if (!keep_overlaps) sel = distinct_mask(cat, sel);
+                // centres and radii in the caustic grid's cells (the catalogue's own when it is that grid)
+                const float fcell = float(cell_c);
+                std::vector<int64_t> index;
+                std::vector<std::array<double, 3>> centres;
+                std::vector<std::array<int64_t, 3>> ccells;
+                std::vector<double> r;
+                for (size_t i = 0; i < cat.size(); i++) {
+                    if (!sel[i]) continue;
+                    index.push_back(int64_t(i));
+                    std::array<double, 3> f{};
+                    std::array<int64_t, 3> c{};
+                    for (int a = 0; a < 3; a++) {
+                        const int64_t ci = cat.coords[i][size_t(a)];
+                        f[size_t(a)] = (double(ci) + 0.5) / double(nc);
+                        c[size_t(a)] = nc == n ? ci : int64_t(std::floor(f[size_t(a)] * double(n)));
+                    }
+                    centres.push_back(f);
+                    ccells.push_back(c);
+                    // r / cell: float32 for R_eff (a float32 column over a Python float), double for R_v
+                    double rc = radius == "r_eff" ? double(float(cat.r_eff_mpc[i]) / fcell) : r_all[i] / cell_c;
+                    if (nc != n) rc *= double(n) / double(nc);
+                    r.push_back(rc);
+                }
+                const std::vector<double> dirs = shell_directions(kShellDirs, 3);
+                const std::vector<int64_t> edt = periodic_edt(sheet, n);
+                const std::vector<double> vfold = shell_fraction(fold, n, centres, r, shells, dirs);
+                const std::vector<double> vsheet = shell_fraction(sheet, n, centres, r, shells, dirs);
+                std::vector<double> dist;
+                std::vector<uint8_t> bounded;
+                wall_distance(edt, n, ccells, cut, dist, bounded);
+                std::vector<double> dist_r(dist.size());
+                int64_t beyond = 0;
+                for (size_t v = 0; v < dist.size(); v++) {
+                    dist_r[v] = dist[v] / r[v];
+                    beyond += bounded[v];
+                }
+                t.i64("void_index", index);
+                t.f64("void_fold", vfold);
+                t.f64("void_sheet", vsheet);
+                t.f64("void_dist_cells", dist);
+                t.f64("void_dist_r", dist_r);
+                t.u8("void_bounded", bounded);
+                t.f64("void_r_cells", r);
+                t.f64("shells", shells);
+                t.attr("radius", radius);
+                t.attr("n_voids", int64_t(index.size()));
+                t.attr("fold_shell_median", median_finite(vfold));
+                t.attr("dist_r_median", median_finite(dist_r));
+                t.attr("beyond_cutout", beyond);
+                t.attr("distinct", int64_t(!keep_overlaps));
+                t.attr("sigma_mpc", sigma_mpc);
+                t.attr("footprint_cells", int64_t(cat.settings.footprint));
+                t.attr("cutout_cells", cut);
+                // the random-sphere null: per draw one sphere per void at a random cell (Generator.integers(0, n,
+                // (voids, 3)) in turn), the same metrics, their medians; then the voids' medians against them
+                if (null_draws > 0 && !index.empty()) {
+                    NumpyRng rng(null_seed);
+                    std::vector<double> nf(static_cast<size_t>(null_draws)), ns(static_cast<size_t>(null_draws)), nd(static_cast<size_t>(null_draws)),
+                        nb(static_cast<size_t>(null_draws));
+                    for (int dr = 0; dr < null_draws; dr++) {
+                        std::vector<int64_t> raw;
+                        rng.below(n, int64_t(r.size()) * 3, raw);
+                        std::vector<std::array<double, 3>> cf(r.size());
+                        std::vector<std::array<int64_t, 3>> cc(r.size());
+                        for (size_t v = 0; v < r.size(); v++)
+                            for (int a = 0; a < 3; a++) {
+                                cc[v][size_t(a)] = raw[v * 3 + size_t(a)];
+                                cf[v][size_t(a)] = (double(cc[v][size_t(a)]) + 0.5) / double(n);
+                            }
+                        const std::vector<double> f1 = shell_fraction(fold, n, cf, r, shells, dirs);
+                        const std::vector<double> s1 = shell_fraction(sheet, n, cf, r, shells, dirs);
+                        std::vector<double> d1;
+                        std::vector<uint8_t> b1;
+                        wall_distance(edt, n, cc, cut, d1, b1);
+                        std::vector<double> dr1(d1.size());
+                        int64_t nbnd = 0;
+                        for (size_t v = 0; v < d1.size(); v++) dr1[v] = d1[v] / r[v], nbnd += b1[v];
+                        nf[size_t(dr)] = median_finite(f1);
+                        ns[size_t(dr)] = median_finite(s1);
+                        nd[size_t(dr)] = median_finite(dr1);
+                        nb[size_t(dr)] = double(nbnd) / double(d1.size());
+                    }
+                    auto z = [&](const std::string& key, const std::vector<double>& voids, const std::vector<double>& null) {
+                        const double v = median_finite(voids);
+                        std::vector<double> f;
+                        for (double x : null)
+                            if (std::isfinite(x)) f.push_back(x);
+                        const double mean = f.empty() ? kNan : pairwise_sum<double>(f.data(), int64_t(f.size())) / double(f.size());
+                        const double sd = f.size() > 1 ? np_std(f, 1) : kNan;
+                        const double zz = std::isfinite(v) && std::isfinite(mean) && std::isfinite(sd) && sd > 0 ? (v - mean) / sd : kNan;
+                        t.f64("null_" + key, null);
+                        t.attr("null_" + key + "_void", v);
+                        t.attr("null_" + key + "_mean", mean);
+                        t.attr("null_" + key + "_std", sd);
+                        t.attr("null_" + key + "_z", zz);
+                        t.attr("null_" + key + "_draws", int64_t(f.size()));
+                    };
+                    z("fold", vfold, nf);
+                    z("sheet", vsheet, ns);
+                    z("dist_r", dist_r, nd);
+                    int64_t cf = 0, cs = 0;
+                    for (size_t i = 0; i < cells; i++) cf += fold[i], cs += sheet[i];
+                    t.attr("null_draws", int64_t(null_draws));
+                    t.attr("null_seed", int64_t(null_seed));
+                    t.attr("box_fold_volume", double(cf) / double(cells));
+                    t.attr("box_sheet_volume", double(cs) / double(cells));
+                    t.attr("bounded_fraction_mean", pairwise_sum<double>(nb.data(), int64_t(nb.size())) / double(nb.size()));
+                    t.f64("null_bounded_fraction", nb);
+                }
+            } catch (const CatalogueRefused& e) {
+                t.attr("voids_error", std::string(e.what()));
+            } catch (const std::runtime_error& e) {
+                t.attr("voids_error", std::string(e.what()));
+            }
+        }
+        t.attr("format", "lamina-skeleton-1");
+        t.attr("snapdir", fs.snapdir);
+        t.attr("prefix", fs.prefix);
+        t.attr("method", fs.method);
+        t.attr("n_grid", n);
+        t.attr("box_mpc", fs.meta.box_mpc);
+        t.attr("cell_mpc", cell);
+        t.attr("redshift", fs.meta.redshift);
+        t.attr("connectivity", int64_t(connectivity));
+        t.attr("cusp_bits_present", int64_t(cusp_bits));
+        t.attr("fold_source", fold_source);
+        t.attr("has_density", int64_t(have_den));
+        t.close();
+        say("lamina skeleton: -> " + out);
+        return 0;
+    } catch (const std::exception& e) {
+        say(std::string("lamina skeleton: ") + e.what());
+        return 1;
+    }
+}
+
+}  // namespace lamina

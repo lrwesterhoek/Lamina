@@ -23,6 +23,9 @@ os.environ.pop("LAMINA_DATA_ROOT", None)        # a job without a data_root key 
 NOW = "2026-01-02 03:04"
 
 import runspec as rs  # noqa: E402
+import _reference_patches  # noqa: E402
+
+_reference_patches.apply_force()       # (Start over: FORCE=1 as well)
 
 ROOT = TMP / "data root"
 GRID = 64
@@ -180,8 +183,6 @@ def random_spec(rng, stack=False):
         d["scratch_dir"] = pick(["", str(TMP / "scratch"), str(TMP / "no scratch"), "~/x"])
     if rng.random() < 0.6:
         d["output_prefix"] = pick(["ps_output", "output", "my out", "a/b", "", " ", "run2"])
-    if rng.random() < 0.4:
-        d["lambda_th"] = pick([0.3, 0.25, 1, 0.0])
     if rng.random() < 0.4:
         d["tess_cache"] = pick(["", str(TMP / "tess"), str(TMP / "tess cache"), "~/tess"])
     d["output"] = "stack" if stack else pick(["grids"] * 8 + ["stack", "other"])

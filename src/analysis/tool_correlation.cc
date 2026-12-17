@@ -331,6 +331,12 @@ int run_correlation(int argc, char** argv) {
         });
         tw.f64("r", r_eval);
         tw.i64("pairs", counts);
+        if (!counts.empty()) {                  // the summary's pairs per window: min, int(np.median), max
+            std::vector<double> c(counts.begin(), counts.end());
+            tw.attr("pairs_min", *std::min_element(counts.begin(), counts.end()));
+            tw.attr("pairs_max", *std::max_element(counts.begin(), counts.end()));
+            tw.attr("pairs_median", int64_t(np_median(c)));
+        }
         tw.attr("format", kFormat);
         tw.attr("output", in.root);
         tw.attr("catalogue", cr.file);

@@ -8,7 +8,7 @@
 #include <filesystem>
 #include <stdexcept>
 #include <type_traits>
-#include <unistd.h>
+#include "../posix_compat.h"
 
 #include <hdf5.h>
 

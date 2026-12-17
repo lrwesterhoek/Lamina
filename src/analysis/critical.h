@@ -15,6 +15,7 @@
 // 1-saddles (2-saddles) of the rule above, so the pairs are exact. 1-saddles paired with 2-saddles (loops) stay NaN.
 #pragma once
 #include <array>
+#include <functional>
 #include <cstdint>
 #include <limits>
 #include <string>
@@ -38,6 +39,12 @@ struct Point {
     // global minimum / maximum; NaN: not paired (or not computed). merge_value: the field at the saddle it merges over.
     double persistence = std::numeric_limits<double>::quiet_NaN();
     double merge_value = std::numeric_limits<double>::quiet_NaN();
+    // morse with persistence, minima / maxima: the 1-saddle / 2-saddle (its place in the Result's list) of the cell that
+    // closes this point's persistence pair, -1 when none (internal: mark_split's first step)
+    int64_t partner = -1;
+    // morse: one of the points the grid's triangulation makes of a single place (Explore hides them unless asked; the
+    // rule is mark_split's in critical.cc). The counts keep them all (the Euler sum).
+    bool split = false;
 };
 
 struct Options {
@@ -47,6 +54,10 @@ struct Options {
     bool periodic = true;
     bool python_precision = false;    // thesis: float32 spectral derivatives (as numpy), else double
     bool persistence = true;          // morse: rank minima/1-saddles and maxima/2-saddles by persistence (4 B/cell)
+    bool log_persistence = false;     // morse: a strong extremum (never split) by ln(1 + v) persistence (the density)
+    double smooth_cells = 0;          // morse: the Gaussian smoothing applied, in cells (the partner radius grows with it)
+    // called as each step ends (morse: "classify", "polish", "minima pairs", "maxima pairs", "boxes", "split")
+    std::function<void(const char*)> step;
 };
 
 struct Result {

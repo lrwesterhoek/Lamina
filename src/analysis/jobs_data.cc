@@ -1,9 +1,6 @@
 // The launcher's Data job (see jobs.h): runspec_data.py's DataSpec, getting a TNG simulation onto disk with
 // download_snapshots.sh (snapshots, group catalogues, merger trees, initial conditions) and 'lamina merge'.
-#include <dirent.h>
-#include <sys/stat.h>
-#include <sys/statvfs.h>
-#include <unistd.h>
+#include "../posix_compat.h"
 
 #include <algorithm>
 #include <cstdlib>

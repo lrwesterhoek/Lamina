@@ -383,7 +383,7 @@ std::string hhmm_in(double seconds_from_now) {
 
 bool self_caffeinated(const std::vector<std::string>& argv) {
     for (const auto& a : argv) {
-        const std::string name = fs::path(a).filename().string();
+        const std::string name = fs::path(a).filename().generic_string();
         if (name == "run_ps_dtfe.sh" || name == "run_dtfe.sh" || name == "run_ps_pipeline.sh") return true;
     }
     return argv.size() > 1 && fs::path(argv[0]).filename() == "lamina" && argv[1] == "stack";
@@ -454,7 +454,13 @@ Next Run::next() {
         append_log(std::string(step_i_ ? "\n" : "") + "$ " + st.line() + "\n");
         if (!st.tee.empty()) {
             const std::string part = st.tee + ".partial";
+#ifdef _WIN32
+            // 'N': not inherited. QProcess starts the step with every inheritable handle, so a step's orphaned
+            // children (a stopped bash's 'sleep') would hold the log open, and Windows renames or deletes no open file
+            tee_ = std::fopen(part.c_str(), "wN");
+#else
             tee_ = std::fopen(part.c_str(), "w");
+#endif
             if (tee_) {
                 tee_path_ = st.tee;
                 last_log_path_ = part;
@@ -580,7 +586,7 @@ void Run::close_tee(std::optional<int64_t> code) {
         if (*code == 0) fs::remove(final_path + ".failed", ec);
         last_log_path_ = dest;
     } else {
-        append_log("!! the run log could not be renamed to " + fs::path(dest).filename().string() + " (" +
+        append_log("!! the run log could not be renamed to " + fs::path(dest).filename().generic_string() + " (" +
                    os_error(ec.value(), final_path + ".partial") + ")");
     }
     if (log_path_changed) log_path_changed();

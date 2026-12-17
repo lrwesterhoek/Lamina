@@ -14,7 +14,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from dtfelib import config
-from dtfelib import pipeline, profiles, catalog, lamina
+from dtfelib import lamina, names, settings
 from dtfelib.cli import make_parser, use_data_root, require_data_root, snapshot_ladder
 from dtfelib.cli import add_snaps_arg, add_out_arg, add_rv_definition_arg, add_list_arg
 from dtfelib import figures as style
@@ -23,7 +23,7 @@ FOLDER = "void_profile_evolution"
 OUTPUT_DIR = Path(config.figures_path(FOLDER))
 DEFAULT_RV_RANGE = (2.5, 5.0)              # the overlay's R_v bin in smoothing lengths (the middle of DEFAULT_EDGES_SIGMA)
 RATIO_X = (0.5, 1.0)                       # panel (d): v_r / v_lin at these r / R_v
-DEFINITIONS = tuple(getattr(catalog, "R_V_DEFINITIONS", ("crossing", "delta08", "ridge")))
+DEFINITIONS = tuple(names.R_V_DEFINITIONS)
 _PER_VOID = ("density", "v_r", "single", "single_interior", "r_mpc", "r_v_mpc", "r_eff_mpc", "index", "delta_c")
 
 
@@ -189,11 +189,11 @@ def plot_fits(rows: list, edges: list, sigma_mpc: float, title: str, path: Path)
         any_ok = True
         zp1 = np.array([1 + r["z"] for r in sel])
         lab = f"$R_v$ {edges[i] / sigma_mpc:.3g}-{edges[i + 1] / sigma_mpc:.3g}$\\sigma$ ({edges[i]:.3g}-{edges[i + 1]:.3g} Mpc)"
-        for ax, k in zip(axes.flat, profiles.HSW_PARAMS):
+        for ax, k in zip(axes.flat, names.HSW_PARAMS):
             ax.errorbar(zp1 * (1 + 0.012 * (i - nbin / 2)), [r["params"][k] for r in sel],
                         yerr=[r["errors"][k] for r in sel], fmt="o-", ms=4, lw=1.2, capsize=2, color=colors[i],
                         label=lab)
-    for ax, k in zip(axes.flat, profiles.HSW_PARAMS):
+    for ax, k in zip(axes.flat, names.HSW_PARAMS):
         ax.set_ylabel(labels[k])
         ax.set_xscale("log")
         ax.grid(alpha=0.3, which="both")
@@ -248,7 +248,7 @@ def write_tables(base: Path, meta: dict, rows: list, ev: dict) -> None:
         flag = "" if r["constrained"] or not r["ok"] else \
             ("  at bound: " + ",".join(r["at_bound"]) if r["at_bound"] else "  unconstrained")
         lines.append(f"  {r['snap']:4d} {r['z']:6.2f} {r['edges'][0]:6.2f}-{r['edges'][1]:6.2f} {r['count']:5d} "
-                     + " ".join(pe(k) for k in profiles.HSW_PARAMS) + f" {r['chi2_dof']:8.2f}{flag}")
+                     + " ".join(pe(k) for k in names.HSW_PARAMS) + f" {r['chi2_dof']:8.2f}{flag}")
     lines.append("")
     lines.append(f"# interior single-stream volume fraction and v_r / v_lin of the overlay sample ({meta['rv_text']})")
     lines.append(f"# {'snap':>4} {'z':>6} {'n':>4} {'f_ss(<0.5Rv)':>22} {'f_ss(<Rv)':>22} {'box':>6} "
@@ -289,22 +289,22 @@ def main(argv=None):
                  help="the overlay's R_v bin in smoothing lengths, lo hi (default 2.5 5)")
     add_list_arg(parser, "--edges", kind=float, default=None, metavar="MPC",
                  help="R_v bin edges of the fits in Mpc, space-separated (default 0, 2.5, 3.5, 5 sigma and L/6)")
-    parser.add_argument("--points", type=int, default=profiles.DEFAULT_M, help="points per shell")
+    parser.add_argument("--points", type=int, default=names.DEFAULT_M, help="points per shell")
     parser.add_argument("--n-boot", type=int, default=200, help="bootstrap resamples for the bands")
     parser.add_argument("--min-count", type=int, default=5, help="fewest voids a stack or a fit needs")
     parser.add_argument("--replot", action="store_true",
                         help="redraw from the per-snapshot caches of an earlier run, no grid read")
     add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
-    pipeline.add_smoothing_mpc_arg(parser)
+    settings.add_smoothing_mpc_arg(parser)
     args = parser.parse_args(argv)
     style.apply()
-    pipeline.apply_smoothing_args(args, "void-profile-evolution")
+    settings.apply_smoothing_args(args, "void-profile-evolution")
     use_data_root(args.data_root)
-    sigma = pipeline.smoothing_length_mpc()
+    sigma = settings.smoothing_length_mpc()
     rv_sig = _floats(args.rv_range, "--rv-range")[:2]
     rv_mpc = (rv_sig[0] * sigma, rv_sig[1] * sigma)
     edges = _floats(args.edges, "--edges") if args.edges else None     # None: lamina's default bins
-    out_dir = Path(args.out).expanduser() if args.out else OUTPUT_DIR / args.sim / pipeline.smoothing_tag()
+    out_dir = Path(args.out).expanduser() if args.out else OUTPUT_DIR / args.sim / settings.smoothing_tag()
     cache_dir = out_dir / "per_snapshot"
     tag = grids_tag(args.method, args.prefix) + options_tag(args)
     work = tempfile.TemporaryDirectory(prefix="void_profile_evolution_")
@@ -337,9 +337,9 @@ def main(argv=None):
             if stag != tag and args.method == "auto":       # auto found standard DTFE grids only: named by them
                 tag = stag
             tmp.replace(cache_dir / f"profiles_{snap:03d}{stag}.h5")
-            si = t.get("single_interior")
-            fss = "" if si is None or not len(si) else \
-                (f", f_ss(<0.5 R_v) {np.nanmean(si[:, 0]):.3f}, f_ss(<R_v) {np.nanmean(si[:, 1]):.3f} "
+            si = t.get("single_interior_mean")
+            fss = "" if si is None or not len(t.get("single_interior", [])) else \
+                (f", f_ss(<0.5 R_v) {float(si[0]):.3f}, f_ss(<R_v) {float(si[1]):.3f} "
                  f"(box {float(t['@single_box']):.3f})")
             print(f"  snapshot {snap:03d} (z={float(t['@redshift']):.2f}, {method}): {len(t['index'])} voids profiled "
                   f"({t['@n_no_radius']} without R_v, {t['@n_overlapping']} overlapping, {t['@dropped']} dropped "

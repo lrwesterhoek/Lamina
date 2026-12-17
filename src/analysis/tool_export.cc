@@ -201,7 +201,7 @@ std::vector<Prov> provenance(const OutputInput& in, const CatalogueResult& cr, c
     str("snapshot", in.snap);
     num("redshift", in.redshift);
     str("method", in.method);
-    str("prefix", fs::path(in.root).filename().string());
+    str("prefix", fs::path(in.root).filename().generic_string());
     str("grid", in.density_path);
     str("catalogue_file", cr.file);
     num("box_mpc", box);
@@ -291,7 +291,7 @@ void write_h5(const std::string& path, const std::vector<Prov>& prov, const std:
 }
 
 std::string default_stem(const OutputInput& in) {
-    if (in.sim.empty() || in.snap.empty()) return "voids_" + fs::path(in.root).filename().string();
+    if (in.sim.empty() || in.snap.empty()) return "voids_" + fs::path(in.root).filename().generic_string();
     char z[40];
     if (std::isfinite(in.redshift)) std::snprintf(z, sizeof z, "%.2f", in.redshift);
     else std::snprintf(z, sizeof z, "unknown");
@@ -355,12 +355,12 @@ int run_export(int argc, char** argv) {
         fs::create_directories(out);
         std::vector<std::string> written;
         if (format != "hdf5") {
-            const std::string p = (fs::path(out) / (stem + ".csv")).string();
+            const std::string p = (fs::path(out) / (stem + ".csv")).generic_string();
             write_text_atomic(p, csv_text(prov, cols, cr.cat.size()));
             written.push_back(p);
         }
         if (format != "csv") {
-            const std::string p = (fs::path(out) / (stem + ".h5")).string();
+            const std::string p = (fs::path(out) / (stem + ".h5")).generic_string();
             write_h5(p, prov, cols);
             written.push_back(p);
         }

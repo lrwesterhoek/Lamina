@@ -173,12 +173,13 @@ def load_exact_planes(root, grid, redshift=None):
     return f
 
 
-def exact_partition(o, kw: dict, side: dict, cache: Path, server_partitions: int = 0) -> tuple[tuple | None, dict]:
-    """The split an exact zoom of a phase-space run uses, and this snapshot's cached partition sets: the running
-    query server's."""
+def exact_partition(o, kw: dict, side: dict, cache: Path, server_partitions: int = 0,
+                    real_bytes: int = 4) -> tuple[tuple | None, dict]:
+    """The split an exact zoom of a phase-space run uses, and this snapshot's cached partition sets (those its binary,
+    of real_bytes floats, can load): the running query server's."""
     d = o.dim
     sets = {t: v for t, v in G.cached_partition_sets(cache, kw["snapshot"], kw.get("lagrangian_input"),
-                                                     bool(kw.get("periodic", True))).items() if len(t) == d}
+                                                     bool(kw.get("periodic", True)), real_bytes).items() if len(t) == d}
     if server_partitions > 1:
         n = round(server_partitions ** (1.0 / d))
         if n ** d == server_partitions:
@@ -297,7 +298,7 @@ def exact_zoom_plan(o, axis: int, index: int, rest, a0, a1, res: int, snapshot: 
         # partition is loaded instead of rebuilt and one that never reaches the window is skipped;
         # the concurrency is the binary's (its auto-tuner sizes it by the window and the free memory)
         cache = Path(cache_dir.strip() or _ex.default_cache_dir(str(o.dir))).expanduser()
-        part, sets = exact_partition(o, kw, side, cache, server_partitions)
+        part, sets = exact_partition(o, kw, side, cache, server_partitions, 8 if precision == "double" else 4)
         cmd += ["--tessellation-cache", str(cache)]
         if part is not None:
             cmd += ["--partition", *[str(int(v)) for v in part]]

@@ -5,7 +5,11 @@
 namespace lamina {
 
 int run_coarse(int argc, char** argv);      // coarse copies of a 3D output's grids
+int run_bricks(int argc, char** argv);      // fast-read (32^3 brick) copies of a 3D output's grids (bricks.cc)
 int run_meanfield(int argc, char** argv);   // mean-field divergence and shear grids
+int run_diskplan(int argc, char** argv);    // the files a pipeline step writes, before it runs (disk_plan.h)
+int run_field_table(int argc, char** argv); // the field table (src/field_table.h), as text or JSON
+int run_manifest(int argc, char** argv);    // an output's manifest; record or check a run (manifest.h)
 int run_plane(int argc, char** argv);       // an image plane's sample points
 int run_compare(int argc, char** argv);     // A/B two grid sets of one snapshot
 int run_ics(int argc, char** argv);         // h-free initial conditions
@@ -14,16 +18,20 @@ int run_columns(int argc, char** argv);     // a stack's column copies
 int run_stack(int argc, char** argv);       // slice stacks, point or exact
 int run_profiles(int argc, char** argv);    // void-centred stacked profiles
 int run_environment(int argc, char** argv); // void-in-void / void-in-cloud
-int run_population(int argc, char** argv);  // void counts, shapes, abundance and the size function
+int run_population(int argc, char** argv);
+int run_shapes(int argc, char** argv);      // the void shapes' statistics, KDEs and BBKS's theory (shape figures)  // void counts, shapes, abundance and the size function
 int run_convergence(int argc, char** argv); // the voids against block-averaged grids / another estimator
 int run_fate(int argc, char** argv);        // void fates between snapshots by member particles
-int run_fields(int argc, char** argv);      // critical points, Hessian and potential slices of the smoothed contrast
+int run_fields(int argc, char** argv);
+int run_fieldstats(int argc, char** argv);
+int run_pointmaps(int argc, char** argv);
+int run_redshifts(int argc, char** argv);
+int run_skeleton(int argc, char** argv);
 int run_critical(int argc, char** argv);    // one field's minima, saddles and maxima (critical.h)
 int run_correlation(int argc, char** argv); // the voids' marked shape and orientation correlations with separation
 int run_phi_voids(int argc, char** argv);   // the potential's maxima among the voids (match, separations, profile)
 int run_veldiv(int argc, char** argv);      // the velocity divergence against the density contrast
 int run_spectrum(int argc, char** argv);    // the density power spectrum against linear theory
-int run_webstreams(int argc, char** argv);  // stream multiplicity and caustic class by web class
 int run_shear(int argc, char** argv);       // the shear's magnitude and triaxiality on the middle slices
 int run_track(int argc, char** argv);       // voids followed back in time (merger-tree tracers or member particles)
 int run_halos(int argc, char** argv);       // subhalos followed back along their merger-tree branch

@@ -6,11 +6,12 @@ fold flag, a non-periodic one) every field's plane along every axis, each compon
 derivatives, with and without the 2D smoothing (grids.map_plane), the files a map reads (source_files), and the arrows
 of each vector field (OutputSet.arrow_field).
 Stored planes must be equal to the last bit; the mean field computed from the velocity goes through an FFT and is
-rounded to the grid's precision, so it may differ by an ulp of float32 (and a cell's v-web class may then flip).
+rounded to the grid's precision, so it may differ by an ulp of float32.
 Usage:  python3 tests/py_lamina_explore_slice_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -57,11 +58,10 @@ def build(tmp):
     snapshot(s4 / "combined_004.hdf5")
     n = 16
     for sfx, nc in (("a_den", 1), ("a_vel", 3), ("a_streams", 1), ("a_velDiv", 1), ("a_velShear", 5),
-                    ("a_velVort", 3), ("a_tweb", 1), ("a_twebEig", 3), ("a_causticClass", 1),
-                    ("a_hidden_streams", 1), ("a_velDisp", 1), ("a_caustic", 1), ("a_velGrad", 9),
-                    ("a_velVweb", 1), ("a_velVwebEig", 3)):
+                    ("a_velVort", 3), ("a_causticClass", 1),
+                    ("a_hidden_streams", 1), ("a_velDisp", 1), ("a_caustic", 1), ("a_velGrad", 9)):
         kind = "streams" if "treams" in sfx else \
-            "class" if sfx in ("a_causticClass", "a_tweb", "a_velVweb", "a_caustic") else "smooth"
+            "class" if sfx in ("a_causticClass", "a_caustic") else "smooth"
         grid(s4 / f"ps_output.{sfx}", n, nc, rng=rng, kind=kind)
     for sfx, nc in (("den", 1), ("vel", 3), ("velGrad", 9), ("velVort", 3), ("velDiv", 1), ("velShear", 5)):
         grid(s4 / f"output.{sfx}", n, nc, rng=rng)
@@ -159,8 +159,6 @@ def differs(r, g, w, mean):
     if mean:        # through an FFT and rounded to float32 / float64: a few ulp of the grid's precision
         scale = max(1e-300, float(np.nanmax(np.abs(b), initial=0)))
         bad = ~both_nan & ~(np.abs(a - b) <= 2e-6 * scale + 1e-6 * np.abs(b))
-        if r["name"] in ("vweb", "tweb_mean") or r["component"] in ("class",):
-            return "" if bad.mean() <= 0.01 else f"{bad.sum()} of {bad.size} cells differ"
         return "" if not bad.any() else f"{bad.sum()} of {bad.size} cells differ, max {np.nanmax(np.abs(a - b))}"
     eq = both_nan | (a == b) | (np.abs(a - b) <= 1e-13 * np.maximum(1.0, np.abs(b)) if r["smooth"] > 0 else False)
     if not np.all(eq):
@@ -399,7 +397,8 @@ def t_new_rules(tmp):
     m = b(w)
     want = np.where(m > 0, b(w * vel) / np.where(m > 0, m, 1), b(vel) / 8)
     assert np.allclose(copy, want, rtol=2e-6, atol=2e-6 * np.abs(want).max())
-    stamp = json.loads((s4 / "coarse8" / "ps_output.coarse.json").read_text())
+    stamp = json.loads(IO.manifest_path(s4 / "ps_output").read_text())["coarse"]["8"]   # the output's manifest
+    assert not (s4 / "coarse8" / "ps_output.coarse.json").exists(), "the old per-level stamp is gone"
     rec = stamp["files"]["a_vel"]
     assert rec["mode"] == "mass-vel" and "a_den" in rec["deps"], rec
     assert "a_vel" in IO.coarse_files(s4 / "ps_output", 8)
@@ -489,6 +488,62 @@ def t_averaged(tmp):
     return f"{len(reqs)} averaged planes, a refusal, 4 comparisons, 2 cube ranges"
 
 
+def t_bricks(tmp):
+    """A z-plane of a grid with a fast-read copy (bricks.h, written by `lamina bricks`) is read off the copy: the same
+    values as grids.py's plane of the grid file; a copy overwritten in place shows (it is what was read), x-planes do
+    not use it, LAMINA_NO_BRICKS=1 reads the file, and a grid changed since the copy is read from itself again."""
+    rng = np.random.default_rng(9)
+    c = tmp / "b"
+    n = 40                                   # (not a multiple of 32: the last brick per axis is padded)
+    grid(c / "br.a_den", n, rng=rng)
+    grid(c / "br.a_vel", n, 3, rng=rng)
+    (c / "br.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 20, 0, 20, 0, 20]}))
+    root = tmp / "nodata"
+    root.mkdir(parents=True, exist_ok=True)
+    br = str(c / "br")
+    pr = subprocess.run([str(LAMINA), "bricks", br, "--suffixes", "a_den,a_vel"], capture_output=True, text=True,
+                        timeout=120)
+    assert pr.returncode == 0, pr.stderr[-800:]
+    copy = c / "bricks" / "br.a_den"
+    assert copy.is_file() and (c / "bricks" / "br.a_vel").is_file(), list(c.rglob("*"))
+
+    def run(reqs, extra=None):
+        pr = subprocess.run([str(LAMINA), "explore", "slice", "--root", str(root), "--dir", str(c)],
+                            input=json.dumps(reqs), capture_output=True, text=True, timeout=600,
+                            env={**os.environ, **(extra or {})})
+        assert pr.returncode == 0, pr.stderr[-800:]
+        return json.loads(pr.stdout)
+
+    o = {str(x.root): x for _t, x in G.find_outputs(str(root), [str(c)])}[br]
+    planes = [{"output": br, "name": nm, "component": comp, "axis": ax, "index": i, "gradient": "stored",
+               "smooth": 0.0, "edges": "wrap"} for nm, comp in (("density", "value"), ("velocity", "x"),
+                                                                ("velocity", "norm")) for ax, i in ((2, 7), (2, 39),
+                                                                                                    (0, 3))]
+
+    def same(got):
+        for r, g in zip(planes, got):
+            want = G.map_plane(o, r["name"], r["axis"], r["index"], r["component"], "stored", 0.0)
+            a = as_floats(g["values"]).reshape(want.shape)
+            if not np.array_equal(a, want):
+                return f"{r['name']} {r['component']} axis {r['axis']} index {r['index']}"
+        return None
+
+    assert same(run(planes)) is None, same(run(planes))
+    # the copy is what a z-plane reads: overwritten (same size, the record still holds), it shows
+    copy.write_bytes(np.full(n ** 3 + 0, 0, np.float32).tobytes().ljust(copy.stat().st_size, b"\0"))
+    got = run(planes)
+    zs = [as_floats(g["values"]) for r, g in zip(planes, got) if r["name"] == "density" and r["axis"] == 2]
+    assert all(np.all(z == 0) for z in zs), "the z-planes were not read off the copy"
+    xs = [g for r, g in zip(planes, got) if r["name"] == "density" and r["axis"] == 0]
+    assert not np.all(as_floats(xs[0]["values"]) == 0), "an x-plane was read off the copy"
+    assert same(run(planes, {"LAMINA_NO_BRICKS": "1"})) is None
+    # the grid changed since the copy: not vouched for any more, the grid file read
+    st = (c / "br.a_den").stat()
+    os.utime(c / "br.a_den", ns=(st.st_atime_ns, st.st_mtime_ns + 10 ** 9))
+    assert same(run(planes)) is None
+    return f"{len(planes)} planes, n {n}"
+
+
 def t_full_load(tmp):
     """Whole grids loaded in the background (grids.full_load_plan / load_full; Luuk's choice of 16 Dec: the file
     mapped and read through, no private copy): a grid that fits three quarters of the cube budget is kept mapped, one
@@ -547,6 +602,9 @@ def t_full_load(tmp):
                 {"LAMINA_NO_MMAP": "1"})
     assert nomap[0]["ran"] and nomap[0]["kept"] and not nomap[0]["mapped"], nomap[0]
     assert as_floats(nomap[1]["values"]).tolist() == as_floats(got[5]["values"]).tolist()
+    if sys.platform == "win32":     # (Windows refuses to cut a file short while it is mapped: no such case there)
+        return f"cube {cube['plan']['bytes']} B mapped, component of {comp['plan']['bytes']} B, a stopped load, " \
+               f"{len(planes)} planes equal (a file cut under its mapping: not on Windows)"
     # the file cut to a quarter under its mapping: its pages past the end read as zeros, the cube says it is lost
     lost = run([{"output": cut, "name": "density", "component": "value", "lost_check": str(c2 / "cut.a_den")}])[0]
     assert lost["mapped"] and not lost["lost_before"] and lost["lost"] and lost["tail_sum"] == 0, lost
@@ -568,6 +626,8 @@ def main():
           "with a key, the velocity's coarse copies by mass", lambda: t_new_rules(TMP / "nr"), required=True)
     check("slab maps, a finer run on a coarser one's cells, comparisons across resolutions, the whole cube's colour "
           "range", lambda: t_averaged(TMP / "av"), required=True)
+    check("z-planes off the pipeline's fast-read copies (lamina bricks): the grid's values; the copy is what is read; "
+          "not when LAMINA_NO_BRICKS is set or the grid changed since", lambda: t_bricks(TMP / "br"), required=True)
     check("whole grids loaded in the background: mapped (no copy) or the map's component; the planes from them, a "
           "stopped load, a file cut short under its mapping (grids.full_load_plan / load_full)",
           lambda: t_full_load(TMP / "full"), required=True)

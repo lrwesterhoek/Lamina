@@ -230,7 +230,8 @@ void readGadgetFile(std::string filename,
     // swap endianness of all read data if needed
     if ( swapEndian )
     {
-        if ( userOptions->readParticleData[0] )
+        // (positions widened from the file's float32 into PosReal were swapped before widening, in readGadgetData)
+        if ( userOptions->readParticleData[0] and size_t(noBytesPos) == sizeof(PosReal) )
             ByteSwapArray( readData->position(), NO_DIM*noParticles );
         if ( userOptions->readParticleData[1] )
             ByteSwapArray( readData->weight(), noParticles );
@@ -319,7 +320,7 @@ void readGadgetData(std::string fileName,
     READ_DELIMETER;
     if ( userOptions.readParticleData[0] )
     {
-        Real *positions = readData->position();
+        PosReal *positions = readData->position();
         size_t dataOffset = (*numberParticlesRead) * NO_DIM;
         message << "\t reading positions of the particles... " << MESSAGE::Flush;
 
@@ -336,12 +337,13 @@ void readGadgetData(std::string fileName,
 
             // read directly if file type matches Real, otherwise read and convert
             size_t readBytes = tempHeader.npart[i] * noBytesPos * NO_DIM;
-            if ( sizeof(Real) == noBytesPos )
+            if ( sizeof(PosReal) == noBytesPos )
                 inputFile.read( reinterpret_cast<char *>( &(positions[dataOffset]) ), readBytes );
             else if ( noBytesPos==4 )
             {
                 float *temp = new float[ tempHeader.npart[i] * NO_DIM ];
                 inputFile.read( reinterpret_cast<char *>( temp ), readBytes );
+                if ( swapEndian ) ByteSwapArray( temp, size_t(tempHeader.npart[i]) * NO_DIM );   // before widening
                 for (int u=0; u<tempHeader.npart[i] * NO_DIM; ++u)  positions[ dataOffset + u ] = temp[u];
                 delete[] temp;
             }
@@ -349,6 +351,7 @@ void readGadgetData(std::string fileName,
             {
                 double *temp = new double[ tempHeader.npart[i] * NO_DIM ];
                 inputFile.read( reinterpret_cast<char *>( temp ), readBytes );
+                if ( swapEndian ) ByteSwapArray( temp, size_t(tempHeader.npart[i]) * NO_DIM );   // before narrowing
                 for (int u=0; u<tempHeader.npart[i] * NO_DIM; ++u)  positions[ dataOffset + u ] = temp[u];
                 delete[] temp;
             }

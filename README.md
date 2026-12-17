@@ -14,7 +14,7 @@ at any set of points. It has two estimators, both built on Delaunay tessellation
   velocity dispersion and the caustics besides the density and velocity. It needs every particle's initial
   position.
 
-Around the two programs: exact cell averages, the T-web and V-web, zoom regions and point evaluation, GPU deposits
+Around the two programs: exact cell averages, zoom regions and point evaluation, GPU deposits
 (Metal, Apple Silicon), an automatic split of large boxes to fit the memory, resumable runs, a tessellation cache,
 batch drivers for IllustrisTNG snapshots, the Python package `dtfelib` and a desktop app.
 

@@ -35,6 +35,7 @@
 #include "meanfield.h"
 #include "midslices.h"
 #include "ndfilter.h"
+#include "npstats.h"
 #include "numpy_ops.h"
 #include "spectral.h"
 #include "table_io.h"
@@ -294,6 +295,26 @@ void write_table(const std::string& out, const FieldSet& fs, Shear<T>& sh, int64
         std::array<std::vector<float>, 3> mag, tri;
         std::array<std::vector<double>, 3> mag64, tri64;
         sh.planes(sl, sigmas[k], n, mag, tri, mag64, tri64);
+        if (k == 0) {
+            // the three middle slices alone (what the Python reported before the whole-cube numbers), in doubles
+            std::vector<double> m, w;
+            for (int d = 0; d < 3; d++) {
+                if (sizeof(T) == 4) {
+                    m.insert(m.end(), mag[size_t(d)].begin(), mag[size_t(d)].end());
+                    w.insert(w.end(), tri[size_t(d)].begin(), tri[size_t(d)].end());
+                } else {
+                    m.insert(m.end(), mag64[size_t(d)].begin(), mag64[size_t(d)].end());
+                    w.insert(w.end(), tri64[size_t(d)].begin(), tri64[size_t(d)].end());
+                }
+            }
+            t.attr("slice_cells", int64_t(m.size()));
+            t.attr("slice_mean_magnitude", np_mean(m.data(), int64_t(m.size())));
+            t.attr("slice_std_magnitude", np_std(m, 0));
+            t.attr("slice_max_magnitude", m.empty() ? std::nan("") : *std::max_element(m.begin(), m.end()));
+            t.attr("slice_mean_triaxiality", np_mean(w.data(), int64_t(w.size())));
+            t.attr("slice_std_triaxiality", np_std(w, 0));
+            t.attr("slice_p995_magnitude", np_percentile(std::move(m), 99.5));
+        }
         for (int d = 0; d < 3; d++) {
             const std::string base = std::string(names[k]) + "_" + std::to_string(d);
             if (sizeof(T) == 4) {
@@ -342,6 +363,7 @@ void write_table(const std::string& out, const FieldSet& fs, Shear<T>& sh, int64
 int run_shear(int argc, char** argv) {
     std::string snapdir, out, method = "auto", prefix, gradient = "mean-field";
     double sigma_stats = 0.0, sigma_stats_mpc = 0.0, sigma_maps = 1.0;
+    int64_t sigma_grid = 0;
     std::string stats = "cube";
     int threads = 0;
     bool raw = false;
@@ -355,6 +377,8 @@ int run_shear(int argc, char** argv) {
         ("sigma-stats-mpc", po::value(&sigma_stats_mpc),
          "the statistics' Gaussian sigma in Mpc (default: the void catalogue's, 10 cells of a 512^3 grid of the box)")
         ("sigma-stats", po::value(&sigma_stats), "the statistics' sigma in cells of this grid instead (0: none)")
+        ("sigma-stats-grid", po::value(&sigma_grid),
+         "with --sigma-stats: the cells are those of an N^3 grid of the box (sigma = cells x box / N Mpc)")
         ("sigma-maps", po::value(&sigma_maps), "the maps' sigma in cells (default 1)")
         ("stats", po::value(&stats),
          "cube (default: over every cell; five n^3 component grids in memory) or slices (the three middle slices only, "
@@ -385,6 +409,8 @@ int run_shear(int argc, char** argv) {
         return say("lamina shear: give --sigma-stats or --sigma-stats-mpc, not both"), 2;
     if (vm.count("sigma-stats-mpc") && !(sigma_stats_mpc > 0))
         return say("lamina shear: --sigma-stats-mpc must be positive (--sigma-stats 0: no smoothing)"), 2;
+    if (vm.count("sigma-stats-grid") && (!vm.count("sigma-stats") || sigma_grid <= 0))
+        return say("lamina shear: --sigma-stats-grid is a positive grid size and goes with --sigma-stats"), 2;
     if (stats != "cube" && stats != "slices") return say("lamina shear: --stats is cube or slices"), 2;
     if (threads > 0) omp_set_num_threads(threads);
     try {
@@ -422,7 +448,10 @@ int run_shear(int argc, char** argv) {
         fftw_threads(omp_get_max_threads());
         // the statistics' sigma: in cells as given, else from Mpc (the catalogue's rule: rounded to 9 digits)
         const double cell = fs.meta.box_mpc / double(n);
-        if (!vm.count("sigma-stats")) {
+        if (sigma_grid > 0 && sigma_stats > 0) {      // plot_shear_triaxial's rule without a configured simulation
+            sigma_stats_mpc = sigma_stats * fs.meta.box_mpc / double(sigma_grid);
+            sigma_stats = py_round(sigma_stats_mpc / cell, 9);
+        } else if (!vm.count("sigma-stats")) {
             if (!vm.count("sigma-stats-mpc")) sigma_stats_mpc = 10.0 * (fs.meta.box_mpc / 512.0);
             sigma_stats = py_round(sigma_stats_mpc / cell, 9);
         } else {

@@ -42,7 +42,7 @@ struct Ctx3D {
     std::shared_ptr<explore::OutputSet> out;
     std::string field, component, gradient = "stored", cmap = "viridis";
     bool log = false, symmetric = false, smooth3d = false, contours = false;
-    double clip = 1.0, smooth_mpc = 0;
+    double clip = 0.0, smooth_mpc = 0;
     int contour_detail = 0;                               // the Contours slider (contours::kDetail)
     std::string scalar_dataset;                           // the run's scalar ('Potential': choice 51 shells)
     int axis = 0;

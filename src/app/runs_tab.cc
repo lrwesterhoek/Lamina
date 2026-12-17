@@ -1,6 +1,6 @@
 #include "runs_tab.h"
 
-#include <sys/stat.h>
+#include "../posix_compat.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -236,7 +236,7 @@ RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, QWi
     });
     b_explore_ = new QPushButton("Explore");
     connect(b_explore_, &QPushButton::clicked, this, [this] {
-        if (const auto* r = selected(); r && on_explore) on_explore((std::filesystem::path(r->path).parent_path() / r->prefix).string());
+        if (const auto* r = selected(); r && on_explore) on_explore((std::filesystem::path(r->path).parent_path() / r->prefix).generic_string());
     });
     b_voids_ = new QPushButton("Build void catalogue");
     b_voids_->setToolTip("Queue a job that builds this run's void catalogue (lamina voids) into lamina's cache, for "
@@ -244,7 +244,16 @@ RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, QWi
     connect(b_voids_, &QPushButton::clicked, this, [this] {
         if (const auto* r = selected(); r && on_build_voids) on_build_voids(*r);
     });
-    for (auto* b : {b_log_, b_load_, b_explore_, b_voids_, b_reveal_, b_trash_}) btns->addWidget(b);
+    b_meanfield_ = new QPushButton("Write mean-field grids");
+    b_meanfield_->setToolTip("Queue a job that writes this run's mean-field grids beside its velocity: a PS-DTFE run's "
+                             "divergence, shear, vorticity and gradient, and any of the optional fields (potential, "
+                             "Q-criterion, helicity, Helmholtz split, tidal tensor, acceleration, linear velocity, "
+                             "momentum, density gradient), chosen when queued (lamina meanfield; a run writes them "
+                             "itself: MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA), so Explore reads them");
+    connect(b_meanfield_, &QPushButton::clicked, this, [this] {
+        if (const auto* r = selected(); r && on_build_meanfield) on_build_meanfield(*r);
+    });
+    for (auto* b : {b_log_, b_load_, b_explore_, b_voids_, b_meanfield_, b_reveal_, b_trash_}) btns->addWidget(b);
     btns->addStretch(1);
     summary_ = new QLabel;
     summary_->setStyleSheet("color: gray");
@@ -383,13 +392,14 @@ void RunsTab::show_detail() {
     if (r) {        // (a run with a density grid: the map Explore opens on)
         bool den = false;
         for (const auto& p : r->outputs) {
-            const std::string n = std::filesystem::path(p).filename().string();
+            const std::string n = std::filesystem::path(p).filename().generic_string();
             den = den || (n.size() >= 6 && n.compare(n.size() - 6, 6, ".a_den") == 0) ||
                   (n.size() >= 4 && n.compare(n.size() - 4, 4, ".den") == 0);
         }
         b_explore_->setEnabled(den);
     }
     b_voids_->setEnabled(r != nullptr && rl::void_candidate(*r));
+    b_meanfield_->setEnabled(r != nullptr && rl::meanfield_candidate(*r));
     if (!r) {
         detail_->setPlainText("Every run with a log on disk: TNG runs under the data root and custom-snapshot runs in "
                               "their output folders. Select one for its details.");

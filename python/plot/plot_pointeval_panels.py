@@ -1,11 +1,12 @@
-"""Publication-resolution continuous-field maps from '--sample-points' output.
+"""Publication-resolution continuous-field maps from '--sample-points' output. The maps (the plane or the slab's mean,
+each pixel's KxK sub-samples: the density averaged, the stream count's largest) are 'lamina pointmaps''s.
 
     python3 plot/plot_pointeval_panels.py --root <PS-DTFE output root> --plane plane_100_99.json
 """
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 import argparse
-import json
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -14,30 +15,25 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.colors import BoundaryNorm, ListedColormap, LogNorm
 
+from dtfelib import lamina
 from dtfelib.cli import new_parser, add_out_arg, add_list_arg
 
 PANELS = ("density", "sheet", "streams")
 
 
-def load_planes(prefix: Path, side: dict):
-    """(density, streams), each (planes, nv, nu). A plane made with --supersample K holds KxK sub-samples per pixel
-    ('lamina plane' writes planes x nv*K x nu*K points): the density is averaged over each block, the pixel-area
-    mean dtfelib.io.PointPlane makes too; the stream count, a whole number, takes the block's largest."""
-    k = int(side.get("supersample", 1))
-    planes, nv, nu = int(side["planes"]), int(side["nv"]), int(side["nu"])
-    shape = (planes, nv * k, nu * k)
-    n = shape[0] * shape[1] * shape[2]
-    den = np.fromfile(f"{prefix}.pts_den", dtype=np.float64)
-    streams = np.fromfile(f"{prefix}.pts_streams", dtype=np.int32)
-    if den.size != n or streams.size != n:
-        raise SystemExit(f"{prefix}.pts_* hold {den.size}/{streams.size} points, but the "
-                         f"sidecar describes {n} ({shape}{f', {k}x{k} sub-samples per pixel' if k > 1 else ''}); "
-                         f"wrong --plane or --root?")
-    den, streams = den.reshape(shape), streams.reshape(shape)
-    if k > 1:
-        den = den.reshape(planes, nv, k, nu, k).mean(axis=(2, 4))
-        streams = streams.reshape(planes, nv, k, nu, k).max(axis=(2, 4))
-    return den, streams
+def load_maps(prefix: Path, plane: Path, project: str = "plane") -> dict:
+    """'lamina pointmaps plane --panels': 'density' (nv, nu) the central plane or the mean over the planes (--project
+    slab), 'streams' the central plane's count; a plane made with --supersample K holds KxK sub-samples per pixel: the
+    density is their mean (the pixel-area mean), the stream count, a whole number, their largest. Plus the plane's
+    geometry and the maps' statistics ('@...')."""
+    with tempfile.TemporaryDirectory(prefix="pointeval_panels_") as work:
+        out = Path(work) / "maps.h5"
+        try:
+            lamina.run("pointmaps", "plane", prefix, "--plane", plane, "--project", project, "--panels",
+                       "--fields", "density", "streams", "--derivative-smooth", "0", "-o", out, say=None)
+        except RuntimeError as e:
+            raise SystemExit(f"{e}; wrong --plane or --root?")
+        return lamina.read_table(out)
 
 
 def stream_cmap_norm(smax: int):
@@ -82,24 +78,25 @@ def main() -> None:
     if bad or not panels:
         raise SystemExit(f"unknown panels {sorted(bad)}; choose from {PANELS}")
 
-    side = json.loads(args.plane.read_text())
-    den, streams = load_planes(args.prefix, side)
-    proj = den.mean(axis=0) if args.project == "slab" else den[side["planes"] // 2]
-    s_mid = streams[side["planes"] // 2]                 # pointwise count on the central plane
+    t = load_maps(args.prefix, args.plane, args.project)
+    proj = np.asarray(t["density"])
+    s_mid = np.rint(np.asarray(t["streams"])).astype(np.int64)        # pointwise count on the central plane
+    side = {k: t[f"@{k}"] for k in ("nu", "nv", "planes", "axis", "u_axis", "v_axis", "center", "thickness", "rho_bar_1e10")
+            if f"@{k}" in t}
     if args.project == "slab" and 1 < side["planes"] < 16:
         print(f"WARNING: --project slab over only {side['planes']} planes ghosts inclined "
               f"structures (one copy per plane); regenerate with --planes 16+ or use --project plane")
-    extent = [side["u0"], side["u1"], side["v0"], side["v1"]]
+    extent = [float(x) for x in t["extent"]]
     # percentile auto-stretch: the dynamic range grows by ~4 decades from z=20 (quasi-linear,
     # everything within [0.5, 5]) to z=0; fixed limits cannot serve both. Explicit flags win.
     vmin = args.vmin if args.vmin is not None else max(float(np.percentile(proj, 0.1)), 1e-4)
     vmax = args.vmax if args.vmax is not None else float(np.percentile(proj, 99.99))
     rho_bar = side.get("rho_bar_1e10")                   # 1e10 Msun/Mpc^3 (h-free), may be None
 
-    print(f"density ({args.project}): min {proj.min():.3e}  max {proj.max():.3e}  mean {proj.mean():.4f} (rho/rho_bar)")
+    print(f"density ({args.project}): min {t['@density_min']:.3e}  max {t['@density_max']:.3e}  mean {t['@density_mean']:.4f} (rho/rho_bar)")
     print(f"stretch: [{vmin:.3g}, {vmax:.3g}] rho/rho_bar"
           + (" (auto percentiles)" if args.vmin is None and args.vmax is None else ""))
-    print(f"streams (central plane): max {s_mid.max()}  multi-stream fraction {(s_mid > 1).mean():.4f}")
+    print(f"streams (central plane): max {t['@streams_max']:g}  multi-stream fraction {t['@multi_stream_fraction']:.4f}")
 
     if args.image:
         # pixel-exact export: colormap the raw sample grid directly (uint8 RGBA, one image

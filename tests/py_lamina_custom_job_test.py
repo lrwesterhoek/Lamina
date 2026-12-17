@@ -79,9 +79,9 @@ def make_files():
     snap("weird.hdf5", part_dataset=True)
     snap("ics.hdf5")
     (D / "garbage.hdf5").write_bytes(b"not hdf5 at all")
-    (D / "text6.txt").write_text("# header\n1 2 3 4 5 6\n")
-    (D / "text4.txt").write_text("# header\r\n1, 2, 3, 4\r\n")
-    (D / "text5.txt").write_text("a\n1 2 3 4 5\n")
+    (D / "text6.txt").write_text("# header\n1 2 3 4 5 6\n", newline="")
+    (D / "text4.txt").write_text("# header\r\n1, 2, 3, 4\r\n", newline="")
+    (D / "text5.txt").write_text("a\n1 2 3 4 5\n", newline="")
     (D / "plane.f64").write_bytes(b"\0" * 240)
     (OUT / "taken.a_den").write_bytes(b"")
     (OUT / "snap3d.a_den").write_bytes(b"")
@@ -136,7 +136,7 @@ ADV_VALUES = {"gpu": [True, False, "mixed"], "nsub": [1, 3, 7], "face_gradient":
               "partition": [1, 2, 9], "max_concurrent": [2, 20], "mem_budget_gb": [24, 5000],
               "parallel_triangulation": [True], "ordered_merge": [False], "precision": ["double"]}
 EXTRA = ["", "", "--gpu", "--gpu-share 0.5", "--gpu-share=1", "--ps-merge completion-order", "--face-gradient",
-         "--per-tet-gradient", "--grid 64", "--exact", "--sampled", "--run-mode=gentle", "--lambda-th=0.4 --periodic",
+         "--per-tet-gradient", "--grid 64", "--exact", "--sampled", "--run-mode=gentle", "--padding=40 --periodic",
          "'unclosed", '"also unclosed', "trailing\\", '"esc\\', "--foo 'a b' bar", "positional --threads 4"]
 
 
@@ -191,8 +191,6 @@ def random_spec(rng):
         d["output_name"] = pick(["", "run1", "taken", " spaced name ", "a/b", "snap3d"])
     if rng.random() < 0.2:
         d["scratch_dir"] = pick(["", str(TMP), str(TMP / "nope")])
-    if rng.random() < 0.2:
-        d["lambda_th"] = pick([0.3, 0.2])
     if rng.random() < 0.2:
         d["tess_cache"] = pick(["", str(TMP / "tess"), "~/tess"])
     if rng.random() < 0.3:

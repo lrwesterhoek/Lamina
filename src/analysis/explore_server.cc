@@ -126,7 +126,7 @@ ServerPlan server_plan(const OutputSet& o, const ServerInputs& in) {
     const ServerSettings& kw = *p.kw;
     const bool ps = kw.phase_space;
     QueryServerOptions& q = p.opts;
-    q.binary = (fs::path(in.repo) / jobs::binary_name(ps ? "ps" : "dtfe", "single", kw.dim)).string();
+    q.binary = (fs::path(in.repo) / jobs::binary_name(ps ? "ps" : "dtfe", "single", kw.dim)).generic_string();
     q.snapshot = kw.snapshot;
     q.phase_space = ps;
     q.dim = kw.dim;

@@ -9,7 +9,7 @@
        FlatHeader                                    (at the next multiple of 8)
        sections, each at a multiple of 4096 from the file start (FlatHeader::off / len, in bytes):
          LAG    double[nv][NO_DIM]      the vertices' Lagrangian positions (the triangulation's points)
-         EULER  Real[nv][NO_DIM]        their stored (unwrapped) Eulerian positions
+         EULER  PosReal[nv][NO_DIM]     their stored (unwrapped) Eulerian positions (double: define.h; FORMAT 2)
          DEN    Real[nv]                their densities
          VEL    Real[nv][noVelComp]     their velocities
          SCAL   Real[nv][noScalarComp]  their scalars
@@ -32,17 +32,15 @@
 #include <string>
 #include <vector>
 
-#include <fcntl.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "../posix_compat.h"
 
+#include "../cache_key_lines.h"
 #include "../define.h"
 
 namespace psFlat {
 
 static const char     MAGIC[8] = { 'D','T','F','E','F','L','A','T' };
-static const uint32_t FORMAT   = 1;
+static const uint32_t FORMAT   = 2;   // 2: EULER in PosReal (double) since 17 Dec; a FORMAT 1 file is written again
 static const uint64_t ALIGN    = 4096;
 
 enum Section { LAG, EULER, DEN, VEL, SCAL, PID, CMASS, CELLS, ISTART, IMEMB, OCC, NSEC };
@@ -64,7 +62,8 @@ struct FlatMesh
     int      nb[NO_DIM];
     double   invW[NO_DIM];
     double   const *lag = nullptr;
-    Real     const *euler = nullptr, *den = nullptr, *vel = nullptr, *scal = nullptr;
+    PosReal  const *euler = nullptr;
+    Real     const *den = nullptr, *vel = nullptr, *scal = nullptr;
     uint64_t const *pid = nullptr;
     double   const *cmass = nullptr;
     uint32_t const *cells = nullptr;
@@ -105,7 +104,7 @@ struct FlatInfo
     Real     scalar(int const j) const { return m->scal[size_t(i) * noScalarComp + size_t(j)]; }
     double   volumeAccumulator() const { return m->cmass[i]; }
     uint64_t particleID() const { return m->pid[i]; }
-    Real     eulerianPosition(int const d) const { return m->euler[size_t(i) * NO_DIM + size_t(d)]; }
+    PosReal  eulerianPosition(int const d) const { return m->euler[size_t(i) * NO_DIM + size_t(d)]; }
     bool     isDummy() const { return false; }   // a cell with a padding-test vertex is never kept
 };
 struct FlatVertex
@@ -128,7 +127,7 @@ struct FlatCell
 // '<cache file>.flat'
 inline std::string flatPathOf(std::string const &cacheFile) { return cacheFile + ".flat"; }
 
-// Maps 'path' when it is a flat mesh of this build for exactly 'descriptor'; false (with why) otherwise.
+// Maps 'path' when it is a flat mesh of this build for 'descriptor' (cacheDescriptorMatches); false (with why) otherwise.
 inline bool mapFlat(std::string const &path, std::string const &descriptor, FlatMesh &m, std::string &why)
 {
     int const fd = ::open( path.c_str(), O_RDONLY );
@@ -148,7 +147,7 @@ inline bool mapFlat(std::string const &path, std::string const &descriptor, Flat
     if ( fmt != FORMAT ) return fail( "another format" );
     uint64_t const hdrAt = ( 16 + uint64_t(L) + 7 ) / 8 * 8;
     if ( hdrAt + sizeof(FlatHeader) > bytes ) return fail( "truncated" );
-    if ( std::string( b + 16, L ) != descriptor ) return fail( "written for other inputs" );
+    if ( not cacheDescriptorMatches( std::string( b + 16, L ), descriptor ) ) return fail( "written for other inputs" );
     FlatHeader h;
     std::memcpy( &h, b + hdrAt, sizeof h );
     if ( h.noDim != NO_DIM or h.realBytes != sizeof(Real) or h.noVel != noVelComp or h.noScal != noScalarComp )
@@ -162,7 +161,7 @@ inline bool mapFlat(std::string const &path, std::string const &descriptor, Flat
         nBuck *= uint64_t( h.nb[d] );
     }
     uint64_t const nv = h.nv, nc = h.nc;
-    if ( h.len[LAG] != nv * NO_DIM * sizeof(double) or h.len[EULER] != nv * NO_DIM * sizeof(Real)
+    if ( h.len[LAG] != nv * NO_DIM * sizeof(double) or h.len[EULER] != nv * NO_DIM * sizeof(PosReal)
          or h.len[DEN] != nv * sizeof(Real) or h.len[VEL] != nv * noVelComp * sizeof(Real)
          or h.len[SCAL] != nv * noScalarComp * sizeof(Real) or h.len[PID] != nv * sizeof(uint64_t)
          or h.len[CMASS] != nv * sizeof(double) or h.len[CELLS] != nc * (NO_DIM + 1) * sizeof(uint32_t)
@@ -176,7 +175,7 @@ inline bool mapFlat(std::string const &path, std::string const &descriptor, Flat
     m.dtVertices = h.dtVertices;
     for (int d = 0; d < NO_DIM; ++d) m.nb[d] = h.nb[d];
     m.lag    = reinterpret_cast<double const *>( b + h.off[LAG] );
-    m.euler  = reinterpret_cast<Real const *>( b + h.off[EULER] );
+    m.euler  = reinterpret_cast<PosReal const *>( b + h.off[EULER] );
     m.den    = reinterpret_cast<Real const *>( b + h.off[DEN] );
     m.vel    = reinterpret_cast<Real const *>( b + h.off[VEL] );
     m.scal   = reinterpret_cast<Real const *>( b + h.off[SCAL] );
@@ -198,7 +197,8 @@ inline bool mapFlat(std::string const &path, std::string const &descriptor, Flat
 struct FlatArrays
 {
     std::vector<double>   lag, cmass;
-    std::vector<Real>     euler, den, vel, scal;
+    std::vector<PosReal>  euler;
+    std::vector<Real>     den, vel, scal;
     std::vector<uint64_t> pid, istart, occ;
     std::vector<uint32_t> cells, imemb;
     int nb[NO_DIM];
@@ -226,7 +226,7 @@ struct FlatArrays
         for (int d = 0; d < 3; ++d) h.nb[d] = d < NO_DIM ? nb[d] : 1;
         h.dtVertices = dtVertices;
         uint64_t const lens[NSEC] = {
-            lag.size() * sizeof(double), euler.size() * sizeof(Real), den.size() * sizeof(Real), vel.size() * sizeof(Real),
+            lag.size() * sizeof(double), euler.size() * sizeof(PosReal), den.size() * sizeof(Real), vel.size() * sizeof(Real),
             scal.size() * sizeof(Real), pid.size() * sizeof(uint64_t), cmass.size() * sizeof(double),
             cells.size() * sizeof(uint32_t), istart.size() * sizeof(uint64_t), imemb.size() * sizeof(uint32_t),
             occ.size() * sizeof(uint64_t) };
@@ -276,7 +276,7 @@ struct FlatArrays
         if ( ok and ::ftruncate( fd, off_t( total ) ) != 0 ) ok = false;
         if ( ok and ::fsync( fd ) != 0 ) ok = false;
         if ( ::close( fd ) != 0 ) ok = false;
-        if ( ok and ::rename( tmp.c_str(), path.c_str() ) != 0 ) ok = false;
+        if ( ok and lamina_rename( tmp.c_str(), path.c_str() ) != 0 ) ok = false;
         if ( not ok )
         {
             ::unlink( tmp.c_str() );

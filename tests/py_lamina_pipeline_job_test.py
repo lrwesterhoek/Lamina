@@ -25,6 +25,9 @@ os.environ.pop("LAMINA_DATA_ROOT", None)
 NOW = "2026-01-02 03:04"
 
 import runspec as rs  # noqa: E402
+import _reference_patches  # noqa: E402
+
+_reference_patches.apply_force()       # (Start over: FORCE=1 as well)
 from runspec_pipeline import PipelineSpec  # noqa: E402
 
 
@@ -190,8 +193,6 @@ def random_spec(rng):
         d["favor"] = pick(["speed", "accuracy"])
     if rng.random() < 0.5:
         d["run_mode"] = pick(["gentle", "balanced", "performance"])
-    if rng.random() < 0.3:
-        d["lambda_th"] = pick([0.3, 0.2])
     if rng.random() < 0.3:
         d["tess_cache"] = pick(["", str(TMP / "tess")])
     if rng.random() < 0.4:

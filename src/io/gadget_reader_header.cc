@@ -133,8 +133,8 @@ struct Gadget_header
 
 
 // Post-header setup shared by the binary and HDF5 Gadget initializers: default the box
-// coordinates from the header unless the user supplied them, and take HubbleParam from the
-// header when unset (used only for T-web/V-web normalization, so announce only then).
+// coordinates from the header unless the user supplied them, and keep the header's HubbleParam and scale factor
+// (recorded with PS-DTFE's globals for a resume).
 void gadgetHeaderDefaults(Gadget_header *gadgetHeader,
                           User_options *userOptions,
                           MESSAGE::Message &message)
@@ -151,20 +151,8 @@ void gadgetHeaderDefaults(Gadget_header *gadgetHeader,
     else
         message << "The box coordinates were set by the user using the program options. The program will keep this values and will NOT use the box length information from the Gadget file!" << MESSAGE::Flush;
 
-    // set HubbleParam from header if unset; used only for T-web/V-web normalization, so announce only then
     if ( userOptions->hubbleParam < Real(0.) && gadgetHeader->HubbleParam > 0. )
-    {
         userOptions->hubbleParam = Real(gadgetHeader->HubbleParam);
-        if ( userOptions->uField.velocity_tweb or userOptions->uField.velocity_vweb
-          or userOptions->aField.velocity_tweb or userOptions->aField.velocity_vweb )
-            message << "Using HubbleParam = " << userOptions->hubbleParam << " from file header for T-web/V-web normalization.\n" << MESSAGE::Flush;
-    }
-    // scale factor a (Gadget 'time' for snapshots): converts the u-velocity gradient
-    // (u = v_pec/sqrt(a)) to peculiar km/s in the V-web normalization
-    if ( userOptions->scaleFactor < Real(0.) && gadgetHeader->time > 0. )
-    {
+    if ( userOptions->scaleFactor < Real(0.) && gadgetHeader->time > 0. )      // Gadget 'time' for snapshots
         userOptions->scaleFactor = Real(gadgetHeader->time);
-        if ( userOptions->uField.velocity_vweb or userOptions->aField.velocity_vweb )
-            message << "Using scale factor a = " << userOptions->scaleFactor << " from file header for the V-web sqrt(a) velocity normalization.\n" << MESSAGE::Flush;
-    }
 }

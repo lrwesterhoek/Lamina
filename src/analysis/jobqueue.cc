@@ -1,6 +1,8 @@
 // The launcher's queue without Qt (see jobqueue.h).
 #include "jobqueue.h"
 
+#include "fieldset.h"
+
 #include <cstdio>
 #include <stdexcept>
 
@@ -11,7 +13,7 @@ namespace lamina::jobqueue {
 namespace jb = jobs;
 
 bool known_kind(const std::string& kind) {
-    if (kind == "voids" || kind == "columns") return true;
+    if (kind == "voids" || kind == "columns" || kind == "meanfield") return true;
     for (const char* k : kKinds)
         if (kind == k) return true;
     return false;
@@ -29,6 +31,7 @@ Built Built::of(const std::string& kind, const json::object& spec) {
     else if (kind == "plots") b.plots_ = jb::PlotSpec::from_dict(spec);
     else if (kind == "voids") b.voids_ = VoidsJob::from_dict(spec);
     else if (kind == "columns") b.columns_ = ColumnsJob::from_dict(spec);
+    else if (kind == "meanfield") b.meanfield_ = MeanFieldJob::from_dict(spec);
     else throw std::invalid_argument("unknown job kind '" + kind + "'");
     return b;
 }
@@ -40,6 +43,7 @@ std::vector<jb::Step> Built::steps() const {
     if (data_) return data_->steps();
     if (voids_) return voids_->steps();
     if (columns_) return columns_->steps();
+    if (meanfield_) return meanfield_->steps();
     return plots_->steps();
 }
 
@@ -50,6 +54,7 @@ jb::Problems Built::problems() const {
     if (data_) return data_->problems();
     if (voids_) return voids_->problems();
     if (columns_) return columns_->problems();
+    if (meanfield_) return meanfield_->problems();
     return plots_->problems();
 }
 
@@ -60,6 +65,7 @@ std::string Built::summary() const {
     if (data_) return data_->summary();
     if (voids_) return voids_->summary();
     if (columns_) return columns_->summary();
+    if (meanfield_) return meanfield_->summary();
     return plots_->summary();
 }
 
@@ -68,6 +74,7 @@ json::object Built::to_dict() const {
     if (data_) return data_->to_dict();
     if (voids_) return voids_->to_dict();
     if (columns_) return columns_->to_dict();
+    if (meanfield_) return meanfield_->to_dict();
     return plots_->to_dict();
 }
 
@@ -175,6 +182,52 @@ std::string ColumnsJob::summary() const {
            (f.empty() ? "" : " (" + f + ")");
 }
 
+// ---------------------------------------------------------------- MeanFieldJob
+MeanFieldJob MeanFieldJob::from_dict(const json::object& d) {
+    MeanFieldJob j;
+    for (auto [k, out] : {std::pair<const char*, std::string*>{"root", &j.root}, {"title", &j.title}})
+        if (const json::value* v = d.if_contains(k)) {
+            if (!v->is_string()) throw std::invalid_argument(std::string("'") + k + "' is not text");
+            *out = std::string(v->as_string());
+        }
+    if (const json::value* v = d.if_contains("extra")) {
+        if (!v->is_string()) throw std::invalid_argument("'extra' is not text");
+        j.extra = std::string(v->as_string());
+        (void)extra_fields_of(j.extra);              // throws on an unknown option
+    }
+    if (const json::value* v = d.if_contains("defaults")) {
+        if (!v->is_bool()) throw std::invalid_argument("'defaults' is not true or false");
+        j.defaults = v->as_bool();
+    }
+    return j;
+}
+
+json::object MeanFieldJob::to_dict() const {
+    json::object d{{"root", root}, {"title", title}};
+    if (!extra.empty()) d["extra"] = extra;          // (written only when set: the old dict as before)
+    if (!defaults) d["defaults"] = false;
+    return d;
+}
+
+std::vector<jb::Step> MeanFieldJob::steps() const {
+    std::vector<std::string> cmd{jb::places().repo + "/lamina", "meanfield", root};
+    if (!extra.empty()) cmd.insert(cmd.end(), {"--extra", extra});
+    if (!defaults) cmd.push_back("--no-defaults");
+    return {jb::Step{"Mean-field grids " + (title.empty() ? root : title), cmd, jb::Env{}, "", ""}};
+}
+
+jb::Problems MeanFieldJob::problems() const {
+    jb::Problems out;
+    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built (make lamina)");
+    if (root.empty() || !(jb::detail::is_file(root + ".a_vel") || jb::detail::is_file(root + ".vel")))
+        out.emplace_back("error", "the run's velocity grid is gone" + (root.empty() ? std::string() : ": " + root));
+    return out;
+}
+
+std::string MeanFieldJob::summary() const {
+    return "Mean-field grids: " + (title.empty() ? root : title) + (extra.empty() ? "" : " (+ " + extra + ")");
+}
+
 std::string Built::advanced_text() const { return run_ ? jb::advanced_text(*run_) : ""; }
 
 QueuedJob QueuedJob::of(const Built& b) {
@@ -191,6 +244,10 @@ std::vector<std::string> fields_of(const std::string& kind) {
     std::vector<std::string> out;
     for (const auto& kv : Built::of(kind, json::object{}).to_dict()) out.emplace_back(kv.key());
     if (heavy_kind(kind)) out.emplace_back("advanced");
+    // the keys a dict holds only when set (left out at their defaults, so the default's dict is as before)
+    if (kind == "grids" || kind == "pipeline") out.insert(out.end(), {"keep_tess", "brick_grids", "mean_field_extra", "stream_twins",
+                                                                     "density_weighted"});
+    if (kind == "meanfield") out.insert(out.end(), {"extra", "defaults"});
     return out;
 }
 const std::vector<std::string>& advanced_keys_of(const std::string& kind) {

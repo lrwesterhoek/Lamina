@@ -5,10 +5,12 @@
 #pragma once
 #include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "explore_data.h"
@@ -61,10 +63,30 @@ struct ForegroundRead {
         Pause(const Pause&) = delete;
         Pause& operator=(const Pause&) = delete;
     private:
-        int n_ = 0;
+        int n_ = 0, c_ = 0;
     };
 };
-int64_t cube_budget();                    // LAMINA_GUI_CUBE_GB, else a quarter of the RAM (1.5 GB .. 16 GiB)
+// while one lives on a thread, a map is being computed there or its contour lines traced: the passes ahead of the user
+// on the CPU (BackgroundWork) pause between their slabs, at most 250 ms a time and 2 s in all per pass, so the map
+// has the cores. A ForegroundRead::Pause on the thread lets them go on meanwhile (it may wait on one of them).
+// LAMINA_NO_CPU_YIELD: they never pause for it
+struct ForegroundCompute {
+    ForegroundCompute();
+    ~ForegroundCompute();
+    ForegroundCompute(const ForegroundCompute&) = delete;
+    ForegroundCompute& operator=(const ForegroundCompute&) = delete;
+};
+// while one lives on a thread, that thread works ahead of the user (colour ranges, planes ahead): its passes over a
+// velocity grid pause between their slabs while a map is being made (ForegroundRead), at most 30 s in all per pass.
+// On macOS the thread runs at the utility QoS class meanwhile (lower_thread_qos, util.h)
+struct BackgroundWork {
+    BackgroundWork();
+    ~BackgroundWork();
+    BackgroundWork(const BackgroundWork&) = delete;
+    BackgroundWork& operator=(const BackgroundWork&) = delete;
+};
+int64_t cube_budget();                    // LAMINA_GUI_CUBE_GB, else half the RAM (at least 1.5 GB)
+int64_t cube_room();                      // the budget not taken by the grids, components and smoothed cubes kept
 int64_t cube_eager_bytes();               // a z-plane of a file up to this size reads it whole (2 GB, at most the budget)
 void cap_cubes(bool on);                  // a job runs: at most 1 GB kept
 int64_t drop_cubes();                     // empties the cache; the bytes freed
@@ -72,6 +94,41 @@ int64_t drop_cubes();                     // empties the cache; the bytes freed
 std::shared_ptr<const CubeBytes> kept_cube(const std::string& path);
 // tests: the cube cache's grid of a file read whole now (null: larger than the budget)
 std::shared_ptr<const CubeBytes> read_cube(const std::string& path, int64_t nbytes);
+
+// ---- a faster maker of the mean-field passes' sums (the app's GPU, src/app/gpu_sums.cc), set once at start. A pass
+// over a float32 velocity grid (n^3 x 3) for the planes 'axis'/'index' with the line kernels 'w' (n values each) asks
+// it first: normal[k][(r * n + s) * 3 + c] = sum over the line through (r, s) normal to axis[k] of w[k][j] v[.., c],
+// and plane[k] the velocity of plane k itself, each laid out as gradient_pass lays them out. 'cube' is the whole grid
+// when the cube cache holds it, else null and read(s, e, out) reads x-layers s..e-1 off the file. 'key' names the
+// file's contents (path and identity). false: the CPU makes the sums (no GPU, too large, it failed).
+// sums() may decline (false: the CPU makes the pass), e.g. a map's pass while the GPU is busy or slower
+struct GradientSums {
+    virtual ~GradientSums() = default;
+    virtual bool sums(const std::string& key, const char* cube, int64_t n,
+                      const std::function<void(int64_t, int64_t, char*)>& read, const std::vector<int>& axis,
+                      const std::vector<int64_t>& index, const std::vector<std::vector<double>>& w,
+                      std::vector<std::vector<double>>& normal, std::vector<std::vector<double>>& plane) = 0;
+    virtual void drop() = 0;              // forget every grid kept (drop_cubes)
+    // the grid of this key (n^3) is kept whole where the sums are made: a pass reads nothing, so the caller need not
+    // load the file into the cube cache for it
+    virtual bool holds(const std::string& key, int64_t n) const { return false; }
+    // a pass the CPU made instead, of this many planes, with the grid in memory: its time (the GPU's choice: sums())
+    virtual void cpu_pass(int64_t n, size_t planes, double ms) {}
+    // the grid in memory (data, n^3 x 3 floats, kept alive by owner): copied to the GPU in the background when it
+    // fits there, so that later passes may run on it (a pass never waits for that copy)
+    virtual void warm(const std::string& key, int64_t n, std::shared_ptr<const void> owner, const char* data) {}
+};
+void set_gradient_sums(std::shared_ptr<GradientSums> g);   // (LAMINA_NO_GPU_SUMS=1: never asked)
+std::shared_ptr<GradientSums> gradient_sums_set();       // the one set (tests)
+bool background_thread();                 // a BackgroundWork lives on this thread
+// while one lives on a BackgroundWork thread, its work is what the map shown waits for (the colour range of the view
+// itself): the thread runs at its usual QoS class meanwhile and does not pause for maps being computed
+struct UrgentWork {
+    UrgentWork();
+    ~UrgentWork();
+    UrgentWork(const UrgentWork&) = delete;
+    UrgentWork& operator=(const UrgentWork&) = delete;
+};
 
 // ---- whole grids loaded in the background (grids.full_load_plan / load_full). A map's x-plane is one block of its
 // file; its y- and z-planes are a pass over all of it unless the grid is in memory. So once a map is shown, Explore
@@ -91,7 +148,9 @@ struct FullLoadPlan {
 };
 struct LoadProgress {
     std::atomic<bool> cancel{false};
+    std::atomic<bool> background{false};     // a load ahead of the user: it also pauses while a map waits for another
     std::atomic<int64_t> done{0}, total{0};
+    std::atomic<int> awaited{0};             // maps waiting for this very load (await_loading): it never pauses for them
 };
 struct LoadCancelled : std::runtime_error {
     using std::runtime_error::runtime_error;
@@ -109,10 +168,31 @@ void end_loading(const FullLoadPlan& plan);
 void load_full(const FullLoadPlan& plan, LoadProgress& progress);
 // is a load of this key registered (running or about to)?
 bool loading(const std::string& key);
+// a vector whose elements start unset (a whole-grid array every element of which is written next: setting it to zero
+// first is a single-threaded pass over gigabytes)
+template <class T>
+struct UninitAlloc : std::allocator<T> {
+    template <class U>
+    struct rebind {
+        using other = UninitAlloc<U>;
+    };
+    UninitAlloc() = default;
+    template <class U>
+    UninitAlloc(const UninitAlloc<U>&) noexcept {}
+    template <class U>
+    void construct(U* p) noexcept {
+        ::new (static_cast<void*>(p)) U;
+    }
+    template <class U, class... A>
+    void construct(U* p, A&&... a) {
+        ::new (static_cast<void*>(p)) U(std::forward<A>(a)...);
+    }
+};
+using CompCube = std::vector<float, UninitAlloc<float>>;
 // the map's values of 'name' and 'component' for every cell (float32 n^3) when load_full made them and the cache keeps
 // them; 'wait': first wait for such a load that runs
-std::shared_ptr<const std::vector<float>> component_cube(const OutputSet& o, const std::string& name,
-                                                         const std::string& component, bool wait = false);
+std::shared_ptr<const CompCube> component_cube(const OutputSet& o, const std::string& name,
+                                               const std::string& component, bool wait = false);
 // a file's identity for cache keys: 'canonical path|mtime ns|size'; nullopt when it is missing
 std::optional<std::string> file_identity(const std::string& path);
 
@@ -131,8 +211,7 @@ std::vector<double> mean_field_gradient_plane(const OutputSet& o, int axis, int6
 // the mean-field 'name' from such a gradient, rounded to the grid's precision as the cube's would be: its components
 // last (dtfelib.fields.mean_field_from_gradient)
 std::vector<double> mean_field_from_gradient(const std::vector<double>& g, int64_t cells, const std::string& name,
-                                             int bytes, std::optional<double> scale_factor,
-                                             std::optional<double> hubble_h, double lambda_th);
+                                             int bytes);
 
 // ---- the coarse copies ('lamina coarse': 512^3 and 256^3 block averages a z-plane is previewed from)
 constexpr int64_t kPreviewBytes = int64_t(1.2e9);     // the copy a preview reads whole at most
@@ -174,17 +253,26 @@ struct Smooth3DRefused : std::runtime_error {
 Plane slice(const OutputSet& o, const std::string& name, int axis = 2, std::optional<int64_t> index = std::nullopt,
             const std::string& component = "norm", const std::string& gradient = "stored");
 // slice() of each of 'indices' along one axis; a mean-field derivative's planes found in one pass over the velocity
-// grid (as many at a time as a quarter of the cube budget holds), with the numbers slice() gives
+// grid (as many at a time as a quarter of the cube budget holds), with the numbers slice() gives. 'range': the planes
+// of a colour range (kept apart from a map's); 'also' (axis, index): a map's plane found in the first pass too and
+// kept for the map_plane that follows (a mean-field derivative's map and its range read the velocity grid once)
 std::vector<Plane> slices(const OutputSet& o, const std::string& name, int axis, const std::vector<int64_t>& indices,
-                          const std::string& component = "norm", const std::string& gradient = "stored");
+                          const std::string& component = "norm", const std::string& gradient = "stored",
+                          bool range = false, std::optional<std::pair<int, int64_t>> also = std::nullopt);
+// The mean-field velocity gradient of these planes along 'axis' found ahead (in as few passes over the velocity grid
+// as the cube budget allows) and kept for the slice() / map_plane() of a mean-field derivative that follows; no-op
+// without a velocity grid in a 3D box
+void prefetch_mean_field(const OutputSet& o, int axis, const std::vector<int64_t>& indices);
+// several planes along one axis in one pass (kept as mean_field_gradient_plane keeps them)
+std::vector<std::vector<double>> mean_field_gradient_planes(const OutputSet& o, int axis, const std::vector<int64_t>& indices);
 // ... smoothed in 2D, or with 'smooth3d' the plane of the cube smoothed in 3D (grids.map_plane); the smoothing wraps
 // at the edges of a whole periodic box (OutputSet::wraps) and mirrors elsewhere; 'wrap' overrides that
 Plane map_plane(const OutputSet& o, const std::string& name, int axis, int64_t index, const std::string& component,
                 const std::string& gradient = "stored", double smooth = 0.0, bool smooth3d = false,
                 std::optional<bool> wrap = std::nullopt);
 // ---- planes averaged over cells (reviewed additions: slab maps, compare across resolutions)
-// whether a map can be averaged over cells: not a class map or a set of flags (the T-web / V-web classes, the fold and
-// caustic flags, the hidden-streams bit); '' when it can, else why not
+// whether a map can be averaged over cells: not a class map or a set of flags (the fold and caustic flags, the
+// hidden-streams bit); '' when it can, else why not
 std::string average_why_not(const std::string& name, const std::string& component);
 // The mean over planes i0 .. i0+k-1 along 'axis' (wrapped on a periodic box; elsewhere the window moved inside it)
 // and over f x f blocks in the plane: rows and columns n / f. The velocity (its components and norm) is averaged by

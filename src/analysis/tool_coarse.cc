@@ -2,11 +2,10 @@
 // copy at once while the full plane is read, and its 3D view averages a copy instead of the whole grid).
 //
 // For each level L (default 512 256) below the grid's N that divides it, every grid file '<prefix>.<suffix>' gets a
-// copy '<dir>/coarse<L>/<prefix>.<suffix>' at L^3, then '<dir>/coarse<L>/<prefix>.coarse.json', which vouches for each
-// copy while its full grid is unchanged (io.coarse_files). A copy is, over each block of (N/L)^3 cells:
+// copy '<dir>/coarse<L>/<prefix>.<suffix>' at L^3, then the level's record in the output's '<prefix>.manifest.json'
+// (section "coarse"), which vouches for each copy while its full grid is unchanged (io.coarse_files). A copy is, over each block of (N/L)^3 cells:
 //   mean  the mean (the cell averages a run writes: density, velocity, the face gradient: exact at L^3)
 //   or    a bitwise OR (the bitmasks and flags)
-//   mode  the most common class, ties to the lower class (the T-web and V-web classes)
 //   mass  the velocity dispersion over the block's mass: sum_i rho_i (sigma_i^2 + (v_i - V)(v_i - V)) / sum_i rho_i,
 //         V the block's density-weighted velocity (the trace and the tensor; 'mass-den' without a velocity grid)
 //   mass-vel  the velocity: the block's momentum over its mass, sum_i rho_i v_i / sum_i rho_i (the mean where it holds
@@ -37,17 +36,6 @@ namespace {
 
 constexpr int64_t kSlabBytes = int64_t(256) << 20;
 const char* const kNoGrid[] = {".json", ".runlog", ".partial", ".lock", ".tmp", ".failed", ".txt", ".log", ".csv", ".png", ".hdf5"};
-constexpr int kClasses = 16;
-
-std::vector<std::string> grid_suffixes() {
-    std::set<std::string> base;
-    for (const auto& f : fields_table()) base.insert(f.suffix);
-    for (const char* s : {"scalar", "scalarGrad", "velStd", "velDivMean", "velShearMean"}) base.insert(s);
-    std::set<std::string> out;
-    for (const auto& s : base)
-        for (const char* p : {"a_", ""}) out.insert(std::string(p) + s);
-    return {out.begin(), out.end()};
-}
 
 struct Shape {
     int64_t n = 0;
@@ -184,38 +172,6 @@ void coarsen_file(const std::string& root, const std::string& sfx, const std::st
                 y.resize(yi.size());
                 for (size_t i = 0; i < yi.size(); i++) y[i] = double(yi[i]);
                 write_values(L.out, y, item, L.path);
-            } else if (mode == "mode") {
-                width = ncomp * kClasses;       // counts per class, per component
-                y.assign(size_t(mk * ml * ml * width), 0.0);
-                std::vector<double> first(size_t(mk * ml * ml * ncomp), std::nan(""));
-                for (int64_t p = 0; p < kk; p++)
-                    for (int64_t r = 0; r < side; r++)
-                        for (int64_t c = 0; c < side; c++) {
-                            const int64_t ci = (p * side + r) * side + c;
-                            const int64_t di = ((p / g) * ml + r / g) * ml + c / g;
-                            for (int64_t q = 0; q < ncomp; q++) {
-                                double* cnt = &y[size_t((di * ncomp + q) * kClasses)];
-                                if (fine) {
-                                    const double val = a[size_t(ci * ncomp + q)];
-                                    const long cls = std::isfinite(val) ? std::lround(val) : -1;
-                                    if (cls >= 0 && cls < kClasses) cnt[cls] += 1.0;
-                                    double& f0 = first[size_t(di * ncomp + q)];
-                                    if (std::isnan(f0)) f0 = val;
-                                } else {
-                                    const double* src = &x[size_t((ci * ncomp + q) * kClasses)];
-                                    for (int cl = 0; cl < kClasses; cl++) cnt[cl] += src[cl];
-                                }
-                            }
-                        }
-                std::vector<double> o(size_t(mk * ml * ml * ncomp));
-                for (size_t i = 0; i < o.size(); i++) {
-                    const double* cnt = &y[i * kClasses];
-                    int best = -1;
-                    for (int cl = 0; cl < kClasses; cl++)
-                        if (cnt[cl] > 0 && (best < 0 || cnt[cl] > cnt[best])) best = cl;
-                    o[i] = best >= 0 ? double(best) : (fine ? first[i] : 0.0);
-                }
-                write_values(L.out, o, item, L.path);
             } else if (mode == "mass-vel") {    // per cell M, sum rho v (3), the plain sums (3)
                 width = 1 + 2 * ncomp;
                 const int64_t cells = mk * ml * ml;
@@ -345,7 +301,7 @@ std::string write_output(const std::string& root_in, const std::vector<int>& lev
         if (lv > 0 && lv < n && n % lv == 0) levels.push_back(lv);
     if (levels.empty()) return root + ": a " + std::to_string(n) + "^3 grid: no coarser level of --levels divides it";
     std::map<std::string, std::string> grids;   // sfx -> path (sorted)
-    for (const auto& sfx : grid_suffixes()) {
+    for (const auto& sfx : coarse_grid_suffixes()) {
         const std::string p = root + "." + sfx;
         bool bad = false;
         for (const char* e : kNoGrid) bad = bad || ends_with(p, e);
@@ -358,13 +314,13 @@ std::string write_output(const std::string& root_in, const std::vector<int>& lev
     std::map<int, json::object> keep;           // the records of the copies that stay
     for (int lv : levels) {
         const auto have = coarse_files(root, lv);
-        std::optional<json::value> stamp = read_json_file(coarse_stamp_path(root, lv));
+        const std::optional<json::object> stamp = coarse_record(root, lv);
         for (const auto& [sfx, p] : grids) {
-            const bool vouched = !force && have.count(sfx) && stamp && stamp->is_object() &&
-                                 stamp->as_object().at("files").as_object().contains(sfx) &&
-                                 json_str(stamp->as_object().at("files").as_object().at(sfx).as_object().at("mode")) ==
+            const bool vouched = !force && have.count(sfx) && stamp &&
+                                 stamp->at("files").as_object().contains(sfx) &&
+                                 json_str(stamp->at("files").as_object().at(sfx).as_object().at("mode")) ==
                                      copy_mode(root, sfx);
-            if (vouched) keep[lv][sfx] = stamp->as_object().at("files").as_object().at(sfx);
+            if (vouched) keep[lv][sfx] = stamp->at("files").as_object().at(sfx);
             else todo[lv].push_back(sfx);
         }
         if (todo[lv].empty()) todo.erase(lv);
@@ -373,7 +329,7 @@ std::string write_output(const std::string& root_in, const std::vector<int>& lev
     double need = 0;
     for (const auto& [lv, sfxs] : todo)
         for (const auto& sfx : sfxs) need += double(file_stamp(grids[sfx]).size) * std::pow(double(lv) / double(n), 3);
-    const std::string parent = fs::path(root).parent_path().string();
+    const std::string parent = fs::path(root).parent_path().generic_string();
     if (disk_free_bytes(parent.empty() ? "." : parent) < need + 1e9) {
         char b[64];
         std::snprintf(b, sizeof b, "%.1f", need / 1e9);
@@ -382,8 +338,7 @@ std::string write_output(const std::string& root_in, const std::vector<int>& lev
     const auto t0 = std::chrono::steady_clock::now();
     for (const auto& [lv, sfxs] : todo) {
         fs::create_directories(coarse_dir(root, lv));
-        std::error_code ec;
-        fs::remove(coarse_stamp_path(root, lv), ec);           // nothing old stays trusted while this writes
+        clear_coarse_record(root, lv);                         // nothing old stays trusted while this writes
     }
     std::map<int, json::object> stamps = keep;
     std::set<std::string> all_sfx;
@@ -404,7 +359,7 @@ std::string write_output(const std::string& root_in, const std::vector<int>& lev
         std::vector<Level> outs;
         for (const auto& [lv, sfxs] : todo)
             if (std::find(sfxs.begin(), sfxs.end(), sfx) != sfxs.end()) {
-                const std::string part = (fs::path(coarse_dir(root, lv)) / (fs::path(root).filename().string() + "." + sfx + ".partial")).string();
+                const std::string part = (fs::path(coarse_dir(root, lv)) / (fs::path(root).filename().generic_string() + "." + sfx + ".partial")).generic_string();
                 FILE* f = std::fopen(part.c_str(), "wb");
                 if (!f) throw std::runtime_error("cannot write " + part);
                 outs.push_back({lv, f, part});
@@ -443,7 +398,7 @@ std::string write_output(const std::string& root_in, const std::vector<int>& lev
     }
     for (const auto& [lv, sfxs] : todo) {                 // last: the copies are complete
         json::object s;
-        s["prefix"] = fs::path(root).filename().string();
+        s["prefix"] = fs::path(root).filename().generic_string();
         s["level"] = lv;
         s["n"] = n;
         s["itemsize"] = sh.item;
@@ -451,7 +406,7 @@ std::string write_output(const std::string& root_in, const std::vector<int>& lev
         for (const auto& [sfx, p] : grids)                  // in the full grids' order
             if (stamps[lv].contains(sfx)) files[sfx] = stamps[lv].at(sfx);
         s["files"] = files;
-        write_text_atomic(coarse_stamp_path(root, lv), py_json_dumps(s, 1) + "\n");
+        write_coarse_record(root, lv, s);
     }
     std::vector<int> done_lv;
     for (const auto& [lv, sfxs] : todo) done_lv.push_back(lv);
@@ -471,9 +426,9 @@ int run_coarse(int argc, char** argv) {
     po::options_description opts(
         "lamina coarse <output>... [options]\n\n"
         "Coarse copies of 3D outputs' grids for the launcher's Explore: '<dir>/coarse<L>/<prefix>.<suffix>' for each "
-        "level L below the grid's N that divides it, then '<prefix>.coarse.json' that vouches for them while the full "
-        "grids are unchanged. A copy is the block mean (cell averages), a bitwise OR (bitmasks and flags), the most "
-        "common class (web classes) or the mass-weighted dispersion (the velocity dispersion). The run drivers call "
+        "level L below the grid's N that divides it, then the level's record in '<prefix>.manifest.json' that vouches for "
+        "them while the full grids are unchanged. A copy is the block mean (cell averages), a bitwise OR (bitmasks and flags) or the "
+        "mass-weighted dispersion (the velocity dispersion). The run drivers call "
         "this after each run (COARSE_GRIDS=0: not). <output> is '<snapshot dir>/<prefix>'.\n\nOptions");
     opts.add_options()("help,h", "this help")
         ("levels", po::value(&levels)->multitoken(), "the coarse grids' cells a side (default: 512 256; only those below N that divide it)")

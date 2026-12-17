@@ -10,17 +10,16 @@ import tempfile
 import numpy as np
 import matplotlib.pyplot as plt
 
-from dtfelib.cli import make_parser, use_data_root, add_ps_gradient_arg, mean_field_wanted, require_data_root
+from dtfelib.cli import make_parser, use_data_root, require_data_root
 from dtfelib import lamina
 from dtfelib.figures import plot_finite, save_figure   # plot_finite: a line through the finite samples only
 
 FIGURE_ROOT = Path(config.figures_path("halo_tracking"))
 
-WEB_NAMES = {0: "void", 1: "wall", 2: "filament", 3: "node"}
 # the table's per-snapshot arrays, in the order the .npz files kept them
 TRACK_KEYS = ("snap", "redshift", "subfind_id", "central", "mass_msun", "r_half_ckpc", "r200c_ckpc", "b_over_a",
               "c_over_a", "triaxiality", "major_axis_cos", "spin_cos", "pos_ckpc_h")
-ENV_KEYS = ("env_density", "env_tweb", "env_vweb")
+ENV_KEYS = ("env_density",)
 
 
 def halo_table(args, work) -> dict:
@@ -36,7 +35,7 @@ def halo_table(args, work) -> dict:
         cmd += ["--no-environment"]
     else:
         cmd += ["--estimator", args.method] + (["--prefix", args.prefix] if args.prefix else []) \
-            + (["--raw"] if args.raw else []) + ["--ps-gradient", "mean-field" if mean_field_wanted(args) else "stored"]
+            + (["--raw"] if args.raw else [])
     try:
         lamina.run("halos", *cmd, say=print)
     except RuntimeError as e:
@@ -120,17 +119,6 @@ def plot_one(t: dict, sim: str, subfind0: int, snap0: int, outdir: Path, tag: st
         ax4.set_yscale("log")
         ax4.axhline(1.0, color="gray", lw=0.8, ls=":")
         ax4.set_ylabel(r"$\rho/\bar\rho$")
-        # web class markers along the top edge (axis-fraction y), where available
-        web_colors = {0: "tab:blue", 1: "tab:green", 2: "tab:orange", 3: "tab:red"}
-        for name, y in (("tweb", 0.96), ("vweb", 0.88)):
-            lab = t.get(f"env_{name}")
-            if lab is None or not np.isfinite(lab).any():
-                continue
-            ok = np.isfinite(lab)
-            ax4.scatter(np.asarray(x)[ok], np.full(int(ok.sum()), y),
-                        transform=ax4.get_xaxis_transform(),
-                        c=[web_colors[int(v)] for v in lab[ok]], marker="s", s=18,
-                        label=f"{name} class (blue=void green=wall orange=fil red=node)")
         ax4.legend(fontsize=8, loc="lower right")
         ax4.set_xlabel(xlabel)
     else:
@@ -165,24 +153,19 @@ def main(argv=None):
                          "SubLink main-progenitor branches.", snap_option="--start-snap",
                          snap_help="the snapshot the subhalos are chosen at and followed back from (default 99)")
     extra(parser)
-    add_ps_gradient_arg(parser)
     args = parser.parse_args(argv)
     # --data-root for the trees, group catalogues, headers and grids alike
     use_data_root(args.data_root)
     with tempfile.TemporaryDirectory(prefix="halo-track-") as work:
         tracks = tracks_of(halo_table(args, work))
 
-    # '--ps-gradient stored' changes nothing for standard DTFE (its stored V-web IS the mean field): named only for PS
-    stored_ps = not mean_field_wanted(args) and args.method != "dtfe"
     if not args.no_environment:
         for t in tracks.values():
-            t["env_method"] = args.method + (f", {args.prefix}" if args.prefix else "") + (", raw" if args.raw else "") \
-                + (", stored PS gradient" if stored_ps else "")
+            t["env_method"] = args.method + (f", {args.prefix}" if args.prefix else "") + (", raw" if args.raw else "")
 
     outdir = FIGURE_ROOT / args.sim
     # another grid set's environment gets its own files (the default ones keep their names)
-    tag = "" if args.no_environment else (f"_{args.prefix.rstrip('.')}" if args.prefix else "") + ("_raw" if args.raw else "") \
-        + ("_stored" if stored_ps else "")       # the stored PS V-web (--ps-gradient stored): its own files
+    tag = "" if args.no_environment else (f"_{args.prefix.rstrip('.')}" if args.prefix else "") + ("_raw" if args.raw else "")
     for sid, t in tracks.items():
         plot_one(t, args.sim, sid, args.snap, outdir, tag)
         print(f"    -> {outdir / f'subhalo{sid}_evolution{tag}.png'}")

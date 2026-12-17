@@ -5,6 +5,7 @@
 // units (Mpc, Mpc^-3). The same grids and sums as numpy; libm's pow, exp and erf where numpy may use other ones, so
 // the numbers agree to about 1e-13.
 #pragma once
+#include <array>
 #include <string>
 #include <vector>
 
@@ -88,5 +89,25 @@ struct ShapePercentiles {
     double e_mean = 0, p_mean = 0;
 };
 ShapePercentiles minima_shape_percentiles(const std::vector<double>& pct = {16, 50, 84});
+// The same conditioned on the minima's heights nu (= -delta_min / sigma_0 each, the sample's own mixture) with the
+// spectrum's gamma (theory.minima_shape_percentiles(nu, gamma)); nu null: all minima.
+ShapePercentiles minima_shape_percentiles(const std::vector<double>& pct, const std::vector<double>* nu, double gamma);
+// theory.peak_curvature_pdf on the curvature grid (400 points from 0.02 to 8), normalised; nu null: all peaks.
+std::vector<double> peak_curvature_pdf(const std::vector<double>* nu, double gamma);
+// theory.minima_shape_pdf: the densities of e and of p of the minima (integral 1 on their grids, 241 and 482 points).
+struct ShapePdf {
+    std::vector<double> e, pdf_e, p, pdf_p;
+};
+ShapePdf minima_shape_pdf(const std::vector<double>* nu = nullptr, double gamma = 0.5);
+// theory.minima_shape_joint_pdf: the joint density of (e, p) on n x 2n cell centres, pdf[i * 2n + j] at (e[i], p[j]),
+// zero outside BBKS's domain (integral 1).
+struct ShapeJointPdf {
+    std::vector<double> e, p, pdf;
+};
+ShapeJointPdf minima_shape_joint_pdf(const std::vector<double>* nu = nullptr, double gamma = 0.5, int n = 121);
+// theory.spectral_moments: (sigma_0, sigma_1, sigma_2) of the linear field smoothed with a Gaussian of sigma_g [Mpc].
+std::array<double, 3> spectral_moments(double sigma_g_mpc, double z = 0.0, const Cosmo& c = {});
+// theory.bbks_gamma: (gamma, R_*) of the Gaussian-smoothed linear spectrum.
+std::array<double, 2> bbks_gamma(double sigma_g_mpc, const Cosmo& c = {});
 
 }  // namespace lamina::theory

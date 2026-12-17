@@ -85,11 +85,27 @@ LOG_C="${TMP}/at_c.log"
 # only; GNU time spells it -v and is not even installed on a bare Ubuntu)
 peak_rss_run() {  # $1 = log; the rest = the command. Appends 'PEAK_RSS_BYTES <n>' to the log; exits as the command
     "${PY}" - "$@" <<'PYEOF'
-import resource, subprocess, sys
+import subprocess, sys
 with open(sys.argv[1], "w") as log:
-    rc = subprocess.call(sys.argv[2:], stdout=log, stderr=subprocess.STDOUT)
-    kb_or_b = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-    log.write(f"\nPEAK_RSS_BYTES {kb_or_b if sys.platform == 'darwin' else kb_or_b * 1024}\n")
+    if sys.platform == "win32":
+        # (no getrusage: the largest peak working set of the command's processes, sampled while they run)
+        import psutil, time
+        p = subprocess.Popen(sys.argv[2:], stdout=log, stderr=subprocess.STDOUT)
+        peak, me = 0, psutil.Process(p.pid)
+        while p.poll() is None:
+            try:
+                for q in [me, *me.children(recursive=True)]:
+                    peak = max(peak, q.memory_info().peak_wset)
+            except psutil.Error:
+                pass
+            time.sleep(0.02)
+        rc = p.returncode
+        log.write(f"\nPEAK_RSS_BYTES {peak}\n")
+    else:
+        import resource
+        rc = subprocess.call(sys.argv[2:], stdout=log, stderr=subprocess.STDOUT)
+        kb_or_b = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+        log.write(f"\nPEAK_RSS_BYTES {kb_or_b if sys.platform == 'darwin' else kb_or_b * 1024}\n")
 sys.exit(rc)
 PYEOF
 }

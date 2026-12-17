@@ -86,6 +86,8 @@ struct PSBlockClaim
     size_t nCells = 0, blockLen = 256;
     std::atomic<size_t> next{ 0 };
     std::function<void()> recruit;             // (the first thread, per claim) one more helper if a core is free
+    size_t const *started = nullptr;           // (the deposit's dynamic team) its threads started so far, counted by the
+                                               // first thread, which alone starts them: before its loop or in its claims
 
     // block b for thread th, with its first cell and its number of cells (>= 1); false when every block is taken
     bool claim(size_t const th, CellIt &first, size_t &cells)
@@ -191,7 +193,7 @@ static inline void psLazyDegrees(DT const &dt, User_options &userOptions, Box &b
 // --grid-window: a tetrahedron whose Eulerian footprint misses the window on some axis deposits
 // nothing: skipped before extraction / sampling. The one-cell ring kept here for nSub > 1 is only
 // generous (the deposits have no sample margin: no sample lies in it)
-static inline bool psWindowTouched(PSPassCtx const &passCtx, Real const (&ep)[NO_DIM+1][NO_DIM])
+static inline bool psWindowTouched(PSPassCtx const &passCtx, PosReal const (&ep)[NO_DIM+1][NO_DIM])
 {
     User_options &userOptions = passCtx.userOptions;
     Box &boxCoordinates = passCtx.boxCoordinates;
@@ -202,7 +204,7 @@ static inline bool psWindowTouched(PSPassCtx const &passCtx, Real const (&ep)[NO
     size_t (&subDims)[NO_DIM] = passCtx.subDims;
     for (int d = 0; d < NO_DIM; ++d)
     {
-        Real eLo = ep[0][d], eHi = ep[0][d];
+        PosReal eLo = ep[0][d], eHi = ep[0][d];
         for (int v = 1; v <= NO_DIM; ++v) { eLo = std::min(eLo, ep[v][d]); eHi = std::max(eHi, ep[v][d]); }
         long lo = long(std::floor(double(eLo - boxCoordinates[2*d]) / double(dx[d])));
         long hi = long(std::floor(double(eHi - boxCoordinates[2*d]) / double(dx[d]))) + 1;
@@ -218,7 +220,7 @@ static inline bool psWindowTouched(PSPassCtx const &passCtx, Real const (&ep)[NO
 // STEP). psFaceWalk rejects on this test, not psWindowTouched: that one divides in double, and the loop's float quotient can
 // round onto a grid plane where the double one does not, and it has no rule for a tet wholly outside a non-periodic grid.
 // So the face sums beside a GPU deposit come from exactly the tets the CPU loop deposits faces for.
-static inline bool psLoopSpanReaches(Real const (&ep)[NO_DIM+1][NO_DIM], Real const *boxL, Real const *dxL,
+static inline bool psLoopSpanReaches(PosReal const (&ep)[NO_DIM+1][NO_DIM], Real const *boxL, Real const *dxL,
                                      size_t const *nGridL, bool const periodic, bool const windowMode,
                                      size_t const *subOriginL, size_t const *subDimsL)
 {
@@ -226,7 +228,7 @@ static inline bool psLoopSpanReaches(Real const (&ep)[NO_DIM+1][NO_DIM], Real co
     int iMinU[NO_DIM], iMaxU[NO_DIM];
     for (int d = 0; d < NO_DIM; ++d)
     {
-        Real eMin = ep[0][d], eMax = ep[0][d];
+        PosReal eMin = ep[0][d], eMax = ep[0][d];
         for (int v = 1; v <= NO_DIM; ++v)
         {
             if (ep[v][d] < eMin) eMin = ep[v][d];
@@ -249,14 +251,14 @@ static inline bool psLoopSpanReaches(Real const (&ep)[NO_DIM+1][NO_DIM], Real co
 // on every axis where the span starts at the grid's end, the lowest vertex lies in or below the plane (in double, against the same
 // rounded nGrid * dx as psDepositFaces' first plane test) and on every other axis the span reaches the grid. Not under
 // --grid-window. KEEP IN STEP with the loop's span block and psLoopSpanReaches.
-static inline bool psOwnsUpperBoundarySection(Real const (&ep)[NO_DIM+1][NO_DIM], Real const *boxL, Real const *dxL,
+static inline bool psOwnsUpperBoundarySection(PosReal const (&ep)[NO_DIM+1][NO_DIM], Real const *boxL, Real const *dxL,
                                               size_t const *nGridL, bool const periodic, bool const windowMode)
 {
     if ( periodic || windowMode ) return false;   // (no boundary plane; a window: see above)
     bool atEnd = false;
     for (int d = 0; d < NO_DIM; ++d)
     {
-        Real eMin = ep[0][d], eMax = ep[0][d];
+        PosReal eMin = ep[0][d], eMax = ep[0][d];
         for (int v = 1; v <= NO_DIM; ++v)
         {
             if (ep[v][d] < eMin) eMin = ep[v][d];
@@ -279,7 +281,7 @@ static inline bool psOwnsUpperBoundarySection(Real const (&ep)[NO_DIM+1][NO_DIM]
 // the mass in the same cell. The cell is found in double from the vertices' differences from vertex 0 and its offset from the box
 // corner, reduced by the Real box length where periodic, so it is the same in every periodic image (a Real sum of the four
 // positions rounds at the image's own ulp and could move a centroid near a plane). The returned centroid stays the Real one.
-static inline bool psCentroidCell(PSPassCtx const &passCtx, Real const (&ep)[NO_DIM+1][NO_DIM], Real (&centroid)[NO_DIM],
+static inline bool psCentroidCell(PSPassCtx const &passCtx, PosReal const (&ep)[NO_DIM+1][NO_DIM], Real (&centroid)[NO_DIM],
                                   size_t &flat)
 {
     User_options &userOptions = passCtx.userOptions;
@@ -335,7 +337,7 @@ static inline PSFlipCells psFlipCellsSetup(PSPassCtx const &passCtx, PSCellGeome
     size_t (&subDims)[NO_DIM] = passCtx.subDims;
     PSFlipCells F;
     if ( !(geo.cellDet < 0.) ) return F;
-    Real const (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
+    PosReal const (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
     for (int d = 0; d < 3; ++d)
     {
         double eLo = double(ep[0][d]), eHi = eLo;
@@ -373,7 +375,7 @@ static inline PSFlipCells psFlipCellsSetup(PSPassCtx const &passCtx, PSCellGeome
 }
 // one cell (raw indices) of a live PSFlipCells: flagged where the folded tet overlaps it (TetBoxSAT), unless outside the
 // sub-box, in another slab's x range, or flagged already
-static inline void psFlipCell(PSPassCtx const &passCtx, PSFlipCells const &F, TetBoxSAT const &sat, Real const (&ep)[NO_DIM+1][NO_DIM],
+static inline void psFlipCell(PSPassCtx const &passCtx, PSFlipCells const &F, TetBoxSAT const &sat, PosReal const (&ep)[NO_DIM+1][NO_DIM],
                               int const (&raw)[3], std::vector<unsigned char> &flags, long const xLo, long const xHi, bool const shared)
 {
     User_options &userOptions = passCtx.userOptions;
@@ -429,7 +431,7 @@ static inline void psMarkFlipped(PSPassCtx const &passCtx, PSCellGeometry const 
     // 2D: a folded triangle overlapping the cell with positive area (ps_clip2d.h); under
     // --grid-window only the hull of the bbox with the window's images, as in 3D
     if ( !(geo.cellDet < 0.) ) return;
-    Real const (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
+    PosReal const (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
     double tri[NO_DIM+1][NO_DIM];
     int wLo[NO_DIM], wHi[NO_DIM];
     for (int d = 0; d < NO_DIM; ++d)
@@ -550,7 +552,7 @@ static inline bool psMarkFlippedNear(PSPassCtx const &passCtx, PSCellGeometry co
     for (long b = 0; b < ny; ++b) locY[b] = localOf( 1, int( F.lLo[1] + b ) );
     for (long k = 0; k < nz; ++k) locZ[k] = localOf( 2, int( F.lLo[2] + k ) );
     TetBoxSAT const sat(F.v, F.half);
-    Real const (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
+    PosReal const (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
     size_t const dimY = subDims[1], dimZ = subDims[2];
     // a solid piece's cell first (pieces[p+3]): the tet overlaps it far above rounding, so the test below would flag it
     for (size_t p = 0; p + 3 < pieces.size(); p += 4)

@@ -82,7 +82,7 @@ def void_build_gb(n: int, sigma_cells: float) -> float | None:
 # the map's field -> the extrema of it that lamina voids' catalogue holds ('extrema' of its JSON), drawn with the voids
 FIELD_EXTREMA = {"divergence": "velocity_divergence_maxima", "divergence_streams": "velocity_divergence_maxima",
                  "streams": "single_stream_regions", "hidden_streams": "single_stream_regions",
-                 "tweb": "potential_maxima", "tweb_eigenvalues": "potential_maxima"}
+                 "potential": "potential_maxima"}
 EXTREMA_TEXT = {"velocity_divergence_maxima": "maxima of the smoothed velocity divergence, as +",
                 "single_stream_regions": "single-stream regions, dotted (the largest ball in each)",
                 "potential_maxima": "maxima of the gravitational potential, as +"}

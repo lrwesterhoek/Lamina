@@ -243,7 +243,8 @@ def t_environment_script():
                      "density_smoothed": {"density_smoothed": rho}}.get(args.criterion, {})
             return ET.centres_table(rows, rho, 1.0, 64, args.criterion, args.factor, cat=cat, **grids)
         pev.environment_table, pev.centres_table = environment_table, centres_table
-        pev.lamina = types.SimpleNamespace(has_grids=lambda *a, **kw: True)
+        pev.lamina = types.SimpleNamespace(has_grids=lambda *a, **kw: True,
+                                           redshift_table=lambda *a, **kw: {})   # no headers: the tables' own z
         real_title = saved[3]
         pev.style.set_suptitle = lambda fig, text, *a, **kw: (titles.append(text), real_title(fig, text, *a, **kw))[1]
         tdir = root / "tracking"

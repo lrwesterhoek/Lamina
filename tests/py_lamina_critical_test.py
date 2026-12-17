@@ -144,6 +144,68 @@ def t_random():
 
 check("random field: Euler sum, persistence pairs, box extrema", t_random)
 
+
+def t_split():
+    """The grid's split points (Luuk, 17 Dec: 'multiple extrema on top of each other'): extrema within 1.5 cells of
+    their persistence partners cancelled, each quarter-cell stack resolved by its Euler sum, index-adjacent points
+    within 1.5 cells cancelled in pairs; no strong extremum (0.1 in the cut's units) split; the rest has no two such points that close
+    and about a Gaussian field's three saddles of each kind per extremum; the cosine field's 64 points are none."""
+    res, _ = run(SNAP_A, "--smooth-cells", "1.5")
+    assert all(not any(res["points"][kd]["split"]) for kd in KINDS), [sum(res["points"][kd]["split"]) for kd in KINDS]
+    res, _ = run(SNAP_R, "--smooth-cells", "2")
+    from scipy.spatial import cKDTree
+    cell = res["cell_mpc"]
+    kept, flagged = {}, {}
+    def weak_kept(r, kd, box):
+        """a kind's kept points but the strong extrema (persistence >= 0.1 in the Explore cut's units, ln(1 + delta) for
+        the density: never split, so they may stand near a saddle); and that no strong extremum is split"""
+        p = pts(r, kd)
+        sp = np.asarray(r["points"][kd]["split"], bool)
+        cut = np.array([np.nan if v is None else v for v in r["points"][kd]["persistence"]], dtype=float)  # (Explore's units)
+        strong = np.nan_to_num(cut, nan=0.0) >= 0.1 if kd in ("minima", "maxima") else np.zeros(len(sp), bool)
+        assert not (strong & sp).any(), (kd, int((strong & sp).sum()))
+        return np.mod(p["pos"][~sp & ~strong], box)
+    for kd in KINDS:
+        sp = np.asarray(res["points"][kd]["split"], bool)
+        assert len(sp) == res["points"][kd]["count"], kd
+        kept[kd] = weak_kept(res, kd, BOX_R)
+        flagged[kd] = int(sp.sum())
+    assert flagged["saddle1"] > 0 and flagged["minima"] > 0, flagged
+    for a, b in zip(KINDS, KINDS[1:]):
+        dd, _ = cKDTree(kept[b], boxsize=BOX_R).query(kept[a])
+        assert dd.min() >= 1.5 * cell - 1e-9, (a, b, dd.min() / cell)
+    for kd in KINDS:
+        if len(kept[kd]) > 1:
+            dd, _ = cKDTree(kept[kd], boxsize=BOX_R).query(kept[kd], k=2)
+            assert dd[:, 1].min() >= 0.25 * cell - 1e-9, (kd, dd[:, 1].min() / cell)
+    for i, a in enumerate(KINDS):                 # nor two kinds two or three indices apart on one spot (TNG100 had 5)
+        for b in KINDS[i + 2:]:
+            if len(kept[a]) and len(kept[b]):
+                dd, _ = cKDTree(kept[b], boxsize=BOX_R).query(kept[a])
+                assert dd.min() >= 0.25 * cell - 1e-9, (a, b, dd.min() / cell)
+    every = {kd: int((~np.asarray(res["points"][kd]["split"], bool)).sum()) for kd in KINDS}   # (strong ones too)
+    ratio = (every["saddle1"] + every["saddle2"]) / (every["minima"] + every["maxima"])
+    assert 2.2 < ratio < 4.0, (ratio, every)
+    # an odd grid (the buckets at the periodic seam) and the kinds' signs: no two kept points closer than the rules
+    n_o = 37
+    go = ndimage.gaussian_filter(np.random.default_rng(3).standard_normal((n_o,) * 3), 1.2, mode="wrap")
+    ro, _ = run(snapshot("O", np.exp(go / go.std()), float(n_o)), "--smooth-cells", "1")
+    ko = {kd: weak_kept(ro, kd, float(n_o)) for kd in KINDS}
+    for i, a in enumerate(KINDS):
+        for b in KINDS[i:]:
+            if not len(ko[a]) or not len(ko[b]) or (a == b and len(ko[a]) < 2):
+                continue
+            if a == b:
+                d = cKDTree(ko[a], boxsize=float(n_o)).query(ko[a], k=2)[0][:, 1]
+            else:
+                d = cKDTree(ko[b], boxsize=float(n_o)).query(ko[a])[0]
+            near = 1.5 if KINDS.index(b) - i == 1 else 0.25
+            assert d.min() >= near - 1e-9, ("odd grid", a, b, d.min())
+    return f"flagged {flagged}; kept saddles per extremum {ratio:.2f}"
+
+
+check("the grid's split points: close pairs cancelled, repeats flagged, ~3 saddles per extremum left", t_split)
+
 # a plain sweep over all points in order (the definition of the pairs) against lamina's basin-graph shortcut
 OFFS = [(s * ((b >> 2) & 1), s * ((b >> 1) & 1), s * (b & 1)) for s in (1, -1) for b in range(1, 8)]
 N_S = 20
@@ -243,8 +305,16 @@ def t_fields_and_cache():
     assert "(kept)" not in e1 and "(kept)" in e2 and a == b, (e1, e2)
     c, e3 = run(SNAP_R, "--smooth-cells", "2.5", "--cache-dir", str(cache))
     assert "(kept)" not in e3 and c != a
+    # the progress lines the app shows while a search runs: rising, every step named, the last at 1
+    prog = [ln.split()[3:5] for ln in e1.splitlines() if ln.startswith("lamina critical: progress ")]
+    f = [float(x[0]) for x in prog]
+    steps = [x[1] for x in prog]
+    assert f == sorted(f) and f[-1] == 1.0 and 0 < f[0] < 0.5, f
+    for st in ("read", "smooth", "classify", "polish", "minima", "maxima", "boxes", "split", "write"):
+        assert st in steps, (st, steps)
+    assert not any(ln.startswith("lamina critical: progress ") for ln in e2.splitlines()), e2   # (kept: none)
 
 
-check("other fields, a missing field, the kept result", t_fields_and_cache)
+check("other fields, a missing field, the kept result, the progress lines", t_fields_and_cache)
 
 raise SystemExit(summary())

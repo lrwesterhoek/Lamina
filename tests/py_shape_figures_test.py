@@ -6,7 +6,7 @@
     integral, zero outside BBKS's domain, its marginals those of theory.minima_shape_pdf;
   * contour levels enclose the stated fractions: figures.grid_hdr_levels (mass of a gridded pdf) and
     figures.sample_hdr_levels (fraction of the samples), whatever the plotted window;
-  * plot_contour_filter draws both contour figures and the prolate fraction from synthetic shapes.
+  * (the scripts draw 'lamina shapes' tables: tests/py_lamina_shapes_test.py checks those numbers and the figures).
 Usage:  python3 tests/py_shape_figures_test.py      (exit 0 = pass)"""
 
 from pathlib import Path
@@ -106,55 +106,9 @@ def t_triaxiality():
     assert all(np.isnan(theory.triaxiality_fractions([], [])))
 
 
-def t_contour_script():
-    import plot_contour_filter as C
-    from dtfelib import config
-    rng = np.random.default_rng(2)
-
-    def shapes(n, sign):
-        """n voids of (e, p) with p of one sign (sign -1: prolate) and the axis ratios of those eigenvalues."""
-        e = rng.uniform(0.1, 0.25, n)
-        p = sign * e * rng.uniform(0.9, 0.99, n)         # |p| > 0.05 for every void, near the cigar / pancake edge
-        ba, ca = axes_of(e, p)
-        return {"axis_ratios": np.stack([ba, ca], axis=1), "bbks_params": np.stack([e, p], axis=1)}
-
-    ids = sorted(config.SNAPSHOT_TO_REDSHIFT)[-2:]
-    data = [shapes(300, -1.0), shapes(300, +1.0)]
-    out = TMP / "contours"
-    out.mkdir()
-    C.plot_contour_axis_ratios(data, ids, output_path=out / "axis.png")
-    import matplotlib.pyplot as plt
-    seen = {}
-    orig = C.save_figure
-
-    def spy(fig, path, **kw):
-        seen[Path(path).name] = [t.get_text() for t in fig.axes[0].get_legend().get_texts()]
-        orig(fig, path, **kw)
-    C.save_figure = spy
-    try:
-        C.plot_contour_bbks(data, ids, output_path=out / "bbks.png")
-    finally:
-        C.save_figure = orig
-    plt.close("all")
-    assert (out / "axis.png").is_file() and (out / "bbks.png").is_file()
-    texts = seen["bbks.png"]
-    assert texts[0] == "Gaussian-field minima (BBKS)", texts
-    # the data with p < 0 (cigars) are all prolate; the legend is ordered by decreasing z
-    zs = sorted(((config.SNAPSHOT_TO_REDSHIFT[k], d) for k, d in zip(ids, data)), key=lambda t: -t[0])
-    for text, (z, d) in zip(texts[1:], zs):
-        pro = "100.0" if d["bbks_params"][0, 1] < 0 else "0.0"
-        assert text.startswith(f"z = {z:.2f}: Pro={pro}%"), (text, z)
-        assert f"(p); T: Pro={pro}%" in text, text
-    rows = C.compute_snapshot_statistics(data, ids)
-    assert sorted(r["prolate_frac"] for r in rows) == [0.0, 100.0], rows
-    assert sorted(r["prolate_frac_T"] for r in rows) == [0.0, 100.0], rows
-    assert sorted(r["oblate_frac_T"] for r in rows) == [0.0, 100.0], rows
-
-
 check("prolate p < -0.05, oblate p > 0.05 (BBKS: a cigar has p = -e)", t_convention)
 check("the theory curve: BBKS's joint (e, p) pdf of Gaussian-field minima (unit integral, domain, marginals)", t_theory)
 check("triaxiality T of the axis ratios: cigar 1, pancake 0, fractions; the thesis ratios (p > 0, T ~ 0.75)",
       t_triaxiality)
 check("contour levels enclose the stated fractions (gridded pdf, samples)", t_levels)
-check("plot_contour_filter: both contour figures, the BBKS legend, prolate fractions", t_contour_script)
 raise SystemExit(summary())

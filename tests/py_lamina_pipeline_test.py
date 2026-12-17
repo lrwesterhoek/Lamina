@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
-"""'lamina run pipeline' does what scripts/run_ps_pipeline.sh does: each case runs the bash pipeline and
-'lamina run pipeline --as <the script>' with the same environment and compares everything they print (stdout and stderr
-in one stream, in order) and the exit status. The cases are dry runs (DRY_RUN=1) over the knobs (SIMS and its 'all'
-discovery, SNAPS, the plane's geometry and PLANE_WINDOW, the deposit rule, FORCE, PTS_VEL_GRAD, FIELDS), the refusals,
+"""'lamina run pipeline' does what the bash pipeline scripts/run_ps_pipeline.sh did: each case runs 'lamina run
+pipeline --as <the script>' and compares everything it prints (stdout and stderr in one stream, in order) and the exit
+status with tests/golden/lamina_pipeline.json, recorded while the bash steps still printed the same bytes
+(tests/_golden.py; LAMINA_GOLDEN_UPDATE=1 records a deliberate change). The cases are dry runs (DRY_RUN=1) over the
+knobs (SIMS and its 'all' discovery, SNAPS, the plane's geometry and PLANE_WINDOW, the deposit rule, FORCE, PTS_VEL_GRAD, FIELDS), the refusals,
 and the resume test of a simulation whose plane exists: a slice missing, newer than its inputs, of another plane size,
 without its run log, with an older run log, with the same or other settings (the 'was:'/'now:' lines in the locale's
 order), a run_ps_dtfe.sh dry run that fails, a plane of another geometry and one 'lamina plane' cannot compare.
-Both sides ask run_ps_dtfe.sh (DRY_RUN=1) for the planned commands. Real runs: tests/run_scripts_check.sh with
-LAMINA_RUN=1 (sections G, P and U run the pipeline).
+It asks run_ps_dtfe.sh (DRY_RUN=1) for the planned commands. Real runs: tests/run_scripts_check.sh (sections G, P
+and U run the pipeline).
 Usage:  python3 tests/py_lamina_pipeline_test.py      (exit 0 = pass; ./lamina and ./PS-DTFE are built)"""
 
 import os
@@ -18,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 
+from _golden import Golden
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_pipeline_", paths=("python", "tests"), mpl_agg=True))
@@ -28,9 +30,9 @@ SCRIPT = "scripts/run_ps_pipeline.sh"
 # every knob the pipeline and run_ps_dtfe.sh read: cleared, so the caller's environment never leaks into a case
 KNOBS = """LAMINA_DATA_ROOT LAMINA_SIM GRID_SIZE PADDING SPACE_CHECK PARTITION MAX_CONCURRENT SUBSAMPLES THREADS SCRATCH_DIR
 SAMPLE_POINTS PTS_VEL_GRAD GPU_SHARE PS_MERGE LAMINA_RESUME AUTO_TUNE_REPORT PS_VERTEX_MASS PS_CAUSTICS PS_CAUSTIC_CUSPS
-PS_MASS_FLUX PS_STREAM_AVERAGE COARSE_GRIDS VOIDS TESSELLATION_CACHE LAMINA_EXACT_AVERAGE FACE_GRADIENT
-PARALLEL_TRIANGULATION PS_LAGRANGIAN_PADDING PS_LAGRANGIAN_INPUT OUTPUT_PREFIX DRY_RUN FIELDS SCALAR_DATASET LAMBDA_TH
-LAMINA_PRECISION LAMINA_GPU LAMINA_RUN_MODE OMP_NUM_THREADS CLICOLOR_FORCE SLURM_JOB_ID PBS_JOBID LAMINA_REPO LAMINA_RUN
+PS_MASS_FLUX PS_STREAM_AVERAGE PS_STREAM_TWINS PS_DENSITY_WEIGHTED MEAN_FIELD_GRIDS MEAN_FIELD_EXTRA COARSE_GRIDS BRICK_GRIDS VOIDS TESSELLATION_CACHE LAMINA_EXACT_AVERAGE FACE_GRADIENT
+PARALLEL_TRIANGULATION PS_LAGRANGIAN_PADDING PS_LAGRANGIAN_INPUT OUTPUT_PREFIX DRY_RUN FIELDS SCALAR_DATASET
+LAMINA_PRECISION LAMINA_GPU LAMINA_RUN_MODE OMP_NUM_THREADS CLICOLOR_FORCE SLURM_JOB_ID PBS_JOBID LAMINA_REPO
 LAMINA_BIN SIMS SNAPS NU AXIS CENTER PLANES THICKNESS SUPERSAMPLE PLANE_WINDOW FORCE PYTHON""".split()
 
 
@@ -92,26 +94,27 @@ def no_logs():
         (PL / f"snapdir_{n:03d}" / "ps_output.runlog").unlink(missing_ok=True)
 
 
-def exact_cmd(n, grid=16, fields="density_a velocity_a divergence_a shear_a", more=""):
+def exact_cmd(n, grid=16, fields="density_a velocity_a gradient_a divergence_a shear_a vorticity_a", more=""):
     sd = PL / f"snapdir_{n:03d}"
     return (f"./PS-DTFE {sd}/combined_{n:03d}.hdf5 {sd}/ps_output --grid {grid} --padding 50 --periodic --ps-merge "
-            f"index-order --input-format 105 --mpc-unit 1000 --field {fields} --lambda-th 0.3 --exact --ps-vertex-mass "
+            f"index-order --input-format 105 --mpc-unit 1000 --field {fields} --exact --ps-vertex-mass "
             f"--ps-caustics --sample-points {PLANE}.bin --pts-vel-grad{more}")
 
 
-def run_both(env, args=(), cwd=REPO, script=SCRIPT):
+GOLDEN = Golden(REPO / "tests" / "golden" / "lamina_pipeline.json",
+                [(TMP, "<TMP>"), (REPO, "<REPO>"), (sys.executable, "<PYTHON>")])
+
+
+def run_lamina(env, args=(), cwd=REPO, script=SCRIPT):
     base = {k: v for k, v in os.environ.items() if k not in KNOBS}
-    base.update({"LAMINA_DATA_ROOT": str(ROOT), "PYTHON": sys.executable, "NU": "8", "GRID_SIZE": "16"})
+    base.update({"LAMINA_DATA_ROOT": str(ROOT), "PYTHON": sys.executable, "NU": "8", "GRID_SIZE": "16",
+                 "LAMINA_BIN": str(LAMINA), "LC_ALL": "C"})
+    # LC_ALL=C: the golden's collation (sorted lists) and quoting (printf %q of a non-ASCII name) on every machine
     base.update(env)
     base = {k: v for k, v in base.items() if v is not None}
-    got = []
-    # the bash pipeline asks the bash run_ps_dtfe.sh (LAMINA_RUN=0 reaches it), lamina's asks lamina run ps
-    for argv, side in (([script, *args], {"LAMINA_RUN": "0"}),
-                       ([str(LAMINA), "run", "pipeline", "--as", script, "--", *args], {"LAMINA_BIN": str(LAMINA)})):
-        p = subprocess.run(argv, cwd=cwd, env={**base, **side}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                           timeout=300)
-        got.append((p.returncode, p.stdout.decode("utf-8", "replace")))
-    return got
+    p = subprocess.run([str(LAMINA), "run", "pipeline", "--as", script, "--", *args], cwd=cwd, env=base,
+                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=300)
+    return p.returncode, p.stdout.decode("utf-8", "replace")
 
 
 def same(env, label, rc=None, args=(), must=(), prep=None, cwd=REPO, script=SCRIPT):
@@ -120,15 +123,12 @@ def same(env, label, rc=None, args=(), must=(), prep=None, cwd=REPO, script=SCRI
             raise Skip(f"{LAMINA} is not built (make lamina)")
         if prep:
             prep()
-        (brc, bout), (lrc, lout) = run_both(env, args, cwd, script)
-        if bout != lout or brc != lrc:
-            import difflib
-            diff = "\n".join(difflib.unified_diff(bout.splitlines(), lout.splitlines(), "bash", "lamina", lineterm=""))
-            raise AssertionError(f"exit {brc} (bash) vs {lrc} (lamina)\n{diff}")
+        lrc, lout = run_lamina(env, args, cwd, script)
+        GOLDEN.compare(f"pipeline: {label}", lrc, lout)
         if rc is not None:
-            assert brc == rc, f"exit {brc}, expected {rc}:\n{bout[-1500:]}"
+            assert lrc == rc, f"exit {lrc}, expected {rc}:\n{lout[-1500:]}"
         for m in must:
-            assert m in bout, f"{m!r} not printed:\n{bout[-2500:]}"
+            assert m in lout, f"{m!r} not printed:\n{lout[-2500:]}"
     check(f"pipeline: {label}", fn)
 
 
@@ -170,7 +170,7 @@ for env, label in (({"LAMINA_EXACT_AVERAGE": "0"}, "the sampled deposit"),
                    ({"CENTER": "5", "PLANES": "4", "THICKNESS": "3", "SUPERSAMPLE": "2", "AXIS": "x"},
                     "the plane's geometry"),
                    ({"PLANES": "1", "THICKNESS": "9"}, "one plane: no thickness shown"),
-                   ({"FIELDS": "density_a tweb_a", "GRID_SIZE": "24"}, "FIELDS and GRID_SIZE handed on"),
+                   ({"FIELDS": "density_a vorticity_a", "GRID_SIZE": "24"}, "FIELDS and GRID_SIZE handed on"),
                    ({"GRID_SIZE": ""}, "an empty GRID_SIZE: 512"),
                    ({"OUTPUT_PREFIX": "ps_alt"}, "another prefix")):
     same({**D, "SIMS": "HASIC", **env}, label, rc=0)
@@ -197,9 +197,21 @@ same({**D, "SIMS": "PL"}, "the same settings: up to date", rc=0, prep=same_logs,
      must=["up to date (same settings)", "all snapshots up to date"])
 same({**D, "SIMS": "PL", "GRID_SIZE": "24"}, "another grid: was/now", rc=0, prep=same_logs,
      must=["was: --grid 16", "now: --grid 24"])
-same({**D, "SIMS": "PL", "PS_CAUSTICS": "0", "PS_VERTEX_MASS": "0", "FIELDS": "density_a tweb_a"},
+same({**D, "SIMS": "PL", "PS_CAUSTICS": "0", "PS_VERTEX_MASS": "0", "FIELDS": "density_a vorticity_a"},
      "flags switched off and a field more", rc=0, prep=same_logs, must=["was: --ps-caustics"])
 same({**D, "SIMS": "PL", "FIELDS": "density_a"}, "fewer fields: up to date", rc=0, prep=same_logs)
+
+
+def four_field_logs():          # grids made before the gradient and vorticity joined the default FIELDS (17 Dec)
+    base_state()
+    for n in (99, 50):
+        run_log(n, exact_cmd(n, fields="density_a velocity_a divergence_a shear_a"))
+
+
+same({**D, "SIMS": "PL"}, "grids without the gradient and vorticity: up to date", rc=0, prep=four_field_logs,
+     must=["up to date (same settings)", "all snapshots up to date"])
+same({**D, "SIMS": "PL", "FIELDS": "density_a dispersion_a"}, "... but a field missing that the mean field does not "
+     "make: recomputed", rc=0, prep=four_field_logs, must=["settings differ"])
 same({**D, "SIMS": "PL", "LAMINA_EXACT_AVERAGE": "0", "SUBSAMPLES": "4"}, "the sampled deposit against exact grids",
      rc=0, prep=same_logs)
 same({**D, "SIMS": "PL", "LAMINA_GPU": "1", "LAMINA_RUN_MODE": "gentle"}, "device and run mode alone: up to date", rc=0,
@@ -307,4 +319,7 @@ same({**D, "SIMS": "PL"}, "a sidecar without 'nv': the plane file's own count", 
 same({**D, "SIMS": "HASIC"}, "the script named relatively from another folder", rc=0, cwd=REPO / "tests",
      script="../" + SCRIPT)
 
+note = GOLDEN.save()
+if note:
+    print(f"  ({note})")
 raise SystemExit(summary())

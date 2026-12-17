@@ -278,6 +278,12 @@ def t_environment():
                     "c_over_a"):
             for t in ("R", "S"):
                 close(f"{criterion}: {key}_{t}_pct", c[f"{key}_{t}_pct"], s[f"{key}_{t}_pct"])
+        # the figure's mean profile per type: np.nanmean over the type's voids of lamina's own profiles
+        vic = c["vic"].astype(bool)
+        for t, sel in (("R", ~vic), ("S", vic)):
+            assert sel.any(), f"{criterion}: no {t} voids to average"
+            for k in ("profile", "profile_enclosed"):
+                same(f"{criterion}: {k}_mean_{t}", c[f"{k}_mean_{t}"], np.nanmean(c[k][sel], axis=0))
 
 
 def t_centres():

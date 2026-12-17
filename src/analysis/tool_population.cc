@@ -19,6 +19,7 @@
 
 #include "cli.h"
 #include "grid_input.h"
+#include "abundance.h"
 #include "npstats.h"
 #include "spectral.h"
 #include "table_io.h"
@@ -62,49 +63,6 @@ std::vector<double> pct_of(const std::vector<double>& x, const std::vector<uint8
         if (sel[i] && std::isfinite(x[i])) v.push_back(x[i]);
     if (v.empty()) return {NAN, NAN, NAN};
     return np_percentiles(v, kPct);
-}
-
-// catalog.void_abundance: n(> R) per Mpc^3 at each radius, its Poisson error and the counts (finite radii only)
-struct Abundance {
-    std::vector<double> n, err;
-    std::vector<int64_t> count;
-};
-Abundance void_abundance(const std::vector<double>& r, double box, const std::vector<double>& radii) {
-    Abundance a;
-    const double vol = std::pow(box, 3.0);
-    for (double R : radii) {
-        int64_t c = 0;
-        for (double x : r) c += std::isfinite(x) && x > R;
-        a.count.push_back(c);
-        a.n.push_back(double(c) / vol);
-        a.err.push_back(std::sqrt(double(c)) / vol);
-    }
-    return a;
-}
-
-// np.histogram(r, bins=edges) for increasing edges: [e_i, e_i+1), the last bin closed; finite values only
-std::vector<int64_t> histogram(const std::vector<double>& r, const std::vector<double>& edges) {
-    std::vector<int64_t> c(edges.size() - 1, 0);
-    for (double x : r) {
-        if (!std::isfinite(x) || x < edges.front() || x > edges.back()) continue;
-        size_t j = size_t(std::upper_bound(edges.begin(), edges.end(), x) - edges.begin());
-        j = j >= edges.size() ? edges.size() - 2 : j - 1;
-        c[j]++;
-    }
-    return c;
-}
-
-// catalog.void_dn_dlnr: counts / (V dlnR) per bin, its Poisson error and the counts
-Abundance void_dn_dlnr(const std::vector<double>& r, double box, const std::vector<double>& edges) {
-    Abundance a;
-    a.count = histogram(r, edges);
-    const double vol = std::pow(box, 3.0);
-    for (size_t i = 0; i + 1 < edges.size(); i++) {
-        const double dln = std::log(edges[i + 1] / edges[i]);
-        a.n.push_back(double(a.count[i]) / (vol * dln));
-        a.err.push_back(std::sqrt(double(a.count[i])) / (vol * dln));
-    }
-    return a;
 }
 
 // plot_void_population.ratio_at: measured / model of the voids within exp(+-half) of r0, the model averaged over that
@@ -158,7 +116,7 @@ BootCounts bootstrap_counts(const std::vector<double>& r, const std::vector<doub
         const size_t c = size_t((ijk[0] * nsub + ijk[1]) * nsub + ijk[2]);
         const double x = r[i];
         if (x < edges.back()) {
-            const std::vector<int64_t> h = histogram({x}, edges);
+            const std::vector<int64_t> h = abundance_histogram({x}, edges);
             for (size_t j = 0; j < nb; j++) hist[c * nb + j] += double(h[j]);
         }
         for (size_t j = 0; j < nr; j++) cum[c * nr + j] += x > radii[j];
@@ -438,6 +396,29 @@ int combine(const std::vector<std::string>& files, const std::string& out, const
     return 0;
 }
 
+// plot_void_crossbox.median_ci: (median, lo, hi) of the finite values with the 16-84% interval of the median over
+// n_boot resamples (np.random.default_rng(seed).integers(0, n, size=(n_boot, n)) rows); NaNs for none.
+std::vector<double> median_ci(const std::vector<double>& v, int64_t n_boot, uint64_t seed) {
+    std::vector<double> x;
+    for (double a : v)
+        if (std::isfinite(a)) x.push_back(a);
+    if (x.empty()) return {NAN, NAN, NAN};
+    const int64_t n = int64_t(x.size()), rows = std::max<int64_t>(n_boot, 1);
+    NumpyRng rng(seed);
+    std::vector<int64_t> idx;
+    idx.reserve(size_t(n));
+    std::vector<double> meds(static_cast<size_t>(rows)), row(static_cast<size_t>(n));
+    for (int64_t b = 0; b < rows; b++) {
+        idx.clear();
+        rng.below(n, n, idx);
+        for (int64_t i = 0; i < n; i++) row[size_t(i)] = x[size_t(idx[size_t(i)])];
+        meds[size_t(b)] = np_median(row);
+    }
+    const std::vector<double> band = np_percentiles(meds, {16.0, 84.0});
+    std::vector<double> xs = x;
+    return {np_median(xs), band[0], band[1]};
+}
+
 }  // namespace
 
 int run_population(int argc, char** argv) {
@@ -445,7 +426,9 @@ int run_population(int argc, char** argv) {
     double box_mpc = 0;
     bool keep_overlaps = false, fixed_r = false, recentre = false;
     int threads = 0, nsub = 3, nboot = 500;
-    int64_t seed = 20261011;
+    int64_t seed = 20261011, shape_boot = 0, shape_seed = 0;
+    bool grf = false;
+    double grf_z = NAN;
     std::vector<std::string> combine_files;
     std::vector<double> r_range;
     CatalogueOptions o;
@@ -465,6 +448,10 @@ int run_population(int argc, char** argv) {
         ("out,o", po::value(&out), "the table to write (HDF5)")
         ("size-rv", po::value(&size_rv), "the size function's radius: delta08 (default; crossing when the catalogue lacks it), crossing, ridge or delta08raw (the raw density's -0.8 radius)")
         ("keep-overlaps", po::bool_switch(&keep_overlaps), "count every resolved void with a radius, not only the distinct ones")
+        ("shape-boot", po::value(&shape_boot), "also the medians of e and p with their 16-84% bootstrap interval over this many resamples (e_med, p_med)")
+        ("shape-seed", po::value(&shape_seed), "with --shape-boot: e's random seed (p's is one more; default 0)")
+        ("grf", po::bool_switch(&grf), "also the Gaussian-random-field expectation of the e, p percentiles at the minima's own heights and e's pdf there (the smoothing's gamma)")
+        ("grf-redshift", po::value(&grf_z), "with --grf: the redshift of sigma_0 (default: the snapshot header's)")
         ("model", po::value(&model), "the size function model: vdn (default, Jennings, Li & Hu 2013) or svdw (Sheth & van de Weygaert 2004)")
         ("fixed-r", po::bool_switch(&fixed_r), "also the fixed-R sample: the raw -0.8 radii and centres of the distinct voids (with --gate none: the ungated ones)")
         ("recentre", po::bool_switch(&recentre), "fixed R: about the re-centred centres (the raw density's minimum near each void)")
@@ -624,6 +611,15 @@ int run_population(int argc, char** argv) {
         tw.attr("n_no_rv", n_no_rv);
         tw.attr("n_overlapping", n_with - n_counted);
         tw.attr("n_rv_all", n_rv_all);
+        {   // the figures' densities per Mpc^3 (Poisson error of the distinct count) and the resolved fraction
+            const double vol = std::pow(box, 3.0);          // Python's box ** 3
+            const int64_t nt = int64_t(nv), nr = count(resolved);
+            tw.attr("resolved_fraction", double(nr) / double(std::max<int64_t>(nt, 1)));
+            tw.attr("counted_per_mpc3", double(n_counted) / vol);
+            tw.attr("counted_per_mpc3_err", std::sqrt(double(n_counted)) / vol);
+            tw.attr("total_per_mpc3", double(nt) / vol);
+            tw.attr("rv_all_per_mpc3", double(n_rv_all) / vol);
+        }
         tw.attr("n_sf", n_sf);
         tw.attr("frac_sf_defined", n_counted ? double(n_def) / double(n_counted) : NAN);
         tw.attr("n_sf_never_below", n_never);
@@ -643,6 +639,36 @@ int run_population(int argc, char** argv) {
         tw.f64("delta_valid", pick(delta, valid));
         tw.f64("r_v_sf", rv_sf);
         tw.f64("delta", delta);
+        if (shape_boot > 0) {
+            const std::vector<double> es = pick(e, valid), ps = pick(p, valid);
+            tw.f64("e_med", median_ci(es, shape_boot, uint64_t(shape_seed)));
+            tw.f64("p_med", median_ci(ps, shape_boot, uint64_t(shape_seed) + 1));
+            tw.attr("shape_boot", shape_boot);
+            tw.attr("shape_seed", shape_seed);
+        }
+        if (grf) {
+            // plot_void_crossbox.grf_shapes: nu = -delta_min / sigma_0(z) of the BBKS-valid minima, gamma of the
+            // linear spectrum smoothed with the catalogue's sigma; NaN without a redshift
+            const double sig_mpc = cat.settings.sigma_cells * cell, zg = vm.count("grf-redshift") ? grf_z : z;
+            const double gamma = theory::bbks_gamma(sig_mpc, cosmo)[0];
+            std::vector<double> nan3{NAN, NAN, NAN}, ge = nan3, gp = nan3, pdf_x, pdf_e;
+            if (std::isfinite(zg)) {
+                const double s0 = theory::spectral_moments(sig_mpc, zg, cosmo)[0];
+                std::vector<double> nu = pick(delta, valid);
+                for (double& v : nu) v = -v / s0;
+                const theory::ShapePercentiles q = theory::minima_shape_percentiles({16, 50, 84}, &nu, gamma);
+                ge = q.e, gp = q.p;
+                const theory::ShapePdf pdf = theory::minima_shape_pdf(&nu, gamma);
+                pdf_x = pdf.e, pdf_e = pdf.pdf_e;
+            }
+            tw.f64("grf_heights_e_pct", ge);              // (over all minima: grf_e_pct, grf_p_pct, below)
+            tw.f64("grf_heights_p_pct", gp);
+            tw.f64("grf_pdf_e_x", pdf_x);
+            tw.f64("grf_pdf_e", pdf_e);
+            tw.attr("grf_gamma", gamma);
+            tw.attr("grf_redshift", zg);
+            tw.attr("grf_sigma_mpc", sig_mpc);
+        }
         // n(>R_v) and dn/dlnR_v of the distinct voids (the abundance figure) and of the size function's radius
         const std::vector<double> radii = theory::geomspace(0.3 * sig, 30.0 * sig, 40);
         const std::vector<double> edges = theory::geomspace(0.3 * sig, 30.0 * sig, 16);
@@ -780,6 +806,27 @@ int run_population(int argc, char** argv) {
                 tw.f64("fixed_r_rc_offset_cells", off);
                 tw.f64("fixed_r_rc_offset_sigma", offs);
                 tw.f64("fixed_r_rc_r0_mpc", r0s);
+                // the log line's summary of the re-centring: median offset (np.median: NaN if any is), median R/R0
+                // over the finite ratios, the share whose radius grew, how many had no R0
+                auto median_all = [](std::vector<double> v) {
+                    for (double x : v)
+                        if (std::isnan(x)) return double(NAN);
+                    return v.empty() ? double(NAN) : np_median(v);
+                };
+                const double off_med = median_all(off);
+                std::vector<double> ratio;
+                int64_t grown = 0, no_r0 = 0;
+                for (size_t i = 0; i < rs.size(); i++) {
+                    const double q = rs[i] / r0s[i];
+                    if (!std::isnan(q)) ratio.push_back(q);
+                    grown += std::isfinite(r0s[i]) && rs[i] > r0s[i] * (1 + 1e-9);
+                    no_r0 += !std::isfinite(r0s[i]);
+                }
+                tw.attr("fixed_r_rc_offset_median_cells", off_med);
+                tw.attr("fixed_r_rc_offset_median_sigma", off_med * cell / sig);
+                tw.attr("fixed_r_rc_r_over_r0_median", ratio.empty() ? double(NAN) : np_median(ratio));
+                tw.attr("fixed_r_rc_grown_fraction", rs.empty() ? double(NAN) : double(grown) / double(rs.size()));
+                tw.attr("fixed_r_rc_no_r0", no_r0);
             }
         }
         tw.close();

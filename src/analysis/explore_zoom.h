@@ -76,6 +76,7 @@ struct ExactPlan {
     std::vector<std::string> env;            // NAME=value: this program's environment, the device pinned
     std::array<std::array<double, 2>, 3> window{};   // a phase-space run's deposit window (Mpc, per axis)
     bool periodic = true;
+    int real_bytes = 4;                      // the binary's float size: the cached tessellations it can load
 };
 struct PlanOptions {
     std::string repo;                        // where the DTFE binaries are

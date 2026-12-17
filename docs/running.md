@@ -26,10 +26,14 @@ values at the cell centre. Both programs compute the cell averages in one of two
 
 ## Device
 
-On a `METAL=1` build each program puts its grid work on the GPU where that work has a GPU path (standard DTFE's Fast
-average and point evaluation stay on the CPU); `--gpu` asks for the GPU, `LAMINA_GPU=0` keeps the CPU. In an Exact
-PS-DTFE run split into partitions, `--gpu-share` sends a share of the partitions to the free CPU cores at the same
-time (`auto`, the default, does so only in `performance`). The run log names the device and why.
+On a `METAL=1` build standard DTFE puts its Exact average on the GPU, and PS-DTFE its Fast (sampled) deposit;
+standard DTFE's Fast average and point evaluation stay on the CPU. PS-DTFE's Exact deposit stays on the CPU unless
+asked: its geometry is in double there, while the GPU's float32 clipping can put a few percent of a thin caustic
+tetrahedron's share in the neighbouring cell (measured on TNG100-3, 17 Dec 2026). `--gpu` or `LAMINA_GPU=1` asks for
+the GPU, `LAMINA_GPU=0` keeps the CPU. In an Exact PS-DTFE run split into partitions, `--gpu-share` sends a share of
+the partitions to the GPU and the rest to the free CPU cores at the same time; given without `--gpu` (other than `0`)
+it asks for the GPU too, which is what the launcher's Speed does (`auto`, the default with `--gpu`, splits only in
+`performance`). The run log names the device and why.
 
 ## Run mode
 
@@ -59,6 +63,11 @@ options you give always win, and `--partition 1 1 1` keeps one tessellation. The
 outright). `--auto-tune-report` prints the plan and exits. The `SUMMARY` at the end of a run compares the predicted
 peak with the measured one.
 
+**The files a run writes.** `--list-outputs` prints them without reading the input: one
+`OUTPUT-PLAN <bytes> <suffix> <values per cell> <cells> sure|maybe` line a file, then the total. `maybe` marks a file
+the run may leave out (the caustic strata) or whose size is an upper bound (a text format, a `--grid-window` whose box
+the input gives, the per-stream point records). The drivers check the free space with it.
+
 **Freed memory on macOS.** Both programs start with the allocator's cache of freed blocks off (`MallocLargeCache=0`),
 hand each partition's tessellation memory back after the partition and release the GPU's buffers at once, so their
 peak is the memory they use.
@@ -76,6 +85,13 @@ flat mesh beside its cached tessellation (`<cache file>.flat`: the tetrahedra it
 as plain arrays, about half the cache's size), written the first time and mapped from then on: no partition is
 reloaded between requests, and the answers are bit-identical. Explore's server and `./lamina stack --method point` use
 it (`LAMINA_FLAT_MESH=0`, `--no-flat-mesh` turn it off).
+
+**Positions in double.** PS-DTFE keeps the particles' Eulerian positions in double in the single-precision build
+too (since 17 Dec 2026). A float position is off by a few parsec in a 75 Mpc box, and the exact average of a cell
+in a caustic depends on the geometry of collapsed tetrahedra at that scale: float positions moved such cells by up to
+40% against the double build (needle-like streaks a few cells long). The two builds now agree to float rounding.
+A single-precision build's tessellation caches from before (descriptor `format=3`) held float positions and are
+built again on first use (the old files can be deleted); a double build's are read as they are.
 
 **Checkpoints and resume.** A partitioned run saves its merged grids and the finished partitions in
 `<output root>.runlog.checkpoint`. After a crash, `--resume` computes only the missing partitions, and refuses,

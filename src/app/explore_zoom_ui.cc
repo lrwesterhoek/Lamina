@@ -19,7 +19,7 @@
 #include <filesystem>
 #include <regex>
 #include <stdexcept>
-#include <sys/stat.h>
+#include "../posix_compat.h"
 
 #include "../analysis/explore_data.h"
 #include "../analysis/explore_server.h"
@@ -106,7 +106,7 @@ std::string zoom_memo_key(const ex::OutputSet& o, const ex::ZoomRegion& z, bool 
 #else
         const long long ns = (long long)st.st_mtim.tv_sec * 1000000000LL + st.st_mtim.tv_nsec;
 #endif
-        stamp.push_back(fs::path(p).filename().string() + ":" + std::to_string(ns) + ":" +
+        stamp.push_back(fs::path(p).filename().generic_string() + ":" + std::to_string(ns) + ":" +
                         std::to_string((long long)st.st_size));
     }
     std::sort(stamp.begin(), stamp.end());
@@ -285,7 +285,7 @@ void ZoomPanel::memo_put(const std::string& key, std::shared_ptr<ZoomShot> shot)
 }
 
 void ZoomPanel::dragged(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegion& z_in,
-                        std::optional<ZoomColours> colours) {
+                        std::optional<ZoomColours> colours, int least_res) {
     if (!o) return;
     if (kind() == "view") return;                // (Magnify is the canvas's)
     if (running_) {
@@ -294,7 +294,7 @@ void ZoomPanel::dragged(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRe
         return;
     }
     ex::ZoomRegion z = z_in;
-    z.res = res();
+    z.res = std::max(res(), std::min(least_res, res_->maximum()));
     const int depth = shown_ ? shown_->depth + 1 : 1;
     if (kind() == "point") {
         point(o, z, depth, colours);
@@ -372,7 +372,7 @@ void ZoomPanel::dragged(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRe
     begin_progress();
     const auto cells = ex::zoom_cells(z);
     set_state(pf("exact zoom: running %s for the region (%lld × %lld cells%s)…",
-                 fs::path(plan.cmd[0]).filename().string().c_str(), (long long)cells[0], (long long)cells[1],
+                 fs::path(plan.cmd[0]).filename().generic_string().c_str(), (long long)cells[0], (long long)cells[1],
                  est ? (", about " + ex::fmt_duration(est->seconds)).c_str() : ""));
     if (changed) changed();
     auto run = run_;
@@ -443,6 +443,7 @@ void ZoomPanel::point(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegi
         return;
     }
     auto go = [this, plan, shot, key] {
+        load_waiting_ = false;
         if (running_) return;
         point_running_ = true;
         begin_progress();
@@ -471,6 +472,7 @@ void ZoomPanel::point(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegi
         return;
     }
     if (server_->load_then(o, go)) {
+        load_waiting_ = true;
         set_state("zoom: loading the tessellation first…");
         if (changed) changed();
         return;
@@ -578,6 +580,13 @@ void ZoomPanel::show_shot(std::shared_ptr<ZoomShot> shot) {
               (shown_->thinned.empty() ? std::string() : " · " + shown_->thinned));
     out_->setEnabled(true);
     back_->setEnabled(true);
+    if (changed) changed();
+}
+
+void ZoomPanel::load_ended(const std::string& why) {
+    if (!load_waiting_) return;
+    load_waiting_ = false;
+    set_state("zoom: no point values: " + why);
     if (changed) changed();
 }
 

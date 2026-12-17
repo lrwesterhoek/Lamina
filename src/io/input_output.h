@@ -91,7 +91,7 @@ template <typename T>
 struct Read_data
 {
     size_t _noParticles; // number of particles
-    PairPtrBool<T>  _position;   // position data
+    PairPtrBool<PosReal> _position;   // position data (PosReal: double in PS-DTFE, define.h)
     PairPtrBool<T>  _velocity;   // velocity data
     PairPtrBool<T>  _weight;     // weight data
     PairPtrBool<T>  _scalar;     // scalar data
@@ -121,9 +121,9 @@ struct Read_data
 
     // no-arg overloads return the pointer (memory must already be allocated); the sized overloads
     // allocate the memory and return the pointer
-    T * position()
+    PosReal * position()
     { return _position.returnPointer("position"); }
-    T * position( size_t const noParticles)
+    PosReal * position( size_t const noParticles)
     { return _position.assignMemory( noParticles, &_noParticles, NO_DIM, "position" ); }
 
     T * velocity()

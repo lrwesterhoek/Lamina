@@ -271,7 +271,7 @@ int run_void_halos(int argc, char** argv) {
         }
         const fs::path snapdir = fs::path(in.root).parent_path();
         std::string snap_s = in.snap;
-        if (snap_s.empty() && snapdir.filename().string().rfind("snapdir_", 0) == 0) snap_s = snapdir.filename().string().substr(8);
+        if (snap_s.empty() && snapdir.filename().generic_string().rfind("snapdir_", 0) == 0) snap_s = snapdir.filename().generic_string().substr(8);
         const int64_t snap = snap_number(snap_s);
         if (snap < 0) {
             say("lamina void-halos: " + in.root + ": no snapshot number (a snapdir_NNN folder of a simulation)");
@@ -484,7 +484,7 @@ int run_void_halos(int argc, char** argv) {
         // the matter in the same shells, and the voids' union within --hmf-x R, from the density grid
         const int kp = blocks_that_fit(in, o, 5.0);
         if (!kp) {
-            say("lamina void-halos: " + in.root + ": the density grid does not fit in the memory free now; give --memory-gb");
+            say("lamina void-halos: " + in.root + ": the density grid does not fit in 60% of the RAM; give --memory-gb");
             return 1;
         }
         int64_t ng = 0, union_cells = 0;
@@ -625,7 +625,7 @@ int run_void_halos(int argc, char** argv) {
         tw.attr("method", in.method);
         tw.attr("prefix", in.prefix);
         tw.attr("snap", snap);
-        tw.attr("sim", in.sim.empty() ? sim_root.filename().string() : in.sim);
+        tw.attr("sim", in.sim.empty() ? sim_root.filename().generic_string() : in.sim);
         tw.attr("halo_source", hs.source);
         tw.attr("halo_origin", hs.origin);
         tw.attr("halos", hs.kind);
@@ -691,6 +691,31 @@ int run_void_halos(int argc, char** argv) {
         tw.i64("max_mass_id", max_mass_id);
         tw.f64("massive_msun", massive);
         tw.f64("nearest_massive_x", nearest_massive, {hsize_t(nv), hsize_t(nthr)});
+        // the figures' legend shares: spheres with no halo (voids, random spheres) per census radius and mass bin, and
+        // voids whose nearest halo above each --massive mass lies within 2 R (NaN without voids)
+        {
+            const double nan = std::nan("");
+            std::vector<double> empty(ncx * NM, nan), rempty(ncx * NM, nan), within2(nthr, nan);
+            for (size_t c = 0; c < ncx && nv > 0; c++)
+                for (size_t m = 0; m < NM; m++) {
+                    size_t e = 0;
+                    for (size_t v = 0; v < nv; v++) e += census_counts[(v * ncx + c) * NM + m] == 0;
+                    empty[c * NM + m] = double(e) / double(nv);
+                    if (randoms > 0) {
+                        size_t r = 0;
+                        for (size_t q = 0; q < nv * size_t(randoms); q++) r += random_counts[(q * ncx + c) * NM + m] == 0;
+                        rempty[c * NM + m] = double(r) / double(nv * size_t(randoms));
+                    }
+                }
+            for (size_t k = 0; k < nthr && nv > 0; k++) {
+                size_t w = 0;
+                for (size_t v = 0; v < nv; v++) w += nearest_massive[v * nthr + k] <= 2.0;
+                within2[k] = double(w) / double(nv);
+            }
+            tw.f64("census_empty_fraction", empty, {hsize_t(ncx), hsize_t(NM)});
+            if (randoms > 0) tw.f64("random_empty_fraction", rempty, {hsize_t(ncx), hsize_t(NM)});
+            tw.f64("nearest_massive_within2", within2);
+        }
         // the stacks: (size bins + all, mass bins + all, shells, [value, lo, hi])
         tw.f64("stack_halo", st_halo, {hsize_t(nrow), hsize_t(NM), hsize_t(nx), 3});
         tw.f64("stack_matter", st_matter, {hsize_t(nrow), hsize_t(nx), 3});

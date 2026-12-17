@@ -1,7 +1,7 @@
 // The launcher's Plots job (see jobs.h): runspec_plot.py's PlotSpec, one step per figure-script call, built from the
 // figure sets in src/analysis/figure_sets.json (runspec.FIGURE_SETS while the Python launcher lives; the Plots job
 // test holds the two equal).
-#include <dirent.h>
+#include "../posix_compat.h"
 
 #include <algorithm>
 #include <fstream>
@@ -383,7 +383,7 @@ std::vector<Step> PlotSpec::steps() const {
         const std::string script = script_file(fs);
         const std::vector<std::string> base = {py, script};
         const std::string name = is_lamina(fs) ? fs.script : name_of(fs.script);
-        if (key == "fields" || key == "web") {
+        if (key == "fields") {
             std::vector<std::string> extra;
             if (key == "fields" && truthy(opt(key, "pointeval_only"))) extra.push_back("--pointeval-only");
             if (truthy(opt(key, "raw"))) extra.push_back("--raw");
@@ -432,13 +432,12 @@ std::vector<Step> PlotSpec::steps() const {
             if (truthy(opt(key, "panel_selected")) && !snaps.empty()) a = cat(cat(a, {"--panel-snaps"}), snap_words);
             out.push_back(Step{name, cat(cat(a, void_args(key)), script_args(key)), env, "", ""});
             if (truthy(opt(key, "size_fixed_r"))) out.push_back(fixed_r_step(base, env));
-        } else if (key == "voidprof" || key == "webstreams" || key == "pk" || key == "skeleton") {
+        } else if (key == "voidprof" || key == "pk" || key == "skeleton") {
             const bool every = key == "skeleton" && truthy(opt(key, "all_caustic"));
             auto a = cat(base, {"--sim", sim});
             if (!every) a = cat(cat(a, {"--snaps"}), snap_words);
             a = cat(a, common_args());
             if (key == "voidprof" && !is_str(opt(key, "sample"), "resolved")) a.insert(a.end(), {"--sample", str(opt(key, "sample"))});
-            if (key == "webstreams" && !is_str(opt(key, "web"), "both")) a.insert(a.end(), {"--web", str(opt(key, "web"))});
             if (key == "pk") {
                 if (as_int(opt(key, "nbins")) != 40) a.insert(a.end(), {"--n-bins", std::to_string(as_int(opt(key, "nbins")))});
                 if (!truthy(opt(key, "ref"))) a.insert(a.end(), {"--ref-snap", "-1"});
@@ -487,10 +486,7 @@ std::vector<Step> PlotSpec::steps() const {
             if (as_float(opt(key, "min_ratio")) != 0.1) a.insert(a.end(), {"--min-ratio", g_text(as_float(opt(key, "min_ratio")))});
             if (as_int(opt(key, "max_particles")) != 2000000)
                 a.insert(a.end(), {"--max-particles", std::to_string(as_int(opt(key, "max_particles")))});
-            if (truthy(opt(key, "environment"))) {
-                if (truthy(opt(key, "raw"))) a.push_back("--raw");
-                if (!is_str(opt(key, "ps_gradient"), "mean-field")) a.insert(a.end(), {"--ps-gradient", str(opt(key, "ps_gradient"))});
-            }
+            if (truthy(opt(key, "environment")) && truthy(opt(key, "raw"))) a.push_back("--raw");
             out.push_back(Step{name, a, env, "", ""});
         } else if (key == "voidhalos") {
             auto a = cat(cat(cat(base, {"--sim", sim, "--snaps"}), snap_words), common_args());
@@ -556,7 +552,7 @@ Problems PlotSpec::problems() const {
     }
     if (!absent.empty()) out.emplace_back("error", "not in this checkout: " + joined(absent, ", "));
     bool grid_sets = false;
-    for (const char* k : {"fields", "web", "series", "voidcat"})
+    for (const char* k : {"fields", "series", "voidcat"})
         if (has(k) && !(std::string(k) == "fields" && truthy(opt(k, "pointeval_only")))) grid_sets = true;
     if (grid_sets) {
         std::vector<int64_t> missing;

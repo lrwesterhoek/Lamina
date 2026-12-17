@@ -60,8 +60,10 @@ int planner_threads = 1;   // what fftw_threads last set
 
 }  // namespace
 
+static bool g_threads_done = false;   // fftw_threads ran (the planners' thread count set)
+
 void fftw_threads(int n) {
-    static bool done = false;
+    bool& done = g_threads_done;
     if (!done) {
         fftwf_init_threads();
         fftw_init_threads();
@@ -70,6 +72,12 @@ void fftw_threads(int n) {
     planner_threads = n > 0 ? n : 1;
     fftwf_plan_with_nthreads(planner_threads);
     fftw_plan_with_nthreads(planner_threads);
+}
+
+void plan_one_threaded(const std::function<void()>& make) {
+    if (g_threads_done) fftw_plan_with_nthreads(1);
+    make();
+    if (g_threads_done) fftw_plan_with_nthreads(planner_threads);
 }
 
 template <class R>

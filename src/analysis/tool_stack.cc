@@ -22,7 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <fcntl.h>
+#include "../posix_compat.h"
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -31,8 +31,6 @@
 #include <regex>
 #include <set>
 #include <sstream>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include "cli.h"
 #include "fieldset.h"
@@ -55,7 +53,7 @@ namespace lamina {
 namespace {
 
 const char* const kIcsName = "combined_ics.hdf5";
-constexpr double kPsPadding = 50.0;            // scripts/config.sh PADDING for PS-DTFE: the production runs' value
+constexpr double kPsPadding = 50.0;            // lamina run ps's PADDING default: the production runs' value
 constexpr int kRefused = 3;                     // exit status: the folder holds another stack
 // --estimate: memory of a request per point (server records + finalize outputs + both sides' request and reply arrays)
 constexpr int64_t kRecBytes[2] = {46, 118};     // one stream's packed record, without / with the velocity gradient
@@ -242,6 +240,10 @@ std::string path_name(const std::string& p0) {
 
 bool is_file(const std::string& p) {
     struct stat st {};
+#ifdef _WIN32
+    // (a program named as on Unix, 'PS-DTFE', is its .exe there)
+    if (!(stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) && stat((p + ".exe").c_str(), &st) == 0) return S_ISREG(st.st_mode);
+#endif
     return stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
 bool is_dir(const std::string& p) {
@@ -255,7 +257,7 @@ bool exists(const std::string& p) {
 
 std::string repo_root() {
     const std::string self = self_exe_path();
-    return self.empty() ? "." : fs::path(self).parent_path().string();
+    return self.empty() ? "." : fs::path(self).parent_path().generic_string();
 }
 
 // sys.exit("message"): the message on stderr, status 1
@@ -590,7 +592,7 @@ std::string find_ps_binary() {
     if (const char* d = ::Env::value("LAMINA_BIN_DIR"); d && *d) cands.push_back(path_join(d, "PS-DTFE"));
     cands.push_back(path_join(repo_root(), "PS-DTFE"));
     for (const auto& c : cands)
-        if (is_file(c) && access(c.c_str(), X_OK) == 0) return c;
+        if (is_file(c) && access(c.c_str(), X_OK) == 0) return c;   // (Windows: X_OK asks only that it exists)
     const std::string w = which("PS-DTFE");
     if (!w.empty()) return w;
     std::string looked;
@@ -991,6 +993,14 @@ std::vector<char> read_window(const std::string& root, const std::string& name, 
     return out;
 }
 
+// the float size of a PS-DTFE build by its name (jobs binary_name: 'PS-DTFE-double' is the DOUBLE=1 one; '' = the
+// repository's single-precision one): the cached tessellations its runs can load (tess_cache.h cached_split)
+int binary_real_bytes(const std::string& binary) {
+    std::string n = binary.substr(binary.find_last_of("/\\") == std::string::npos ? 0 : binary.find_last_of("/\\") + 1);
+    if (ends_with(n, ".exe")) n.resize(n.size() - 4);
+    return ends_with(n, "-double") ? 8 : 4;
+}
+
 int run_exact(const Args& a, const std::string& combined, const std::string& ics, const Header& head, const Geometry& geo,
               const std::vector<std::string>& fields, const std::string& out, const std::string& cache,
               const std::vector<int64_t>& todo, Log& log, const std::array<int64_t, 3>& vgrid,
@@ -1002,7 +1012,7 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
     }
     const std::optional<std::array<int, 3>> split =
         a.partition ? std::optional<std::array<int, 3>>(std::array<int, 3>{a.partition, a.partition, a.partition})
-                    : cached_split(cache, combined, ics);
+                    : cached_split(cache, combined, ics, binary_real_bytes(binary));
     const auto ax = plane_axes(geo.axis);
     const double d[3] = {head.box / double(vgrid[0]), head.box / double(vgrid[1]), head.box / double(vgrid[2])};
     const std::string scratch = path_join(out, ".exact_run");
@@ -1069,6 +1079,9 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
                     }
                 }
             }
+            // Speed with no share of its own (a 'plan' split's first run, '--gpu-share auto'): 'auto' named, since the
+            // program keeps an exact deposit on the CPU unless a '--gpu-share' (or '--gpu') asks for the GPU
+            if (gpu_share.empty() && a.favor != "accuracy") gpu_share = "auto";
             // the window, its edges inside the cells (the program snaps them outward to the cell edges)
             std::array<std::array<double, 2>, 3> window{};
             std::array<int64_t, 3> count{};
@@ -1488,7 +1501,7 @@ int stack_main(Args& a) {
                   << gb_text(physical_memory_bytes()) << "); each run also writes about "
                   << gb_text(double(k_run * pts_slice * 4 * per_cell)) << " of grids into the stack folder before they are copied in\n";
         const auto split = a.partition ? std::optional<std::array<int, 3>>(std::array<int, 3>{a.partition, a.partition, a.partition})
-                                       : cached_split(cache, combined, ics);
+                                       : cached_split(cache, combined, ics, binary_real_bytes(a.binary));
         std::cout << "Cache:  " << cache << ": "
                   << (split && !a.partition ? "partitions " + std::to_string((*split)[0]) + " x " + std::to_string((*split)[1]) +
                                                   " x " + std::to_string((*split)[2]) + " found"

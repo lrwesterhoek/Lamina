@@ -1,7 +1,7 @@
 // The data side of the Explore tab (tests/reference/gui/grids.py), no Qt. See explore_data.h.
 #include "explore_data.h"
 
-#include <sys/stat.h>
+#include "../posix_compat.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,6 +13,7 @@
 #include <set>
 #include <sstream>
 
+#include "../field_table.h"
 #include "fieldset.h"
 #include "h5util.h"
 #include "runlog.h"
@@ -24,34 +25,36 @@ namespace fs = std::filesystem;
 
 namespace {
 
-// generated from tests/reference/gui/grids.py (FIELD_LABELS, FIELD_HELP, FIELD_UNITS)
-const std::vector<std::pair<std::string, std::string>> kLabels = {
-    {"density", "density ρ/ρ̄"},
-    {"streams", "stream count"},
-    {"hidden_streams", "hidden streams"},
-    {"velocity", "velocity"},
-    {"divergence", "velocity divergence"},
-    {"vorticity", "vorticity"},
-    {"shear", "shear"},
-    {"gradient", "velocity gradient"},
-    {"divergence_streams", "velocity divergence (stream average ⟨∇v⟩)"},
-    {"vorticity_streams", "vorticity (stream average ⟨∇v⟩)"},
-    {"shear_streams", "shear (stream average ⟨∇v⟩)"},
-    {"gradient_streams", "velocity gradient (stream average ⟨∇v⟩)"},
-    {"mass_flux_divergence", "mass flux divergence"},
-    {"dispersion", "velocity dispersion"},
-    {"dispersion_tensor", "dispersion tensor"},
-    {"caustic", "caustic (fold) cells"},
-    {"caustic_class", "caustic class"},
-    {"tet_touch", "tetrahedra touching"},
-    {"tweb", "T-web class"},
-    {"tweb_eigenvalues", "T-web eigenvalues"},
-    {"vweb", "V-web class"},
-    {"vweb_eigenvalues", "V-web eigenvalues"},
-    {"scalar", "per-particle scalar"},
-    {"scalar_gradient", "scalar gradient"},
-    {"velocity_std", "velocity spread in the cell"},
-};
+// Every grid's name, label, unit, components and colour hints come from the field table (src/field_table.h), which
+// lamina, the binaries and Python read too. The run, auxiliary and extra rows hold the names Explore shows; a mean
+// row (the mean-field grids) shares its run field's name and is shown through the gradient family.
+const fieldtable::Row* table_row(const std::string& name) {
+    for (const auto& r : fieldtable::kRows)
+        if (r.group != fieldtable::kMean && name == r.name) return &r;
+    return nullptr;
+}
+// the field menu's order (tests/reference/gui/grids.py FIELD_LABELS), each label the table's
+constexpr const char* kMenu[] = {
+    "density", "streams", "hidden_streams", "velocity", "divergence", "vorticity", "shear", "gradient",
+    "divergence_streams", "vorticity_streams", "shear_streams", "gradient_streams", "mass_flux_divergence",
+    "velocity_rho", "divergence_rho", "vorticity_rho", "shear_rho",
+    "dispersion", "dispersion_tensor", "caustic", "caustic_class", "tet_touch", "scalar", "scalar_gradient",
+    "velocity_std", "qcriterion", "helicity", "velocity_curl_free", "velocity_rotational", "velocity_linear",
+    "momentum", "potential", "acceleration", "tidal", "density_gradient"};
+constexpr bool menu_in_table() {
+    for (const char* nm : kMenu)
+        if (!fieldtable::find(nm, fieldtable::kGrid) && !fieldtable::find(nm, fieldtable::kAux) &&
+            !fieldtable::find(nm, fieldtable::kExtra))
+            return false;
+    return true;
+}
+static_assert(menu_in_table(), "Explore's field menu names a field src/field_table.h does not hold");
+const std::vector<std::pair<std::string, std::string>> kLabels = [] {
+    std::vector<std::pair<std::string, std::string>> v;
+    for (const char* nm : kMenu) v.emplace_back(nm, table_row(nm)->label);
+    return v;
+}();
+// the help texts (tests/reference/gui/grids.py FIELD_HELP)
 const std::map<std::string, std::string> kHelp = {
     {"streams", "How many streams overlap the cell: 1 = single-stream, 3, 5, … in folds."},
     {"hidden_streams", "1 = the cell holds multi-stream volume its stream count misses (a fold thinner than the sampling).\n2 = a tetrahedron too small to be sampled left its mass here (usually of the same stream).\n3 = both."},
@@ -61,25 +64,30 @@ const std::map<std::string, std::string> kHelp = {
     {"vorticity_streams", "The stream average of each stream's own vorticity (from ⟨∇v⟩), written beside an Exact run's vorticity of the mean flow (from ∇⟨v⟩, exact face sums): the grid a Fast run stores as its vorticity. The two agree in single-stream cells."},
     {"shear_streams", "The stream average of each stream's own shear (from ⟨∇v⟩), written beside an Exact run's shear of the mean flow (from ∇⟨v⟩, exact face sums): the grid a Fast run stores as its shear. The two agree in single-stream cells."},
     {"gradient_streams", "The stream average of each stream's own velocity gradient (from ⟨∇v⟩), written beside an Exact run's velocity gradient of the mean flow (from ∇⟨v⟩, exact face sums): the grid a Fast run stores as its velocity gradient. The two agree in single-stream cells."},
+    {"velocity_rho", "The velocity with each stream weighted by its density, Σ ρ_s v_s / Σ ρ_s (the cell's momentum over its mass; Hahn, Angulo & Abel 2015), where 'velocity' weights the streams in the cell equally. The two agree in single-stream cells up to the density's variation inside the cell. Written by the pipeline when asked for (PS_DENSITY_WEIGHTED)."},
+    {"divergence_rho", "The divergence of the density-weighted velocity Σ ρ_s v_s / Σ ρ_s, from the momentum and density through the cell faces (exact face sums). Written by the pipeline when asked for (PS_DENSITY_WEIGHTED)."},
+    {"vorticity_rho", "The vorticity of the density-weighted velocity Σ ρ_s v_s / Σ ρ_s, from the momentum and density through the cell faces: unlike each stream's own vorticity it is not zero in multi-stream regions (Hahn, Angulo & Abel 2015). Written by the pipeline when asked for (PS_DENSITY_WEIGHTED)."},
+    {"shear_rho", "The shear of the density-weighted velocity Σ ρ_s v_s / Σ ρ_s, from the momentum and density through the cell faces. Written by the pipeline when asked for (PS_DENSITY_WEIGHTED)."},
     {"mass_flux_divergence", "∇·(Σ ρ_s v_s), the streams' momentum (ρ/ρ̄ times velocity) out of the cell per volume, from exact face sums: by continuity the rate the cell loses mass (an Exact run in 3D)."},
     {"scalar_gradient", "The gradient of the run's per-particle scalar (its norm or one component); for the potential this is minus the gravitational acceleration, per Mpc."},
     {"velocity_std", "Standard DTFE: the standard deviation of the velocities sampled in the cell (the spread its cell average is taken over), in km/s."},
+    {"qcriterion", "(|Ω|² − |S|²)/2 of the mean-field velocity gradient (Ω its antisymmetric, S its symmetric part): positive where rotation beats strain. Written by the pipeline when asked for (MEAN_FIELD_EXTRA)."},
+    {"helicity", "v·(∇×v), the velocity times its curl (the mean field): its sign is the flow's handedness. Written by the pipeline when asked for (MEAN_FIELD_EXTRA)."},
+    {"velocity_curl_free", "The velocity's curl-free (potential) part k(k·v)/k² of the Helmholtz split; with the rotational part it adds up to the velocity. Written by the pipeline when asked for (MEAN_FIELD_EXTRA)."},
+    {"velocity_rotational", "The velocity's rotational part, the velocity minus its curl-free part (the box mean stays here). Written by the pipeline when asked for (MEAN_FIELD_EXTRA)."},
+    {"velocity_linear", "The linear-theory velocity −aHf∇∇⁻²δ of the density contrast, in km/s: set beside the velocity, the difference is the non-linear flow. Written by the pipeline when asked for (MEAN_FIELD_EXTRA)."},
+    {"momentum", "ρ/ρ̄ times the velocity, cell by cell. Written by the pipeline when asked for (MEAN_FIELD_EXTRA)."},
+    {"potential", "The peculiar gravitational potential φ of the density contrast, ∇²φ = 3/2 Ω_m H₀² δ / a (the snapshot's cosmology), in (km/s)². Written by the pipeline when asked for (MEAN_FIELD_EXTRA)."},
+    {"acceleration", "The peculiar acceleration −∇φ, in (km/s)²/Mpc. Written by the pipeline when asked for (MEAN_FIELD_EXTRA)."},
+    {"tidal", "The tidal tensor ∂ᵢ∂ⱼ∇⁻²δ (dimensionless; its trace is δ). Written by the pipeline when asked for (MEAN_FIELD_EXTRA)."},
+    {"density_gradient", "The gradient of the density contrast δ, per Mpc. Written by the pipeline when asked for (MEAN_FIELD_EXTRA)."},
 };
-const std::map<std::string, std::string> kUnits = {
-    {"velocity", "km/s"},
-    {"divergence", "km/s/Mpc"},
-    {"vorticity", "km/s/Mpc"},
-    {"shear", "km/s/Mpc"},
-    {"gradient", "km/s/Mpc"},
-    {"divergence_streams", "km/s/Mpc"},
-    {"vorticity_streams", "km/s/Mpc"},
-    {"shear_streams", "km/s/Mpc"},
-    {"gradient_streams", "km/s/Mpc"},
-    {"mass_flux_divergence", "km/s/Mpc"},
-    {"dispersion", "(km/s)²"},
-    {"dispersion_tensor", "(km/s)²"},
-    {"velocity_std", "km/s"},
-};
+const std::map<std::string, std::string> kUnits = [] {
+    std::map<std::string, std::string> m;
+    for (const auto& r : fieldtable::kRows)
+        if (r.group != fieldtable::kMean && *r.unit) m.emplace(r.name, r.unit);
+    return m;
+}();
 
 const std::map<std::string, std::string> kScalarUnits = {
     {"Potential", "(km/s)²"}, {"SubfindVelDisp", "km/s"}, {"SubfindHsml", "kpc"},
@@ -87,15 +95,20 @@ const std::map<std::string, std::string> kScalarUnits = {
 const std::map<std::string, std::string> kScalarNames = {{"Potential", "Gravitational potential"}};
 const std::set<std::string> kSignedScalars = {"Potential"};
 const std::set<std::string> kLogScalars = {"SubfindDensity", "SubfindDMDensity"};
-const std::map<std::string, int> kNcomp2d = {{"velocity", 2},         {"gradient", 4},         {"dispersion_tensor", 3},
-                                             {"shear", 2},            {"vorticity", 1},        {"tweb_eigenvalues", 2},
-                                             {"vweb_eigenvalues", 2}, {"scalar_gradient", 2}};
+const std::map<std::string, int> kNcomp2d = [] {     // the table's components in 2D
+    std::map<std::string, int> m;
+    for (const auto& r : fieldtable::kRows)
+        if (r.group != fieldtable::kMean) m.emplace(r.name, r.ncomp2d);
+    return m;
+}();
 const std::map<std::string, std::vector<std::string>> kComponents2d = {
     {"velocity", {"norm", "x", "y"}},
     {"gradient", {"trace (divergence)", "xx", "xy", "yx", "yy"}},
     {"dispersion_tensor", {"xx", "xy", "yy"}},
     {"shear", {"xx", "xy"}},
     {"shear_streams", {"xx", "xy"}},
+    {"shear_rho", {"xx", "xy"}},
+    {"velocity_rho", {"norm", "x", "y"}},
     {"scalar_gradient", {"norm", "x", "y"}},
     {"gradient_streams", {"trace (divergence)", "xx", "xy", "yx", "yy"}}};
 const std::map<int, std::vector<std::string>> kComponents = {
@@ -103,13 +116,17 @@ const std::map<int, std::vector<std::string>> kComponents = {
     {5, {"xx", "xy", "xz", "yy", "yz"}},
     {6, {"xx", "xy", "xz", "yy", "yz", "zz"}},
     {9, {"trace (divergence)", "xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"}}};
-const std::set<std::string> kGradient = {"gradient", "divergence", "shear", "vorticity", "vweb", "vweb_eigenvalues"};
-const std::set<std::string> kCurl = {"vorticity", "vorticity_streams"};
-const std::set<std::string> kLogDefault = {"density", "dispersion", "tet_touch"};
-const std::set<std::string> kDiverging = {"divergence", "vorticity", "gradient", "shear", "tweb_eigenvalues",
-                                          "vweb_eigenvalues", "divergence_streams", "vorticity_streams",
-                                          "gradient_streams", "shear_streams", "mass_flux_divergence"};
-const char* const kDerived[] = {"divergence", "shear"};
+const std::set<std::string> kGradient = {"gradient", "divergence", "shear", "vorticity"};
+const std::set<std::string> kCurl = {"vorticity", "vorticity_streams", "vorticity_rho"};
+std::set<std::string> table_names(bool fieldtable::Row::*hint) {
+    std::set<std::string> out;
+    for (const auto& r : fieldtable::kRows)
+        if (r.group != fieldtable::kMean && r.*hint) out.insert(r.name);
+    return out;
+}
+const std::set<std::string> kLogDefault = table_names(&fieldtable::Row::log);
+const std::set<std::string> kDiverging = table_names(&fieldtable::Row::diverging);
+const char* const kDerived[] = {"divergence", "shear", "vorticity", "gradient"};
 const std::map<std::string, std::string> kQualifier = {{"mean", "mean field ∇⟨v⟩"},
                                                        {"stream", "stream average ⟨∇v⟩"}};
 
@@ -125,8 +142,8 @@ int64_t file_size(const std::string& p) {
     struct stat st {};
     return ::stat(p.c_str(), &st) == 0 ? int64_t(st.st_size) : -1;
 }
-std::string name_of(const std::string& p) { return fs::path(p).filename().string(); }
-std::string parent_of(const std::string& p) { return fs::path(p).parent_path().string(); }
+std::string name_of(const std::string& p) { return fs::path(p).filename().generic_string(); }
+std::string parent_of(const std::string& p) { return fs::path(p).parent_path().generic_string(); }
 
 bool truthy(const json::value* v) {
     if (!v || v->is_null()) return false;
@@ -192,7 +209,7 @@ std::vector<std::string> glob(const std::string& base, const std::vector<std::st
         for (const auto& d : level) {
             std::error_code ec;
             for (fs::directory_iterator it(d, ec), end; !ec && it != end; it.increment(ec)) {
-                const std::string nm = it->path().filename().string();
+                const std::string nm = it->path().filename().generic_string();
                 if (!match(parts[k], nm)) continue;
                 std::error_code e2;
                 if (last || fs::is_directory(it->path(), e2)) next.push_back(it->path());
@@ -202,7 +219,7 @@ std::vector<std::string> glob(const std::string& base, const std::vector<std::st
     }
     std::sort(level.begin(), level.end(), path_less);
     std::vector<std::string> out;
-    for (const auto& p : level) out.push_back(p.string());
+    for (const auto& p : level) out.push_back(p.generic_string());   // ('/' on Windows too: the keys are compared)
     return out;
 }
 
@@ -388,9 +405,9 @@ const std::vector<Field>& fields() {
     static const std::vector<Field> t = [] {
         std::vector<Field> v;
         for (const auto& f : fields_table()) v.push_back({f.name, f.suffix, f.ncomp, f.ps_only});
-        v.push_back({"scalar", "scalar", 1, false});
-        v.push_back({"scalar_gradient", "scalarGrad", 3, false});
-        v.push_back({"velocity_std", "velStd", 1, false});
+        for (const auto& r : fieldtable::kRows)     // the run's grids outside FieldSet: scalar, its gradient, velStd
+            if (r.group == fieldtable::kAux) v.push_back({r.name, r.suffix, r.ncomp, r.ps_only});
+        for (const auto& f : extra_fields()) v.push_back({f.name, f.suffix, f.ncomp, false});   // lamina meanfield --extra
         return v;
     }();
     return t;
@@ -414,10 +431,7 @@ std::string field_unit(const std::string& name) {
     const auto it = kUnits.find(name);
     return it == kUnits.end() ? "" : it->second;
 }
-std::optional<double> scale_exp(const std::string& name) {
-    if (name == "velocity_std") return 0.5;
-    return velocity_scale_exp(name);
-}
+std::optional<double> scale_exp(const std::string& name) { return velocity_scale_exp(name); }
 int ncomp_of(const std::string& name, int dim) {
     if (dim == 2)
         if (auto it = kNcomp2d.find(name); it != kNcomp2d.end()) return it->second;
@@ -426,11 +440,6 @@ int ncomp_of(const std::string& name, int dim) {
 }
 std::vector<std::string> components(const std::string& name, int ncomp, int dim) {
     if (ncomp <= 1) return {"value"};
-    if (is_eigen_field(name)) {
-        std::vector<std::string> l = {"λ1", "λ2", "λ3"};
-        l.resize(size_t(std::min(ncomp, 3)));
-        return l;
-    }
     if (dim == 2)
         if (auto it = kComponents2d.find(name); it != kComponents2d.end()) return it->second;
     if (dim != 2)
@@ -441,15 +450,9 @@ std::vector<std::string> components(const std::string& name, int ncomp, int dim)
 }
 bool is_gradient_field(const std::string& name) { return kGradient.count(name) > 0; }
 bool is_curl_field(const std::string& name) { return kCurl.count(name) > 0; }
-bool is_vector_field(const std::string& name) { return name == "velocity" || is_curl_field(name); }
-bool is_web_field(const std::string& name) { return name == "tweb" || name == "vweb"; }
-bool is_eigen_field(const std::string& name) { return name == "tweb_eigenvalues" || name == "vweb_eigenvalues"; }
+bool is_vector_field(const std::string& name) { return name == "velocity" || name == "velocity_rho" || is_curl_field(name); }
 bool log_default_name(const std::string& name) { return kLogDefault.count(name) > 0; }
 bool diverging_name(const std::string& name) { return kDiverging.count(name) > 0; }
-std::vector<std::string> web_classes(int dim) {
-    if (dim == 2) return {"void", "filament", "node"};
-    return {"void", "wall", "filament", "node"};
-}
 std::string component_suffix(const std::string& component) {
     return component == "value" || component.empty() ? "" : ", " + component;
 }
@@ -478,6 +481,18 @@ OutputSet::OutputSet(const std::string& root_, std::optional<Box> box_, std::opt
                 break;
             }
         }
+    }
+    // the mean-field extras only while the stamp beside the velocity vouches for them (a later run's velocity or
+    // density leaves them stale)
+    if (std::any_of(found.begin(), found.end(), [](const FieldFile& f) { return extra_field(f.name) != nullptr; })) {
+        std::map<std::string, std::string> vouched;
+        for (const auto& f : found)
+            if (f.name == "velocity") vouched = mean_field_files(f.path, 0.0);
+        found.erase(std::remove_if(found.begin(), found.end(),
+                                   [&](const FieldFile& f) {
+                                       return extra_field(f.name) && (!vouched.count(f.name) || vouched.at(f.name) != f.path);
+                                   }),
+                    found.end());
     }
     std::optional<int> d = dim_ && (*dim_ == 2 || *dim_ == 3) ? dim_ : std::nullopt;
     if (!d) {
@@ -608,9 +623,14 @@ bool OutputSet::wraps() const {
     return !(periodic && !truthy(periodic)) && !truthy(side.if_contains("window"));
 }
 
+// The run took the face gradient: its '.a_velDivStreams' or '.a_massFluxDiv' (each written only then, unless the run
+// left it out: PS_STREAM_TWINS, PS_MASS_FLUX), else its run log's 'velocity gradient' line (fieldset run_face_gradient)
 bool OutputSet::face_gradient() const {
     if (parent) return parent->face_gradient();
-    return estimator_label() == "PS-DTFE" && has("divergence_streams");
+    if (!face_)
+        face_ = estimator_label() == "PS-DTFE" &&
+                (has("divergence_streams") || has("mass_flux_divergence") || run_face_gradient(root + ".runlog"));
+    return *face_;
 }
 
 std::string OutputSet::gradient_family(const std::string& name, const std::string& gradient) const {
@@ -626,6 +646,20 @@ bool OutputSet::from_velocity(const std::string& name, const std::string& gradie
         if (nm == name) return true;
     return gradient == "mean-field" && gradient_family(name, gradient) == "mean" && estimator_label() == "PS-DTFE" &&
            !face_gradient();
+}
+
+std::string OutputSet::mean_field_file(const std::string& name) const {
+    if (parent || dim != 3 || !box || !n) return "";
+    const FieldFile* vel = file("velocity");
+    if (!vel) return "";
+    const auto written = mean_field_files(vel->path, length()[0]);
+    const auto it = written.find(name);
+    if (it == written.end() || file_size(it->second) != n * n * n * ncomp_of(name, 3) * bytes) return "";
+    return it->second;
+}
+
+bool OutputSet::computes_mean_field(const std::string& name, const std::string& gradient) const {
+    return from_velocity(name, gradient) && mean_field_file(name).empty();
 }
 
 double OutputSet::velocity_factor(const std::string& name) const {
@@ -879,12 +913,12 @@ std::vector<std::string> output_roots_in(const std::string& folder) {
     std::error_code ec;
     for (const auto& e : std::filesystem::directory_iterator(runlog::expand_user(folder), ec)) {
         if (!e.is_regular_file(ec)) continue;
-        const std::string name = e.path().filename().string();
+        const std::string name = e.path().filename().generic_string();
         for (const auto& f : fields()) {
             bool hit = false;
             for (const std::string& sfx : {"." + std::string("a_") + f.suffix, "." + f.suffix})
                 if (name.size() > sfx.size() && name.compare(name.size() - sfx.size(), sfx.size(), sfx) == 0) {
-                    roots.insert(e.path().parent_path().string() + "/" + name.substr(0, name.size() - sfx.size()));
+                    roots.insert(e.path().parent_path().generic_string() + "/" + name.substr(0, name.size() - sfx.size()));
                     hit = true;
                     break;
                 }

@@ -123,8 +123,8 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
     size_t &nReleased = ctx.nReleased, &nDegenerateInverse = ctx.nDegenerateInverse;
     bool &metalDeposited = ctx.metalDeposited;
     std::vector<uint32_t> &deferredOrd = ctx.deferredOrd;
-    auto windowTouched = [&passCtx](Real const (&ep)[NO_DIM+1][NO_DIM]) { return psWindowTouched( passCtx, ep ); };
-    auto centroidCell = [&passCtx](Real const (&ep)[NO_DIM+1][NO_DIM], Real (&centroid)[NO_DIM], size_t &flat) -> bool
+    auto windowTouched = [&passCtx](PosReal const (&ep)[NO_DIM+1][NO_DIM]) { return psWindowTouched( passCtx, ep ); };
+    auto centroidCell = [&passCtx](PosReal const (&ep)[NO_DIM+1][NO_DIM], Real (&centroid)[NO_DIM], size_t &flat) -> bool
     { return psCentroidCell( passCtx, ep, centroid, flat ); };
     // --grid-window on the GPU: the vertex degrees computed lazily (see degreesLazy in interpolateGrid_phaseSpace), by the
     // extraction walk's threads (psLazyDegrees; 'star' is the calling thread's scratch)
@@ -198,10 +198,10 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
             // filter's determinant and inverse -- the same set as testing after the filter, at a fraction of
             // the cost (a partition holds far more tets than reach a small window)
             if ( !psFilterCell(cell, userOptions, boxCoordinates, true, &o.nDegInv, geo, false,
-                               [&](Real const (&ep)[NO_DIM+1][NO_DIM]) { return windowMode && !windowTouched(ep); }) ) return;
+                               [&](PosReal const (&ep)[NO_DIM+1][NO_DIM]) { return windowMode && !windowTouched(ep); }) ) return;
             ++o.nWindow;
             psMarkFlipped( passCtx, geo, flippedFlag, 0, LONG_MAX, shared );   // '.hidden_streams' bit 1: geometric, so the host does it for the GPU path
-            Real (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
+            PosReal (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
             double Lag[NO_DIM][NO_DIM];
             for (int v=0;v<NO_DIM;++v) for (int i=0;i<NO_DIM;++i) Lag[v][i]=double(cell->vertex(v+1)->point()[i])-double(cell->vertex(0)->point()[i]);
             // absDetLag always computed: the --ps-halo-release classification below stays
@@ -283,8 +283,9 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
             {
                 // the record (ps_deposit_params.h): canonical vertices -> vertex-0 cell + fraction and
                 // edges, plus the centroid-fallback cell exactly as the CPU fallback picks it. The vertices stay
-                // Real: the double build's exact test compares DOUBLE positions (psFillTetRecord says why)
-                Real cv[NO_DIM+1][NO_DIM];
+                // PosReal (define.h: double in PS-DTFE): the exact test compares DOUBLE positions, as the double build's
+                // always did (psFillTetRecord says why)
+                PosReal cv[NO_DIM+1][NO_DIM];
                 for (int v = 0; v <= NO_DIM; ++v)
                     for (int d = 0; d < NO_DIM; ++d)
                         cv[v][d] = psExactInside::canonicalCoord( exactFrame, cell->vertex(v)->info().eulerianPosition(d), d );

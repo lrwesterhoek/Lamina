@@ -24,7 +24,7 @@
    "title": "Field slice maps",
    "script": "plot/plot_PS_DTFE.py",
    "per": "snapshot",
-   "about": "Slices through every field grid of a snapshot: density, streams, velocity, dispersion and web eigenvalues, plus the point-evaluated maps when a hi-res slice exists.",
+   "about": "Slices through every field grid of a snapshot: density, streams, velocity and dispersion, plus the point-evaluated maps when a hi-res slice exists.",
    "output": "fields/<sim>/snapNNN",
    "common": true,
    "opts": [
@@ -38,27 +38,6 @@
      "limits": [],
      "row": ""
     },
-    {
-     "key": "raw",
-     "label": "Unaveraged fields",
-     "kind": "bool",
-     "default": false,
-     "choices": [],
-     "help": "The raw fields instead of the volume-averaged ones",
-     "limits": [],
-     "row": ""
-    }
-   ]
-  },
-  {
-   "key": "web",
-   "title": "Cosmic-web classification",
-   "script": "plot/plot_cosmic_web.py",
-   "per": "snapshot",
-   "about": "T-web and V-web classes and eigenvalue maps. Needs the T-web / V-web fields.",
-   "output": "cosmic_web",
-   "common": true,
-   "opts": [
     {
      "key": "raw",
      "label": "Unaveraged fields",
@@ -749,19 +728,6 @@
      "help": "The raw fields instead of the volume-averaged ones",
      "limits": [],
      "row": ""
-    },
-    {
-     "key": "ps_gradient",
-     "label": "PS velocity gradient",
-     "kind": "choice",
-     "default": "mean-field",
-     "choices": [
-      "mean-field",
-      "stored"
-     ],
-     "help": "PS grids only: mean-field, the derivatives of the mean velocity (as standard DTFE stores them); stored, the PS program's own gradient grids",
-     "limits": [],
-     "row": ""
     }
    ]
   },
@@ -1074,31 +1040,6 @@
      "help": "seed of the bootstrap and the random spheres",
      "limits": [],
      "row": "Statistics"
-    }
-   ]
-  },
-  {
-   "key": "webstreams",
-   "title": "Streams by web environment",
-   "script": "plot/plot_web_streams.py",
-   "per": "series",
-   "about": "Volume and mass fractions of every T-web and V-web class by stream multiplicity, per snapshot and across redshift.",
-   "output": "web_streams/<sim>",
-   "common": true,
-   "opts": [
-    {
-     "key": "web",
-     "label": "Web",
-     "kind": "choice",
-     "default": "both",
-     "choices": [
-      "both",
-      "tweb",
-      "vweb"
-     ],
-     "help": "",
-     "limits": [],
-     "row": ""
     }
    ]
   },

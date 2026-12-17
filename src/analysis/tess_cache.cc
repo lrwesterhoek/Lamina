@@ -8,11 +8,12 @@
 #include <filesystem>
 #include <fstream>
 #include <map>
+#include <set>
 #include <sstream>
 #include <utility>
 #include <vector>
 
-#include <unistd.h>
+#include "../posix_compat.h"
 
 #include "h5util.h"
 #include "util.h"
@@ -31,22 +32,52 @@ std::string expand_home(const std::string& p) {
 }
 }  // namespace
 
-std::optional<std::array<int, 3>> cached_split(const std::string& cache, const std::string& combined, const std::string& ics) {
+std::string cache_match_key(const std::string& desc) {
+    if (desc.find("\nlagPadding=") == std::string::npos) return desc;
+    const size_t p = desc.find("\npadding=");
+    if (p == std::string::npos) return desc;
+    const size_t e = desc.find('\n', p + 1);
+    return desc.substr(0, p) + (e == std::string::npos ? std::string() : desc.substr(e));
+}
+
+namespace {
+// the descriptor's 'real=' (the build's float size, on its 'dim=' line), 0 when it has none
+int descriptor_real(const std::string& desc) {
+    const size_t p = desc.find(" real=");
+    if (p == std::string::npos) return 0;
+    return std::atoi(desc.c_str() + p + 6);
+}
+// a descriptor the binaries build again instead of reading (cache_key_lines.h cacheMatchKey): a PS-DTFE format 3 from a
+// single-precision build (its Eulerian positions rounded to float); a double build's format 3 is a twin of format 4
+bool rebuilt_format(const std::string& desc) {
+    return desc.compare(0, 9, "format=3\n") == 0 && desc.find("\nbuild=PS") != std::string::npos &&
+           descriptor_real(desc) == 4;
+}
+// kept by a precision filter: any (want 0), or a descriptor of that float size or none
+bool real_kept(const std::string& desc, int want) {
+    const int r = descriptor_real(desc);
+    return want == 0 || r == 0 || r == want;
+}
+}  // namespace
+
+std::optional<std::array<int, 3>> cached_split(const std::string& cache, const std::string& combined, const std::string& ics,
+                                               int real_bytes) {
     std::error_code ec0;
     const std::string d = expand_home(cache);
     if (!fs::is_directory(d, ec0)) return std::nullopt;
     std::vector<std::string> names;
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(d, ec)) {
-        const std::string n = e.path().filename().string();
+        const std::string n = e.path().filename().generic_string();
         if (starts_with(n, "tess_") && ends_with(n, ".tess")) names.push_back(n);
     }
     std::sort(names.begin(), names.end());
     const std::string want_input = canonical_path(combined) + " " + cache_file_stamp(combined);
     const std::string want_lag = ics.empty() ? "" : canonical_path(ics) + " ";
     std::vector<std::pair<std::array<int, 3>, int>> sets;      // in order of first appearance
+    std::set<std::string> seen;                                  // the partitions counted (cache_match_key)
     for (const auto& n : names) {
-        std::ifstream in((fs::path(d) / n).string(), std::ios::binary);
+        std::ifstream in((fs::path(d) / n).generic_string(), std::ios::binary);
         char magic[8];
         if (!in.read(magic, 8) || std::memcmp(magic, "DTFETESS", 8) != 0) continue;
         uint32_t len = 0;
@@ -65,7 +96,8 @@ std::optional<std::array<int, 3>> cached_split(const std::string& cache, const s
             const std::string val = eq == std::string::npos ? "" : line.substr(eq + 1);
             if (!key.empty() && !fl.count(key)) fl[key] = val;
         }
-        if (fl["format"] != "3" || fl["input"] != want_input) continue;
+        if ((fl["format"] != "3" && fl["format"] != "4") || fl["input"] != want_input) continue;
+        if (rebuilt_format(desc)) continue;
         if (!want_lag.empty() && !starts_with(fl["lagrange"], want_lag)) continue;
         std::string per = fl.count("periodic") ? fl["periodic"] : "1";
         per.erase(0, per.find_first_not_of(" \t\n"));
@@ -94,6 +126,7 @@ std::optional<std::array<int, 3>> cached_split(const std::string& cache, const s
             }
         }
         if (bad || on != "1" || nums.size() != 3) continue;
+        if (!real_kept(desc, real_bytes) || !seen.insert(cache_match_key(desc)).second) continue;   // (a twin: once)
         const std::array<int, 3> t{nums[0], nums[1], nums[2]};
         auto it = std::find_if(sets.begin(), sets.end(), [&](const auto& s) { return s.first == t; });
         if (it == sets.end()) sets.push_back({t, 1});
@@ -124,13 +157,13 @@ std::optional<std::string> read_descriptor(std::ifstream& in, const char* magic)
     return desc;
 }
 
-// a flat mesh's: '<DTFEFLAT><uint32 format 1><uint32 n><n bytes>'
+// a flat mesh's: '<DTFEFLAT><uint32 format 1 or 2><uint32 n><n bytes>' (2: double Eulerian positions, 17 Dec)
 std::optional<std::string> read_flat_descriptor(std::ifstream& in) {
     char m[8];
     if (!in.read(m, 8) || std::memcmp(m, "DTFEFLAT", 8) != 0) return std::nullopt;
     uint32_t fmt = 0, len = 0;
     if (!in.read(reinterpret_cast<char*>(&fmt), 4) || !in.read(reinterpret_cast<char*>(&len), 4)) return std::nullopt;
-    if (fmt != 1 || !(len > 0 && len < (1u << 20))) return std::nullopt;
+    if ((fmt != 1 && fmt != 2) || !(len > 0 && len < (1u << 20))) return std::nullopt;
     std::string desc(len, '\0');
     if (!in.read(desc.data(), len)) return std::nullopt;
     return desc;
@@ -185,8 +218,8 @@ std::vector<std::string> sorted_names(const std::string& d, const std::string& s
     std::vector<std::string> names;
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(d, ec)) {
-        const std::string n = e.path().filename().string();
-        if (starts_with(n, "tess_") && ends_with(n, suffix)) names.push_back((fs::path(d) / n).string());
+        const std::string n = e.path().filename().generic_string();
+        if (starts_with(n, "tess_") && ends_with(n, suffix)) names.push_back((fs::path(d) / n).generic_string());
     }
     std::sort(names.begin(), names.end());
     return names;
@@ -240,8 +273,10 @@ std::optional<ServerCost> server_cost(const std::string& snapshot, bool phase_sp
 std::map<std::vector<int>, std::vector<CachedPartition>> cached_partition_sets(const std::string& cache,
                                                                               const std::string& snapshot,
                                                                               const std::string& lagrangian,
-                                                                              std::optional<bool> periodic) {
+                                                                              std::optional<bool> periodic,
+                                                                              int real_bytes) {
     std::map<std::vector<int>, std::vector<CachedPartition>> sets;
+    std::set<std::string> seen;                                  // the partitions listed (cache_match_key)
     if (cache.empty()) return sets;
     const std::string d = expand_home(cache);
     std::error_code ec;
@@ -255,7 +290,8 @@ std::map<std::vector<int>, std::vector<CachedPartition>> cached_partition_sets(c
         char marker[8];
         if (!in.read(marker, 8) || std::memcmp(marker, "DTFECHK1", 8) != 0) continue;
         const auto fl = descriptor_fields(*desc);
-        if (field(fl, "format") != "3" || field(fl, "input") != want_input) continue;
+        if ((field(fl, "format") != "3" && field(fl, "format") != "4") || field(fl, "input") != want_input) continue;
+        if (rebuilt_format(*desc)) continue;
         if (!want_lag.empty() && !starts_with(field(fl, "lagrange"), want_lag)) continue;
         const bool per = periodic_of(fl);
         if (periodic && per != *periodic) continue;
@@ -263,6 +299,7 @@ std::map<std::vector<int>, std::vector<CachedPartition>> cached_partition_sets(c
         std::vector<int> nums;
         if (!partition_numbers(field(fl, "partition"), on, nums)) continue;
         if (on != "1" || (nums.size() != 2 && nums.size() != 3)) continue;
+        if (!real_kept(*desc, real_bytes) || !seen.insert(cache_match_key(*desc)).second) continue;   // (a twin: once)
         CachedPartition p;
         p.tess = tess;
         const std::string reg = field(fl, "region");
@@ -316,7 +353,8 @@ TessState tessellation_state(const std::string& cache, const std::string& snapsh
         const uint64_t size = uint64_t(fs::file_size(path, ec));
         if (ec) continue;
         const auto fl = descriptor_fields(*desc);
-        if (field(fl, "format") != "3" || field(fl, "input") != want_input) continue;
+        if ((field(fl, "format") != "3" && field(fl, "format") != "4") || field(fl, "input") != want_input) continue;
+        if (rebuilt_format(*desc)) continue;
         if (!want_lag.empty() && !starts_with(field(fl, "lagrange"), want_lag)) continue;
         if (periodic && periodic_of(fl) != *periodic) continue;
         std::string on;
@@ -331,7 +369,7 @@ TessState tessellation_state(const std::string& cache, const std::string& snapsh
             by_split.push_back({key, {}});
             it = by_split.end() - 1;
         }
-        Rec& r = it->second[*desc];
+        Rec& r = it->second[cache_match_key(*desc)];      // (twins of one partition: one)
         (flat ? r.flat : r.tess) += size;
     }
     std::optional<std::pair<std::tuple<bool, bool, double, bool>, TessState>> best;
@@ -365,7 +403,7 @@ bool globals_recorded(const std::string& cache, const std::string& snapshot, con
     const std::string want_lag =
         lagrangian.empty() ? "" : "lagrange=" + canonical_path(lagrangian) + " " + cache_file_stamp(lagrangian);
     for (const auto& e : fs::directory_iterator(d, ec)) {
-        const std::string n = e.path().filename().string();
+        const std::string n = e.path().filename().generic_string();
         if (!starts_with(n, "globals_") || !ends_with(n, ".txt")) continue;
         std::ifstream in(e.path());
         std::vector<std::string> lines;

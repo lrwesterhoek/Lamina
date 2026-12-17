@@ -19,6 +19,7 @@ LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 HOME = TMP / "home"
 HOME.mkdir()
 os.environ["HOME"] = str(HOME)            # the API key file (~/.tng_api_key) both sides look for
+os.environ["USERPROFILE"] = str(HOME)     # (Windows: Path.home() reads this, not HOME)
 os.environ.pop("TNG_API_KEY", None)
 os.environ.pop("LAMINA_DATA_ROOT", None)
 

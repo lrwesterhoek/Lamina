@@ -1,7 +1,6 @@
 #include "explore_zoom.h"
 
-#include <sys/stat.h>
-#include <unistd.h>
+#include "../posix_compat.h"
 
 #include <algorithm>
 #include <chrono>
@@ -90,11 +89,11 @@ std::vector<std::string> ic_search_roots(const std::string& data_root, const std
 #ifdef __APPLE__
     std::string name = data_root;
     while (name.size() > 1 && name.back() == '/') name.pop_back();
-    name = data_root.find_first_not_of(" \t") == std::string::npos ? "" : fs::path(expand(name)).filename().string();
+    name = data_root.find_first_not_of(" \t") == std::string::npos ? "" : fs::path(expand(name)).filename().generic_string();
     if (!name.empty()) {
         std::error_code ec;
         std::vector<std::string> vols;
-        for (const auto& e : fs::directory_iterator("/Volumes", ec)) vols.push_back(e.path().string());
+        for (const auto& e : fs::directory_iterator("/Volumes", ec)) vols.push_back(e.path().generic_string());
         std::sort(vols.begin(), vols.end());
         for (const auto& v : vols) out.push_back(v + "/" + name);
     }
@@ -106,13 +105,13 @@ std::vector<std::string> ic_search_roots(const std::string& data_root, const std
 
 std::string find_ics(const std::string& sim_dir, const std::vector<std::string>& roots) {
     const fs::path d(sim_dir);
-    const std::string own = (d / kIcFile).string();
+    const std::string own = (d / kIcFile).generic_string();
     if (file_ok(own)) return own;
-    const std::string sim = d.filename().string(), fam = d.parent_path().filename().string();
+    const std::string sim = d.filename().generic_string(), fam = d.parent_path().filename().generic_string();
     std::vector<std::string> seen;
     for (const auto& r : roots)
         for (const fs::path& dd : {fs::path(r) / fam / sim, fs::path(r) / sim}) {
-            const std::string f = (dd / kIcFile).string();
+            const std::string f = (dd / kIcFile).generic_string();
             if (std::find(seen.begin(), seen.end(), f) != seen.end()) continue;
             seen.push_back(f);
             if (file_ok(f)) return f;
@@ -174,7 +173,7 @@ std::optional<ServerSettings> server_settings(const OutputSet& o, const std::str
     kw.phase_space = run.estimator_label() == "PS-DTFE";
     kw.periodic = true;
     if (kw.phase_space) {
-        const std::string f = !ics.empty() ? ics : find_ics(fs::path(combined).parent_path().parent_path().string(), ic_roots);
+        const std::string f = !ics.empty() ? ics : find_ics(fs::path(combined).parent_path().parent_path().generic_string(), ic_roots);
         if (!f.empty()) kw.lagrangian_input = f;
     }
     return kw;
@@ -186,7 +185,7 @@ std::string ics_problem(const std::optional<ServerSettings>& kw, const std::stri
         return file_ok(kw->lagrangian_input) ? ""
                                               : "the initial conditions " + kw->lagrangian_input +
                                                     " are not there (a disk not mounted?): choose them with ICs…";
-    const std::string ext = lower(fs::path(kw->snapshot).extension().string());
+    const std::string ext = lower(fs::path(kw->snapshot).extension().generic_string());
     if ((ext != ".hdf5" && ext != ".h5" && ext != ".hdf") || has_initial_coordinates(kw->snapshot) != std::optional<bool>(false))
         return "";
     return "no initial conditions found" + (sim.empty() ? std::string() : " for " + sim) + ": PS-DTFE needs " + kIcFile +
@@ -248,9 +247,9 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
     const std::string prec0 = str_of(side, "precision");
     const std::string precision = prec0 == "single" || prec0 == "double" ? prec0 : "single";
     const bool flat = o.dim == 2;
-    const std::string binary = (fs::path(p.repo) / jobs::binary_name(ps ? "ps" : "dtfe", precision, o.dim)).string();
+    const std::string binary = (fs::path(p.repo) / jobs::binary_name(ps ? "ps" : "dtfe", precision, o.dim)).generic_string();
     if (!file_ok(binary)) {
-        plan.note = fs::path(binary).filename().string() + " is not built";
+        plan.note = fs::path(binary).filename().generic_string() + " is not built";
         return plan;
     }
     const auto lo = o.lo(), length = o.length();
@@ -273,11 +272,11 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
     std::vector<int64_t> grid(flat ? 2 : 3, 1);
     std::string out_dir;
     if (p.make_dir) {
-        std::string tmpl = (fs::temp_directory_path() / (std::string(kZoomDirPrefix) + "XXXXXX")).string();
+        std::string tmpl = (fs::temp_directory_path() / (std::string(kZoomDirPrefix) + "XXXXXX")).generic_string();
         if (!mkdtemp(tmpl.data())) throw std::runtime_error("cannot make a folder for the zoom's run");
         out_dir = tmpl;
     } else {
-        out_dir = (fs::temp_directory_path() / (std::string(kZoomDirPrefix) + "plan")).string();
+        out_dir = (fs::temp_directory_path() / (std::string(kZoomDirPrefix) + "plan")).generic_string();
     }
     const std::string root = out_dir + "/zoom";
     std::vector<std::string> cmd{binary, kw->snapshot, root, "--input-format", std::to_string(kw->input_type)};
@@ -332,7 +331,8 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
             if (m * m * m == p.server_partitions) part = std::array<int, 3>{m, m, m};
         }
         if (!part && !flat) {         // explore_zoom.exact_partition: the cached split with the largest share, then most
-            const auto sets = cached_partition_sets(cache, kw->snapshot, kw->lagrangian_input, periodic);
+            const auto sets = cached_partition_sets(cache, kw->snapshot, kw->lagrangian_input, periodic,
+                                                    precision == "double" ? 8 : 4);
             std::optional<std::pair<double, size_t>> best;
             for (const auto& [t, v] : sets) {
                 if (t.size() != 3) continue;
@@ -352,6 +352,7 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         plan.window = window;
         plan.periodic = periodic;
         plan.lagrangian = kw->lagrangian_input;
+        plan.real_bytes = precision == "double" ? 8 : 4;
     } else {
         // the region: the dragged one, its shorter side made a whole number of the square cells, about its centre
         for (int t = 0; t < 2; t++) {
@@ -476,7 +477,7 @@ void run_exact(const ExactPlan& plan, ExactRun& run, const std::function<void(co
     if (rc != 0) {
         std::string last;
         for (size_t i = tail.size() > 3 ? tail.size() - 3 : 0; i < tail.size(); i++) last += (last.empty() ? "" : " | ") + tail[i];
-        throw std::runtime_error(fs::path(plan.cmd[0]).filename().string() + " failed (" + std::to_string(rc) + "): " + last);
+        throw std::runtime_error(fs::path(plan.cmd[0]).filename().generic_string() + " failed (" + std::to_string(rc) + "): " + last);
     }
 }
 
@@ -527,7 +528,8 @@ std::optional<ZoomEstimate> exact_zoom_estimate(const ExactPlan& plan, double ra
     if (plan.partition) {
         const auto& t = *plan.partition;
         e.n_total = int64_t(t[0]) * t[1] * t[2];
-        const auto sets = cached_partition_sets(plan.cache_dir, plan.snapshot, plan.lagrangian, plan.periodic);
+        const auto sets = cached_partition_sets(plan.cache_dir, plan.snapshot, plan.lagrangian, plan.periodic,
+                                                plan.real_bytes);
         const auto it = sets.find(std::vector<int>{t[0], t[1], t[2]});
         const std::vector<CachedPartition> none;
         const auto& entries = it == sets.end() ? none : it->second;

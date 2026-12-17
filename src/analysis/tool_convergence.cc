@@ -20,12 +20,14 @@
 
 #include <omp.h>
 
+#include "abundance.h"
 #include "cli.h"
 #include "fieldset.h"
 #include "grid_input.h"
 #include "npstats.h"
 #include "spectral.h"
 #include "table_io.h"
+#include "theory.h"
 #include "tools.h"
 #include "util.h"
 #include "void_source.h"
@@ -224,8 +226,37 @@ Summary summarise(const Match& m, double sigma_mpc) {
     return s;
 }
 
+// dn/dlnR_v of a radius sample in the figure's bins (0.3 - 30 sigma, 15 bins): '<pre>dn_dlnr', its error, the counts
+void write_dn(TableWriter& tw, const std::string& pre, const std::vector<double>& r, double box,
+              const std::vector<double>& edges) {
+    const Abundance a = void_dn_dlnr(r, box, edges);
+    tw.f64(pre + "dn_dlnr", a.n);
+    tw.f64(pre + "dn_dlnr_err", a.err);
+    tw.i64(pre + "dn_count", a.count);
+}
+
+// the figure's dn/dlnR bins for the smoothing length
+std::vector<double> dn_edges(double sigma) { return theory::geomspace(0.3 * sigma, 30.0 * sigma, 16); }
+
+// np.median of the values (NaN for none), as the summary quotes it
+double median_or_nan(std::vector<double> v) { return v.empty() ? NAN : np_median(v); }
+
+// the peak of a stacked mean profile (np.nanmax and the bin of np.nanargmax): NaNs when it is all NaN
+std::pair<double, double> peak_of(const std::vector<double>& mean, const std::vector<double>& bins) {
+    double best = NAN, at = NAN;
+    for (size_t i = 0; i < mean.size() && i < bins.size(); i++)
+        if (!std::isnan(mean[i]) && (std::isnan(best) || mean[i] > best)) best = mean[i], at = bins[i];
+    return {best, at};
+}
+
 void write_match(TableWriter& tw, const std::string& pre, const Match& m, const Summary& s) {
     tw.attr(pre + "max_dist_mpc", m.max_dist_mpc);
+    {   // R_v(test) / R_v(ref) of each reference void, NaN where unmatched (the figure and the void-by-void table)
+        std::vector<double> ratio(m.ref.size(), NAN);
+        for (size_t i = 0; i < m.ref.size(); i++)
+            if (m.test[i] >= 0) ratio[i] = m.r_v_test[i] / m.r_v_ref[i];
+        tw.f64(pre + "ratio", ratio);
+    }
     tw.i64(pre + "ref", m.ref);
     tw.i64(pre + "test", m.test);
     tw.i64(pre + "test_rows", m.test_rows);
@@ -392,6 +423,9 @@ int run_convergence(int argc, char** argv) {
             tw.attr("match_sigma", match_sigma);
             write_match(tw, "", m, s);
             tw.f64("r_v_pair", r_v_other);
+            tw.f64("dn_edges_mpc", dn_edges(sigma));
+            write_dn(tw, "ref_", m.r_v_ref, box, dn_edges(sigma));
+            write_dn(tw, "pair_", r_v_other, box, dn_edges(sigma));
             tw.f64("pos_ref_mpc", pos, {hsize_t(ref_rows.size()), 3});
             tw.close();
             say("lamina convergence: " + std::to_string(s.n_ref) + " distinct voids of " + in.root + " against " +
@@ -420,6 +454,7 @@ int run_convergence(int argc, char** argv) {
         tw.attr("velocity_weighting", has_vel ? weighting : std::string());
         tw.attr("velocity_weighting_why", why);
         tw.f64("bins", bins);
+        tw.f64("dn_edges_mpc", dn_edges(sigma));
         std::vector<int64_t> used{1}, skipped;
         for (int f : factors) (n % f ? skipped : used).push_back(f);
         for (int64_t f : skipped) say("lamina convergence: factor " + std::to_string(f) + ": " + std::to_string(n) +
@@ -464,6 +499,8 @@ int run_convergence(int argc, char** argv) {
             tw.attr(pre + "footprint_cells", int64_t(c.settings.footprint));
             tw.i64(pre + "rows", rows);
             tw.f64(pre + "r_v", r_v);
+            tw.attr(pre + "r_v_median", median_or_nan(r_v));
+            write_dn(tw, pre, r_v, box, dn_edges(sigma));
             Summary s;
             if (f > 1) {
                 const Match m = match(rc, ref_rows, c, rows, box, match_sigma * sigma);
@@ -496,7 +533,15 @@ int run_convergence(int argc, char** argv) {
             tw.f64(pre + "stack_density_mean", st.density.mean, {1, nb});
             tw.f64(pre + "stack_density_lo", st.density.lo, {1, nb});
             tw.f64(pre + "stack_density_hi", st.density.hi, {1, nb});
+            {
+                const auto [mx, at] = peak_of(st.density.mean, bins);
+                tw.attr(pre + "stack_density_max", mx);
+                tw.attr(pre + "stack_density_max_at", at);
+            }
             if (st.has_v_r) {
+                const auto [mx, at] = peak_of(st.v_r.mean, bins);
+                tw.attr(pre + "stack_v_r_max", mx);
+                tw.attr(pre + "stack_v_r_max_at", at);
                 tw.f64(pre + "stack_v_r_mean", st.v_r.mean, {1, nb});
                 tw.f64(pre + "stack_v_r_lo", st.v_r.lo, {1, nb});
                 tw.f64(pre + "stack_v_r_hi", st.v_r.hi, {1, nb});

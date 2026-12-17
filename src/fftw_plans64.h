@@ -1,6 +1,6 @@
 /* Real <-> half-complex FFT plans with 64-bit sizes (3D, and any rank for the interlacing): FFTW's ordinary planners
    take int sizes, so grids above 2^31 cells need the 64-bit guru interface. Same row-major transform, in double and
-   float; used by the T-web (web_fields.cc) and the interlacing. */
+   float; used by the interlacing. */
 
 #ifndef DTFE_FFTW_PLANS64_HEADER
 #define DTFE_FFTW_PLANS64_HEADER

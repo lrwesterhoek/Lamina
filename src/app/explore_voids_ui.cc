@@ -1,5 +1,7 @@
 #include "explore_voids_ui.h"
 
+#include "../posix_compat.h"
+
 #include <QCheckBox>
 #include <QComboBox>
 #include <QDateTime>
@@ -104,6 +106,9 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
     row->addWidget(shape_);
     dashed_ = new QCheckBox("R_v too (dashed)");
     row->addWidget(dashed_);
+    row->addStretch(1);
+    form->addRow(tick_, row);
+    row = new QHBoxLayout;                // (σ and the button on a row of their own: one row held the column wide)
     row->addWidget(new QLabel(QString::fromUtf8("σ")));
     sigma_ = new VoidSigmaBox;
     sigma_->setRange(0.0, 50.0);
@@ -118,7 +123,7 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
     go_->setEnabled(false);
     row->addWidget(go_);
     row->addStretch(1);
-    form->addRow(tick_, row);
+    form->addRow("", row);
     note_ = new QLabel;
     note_->setWordWrap(true);
     note_->setStyleSheet("color: gray");
@@ -139,6 +144,9 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
     srow->addWidget(rmin_);
     srow->addWidget(new QLabel("to"));
     srow->addWidget(rmax_);
+    srow->addStretch(1);
+    form->addRow("Sizes", srow);
+    srow = new QHBoxLayout;               // (the depth and the count on a row of their own)
     srow->addWidget(new QLabel(QString::fromUtf8("δ_min ≤")));
     depth_ = new QDoubleSpinBox;
     depth_->setRange(-1.0, 0.0);
@@ -155,7 +163,7 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
                        "catalogue's distinct voids. The other minima are not drawn");
     srow->addWidget(count_);
     srow->addStretch(1);
-    form->addRow("Sizes", srow);
+    form->addRow("Depth", srow);
     info_ = new QLabel;
     info_->setWordWrap(true);
     info_->setTextFormat(Qt::RichText);
@@ -249,7 +257,7 @@ const VoidsPanel::Entry* VoidsPanel::entry() const {
     return it == cache_.end() ? nullptr : &it->second;
 }
 
-bool VoidsPanel::searching() const { return proc_ != nullptr; }
+bool VoidsPanel::searching() const { return proc_ != nullptr && !ahead_; }
 
 void VoidsPanel::set_output(std::shared_ptr<ex::OutputSet> o) {
     const bool same = out_ && o && out_->root == o->root;
@@ -308,6 +316,8 @@ void VoidsPanel::sigma_commit() {
     if (changed) changed();
 }
 
+std::function<bool(const std::string&, const std::string&)> heavy_ok_test_answer;
+
 bool heavy_ok(QWidget* owner, const std::string& title, const std::string& what, std::optional<double> need_gb,
               const std::function<bool(const std::string&, const std::string&)>& confirm,
               const std::function<void(const std::string&)>& status) {
@@ -332,8 +342,26 @@ bool heavy_ok(QWidget* owner, const std::string& title, const std::string& what,
         "A DTFE run is going (" + who + ").\n\n" + what + " needs " + need + "; " +
         (free ? fmt("%.0f GB is free now.", *free) : std::string("the free memory could not be read.")) +
         "\n\nStarting it beside the run can push the machine into swap or get the run killed. Start it anyway?";
+    if (heavy_ok_test_answer) return heavy_ok_test_answer(title, text);
     if (confirm) return confirm(title, text);
     return QMessageBox::question(owner, qs(title), qs(text)) == QMessageBox::Yes;
+}
+
+bool ahead_room(std::optional<double> need_gb) {
+    constexpr double kHeadroomGb = 4.0;
+    if (!machine::dtfe_processes().runs.empty()) return false;       // (never beside a DTFE run)
+    const std::optional<double> free = machine::memory_status().free_gb;
+    return need_gb && free && *need_gb <= *free - kHeadroomGb;
+}
+
+void nice_child(QProcess* p) {
+#ifdef Q_OS_UNIX
+    p->setChildProcessModifier([] {
+        if (::nice(10) == -1) {}      // (stays at the priority it had)
+    });
+#else
+    (void)p;
+#endif
 }
 
 void VoidsPanel::request() {
@@ -345,6 +373,16 @@ void VoidsPanel::request_for(std::shared_ptr<const ex::OutputSet> op, bool queue
     if (!op || !tick_->isChecked() || !ex::voids_applicable(op.get()).empty()) return;
     const ex::OutputSet& o = *op;
     const std::string key = key_of(o, sigma_now_);
+    if (proc_ && ahead_) {              // a search ahead running: now asked for, or in the way of the one asked
+        if (proc_key_ == key) {
+            ahead_ = false;
+            proc_queued_ = queued;
+            tick_timer_->start();
+            note();
+            return;
+        }
+        stop();
+    }
     if (cache_.count(key) || (proc_ && proc_key_ == key)) return;
     if (proc_) {
         if (queued) {                   // a grid panel's: after the search running
@@ -401,12 +439,21 @@ void VoidsPanel::request_for(std::shared_ptr<const ex::OutputSet> op, bool queue
         note();
         return;
     }
+    start_search(op, key, queued, cells);
+}
+
+void VoidsPanel::start_search(std::shared_ptr<const ex::OutputSet> op, const std::string& key, bool queued,
+                              double cells) {
+    const ex::OutputSet& o = *op;
+    const ex::FieldFile* f = o.file("density");
     proc_ = new QProcess(this);
+    if (ahead_) nice_child(proc_);
     QProcessEnvironment env = QProcessEnvironment::systemEnvironment();
     env.remove("LAMINA_SMOOTH_MPC");          // the smoothing is the --smooth-mpc below, never the shell's
     env.remove("CLICOLOR_FORCE");
+    if (ahead_) env.insert("LAMINA_BACKGROUND", "1");   // (macOS: the utility QoS class, util.h)
     if (!o.sim.empty()) env.insert("LAMINA_SIM", qs(o.sim));
-    env.insert("LAMINA_DATA_ROOT", qs(std::filesystem::path(o.dir).parent_path().parent_path().string()));
+    env.insert("LAMINA_DATA_ROOT", qs(std::filesystem::path(o.dir).parent_path().parent_path().generic_string()));
     proc_->setProcessEnvironment(env);
     QStringList args = {"voids", qs(f->path), "--json"};
     if (sigma_now_ > 0) args << "--smooth-mpc" << QString::number(sigma_now_, 'g', 17);
@@ -425,16 +472,38 @@ void VoidsPanel::request_for(std::shared_ptr<const ex::OutputSet> op, bool queue
         if (err != QProcess::FailedToStart || p != proc_) return;
         cache_[proc_key_] = Entry{nullptr, "lamina did not start (" + lamina_ + "): build it with make lamina"};
         proc_ = nullptr;
+        ahead_ = false;
         p->deleteLater();
         tick_timer_->stop();
         note();
     });
     p->start(qs(lamina_), args);
+    if (ahead_) return;                       // (said once it is asked for)
     if (status)
         status("finding the voids of " + o.title + " (" + ex::duration_text(est_) +
                " the first time; a cached catalogue takes a second)");
     tick_timer_->start();
     note();
+}
+
+// Luuk's choice of 16 Dec (item 4): the shown output's catalogue at the committed smoothing found while the voids are
+// not ticked, on a lower priority, so that ticking them draws at once (lamina voids keeps it on disk too). Only when
+// nothing else searches, no DTFE run is going, it fits the free memory with room to spare and is not a long search.
+bool VoidsPanel::ahead() {
+    if (proc_ || !out_ || tick_->isChecked() || !ex::voids_applicable(out_.get()).empty() ||
+        std::getenv("LAMINA_NO_OVERLAYS_AHEAD"))
+        return false;
+    const ex::OutputSet& o = *out_;
+    const ex::FieldFile* f = o.file("density");
+    const std::string key = key_of(o, sigma_now_);
+    if (!f || cache_.count(key)) return false;
+    const double cell = o.length()[0] / double(o.n);
+    const double cells = (sigma_now_ > 0 ? sigma_now_ : sigma_->production) / cell;
+    if (ex::search_seconds(o.n, cells) > kSearchAskS) return false;
+    if (!ahead_room(ex::void_build_gb(o.n, cells, machine::memory_status().free_gb))) return false;
+    ahead_ = true;
+    start_search(out_, key, false, cells);
+    return true;
 }
 
 void VoidsPanel::next() {
@@ -459,6 +528,7 @@ std::shared_ptr<const ex::VoidSet> VoidsPanel::panel_set(std::shared_ptr<const e
 }
 
 void VoidsPanel::stop() {
+    ahead_ = false;
     if (!proc_) return;
     QProcess* p = proc_;
     proc_ = nullptr;
@@ -472,6 +542,8 @@ void VoidsPanel::stop() {
 }
 
 void VoidsPanel::done(int code) {
+    const bool quiet = ahead_;                // a search ahead: kept, said nowhere
+    ahead_ = false;
     QProcess* p = proc_;
     const std::string key = proc_key_;
     auto o = proc_out_;
@@ -507,17 +579,19 @@ void VoidsPanel::done(int code) {
         if (cat->coarsened > 1)
             msg += " (found on the grid averaged in " + std::to_string(cat->coarsened) + "³-cell blocks, " +
                    std::to_string(cat->n_grid) + "³: the full grid's catalogue would not fit in memory)";
-        if (status) status(msg);
+        if (status && !quiet) status(msg);
         if (key.size() > 9 && key.substr(key.size() - 9) == "|0.000000") sync();     // production: now known in Mpc
     } catch (const std::exception& e) {
-        cache_[key] = Entry{nullptr, e.what()};
-        if (status) status(std::string("no void outlines: ") + e.what());
+        if (quiet) cache_.erase(key);        // (asked for later: tried again, and said then)
+        else cache_[key] = Entry{nullptr, e.what()};
+        if (status && !quiet) status(std::string("no void outlines: ") + e.what());
     }
     note();
     count_note();
-    if (changed) changed();
+    if (changed && !quiet) changed();
     request();          // (the output or smoothing changed while it ran)
     next();             // a grid panel's catalogue waiting
+    if (quiet && ahead_done) ahead_done();
 }
 
 std::vector<int64_t> VoidsPanel::rows(const ex::VoidCatalogue& c) const {

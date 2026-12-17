@@ -22,6 +22,7 @@
 #include <QRadioButton>
 #include <QResizeEvent>
 #include <QScrollArea>
+#include <QTabWidget>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSpinBox>
@@ -189,6 +190,46 @@ QScrollArea* scroll(QWidget* inner) {
     return s;
 }
 
+namespace {
+void pages_by_current(QWidget* owner, int count, int current, const std::function<QWidget*(int)>& page) {
+    for (int i = 0; i < count; i++) {
+        const auto p = i == current ? QSizePolicy::Preferred : QSizePolicy::Ignored;
+        page(i)->setSizePolicy(p, p);
+    }
+    owner->updateGeometry();
+}
+}  // namespace
+
+void size_by_current_page(QTabWidget* tabs) {
+    auto apply = [tabs] { pages_by_current(tabs, tabs->count(), tabs->currentIndex(), [tabs](int i) { return tabs->widget(i); }); };
+    QObject::connect(tabs, &QTabWidget::currentChanged, tabs, apply);
+    apply();
+}
+
+PageStack::PageStack(QWidget* parent) : QWidget(parent) {
+    auto* v = new QVBoxLayout(this);
+    v->setContentsMargins(0, 0, 0, 0);
+}
+
+void PageStack::addWidget(QWidget* page) {
+    pages_.push_back(page);
+    layout()->addWidget(page);
+    if (current_ < 0) current_ = 0;
+    page->setVisible(count() - 1 == current_);
+}
+
+void PageStack::setCurrentIndex(int i) {
+    if (i < 0 || i >= count() || i == current_) return;
+    pages_[size_t(current_)]->hide();
+    current_ = i;
+    pages_[size_t(i)]->show();
+}
+
+void fit_rows(QListWidget* list, int least, int most) {
+    const int row = list->count() ? list->sizeHintForRow(0) : list->fontMetrics().height() + 4;
+    list->setFixedHeight(std::clamp(list->count(), least, most) * row + 2 * list->frameWidth() + 4);
+}
+
 void grow_fields(QWidget* root) {
     for (QFormLayout* f : root->findChildren<QFormLayout*>())
         f->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
@@ -198,6 +239,8 @@ void grow_fields(QWidget* root) {
         if (cb->sizeAdjustPolicy() == QComboBox::AdjustToContentsOnFirstShow && cb->sizeHint().width() > kWideComboPx) {
             cb->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
             cb->setMinimumContentsLength(24);
+            QEvent style(QEvent::StyleChange);   // (the size it worked out already forgotten: only this resets it)
+            QApplication::sendEvent(cb, &style);
         }
 }
 

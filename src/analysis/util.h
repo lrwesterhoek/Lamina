@@ -16,6 +16,18 @@ namespace lamina {
 
 namespace json = boost::json;
 
+// Work nobody waits for (the Explore tab's searches and passes ahead) on macOS: this thread at the utility QoS class,
+// below the user-interactive and default classes a map or a click runs at, still on the performance cores (the
+// background class would keep it to the efficiency cores and throttle its reads). Threads it starts afterwards,
+// OpenMP's among them, inherit it. Elsewhere, and with LAMINA_NO_BACKGROUND_QOS set, nothing. Returns the class
+// before (for restore_thread_qos), or -1 when nothing changed.
+int lower_thread_qos();
+void restore_thread_qos(int before);
+void default_thread_qos();      // macOS: this thread at the default QoS class (a pass ahead the map now waits for)
+// a lamina command started by the app for work ahead (LAMINA_BACKGROUND set): lower_thread_qos() for the process's
+// first thread, before any other is started
+void background_process_qos();
+
 // lamina's cache root: LAMINA_CACHE_DIR, else ~/Library/Caches/lamina (macOS), $XDG_CACHE_HOME/lamina or ~/.cache/lamina
 std::string cache_root();
 // The folder the Python launcher kept its caches in (~/Library/Caches/DTFE on macOS; $XDG_CACHE_HOME/dtfe, ~/.cache/dtfe

@@ -10,6 +10,7 @@ import os
 import re
 import stat
 import subprocess
+import sys
 from pathlib import Path
 
 from _harness import REPO, Skip, check, setup, summary
@@ -21,6 +22,7 @@ HOME.mkdir(exist_ok=True)
 os.environ.pop("LAMINA_DATA_ROOT", None)
 os.environ.pop("TNG_API_KEY", None)
 os.environ["HOME"] = str(HOME)                           # before runspec reads Path.home()
+os.environ["USERPROFILE"] = str(HOME)     # (Windows: Path.home() reads this, not HOME)
 os.environ["XDG_CONFIG_HOME"] = str(HOME / ".config")    # the cache setting: none (never the user's)
 os.environ["XDG_CACHE_HOME"] = str(HOME / ".cache")
 os.environ["LAMINA_ANALYSIS_CACHE"] = str(TMP / "cache")
@@ -56,7 +58,9 @@ def masked(dump):
 
 
 def python_side(qa, case):
+    import _reference_patches
     import setup_wizard as SW
+    _reference_patches.apply_setup(SW)
     from dtfelib import config
     KEY.unlink(missing_ok=True)
     if case.get("cache") is not None:
@@ -88,8 +92,14 @@ def app_side(case):
     env = {**os.environ, "LAMINA_REPO": str(REPO), "PYTHON": rs.PYTHON}
     if case.get("cache") is not None:
         env["LAMINA_ANALYSIS_CACHE"] = case["cache"]
+    if sys.platform == "win32":   # how each program's '--version' ended (the programs page, Windows CI)
+        env["LAMINA_DEBUG_CAPTURE"] = "1"
     pr = subprocess.run([str(APP), "--dump-setup", str(req)], capture_output=True, text=True, timeout=300, env=env)
     assert pr.returncode == 0, pr.stderr[-800:]
+    if sys.platform == "win32":
+        seen = [l for l in pr.stderr.splitlines() if l.startswith("run_capture:")]
+        for l in sorted(set(seen)):
+            print(f"        {l}")
     return json.loads(pr.stdout), key_state()
 
 

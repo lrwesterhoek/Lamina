@@ -17,11 +17,14 @@
 #include <cstdio>
 #include <cstdlib>
 #include <csignal>
+#include <stdexcept>
+#include <chrono>
+#include <thread>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <limits>
-#include <unistd.h>
+#include "../posix_compat.h"
 
 #include "../analysis/util.h"
 #include "explore_voids_ui.h"
@@ -57,7 +60,7 @@ double free_gb(const std::string& path) {
     fs::path p(path);
     std::error_code ec;
     while (!fs::exists(p, ec) && p != p.parent_path()) p = p.parent_path();
-    const double b = disk_free_bytes(p.string());
+    const double b = disk_free_bytes(p.generic_string());
     return b > 0 ? b / 1e9 : std::numeric_limits<double>::infinity();
 }
 
@@ -187,7 +190,7 @@ ex::ServerPlan ServerPanel::plan(const ex::OutputSet& o) const {
     ex::ServerInputs in;
     in.repo = repo_;
     if (auto it = snapshots_.find(o.root); it != snapshots_.end()) in.snapshot = it->second;
-    const std::string ics_key = o.sidecar() ? o.root : fs::path(o.dir).parent_path().string();
+    const std::string ics_key = o.sidecar() ? o.root : fs::path(o.dir).parent_path().generic_string();
     if (auto it = ics_by_.find(ics_key); it != ics_by_.end()) in.ics = it->second;
     in.ic_roots = ex::ic_search_roots(data_root_ ? data_root_() : std::string());
     in.cache_dir = ss(cache_->text());
@@ -245,11 +248,11 @@ void ServerPanel::refresh() {
     const bool has = p && p->kw;
     ics_row_->setVisible(has && p->kw->phase_space);
     if (has) {
-        snapshot_->set_full_text(qs(fs::path(p->kw->snapshot).filename().string()));
+        snapshot_->set_full_text(qs(fs::path(p->kw->snapshot).filename().generic_string()));
         snapshot_->setToolTip(qs(p->kw->snapshot));
         const std::string lag = p->kw->lagrangian_input;
         ics_->set_full_text(qs(lag.empty() ? std::string("the snapshot's own InitialCoordinates")
-                                           : fs::path(lag).filename().string()));
+                                           : fs::path(lag).filename().generic_string()));
         ics_->setToolTip(qs(lag));
     } else {
         snapshot_->set_full_text("not found");
@@ -296,7 +299,8 @@ void ServerPanel::set_note(const std::string& text) {
 void ServerPanel::button() {
     if (starting_) {
         after_load_.clear();
-        if (const int pid = spawn_pid_.load(); pid > 0) ::kill(pid, SIGKILL);   // the build's start() then fails
+        start_cancelled_ = true;                    // the build's start() then fails: reported as cancelled
+        if (const int pid = spawn_pid_.load(); pid > 0) ::kill(pid, SIGKILL);
         return;
     }
     if (running_) {
@@ -350,7 +354,7 @@ void ServerPanel::start(bool confirm) {
     std::optional<double> need;
     if (cost) need = cost->split ? cost->budget_gb : cost->single_gb;
     if (st.ready && cost && cost->split) need.reset();     // mapped flat meshes: the pages a request touches
-    const std::string name = fs::path(kw.snapshot).filename().string();
+    const std::string name = fs::path(kw.snapshot).filename().generic_string();
     if (!heavy_ok(owner_, "Load the tessellation",
                   cost ? "The tessellation of " + name + " (" + commas(cost->particles) + " particles)"
                        : std::string("The tessellation"),
@@ -376,7 +380,7 @@ void ServerPanel::start(bool confirm) {
         }
         if (!best.empty() && best_free >= 1.1 * cost->cache_gb) {
             moved = pf(" (moved from %s: %.0f GB free there)", cache.c_str(), room);
-            cache = (fs::path(best) / ".dtfe-tessellation-cache").string();
+            cache = (fs::path(best) / ".dtfe-tessellation-cache").generic_string();
             room = best_free;
             cache_->setText(qs(cache));
             p.cache_dir = cache;
@@ -415,7 +419,7 @@ void ServerPanel::start(bool confirm) {
         return;
     }
     if (!log_path_.empty()) ::unlink(log_path_.c_str());       // the previous load's log
-    std::string tmpl = (fs::temp_directory_path() / "dtfe-explore-XXXXXX.log").string();
+    std::string tmpl = (fs::temp_directory_path() / "dtfe-explore-XXXXXX.log").generic_string();
     const int fd = mkstemps(tmpl.data(), 4);
     if (fd >= 0) ::close(fd);
     log_path_ = fd >= 0 ? tmpl : std::string();
@@ -423,6 +427,7 @@ void ServerPanel::start(bool confirm) {
     if (on_load_start) on_load_start();
     note_.clear();
     starting_ = true;
+    start_cancelled_ = false;
     build_t0_ = std::chrono::steady_clock::now();
     build_ready_ = st.ready;
     flat_ = p.opts.flat_mesh;
@@ -433,10 +438,24 @@ void ServerPanel::start(bool confirm) {
     const std::string log = log_path_;
     post([this, opts, log] {
         try {
+            if (const char* d = std::getenv("LAMINA_TEST_START_DELAY_MS"))   // tests: time to press Cancel
+                for (int ms = std::atoi(d); ms > 0 && !start_cancelled_.load(); ms -= 10)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            if (start_cancelled_.load()) throw std::runtime_error("cancelled");
             QueryServerOptions q = opts->options();
             q.log_path = log;
-            q.on_spawn = [this](int pid) { spawn_pid_ = pid; };
+            q.on_spawn = [this](int pid) {
+                spawn_pid_ = pid;
+                if (start_cancelled_.load()) ::kill(pid, SIGKILL);   // Cancel came before the process
+            };
             auto s = std::make_unique<QueryServer>(q);
+            if (start_cancelled_.load()) {                          // ... or after it was ready
+                try {
+                    s->close();
+                } catch (...) {
+                }
+                throw std::runtime_error("cancelled");
+            }
             server_pid_ = s->pid();
             parts_ = int(s->n_partitions ? s->n_partitions : 1);
             const std::string info = ex::loaded_text(*s, q.flat_mesh);
@@ -446,8 +465,13 @@ void ServerPanel::start(bool confirm) {
         } catch (const std::exception& e) {
             spawn_pid_ = -1;
             const std::string full = e.what();
-            std::cerr << "the tessellation failed to load: " << full << std::endl;     // (the app's log)
-            QMetaObject::invokeMethod(this, [this, full] { on_failed_start(full); }, Qt::QueuedConnection);
+            if (start_cancelled_.load()) {
+                std::cerr << "the tessellation build was cancelled" << std::endl;     // (the app's log)
+                QMetaObject::invokeMethod(this, [this] { on_cancelled_start(); }, Qt::QueuedConnection);
+            } else {
+                std::cerr << "the tessellation failed to load: " << full << std::endl;
+                QMetaObject::invokeMethod(this, [this, full] { on_failed_start(full); }, Qt::QueuedConnection);
+            }
         }
     });
 }
@@ -475,6 +499,21 @@ void ServerPanel::on_started(const std::string& info) {
     for (auto& [o, then] : waiting)                // a click or a point zoom that asked for it
         if (same(o.get(), server_output_.get())) then();
     if (started) started();
+}
+
+// Cancel pressed while it built or loaded: no failure and no reason, the build's log stays for its progress
+void ServerPanel::on_cancelled_start() {
+    starting_ = false;
+    start_cancelled_ = false;
+    build_timer_->stop();
+    after_load_.clear();
+    note_for_ = server_output_ ? server_output_->root : "";
+    note_ = build_ready_ ? "Tessellation: loading cancelled" : "Tessellation: building cancelled";
+    tess_memo_.clear();
+    refresh();
+    state_->setToolTip("");
+    if (status) status(build_ready_ ? "tessellation loading cancelled" : "tessellation build cancelled");
+    if (stopped) stopped();
 }
 
 void ServerPanel::on_failed_start(const std::string& full) {
@@ -590,7 +629,7 @@ void ServerPanel::choose_snapshot() {
     if (f.isEmpty()) return;
     snapshots_[current_->root] = ss(f);
     if (status)
-        status(fs::path(ss(f)).filename().string() + ": the snapshot of " + current_->title +
+        status(fs::path(ss(f)).filename().generic_string() + ": the snapshot of " + current_->title +
                " (point values and exact zooms read it)");
     refresh();
 }
@@ -599,13 +638,13 @@ void ServerPanel::choose_ics() {
     if (!current_) return;
     const ex::ServerPlan p = plan(*current_);
     const std::string start = p.kw && !p.kw->lagrangian_input.empty()
-                                  ? fs::path(p.kw->lagrangian_input).parent_path().string()
-                                  : fs::path(current_->dir).parent_path().string();
+                                  ? fs::path(p.kw->lagrangian_input).parent_path().generic_string()
+                                  : fs::path(current_->dir).parent_path().generic_string();
     const QString f = QFileDialog::getOpenFileName(owner_,
                                                    "The initial conditions of this simulation (combined_ics.hdf5)",
                                                    qs(start), "Initial conditions (*.hdf5 *.h5 *.hdf);;All files (*)");
     if (f.isEmpty()) return;
-    const std::string key = current_->sidecar() ? current_->root : fs::path(current_->dir).parent_path().string();
+    const std::string key = current_->sidecar() ? current_->root : fs::path(current_->dir).parent_path().generic_string();
     ics_by_[key] = ss(f);
     if (status)
         status(ss(f) + ": the initial conditions of " + current_->title + " (point values and exact zooms read them)");

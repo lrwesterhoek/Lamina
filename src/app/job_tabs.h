@@ -1,6 +1,8 @@
 // The job tabs: the tab bar, the data panel every tab shares (data root, simulation, snapshots), and the Data, Grids,
-// Custom snapshot, Pipeline and Plots tabs with their option groups; each tab's job (jobs.h) kept in step with its
-// widgets, and the run panel's checks, commands and estimate for the active tab. The Qt port of tests/reference/gui/app.py's
+// Pipeline and Plots tabs with their option groups; each tab's job (jobs.h) kept in step with its widgets, and the run
+// panel's checks, commands and estimate for the active tab. The Grids tab runs either a TNG simulation's snapshots or
+// a snapshot file of one's own: a switch at the top of the data panel picks the input, and with it the page shown
+// below (the pages GRIDS and OWN; the tab bar has one Grids tab for both). The Qt port of tests/reference/gui/app.py's
 // left pane: app_tabs.py (TabsMixin), app_specs.py (SpecsMixin) and the window's refresh.
 #pragma once
 #include <functional>
@@ -42,19 +44,19 @@ class AutoRow;
 class ChoiceRadios;
 class Collapsible;
 class FormNote;
+class PageStack;
 class RunPanel;
 
 namespace json = boost::json;
 
+// the pages (OWN: the Grids tab on a snapshot file of one's own, the same tab on the bar as GRIDS)
 enum Tab { DATA = 0, GRIDS, OWN, PIPELINE, PLOTS, EXPLORE };
 extern const char* const kTabNames[6];
 
-// A run tab's Fields group: its ticks, the web classes' threshold, and the threshold's enabling.
+// A run tab's Fields group: its ticks.
 struct FieldsBox {
     QGroupBox* box = nullptr;
     std::map<std::string, QCheckBox*> checks;
-    QDoubleSpinBox* lambda = nullptr;
-    void sync_lambda() const;
 };
 
 // The widgets the three run tabs share (app_tabs.SHARED_WIDGETS), per tab; null where the tab has none.
@@ -63,11 +65,15 @@ struct RunTabWidgets {
     FormNote *quality_note = nullptr, *runs_on = nullptr;
     QComboBox *grid = nullptr, *run_mode = nullptr;
     QLabel* grid_cells = nullptr;
-    QCheckBox *caustics = nullptr, *cusps = nullptr, *start_over = nullptr;
+    QCheckBox *caustics = nullptr, *cusps = nullptr, *start_over = nullptr, *keep_tess = nullptr;
+    QCheckBox* brick_grids = nullptr;
     QGroupBox* ps_group = nullptr;
     FieldsBox fields;
     QLineEdit *prefix = nullptr, *scratch = nullptr, *tess = nullptr;
     Collapsible* more = nullptr;
+    std::vector<std::pair<std::string, QCheckBox*>> mf_extra;   // the optional mean-field fields (MEAN_FIELD_EXTRA)
+    std::vector<std::pair<std::string, QCheckBox*>> twins;      // the face gradient's stream-average twins (PS_STREAM_TWINS)
+    std::vector<std::pair<std::string, QCheckBox*>> rho;        // the density-weighted fields (PS_DENSITY_WEIGHTED)
 };
 
 class JobTabs : public QWidget {
@@ -80,8 +86,9 @@ public:
     void read_widgets();               // the widgets into the jobs
     void refresh();                    // what the active job allows, and its checks, commands and estimate
     void start();                      // the first fill: the jobs into the widgets, the tab, a refresh
-    int current_tab() const;
+    int current_tab() const;           // the page (Tab): GRIDS or OWN for the Grids tab, by its input
     void set_current_tab(int tab);
+    static int bar_of_page(int page);  // the tab bar's index of a page
 
     jobs::RunSpec spec;
     jobs::PipelineSpec pipe;
@@ -167,7 +174,10 @@ private:
     void sim_changed();
     void tab_changed(int i);
     void tab_view(int tab);
+    int page_of_bar(int bar) const;
     void own_file_changed();
+    void detect_tng_file();            // a file of one's own that is a TNG snapshot of the data root: say so
+    void run_as_tng();                 // ... and its button: that simulation and snapshot on the Grids page
     void sync_quality(const std::string& tab);
     void sync_output();
     void update_summaries();
@@ -230,6 +240,13 @@ private:
     // data panel
     QWidget* data_box_;
     QFormLayout* data_form_;
+    ChoiceRadios* source_;             // the Grids tab's input: "tng" (the GRIDS page) or "file" (OWN)
+    QLayout *root_row_, *snap_buttons_, *file_row_;
+    QWidget* own_tng_;                 // detect_tng_file's note and button
+    QLabel* own_tng_note_;
+    std::optional<std::pair<std::string, int64_t>> own_tng_snap_;      // (simulation, snapshot) of that note
+    bool own_page_ = false;            // the Grids tab shows the OWN page
+    std::string own_tng_key_ = "\x1e";    // (the file and data root detect_tng_file looked at)
     QLineEdit* root_edit_;
     QPushButton *setup_btn_, *all_btn_, *none_btn_, *mark_btn_;
     QComboBox* sim_combo_;
@@ -259,7 +276,7 @@ private:
     std::map<std::string, QCheckBox*> stack_checks_;
     QCheckBox *stack_cols_, *vg_check_;
     QComboBox* plane_combo_;
-    // Custom snapshot tab
+    // the Grids tab on a file of one's own (page OWN)
     QLineEdit *o_file_, *o_box_, *o_lag_path_, *o_scalar_, *o_points_, *o_window_, *o_outdir_, *o_name_, *o_extra_;
     QComboBox *o_type_, *o_dim_, *o_prec_;
     QDoubleSpinBox *o_unit_, *o_alpha_, *o_halo_;
@@ -280,7 +297,7 @@ private:
     QWidget* p_render_box_;
     // Plots tab
     QListWidget* fig_list_;
-    QStackedWidget* fig_stack_;
+    PageStack* fig_stack_;
     QComboBox* pl_method_;
     QLineEdit *pl_prefix_, *pl_froot_;
     QDoubleSpinBox* pl_smooth_;

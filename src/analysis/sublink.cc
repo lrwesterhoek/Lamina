@@ -61,7 +61,7 @@ std::vector<double> read_f64(const Column& c, hsize_t lo, hsize_t n) {
 }
 
 int64_t chunk_number(const fs::path& p) {
-    const std::string stem = p.stem().string();   // tree_extended.N
+    const std::string stem = p.stem().generic_string();   // tree_extended.N
     const size_t dot = stem.rfind('.');
     if (dot == std::string::npos) return -1;
     const std::string part = stem.substr(dot + 1);
@@ -74,7 +74,7 @@ bool holds_trees(const fs::path& dir) {
     if (!fs::is_directory(dir, ec)) return false;
     if (fs::exists(dir / "combined_tree_extended.hdf5", ec)) return true;
     for (const auto& e : fs::directory_iterator(dir, ec)) {
-        const std::string n = e.path().filename().string();
+        const std::string n = e.path().filename().generic_string();
         if (n.rfind("tree_extended.", 0) == 0 && e.path().extension() == ".hdf5") return true;
     }
     return false;
@@ -85,24 +85,24 @@ bool holds_trees(const fs::path& dir) {
 std::string SubLinkTrees::find_dir(const std::string& sim_root) {
     const fs::path root(sim_root);
     for (const fs::path& cand : {root / "Merger Trees", root / "postprocessing" / "trees" / "SubLink"})
-        if (holds_trees(cand)) return cand.string();
+        if (holds_trees(cand)) return cand.generic_string();
     throw std::runtime_error("no SubLink tree_extended.*.hdf5 (or combined_tree_extended.hdf5) found under " +
-                             root.string() + " (looked in 'Merger Trees/' and 'postprocessing/trees/SubLink/')");
+                             root.generic_string() + " (looked in 'Merger Trees/' and 'postprocessing/trees/SubLink/')");
 }
 
 SubLinkTrees::SubLinkTrees(const std::string& dir) {
     const fs::path d(dir);
     std::error_code ec;
     if (fs::exists(d / "combined_tree_extended.hdf5", ec)) {
-        paths_.push_back((d / "combined_tree_extended.hdf5").string());
+        paths_.push_back((d / "combined_tree_extended.hdf5").generic_string());
         return;
     }
     std::vector<std::pair<int64_t, std::string>> found;
     for (const auto& e : fs::directory_iterator(d, ec)) {
-        const std::string n = e.path().filename().string();
+        const std::string n = e.path().filename().generic_string();
         if (n.rfind("tree_extended.", 0) != 0 || e.path().extension() != ".hdf5") continue;
         const int64_t k = chunk_number(e.path());
-        if (k >= 0) found.emplace_back(k, e.path().string());
+        if (k >= 0) found.emplace_back(k, e.path().generic_string());
     }
     std::sort(found.begin(), found.end());
     for (auto& f : found) paths_.push_back(f.second);

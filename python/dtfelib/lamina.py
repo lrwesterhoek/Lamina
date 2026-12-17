@@ -73,13 +73,34 @@ def has_grids(sim: str, snap, method: str = "auto", prefix: str | None = None, r
     return any((d / f"{r}.{x}").is_file() for r in roots for x in ("a_den", "den"))
 
 
+def headers_table(folder) -> dict:
+    """'lamina redshifts' of a simulation folder: 'snaps'/'redshift' (the redshift table), 'header_snaps'/
+    'header_redshift' (each snapdir's own header) and '@box_mpc' (the newest combined header's box, NaN without one)."""
+    import tempfile
+    with tempfile.TemporaryDirectory(prefix="lamina_z_") as work:
+        path = Path(work) / "z.h5"
+        run("redshifts", str(folder), "-o", path, say=None)
+        return read_table(path)
+
+
+def redshift_table(sim: str, root=None) -> dict:
+    """{snap: redshift} of every snapshot of 'sim' from the headers on disk ('lamina redshifts': the group catalogues'
+    first, then the snapshots', log(a) interpolated where a snapshot has none); {} when lamina finds none."""
+    from .cli import sim_dir
+    folder = sim_dir(sim, root)
+    if not folder.is_dir():
+        return {}
+    t = headers_table(folder)
+    return {int(s): float(z) for s, z in zip(t["snaps"], t["redshift"])}
+
+
 def catalogue_args() -> list:
     """The void catalogue's settings for lamina, as this process has them: the smoothing (config, as --smooth /
     --smooth-mpc / LAMINA_SMOOTH_MPC set it; nothing when it is lamina's own default, 10 cells of a 512^3 grid of the
     box with its footprint, else --smooth-mpc and --footprint) and the gate (--gate none under LAMINA_VOID_GATE=none)."""
-    from . import config, pipeline
-    gate = ["--gate", "none"] if pipeline.void_gate() == "none" else []
-    sigma = float(pipeline.smoothing_length_mpc())
+    from . import config, settings
+    gate = ["--gate", "none"] if settings.void_gate() == "none" else []
+    sigma = float(settings.smoothing_length_mpc())
     lam = 10.0 * float(config.BOX_SIZE) / 512.0
     lam_fp = config.footprint_for(round(lam / float(config.CELL_SIZE), 9))
     if abs(sigma - lam) <= 1e-9 * lam and int(config.FOOTPRINT_SIZE) == int(lam_fp):
@@ -147,11 +168,18 @@ def voids_of(products, sigma_cells: float | None = None, say=print) -> dict:
     return read_catalogue(path)
 
 
+def output_of(sim: str, snap, method: str = "auto", prefix: str | None = None, root=None, coarsen: int = 1):
+    """An output as voids_of / export_of take it, named the way the figure scripts name one (no grids read)."""
+    from types import SimpleNamespace
+    return SimpleNamespace(sim=sim, snapshot=f"{int(snap):03d}", method=method, prefix=prefix, data_root=root,
+                           coarsen=int(coarsen), fs=SimpleNamespace(method=method))
+
+
 def export_of(products, out_dir, formats=("csv", "hdf5"), stem: str | None = None, say=print) -> tuple[list, int]:
-    """The void catalogue of a pipeline.SnapshotProducts written for other programs ('lamina export' on its grids with
-    this process's smoothing and gate, catalogue_args): <stem>.csv and/or <stem>.h5 under out_dir, one row per void with
-    the units of its columns and the settings the catalogue was built with (dtfelib.catalog.read_csv / read_hdf5 read
-    them back). Returns (paths, number of voids); no formats writes nothing and runs nothing ([], 0)."""
+    """The void catalogue of an output (output_of, or anything with its attributes) written for other programs
+    ('lamina export' on its grids with this process's smoothing and gate, catalogue_args): <stem>.csv and/or <stem>.h5
+    under out_dir, one row per void with the units of its columns and the settings the catalogue was built with.
+    Returns (paths, number of voids); no formats writes nothing and runs nothing ([], 0)."""
     import h5py
     p = products
     formats = tuple(formats)
@@ -181,27 +209,86 @@ def export_of(products, out_dir, formats=("csv", "hdf5"), stem: str | None = Non
     return paths, n
 
 
-def fields_of(products, tidal: bool = False, say=print) -> dict:
-    """What the field figure scripts measure on a pipeline.SnapshotProducts' smoothed contrast, from lamina ('lamina
-    fields' on its grids with this process's smoothing, catalogue_args; reused while grid and settings match), as
+def fields_args(tidal: bool = False) -> list:
+    """lamina fields' settings as this process has them: the catalogue's (catalogue_args), the saddles' gradient
+    threshold (config.GRADIENT_THRESHOLD) and --tidal."""
+    from . import config
+    return catalogue_args() + ["--gradient-threshold", repr(float(config.GRADIENT_THRESHOLD))] + (["--tidal"] if tidal else [])
+
+
+def fields_at(sim: str, snap, method: str = "auto", prefix: str | None = None, root=None, tidal: bool = False,
+              say=print) -> dict:
+    """What the field figure scripts measure on the smoothed contrast of snapshot 'snap' of 'sim', from lamina ('lamina
+    fields' on its grids with this process's smoothing, fields_args; reused while grid and settings match), as
     read_table gives it: the critical points ('minima', 'maxima', 'saddle1', 'saddle2' _coords/_values/_eigenvalues,
     with '@field_mean' and '@field_std'), the Hessian's eigenvalues on the three middle slices (eig<d>_lambda1..3,
     _trace, _det), the contrast and the potential there (delta_slice<d>, phi_slice<d>), the potential's maxima
-    (phi_maxima_coords/_values) and, with 'tidal', the tidal frame at the voids of voids_of's catalogue
-    (tidal_coords, tidal_eigenvalues, tidal_eigenvectors as numpy.linalg.eigh: ascending, one per column)."""
-    from . import config
-    p = products
-    method = getattr(p.fs, "method", None) or p.method
-    if int(getattr(p, "coarsen", 1)) > 1:
-        raise ValueError("lamina fields measures the grid itself, not a block-averaged one")
-    if not has_grids(p.sim, p.snapshot, method, p.prefix, p.data_root):
-        raise FileNotFoundError(f"no {method} density grid in snapshot {p.snapshot} of {p.sim}")
-    args = output_args(p.sim, p.snapshot, method, p.prefix, p.data_root) + catalogue_args()
-    args += ["--gradient-threshold", repr(float(config.GRADIENT_THRESHOLD))]
-    if tidal:
-        args.append("--tidal")
-    err = run("fields", *args, say=say)
+    (phi_maxima_coords/_values) and, with 'tidal', the tidal frame at the voids of the catalogue (tidal_coords,
+    tidal_eigenvalues, tidal_eigenvectors as numpy.linalg.eigh: ascending, one per column); '@box_mpc', '@n_grid'.
+    FileNotFoundError when the snapshot holds no density grid of that set."""
+    if not has_grids(sim, snap, method, prefix, root):
+        raise FileNotFoundError(f"no {method} density grid in snapshot {snap} of {sim}")
+    err = run("fields", *output_args(sim, snap, method, prefix, root), *fields_args(tidal), say=say)
     path = catalogue_path(err)
     if path is None:
         raise RuntimeError("lamina fields named no table file")
     return read_table(path)
+
+
+def fields_of(products, tidal: bool = False, say=print) -> dict:
+    """fields_at for a pipeline.SnapshotProducts (its simulation, snapshot, estimator, prefix and data root)."""
+    p = products
+    method = getattr(p.fs, "method", None) or p.method
+    if int(getattr(p, "coarsen", 1)) > 1:
+        raise ValueError("lamina fields measures the grid itself, not a block-averaged one")
+    return fields_at(p.sim, p.snapshot, method, p.prefix, p.data_root, tidal=tidal, say=say)
+
+
+def fieldstats_of(sim: str, snap, method: str = "auto", prefix: str | None = None, root=None, tidal: bool = False,
+                  seed: int | None = None, sections: bool = False, say=None) -> dict:
+    """The field figures' numbers ('lamina fieldstats' on fields_at's table): the critical points' heights nu per kind
+    (n_/density_/percent_<kind>, chi, nu_mean_/nu_std_/nu_median_<kind>; pdf_<kind> on pdf_centres with fit_<kind>
+    (A, mu, sigma) and fit_curve_<kind> on fine_x; cdf_<kind> at pdf_edges[1:]; normal_cdf; number_density_<kind> on
+    threshold_x), the eigenvalue percentiles (eigen_percentiles: rows lambda1..3, columns p0.5, p50, p99.5, |.|p99.5)
+    and, with 'tidal', the voids' alignment with the tidal axes (cos_<combo>, cos_hist_<combo> on cos_edges,
+    @mean_/@std_/@null_lo_/@null_hi_/@significant_<combo> for major_t3 and minor_t1) under config's permutation
+    settings and 'seed' (default config.CORRELATION_SEED); with 'sections', the deep voids on the three middle slices
+    (marks<d>: their centres within 5 cells, (u, v) in Mpc; ellipses<d>: (x, y, width, height, angle) where Explore's
+    ellipsoids cut slice d; slice_extent_mpc, cell_centres_mpc, '@n_deep'). '@fields' names fields_at's table."""
+    from . import config
+    extra = fields_args(tidal) + (["--sections"] if sections else [])
+    if tidal:
+        lo, hi = config.CORRELATION_BAND_PERCENTILES
+        extra += ["--seed", str(int(config.CORRELATION_SEED if seed is None else seed)),
+                  "--permutations", str(int(config.CORRELATION_N_PERMUTATIONS)), "--band", repr(float(lo)), repr(float(hi))]
+    return output_table("fieldstats", sim, snap, method, prefix, root, *extra, catalogue=False, say=say)
+
+
+def output_table(cmd: str, sim: str, snap, method: str = "auto", prefix: str | None = None, root=None, *extra,
+                 catalogue: bool = True, say=None) -> dict:
+    """'lamina <cmd>' on snapshot 'snap' of 'sim' (output_args), with this process's void-catalogue settings
+    (catalogue_args) unless 'catalogue' is False and the 'extra' arguments, written to a temporary file and read back
+    (read_table). FileNotFoundError when the snapshot holds no density grid of that set; RuntimeError when lamina
+    fails."""
+    import tempfile
+    if not has_grids(sim, snap, method, prefix, root):
+        raise FileNotFoundError(f"no {method} density grid in snapshot {snap} of {sim}")
+    with tempfile.TemporaryDirectory(prefix=f"lamina_{cmd}_") as work:
+        path = Path(work) / f"{cmd}.h5"
+        run(cmd, *output_args(sim, snap, method, prefix, root), "-o", path,
+            *(catalogue_args() if catalogue else []), *map(str, extra), say=say)
+        return read_table(path)
+
+
+def shapes_of(sim: str, snap, method: str = "auto", prefix: str | None = None, root=None,
+              sigma_cells: float | None = None, say=None) -> dict:
+    """The void shapes of a snapshot ('lamina shapes': per void b/a, c/a, e, p, T, their statistics, histograms, KDEs
+    with their 95/68/50% levels and BBKS's theory pdf) with this process's catalogue settings; 'sigma_cells': another
+    smoothing in cells with this process's footprint (as voids_of)."""
+    from . import config
+    if sigma_cells is None:
+        return output_table("shapes", sim, snap, method, prefix, root, say=say)
+    cat_args = catalogue_args()
+    gate = cat_args[cat_args.index("--gate"):] if "--gate" in cat_args else []
+    return output_table("shapes", sim, snap, method, prefix, root, "--smooth-cells", repr(float(sigma_cells)),
+                        "--footprint", str(int(config.FOOTPRINT_SIZE)), *gate, catalogue=False, say=say)

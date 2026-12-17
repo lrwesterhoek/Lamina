@@ -22,10 +22,10 @@ KIND_NAME = {"minima": "minimum", "saddle1": "1-saddle", "saddle2": "2-saddle", 
 KIND_LABEL = {"minima": "minima", "saddle1": "1-saddles", "saddle2": "2-saddles", "maxima": "maxima"}
 KIND_GLYPH = {"minima": "○", "saddle1": "×", "saddle2": "△", "maxima": "+"}
 KIND_COLOUR = {"minima": (80, 150, 255), "saddle1": (60, 200, 110), "saddle2": (200, 110, 255), "maxima": (255, 90, 80)}
-# the map's field -> the field lamina finds the critical points of (smooth scalars; the T-web's from the potential)
+# the map's field -> the field lamina finds the critical points of (smooth scalars; the potential's from the density)
 CRIT_FIELDS = {"density": "density", "divergence": "divergence", "divergence_streams": "divergence",
                "dispersion": "dispersion", "mass_flux_divergence": "mass_flux_divergence", "scalar": "scalar",
-               "tweb": "potential", "tweb_eigenvalues": "potential"}
+               "potential": "potential"}
 FIELD_TEXT = {"density": "the density contrast", "divergence": "the velocity divergence", "dispersion":
               "the velocity dispersion", "mass_flux_divergence": "the mass-flux divergence", "scalar": "the scalar",
               "potential": "the gravitational potential"}
@@ -37,7 +37,7 @@ CRIT_TIP = ("Draw the shown field's critical points, smoothed in 3D at the voids
             "periodic box minima − 1-saddles + 2-saddles − maxima = 0 exactly; each position is refined below a cell. "
             "In the density, 1-saddles sit in the walls between two voids and 2-saddles on the filaments between two "
             "clusters. Fields: density, velocity divergence, dispersion, mass-flux divergence, a custom scalar, and "
-            "the potential for the T-web.")
+            "the potential φ (where its grid is written).")
 PERSIST_TIP = ("Hide the minor points: a minimum's persistence is how far its basin fills before it spills over a "
                "1-saddle into a deeper one, a maximum's how far its peak drops before joining a higher one. For the "
                "density it is measured in ln(1 + δ), the log of the density ratio (0.1 = a basin 10% emptier than "
@@ -196,7 +196,7 @@ class CriticalMixin:
         fld = self.crit_field()
         if fld is None:
             return (f"the {self._req.get('field')} field has none worth drawing (they are drawn for the density, the "
-                    f"velocity divergence, the dispersion, a scalar and the T-web's potential)")
+                    f"velocity divergence, the dispersion, a scalar and the potential)")
         return ""
 
     def _crit_cache_key(self, o, fld: str):

@@ -8,11 +8,10 @@
 #include <cstdlib>
 #include <cmath>
 #include <limits>
-#include <sys/statvfs.h>
-#include <sys/stat.h>
+#include "posix_compat.h"
 #include <fstream>
-#include <dirent.h>
 #include <map>
+#include <set>
 #include <functional>
 #include <sstream>
 #include <optional>
@@ -247,6 +246,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     ps.faceCompact      = u.periodic and not u.psWindowOn;   // (ps_interpolation.cc fx.faceCompact)
     ps.noMassFlux       = u.psNoMassFlux;
     ps.noStreamAverage  = u.psNoStreamAverage;
+    ps.streamTwins      = u.psStreamTwinsAllowed;
 #endif
     // uField and aField each allocate their OWN full grids and coexist (two reserveMemory calls in DTFE.cpp), so
     // summing both is right. The deposit and post phases are disjoint peaks -> max, not sum.
@@ -322,7 +322,8 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     // beside the deposit phase's grids in the normalization (whose mass flux grid bCellDeposit books already:
     // autoTuneFaceOutputBytes), so the scratch volume holds bCellDeposit + normR there (the larger of that and bCell)
     double const normR = autoTuneStreamsTwinBytes(u.uField, ps) + autoTuneStreamsTwinBytes(u.aField, ps)
-                       + autoTuneFaceOutputBytes(u.uField, ps, false) + autoTuneFaceOutputBytes(u.aField, ps, false);
+                       + autoTuneFaceOutputBytes(u.uField, ps, false) + autoTuneFaceOutputBytes(u.aField, ps, false)
+                       + autoTuneExactExtrasBytes(u.uField, ps) + autoTuneExactExtrasBytes(u.aField, ps);
     autoTuneScratchSpaceCheck( u, scratchOn, gridTotal, std::max( bCell, bCellDeposit + normR ) );
 
     // ---- Is the IRREDUCIBLE term alone over budget? ---- If so ('fixed > budget', ps_planner.cc irreducibleCase), no
@@ -363,7 +364,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     // words per sub-grid cell in place of the 4 B float density (atomics, no private copies) and converts once after the
     // loop, when both coexist. The double build keeps its double sums. fxCell = the extra bytes per sub-grid cell while
     // the words live (the passes run one after the other: one grid).
-    bool const psDensity = u.uField.density or u.uField.velocity_tweb or u.aField.density or u.aField.velocity_tweb;
+    bool const psDensity = u.uField.density or u.aField.density;
     double const fxCell  = ( ps.phaseSpace and sizeof(Real) == 4 and psDensity ) ? 4. : 0.;
     // ... and the moment grids the same way: fxMom = the extra bytes per sub-grid cell while one pass's
     // words live (as many again as its Real moment grids: the larger pass), which also leave the private copies
@@ -536,7 +537,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     bool const gpuDeposit = metalActive and u.aField.selected();
     if ( gpuDeposit )
     {
-        bool const den  = u.aField.density or u.aField.velocity_tweb;
+        bool const den  = u.aField.density;
         bool const grad = u.aField.velocity_gradient or u.aField.selectedVelocityDerivatives();
         bool const faceSupplies = NO_DIM == 3 and grad and u.faceGradient and not Env::flag( "LAMINA_FACE_CHECK" );
         bool const gradDeposited = grad and not faceSupplies;
@@ -607,7 +608,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     // '_a' interpolation runs on, one per concurrent sub-domain call, which together cover the partition
     in.faceCell = ( NO_DIM == 3 and u.faceGradient and u.aField.selected()
                     and ( u.aField.velocity_gradient or u.aField.velocity_divergence or u.aField.velocity_shear
-                          or u.aField.velocity_vorticity or u.aField.velocity_vweb ) ) ? 9. * double(sizeof(double)) : 0.;
+                          or u.aField.velocity_vorticity ) ) ? 9. * double(sizeof(double)) : 0.;
     /* The CPU exact average's run-wide words (averaged_interpolation_1.cc Avg1Words): 8 B per component of each grid its loop
        deposits, over the cells of the sub-domain, beside the Real grids until the loop ends; one set per concurrent sub-domain
        call (together covering the partition, as faceCell). Only for a grid with a run-wide unit (RunUnits::has: not the scalar
@@ -621,16 +622,19 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     if ( cpuWords )
     {
         RunUnits const &ru = u.runUnits;
-        bool const den = ( u.aField.density or u.aField.velocity_tweb ) and ru.has( RU_DENSITY );
+        bool const den = u.aField.density and ru.has( RU_DENSITY );
         bool const vel = u.aField.velocity and ru.has( RU_VELOCITY );
         bool const grad = ( u.aField.velocity_gradient or u.aField.selectedVelocityDerivatives() )
                           and not ( NO_DIM == 3 and u.faceGradient and not Env::flag( "LAMINA_FACE_CHECK" ) )
                           and ru.has( RU_GRADIENT );
         bool const scal = u.aField.scalar and ru.has( RU_SCALAR );
         bool const sgrad = u.aField.scalar_gradient and ru.has( RU_SCALAR_GRADIENT );
+        bool const mom = u.aField.momentum and ru.has( RU_MOMENTUM );
+        bool const dgrad = u.aField.density_gradient and ru.has( RU_DENSITY_GRADIENT );
         in.bCpuWordCell = 8. * ( ( den ? 1. : 0. ) + ( vel ? double(noVelComp) : 0. )
                                  + ( grad ? double(noGradComp) : 0. ) + ( scal ? double(noScalarComp) : 0. )
-                                 + ( sgrad ? double(noScalarGradComp) : 0. ) );
+                                 + ( sgrad ? double(noScalarGradComp) : 0. ) + ( mom ? double(noVelComp) : 0. )
+                                 + ( dgrad ? double(NO_DIM) : 0. ) );
     }
 #else
     bool const cpuGradWords = false;

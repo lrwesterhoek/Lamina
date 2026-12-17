@@ -3,14 +3,11 @@
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from pathlib import Path
 
-import numpy as np
 import matplotlib.pyplot as plt
 
 from dtfelib.figures import save_figure
-from dtfelib import theory
 from dtfelib import config
 from dtfelib import figures as style
-from dtfelib import pipeline
 from dtfelib import lamina
 from dtfelib.cli import make_parser
 
@@ -21,40 +18,17 @@ OUTPUT_DIR = config.figures_path('smoothing_comparison')
 SIGMAS = list(config.SMOOTHING_COMPARISON_SIGMAS)
 PANEL_SNAPSHOTS = list(config.PANEL_SNAPSHOTS)
 
+# the statistics drawn, as 'lamina shapes' attributes (valid voids: 0 <= c/a <= b/a <= 1; e >= 0, |p| <= e)
+STATS = {'n_voids': '@n_voids', 'mean_ca': '@mean_ca', 'mean_e': '@mean_e', 'mean_p': '@mean_p',
+         'prolate_frac': '@prolate_p', 'prolate_frac_T': '@prolate_T'}
 
 
-def catalog_statistics(cat):
-    ax = np.asarray(cat['axis_ratios'])
-    bbks = np.asarray(cat['bbks_params'])
-
-    valid_ax = ~np.isnan(ax).any(axis=1)
-    valid_bbks = ~np.isnan(bbks).any(axis=1)
-    if valid_bbks.any():
-        e, p = bbks[valid_bbks, 0], bbks[valid_bbks, 1]
-        valid_phys = (e >= 0) & (p >= -e) & (p <= e)
-        e, p = e[valid_phys], p[valid_phys]
-    else:
-        e = p = np.array([])
-
-    return {
-        'n_voids': int(len(cat['coords'])),
-        'mean_ca': float(np.mean(ax[valid_ax, 1])) if valid_ax.any() else np.nan,
-        'mean_e': float(np.mean(e)) if e.size else np.nan,
-        'mean_p': float(np.mean(p)) if p.size else np.nan,
-        'prolate_frac': theory.shape_fractions(p)[0],
-        'prolate_frac_T': theory.triaxiality_fractions(ax[valid_ax, 0], ax[valid_ax, 1])[0],
-    }
-
-
-def catalog_for(snapshot, sigma, args):
-    """Void catalog for one (snapshot, sigma). Returns (catalog, fieldset)."""
-    if sigma == config.SMOOTHING_SIGMA_CELLS:
-        prod = pipeline.products(snapshot, sim=args.sim, method=args.method, prefix=args.prefix,
-                                 data_root=args.data_root)
-        return lamina.voids_of(prod), prod.fs
-    prod = pipeline.products(snapshot, sim=args.sim, method=args.method, prefix=args.prefix,
-                             data_root=args.data_root)
-    return lamina.voids_of(prod, sigma_cells=sigma), prod.fs
+def shapes_for(snapshot, sigma, args):
+    """The 'lamina shapes' table of one (snapshot, sigma): this process's catalogue at the analysis smoothing, else
+    the catalogue at 'sigma' cells with this process's footprint."""
+    at = None if sigma == config.SMOOTHING_SIGMA_CELLS else sigma
+    return lamina.shapes_of(args.sim, snapshot, args.method or 'auto', args.prefix, args.data_root, sigma_cells=at,
+                            say=print)
 
 
 def plot_statistic(rows, redshifts, snapshots, cell_mpc, key, ylabel, fname):
@@ -102,22 +76,24 @@ def main():
     rows = {}
     redshifts = {}
     cell_mpc = None
+    prolate_cut = 0.05
     for snap in snapshots:
         z_cfg = config.get_redshift(snap)
         z_cfg = float('nan') if z_cfg is None else z_cfg
         for sigma in SIGMAS:
             print(f"  snapshot {snap} (z={z_cfg:.2f}), sigma={sigma:g} cells")
             try:
-                cat, fs = catalog_for(snap, sigma, args)
+                t = shapes_for(snap, sigma, args)
             except FileNotFoundError:
                 print(f"    skipping snapshot {snap} (no {args.method} fields)")
                 continue
             except Exception as e:
                 print(f"    FAILED: {e}")
                 continue
-            cell_mpc = fs.cell_mpc
-            redshifts[snap] = fs.meta.redshift
-            rows[(snap, sigma)] = catalog_statistics(cat)
+            cell_mpc = t['@cell_mpc']
+            redshifts[snap] = t['@redshift']
+            prolate_cut = t['@prolate_cut']
+            rows[(snap, sigma)] = {k: t[a] for k, a in STATS.items()}
             print(f"    N={rows[(snap, sigma)]['n_voids']}, "
                   f"<e>={rows[(snap, sigma)]['mean_e']:.3f}, "
                   f"<p>={rows[(snap, sigma)]['mean_p']:.3f}")
@@ -133,7 +109,7 @@ def main():
     plot_statistic(rows, redshifts, snapshots, cell_mpc, 'mean_p',
                    r'Mean prolateness $\langle p \rangle$', 'smoothing_mean_p.png')
     plot_statistic(rows, redshifts, snapshots, cell_mpc, 'prolate_frac',
-                   f'Prolate fraction ($p < -{theory.PROLATE_CUT}$) [%]', 'smoothing_prolate_fraction.png')
+                   f'Prolate fraction ($p < -{prolate_cut:g}$) [%]', 'smoothing_prolate_fraction.png')
     plot_statistic(rows, redshifts, snapshots, cell_mpc, 'prolate_frac_T',
                    'Prolate fraction (axes $T > 2/3$) [%]', 'smoothing_prolate_fraction_T.png')
     plot_statistic(rows, redshifts, snapshots, cell_mpc, 'mean_ca',

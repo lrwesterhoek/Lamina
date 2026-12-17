@@ -51,19 +51,21 @@ void readBinaryFile(std::string filename,
 
     // the file stores float32: read it straight into the buffers in a single-precision build,
     // through a float32 staging block (widened) in a DOUBLE build
-    Real *positions  = readData->position(noParticles);
+    PosReal *positions = readData->position(noParticles);
     Real *weights    = readData->weight(noParticles);    // weights = particle masses
     Real *velocities = readData->velocity(noParticles);
 
-    auto readFloat32 = [&inputFile](Real *dest, size_t count)
+    auto readFloat32 = [&inputFile](auto *dest, size_t count)
     {
-#ifdef DOUBLE
-        std::vector<float> stage( count );
-        inputFile.read( reinterpret_cast<char *>(stage.data()), count * sizeof(float) );
-        for (size_t i = 0; i < count; ++i) dest[i] = Real( stage[i] );
-#else
-        inputFile.read( reinterpret_cast<char *>(dest), count * sizeof(float) );
-#endif
+        using T = std::remove_pointer_t<decltype(dest)>;
+        if constexpr ( sizeof(T) != sizeof(float) )
+        {
+            std::vector<float> stage( count );
+            inputFile.read( reinterpret_cast<char *>(stage.data()), count * sizeof(float) );
+            for (size_t i = 0; i < count; ++i) dest[i] = T( stage[i] );
+        }
+        else
+            inputFile.read( reinterpret_cast<char *>(dest), count * sizeof(float) );
     };
     readFloat32( positions,  size_t(noParticles) * NO_DIM );
     readFloat32( weights,    size_t(noParticles) );
@@ -140,7 +142,7 @@ void readBinaryFile_StructuredData(std::string filename,
     
     
     // copy the relevant information to the '*readData' structure
-    Real *positions = readData->position( noFinalPoints );
+    PosReal *positions = readData->position( noFinalPoints );
     Real *weights;
     if ( readMasses )
         weights     = readData->weight( noFinalPoints );    // weights = particle masses

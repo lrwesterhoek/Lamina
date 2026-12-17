@@ -254,14 +254,15 @@ def t_app_running_tab():
 try:
     ROOT, CUSTOM, PROCS = build()
     check("lamina runs parse == runspec.parse_run_args / _etime_seconds / _kind (command lines, ps times)", t_parse)
-    check("lamina runs now == runspec.running_now, dtfe_processes, memory_text (fake runs, a server, a check)", t_now)
+    check("lamina runs now == runspec.running_now, dtfe_processes, memory_text (fake runs, a server, a check)", t_now,
+          windows="the running processes are faked with a POSIX 'ps' listing, which the Windows build does not read")
     check("lamina runs now: the progress sidecars found (runspec.progress_files)", t_progress_files)
     check("lamina-app's Running now tab == the PySide6 launcher's (table texts row by row, the note)",
-          t_app_running_tab)
+          t_app_running_tab, windows="the running processes are faked with a POSIX 'ps' listing, which the Windows build does not read")
 finally:
     for p in PROCS if "PROCS" in globals() else []:
         try:
-            os.killpg(p.pid, signal.SIGKILL)
+            os.killpg(p.pid, signal.SIGKILL) if hasattr(os, "killpg") else p.kill()
         except OSError:
             pass
         p.wait()

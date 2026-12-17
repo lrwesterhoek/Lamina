@@ -249,14 +249,12 @@ class PlotSpec:
                 out.append(_rs.Step(name, a + self._void_args(key) + self._script_args(key), env))
                 if self.opt(key, "size_fixed_r"):
                     out.append(self._fixed_r_step(base, env))
-            elif key in ("voidprof", "webstreams", "pk", "skeleton"):
+            elif key in ("voidprof", "pk", "skeleton"):
                 # every caustic snapshot: the script picks them itself and ignores a snapshot list
                 every = key == "skeleton" and self.opt(key, "all_caustic")
                 a = base + ["--sim", self.sim] + ([] if every else ["--snaps", *map(str, snaps)]) + self._common()
                 if key == "voidprof" and self.opt(key, "sample") != "resolved":
                     a += ["--sample", str(self.opt(key, "sample"))]
-                if key == "webstreams" and self.opt(key, "web") != "both":
-                    a += ["--web", str(self.opt(key, "web"))]
                 if key == "pk":
                     if int(self.opt(key, "nbins")) != 40:
                         a += ["--n-bins", str(int(self.opt(key, "nbins")))]
@@ -306,11 +304,8 @@ class PlotSpec:
                     a += ["--min-ratio", f"{float(self.opt(key, 'min_ratio')):g}"]
                 if int(self.opt(key, "max_particles")) != 2_000_000:
                     a += ["--max-particles", str(int(self.opt(key, "max_particles")))]
-                if self.opt(key, "environment"):
-                    if self.opt(key, "raw"):
-                        a.append("--raw")
-                    if self.opt(key, "ps_gradient") != "mean-field":
-                        a += ["--ps-gradient", str(self.opt(key, "ps_gradient"))]
+                if self.opt(key, "environment") and self.opt(key, "raw"):
+                    a.append("--raw")
                 out.append(_rs.Step(name, a, env))
             elif key == "voidhalos":
                 a = base + ["--sim", self.sim, "--snaps", *map(str, snaps)] + self._common()

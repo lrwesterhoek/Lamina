@@ -40,7 +40,7 @@ struct vertexData : public Data_structure
     uint64_t _volAccHi;   // high limb of vertexDensity's exact star sum
 #endif
 #ifdef PHASE_SPACE
-    Pvector<Real,NO_DIM> _eulerianPos;   // triangulation vertices store Lagrangian coords in PS-DTFE mode
+    Pvector<PosReal,NO_DIM> _eulerianPos;   // triangulation vertices store Lagrangian coords in PS-DTFE mode (double: define.h)
     uint64_t _particleID;   // snapshot ParticleID (--ps-per-stream-ids)
     int32_t  _psDeg;   // --ps-vertex-mass: finite cells incident to this vertex
 #endif
@@ -81,8 +81,8 @@ struct vertexData : public Data_structure
     }
 
 #ifdef PHASE_SPACE
-    inline Pvector<Real,NO_DIM>& eulerianPosition() { return _eulerianPos; }
-    inline Real& eulerianPosition(int const i) { return _eulerianPos[i]; }
+    inline Pvector<PosReal,NO_DIM>& eulerianPosition() { return _eulerianPos; }
+    inline PosReal& eulerianPosition(int const i) { return _eulerianPos[i]; }
     inline uint64_t particleID() { return _particleID; }
     inline void setParticleID(uint64_t const id) { _particleID = id; }
     inline int32_t& psDegree() { return _psDeg; }

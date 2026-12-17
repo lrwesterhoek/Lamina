@@ -15,12 +15,13 @@
 #include <limits>
 #include <tuple>
 #include <string>
-#include <unistd.h>
+#include "../posix_compat.h"
 #include <vector>
 
 #include <omp.h>
 
 #include "cli.h"
+#include "fields_table.h"
 #include "grid_input.h"
 #include "ndfilter.h"
 #include "numpy_ops.h"
@@ -38,7 +39,6 @@ namespace fs = std::filesystem;
 namespace {
 
 constexpr const char* kFormat = "lamina-fields-1";
-constexpr double kGradientThreshold = 0.1;     // config.GRADIENT_THRESHOLD
 
 void say(const std::string& s) { std::cerr << s << std::endl; }
 
@@ -140,58 +140,23 @@ std::vector<double> values_at(const Grid<float>& g, const std::vector<Cell>& cel
 // float32 values as the table's float64 (exactly)
 std::vector<double> slice_values(const Grid<float>& g, int d) { return values_at(g, slice_cells(g.n0, d)); }
 
-bool writable_dir(const fs::path& d) { return access(d.c_str(), W_OK) == 0; }
+bool writable_dir(const fs::path& d) { return access(d.generic_string().c_str(), W_OK) == 0; }
 
 }  // namespace
 
-int run_fields(int argc, char** argv) {
-    std::string path, out, estimator;
-    double box_mpc = 0, grad_threshold = kGradientThreshold;
-    int threads = 0;
-    bool tidal = false;
-    CatalogueOptions o;
-    InputOverrides ov;
-    po::options_description opts(
-        "lamina fields <output> [options]\n\n"
-        "What the field figure scripts measure on the output's smoothed density contrast: its critical points (minima, "
-        "maxima and the two kinds of saddle, with the Hessian's eigenvalues there), the Hessian's eigenvalues, the "
-        "contrast and the potential on the three middle slices, the potential's maxima and, with --tidal, the tidal "
-        "tensor's eigen-frame at every void of the output's catalogue. The derivatives are taken in double precision "
-        "(--python: float32, as Python). One HDF5 table next to the grids (else in the cache folder), reused while the "
-        "grid and the settings are the same.\n\nOptions");
-    opts.add_options()
-        ("help,h", "this help")
-        ("out,o", po::value(&out), "the table to write (default: '<output>.fields.h5' next to the grids)")
-        ("tidal", po::bool_switch(&tidal), "also the tidal tensor's eigenvalues and eigenvectors at the catalogue's voids")
-        ("gradient-threshold", po::value(&grad_threshold), "a saddle's gradient, as a fraction of the largest (default 0.1)")
-        ("force", po::bool_switch(&o.force), "build again even when the table matches")
-        ("threads", po::value(&threads), "threads (default: all cores)");
-    add_catalogue_options(opts, o, ov, estimator, box_mpc);
-    po::options_description hidden;
-    hidden.add_options()("path", po::value(&path));
-    po::positional_options_description pos;
-    pos.add("path", 1);
-    po::options_description all;
-    all.add(opts).add(hidden);
-    po::variables_map vm;
-    if (!cli_parse("fields", argc, argv, all, pos, vm)) return 2;
-    if (vm.count("help")) {
-        std::cout << opts << std::endl;
-        return 0;
-    }
-    if (path.empty()) return say("lamina fields: give the output ('lamina fields --help')"), 2;
-    if (o.smooth_mpc > 0 && o.smooth_cells > 0) return say("lamina fields: give --smooth-mpc or --smooth-cells, not both"), 2;
-    if (!(grad_threshold > 0)) return say("lamina fields: --gradient-threshold must be positive"), 2;
-    if (o.coarsen > 1) return say("lamina fields: the fields are measured on the grid itself (no --coarsen)"), 2;
-    if (threads > 0) omp_set_num_threads(threads);
-    fftw_threads(omp_get_max_threads());
-    if (box_mpc > 0) ov.box_mpc = box_mpc;
-    ov.estimator = estimator;
-    try {
+std::string fields_table(const FieldsRequest& r) {
+    const std::string& path = r.path;
+    const std::string& out = r.out;
+    const CatalogueOptions& o = r.o;
+    const double grad_threshold = r.grad_threshold;
+    const bool tidal = r.tidal;
+    InputOverrides ov = r.ov;
+    if (r.box_mpc > 0) ov.box_mpc = r.box_mpc;
+    ov.estimator = r.estimator;
+    {
         const OutputInput in = find_output(path, ov);
         if (in.dim != 3 || !in.frame.periodic || in.kind != "grids") {
-            say("lamina fields: " + in.root + ": the fields need a periodic 3D grid set");
-            return 1;
+            throw std::runtime_error(in.root + ": the fields need a periodic 3D grid set");
         }
         const double cell = in.frame.cell_mpc;
         const bool production = !(o.smooth_mpc > 0) && !(o.smooth_cells > 0);
@@ -212,7 +177,7 @@ int run_fields(int argc, char** argv) {
                 fs::create_directories(dir);
                 char hx[20];
                 std::snprintf(hx, sizeof hx, "%016zx", std::hash<std::string>{}(in.root));
-                file = dir / (fs::path(in.root).filename().string() + "_" + hx + tag + ".h5");
+                file = dir / (fs::path(in.root).filename().generic_string() + "_" + hx + tag + ".h5");
             }
         }
         // the catalogue first (for --tidal): its file is part of what the table is checked against
@@ -227,7 +192,7 @@ int run_fields(int argc, char** argv) {
         // reuse
         if (!o.force && fs::is_regular_file(file)) {
             try {
-                TableReader t(file.string());
+                TableReader t(file.generic_string());
                 bool ok = t.attr_str("format") == kFormat && t.attr_str("grid") == in.density_path &&
                           t.attr_i64("grid_size") == in.stamp.at(0) && t.attr_i64("grid_mtime_ns") == in.stamp.at(1) &&
                           t.attr_f64("sigma_cells") == sigma && t.attr_i64("footprint") == fp &&
@@ -236,8 +201,8 @@ int run_fields(int argc, char** argv) {
                                      t.attr_i64("catalogue_voids") == int64_t(cr.cat.size()) &&
                                      t.attr_i64("catalogue_mtime_ns") == file_stamp(cr.file).mtime_ns;
                 if (ok) {
-                    say("lamina fields: " + file.string() + " (cached)");
-                    return 0;
+                    say("lamina fields: " + file.generic_string() + " (cached)");
+                    return file.generic_string();
                 }
             } catch (const std::exception&) {
             }
@@ -329,7 +294,7 @@ int run_fields(int argc, char** argv) {
         clock.mark("potential");
         const std::vector<Cell> phi_max = local_extrema(phi, fp, true, true);
         // the table
-        TableWriter t(file.string());
+        TableWriter t(file.generic_string());
         t.attr("format", kFormat);
         t.attr("grid", in.density_path);
         t.attr("grid_size", in.stamp.at(0));
@@ -427,11 +392,62 @@ int run_fields(int argc, char** argv) {
         say("lamina fields: " + std::to_string(minima.size()) + " minima, " + std::to_string(maxima.size()) +
             " maxima, " + std::to_string(saddles.size()) + " saddles, " + std::to_string(phi_max.size()) +
             " potential maxima" + (tidal ? ", the tidal frame at " + std::to_string(cr.cat.size()) + " voids" : "") +
-            " -> " + file.string());
+            " -> " + file.generic_string());
+        return file.generic_string();
+    }
+}
+
+void add_fields_options(po::options_description& opts, FieldsRequest& r) {
+    opts.add_options()
+        ("tidal", po::bool_switch(&r.tidal), "also the tidal tensor's eigenvalues and eigenvectors at the catalogue's voids")
+        ("gradient-threshold", po::value(&r.grad_threshold), "a saddle's gradient, as a fraction of the largest (default 0.1)")
+        ("force", po::bool_switch(&r.o.force), "build again even when the table matches");
+    add_catalogue_options(opts, r.o, r.ov, r.estimator, r.box_mpc);
+}
+
+std::string fields_request_problem(const FieldsRequest& r) {
+    if (r.path.empty()) return "give the output ('lamina fields --help')";
+    if (r.o.smooth_mpc > 0 && r.o.smooth_cells > 0) return "give --smooth-mpc or --smooth-cells, not both";
+    if (!(r.grad_threshold > 0)) return "--gradient-threshold must be positive";
+    if (r.o.coarsen > 1) return "the fields are measured on the grid itself (no --coarsen)";
+    return "";
+}
+
+int run_fields(int argc, char** argv) {
+    FieldsRequest r;
+    int threads = 0;
+    po::options_description opts(
+        "lamina fields <output> [options]\n\n"
+        "What the field figure scripts measure on the output's smoothed density contrast: its critical points (minima, "
+        "maxima and the two kinds of saddle, with the Hessian's eigenvalues there), the Hessian's eigenvalues, the "
+        "contrast and the potential on the three middle slices, the potential's maxima and, with --tidal, the tidal "
+        "tensor's eigen-frame at every void of the output's catalogue. The derivatives are taken in double precision "
+        "(--python: float32, as Python). One HDF5 table next to the grids (else in the cache folder), reused while the "
+        "grid and the settings are the same.\n\nOptions");
+    opts.add_options()
+        ("help,h", "this help")
+        ("out,o", po::value(&r.out), "the table to write (default: '<output>.fields.h5' next to the grids)")
+        ("threads", po::value(&threads), "threads (default: all cores)");
+    add_fields_options(opts, r);
+    po::options_description hidden;
+    hidden.add_options()("path", po::value(&r.path));
+    po::positional_options_description pos;
+    pos.add("path", 1);
+    po::options_description all;
+    all.add(opts).add(hidden);
+    po::variables_map vm;
+    if (!cli_parse("fields", argc, argv, all, pos, vm)) return 2;
+    if (vm.count("help")) {
+        std::cout << opts << std::endl;
         return 0;
-    } catch (const CatalogueRefused& e) {
-        say(std::string("lamina fields: ") + e.what());
-        return 1;
+    }
+    if (const std::string why = fields_request_problem(r); !why.empty())
+        return say("lamina fields: " + why), 2;
+    if (threads > 0) omp_set_num_threads(threads);
+    fftw_threads(omp_get_max_threads());
+    try {
+        fields_table(r);
+        return 0;
     } catch (const std::exception& e) {
         say(std::string("lamina fields: ") + e.what());
         return 1;

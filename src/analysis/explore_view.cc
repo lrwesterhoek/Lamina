@@ -12,6 +12,7 @@
 #include <fftw3.h>
 
 #include "ndfilter.h"
+#include "spectral.h"
 #include "npstats.h"
 #include "numpy_ops.h"
 #include "util.h"
@@ -93,20 +94,21 @@ std::vector<double> scaled(std::vector<double> values, bool log, bool floor_othe
 }
 
 std::pair<double, double> range_of(const std::vector<double>& data, double clip_lo, double clip_hi, bool symmetric) {
-    std::vector<double> finite;
-    finite.reserve(data.size());
-    for (double v : data)
-        if (std::isfinite(v)) finite.push_back(v);
+    return range_of(data.data(), int64_t(data.size()), clip_lo, clip_hi, symmetric);
+}
+
+std::pair<double, double> range_of(const double* data, int64_t n, double clip_lo, double clip_hi, bool symmetric) {
     double vmin = 0.0, vmax = 1.0;
-    if (!finite.empty()) {                      // (reordered: the largest magnitude below needs no order)
-        const auto p = np_percentiles(finite, {clip_lo, clip_hi});
+    const auto p = finite_percentiles(data, n, {clip_lo, clip_hi});
+    if (!std::isnan(p[0])) {                    // (NaN: no finite value)
         vmin = p[0];
         vmax = p[1];
     }
     if (symmetric) {
         double m = std::max(std::fabs(vmin), std::fabs(vmax));
         if (m == 0.0) {
-            for (double v : finite) m = std::max(m, std::fabs(v));
+            for (int64_t i = 0; i < n; i++)
+                if (std::isfinite(data[i])) m = std::max(m, std::fabs(data[i]));
             if (m == 0.0) m = 1.0;
         }
         vmin = -m;
@@ -118,15 +120,27 @@ std::pair<double, double> range_of(const std::vector<double>& data, double clip_
 
 std::pair<double, double> value_range(const std::vector<double>& values, bool log, double clip_lo, double clip_hi,
                                       bool symmetric, bool nodata) {
-    return range_of(scaled(values, log, !nodata), clip_lo, clip_hi, symmetric);
+    if (log && !(nodata && !symmetric)) return range_of(scaled(values, log, !nodata), clip_lo, clip_hi, symmetric);
+    return value_range(values.data(), int64_t(values.size()), log, clip_lo, clip_hi, symmetric, nodata);
+}
+
+std::pair<double, double> value_range(const double* values, int64_t n, bool log, double clip_lo, double clip_hi,
+                                      bool symmetric, bool nodata) {
+    if (!log) return range_of(values, n, clip_lo, clip_hi, symmetric);
+    if (nodata && !symmetric) {
+        // log10 of the positive values (the rest no value): the percentiles of their logs, found among the values
+        // themselves (log10 keeps their order) -- the same numbers, without a log for every value
+        const auto p = finite_percentiles(values, n, {clip_lo, clip_hi}, true, [](double x) { return std::log10(x); });
+        double vmin = 0.0, vmax = 1.0;
+        if (!std::isnan(p[0])) vmin = p[0], vmax = p[1];
+        if (!(vmax > vmin)) vmax = vmin + 1.0;
+        return {vmin, vmax};
+    }
+    return range_of(scaled(std::vector<double>(values, values + n), log, !nodata), clip_lo, clip_hi, symmetric);
 }
 
 Colored colorize(std::vector<double> values, const std::string& cmap, bool log, double clip_lo, double clip_hi,
                  bool symmetric, std::optional<std::pair<double, double>> vrange, bool nodata) {
-    if (cmap == kWebCmap) {
-        log = symmetric = false;
-        vrange = std::pair<double, double>{kWebRange[0], kWebRange[1]};
-    }
     const std::vector<double> data = scaled(std::move(values), log, !nodata);
     double vmin, vmax;
     if (vrange) {
@@ -258,6 +272,117 @@ void smooth2_fft(Plane& p, double sigma_rows, double sigma_cols, bool wrap, doub
             gaussian_filter_axes(p, one, edge);
         }
     }
+}
+
+namespace {
+// one 2D r2c / c2r plan pair per plane shape, made once (single-threaded plans: the planes run side by side)
+struct Plans2D {
+    fftw_plan fwd = nullptr, inv = nullptr;
+};
+Plans2D plans_2d(int64_t n0, int64_t n1) {
+    static std::mutex m;
+    static auto& kept = *new std::map<std::pair<int64_t, int64_t>, Plans2D>;
+    std::lock_guard<std::mutex> l(m);
+    auto it = kept.find({n0, n1});
+    if (it != kept.end()) return it->second;
+    static std::once_flag safe;
+    std::call_once(safe, [] { fftw_make_planner_thread_safe(); });
+    const int64_t H = n1 / 2 + 1;
+    double* r = fftw_alloc_real(size_t(n0 * n1));
+    fftw_complex* c = fftw_alloc_complex(size_t(n0 * H));
+    Plans2D p;
+    plan_one_threaded([&] {
+        p.fwd = fftw_plan_dft_r2c_2d(int(n0), int(n1), r, c, FFTW_ESTIMATE);
+        p.inv = fftw_plan_dft_c2r_2d(int(n0), int(n1), c, r, FFTW_ESTIMATE);
+    });
+    fftw_free(c);
+    fftw_free(r);
+    if (!p.fwd || !p.inv) throw std::runtime_error("FFTW could not plan a plane's transform");
+    return kept[{n0, n1}] = p;
+}
+
+// the spectrum of the Gaussian's weights wrapped on a circle of n cells: sum_j w_j cos(2 pi f j / n) (real: they are
+// symmetric), for f < nf
+std::vector<double> wrapped_kernel(const std::vector<double>& w, int64_t n, int64_t nf) {
+    const int64_t lw = int64_t(w.size()) / 2;
+    std::vector<double> K(static_cast<size_t>(nf));
+    for (int64_t f = 0; f < nf; f++) {
+        double s = w[size_t(lw)];
+        for (int64_t j = 1; j <= lw; j++)
+            s += 2.0 * w[size_t(lw + j)] * std::cos(2.0 * M_PI * double((f * j) % n) / double(n));
+        K[size_t(f)] = s;
+    }
+    return K;
+}
+}  // namespace
+
+bool smooth_periodic_fft(const double* in, int64_t n0, int64_t n1, double sigma, double* out) {
+    if (!(sigma > 0)) {
+        if (out != in) std::copy(in, in + n0 * n1, out);
+        return true;
+    }
+    for (int64_t i = 0; i < n0 * n1; i++)
+        if (!std::isfinite(in[i])) return false;
+    const Plans2D plans = plans_2d(n0, n1);
+    const int64_t H = n1 / 2 + 1;
+    struct Kernel {                             // the last sigma's spectra (a range's planes share one)
+        double sigma = 0;
+        int64_t n0 = 0, n1 = 0;
+        std::vector<double> K0, K1;
+    };
+    thread_local Kernel kern;
+    if (kern.sigma != sigma || kern.n0 != n0 || kern.n1 != n1) {
+        const std::vector<double> w = gaussian_weights(sigma);
+        kern.K0 = wrapped_kernel(w, n0, n0);
+        kern.K1 = wrapped_kernel(w, n1, H);
+        kern.sigma = sigma, kern.n0 = n0, kern.n1 = n1;
+    }
+    const std::vector<double>& K0 = kern.K0;
+    const std::vector<double>& K1 = kern.K1;
+    struct Buf {
+        int64_t n0 = 0, n1 = 0;
+        double* r = nullptr;
+        fftw_complex* c = nullptr;
+        ~Buf() {
+            fftw_free(r);
+            fftw_free(c);
+        }
+    };
+    thread_local Buf b;
+    if (b.n0 != n0 || b.n1 != n1) {
+        fftw_free(b.r);
+        fftw_free(b.c);
+        b.r = fftw_alloc_real(size_t(n0 * n1));
+        b.c = fftw_alloc_complex(size_t(n0 * H));
+        if (!b.r || !b.c) throw std::bad_alloc();
+        b.n0 = n0, b.n1 = n1;
+    }
+    // straight from 'in' and into 'out' when their SIMD alignment is the plans' (an r2c keeps its input), else
+    // through the thread's own buffer
+    double* const vin = const_cast<double*>(in);
+    if (fftw_alignment_of(vin) == fftw_alignment_of(b.r)) {
+        fftw_execute_dft_r2c(plans.fwd, vin, b.c);
+    } else {
+        std::copy(in, in + n0 * n1, b.r);
+        fftw_execute_dft_r2c(plans.fwd, b.r, b.c);
+    }
+    const double norm = 1.0 / double(n0 * n1);
+    for (int64_t i = 0; i < n0; i++) {
+        const double k0 = K0[size_t(i)] * norm;
+        fftw_complex* row = b.c + i * H;
+        for (int64_t k = 0; k < H; k++) {
+            const double g = k0 * K1[size_t(k)];
+            row[k][0] *= g;
+            row[k][1] *= g;
+        }
+    }
+    if (fftw_alignment_of(out) == fftw_alignment_of(b.r)) {
+        fftw_execute_dft_c2r(plans.inv, b.c, out);
+    } else {
+        fftw_execute_dft_c2r(plans.inv, b.c, b.r);
+        std::copy(b.r, b.r + n0 * n1, out);
+    }
+    return true;
 }
 
 namespace {

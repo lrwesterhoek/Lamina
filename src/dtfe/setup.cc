@@ -283,17 +283,12 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
     // ... and the regular part's own gradient, shear and vorticity are kept beside the mean flow's where the user's
     // '_a' fields write the mean flow's: the normalization reads this mask, since the copy
     // above keeps only the gradient
-    // ('--ps-no-stream-average': no regular part deposited, so no twins)
+    // ('--ps-no-stream-average': no regular part deposited, so no twins; '--ps-stream-twins': only those it names)
     state.options.psStreamsTwins = userOptions.faceGradient and not userOptions.psNoStreamAverage
         ? ( ( userOptions.aField.velocity_gradient ? 1u : 0u ) | ( userOptions.aField.velocity_shear ? 2u : 0u )
-            | ( userOptions.aField.velocity_vorticity ? 4u : 0u ) )
+            | ( userOptions.aField.velocity_vorticity ? 4u : 0u ) ) & userOptions.psStreamTwinsAllowed
         : 0u;
 #endif
-    // the T-web is computed from the density grid (tidal tensor): make sure density is interpolated. Drop the tweb flag from the internal
-    // copy: the interpolation never fills the T-web grids, so keeping it only makes reserveMemory pre-allocate them during the partition
-    // loop; computeTidalWebClassification() re-creates them from the summed density.
-    if ( userOptions.uField.velocity_tweb ) { state.options.uField.density = true; state.options.uField.velocity_tweb = false; }
-    if ( userOptions.aField.velocity_tweb ) { state.options.aField.density = true; state.options.aField.velocity_tweb = false; }
 
     // restrict the data to the user-defined region (plus padding) and treat it as a standalone non-periodic box
     if ( userOptions.regionOn )
@@ -512,16 +507,18 @@ static void dtfePrepareSubdomains(vector<Particle_data> *partParticles, vector<S
 // [-L/2, L/2]; otherwise boundary particles get displacements near L and huge spurious simplices.
 static void psUnwrapEulerian(std::vector<Particle_data> &particles, User_options &options)
 {
-    Real eulerLen[NO_DIM];
+    // in the positions' own type (PosReal, double in PS-DTFE): a Real displacement rounded every Eulerian position to
+    // float in the single-precision build, which moved caustic cells' exact averages by up to 40%
+    PosReal eulerLen[NO_DIM];
     for (int d=0; d<NO_DIM; ++d)
-        eulerLen[d] = options.boxCoordinates[2*d+1] - options.boxCoordinates[2*d];
+        eulerLen[d] = PosReal(options.boxCoordinates[2*d+1]) - PosReal(options.boxCoordinates[2*d]);
     for (size_t i = 0; i < particles.size(); ++i)
         for (int d = 0; d < NO_DIM; ++d)
         {
-            Real s = particles[i].pos[d] - particles[i].lagPos[d];
-            s = std::fmod(s + eulerLen[d] * Real(0.5), eulerLen[d]);
-            if (s < Real(0.)) s += eulerLen[d];
-            s -= eulerLen[d] * Real(0.5);
+            PosReal s = particles[i].pos[d] - PosReal(particles[i].lagPos[d]);
+            s = std::fmod(s + eulerLen[d] * PosReal(0.5), eulerLen[d]);
+            if (s < PosReal(0.)) s += eulerLen[d];
+            s -= eulerLen[d] * PosReal(0.5);
             particles[i].pos[d] = particles[i].lagPos[d] + s;
         }
 }
@@ -540,13 +537,14 @@ static void fixedShareDropsReact(User_options const &userOptions)
         "velocity moment", "dispersion second moment", "velocity-gradient moment", "moment weight",
         "exact multiplicity", "dispersion mean", "dispersion weight", "scalar moment", "scalar-gradient moment",
         "released multiplicity", "mass (density)", "exact-deposit weight totals", "face velocity flux (--face-gradient)",
-        "face stream flux (--face-gradient)", "face mass flux (--face-gradient)", "" };
+        "face stream flux (--face-gradient)", "face mass flux (--face-gradient, also the density-weighted derivatives)",
+        "face density (--face-gradient, densityGradient_a)" };
 #else
-    // the standard deposits' grids (the GPU's, dtfe_gpu_fixed.h; the CPU exact average's run-wide words,
+    // the standard deposits' grids (the GPU's, dtfe_gpu_fixed.h; the CPU exact average's run-wide words (slots 7, 8: its exact extras),
     // averaged_interpolation_1.cc Avg1Words), then the face pass's words (avg1FacePass)
     static char const *const names[FX_DROP_SLOTS] = {
         "density", "velocity", "velocity gradient", "scalar", "scalar gradient", "face velocity flux (--face-gradient)",
-        "", "", "", "", "", "", "", "", "", "" };
+        "", "momentum (momentum_a)", "density gradient (densityGradient_a)", "", "", "", "", "", "", "" };
 #endif
     unsigned long long total = 0;
     std::string what;

@@ -59,7 +59,7 @@ def build(tmp):
     s4 = root / "TNG50" / "TNG50-3-Dark" / "snapdir_004"
     snapshot(s4 / "combined_004.hdf5")
     for sfx, nc in (("a_den", 1), ("a_vel", 3), ("a_streams", 1), ("a_velDiv", 1), ("a_velShear", 5),
-                    ("a_velDivStreams", 1), ("a_tweb", 1), ("a_twebEig", 3), ("a_causticClass", 1)):
+                    ("a_velDivStreams", 1), ("a_causticClass", 1)):
         grid(s4 / f"ps_output.{sfx}", 16, nc, rng=rng, kind="streams" if "streams" in sfx else "smooth")
     for sfx, nc in (("den", 1), ("vel", 3), ("velGrad", 9), ("velVort", 3)):
         grid(s4 / f"output.{sfx}", 16, nc)
@@ -68,6 +68,15 @@ def build(tmp):
     grid(s4 / "ps_mw.a_velDisp", 16, 1, cut=4)                          # interrupted: left out
     (s4 / "ps_mw.runlog").write_text("PS-DTFE ...\n  --scalar-dataset Potential --field scalar_a\n")
     grid(s4 / "ps_mw.a_scalar", 16)
+    # face-gradient runs without the stream-average twins (PS_STREAM_TWINS=none): '.a_massFluxDiv' marks one, the run
+    # log's 'velocity gradient' line the other
+    for sfx, nc in (("a_den", 1), ("a_vel", 3), ("a_streams", 1), ("a_velDiv", 1), ("a_velShear", 5),
+                    ("a_massFluxDiv", 1)):
+        grid(s4 / f"ps_flux.{sfx}", 16, nc, rng=rng, kind="streams" if "streams" in sfx else "smooth")
+    for sfx, nc in (("a_den", 1), ("a_vel", 3), ("a_streams", 1), ("a_velDiv", 1)):
+        grid(s4 / f"ps_log.{sfx}", 16, nc, rng=rng, kind="streams" if "streams" in sfx else "smooth")
+    (s4 / "ps_log.runlog").write_text("PS-DTFE ...\n\t velocity gradient      : from EXACT FACE sums, the gradient of "
+                                      "the volume-weighted MEAN velocity (the default where it applies)\n")
     # no group folder, float64, no header file (no box, no redshift)
     s99 = root / "TNG100-3" / "snapdir_099"
     for sfx, nc in (("a_den", 1), ("a_vel", 3)):
@@ -176,6 +185,8 @@ def t_outputs(tmp):
         if not close(g, w):
             bad.append((w["title"], {k: (g.get(k), w[k]) for k in w if not close(g.get(k), w[k])}))
     assert not bad, json.dumps(bad, indent=1, ensure_ascii=False, default=str)[:4000]
+    face = {Path(w["root"]).name: w["face_gradient"] for w in want if Path(w["root"]).parent.name == "snapdir_004"}
+    assert face.get("ps_output") and face.get("ps_flux") and face.get("ps_log") and not face.get("ps_mw"), face
     # an empty data root names none (not the working directory)
     assert lamina("outputs", "--root", "") == [] == G.find_outputs("", [])
     return f"{len(got)} runs: " + ", ".join(sorted({f"{g['dim']}D {g['estimator']}" for g in got}))

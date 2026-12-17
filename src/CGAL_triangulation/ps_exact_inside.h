@@ -12,8 +12,8 @@
 namespace psExactInside {
 
 // The canonical-image frame. canonHi/canonL are Real and computed exactly like the
-// periodic-copy generators' box length, so canonicalCoord replays the very float additions
-// that created the copies.
+// periodic-copy generators' box length, so canonicalCoord replays the very additions (in PosReal,
+// define.h: double in PS-DTFE) that created the copies.
 struct Frame
 {
     bool   periodic = false;
@@ -41,11 +41,11 @@ struct Frame
         // a handful of double roundings, bounded generously
         roundAbs = 8. * std::numeric_limits<double>::epsilon() * scale;
         // per-vertex gap between the wrapped Eulerian geometry (psFilterCell / the standard
-        // worker's wrap: one Real +-L) and the canonical one (up to two Real +L): at most
-        // three half-ulp roundings at magnitude <= 2.5 L, i.e. <= 1.25 eps_Real * scale;
+        // worker's wrap: one PosReal +-L) and the canonical one (up to two PosReal +L): at most
+        // three half-ulp roundings at magnitude <= 2.5 L, i.e. <= 1.25 eps_PosReal * scale;
         // taken with a 3x margin. Zero without periodicity (no wraps, no copies).
         epsAbs = periodic
-               ? 4. * double( std::numeric_limits<Real>::epsilon() ) * scale + 4. * roundAbs
+               ? 4. * double( std::numeric_limits<PosReal>::epsilon() ) * scale + 4. * roundAbs
                : 4. * roundAbs;
     }
 };
@@ -61,10 +61,10 @@ inline bool inverseNd(double const m[NO_DIM][NO_DIM], double inv[NO_DIM][NO_DIM]
 }
 
 
-// Canonical image of a stored Eulerian coordinate. Every periodic copy must be ONE Real addition of +-L to the original
+// Canonical image of a stored Eulerian coordinate. Every periodic copy must be ONE PosReal addition of +-L to the original
 // (DTFE.cpp, subpartition.h, findParticlesInBox), and +L drops low bits when the original is small. Replaying +L until the
 // value reaches the top of the box maps the original and its copies to the same float (a -L copy is exact by Sterbenz).
-inline Real canonicalCoord(Frame const &F, Real v, int d)
+inline PosReal canonicalCoord(Frame const &F, PosReal v, int d)
 {
     if ( not F.periodic ) return v;
     for (int k = 0; k < 8 && v < F.canonHi[d]; ++k)
@@ -119,7 +119,7 @@ inline int orient0Sos(double const a[NO_DIM], double const b[NO_DIM], double con
 // the point at the origin, replacing vertex i by it gives the sub-tetrahedron orientation
 // (-1)^i det[the other three, in index order]; the point is inside iff all four match the
 // tetrahedron's own orientation. Folded (negatively oriented) streams work unchanged.
-inline bool exactInside(Frame const &F, Real const cv[NO_DIM+1][NO_DIM], double const pc[NO_DIM])
+inline bool exactInside(Frame const &F, PosReal const cv[NO_DIM+1][NO_DIM], double const pc[NO_DIM])
 {
     typedef K::Point_3 P3;
     double dv[NO_DIM+1][NO_DIM];
@@ -162,7 +162,7 @@ inline int orient0Sos(double const a[NO_DIM], double const b[NO_DIM])
 // at the origin, the sub-triangles (O,v1,v2), (O,v2,v0), (O,v0,v1) must all share the triangle's
 // orientation; an edge shared by two triangles is seen in opposite directions, so a point on it
 // goes to exactly one of them. Folded (negatively oriented) streams work unchanged.
-inline bool exactInside(Frame const &F, Real const cv[NO_DIM+1][NO_DIM], double const pc[NO_DIM])
+inline bool exactInside(Frame const &F, PosReal const cv[NO_DIM+1][NO_DIM], double const pc[NO_DIM])
 {
     typedef K::Point_2 P2;
     double dv[NO_DIM+1][NO_DIM];
@@ -183,7 +183,7 @@ inline bool exactInside(Frame const &F, Real const cv[NO_DIM+1][NO_DIM], double 
 // Per-tetrahedron state of the canonical tiers, built lazily on the first undecided point.
 struct TetTest
 {
-    Real   cv[NO_DIM+1][NO_DIM];   // canonical vertex coordinates (the exact test's geometry)
+    PosReal cv[NO_DIM+1][NO_DIM];  // canonical vertex coordinates (the exact test's geometry; PosReal, define.h)
     double invC[NO_DIM][NO_DIM];   // inverse of the canonical edge matrix (fast classification)
     double band = 0.;              // barycentric uncertainty of the fast classification
     bool   ready = false;
@@ -193,7 +193,7 @@ struct TetTest
 // rawPos: the STORED (unwrapped) Eulerian vertex positions -- the ones canonicalCoord maps to
 // a single image per particle.
 #if NO_DIM==3
-inline void tetTestSetup(Frame const &F, Real const rawPos[NO_DIM+1][NO_DIM], TetTest &T)
+inline void tetTestSetup(Frame const &F, PosReal const rawPos[NO_DIM+1][NO_DIM], TetTest &T)
 {
     for (int v = 0; v <= NO_DIM; ++v)
         for (int d = 0; d < NO_DIM; ++d)
@@ -264,7 +264,7 @@ inline void tetTestSetup(Frame const &F, Real const rawPos[NO_DIM+1][NO_DIM], Te
     T.ready = true;
 }
 #else
-inline void tetTestSetup(Frame const &F, Real const rawPos[NO_DIM+1][NO_DIM], TetTest &T)
+inline void tetTestSetup(Frame const &F, PosReal const rawPos[NO_DIM+1][NO_DIM], TetTest &T)
 {
     for (int v = 0; v <= NO_DIM; ++v)
         for (int d = 0; d < NO_DIM; ++d)
@@ -359,7 +359,7 @@ inline int fineClassify(double const inv[NO_DIM][NO_DIM], double const rel[NO_DI
 
 // Tiers 2 and 3, for a point tier 1 could not decide: pc = the query in the canonical frame
 // (canonicalQuery), rawPos = the tetrahedron's stored vertex positions.
-inline bool canonicalInside(Frame const &F, Real const rawPos[NO_DIM+1][NO_DIM], TetTest &T,
+inline bool canonicalInside(Frame const &F, PosReal const rawPos[NO_DIM+1][NO_DIM], TetTest &T,
                             double const pc[NO_DIM])
 {
     if ( not T.ready ) tetTestSetup( F, rawPos, T );

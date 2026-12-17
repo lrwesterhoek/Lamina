@@ -29,8 +29,7 @@
 #include <cstring>
 #include <cmath>
 #include <cerrno>
-#include <sys/stat.h>
-#include <sys/resource.h>
+#include "posix_compat.h"
 #ifdef __APPLE__
 #include <sys/sysctl.h>
 #endif
@@ -89,6 +88,7 @@ User_options::User_options()
     parallelTriangulationForced = false;  // --parallel-triangulation
     sequentialTriangulation = false;
     autoTuneReport = false;
+    listOutputs = false;
     maxConcurrentOn = false;  // when neither --partition nor --max-concurrent is given, the auto-tuner picks them (auto_tune.h)
     runMode = RunMode::Balanced;      // resolveRunMode: --run-mode, else LAMINA_RUN_MODE, else the binaries' default (balanced; performance inside a batch job)
     runModeSource = "";
@@ -168,7 +168,6 @@ User_options::User_options()
     MpcValue = Real(MPC_UNIT);
     extensive = false;
     approxPSD = false;
-    lambda_th = Real(0.3);   // '--lambda-th' (its default_value, which po::notify writes, is the same)
     hubbleParam = Real(-1.);
     scaleFactor = Real(-1.);
     verboseLevel = 3;
@@ -312,9 +311,18 @@ void User_options::addOptions(po::options_description &allOptions,
                     "  vorticity = \tthe velocity vorticity.\n"
                     "  velocityStd_a = \tthe velocity standard deviation in each cell (standard DTFE with '--average-method "
                     "2' only; no unaveraged form).\n"
+                    "  momentum_a = \tthe cell average of the momentum (rho/rho_bar) v, to '.a_momentum' (3D, the exact "
+                    "average on the CPU only; no unaveraged form; PS-DTFE: summed over the streams).\n"
+                    "  densityGradient_a = \tthe cell average of grad(rho/rho_bar) per Mpc, to '.a_denGrad' (3D, the exact "
+                    "average on the CPU only; PS-DTFE also needs '--face-gradient'; no unaveraged form).\n"
 #ifdef PHASE_SPACE
                     "  dispersion = \t[PS-DTFE only] the mass-weighted velocity dispersion between streams: its trace to "
                     "'.velDisp', the whole tensor to '.velDispTensor'; ~0 where there is one stream.\n"
+                    "  velocityRho_a, divergenceRho_a, shearRho_a, vorticityRho_a = \t[PS-DTFE only] the DENSITY-WEIGHTED "
+                    "velocity sum_s rho_s v_s / sum_s rho_s (Hahn, Angulo & Abel 2015; 'velocity_a' weights the streams "
+                    "equally) and its divergence, shear and vorticity, to '.a_velRho', '.a_velDivRho', '.a_velShearRho', "
+                    "'.a_velVortRho' (3D, the exact deposit on the CPU only; the derivatives from the face sums of the "
+                    "momentum and the density, so they need '--face-gradient', the default; no unaveraged form).\n"
                     "  (PS-DTFE: the velocity, gradient and scalar fields are volume-weighted over the streams in a cell, "
                     "the dispersion mass-weighted. With the exact deposit the gradient fields are those of the mean "
                     "velocity, as in standard DTFE (see '--face-gradient'); otherwise they average each stream's own "
@@ -326,18 +334,9 @@ void User_options::addOptions(po::options_description &allOptions,
                     "  scalarGradient = \tthe gradient of the scalar value.\n"
 #endif
 #ifdef VELOCITY
-                    "  tweb = \tthe T-web class (0 void, 1 wall, 2 filament, 3 node; in 2D 0 void, 1 filament, 2 node) and "
-                    "the eigenvalues of the tidal tensor, from the density grid (periodic box only; adds the density). The "
-                    "grid is not smoothed, so the classes depend on the cell size: smooth the density yourself before "
-                    "quoting web fractions. See '--lambda-th'.\n"
-                    "  vweb = \tthe V-web class (the same numbers) and the eigenvalues of the velocity shear tensor.\n"
 #endif
             )
-            ("lambda-th", po::value<Real>(&(this->lambda_th))->default_value(Real(0.3), "0.3"), "the eigenvalue threshold of the T-web and V-web classes: a cell collapses along each axis whose "
-                    "eigenvalue is above it. 0 classifies by the eigenvalues' signs alone.")
             ("mean-density", po::value<Real>(&averageDensity), "supply a value to be used to scale the density. If none is supplied, the average density will be used for this task.")
-            ("hubble", po::value<Real>(&(this->hubbleParam)), "Hubble parameter h for T-web/V-web normalization (H=100 h km/s/Mpc). If not specified, the value is read from the simulation file header.")
-            ("scale-factor", po::value<Real>(&(this->scaleFactor)), "scale factor a of the snapshot, used to convert Gadget u-velocities (u = v_pec/sqrt(a)) to peculiar km/s in the V-web normalization. If not specified, the value is read from the simulation file header ('Time'); pass it explicitly for inputs whose header lacks it.")
             ("scalars-extensive", "specify that all the fields under 'scalar fields' are extensive quantities. If this option is missing than the code treats the variables as intensive fields. This option is important only when using the TSC or SPH interpolation methods applied to the scalar variable.")
 #ifndef PHASE_SPACE
             ("approx-phase-space-density", "standard DTFE (not the PS-DTFE estimator): the approximate phase-space density f = rho * g, with g the "
@@ -388,10 +387,11 @@ void User_options::addOptions(po::options_description &allOptions,
     deviceOptions.add_options()
 #ifdef PHASE_SPACE
             ("gpu", po::bool_switch(&(this->gpuAlias)), "PS-DTFE: run the grid deposit on the GPU (a GPU build, 'make PS-DTFE METAL=1' on Apple Silicon; "
-                    "elsewhere ignored with a warning). Without it the program picks the GPU wherever the deposit can run "
-                    "there, else the CPU. LAMINA_GPU=1 or 0 pins the device; the flag beats it. The grids match the CPU's to "
-                    "float rounding, but the unaveraged velocity-derivative grids can differ more in single cells (float on "
-                    "the GPU, double on the CPU). The run log's 'PS deposit' line says which device ran and why.")
+                    "elsewhere ignored with a warning). Without it the exact deposit runs on the CPU (its geometry in double: "
+                    "the GPU's float32 clipping can put a few percent of a thin caustic tetrahedron's share in the wrong "
+                    "cell) unless a '--gpu-share' other than 0 asks for the GPU, and the sampled deposit on the GPU where it "
+                    "runs there. LAMINA_GPU=1 or 0 pins the device; the flag beats it. The run log's 'PS deposit' line says "
+                    "which device ran and why.")
 #else
             ("gpu", po::bool_switch(&(this->gpuAlias)), "standard DTFE: run the volume-averaged ('_a') interpolation on the GPU (a GPU build, 'make DTFE "
                     "METAL=1' on Apple Silicon; elsewhere ignored with a warning). Without it the program picks the GPU for "
@@ -400,6 +400,12 @@ void User_options::addOptions(po::options_description &allOptions,
                     "differ more (samples on a cell face). Unaveraged fields and method 2 run on the CPU. The run log's "
                     "''_a' interpolation' line says which device ran and why.")
 #endif
+            ("exact-extras-cpu-only", po::bool_switch(&(this->exactExtrasCpuOnly)), "both binaries (3D): 'momentum_a' and "
+                    "'densityGradient_a' (and PS-DTFE's density-weighted 'velocityRho_a', 'divergenceRho_a', 'shearRho_a', "
+                    "'vorticityRho_a') are deposited on the CPU only, so a run that asks for them otherwise leaves the GPU. "
+                    "With this flag the device is picked as without them, and a deposit on the GPU leaves them out with a note "
+                    "('lamina meanfield' then makes the first two from the grids). 'lamina run' gives it when MEAN_FIELD_EXTRA "
+                    "or PS_DENSITY_WEIGHTED names them.")
             ("run-mode", po::value<std::string>(), "How hard the run may lean on the machine: performance, balanced (the default) or gentle. Performance "
                     "uses every core and long GPU buffers; balanced the performance cores less a quarter and short GPU "
                     "buffers, so the display stays smooth; gentle half the performance cores and, on Linux, a lower "
@@ -438,6 +444,7 @@ void User_options::addOptions(po::options_description &allOptions,
                     "directory must be on a local, non-synced volume with room for the grids (iCloud paths are refused); "
                     "LAMINA_SCRATCH_MIN_GB changes the 1 GB threshold. PS-DTFE also spills partitions waiting for their merge "
                     "here (see '--ps-merge').")
+            ("list-outputs", po::bool_switch(&(this->listOutputs)), "both binaries: print the files this run would write, one 'OUTPUT-PLAN <bytes> <file suffix> <values per cell> <cells> sure|maybe' line each and an 'OUTPUT-PLAN-TOTAL <bytes> <files>' line, and exit before reading the input (the drivers' disk check). 'maybe': written only when the data calls for it ('.causticClass'), or of a size only the run knows (the per-stream point files).")
             ("auto-tune-report", po::bool_switch(&(this->autoTuneReport)), "both binaries: read the input, run the memory auto-tuner as a real run with the same flags would, print "
                     "one line 'AUTO-TUNE-REPORT partition=.. mc=.. predicted_gb=.. budget_gb=.. ... over_budget=0|1' and "
                     "exit without computing anything. The launcher uses it to check that a configuration fits. "
@@ -495,8 +502,7 @@ void User_options::addOptions(po::options_description &allOptions,
                     "are the full run's, so the window holds the full run's values to float rounding (unlike '--box', which "
                     "changes the grid), at a cost that grows with the window, not the grid: a fine look at one region, e.g. "
                     "one slice of a 4096^3 grid. With '--tessellation-cache' and '--partition', cached partitions are loaded "
-                    "and those that never reach the window are skipped. Not with the T-web or V-web, '--region' or "
-                    "'--partition-index'.")
+                    "and those that never reach the window are skipped. Not with '--region' or '--partition-index'.")
 #endif
             ;
     
@@ -584,8 +590,8 @@ void User_options::addOptions(po::options_description &allOptions,
             ("voronoi", "use Voronoi volume density estimation with NGP grid assignment. Builds the Delaunay triangulation, computes vertex densities (1/Voronoi volume), and assigns them to the grid using nearest grid point. Gives a piecewise-constant density field. Only outputs density.")
             ("interlace", "reduce aliasing in the density: run the interpolation a second time on a grid moved by half a cell and "
                     "average the two density grids in Fourier space. Needs '--periodic', or (standard DTFE only) a "
-                    "'--region' at least half a cell inside the data. Only the density is interlaced; the other fields and "
-                    "the web classes come from the first pass.")
+                    "'--region' at least half a cell inside the data. Only the density is interlaced; the other fields "
+                    "come from the first pass.")
             ;
     
     
@@ -613,7 +619,7 @@ void User_options::addOptions(po::options_description &allOptions,
                     "points per cell and method 2 takes 20 random points per cell.")
 #endif
             ("face-gradient", po::bool_switch(&(this->faceGradient)), "both binaries (3D): compute the cell-averaged velocity gradient ('gradient_a' and the divergence, "
-                    "shear, vorticity and V-web built on it) from exact integrals of the velocity over each cell's faces "
+                    "shear and vorticity built on it) from exact integrals of the velocity over each cell's faces "
                     "(Gauss). The DEFAULT wherever it applies; '--per-tet-gradient' or LAMINA_FACE_GRADIENT=0 turn it off, and "
                     "the header's 'velocity gradient' line says which route ran and why. Standard DTFE: the exact cell "
                     "average of the per-tetrahedron gradient, the same for every deposit and device. PS-DTFE (exact deposit, "
@@ -639,6 +645,12 @@ void User_options::addOptions(po::options_description &allOptions,
                     "'.a_velDivStreams' and the '.a_vel*Streams' grids are not written; saves memory at the run's peak and "
                     "deposit time. The mean-flow gradient is unchanged wherever the tessellation covers both faces of a cell "
                     "(everywhere in a periodic box); at the edge of a non-periodic box that axis's gradient is then 0.")
+            ("ps-stream-twins", po::value<std::vector<std::string> >()->multitoken(), "PS-DTFE with the face gradient: which "
+                    "stream-average twins to write beside the mean flow's grids: any of 'divergence' ('.a_velDivStreams'), "
+                    "'gradient', 'shear', 'vorticity' ('.a_velGradStreams', '.a_velShearStreams', '.a_velVortStreams', each "
+                    "only where '--field' asks for its '_a' field), or 'all' (the default) or 'none'. A twin left out is not "
+                    "written and its grid not held (9, 5, 3 values per cell); the stream average is still deposited unless "
+                    "'--ps-no-stream-average' (which leaves out every twin and the deposit).")
             ("no-overlap", po::bool_switch(&(this->psNoOverlap)), "PS-DTFE, partitioned GPU runs at '--max-concurrent 1': do not build the next partition's tessellation "
                     "on the CPU while the current one deposits on the GPU. The look-ahead changes no output byte; it holds "
                     "one more tessellation in memory (counted by the auto-tuner, and skipped when memory is short). Standard "
@@ -676,7 +688,8 @@ void User_options::addOptions(po::options_description &allOptions,
 #endif
 #ifdef PHASE_SPACE
             ("gpu-share", po::value<std::string>(), "PS-DTFE, a partitioned GPU run's exact deposit: which partitions deposit on the GPU, the rest on the "
-                    "free CPU cores at the same time. auto (the default): the run mode's share (performance splits, balanced "
+                    "free CPU cores at the same time; given (other than 0) on a GPU build it asks for the GPU, as the exact "
+                    "deposit otherwise stays on the CPU. auto (the default with '--gpu'): the run mode's share (performance splits, balanced "
                     "and gentle keep every partition on the GPU). mixed: a split in every run mode. A number from 0 to 1: "
                     "that share of the partitions. live: decided as the run goes, keeping both busy; the run log prints the "
                     "split as a 'list:' value that repeats it. list:I,J,...: these partition indices on the GPU. A split "
@@ -782,12 +795,10 @@ void User_options::shortHelp( char *progName )
     gridFieldOptions.add_options()
 #ifdef PHASE_SPACE
             ("grid,g", po::value<std::string>(), "grid cells per axis: one number for all axes, or one per axis.")
-            ("field,f", po::value<std::string>(), "the fields: density_a (the default), velocity_a, dispersion_a, gradient_a, divergence_a, shear_a, vorticity_a, tweb_a, vweb_a; without '_a': the deposit at one point per cell (exact in an exact run).")
-            ("lambda-th", po::value<std::string>(), "the T-web / V-web eigenvalue threshold (0.3 by default, as the drivers pass).")
+            ("field,f", po::value<std::string>(), "the fields: density_a (the default), velocity_a, dispersion_a, gradient_a, divergence_a, shear_a, vorticity_a; without '_a': the deposit at one point per cell (exact in an exact run).")
 #else
             ("grid,g", po::value<std::string>(), "grid cells per axis: one number for every axis, or one per axis.")
-            ("field,f", po::value<std::string>(), "the fields: density_a (the default), velocity_a, gradient_a, divergence_a, shear_a, vorticity_a, tweb_a, vweb_a; without '_a': the value at the grid point.")
-            ("lambda-th", po::value<std::string>(), "the T-web / V-web eigenvalue threshold (0.3 by default, as the drivers pass).")
+            ("field,f", po::value<std::string>(), "the fields: density_a (the default), velocity_a, gradient_a, divergence_a, shear_a, vorticity_a; without '_a': the value at the grid point.")
 #endif
             ;
     po::options_description cellAverageOptions("Cell average (the two modes)");
@@ -816,6 +827,7 @@ void User_options::shortHelp( char *progName )
             ("max-concurrent", po::value<std::string>(), "at most this many partitions in flight (default: the auto-tuner's).")
             ("scratch-dir", po::value<std::string>(), "keep the full-size grids in memory-mapped files in this local folder.")
             ("auto-tune-report", "print the auto-tuner's plan as one 'AUTO-TUNE-REPORT' line and exit.")
+            ("list-outputs", "print the files the run would write ('OUTPUT-PLAN' lines) and exit.")
             ("resume", "continue a killed partitioned run from its checkpoint ('<output>.runlog.checkpoint'; with --scratch-dir, in that folder).")
             ("ps-merge", po::value<std::string>(), "how a split run's partitions merge: index-order (the default; the same order every run) or completion-order.")
 #else
@@ -823,6 +835,7 @@ void User_options::shortHelp( char *progName )
             ("max-concurrent", po::value<std::string>(), "at most this many triangulations at once (default: the auto-tuner's).")
             ("scratch-dir", po::value<std::string>(), "keep the full-size grids in memory-mapped files in this local folder.")
             ("auto-tune-report", "print the auto-tuner's plan as one 'AUTO-TUNE-REPORT' line and exit.")
+            ("list-outputs", "print the files the run would write ('OUTPUT-PLAN' lines) and exit.")
             ("resume", "continue a killed partitioned run from its checkpoint ('<output>.runlog.checkpoint'; with --scratch-dir, in that folder).")
 #endif
             ;
@@ -834,7 +847,7 @@ void User_options::shortHelp( char *progName )
             ("pcs", "choose PCS (Piecewise Cubic Spline) for grid interpolation.")
             ("sph", po::value<std::string>(), "choose SPH for grid interpolation (argument = number nearest neighbors).")
             ("voronoi", "use Voronoi volume density with NGP grid assignment (density only).")
-            ("interlace", "enable interlacing to reduce aliasing (Fourier-space averaging of half-cell offset density grids; the T-web comes from the first pass).")
+            ("interlace", "enable interlacing to reduce aliasing (Fourier-space averaging of half-cell offset density grids).")
             ;
     po::options_description helpOptions("Help");
     helpOptions.add_options()
@@ -1110,7 +1123,7 @@ void User_options::printOptions()
         if ( this->faceGradient )
             message << "\t velocity gradient      : from EXACT FACE sums, the gradient of the volume-weighted MEAN "
                        "velocity (" << this->faceGradientSource
-                    << ( aGradient and not this->psNoStreamAverage ? "; '.a_velDivStreams' holds the stream average's divergence" : "" )
+                    << ( aGradient and not this->psNoStreamAverage and ( this->psStreamTwinsAllowed & 8u ) ? "; '.a_velDivStreams' holds the stream average's divergence" : "" )
                     << "; '--per-tet-gradient' keeps the stream average)\n";
         else
             message << "\t velocity gradient      : the stream average of each stream's own gradient ("
@@ -1377,13 +1390,37 @@ void User_options::readFieldOptions(po::variables_map &vm)
         for (size_t i=0; i<vm["field"].as< std::vector<std::string> >().size(); ++i)
         {
             std::string field = vm["field"].as< std::vector<std::string> >().at(i);
-            bool uFieldOption = this->uField.updateChoices( field, "triangulation", "density", "velocity", "gradient", "divergence", "shear", "vorticity", "", "scalar", "scalarGradient", "tweb", "vweb", "dispersion" );
-            bool aFieldOption = this->aField.updateChoices( field, "", "density_a", "velocity_a", "gradient_a", "divergence_a", "shear_a", "vorticity_a",  "velocityStd_a", "scalar_a", "scalarGradient_a", "tweb_a", "vweb_a", "dispersion_a" );
+            bool uFieldOption = this->uField.updateChoices( field, "triangulation", "density", "velocity", "gradient", "divergence", "shear", "vorticity", "", "scalar", "scalarGradient", "dispersion" );
+            bool aFieldOption = this->aField.updateChoices( field, "", "density_a", "velocity_a", "gradient_a", "divergence_a", "shear_a", "vorticity_a",  "velocityStd_a", "scalar_a", "scalarGradient_a", "dispersion_a" )
+                                or this->aField.updateExactExtras( field );
+            if ( field == "momentum" or field == "densityGradient" or field == "velocityRho" or field == "divergenceRho"
+                 or field == "shearRho" or field == "vorticityRho" )
+                throwError( "'" + field + "' has no unaveraged form: '" + field + "_a' is its exact cell average." );
             if ( not(uFieldOption or aFieldOption) ) throwError( "Unknown value '" + field + "' for the option '--field'." );
         }
     }
     else
         this->aField.density = true;
+#ifdef PHASE_SPACE
+    if ( vm.count("ps-stream-twins") )
+    {
+        unsigned mask = 0u;
+        std::vector<std::string> const names = vm["ps-stream-twins"].as< std::vector<std::string> >();
+        for (std::string const &t : names)
+        {
+            if ( t == "gradient" ) mask |= 1u;
+            else if ( t == "shear" ) mask |= 2u;
+            else if ( t == "vorticity" ) mask |= 4u;
+            else if ( t == "divergence" ) mask |= 8u;
+            else if ( t == "all" ) mask |= 15u;
+            else if ( t != "none" )
+                throwError( "Unknown value '" + t + "' for the option '--ps-stream-twins' (divergence, gradient, shear, vorticity, all or none)." );
+            if ( ( t == "all" or t == "none" ) and names.size() > 1 )
+                throwError( "'--ps-stream-twins " + t + "' stands alone." );
+        }
+        this->psStreamTwinsAllowed = mask;
+    }
+#endif
 #ifndef PHASE_SPACE
     // the dispersion between streams exists only in PS-DTFE: this binary would leave its grids empty, which the
     // sub-domain merge then reads (an internal error in 3D, a segfault in 2D)
@@ -1408,8 +1445,6 @@ void User_options::readRegionOptions(po::variables_map &vm)
 #ifndef PHASE_SPACE
         throwError( "'--grid-window' is a PS-DTFE option (the standard binary crops a region with '--region-mpc')." );
 #endif
-        if ( this->uField.velocity_tweb or this->aField.velocity_tweb or this->uField.velocity_vweb or this->aField.velocity_vweb )
-            throwError( "'--grid-window' cannot be combined with the T-web / V-web classes: they need the full periodic grid." );
         if ( vm.count("region") or vm.count("region-mpc") or vm.count("partition-index") )
             throwError( "'--grid-window' cannot be combined with '--region', '--region-mpc' or '--partition-index'." );
     }
@@ -1672,6 +1707,8 @@ bool User_options::gpuPathRuns(po::variables_map const &vm) const
     if ( not ( a.selected() or u.selected() ) or otherMethod or this->gridSize.empty() or vm.count("redshift-cone")
          or this->psServe )
         return false;
+    if ( a.selectedExactExtras() and not this->exactExtrasCpuOnly )   // 'momentum_a', 'densityGradient_a': the CPU
+        return false;                                                // deposit's (checkExactExtras; the flag drops them)
 #ifdef SCALAR
     if ( ( a.scalar or a.scalar_gradient ) and noScalarComp != 1 )
         return false;
@@ -1705,9 +1742,9 @@ void User_options::checkGpuOptions(po::variables_map &vm)
     if ( this->sequentialTriangulation )
         this->psParallelTriangulation = false;
     // THE DEVICE of the grid work (useMetal / psUseMetal), once, after the average and the run mode. First given wins:
-    // '--gpu' asks for the GPU; LAMINA_GPU (Env::tristate); else the program picks the GPU where the grid work has a GPU
-    // path (gpuPathRuns) and, in standard DTFE, the average is exact. An asked GPU gets the warnings and the fall-back, a
-    // picked one none. The launcher reads a deviceLine starting with 'CPU' as the CPU, else one holding ' GPU' as the GPU.
+    // '--gpu' asks for the GPU; LAMINA_GPU (Env::tristate); in PS-DTFE an exact deposit's '--gpu-share' other than 0; else
+    // the program picks the GPU where the grid work has a GPU path (gpuPathRuns) and, in standard DTFE, the average is
+    // exact, in PS-DTFE the deposit is the sampled one. An asked GPU gets the warnings and the fall-back, a picked one none. The launcher reads a deviceLine starting with 'CPU' as the CPU, else one holding ' GPU' as the GPU.
     {
         int const pin = Env::tristate( "LAMINA_GPU" );   // 1 = as '--gpu', 0 = the CPU, -1 = unset or auto
         std::string const pinSource = "LAMINA_GPU=" + Env::text( "LAMINA_GPU" );
@@ -1730,11 +1767,49 @@ void User_options::checkGpuOptions(po::variables_map &vm)
         else
         {
 #ifdef PHASE_SPACE
-            gpu = canRun;
+            // PS-DTFE's pick: the EXACT deposit on the CPU (its geometry in double, so a cell gets its share of a thin
+            // caustic tetrahedron to the output's rounding; the GPU's float32 clipping put up to 2-3% of such a share in
+            // the wrong cell of TNG100's 1024^3 grid, 17 Dec), the sampled one on the GPU where it runs. A '--gpu-share'
+            // other than 0 names how the GPU takes part, so it asks for the GPU (a stack's or the launcher's Speed).
+            bool const shareAsked = vm.count( "gpu-share" ) and this->psGpuShareSpec != 0;
+            if ( canRun and this->psExactDeposit and shareAsked )
+            {
+                gpu = true;
+                this->deviceSource = "--gpu-share " + this->psGpuShareText;
+            }
+            else
+            {
+                gpu = canRun and not this->psExactDeposit;
+                this->gpuPicked = gpu;
+            }
 #else
             gpu = canRun and this->exactAverage;
-#endif
             this->gpuPicked = gpu;
+#endif
+        }
+        // 'momentum_a' and 'densityGradient_a' are made by the exact CPU deposit only: an asked GPU takes the CPU, but
+        // with '--exact-extras-cpu-only' (lamina run's MEAN_FIELD_EXTRA) the GPU keeps the run and they are left out
+        if ( gpu and this->exactExtrasCpuOnly and this->aField.selectedExactExtras() )
+        {
+            bool const two = this->aField.momentum or this->aField.density_gradient;
+            std::string const words = this->aField.exactExtrasWords();
+            this->aField.momentum = this->aField.density_gradient = false;
+            this->aField.deselectDensityWeighted();
+            MESSAGE::Message note( this->verboseLevel );
+            note << "Note: the deposit runs on the GPU, so this run leaves out " << words
+                 << " (made on the CPU only; '--exact-extras-cpu-only')"
+                 << ( two ? ": 'lamina meanfield' makes 'momentum_a' and 'densityGradient_a' from the grids" : "" ) << ".\n"
+                 << MESSAGE::Flush;
+        }
+        bool const extrasOnCpu = gpu and this->aField.selectedExactExtras();
+        std::string const extrasWords = this->aField.exactExtrasWords();
+        bool const extrasPlural = extrasWords.find( "' and '" ) != std::string::npos;
+        if ( extrasOnCpu )
+        {
+            gpu = false;
+            MESSAGE::Warning warning( this->verboseLevel );
+            warning << this->deviceSource << " asks for the GPU, but " << extrasWords << ( extrasPlural ? " are" : " is" )
+                    << " deposited on the CPU only: this run deposits on the CPU.\n" << MESSAGE::EndWarning;
         }
 #ifdef PHASE_SPACE
         this->psUseMetal = gpu;
@@ -1742,17 +1817,25 @@ void User_options::checkGpuOptions(po::variables_map &vm)
         this->useMetal = gpu;
 #endif
 #ifdef GPU_PATH_BUILT
-        if ( gpu and not this->gpuPicked )
+        if ( extrasOnCpu )
+            this->deviceLine = "CPU (" + this->deviceSource + " given, but " + extrasWords + ( extrasPlural ? " are" : " is" )
+                               + " deposited on the CPU only)";
+        else if ( gpu and not this->gpuPicked )
             this->deviceLine = std::string( GPU_BACKEND_NAME " GPU (" ) + this->deviceSource + ")";
         else if ( gpu )
 #ifdef PHASE_SPACE
-            this->deviceLine = GPU_BACKEND_NAME " GPU (the default; LAMINA_GPU=0 keeps the run on the CPU)";
+            this->deviceLine = GPU_BACKEND_NAME " GPU (the default for the sampled deposit; LAMINA_GPU=0 keeps the run on the CPU)";
 #else
             this->deviceLine = GPU_BACKEND_NAME " GPU (the default for the exact average; LAMINA_GPU=0 keeps the run on the CPU)";
 #endif
         else if ( not this->deviceSource.empty() )
             this->deviceLine = "CPU (" + this->deviceSource + ")";
-#ifndef PHASE_SPACE
+        else if ( this->aField.selectedExactExtras() and not this->exactExtrasCpuOnly )
+            this->deviceLine = "CPU (the default: " + extrasWords + ( extrasPlural ? " are" : " is" ) + " deposited on the CPU only)";
+#ifdef PHASE_SPACE
+        else if ( canRun )
+            this->deviceLine = "CPU (the default for the exact deposit; --gpu, LAMINA_GPU=1 or a --gpu-share runs it on the GPU)";
+#else
         else if ( canRun )
             this->deviceLine = "CPU (the default for the sampled average; --gpu runs it on the GPU)";
 #endif
@@ -2095,6 +2178,100 @@ void User_options::readPaddingOptions(po::variables_map &vm)
 }
 
 
+// 'momentum_a' and 'densityGradient_a': the exact cell averages of (rho/rho_bar) v and of grad(rho/rho_bar), made by the
+// exact CPU deposit of a 3D DTFE run (checkGpuOptions keeps such a run on the CPU). Standard DTFE: the density gradient is
+// each tetrahedron's own (the interpolant is continuous), the momentum the integral of the product of two linear fields
+// (the pieces' second moments). PS-DTFE: the momentum from the mass-weighted sums (the density times the mass-weighted
+// mean velocity), the density gradient from the face integrals of the streams' density (Gauss: it holds the jumps at
+// the tetrahedra's faces, so it needs the face sums, '--face-gradient'). Elsewhere 'lamina meanfield --extra momentum
+// density_gradient' makes them from the written grids.
+void User_options::checkExactExtras(po::variables_map &vm)
+{
+    if ( not this->aField.selectedExactExtras() ) return;
+    Field &f = this->aField;
+    // where else they come from: the two from the grids a run wrote; the density-weighted fields from no other route
+    auto elsewhere = [&]() -> std::string
+    {
+        bool const two = f.momentum or f.density_gradient, rho = f.selectedDensityWeighted();
+        return std::string( two ? " ('lamina meanfield --extra momentum density_gradient' makes them from the grids a run wrote)"
+                                : "" )
+               + ( rho ? " (the density-weighted fields need the exact CPU deposit of a 3D PS-DTFE run; no other route "
+                         "makes them)" : "" ) + ".";
+    };
+    // which of the selected ones a refusal takes: the two, the density-weighted velocity, its derivatives
+    enum : unsigned { kMomentum = 1u, kDenGrad = 2u, kRhoVel = 4u, kRhoDeriv = 8u, kAll = 15u };
+    auto pick = [&](unsigned const which) -> Field
+    {
+        Field g;
+        g.momentum = f.momentum and ( which & kMomentum );
+        g.density_gradient = f.density_gradient and ( which & kDenGrad );
+        g.velocity_rho = f.velocity_rho and ( which & kRhoVel );
+        g.divergence_rho = f.divergence_rho and ( which & kRhoDeriv );
+        g.shear_rho = f.shear_rho and ( which & kRhoDeriv );
+        g.vorticity_rho = f.vorticity_rho and ( which & kRhoDeriv );
+        return g;
+    };
+    // a refusal: an error, or with '--exact-extras-cpu-only' (lamina run's MEAN_FIELD_EXTRA, PS_DENSITY_WEIGHTED) a note
+    // that leaves the field(s) out
+    auto refuse = [&]( unsigned const which, std::string const &why )
+    {
+        Field const g = pick( which );
+        if ( not g.selectedExactExtras() ) return;
+        std::string const words = g.exactExtrasWords();
+        bool const plural = words.find( "' and '" ) != std::string::npos;
+        if ( not this->exactExtrasCpuOnly )
+            throwError( words + ": " + why + elsewhere() );
+        if ( g.momentum ) f.momentum = false;
+        if ( g.density_gradient ) f.density_gradient = false;
+        if ( g.velocity_rho ) f.velocity_rho = false;
+        if ( g.divergence_rho ) f.divergence_rho = false;
+        if ( g.shear_rho ) f.shear_rho = false;
+        if ( g.vorticity_rho ) f.vorticity_rho = false;
+        MESSAGE::Message note( this->verboseLevel );
+        note << "Note: this run leaves out " << words << ": " << why << " ('--exact-extras-cpu-only'"
+             << ( g.momentum or g.density_gradient ? std::string( ": 'lamina meanfield' makes " ) + ( plural ? "them" : "it" )
+                                                     + " from the grids" : std::string() ) << ").\n" << MESSAGE::Flush;
+    };
+    auto they = [&](unsigned const which) -> std::string
+    { return pick( which ).exactExtrasWords().find( "' and '" ) != std::string::npos ? "they" : "it"; };
+    auto need = [&](unsigned const which) -> std::string { return they( which ) == "they" ? "need" : "needs"; };
+#ifndef PHASE_SPACE
+    // the density-weighted fields weigh the streams at a point: standard DTFE has one stream everywhere
+    if ( f.selectedDensityWeighted() )
+        throwError( pick( kRhoVel | kRhoDeriv ).exactExtrasWords() + ": PS-DTFE fields (they weigh the streams at a point by "
+                    "their density; standard DTFE has one velocity at each point, its 'velocity_a'). Run PS-DTFE for them." );
+#endif
+    if ( NO_DIM != 3 )
+        return refuse( kAll, std::string( "the 3D binaries alone make " ) + ( they( kAll ) == "it" ? "it" : "them" ) );
+    bool const otherMethod = vm.count("ngp") or vm.count("cic") or vm.count("tsc") or vm.count("pcs") or vm.count("sph")
+                             or vm.count("voronoi");
+    if ( otherMethod or vm.count("redshift-cone") or this->psServe )
+        return refuse( kAll, they( kAll ) + " " + need( kAll ) + " the DTFE interpolation on a regular grid ('--grid'), not "
+                       "another method, a redshift cone or '--serve'" );
+#ifdef MY_SCALAR
+    return refuse( kAll, std::string( "the MY_SCALAR build does not make " ) + ( they( kAll ) == "it" ? "it" : "them" ) );
+#endif
+#ifdef PHASE_SPACE
+    if ( not this->psExactDeposit )
+        return refuse( kAll, they( kAll ) + " " + need( kAll ) + " the exact deposit ('--exact', the default); this run "
+                       "deposits sampled (" + this->averageModeSource + ")" );
+    if ( not this->faceGradient )
+    {
+        if ( f.density_gradient )
+            refuse( kDenGrad, "it integrates the streams' density over the cells' faces, so it needs the face sums "
+                    "('--face-gradient', the default), which this run does not make (" + this->faceGradientSource + ")" );
+        if ( f.selectedDensityWeightedDerivatives() )
+            refuse( kRhoDeriv, they( kRhoDeriv ) + " " + need( kRhoDeriv ) + " the face sums of the momentum and the density "
+                    "('--face-gradient', the default), which this run does not make (" + this->faceGradientSource + ")" );
+    }
+#else
+    if ( not this->exactAverage )
+        return refuse( kAll, they( kAll ) + " " + need( kAll ) + " the exact average ('--exact', the default); this run "
+                       "averages sampled (" + this->averageModeSource + ")" );
+#endif
+}
+
+
 // Reads the averaging options: '--average-method', '--subsamples', '--mean-density' and '--seed'.
 void User_options::readAveragingOptions(po::variables_map &vm)
 {
@@ -2418,6 +2595,7 @@ void User_options::readOptions(int argc, char *argv[], bool getFileNames, bool s
     this->readPartitionOptions( vm );
     this->readPaddingOptions( vm );
     this->readAveragingOptions( vm );
+    this->checkExactExtras( vm );
     this->readRedshiftConeOptions( vm );
     this->readAdditionalOptions( vm );
     
@@ -2435,7 +2613,7 @@ void User_options::readOptions(int argc, char *argv[], bool getFileNames, bool s
     
     this->applyRunMode();   // the run mode's levers, before any thread exists (after readPartitionOptions: maxConcurrentOn)
     
-    if (showOptions)
+    if ( showOptions and not this->listOutputs )   // ('--list-outputs' prints its plan alone)
         this->printOptions();
 }
 

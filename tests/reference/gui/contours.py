@@ -33,8 +33,8 @@ MAX_STREAM_LINES = 12       # the stream count: lines at the even counts, thinne
 # serves the next layer sooner); a 1024^2 slice or a 4096^2 hi-res plane then costs what a 256^2 one does
 MAX_SIDE = 256
 # maps whose colours are classes or flags, not a scale: no contours (the stream count is a count: see levels())
-CLASS_FIELDS = frozenset({"hidden_streams", "caustic", "caustic_class", "tweb", "vweb"})
-DISCRETE_CMAPS = frozenset({"tab10", "web classes"})
+CLASS_FIELDS = frozenset({"hidden_streams", "caustic", "caustic_class"})
+DISCRETE_CMAPS = frozenset({"tab10"})
 ALPHA = 0.7
 LINE_WIDTH_PT = 0.6         # a saved figure's: his figures' linewidths=0.6
 LIGHT = 0.5                 # a colour of this luminance or more takes a black line, a darker one a white line
@@ -53,7 +53,7 @@ def why_not(field: str, cmap: str = "", compare: bool = False) -> str:
     class or flag map, or a colour map of discrete colours. A difference map ('compare') of a class field is a class
     map too."""
     if field in CLASS_FIELDS:
-        return "No contours on a class map (T-web or V-web class, caustic flags): its colours are classes"
+        return "No contours on a class map (caustic flags): its colours are classes"
     if cmap in DISCRETE_CMAPS:
         return f"No contours with a colour map of discrete colours ({cmap}): choose a continuous one"
     return ""

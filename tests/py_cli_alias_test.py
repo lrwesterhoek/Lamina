@@ -89,8 +89,6 @@ CURRENT = {
                                         "density", "sheet", "--project", "slab"],
                                        {"prefix": "/r", "plane": "/p.json", "out": "/o.png",
                                         "panels": ["density", "sheet"], "project": "slab"})],
-    "tools/void_outlines.py": [(["--sim", SIM, "--snap", "99", "--estimator", "ps", "--smooth-mpc", "2"],
-                                {"snap": 99, "method": "ps", "smooth_mpc": 2.0})],
     "analyze.py": [(["export", "--snaps", "099", "050", "--out", "/o", "--sim", SIM],
                     {"mode": "export", "snaps": ["099", "050"], "out": "/o", "sim": SIM})],
 }

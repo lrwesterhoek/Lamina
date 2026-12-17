@@ -3,21 +3,28 @@
 #include <cerrno>
 #include <chrono>
 #include <climits>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
+#include "../posix_compat.h"
+#ifndef _WIN32
 #include <poll.h>
+#endif
+#ifndef _WIN32
 #include <spawn.h>
-#include <sys/stat.h>
+#endif
+#ifndef _WIN32
 #include <sys/wait.h>
+#endif
 #include <thread>
-#include <unistd.h>
 
 #ifdef __APPLE__
 #include <mach-o/dyld.h>
 #endif
 
-extern char** environ;
+#ifndef _WIN32
+extern char** environ;   // (Windows: the C runtime's, a macro)
+#endif
 
 namespace lamina {
 
@@ -46,9 +53,16 @@ void install_interrupt_flag() {
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;                       // no SA_RESTART: a blocked call returns EINTR
     sigaction(SIGINT, &sa, nullptr);
+#ifdef _WIN32
+    set_waitpid_interrupt(&g_interrupted);   // (Windows interrupts no blocked call)
+#endif
 }
 
-void ignore_sigpipe() { std::signal(SIGPIPE, SIG_IGN); }
+void ignore_sigpipe() {
+#ifndef _WIN32
+    std::signal(SIGPIPE, SIG_IGN);           // (Windows has no SIGPIPE: a write to a closed pipe fails)
+#endif
+}
 
 Child::Child(const ChildSpec& spec) {
     int in_p[2] = {-1, -1}, out_p[2] = {-1, -1};
@@ -271,6 +285,9 @@ bool Child::read_line(std::string& line) {
 }
 
 std::string which(const std::string& name) {
+#ifdef _WIN32
+    return spawn_resolve(name, true);                   // %PATH% (';'), '.exe' added
+#else
     if (name.find('/') != std::string::npos) return access(name.c_str(), X_OK) == 0 ? name : "";
     const char* path = std::getenv("PATH");
     std::string p = path ? path : "/usr/bin:/bin";
@@ -285,11 +302,15 @@ std::string which(const std::string& name) {
         i = j + 1;
     }
     return "";
+#endif
 }
 
 std::string self_exe_path() {
     char buf[PATH_MAX];
-#ifdef __APPLE__
+#ifdef _WIN32
+    (void)buf;
+    return windows_self_exe();
+#elif defined(__APPLE__)
     uint32_t size = sizeof buf;
     if (_NSGetExecutablePath(buf, &size) != 0) return "";
     char real[PATH_MAX];
@@ -302,7 +323,25 @@ std::string self_exe_path() {
 #endif
 }
 
-std::optional<std::string> run_capture(const std::vector<std::string>& argv, double timeout) {
+std::optional<std::string> run_capture(const std::vector<std::string>& argv, double timeout, bool any_exit) {
+#ifdef _WIN32
+    if (!argv.empty() && argv[0] == "ps") {               // (no ps on Windows: the process table, as ps prints it)
+        std::string out;
+        return ps_emulate(argv, out) == 0 ? std::optional<std::string>(out) : std::nullopt;
+    }
+#endif
+    // LAMINA_DEBUG_CAPTURE=1: one stderr line per call (how it ended, the exit status, the bytes read; tests)
+    static const bool debug = [] {
+        const char* v = std::getenv("LAMINA_DEBUG_CAPTURE");
+        return v && *v && std::string(v) != "0";
+    }();
+    const auto t0 = std::chrono::steady_clock::now();
+    auto note = [&](const char* how, int status, size_t bytes, int err) {
+        if (!debug) return;
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+        std::fprintf(stderr, "run_capture: %s: %s, status %d, %zu bytes, errno %d, %.0f ms\n",
+                     argv.empty() ? "" : argv[0].c_str(), how, status, bytes, err, ms);
+    };
     try {
         ChildSpec spec;
         spec.argv = argv;
@@ -313,11 +352,14 @@ std::optional<std::string> run_capture(const std::vector<std::string>& argv, dou
         std::string out;
         const auto end = std::chrono::steady_clock::now() + std::chrono::duration<double>(timeout);
         char b[4096];
+        const char* how = "end of output";
+        int read_errno = 0;
         for (;;) {
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(end - std::chrono::steady_clock::now()).count();
             if (left <= 0) {
                 c.signal(SIGKILL);
                 c.wait();
+                note("timed out", -1, out.size(), 0);
                 return std::nullopt;
             }
             struct pollfd pf {c.out_fd(), POLLIN, 0};
@@ -333,14 +375,20 @@ std::optional<std::string> run_capture(const std::vector<std::string>& argv, dou
             if (r == 0) continue;
             const ssize_t k = ::read(c.out_fd(), b, sizeof b);
             if (k > 0) out.append(b, size_t(k));
-            else if (k == 0 || errno != EINTR) break;
+            else if (k == 0 || errno != EINTR) {
+                if (k < 0) how = "read error", read_errno = errno;
+                break;
+            }
         }
         c.close_out();
-        if (c.wait() != 0) return std::nullopt;
+        const int status = c.wait();
+        note(how, status, out.size(), read_errno);
+        if (status != 0 && !any_exit) return std::nullopt;
         return out;
     } catch (const Interrupted&) {
         throw;
-    } catch (const std::exception&) {
+    } catch (const std::exception& e) {
+        if (debug) std::fprintf(stderr, "run_capture: %s: could not start (%s)\n", argv.empty() ? "" : argv[0].c_str(), e.what());
         return std::nullopt;
     }
 }

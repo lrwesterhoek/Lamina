@@ -13,12 +13,15 @@ import json
 import os
 import random
 import re
+import shutil
 import subprocess
+import sys
 from pathlib import Path
 
-from _harness import REPO, Skip, check, setup, summary
+from _harness import REPO, Skip, check, hide_dtfe_runs, setup, summary
 
 TMP = Path(setup("lamina_jobrun_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+hide_dtfe_runs(TMP)                      # a run of the machine's own is not part of these checks
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 os.environ.pop("LAMINA_DATA_ROOT", None)
@@ -124,7 +127,9 @@ def jobs(tmp):
     log = tmp / "out" / "job.runlog"
     log.parent.mkdir(parents=True, exist_ok=True)
     nolog = tmp / "missing dir" / "x.runlog"
-    S = lambda label, script, **kw: {"label": label, "argv": ["bash", "-c", script], "env": kw.pop("env", {}), **kw}  # noqa: E731
+    # (Windows: bash by its full path, as a bare 'bash' starts System32's WSL launcher there)
+    bash = (shutil.which("bash") or "bash") if sys.platform == "win32" else "bash"
+    S = lambda label, script, **kw: {"label": label, "argv": [bash, "-c", script], "env": kw.pop("env", {}), **kw}  # noqa: E731
     return [
         ("progress", "plots", [S("progress", PRINTS)], "", []),
         ("progress as a Grids job", "grids", [S("grids", PRINTS)], "", []),
@@ -137,8 +142,10 @@ def jobs(tmp):
         ("run log kept", "plots", [S("tee", "echo attempt one", tee=str(log))], "", [log]),
         ("run log failed", "plots", [S("tee", "echo attempt two; exit 3", tee=str(log))], "", [log]),
         ("run log cannot be written", "plots", [S("tee", "echo x", tee=str(nolog))], "", [nolog]),
+        # (stopped once 'started' is a line of the output: the command line shown above it says 'echo started'
+        # too, and stopping on that raced the first output line, which a slow start lost on one side only)
         ("stopped", "plots", [S("long", "echo started; sleep 30; echo never", tee=str(log)), S("after", "echo no")],
-         "started", [log]),
+         "\nstarted", [log]),
         ("empty output", "plots", [S("quiet", "true")], "", []),
     ]
 

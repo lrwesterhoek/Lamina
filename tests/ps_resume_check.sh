@@ -24,7 +24,7 @@ echo ">> C1: the uninterrupted --ps-merge index-order reference (64 partitions, 
 grep -q -- "--resume" <<< "$("${BIN}" --help 2>&1)"; check "C1 '--resume' is in the help" $?
 OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/ref" "${C[@]}" --verbose 2 --max-concurrent 4 --ps-merge index-order > "$TMP/ref.log" 2>&1 \
     || { echo "FAIL: ref (see $TMP/ref.log)"; exit 1; }
-grep -q "checkpoints of the merged grids go to '$TMP/ref.runlog.checkpoint'" "$TMP/ref.log" \
+grep -q "checkpoints of the merged grids go to '$(native_path "$TMP")/ref.runlog.checkpoint'" "$TMP/ref.log" \
     && grep -q "checkpoints: [0-9]* written" "$TMP/ref.log" && [ ! -e "$TMP/ref.runlog.checkpoint" ]
 check "C1 the run checkpointed and removed '<output>.runlog.checkpoint' after writing its outputs" $?
 grep -a "checkpoints: " "$TMP/ref.log" | sed 's/^/   /'
@@ -85,11 +85,11 @@ check "C6 the grids equal the reference to float rounding (no partition lost or 
 
 echo ">> C7: --scratch-dir holds the checkpoint"
 SCR="$TMP/scratch"; mkdir -p "$SCR"
-SCK="$(source scripts/config.sh && ps_checkpoint_dir "$TMP/s" "$SCR")"
+SCK="$(ps_checkpoint_dir "$TMP/s" "$SCR")"
 OMP_NUM_THREADS=4 LAMINA_TEST_EXIT_AFTER_PARTITIONS=10 "$BIN" "$SNAP" "$TMP/s" "${C[@]}" --verbose 2 --max-concurrent 4 --ps-merge index-order \
     --scratch-dir "$SCR" > "$TMP/s.log" 2>&1; rc1=$?
 [ "$rc1" = 137 ] && [ -s "$SCK/checkpoint" ] && [ ! -e "$TMP/s.runlog.checkpoint" ]
-check "C7 the checkpoint is in the scratch folder, where config.sh ps_checkpoint_dir says ($(basename "$SCK"))" $?
+check "C7 the checkpoint is in the scratch folder, where tests/lib.sh ps_checkpoint_dir says ($(basename "$SCK"))" $?
 OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/s" "${C[@]}" --verbose 2 --max-concurrent 4 --scratch-dir "$SCR" --resume > "$TMP/s2.log" 2>&1; rc2=$?
 [ "$rc2" = 0 ] && [ ! -e "$SCK" ] && same "$TMP/ref" "$TMP/s"
 check "C7 resumed from the scratch folder: byte-identical, checkpoint removed" $?
@@ -190,8 +190,8 @@ echo ">> C15: a run killed under the short letters resumes under their long name
 # C's options in the same order, each letter for its long name ('-g48', '-i 105', '-v2': the program's key maps both
 # forms, src/user_options.cc canonicalCommandTokens)
 X_LET=(-g48 -p -i 105 --mpc-unit 1 -f density velocity density_a velocity_a dispersion_a --partition 4 4 4 -v2
-       --max-concurrent 4 --ps-merge index-order --exact --lambda-th 0.3)
-X_NEW=("${C[@]}" --verbose 2 --max-concurrent 4 --ps-merge index-order --exact --lambda-th 0.3)
+       --max-concurrent 4 --ps-merge index-order --exact)
+X_NEW=("${C[@]}" --verbose 2 --max-concurrent 4 --ps-merge index-order --exact)
 OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/xref" "${X_NEW[@]}" > "$TMP/xref.log" 2>&1 || { echo "FAIL: xref (see $TMP/xref.log)"; exit 1; }
 OMP_NUM_THREADS=4 LAMINA_TEST_EXIT_AFTER_PARTITIONS=20 "$BIN" "$SNAP" "$TMP/x" "${X_LET[@]}" > "$TMP/x1.log" 2>&1; rc1=$?
 nx="$(merged_count "$TMP/x.runlog.checkpoint" 2>/dev/null || echo 0)"

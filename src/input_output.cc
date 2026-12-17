@@ -43,6 +43,32 @@ namespace bfs=boost::filesystem;
 #include "user_options.h"
 #include "message.h"
 #include "ps_point_eval.h"
+#include "output_plan.h"
+#include "field_table.h"
+
+// the field table (src/field_table.h) holds every grid's file and values a cell for lamina, Python and the app; the
+// output plan below reads it, and these hold it to the writer's own counts in every build (2D, NO_SCALARS)
+static_assert( fieldtable::comps( "density", fieldtable::kGrid, NO_DIM ) == 1, "field table: density" );
+static_assert( fieldtable::comps( "velocity", fieldtable::kGrid, NO_DIM ) == int(noVelComp), "field table: velocity" );
+static_assert( fieldtable::comps( "gradient", fieldtable::kGrid, NO_DIM ) == int(noGradComp), "field table: gradient" );
+static_assert( fieldtable::comps( "divergence", fieldtable::kGrid, NO_DIM ) == 1, "field table: divergence" );
+static_assert( fieldtable::comps( "shear", fieldtable::kGrid, NO_DIM ) == int(noShearComp), "field table: shear" );
+static_assert( fieldtable::comps( "vorticity", fieldtable::kGrid, NO_DIM ) == int(noVortComp), "field table: vorticity" );
+static_assert( fieldtable::comps( "dispersion_tensor", fieldtable::kGrid, NO_DIM ) == int(noDispComp),
+               "field table: dispersion tensor" );
+static_assert( fieldtable::comps( "gradient_streams", fieldtable::kGrid, NO_DIM ) == int(noGradComp), "field table" );
+static_assert( fieldtable::comps( "shear_streams", fieldtable::kGrid, NO_DIM ) == int(noShearComp), "field table" );
+static_assert( fieldtable::comps( "vorticity_streams", fieldtable::kGrid, NO_DIM ) == int(noVortComp), "field table" );
+static_assert( fieldtable::comps( "scalar", fieldtable::kAux, NO_DIM ) * NO_SCALARS == int(noScalarComp),
+               "field table: scalar" );
+static_assert( fieldtable::comps( "scalar_gradient", fieldtable::kAux, NO_DIM ) * NO_SCALARS == int(noScalarGradComp),
+               "field table: scalar gradient" );
+static_assert( fieldtable::comps( "momentum", fieldtable::kExtra, NO_DIM ) == int(noVelComp), "field table: momentum" );
+static_assert( fieldtable::comps( "density_gradient", fieldtable::kExtra, NO_DIM ) == NO_DIM,
+               "field table: density gradient" );
+static_assert( fieldtable::comps( "velocity_rho", fieldtable::kGrid, NO_DIM ) == int(noVelComp), "field table: velocity_rho" );
+static_assert( fieldtable::comps( "shear_rho", fieldtable::kGrid, NO_DIM ) == int(noShearComp), "field table: shear_rho" );
+static_assert( fieldtable::comps( "vorticity_rho", fieldtable::kGrid, NO_DIM ) == int(noVortComp), "field table: vorticity_rho" );
 
 
 #include "io/input_output.h"
@@ -138,6 +164,23 @@ static int sniffGadgetBinaryInput(std::string const &filename, int const inputFi
 }
 
 
+// A position that is not finite (NaN or infinite: a damaged file, or a dataset of another kind) would leave the
+// triangulation spinning: such a run ends here with an error that names the file and counts them.
+template <class T>
+static void checkFinitePositions(T const *x, size_t const n, std::string const &what, std::string const &file)
+{
+    long long bad = 0;
+    std::ptrdiff_t const m = std::ptrdiff_t( n ) * NO_DIM;
+    #pragma omp parallel for reduction(+:bad) schedule(static)
+    for (std::ptrdiff_t i = 0; i < m; ++i)
+        bad += std::isfinite( x[i] ) ? 0 : 1;
+    if ( bad > 0 )
+        throwError( std::to_string( bad ) + " " + what + " coordinate(s) of " + std::to_string( n ) + " particles are not "
+                    "finite (NaN or infinite) in '" + file + "': the file is damaged (an interrupted download? fetch it "
+                    "again) or the dataset is not positions." );
+}
+
+
 // Read the particle data used for the DTFE computation.
 void readInputData(std::vector<Particle_data> *p,
                    std::vector<Sample_point> *samplingCoordinates,
@@ -158,6 +201,7 @@ void readInputData(std::vector<Particle_data> *p,
 #endif
     FunctionReadInputData functionReadInputData = chooseInputDataReadFunction( inputFileType );
     (*functionReadInputData)( filename, &readData, userOptions );
+    checkFinitePositions( readData.position(), readData.noParticles(), "position", filename );
 
 
     // MpcValue is the conversion factor from input-file units to Mpc; rescale only if != 1
@@ -167,9 +211,9 @@ void readInputData(std::vector<Particle_data> *p,
             userOptions->boxCoordinates[i] /= userOptions->MpcValue;
         
         size_t noParticles = readData.noParticles();
-        Real *positions = readData.position();
+        PosReal *positions = readData.position();
         for (size_t i=0; i<noParticles*NO_DIM; ++i)
-            positions[i] /= userOptions->MpcValue;
+            positions[i] /= PosReal(userOptions->MpcValue);
 
         // rescale any user-defined sampling points too
         if ( readData.noSamples()!=size_t(0) )
@@ -361,6 +405,8 @@ void readInputData(std::vector<Particle_data> *p,
 
     if ( not readData._lagrangianPositionPopulated )
         throwError( "PS-DTFE mode requires Lagrangian positions but none were loaded." );
+    checkFinitePositions( readData.lagrangianPosition(), readData.noParticles(), "Lagrangian (initial) position",
+                          userOptions->lagrangianInputFilename.empty() ? filename : userOptions->lagrangianInputFilename );
 #endif
 
     // store particles (and any user-given sampling coordinates) in the output lists
@@ -484,29 +530,30 @@ void writeOutputData(Quantities &uQuantities,
     if ( userOptions.aField.scalar_gradient )
         output.write( aQuantities.scalar_gradient, userOptions.outputFilename + ".a_scalarGrad", "volume averaged scalar gradient", userOptions );
 
-    // T-web classification and eigenvalues
-    if ( userOptions.uField.velocity_tweb )
-    {
-        output.write( uQuantities.velocity_tweb, userOptions.outputFilename + ".tweb", "T-web classification", userOptions );
-        output.write( uQuantities.velocity_tweb_eigenvalues, userOptions.outputFilename + ".twebEig", "T-web eigenvalues", userOptions );
-    }
-    if ( userOptions.aField.velocity_tweb )
-    {
-        output.write( aQuantities.velocity_tweb, userOptions.outputFilename + ".a_tweb", "volume averaged T-web classification", userOptions );
-        output.write( aQuantities.velocity_tweb_eigenvalues, userOptions.outputFilename + ".a_twebEig", "volume averaged T-web eigenvalues", userOptions );
-    }
+    // 'momentum_a', 'densityGradient_a' (3D, the exact deposit): the files 'lamina meanfield --extra' would make from the
+    // grids, here the exact cell averages the run sums itself (the field table's momentum and density_gradient rows)
+    if ( userOptions.aField.momentum )
+        output.write( aQuantities.momentum, userOptions.outputFilename + ".a_momentum",
+                      "volume averaged momentum (rho/rho_bar) v (exact)", userOptions );
+    if ( userOptions.aField.density_gradient )
+        output.write( aQuantities.density_gradient, userOptions.outputFilename + ".a_denGrad",
+                      "volume averaged density gradient grad(rho/rho_bar) (exact, per Mpc)", userOptions );
+#ifdef PHASE_SPACE
+    // PS-DTFE's density-weighted velocity and its derivatives (the field table's velocity_rho ... rows)
+    if ( userOptions.aField.velocity_rho )
+        output.write( aQuantities.velocity_rho, userOptions.outputFilename + ".a_velRho",
+                      "density-weighted velocity sum_s rho_s v_s / sum_s rho_s (exact)", userOptions );
+    if ( userOptions.aField.divergence_rho )
+        output.write( aQuantities.velocity_divergence_rho, userOptions.outputFilename + ".a_velDivRho",
+                      "density-weighted velocity divergence (exact, face sums)", userOptions );
+    if ( userOptions.aField.shear_rho )
+        output.write( aQuantities.velocity_shear_rho, userOptions.outputFilename + ".a_velShearRho",
+                      "density-weighted velocity shear (exact, face sums)", userOptions );
+    if ( userOptions.aField.vorticity_rho )
+        output.write( aQuantities.velocity_vorticity_rho, userOptions.outputFilename + ".a_velVortRho",
+                      "density-weighted velocity vorticity (exact, face sums)", userOptions );
+#endif
 
-    // V-web classification and eigenvalues
-    if ( userOptions.uField.velocity_vweb )
-    {
-        output.write( uQuantities.velocity_vweb, userOptions.outputFilename + ".velVweb", "V-web classification", userOptions );
-        output.write( uQuantities.velocity_vweb_eigenvalues, userOptions.outputFilename + ".velVwebEig", "V-web eigenvalues", userOptions );
-    }
-    if ( userOptions.aField.velocity_vweb )
-    {
-        output.write( aQuantities.velocity_vweb, userOptions.outputFilename + ".a_velVweb", "volume averaged V-web classification", userOptions );
-        output.write( aQuantities.velocity_vweb_eigenvalues, userOptions.outputFilename + ".a_velVwebEig", "volume averaged V-web eigenvalues", userOptions );
-    }
 
     // stream count (PS-DTFE only): per-cell for unaveraged fields, cell-averaged for '_a' fields.
 #ifdef PHASE_SPACE
@@ -526,7 +573,7 @@ void writeOutputData(Quantities &uQuantities,
     // count -- see '.streams' for the physical one). One file, same preference order as '.caustic'.
     // --face-gradient: the stream average's divergence beside the mean flow's (the '_a' grid only: the face sums are
     // exact-deposit averages)
-    if ( not aQuantities.velocity_divergence_streams.empty() )
+    if ( not aQuantities.velocity_divergence_streams.empty() and ( userOptions.psStreamTwinsAllowed & 8u ) )   // (--ps-stream-twins)
         output.write( aQuantities.velocity_divergence_streams, userOptions.outputFilename + ".a_velDivStreams",
                       "stream-averaged velocity divergence (--face-gradient: the streams' own; the mean flow's is '.a_velDiv')", userOptions );
     // ... and its gradient, shear and vorticity, where the run writes the mean flow's
@@ -579,4 +626,269 @@ void writeOutputData(Quantities &uQuantities,
     // arbitrary-point evaluation outputs ('<root>.pts_*', both binaries; no-op unless
     // --sample-points was given)
     psPointEvalWriteOutputs( userOptions );
+}
+
+
+
+/* ---- '--list-outputs' (output_plan.h): the files writeOutputData and psPointEvalWriteOutputs above write, from the options
+   alone. KEEP IN STEP with them: every condition below mirrors one there (or in the pass that fills the grid it writes),
+   and tests/output_plan_check.sh compares the plan with real runs' files. ---- */
+
+namespace {
+
+// the bytes of a grid file of 'values' per cell in the run's output format, and whether that size is exact
+uint64_t outputPlanGridBytes(int const format, size_t const values, uint64_t const cells, bool &exact)
+{
+    uint64_t const n = uint64_t(values) * cells;
+    exact = true;
+    if ( format == 101 ) return n * sizeof(Real);                                   // writeBinaryFile: raw, no header
+    if ( format == 100 )                                                            // writeSpecialFile: two framed records
+        return n * sizeof(Real) + 4u * sizeof(size_t) + sizeof(Density_header);
+    // text (111-114): '<value>\t' per value at the stream's default 6 significant digits, at most 13 bytes with the sign and
+    // exponent (an upper bound: a flag writes '0'), and 112-114 prefix each line with NO_DIM coordinates
+    exact = false;
+    uint64_t const perLine = ( format == 111 ? 0u : uint64_t(NO_DIM) * 14u );
+    return n * 13u + cells * ( perLine + 1u );
+}
+
+// the points in a '--sample-points' file, as ps_point_eval.cc readSamplePoints reads it: text 'x y z' lines (counted by
+// their numbers) or raw float64 NO_DIM-tuples; 0 where the file cannot be read (the run itself then stops at its read)
+uint64_t outputPlanSamplePoints(std::string const &file, bool &exact)
+{
+    exact = true;
+    std::ifstream f( file.c_str(), std::ios::binary );
+    if ( not f ) { exact = false; return 0; }
+    f.seekg( 0, std::ios::end );
+    uint64_t const size = uint64_t( f.tellg() );
+    f.seekg( 0, std::ios::beg );
+    char head[4096];
+    size_t const headSize = size_t( std::min<uint64_t>( size, sizeof(head) ) );
+    f.read( head, std::streamsize(headSize) );
+    bool isText = true;
+    for (size_t i = 0; i < headSize and isText; ++i)
+    {
+        char const c = head[i];
+        isText = (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.' || c == 'e' || c == 'E' || c == ' '
+                 || c == '\t' || c == '\n' || c == '\r';
+    }
+    if ( not isText ) return size / ( uint64_t(NO_DIM) * sizeof(double) );
+    // text: the whitespace-separated numbers, NO_DIM per point
+    f.clear();
+    f.seekg( 0, std::ios::beg );
+    std::vector<char> buf( size_t(1) << 20 );
+    uint64_t numbers = 0;
+    bool inNumber = false;
+    while ( f )
+    {
+        f.read( buf.data(), std::streamsize(buf.size()) );
+        std::streamsize const got = f.gcount();
+        for (std::streamsize i = 0; i < got; ++i)
+        {
+            char const c = buf[size_t(i)];
+            bool const space = c == ' ' || c == '\t' || c == '\n' || c == '\r';
+            if ( not space and not inNumber ) ++numbers;
+            inNumber = not space;
+        }
+    }
+    return numbers / uint64_t(NO_DIM);
+}
+
+// the '_a' pass's face sums (ps_interpolation.cc fx.face; DTFE_setup asks for the gradient of every derivative field):
+// PS-DTFE with the exact deposit and the face gradient in 3D, for a run whose '_a' fields hold the gradient or one of its
+// parts. (The standard binary's face gradient writes no files of its own.)
+bool outputPlanFaceSums(User_options const &userOptions, Field a)
+{
+#ifdef PHASE_SPACE
+    bool const aGradient = a.velocity_gradient or a.selectedVelocityDerivatives();
+    return NO_DIM == 3 and a.selected() and aGradient and userOptions.faceGradient and userOptions.psExactDeposit;
+#else
+    (void)userOptions; (void)a;
+    return false;
+#endif
+}
+
+} // namespace
+
+std::vector<OutputPlanFile> outputPlan(User_options const &userOptions)
+{
+    std::vector<OutputPlanFile> plan;
+    if ( userOptions.psServe or userOptions.autoTuneReport ) return plan;   // neither writes a file
+
+    // the cells each grid file holds (User_options::outputGridSize once the box is known)
+    uint64_t cells = 1;
+    for (int d = 0; d < NO_DIM and size_t(d) < userOptions.gridSize.size(); ++d) cells *= uint64_t(userOptions.gridSize[d]);
+    bool cellsSure = true;
+    std::string cellsWhy;
+#ifdef PHASE_SPACE
+    if ( userOptions.psWindowOn )
+    {   // (the window's cell range needs the grid box, which the input's header gives: counted as the whole grid)
+        cellsSure = false;
+        cellsWhy = "--grid-window: the window's cells need the input's box; the whole grid counted";
+    }
+#endif
+    if ( userOptions.partNo >= 0 )
+    {
+        cellsSure = false;
+        cellsWhy = "--partition-index: one partition's cells; the whole grid counted";
+    }
+    if ( userOptions.redshiftConeOn )
+    {
+        cellsSure = false;
+        cellsWhy = "--redshift-cone: the cone grid counted as '--grid'";
+    }
+
+    int const format = userOptions.outputFileType;
+    // a grid file of a field-table row (src/field_table.h): '.<suffix>', or the cell average's '.a_<suffix>'
+    auto grid = [&](char const *name, bool const averaged, bool const sure = true, std::string const &why = "")
+    {
+        // (the run's grids; the two exact extras a run may write itself are the meanfield extras' rows)
+        fieldtable::Group const group = fieldtable::find( name, fieldtable::kGrid ) ? fieldtable::kGrid
+                                      : fieldtable::find( name, fieldtable::kAux ) ? fieldtable::kAux : fieldtable::kExtra;
+        fieldtable::Row const *row = fieldtable::find( name, group );
+        bool const perScalar = fieldtable::same( row->name, "scalar" ) or fieldtable::same( row->name, "scalar_gradient" );
+        OutputPlanFile f;
+        f.suffix = std::string( averaged ? ".a_" : "." ) + row->suffix;
+        f.values = size_t( fieldtable::comps( name, group, NO_DIM ) ) * ( perScalar ? size_t(NO_SCALARS) : 1u );
+        f.cells = cells;
+        bool exact = true;
+        f.bytes = outputPlanGridBytes( format, f.values, cells, exact );
+        f.sure = sure and exact and cellsSure;
+        f.why = not sure ? why : not cellsSure ? cellsWhy : not exact ? std::string( "a text format: the size estimated (an upper bound)" ) : "";
+        plan.push_back( f );
+    };
+
+    Field u = userOptions.uField, a = userOptions.aField;
+    bool const otherMethod = userOptions.NGP or userOptions.CIC or userOptions.TSC or userOptions.PCS or userOptions.SPH
+                             or userOptions.Voronoi;
+    if ( userOptions.Voronoi )
+    {   // (triangulation.cpp: the Voronoi path assigns the density alone)
+        bool const ud = u.density, ad = a.density;
+        u = Field(); a = Field();
+        u.density = ud; a.density = ad;
+    }
+
+    // in writeOutputData's order: each field's plain grid, then its cell average
+    auto both = [&](char const *name, bool const plain, bool const averaged)
+    {
+        if ( plain ) grid( name, false );
+        if ( averaged ) grid( name, true );
+    };
+    both( "density", u.density, a.density );
+    both( "velocity", u.velocity, a.velocity );
+    both( "gradient", u.velocity_gradient, a.velocity_gradient );
+    both( "divergence", u.velocity_divergence, a.velocity_divergence );
+    both( "shear", u.velocity_shear, a.velocity_shear );
+    both( "vorticity", u.velocity_vorticity, a.velocity_vorticity );
+    both( "velocity_std", false, a.velocity_std );
+#ifdef PHASE_SPACE
+    if ( u.velocity_dispersion ) { grid( "dispersion", false ); grid( "dispersion_tensor", false ); }
+    if ( a.velocity_dispersion ) { grid( "dispersion", true ); grid( "dispersion_tensor", true ); }
+#endif
+    both( "scalar", u.scalar, a.scalar );
+    both( "scalar_gradient", u.scalar_gradient, a.scalar_gradient );
+    both( "momentum", false, a.momentum );
+    both( "density_gradient", false, a.density_gradient );
+#ifdef PHASE_SPACE
+    both( "velocity_rho", false, a.velocity_rho );
+    both( "divergence_rho", false, a.divergence_rho );
+    both( "shear_rho", false, a.shear_rho );
+    both( "vorticity_rho", false, a.vorticity_rho );
+#endif
+
+#ifdef PHASE_SPACE
+    if ( not otherMethod )
+    {
+        // each grid pass exports its stream count and hidden-stream flags (pass_close.cc psExportStreams)
+        bool const uPass = u.selected(), aPass = a.selected();
+        both( "streams", uPass, aPass );
+        both( "hidden_streams", uPass, aPass );
+
+        // the '_a' pass's face sums and what the normalization makes of them (Quantities::psFaceGradientBegin; the
+        // twins: DTFE_setup's mask)
+        bool const face = outputPlanFaceSums( userOptions, a );
+        if ( face and not userOptions.psNoStreamAverage and ( userOptions.psStreamTwinsAllowed & 8u ) )
+            grid( "divergence_streams", true );
+        unsigned const twins = face and not userOptions.psNoStreamAverage
+            ? ( ( a.velocity_gradient ? 1u : 0u ) | ( a.velocity_shear ? 2u : 0u ) | ( a.velocity_vorticity ? 4u : 0u ) )
+              & userOptions.psStreamTwinsAllowed
+            : 0u;
+        if ( twins & 1u ) grid( "gradient_streams", true );
+        if ( twins & 2u ) grid( "shear_streams", true );
+        if ( twins & 4u ) grid( "vorticity_streams", true );
+        if ( face and not userOptions.psNoMassFlux ) grid( "mass_flux_divergence", true );
+
+        // one of each for the run, named without 'a_'
+        if ( userOptions.psExactDeposit and ( uPass or aPass ) ) grid( "tet_touch", false );
+        if ( userOptions.psCaustics and ( uPass or aPass ) )
+        {
+            grid( "caustic_class", false, false, "written only where the deposit finds caustic strata" );
+            grid( "caustic", false );
+        }
+    }
+#else
+    (void)otherMethod;
+#endif
+
+    // the point evaluation's raw files (ps_point_eval.cc psPointEvalWriteOutputs; float64 unless named)
+    if ( not userOptions.psSamplePointsFile.empty() )
+    {
+        bool pointsExact = true;
+        uint64_t const n = outputPlanSamplePoints( userOptions.psSamplePointsFile, pointsExact );
+        auto points = [&](char const *suffix, size_t const values, size_t const item, uint64_t const count,
+                          bool const sure = true, std::string const &why = "")
+        {
+            OutputPlanFile f;
+            f.suffix = suffix;
+            f.values = values;
+            f.cells = count;
+            f.bytes = uint64_t(values) * count * uint64_t(item);
+            f.sure = sure and pointsExact;
+            f.why = not sure ? why : not pointsExact ? std::string( "the '--sample-points' file cannot be read now" ) : "";
+            plan.push_back( f );
+        };
+        points( ".pts_den", 1, sizeof(double), n );
+        points( ".pts_vel", noVelComp, sizeof(double), n );
+        points( ".pts_velDisp", noDispComp, sizeof(double), n );
+        points( ".pts_streams", 1, sizeof(int32_t), n );
+#ifdef PHASE_SPACE
+        if ( userOptions.psCaustics ) points( ".pts_caustic", 1, sizeof(int32_t), n );
+#endif
+        if ( userOptions.psPtsDenGrad ) points( ".pts_denGrad", NO_DIM, sizeof(double), n );
+        if ( userOptions.psPtsVelGrad ) points( ".pts_velGrad", size_t(NO_DIM) * NO_DIM, sizeof(double), n );
+        if ( userOptions.psPtsScalar ) points( ".pts_scalar", noScalarComp, sizeof(double), n );
+        if ( userOptions.psPerStream )
+        {
+            // the records count the streams at each point, known only once they are found: 2 per point counted (the
+            // auto-tuner's assumption before its estimate)
+            uint64_t const s = 2u * n;
+            std::string const why = "the stream records: 2 streams per point counted";
+            points( ".pts_stream_offsets", 1, sizeof(uint64_t), n + 1u );
+            points( ".pts_stream_records", 1u + NO_DIM, sizeof(double), s, false, why );
+            if ( userOptions.psPerStreamIds ) points( ".pts_stream_ids", 1u + NO_DIM, sizeof(uint64_t), s, false, why );
+            if ( userOptions.psPtsDenGrad ) points( ".pts_stream_dengrad", NO_DIM, sizeof(double), s, false, why );
+            if ( userOptions.psPtsScalar ) points( ".pts_stream_scalar", noScalarComp, sizeof(double), s, false, why );
+            if ( userOptions.psPtsLagrangian ) points( ".pts_stream_lagpos", NO_DIM, sizeof(double), s, false, why );
+        }
+    }
+    return plan;
+}
+
+void printOutputPlan(User_options const &userOptions)
+{
+    std::vector<OutputPlanFile> const plan = outputPlan( userOptions );
+    uint64_t total = 0;
+    for (OutputPlanFile const &f : plan)
+    {
+        std::printf( "OUTPUT-PLAN %llu %s %zu %llu %s%s%s\n", (unsigned long long)f.bytes, f.suffix.c_str(), f.values,
+                     (unsigned long long)f.cells, f.sure ? "sure" : "maybe", f.why.empty() ? "" : " ", f.why.c_str() );
+        total += f.bytes;
+    }
+    // the velocity gradient's route (the mean-field step skips the fields a face-gradient run wrote: lamina diskplan)
+    Field a = userOptions.aField, u = userOptions.uField;
+    bool const gradient = a.velocity_gradient or a.selectedVelocityDerivatives()
+                          or u.velocity_gradient or u.selectedVelocityDerivatives();
+    std::printf( "OUTPUT-PLAN-ROUTE velocity-gradient %s\n",
+                 not gradient ? "none" : outputPlanFaceSums( userOptions, a ) or userOptions.faceGradient ? "face" : "per-tet" );
+    std::printf( "OUTPUT-PLAN-TOTAL %llu %zu\n", (unsigned long long)total, plan.size() );
+    std::fflush( stdout );
 }

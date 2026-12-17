@@ -214,7 +214,8 @@ inline size_t psCountInexactCopies(std::vector<Particle_data> const &p, int cons
     for (Particle_data const &q : p)
     {
         if ( double(q.lagPos[d]) < from ) continue;
-        Real const lc = q.lagPos[d] - L, ec = q.pos[d] - L;
+        Real const lc = q.lagPos[d] - L;
+        PosReal const ec = q.pos[d] - PosReal(L);
         if ( double(lc) != double(q.lagPos[d]) - Ld or double(ec) != double(q.pos[d]) - Ld ) ++n;
     }
     return n;
@@ -274,19 +275,19 @@ inline void selectParticlesInBoxesOrdered(std::vector<Particle_data> &p,
     }
 #ifdef OPEN_MP
     // (1) the particles' bounding box, and whether any coordinate is NaN
-    Real pMin[NO_DIM], pMax[NO_DIM];
-    for (int d=0; d<NO_DIM; ++d) { pMin[d] = std::numeric_limits<Real>::infinity(); pMax[d] = -pMin[d]; }
+    PosReal pMin[NO_DIM], pMax[NO_DIM];   // the positions' own type: a float min/max could round past a box bound
+    for (int d=0; d<NO_DIM; ++d) { pMin[d] = std::numeric_limits<PosReal>::infinity(); pMax[d] = -pMin[d]; }
     int nanSeen = 0;
     #pragma omp parallel
     {
-        Real lMin[NO_DIM], lMax[NO_DIM];
+        PosReal lMin[NO_DIM], lMax[NO_DIM];
         for (int d=0; d<NO_DIM; ++d) { lMin[d] = pMin[d]; lMax[d] = pMax[d]; }
         int lNan = 0;
         #pragma omp for schedule(static) nowait
         for (size_t i=0; i<N; ++i)
             for (int d=0; d<NO_DIM; ++d)
             {
-                Real const x = p[i].pos[d];
+                PosReal const x = p[i].pos[d];
                 if ( x != x ) lNan = 1;
                 if ( x < lMin[d] ) lMin[d] = x;
                 if ( x > lMax[d] ) lMax[d] = x;

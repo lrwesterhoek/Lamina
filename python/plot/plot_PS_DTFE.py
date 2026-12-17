@@ -1,26 +1,26 @@
 """Slice-map plots of every raw field the DTFE / PS-DTFE binaries export. Method-, snapshot-
-and simulation-agnostic: all file naming, grid geometry, units and metadata come from
-dtfelib.FieldSet."""
+and simulation-agnostic. The grid maps draw a 'lamina slices' table: every component smoothed over the whole cube,
+the magnitudes, the middle slices and the cube's statistics (streams, dispersion, |v|) come from
+lamina; this script only lays them out (colour ranges are the display's own)."""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from dtfelib import config
 from pathlib import Path
 
-import numpy as np
-from scipy.ndimage import gaussian_filter
+import tempfile
 
-from dtfelib import STREAM_TOL
-from dtfelib.cli import make_fieldset
+import numpy as np
+
+from dtfelib.cli import NoDataRoot, make_parser, require_data_root, snapdir
 from dtfelib import pointeval
 from dtfelib import figures as style
-from dtfelib.fields import extract_2d_slice as extract_slice, smooth_components as _smooth_each
+from dtfelib import lamina
 
 # which field families to plot (PS-only ones are skipped automatically under --estimator dtfe)
 PROCESS_DENSITY = True
 PROCESS_STREAMS = True
 PROCESS_DISPERSION = True   # velocity dispersion trace + tensor magnitude
 PROCESS_VELOCITY = True     # velocity magnitude |v|
-PROCESS_WEB = True          # web volume-fraction stats + eigenvalue maps (no classification maps)
 
 SLICE_PLANES_TO_PLOT = [0, 1, 2]
 PROCESS_POINTEVAL = True    # point-evaluated ('--sample-points') maps, when present
@@ -28,23 +28,27 @@ PROCESS_POINTEVAL = True    # point-evaluated ('--sample-points') maps, when pre
 SLICE_PLANES = config.SLICE_PLANES              # (the maps' axis labels, DPI, units and the density range are config's)
 FIGURE_ROOT = Path(config.LOCAL_FIGURES_ROOT)
 
-_SMOOTH = 0.0   # set from --smooth in main()
-
-
 _title = style.z_title                          # 'text (z=..)': the map titles (SHOW_TITLES)
 
-def smooth(field):
-    """Plot-time Gaussian smoothing (--smooth, grid cells); identity when 0."""
-    if _SMOOTH <= 0:
-        return field
-    return gaussian_filter(field, sigma=_SMOOTH, mode='wrap')
+# lamina slices' field names in the order the maps are drawn
+GRID_FIELDS = (["density"] if PROCESS_DENSITY else []) + (["streams"] if PROCESS_STREAMS else []) + \
+    (["dispersion", "dispersion_tensor"] if PROCESS_DISPERSION else []) + (["velmag"] if PROCESS_VELOCITY else [])
 
-def smooth_components(field):
-    """Per-component smoothing for (N,N,N,c) fields (before norms/magnitudes)."""
-    return _smooth_each(field, _SMOOTH, lambda f, s: gaussian_filter(f, sigma=s, mode='wrap'))
 
-def plot_density(density_field, slice_dim, box_size, redshift=None, save_path=None, label="PS-DTFE"):
-    dens_slice = extract_slice(density_field, slice_dim).T
+def slices_table(snap_dir, method, prefix, raw, smooth):
+    """'lamina slices' of a snapshot's grids: GRID_FIELDS smoothed at 'smooth' cells (whole cubes, each component
+    before a magnitude), the density's cube statistics. The table, read into memory."""
+    with tempfile.TemporaryDirectory(prefix="plot_ps_dtfe_") as work:
+        out = Path(work) / "slices.h5"
+        lamina.run("slices", snap_dir, "-o", out, "--estimator", method,
+                   *(["--prefix", str(prefix).rstrip(".")] if prefix else []),
+                   *(["--raw"] if raw else []), "--smooth", repr(float(smooth)), "--stats",
+                   "--fields", *GRID_FIELDS, say=None)
+        return lamina.read_table(out)
+
+
+def plot_density(dens_slice, slice_dim, box_size, redshift=None, save_path=None, label="PS-DTFE"):
+    dens_slice = np.asarray(dens_slice).T
     if not (dens_slice > 0).any():
         print(f"    Warning: No positive density values in slice (dim={slice_dim})")
         return
@@ -53,8 +57,9 @@ def plot_density(density_field, slice_dim, box_size, redshift=None, save_path=No
                     label=style.MAP_LABELS['density'], title=_title(f"{label} Density", redshift), path=save_path)
 
 
-def plot_streams(stream_field, slice_dim, box_size, redshift=None, save_path=None, label="PS-DTFE"):
-    stream_slice = extract_slice(stream_field, slice_dim).T
+def plot_streams(stream_slice, slice_dim, box_size, redshift=None, save_path=None, label="PS-DTFE", text=None):
+    """The stream-count slice; 'text' is the note lamina's slice statistics give (max, multi-stream share)."""
+    stream_slice = np.asarray(stream_slice).T
     # '.streams' is a float multiplicity, not an integer count (see dtfelib.STREAM_TOL): every comparison
     # carries a tolerance (figures.norm_streams), truncating with int() would read a 0.99999 cell as empty
     rule = style.norm_streams(stream_slice)
@@ -62,17 +67,15 @@ def plot_streams(stream_field, slice_dim, box_size, redshift=None, save_path=Non
         print(f"    Warning: No streams in slice (dim={slice_dim})")
         return
     cmap, norm = rule
-    max_streams = float(stream_slice.max())
-    multi = stream_slice[stream_slice > 1 + STREAM_TOL]
     style.slice_map(stream_slice, box_size, slice_dim, cmap=cmap, norm=norm, floor=True,
                     label=style.MAP_LABELS['streams'], title=_title(f"Stream Count ({label})", redshift), path=save_path,
-                    text=f"max={max_streams:.2f}, multi-stream={100 * multi.size / stream_slice.size:.1f}%")
+                    text=text)
 
 
-def plot_density_comparison(density_field, stream_field, slice_dim, box_size,
+def plot_density_comparison(dens_slice, stream_slice, slice_dim, box_size,
                             redshift=None, save_path=None, label="PS-DTFE"):
-    dens_slice = extract_slice(density_field, slice_dim).T
-    stream_slice = extract_slice(stream_field, slice_dim).T
+    dens_slice = np.asarray(dens_slice).T
+    stream_slice = np.asarray(stream_slice).T
     if not (dens_slice > 0).any():
         return
     rule = style.norm_streams(stream_slice)
@@ -84,9 +87,9 @@ def plot_density_comparison(density_field, stream_field, slice_dim, box_size,
     style.slice_row(panels, box_size, slice_dim, path=save_path, figsize=(16, 7),
                     suptitle=_title(f"PS-DTFE: {SLICE_PLANES[slice_dim]['name']}", redshift))
 
-def plot_scalar_log(field, slice_dim, box_size, title, cbar_label, redshift=None, save_path=None):
+def plot_scalar_log(fslice, slice_dim, box_size, title, cbar_label, redshift=None, save_path=None):
     """Log-scale slice plot for positive scalar fields (dispersion trace, tensor magnitude, |v|)."""
-    fslice = extract_slice(field, slice_dim).T
+    fslice = np.asarray(fslice).T
     positive = fslice[fslice > 0]
     if positive.size == 0:
         print(f"    Warning: no positive values in slice (dim={slice_dim})")
@@ -96,79 +99,49 @@ def plot_scalar_log(field, slice_dim, box_size, title, cbar_label, redshift=None
                     label=cbar_label, title=_title(title, redshift), path=save_path)
 
 
-def plot_web_eigenvalues(eig_field, slice_dim, box_size, title, redshift=None, save_path=None):
-    """Triptych of the (descending-sorted) eigenvalue maps: the house rule for a signed field
-    (figures.norm_signed_log at the field's linthresh), the same as plot_cosmic_web's triptych."""
-    eslice = extract_slice(eig_field, slice_dim)          # (N, N, 3)
-    panels = [dict(data=eslice[..., i].T, cmap=style.MAP_CMAPS['eigenvalue'], title=rf"$\lambda_{i+1}$",
-                   label=f"{title} " + rf"$\lambda_{i+1}$",          # the bar names the panel: titles are off
-                   norm=style.norm_signed_log(data=eslice[..., i].T, field='eigenvalue')) for i in range(3)]
-    style.slice_row(panels, box_size, slice_dim, path=save_path, figsize=(21, 6.5), suptitle=_title(title, redshift))
-
-
 # ---------------------------------------------------------------- point-evaluated maps
 # The '--sample-points' maps live in dtfelib.pointeval (shared with plot_pointeval.py,
 # which renders them for every snapshot of every simulation).
 
 def main():
-    global _SMOOTH
-    fs, args = make_fieldset("Slice-map plots of all DTFE/PS-DTFE raw fields.",
-                             extra=lambda p: p.add_argument(
-                                 "--pointeval-only", action="store_true",
-                                 help="render only the point-evaluated ('--sample-points') "
-                                      "maps, skipping every grid load"))
-    _SMOOTH = args.smooth
-    label = "PS-DTFE" if fs.method == "ps" else "DTFE"
-    z, box = fs.meta.redshift, fs.meta.box_mpc
+    parser = make_parser("Slice-map plots of all DTFE/PS-DTFE raw fields.")
+    parser.add_argument("--pointeval-only", action="store_true",
+                        help="render only the point-evaluated ('--sample-points') maps, skipping every grid load")
+    args = parser.parse_args()
+    try:
+        args.data_root = require_data_root(args.data_root)
+    except NoDataRoot as e:
+        parser.error(str(e))
+    snap_dir = snapdir(args)
     out_base = FIGURE_ROOT / "fields" / args.sim / f"snap{args.snap:03d}"
+    t = None
+    if args.pointeval_only:                         # no grid read: the point-evaluated slice decides the method
+        method = args.method if args.method != "auto" else "ps"
+    else:
+        t = slices_table(snap_dir, args.method, args.prefix, args.raw, args.smooth)
+        method = t["@method"]
+    label = "PS-DTFE" if method == "ps" else "DTFE"
+    print(f"{snap_dir.name}: {label}" + (f", z={t['@redshift']:.2f}, box={t['@box_mpc']:.2f} Mpc" if t is not None else ""))
+    print(f"plot smoothing: {args.smooth} cells | figures -> {out_base}")
 
-    print(fs)
-    print(f"plot smoothing: {_SMOOTH} cells | figures -> {out_base}")
-
-    if PROCESS_POINTEVAL and fs.method == "ps":
-        pointeval.render_fields(fs, out_base, label=label)     # BEFORE the house style: plot_pointeval.py draws these too
+    if PROCESS_POINTEVAL and method == "ps":
+        prefix = args.prefix or "ps_output"
+        pointeval.render_fields(pointeval.Output(snap_dir, "ps", prefix.rstrip(".") + "."), out_base, label=label)
+        # (BEFORE the house style: plot_pointeval.py draws these too)
     if args.pointeval_only:
         return
     style.apply()                                   # the house style for the grid maps (serif, SHOW_TITLES, DPI)
+    z, box = t["@redshift"], t["@box_mpc"]
 
-    fields = {}
-
-    if PROCESS_DENSITY and fs.has('density'):
-        dens = smooth(fs.density(units='mean'))
-        fields['density'] = dens
-        print(f"  density [rho/rho_bar]: min={dens.min():.4e} max={dens.max():.4e} mean={dens.mean():.4e}")
-
-    if PROCESS_STREAMS and fs.has('streams'):
-        streams = smooth(fs.load('streams'))
-        fields['streams'] = streams
-        print(f"  streams: max={streams.max():.2f} mean={streams.mean():.2f} "
-              f"multi-stream={100*np.mean(streams > 1 + STREAM_TOL):.2f}%")
-
-    if PROCESS_DISPERSION and fs.has('dispersion'):
-        fields['velDisp'] = smooth(fs.load('dispersion'))
-    if PROCESS_DISPERSION and fs.has('dispersion_tensor'):
-        tens = smooth_components(fs.load('dispersion_tensor'))
-        xx, xy, xz, yy, yz, zz = [tens[..., i] for i in range(6)]
-        fields['velDispMag'] = np.sqrt(xx**2 + yy**2 + zz**2 + 2*(xy**2 + xz**2 + yz**2))
-        del tens
-
-    if PROCESS_VELOCITY and fs.has('velocity'):
-        vel = smooth_components(fs.load('velocity'))
-        fields['velMag'] = np.sqrt((vel ** 2).sum(axis=-1))
-        del vel
-        print(f"  |v|: mean={fields['velMag'].mean():.4g} km/s")
-
-    if PROCESS_WEB:
-        for name, lab in [('tweb', 'T-web'), ('vweb', 'V-web')]:
-            if fs.has(name):
-                web = fs.load(name)
-                fr = [100.0 * np.mean(np.rint(web) == k) for k in range(4)]
-                print(f"  {lab} volume fractions: " + "  ".join(
-                    f"{n}={f:.1f}%" for n, f in zip(['void', 'wall', 'filament', 'node'], fr)))
-        for name, key in [('tweb_eigenvalues', 'twebEig'), ('vweb_eigenvalues', 'vwebEig')]:
-            if fs.has(name):
-                fields[key] = smooth_components(fs.load(name))
-
+    fields = set(t["@fields"])
+    if 'density' in fields:
+        print(f"  density [rho/rho_bar]: min={t['@density_min']:.4e} max={t['@density_max']:.4e} "
+              f"mean={t['@density_mean']:.4e}")
+    if 'streams' in fields:
+        print(f"  streams: max={t['@streams_max']:.2f} mean={t['@streams_mean']:.2f} "
+              f"multi-stream={t['@streams_multi_percent']:.2f}%")
+    if 'velmag' in fields:
+        print(f"  |v|: mean={t['@velMag_mean']:.4g} km/s")
     if not fields:
         print("No fields found for this method/snapshot. Nothing to plot.")
         return
@@ -179,32 +152,31 @@ def main():
         print(f"  {plane} ...")
 
         def path(stub):
-            return plane_dir / f"{fs.method}_{stub}_{plane}_z{z:.2f}.png"
+            return plane_dir / f"{method}_{stub}_{plane}_z{z:.2f}.png"
+
+        def sl(stem):
+            return t[f"{stem}_{slice_dim}"]
 
         if 'density' in fields:
-            plot_density(fields['density'], slice_dim, box, z, path('density'), label=label)
+            plot_density(sl('density'), slice_dim, box, z, path('density'), label=label)
         if 'streams' in fields:
-            plot_streams(fields['streams'], slice_dim, box, z, path('streams'), label=label)
-        if 'velDisp' in fields:
-            plot_scalar_log(fields['velDisp'], slice_dim, box,
+            plot_streams(sl('streams'), slice_dim, box, z, path('streams'), label=label,
+                         text=f"max={t[f'@streams_slice_max_{slice_dim}']:.2f}, "
+                              f"multi-stream={t[f'@streams_slice_multi_percent_{slice_dim}']:.1f}%")
+        if 'dispersion' in fields:
+            plot_scalar_log(sl('velDisp'), slice_dim, box,
                             f"{label} Velocity Dispersion", r"Tr $\sigma^2$  [(km/s)$^2$]",
                             z, path('velDisp'))
-        if 'velDispMag' in fields:
-            plot_scalar_log(fields['velDispMag'], slice_dim, box,
+        if 'dispersion_tensor' in fields:
+            plot_scalar_log(sl('velDispMag'), slice_dim, box,
                             f"{label} Dispersion Tensor", r"$|\sigma^2|$  [(km/s)$^2$]",
                             z, path('velDispTensor'))
-        if 'velMag' in fields:
-            plot_scalar_log(fields['velMag'], slice_dim, box,
+        if 'velmag' in fields:
+            plot_scalar_log(sl('velMag'), slice_dim, box,
                             f"{label} Velocity Magnitude", r"$|v|$  [km/s]",
                             z, path('velMag'))
-        if 'twebEig' in fields:
-            plot_web_eigenvalues(fields['twebEig'], slice_dim, box,
-                                 f"{label} T-web Eigenvalues (tidal)", z, path('twebEig'))
-        if 'vwebEig' in fields:
-            plot_web_eigenvalues(fields['vwebEig'], slice_dim, box,
-                                 f"{label} V-web Eigenvalues", z, path('vwebEig'))
         if 'density' in fields and 'streams' in fields:
-            plot_density_comparison(fields['density'], fields['streams'], slice_dim,
+            plot_density_comparison(sl('density'), sl('streams'), slice_dim,
                                     box, z, path('comparison'), label=label)
 
     print(f"Done -> {out_base}")

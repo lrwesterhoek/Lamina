@@ -126,7 +126,8 @@ def t_environment_script():
         def centres_table(sim, snap, method, prefix, rows, args, work):
             return ET.centres_table(rows, rho, cell, n, args.criterion, args.factor, cat=cat)
         pev.environment_table, pev.centres_table = environment_table, centres_table
-        pev.lamina = types.SimpleNamespace(has_grids=lambda *a, **kw: True)
+        pev.lamina = types.SimpleNamespace(has_grids=lambda *a, **kw: True,
+                                           redshift_table=lambda *a, **kw: {})   # no headers: the tables' own z
         # a tracking set: void 0 at the void-in-cloud, void 1 at the void-in-void, void 2 without R_v anywhere
         tdir = root / "tracking"
         tdir.mkdir()

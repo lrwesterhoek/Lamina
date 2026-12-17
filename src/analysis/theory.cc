@@ -106,7 +106,7 @@ Cosmo snapshot_cosmology(const std::string& path, std::string* source) {
         if (fs::is_directory(path, ec)) file = first_combined_in(path);
         if (file.empty()) {
             const fs::path parent = fs::path(path).parent_path();
-            file = first_combined_in(parent.empty() ? std::string(".") : parent.string());
+            file = first_combined_in(parent.empty() ? std::string(".") : parent.generic_string());
         }
     }
     int found = 0;
@@ -418,57 +418,203 @@ std::vector<double> quantiles(const std::vector<double>& grid, const std::vector
 
 }  // namespace
 
-ShapePercentiles minima_shape_percentiles(const std::vector<double>& pct) {
-    const int n = 241;
-    const size_t ne = n, np_ = 2 * n;
-    std::vector<double> e(ne), p(np_);
-    for (size_t i = 0; i < ne; i++) e[i] = (double(i) + 0.5) * (0.5 / n);
-    for (size_t j = 0; j < np_; j++) p[j] = -0.5 + (double(j) + 0.5) * (0.5 / n);
-    std::vector<double> w(ne * np_), q(ne * np_);
+namespace {
+
+// theory._ep_grid(n): the (e, p) cell centres and BBKS's eigenvalue weight on its domain; q = 3 e^2 + p^2
+struct EpGrid {
+    int n = 0;
+    std::vector<double> e, p, w, q;
+    double da = 0;
+};
+
+EpGrid ep_grid(int n) {
+    EpGrid g;
+    g.n = n;
+    const size_t ne = size_t(n), np_ = size_t(2 * n);
+    g.e.resize(ne);
+    g.p.resize(np_);
+    for (size_t i = 0; i < ne; i++) g.e[i] = (double(i) + 0.5) * (0.5 / n);
+    for (size_t j = 0; j < np_; j++) g.p[j] = -0.5 + (double(j) + 0.5) * (0.5 / n);
+    g.w.resize(ne * np_);
+    g.q.resize(ne * np_);
     for (size_t i = 0; i < ne; i++)
         for (size_t j = 0; j < np_; j++) {
-            const double E = e[i], P = p[j];
+            const double E = g.e[i], P = g.p[j];
             const bool dom = P <= E && (E <= 0.25 ? P >= -E : P >= 3.0 * E - 1.0);
             const double v = dom ? E * (E * E - P * P) * (1.0 - 2.0 * P) * (sq(1.0 + P) - 9.0 * E * E) : 0.0;
-            w[i * np_ + j] = std::max(v, 0.0);
-            q[i * np_ + j] = 3.0 * E * E + P * P;
+            g.w[i * np_ + j] = std::max(v, 0.0);
+            g.q[i * np_ + j] = 3.0 * E * E + P * P;
         }
-    const std::vector<double> X = np_linspace(0.02, 8.0, 400);
-    std::vector<double> me(X.size() * ne, 0.0), mp(X.size() * np_, 0.0);
+    g.da = sq(0.5 / n);
+    return g;
+}
+
+// theory._X: the curvature grid of the mixtures
+const std::vector<double>& curvature_grid() {
+    static const std::vector<double> X = np_linspace(0.02, 8.0, 400);
+    return X;
+}
+
+// theory._marginals(241): per x of _X the e- and p-marginals of P(e, p | x), each normalised (made once)
+struct Marginals {
+    EpGrid g;
+    std::vector<double> me, mp;     // (X, ne), (X, np)
+};
+
+const Marginals& marginals() {
+    static std::once_flag once;
+    static Marginals m;
+    std::call_once(once, [] {
+        m.g = ep_grid(241);
+        const std::vector<double>& X = curvature_grid();
+        const size_t ne = m.g.e.size(), np_ = m.g.p.size();
+        m.me.assign(X.size() * ne, 0.0);
+        m.mp.assign(X.size() * np_, 0.0);
 #pragma omp parallel for schedule(dynamic)
-    for (size_t k = 0; k < X.size(); k++) {
-        const double x = X[k];
-        const double c = -2.5 * x * x;
-        std::vector<double> j(ne * np_);
-        for (size_t t = 0; t < j.size(); t++) j[t] = w[t] * std::exp(c * q[t]);
-        const double tot = pairwise_sum<double>(j.data(), int64_t(j.size()));
-        if (!(tot > 0)) continue;
-        std::vector<double> col(np_, 0.0);
-        for (size_t i = 0; i < ne; i++) {
-            me[k * ne + i] = pairwise_sum<double>(j.data() + i * np_, int64_t(np_)) / tot;
-            for (size_t t = 0; t < np_; t++) col[t] += j[i * np_ + t];
+        for (size_t k = 0; k < X.size(); k++) {
+            const double c = -2.5 * X[k] * X[k];
+            std::vector<double> j(ne * np_);
+            for (size_t t = 0; t < j.size(); t++) j[t] = m.g.w[t] * std::exp(c * m.g.q[t]);
+            const double tot = pairwise_sum<double>(j.data(), int64_t(j.size()));
+            if (!(tot > 0)) continue;
+            std::vector<double> col(np_, 0.0);
+            for (size_t i = 0; i < ne; i++) {
+                m.me[k * ne + i] = pairwise_sum<double>(j.data() + i * np_, int64_t(np_)) / tot;
+                for (size_t t = 0; t < np_; t++) col[t] += j[i * np_ + t];
+            }
+            for (size_t t = 0; t < np_; t++) m.mp[k * np_ + t] = col[t] / tot;
         }
-        for (size_t t = 0; t < np_; t++) mp[k * np_ + t] = col[t] / tot;
+    });
+    return m;
+}
+
+bool all_finite(const std::vector<double>& v) {
+    for (double x : v)
+        if (!std::isfinite(x)) return false;
+    return true;
+}
+
+}  // namespace
+
+std::vector<double> peak_curvature_pdf(const std::vector<double>* nu, double gamma) {
+    const std::vector<double>& X = curvature_grid();
+    std::vector<double> f(X.size());
+    for (size_t k = 0; k < X.size(); k++) f[k] = std::max(bbks_f(X[k]), 0.0);
+    std::vector<double> w(X.size(), 0.0);
+    if (!nu) {
+        for (size_t k = 0; k < X.size(); k++) w[k] = f[k] * std::exp(-0.5 * sq(X[k]));
+    } else {
+        std::vector<double> nus;
+        for (double v : *nu)
+            if (std::isfinite(v)) nus.push_back(v);
+        if (nus.empty()) return std::vector<double>(X.size(), std::numeric_limits<double>::quiet_NaN());
+        const double g = gamma;
+        std::vector<double> rows(nus.size() * X.size());
+        for (size_t r = 0; r < nus.size(); r++) {
+            double* row = rows.data() + r * X.size();
+            for (size_t k = 0; k < X.size(); k++) row[k] = f[k] * std::exp(-0.5 * sq(X[k] - g * nus[r]) / (1.0 - g * g));
+            const double s = std::max(pairwise_sum<double>(row, int64_t(X.size())), 1e-300);
+            for (size_t k = 0; k < X.size(); k++) row[k] /= s;
+        }
+        for (size_t k = 0; k < X.size(); k++)       // rows.mean(axis=0)
+            w[k] = pairwise_sum<double>(rows.data() + k, int64_t(nus.size()), int64_t(X.size())) / double(nus.size());
     }
-    // peak_curvature_pdf(None): all minima, f(x) exp(-x^2 / 2), normalised
-    std::vector<double> wx(X.size());
-    for (size_t k = 0; k < X.size(); k++) wx[k] = std::max(bbks_f(X[k]), 0.0) * std::exp(-0.5 * sq(X[k]));
-    const double ws = sum(wx);
-    for (double& v : wx) v = v / ws;
-    std::vector<double> pe(ne, 0.0), pp(np_, 0.0);
-    for (size_t k = 0; k < X.size(); k++) {
-        for (size_t i = 0; i < ne; i++) pe[i] += wx[k] * me[k * ne + i];
-        for (size_t t = 0; t < np_; t++) pp[t] += wx[k] * mp[k * np_ + t];
-    }
+    const double ws = pairwise_sum<double>(w.data(), int64_t(w.size()));
+    for (double& v : w) v /= ws;
+    return w;
+}
+
+ShapePercentiles minima_shape_percentiles(const std::vector<double>& pct, const std::vector<double>* nu, double gamma) {
+    const Marginals& m = marginals();
+    const std::vector<double> wx = peak_curvature_pdf(nu, gamma);
     ShapePercentiles out;
-    out.e = quantiles(e, pe, pct);
-    out.p = quantiles(p, pp, pct);
+    if (!all_finite(wx)) {
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        out.e.assign(pct.size(), nan);
+        out.p.assign(pct.size(), nan);
+        out.e_mean = out.p_mean = nan;
+        return out;
+    }
+    const size_t ne = m.g.e.size(), np_ = m.g.p.size();
+    std::vector<double> pe(ne, 0.0), pp(np_, 0.0);
+    for (size_t k = 0; k < wx.size(); k++) {
+        for (size_t i = 0; i < ne; i++) pe[i] += wx[k] * m.me[k * ne + i];
+        for (size_t t = 0; t < np_; t++) pp[t] += wx[k] * m.mp[k * np_ + t];
+    }
+    out.e = quantiles(m.g.e, pe, pct);
+    out.p = quantiles(m.g.p, pp, pct);
     std::vector<double> ep(ne), pq(np_);
-    for (size_t i = 0; i < ne; i++) ep[i] = e[i] * pe[i];
-    for (size_t t = 0; t < np_; t++) pq[t] = p[t] * pp[t];
+    for (size_t i = 0; i < ne; i++) ep[i] = m.g.e[i] * pe[i];
+    for (size_t t = 0; t < np_; t++) pq[t] = m.g.p[t] * pp[t];
     out.e_mean = sum(ep) / sum(pe);
     out.p_mean = sum(pq) / sum(pp);
     return out;
+}
+
+ShapePercentiles minima_shape_percentiles(const std::vector<double>& pct) { return minima_shape_percentiles(pct, nullptr, 0.5); }
+
+ShapePdf minima_shape_pdf(const std::vector<double>* nu, double gamma) {
+    const Marginals& m = marginals();
+    const std::vector<double> wx = peak_curvature_pdf(nu, gamma);
+    const size_t ne = m.g.e.size(), np_ = m.g.p.size();
+    ShapePdf out;
+    out.e = m.g.e;
+    out.p = m.g.p;
+    out.pdf_e.assign(ne, 0.0);
+    out.pdf_p.assign(np_, 0.0);
+    for (size_t k = 0; k < wx.size(); k++) {
+        for (size_t i = 0; i < ne; i++) out.pdf_e[i] += wx[k] * m.me[k * ne + i];
+        for (size_t t = 0; t < np_; t++) out.pdf_p[t] += wx[k] * m.mp[k * np_ + t];
+    }
+    const double de = m.g.e[1] - m.g.e[0], dp = m.g.p[1] - m.g.p[0];
+    for (double& v : out.pdf_e) v /= de;
+    for (double& v : out.pdf_p) v /= dp;
+    return out;
+}
+
+ShapeJointPdf minima_shape_joint_pdf(const std::vector<double>* nu, double gamma, int n) {
+    const EpGrid g = ep_grid(n);
+    const std::vector<double>& X = curvature_grid();
+    const std::vector<double> wx = peak_curvature_pdf(nu, gamma);
+    ShapeJointPdf out;
+    out.e = g.e;
+    out.p = g.p;
+    out.pdf.assign(g.w.size(), 0.0);
+    if (!all_finite(wx)) {
+        std::fill(out.pdf.begin(), out.pdf.end(), std::numeric_limits<double>::quiet_NaN());
+        return out;
+    }
+    std::vector<double> j(g.w.size());
+    for (size_t k = 0; k < X.size(); k++) {
+        if (!(wx[k] > 0)) continue;
+        const double c = -2.5 * X[k] * X[k];
+        for (size_t t = 0; t < j.size(); t++) j[t] = g.w[t] * std::exp(c * g.q[t]);
+        const double tot = pairwise_sum<double>(j.data(), int64_t(j.size()));
+        if (!(tot > 0)) continue;
+        for (size_t t = 0; t < j.size(); t++) out.pdf[t] += wx[k] * j[t] / tot;
+    }
+    for (double& v : out.pdf) v /= g.da;
+    return out;
+}
+
+std::array<double, 3> spectral_moments(double sigma_g_mpc, double z, const Cosmo& c) {
+    const Pk0& p = pk0(c);
+    const size_t nk = p.k.size();
+    std::vector<double> base(nk), integ(nk);
+    for (size_t i = 0; i < nk; i++)
+        base[i] = p.pk[i] * std::exp(-sq(p.k[i] * sigma_g_mpc)) * std::pow(p.k[i], 3.0) / (2.0 * kPi * kPi);
+    const double d = growth(z, c);
+    std::array<double, 3> out{};
+    for (int j = 0; j < 3; j++) {
+        for (size_t i = 0; i < nk; i++) integ[i] = base[i] * std::pow(p.k[i], double(2 * j));
+        out[size_t(j)] = std::sqrt(trapz(integ.data(), p.log_k.data(), nk)) * d;
+    }
+    return out;
+}
+
+std::array<double, 2> bbks_gamma(double sigma_g_mpc, const Cosmo& c) {
+    const std::array<double, 3> s = spectral_moments(sigma_g_mpc, 0.0, c);
+    return {s[1] * s[1] / (s[0] * s[2]), std::sqrt(3.0) * s[1] / s[2]};
 }
 
 }  // namespace lamina::theory

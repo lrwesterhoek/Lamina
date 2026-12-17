@@ -17,8 +17,8 @@ if str(REPO_ROOT / "python") not in sys.path:
     sys.path.insert(0, str(REPO_ROOT / "python"))
 
 from dtfelib.cli import PS_GRADIENT_CHOICES  # noqa: E402,F401  (the figure scripts' '--ps-gradient' choices)
-from dtfelib.io import (FIELDS as _IO_FIELDS, MEAN_FIELD_NAMES, _VELOCITY_SCALE_EXP,  # noqa: E402
-                        caustic_is_fold, coarse_files, mean_field_files, output_estimator, run_lambda_th)
+from dtfelib.io import (FIELDS as _IO_FIELDS, EXTRA_FIELDS, MEAN_FIELD_NAMES, _VELOCITY_SCALE_EXP,  # noqa: E402
+                        caustic_is_fold, coarse_files, mean_field_files, output_estimator)
 from dtfelib.io import COARSE_LEVELS  # noqa: E402
 
 # the launcher's field table: dtfelib's + the grids its analysis never reads but the Explore map can show: the
@@ -26,7 +26,9 @@ from dtfelib.io import COARSE_LEVELS  # noqa: E402
 # ('.a_scalarGrad', '--field scalarGradient_a': for the potential, minus the gravitational acceleration), and standard
 # DTFE's spread of the sampled velocities in a cell ('.a_velStd', '--field velocityStd_a')
 FIELDS = {**_IO_FIELDS, "scalar": ("scalar", 1, False), "scalar_gradient": ("scalarGrad", 3, False),
-          "velocity_std": ("velStd", 1, False)}
+          "velocity_std": ("velStd", 1, False),
+          # the optional mean-field grids 'lamina meanfield --extra' writes (MEAN_FIELD_EXTRA), listed when written
+          **{nm: (sfx, k, False) for nm, (sfx, k, _den) in EXTRA_FIELDS.items()}}
 SCALE_EXP = {**_VELOCITY_SCALE_EXP, "velocity_std": 0.5}     # u-units -> peculiar km/s, as the velocity
 
 # the two families of a phase-space output's velocity derivatives, as a map's name says them (field_label)
@@ -47,11 +49,24 @@ FIELD_LABELS = {
     "mass_flux_divergence": "mass flux divergence", "dispersion": "velocity dispersion",
     "dispersion_tensor": "dispersion tensor", "caustic": "caustic (fold) cells",
     "caustic_class": "caustic class", "tet_touch": "tetrahedra touching",
-    "tweb": "T-web class", "tweb_eigenvalues": "T-web eigenvalues", "vweb": "V-web class",
-    "vweb_eigenvalues": "V-web eigenvalues", "scalar": "per-particle scalar", "scalar_gradient": "scalar gradient",
+    "scalar": "per-particle scalar", "scalar_gradient": "scalar gradient",
     "velocity_std": "velocity spread in the cell",
+    "qcriterion": "Q-criterion", "helicity": "helicity v·ω", "velocity_curl_free": "velocity, curl-free part",
+    "velocity_rotational": "velocity, rotational part", "velocity_linear": "linear-theory velocity",
+    "momentum": "momentum ρ/ρ̄ v", "potential": "potential φ", "acceleration": "acceleration −∇φ",
+    "tidal": "tidal tensor", "density_gradient": "density gradient ∇δ",
 }
+# (the Qt app, 17 Dec: PS-DTFE's density-weighted velocity and its derivatives, PS_DENSITY_WEIGHTED; the field table's
+# labels, after the mass flux divergence in the menu)
+FIELD_LABELS = {**{k: v for k, v in FIELD_LABELS.items() if list(FIELD_LABELS).index(k)
+                   <= list(FIELD_LABELS).index("mass_flux_divergence")},
+                "velocity_rho": "velocity, density-weighted Σρv/Σρ",
+                "divergence_rho": "velocity divergence (density-weighted)",
+                "vorticity_rho": "vorticity (density-weighted)", "shear_rho": "shear (density-weighted)",
+                **{k: v for k, v in FIELD_LABELS.items() if list(FIELD_LABELS).index(k)
+                   > list(FIELD_LABELS).index("mass_flux_divergence")}}
 # what a map's values mean, where the label cannot say it (the field list's tooltips)
+_WRITTEN = " Written by the pipeline when asked for (MEAN_FIELD_EXTRA)."
 FIELD_HELP = {
     "streams": "How many streams overlap the cell: 1 = single-stream, 3, 5, … in folds.",
     "hidden_streams": "1 = the cell holds multi-stream volume its stream count misses (a fold "
@@ -71,81 +86,84 @@ FIELD_HELP = {
                        ("gradient", "velocity gradient"))},
     "mass_flux_divergence": "∇·(Σ ρ_s v_s), the streams' momentum (ρ/ρ̄ times velocity) out of the cell per volume, "
                             "from exact face sums: by continuity the rate the cell loses mass (an Exact run in 3D).",
+    "velocity_rho": "The velocity with each stream weighted by its density, Σ ρ_s v_s / Σ ρ_s (the cell's momentum over "
+                    "its mass; Hahn, Angulo & Abel 2015), where 'velocity' weights the streams in the cell equally. The "
+                    "two agree in single-stream cells up to the density's variation inside the cell. Written by the "
+                    "pipeline when asked for (PS_DENSITY_WEIGHTED).",
+    "divergence_rho": "The divergence of the density-weighted velocity Σ ρ_s v_s / Σ ρ_s, from the momentum and density "
+                      "through the cell faces (exact face sums). Written by the pipeline when asked for "
+                      "(PS_DENSITY_WEIGHTED).",
+    "vorticity_rho": "The vorticity of the density-weighted velocity Σ ρ_s v_s / Σ ρ_s, from the momentum and density "
+                     "through the cell faces: unlike each stream's own vorticity it is not zero in multi-stream regions "
+                     "(Hahn, Angulo & Abel 2015). Written by the pipeline when asked for (PS_DENSITY_WEIGHTED).",
+    "shear_rho": "The shear of the density-weighted velocity Σ ρ_s v_s / Σ ρ_s, from the momentum and density through "
+                 "the cell faces. Written by the pipeline when asked for (PS_DENSITY_WEIGHTED).",
     "scalar_gradient": "The gradient of the run's per-particle scalar (its norm or one component); for the potential "
                        "this is minus the gravitational acceleration, per Mpc.",
     "velocity_std": "Standard DTFE: the standard deviation of the velocities sampled in the cell (the spread its "
                     "cell average is taken over), in km/s.",
+    **{nm: text + _WRITTEN for nm, text in (
+        ("qcriterion", "(|Ω|² − |S|²)/2 of the mean-field velocity gradient (Ω its antisymmetric, S its symmetric "
+                       "part): positive where rotation beats strain."),
+        ("helicity", "v·(∇×v), the velocity times its curl (the mean field): its sign is the flow's handedness."),
+        ("velocity_curl_free", "The velocity's curl-free (potential) part k(k·v)/k² of the Helmholtz split; with the "
+                               "rotational part it adds up to the velocity."),
+        ("velocity_rotational", "The velocity's rotational part, the velocity minus its curl-free part (the box mean "
+                                "stays here)."),
+        ("velocity_linear", "The linear-theory velocity −aHf∇∇⁻²δ of the density contrast, in km/s: set beside the "
+                            "velocity, the difference is the non-linear flow."),
+        ("momentum", "ρ/ρ̄ times the velocity, cell by cell."),
+        ("potential", "The peculiar gravitational potential φ of the density contrast, ∇²φ = 3/2 Ω_m H₀² δ / a (the "
+                      "snapshot's cosmology), in (km/s)²."),
+        ("acceleration", "The peculiar acceleration −∇φ, in (km/s)²/Mpc."),
+        ("tidal", "The tidal tensor ∂ᵢ∂ⱼ∇⁻²δ (dimensionless; its trace is δ)."),
+        ("density_gradient", "The gradient of the density contrast δ, per Mpc."))},
 }
 # The velocity derivatives (dtfelib.io.MEAN_FIELD_NAMES). Standard DTFE stores them as the derivatives of its one
 # velocity field, the mean field grad<v>; so does a PS-DTFE run with the face gradient (its default with the exact
 # deposit; OutputSet.face_gradient). A PS-DTFE run without it stores, in a multi-stream cell, the stream average of
-# each stream's own gradient <grad v> (dtfelib/io.py, the note above FIELDS: a divergence whose box mean is not 0, a
-# V-web with almost no filaments) -- so a map of such a PS divergence beside a standard one compares two quantities.
+# each stream's own gradient <grad v> (dtfelib/io.py, the note above FIELDS: a divergence whose box mean is not 0)
+# -- so a map of such a PS divergence beside a standard one compares two quantities.
 GRADIENT_FIELDS = frozenset(MEAN_FIELD_NAMES)
 PS_GRADIENT_DEFAULT = "mean-field"
 # the velocity derivatives a phase-space output lists without a stored grid (OutputSet.derived_fields): its run kept
 # only the velocity (the 1024^3 PS-DTFE sets), and these are computed from it as the mean field, plane by plane
-DERIVED_FIELDS = ("divergence", "shear")
+DERIVED_FIELDS = ("divergence", "shear", "vorticity", "gradient")
 # the vorticity grids: the binary stores the antisymmetric part of a gradient, shown as its curl (component_values)
-CURL_FIELDS = frozenset({"vorticity", "vorticity_streams"})
+CURL_FIELDS = frozenset({"vorticity", "vorticity_streams", "vorticity_rho"})
 # vector fields that can be drawn as arrows (their in-plane components) over the colour map
-VECTOR_FIELDS = {"velocity"} | CURL_FIELDS
+VECTOR_FIELDS = {"velocity", "velocity_rho"} | CURL_FIELDS
 # which component menu a field offers; 'norm' = the vector's length
 # the shear's five: the traceless symmetric tensor's xx, xy, xz, yy, yz (zz = -xx - yy; src/web_fields.cc velocityShear)
 COMPONENTS = {3: ["norm", "x", "y", "z"], 5: ["xx", "xy", "xz", "yy", "yz"], 6: ["xx", "xy", "xz", "yy", "yz", "zz"],
               9: ["trace (divergence)", "xx", "xy", "xz", "yx", "yy", "yz", "zx", "zy", "zz"]}
 # A 2D build's grids (NO_DIM = 2, define.h): the fields whose component count differs from 3D --
 # velocity 2, the gradient 2x2, the symmetric dispersion tensor (xx, xy, yy), the traceless shear
-# (xx, xy), the eigenvalue pairs; the vorticity is one number (the z component of the curl)
-NCOMP_2D = {"velocity": 2, "gradient": 4, "dispersion_tensor": 3, "shear": 2, "vorticity": 1,
-            "tweb_eigenvalues": 2, "vweb_eigenvalues": 2, "scalar_gradient": 2}
+# (xx, xy); the vorticity is one number (the z component of the curl)
+NCOMP_2D = {"velocity": 2, "gradient": 4, "dispersion_tensor": 3, "shear": 2, "vorticity": 1, "scalar_gradient": 2}
+# (the Qt app, 17 Dec: the stream-average twins and the mean-field extras by the same rules, from the field table
+# src/field_table.h; this list gave them their 3D counts in a 2D build)
+NCOMP_2D.update({"gradient_streams": 4, "shear_streams": 2, "vorticity_streams": 1, "tidal": 3, "acceleration": 2,
+                 "velocity_linear": 2, "density_gradient": 2, "momentum": 2, "velocity_curl_free": 2,
+                 "velocity_rotational": 2, "velocity_rho": 2, "shear_rho": 2, "vorticity_rho": 1})
 COMPONENTS_2D = {"velocity": ["norm", "x", "y"], "gradient": ["trace (divergence)", "xx", "xy", "yx", "yy"],
                  "dispersion_tensor": ["xx", "xy", "yy"], "shear": ["xx", "xy"], "shear_streams": ["xx", "xy"],
                  "scalar_gradient": ["norm", "x", "y"],
-                 "gradient_streams": ["trace (divergence)", "xx", "xy", "yx", "yy"]}
+                 "gradient_streams": ["trace (divergence)", "xx", "xy", "yx", "yy"],
+                 "shear_rho": ["xx", "xy"], "velocity_rho": ["norm", "x", "y"]}
 # the unit of each field's values as a map shows them (the velocity and its derivatives in peculiar km/s after
-# velocity_factor; the dispersion is the trace of sigma^2; the T-web eigenvalues are of the potential's Hessian with
-# del^2 phi = delta, the V-web's of the shear in units of H0: both pure numbers); the colour bars and saved figures
+# velocity_factor; the dispersion is the trace of sigma^2); the colour bars and saved figures
 # say it (colourbar_label). The per-particle scalar names its own (scalar_units)
 FIELD_UNITS = {
     "velocity": "km/s", "divergence": "km/s/Mpc", "vorticity": "km/s/Mpc", "shear": "km/s/Mpc",
     "gradient": "km/s/Mpc", "divergence_streams": "km/s/Mpc", "vorticity_streams": "km/s/Mpc",
     "shear_streams": "km/s/Mpc", "gradient_streams": "km/s/Mpc", "mass_flux_divergence": "km/s/Mpc",
     "dispersion": "(km/s)²", "dispersion_tensor": "(km/s)²", "velocity_std": "km/s",
+    "qcriterion": "(km/s/Mpc)²", "helicity": "(km/s)²/Mpc", "velocity_curl_free": "km/s", "velocity_rotational": "km/s",
+    "velocity_linear": "km/s", "momentum": "km/s", "potential": "(km/s)²", "acceleration": "(km/s)²/Mpc",
+    "density_gradient": "1/Mpc", "velocity_rho": "km/s", "divergence_rho": "km/s/Mpc", "shear_rho": "km/s/Mpc",
+    "vorticity_rho": "km/s/Mpc",
 }
-# the cosmic-web class maps: a cell's class is the number of eigenvalues above the threshold (src/web_fields.cc:
-# 0 void, 1 wall, 2 filament, 3 node; in 2D 0 void, 1 filament, 2 node), drawn in four fixed colours with the classes'
-# names on the colour bar, never as a continuous scale
-WEB_FIELDS = frozenset({"tweb", "vweb"})
-WEB_CMAP = "web classes"
-WEB_COLOURS = ("#26456e", "#6fa8c9", "#f0a830", "#c3262d")
-WEB_RANGE = (-0.5, 3.5)
-
-
-def web_classes(dim: int = 3) -> tuple[str, ...]:
-    """The class names of a T-web / V-web map, by value (0, 1, ...)."""
-    return ("void", "filament", "node") if dim == 2 else ("void", "wall", "filament", "node")
-
-
-def mpl_cmap(cmap: str):
-    """A colour map name as matplotlib takes it: the web classes' listed colours, any other name as it is."""
-    if cmap == WEB_CMAP:
-        from matplotlib.colors import ListedColormap
-        return ListedColormap(WEB_COLOURS, name=WEB_CMAP)
-    return cmap
-
-
-def class_colorbar_mpl(cb, dim: int = 3) -> None:
-    """A saved figure's colour bar of a web-class map: a tick at each class value, labelled with its name."""
-    names = web_classes(dim)
-    cb.set_ticks(list(range(len(names))))
-    cb.set_ticklabels(list(names))
-    cb.ax.tick_params(length=0)
-
-
-EIGEN_FIELDS = frozenset({"tweb_eigenvalues", "vweb_eigenvalues"})
-
-
 def sym_diag(dim: int) -> list[int]:
     """Where the diagonal sits in a packed symmetric tensor (xx, xy, xz, yy, yz, zz / xx, xy, yy)."""
     return [i * dim - i * (i - 1) // 2 for i in range(dim)]
@@ -161,8 +179,6 @@ def components(name: str, ncomp: int, dim: int = 3) -> list[str]:
     field has one (they are computed, not stored)."""
     if ncomp <= 1:
         return ["value"]
-    if name in EIGEN_FIELDS:            # the eigenvalues, stored largest first (src/web_fields.cc)
-        return ["λ1", "λ2", "λ3"][:ncomp]
     if dim == 2:
         return COMPONENTS_2D.get(name, [str(i + 1) for i in range(ncomp)])
     return COMPONENTS.get(ncomp, [str(i + 1) for i in range(ncomp)])
@@ -247,8 +263,9 @@ def _ambiguous_dim(root: Path, plane: tuple[int, np.dtype], cube: tuple[int, np.
     return 2 if d_plane < 0.8 * d_cube else 3
 # maps that are best on a log scale by default / diverging maps
 LOG_DEFAULT = {"density", "dispersion", "tet_touch"}
-DIVERGING = {"divergence", "vorticity", "gradient", "shear", "tweb_eigenvalues", "vweb_eigenvalues",
-             "divergence_streams", "vorticity_streams", "gradient_streams", "shear_streams", "mass_flux_divergence"}
+DIVERGING = {"divergence", "vorticity", "gradient", "shear", "divergence_streams", "vorticity_streams", "gradient_streams", "shear_streams", "mass_flux_divergence",
+             "divergence_rho", "vorticity_rho", "shear_rho"} \
+    | set(EXTRA_FIELDS)
 # The per-particle datasets of a merged TNG snapshot a run can grid as its 'scalar' (run_dtfe.sh / run_ps_dtfe.sh
 # SCALAR_DATASET, '--scalar-dataset NAME'; scalar_dataset), with the unit a map shows each in: the stored value times
 # a^a_scaling, the dataset's own TNG attribute, is physical once the merge took the h out (its 'h_power_applied';
@@ -592,6 +609,10 @@ class OutputSet:
                 p = self.dir / f"{self.prefix}.{'a_' if averaged else ''}{suffix}"
                 if p.is_file() and name not in found:
                     found[name] = (p, averaged)
+        # the mean-field extras only while the stamp beside the velocity vouches for them
+        if any(nm in EXTRA_FIELDS for nm in found):
+            vouched = mean_field_files(found["velocity"][0], 0.0) if "velocity" in found else {}
+            found = {nm: f for nm, f in found.items() if nm not in EXTRA_FIELDS or vouched.get(nm) == f[0]}
         paths = {name: p for name, (p, _a) in found.items()}
         if dim not in (2, 3):
             side = sidecar(self.root) or {}
@@ -742,7 +763,12 @@ class OutputSet:
     def face_gradient(self) -> bool:
         """A phase-space output whose run took the face gradient (PS-DTFE's default with the exact deposit, or
         '--face-gradient'): its stored velocity derivatives ARE the mean field grad<v>, from exact face sums."""
-        return estimator_label(self) == "PS-DTFE" and "divergence_streams" in self.files
+        if getattr(self, "_face", None) is None:   # (its '.a_velDivStreams' / '.a_massFluxDiv', else its run log)
+            from dtfelib.io import run_face_gradient
+            self._face = estimator_label(self) == "PS-DTFE" and (
+                "divergence_streams" in self.files or "mass_flux_divergence" in self.files
+                or run_face_gradient(Path(str(self.root) + ".runlog")))
+        return self._face
 
     def gradient_family(self, name: str, gradient: str = "stored") -> str:
         """Which velocity derivative a map of 'name' shows: '' none (another field); 'mean' the mean field grad<v>
@@ -775,11 +801,7 @@ class OutputSet:
     def _mean_field_plane(self, name: str, axis: int, index: int) -> np.ndarray:
         """The mean-field 'name' on one plane in the stored grid's layout and units."""
         from dtfelib import fields as F
-        web = name in ("vweb", "vweb_eigenvalues")
-        a = None if self.redshift is None else 1.0 / (1.0 + float(self.redshift))
-        out = F.mean_field_from_gradient(_mf_gradient_plane(self, axis, index), name, real=self.dtype,
-                                         scale_factor=a, hubble_h=header_hubble(self) if web else None,
-                                         lambda_th=run_lambda_th(str(self.root) + ".runlog") if web else 0.3)
+        out = F.mean_field_from_gradient(_mf_gradient_plane(self, axis, index), name, real=self.dtype)
         return out[name]
 
     def slice(self, name: str, axis: int = 2, index: int | None = None, component: str = "norm",
@@ -1286,7 +1308,7 @@ def field_key(o, name: str) -> str:
 
 def header_hubble(o) -> float | None:
     """HubbleParam of the snapshot an output was computed from, whatever unit its box is in (hubble() asks an h-free
-    box): the h the binary's V-web takes from the Gadget header (H0 = 100 h), for the mean-field V-web."""
+    box)."""
     if hasattr(o, "_header_h"):
         return o._header_h
     h = None
@@ -1416,12 +1438,11 @@ def _smooth3d_kind(o, name: str, gradient: str = "stored", hires: bool = False) 
         return "a hi-res slice is a plane of points, not a slice of the grid"
     if name == "caustic" and o.fold_exact():
         return "the fold map is computed slice by slice"
-    if name in ("tweb", "vweb"):
-        return "a class map is not smoothed"
     if name in derived or gradient == "mean-field" and o.gradient_family(name, gradient) == "mean" \
             and estimator_label(o) == "PS-DTFE" and not o.face_gradient:
-        return ("this map is computed slice by slice from the velocity (the mean field)" if o.mean_field_file(name) is None
-                else "the mean field from the velocity is smoothed in 2D only")
+        return ("this map is computed slice by slice from the velocity (the mean field): this output's mean-field grids "
+                "are not written (Runs tab: Write mean-field grids)" if o.mean_field_file(name) is None
+                else "the pipeline's mean-field grid is smoothed in 2D only")
     return ""
 
 
@@ -1547,14 +1568,11 @@ _LUTS: dict[str, np.ndarray] = {}
 def lut(cmap: str) -> np.ndarray:
     """(256, 3) uint8 colour table of a matplotlib colormap (a grey ramp without matplotlib)."""
     if cmap not in _LUTS:
-        if cmap == WEB_CMAP:            # four blocks over WEB_RANGE: values 0, 1, 2, 3 at their centres
-            table = np.repeat([[int(h[i:i + 2], 16) / 255.0 for i in (1, 3, 5)] for h in WEB_COLOURS], 64, axis=0)
-        else:
-            try:
-                import matplotlib
-                table = matplotlib.colormaps[cmap](np.linspace(0, 1, 256))[:, :3]
-            except Exception:
-                table = np.repeat(np.linspace(0, 1, 256)[:, None], 3, axis=1)
+        try:
+            import matplotlib
+            table = matplotlib.colormaps[cmap](np.linspace(0, 1, 256))[:, :3]
+        except Exception:
+            table = np.repeat(np.linspace(0, 1, 256)[:, None], 3, axis=1)
         _LUTS[cmap] = (table * 255 + 0.5).astype(np.uint8)
     return _LUTS[cmap]
 
@@ -1598,8 +1616,6 @@ def colorize(plane: np.ndarray, cmap: str = "viridis", log: bool = False,
     """plane -> (H, W, 3) uint8 RGB and the (vmin, vmax) shown. log10 of positive values (the rest at the bottom
     of the scale); range from the percentiles 'clip' unless 'vrange' is given; 'symmetric' centres a diverging
     map on 0."""
-    if cmap == WEB_CMAP:
-        log, symmetric, vrange = False, False, WEB_RANGE
     data = _scaled(plane, log)
     if vrange is not None:
         vmin, vmax = vrange
@@ -2305,7 +2321,7 @@ def server_cost(snapshot, phase_space: bool = True, ram_bytes: int | None = None
 # descriptor (tessellation_cache.h makeDescriptor), and beside it '<that>.occ' holds the partition's
 # 64^3 occupancy map -- the buckets of the box its streams reach (ps_point_eval.cc).
 _TESS_MAGIC = b"DTFETESS"
-_TESS_FORMAT = "3"          # the descriptor's 'format=' line: tessellation_cache.h FORMAT_VERSION
+_TESS_FORMATS = ("3", "4")  # the descriptor's 'format=' line: tessellation_cache.h FORMAT_VERSION (PS 4 since 17 Dec)
 _OCC_MAGIC = b"DTFEOCC1"
 OCC_N = 64
 
@@ -2350,11 +2366,45 @@ def _file_stamp(path) -> str:
     return f"{st.st_size}:{int(st.st_mtime)}"
 
 
-def cached_partition_sets(cache_dir, snapshot, lagrangian=None, periodic: bool | None = None) -> dict:
+def cache_match_key(desc: str) -> str:
+    """What the binary's cache lookup matches of a descriptor (cache_key_lines.h cacheMatchKey): the descriptor without
+    its 'padding=' line where a 'lagPadding=' line is in force. A Lagrangian-padded partition is the same tessellation
+    whatever the Eulerian --padding (a padding-50 stack's and a padding-5 zoom's): its twins are one cached partition."""
+    if "\nlagPadding=" not in desc:
+        return desc
+    p = desc.find("\npadding=")
+    if p < 0:
+        return desc
+    e = desc.find("\n", p + 1)
+    return desc[:p] + ("" if e < 0 else desc[e:])
+
+
+def _rebuilt_format(desc: str) -> bool:
+    """A descriptor the binaries build again instead of reading (cache_key_lines.h cacheMatchKey): a PS-DTFE format 3
+    from a single-precision build (Eulerian positions rounded to float); a double build's format 3 is a twin of 4."""
+    return desc.startswith("format=3\n") and "\nbuild=PS" in desc and " real=4 " in desc
+
+
+def _real_kept(desc: str, want: int) -> bool:
+    """A precision filter (want 4 or 8, 0 = any): the descriptor's 'real=' (the build's float size) is that, or absent."""
+    p = desc.find(" real=")
+    if not want or p < 0:
+        return True
+    digits = ""
+    for ch in desc[p + 6:]:
+        if not ch.isdigit():
+            break
+        digits += ch
+    return not digits or int(digits) == want
+
+
+def cached_partition_sets(cache_dir, snapshot, lagrangian=None, periodic: bool | None = None, real_bytes: int = 0) -> dict:
     """This snapshot's partition tessellations in a tessellation cache, by partition triple (nx, ny, nz)
     (a pair for a 2D run): a list of {'tess', 'occ' (Path or None), 'bytes', 'region' (6 floats),
-    'periodic'} per cached partition."""
+    'periodic'} per cached partition. A partition cached twice (twins, cache_match_key) is listed once, the first by
+    name; real_bytes 4 or 8 keeps only that build precision's tessellations (0 = any)."""
     sets: dict = {}
+    seen: set = set()
     d = Path(cache_dir).expanduser() if cache_dir else None
     if d is None or not d.is_dir():
         return sets
@@ -2369,7 +2419,9 @@ def cached_partition_sets(cache_dir, snapshot, lagrangian=None, periodic: bool |
         if not desc or marker != b"DTFECHK1":       # (the body's marker: the binary's headerMatches tests it too)
             continue
         fl = _descriptor_fields(desc)
-        if fl.get("format") != _TESS_FORMAT or fl.get("input") != want_input:
+        if fl.get("format") not in _TESS_FORMATS or fl.get("input") != want_input:
+            continue
+        if _rebuilt_format(desc):
             continue
         if lagrangian and not fl.get("lagrange", "").startswith(f"{_canonical(lagrangian)} "):
             continue
@@ -2384,6 +2436,10 @@ def cached_partition_sets(cache_dir, snapshot, lagrangian=None, periodic: bool |
             continue
         if on != "1" or len(nums) not in (2, 3):         # a 2D run's split has two numbers
             continue
+        key = cache_match_key(desc)
+        if not _real_kept(desc, real_bytes) or key in seen:  # (a twin: once)
+            continue
+        seen.add(key)
         try:
             region = [float(v) for v in fl.get("region", "").split(" ", 1)[1].strip(",").split(",")]
         except (IndexError, ValueError):
@@ -2395,7 +2451,7 @@ def cached_partition_sets(cache_dir, snapshot, lagrangian=None, periodic: bool |
 
 
 _FLAT_MAGIC = b"DTFEFLAT"
-_FLAT_FORMAT = 1            # ps_flat_mesh.h FORMAT
+_FLAT_FORMATS = (1, 2)      # ps_flat_mesh.h FORMAT (2: double Eulerian positions, 17 Dec; the descriptor alike)
 
 
 def _read_flat_descriptor(f) -> str | None:
@@ -2407,7 +2463,7 @@ def _read_flat_descriptor(f) -> str | None:
     if len(raw) != 8:
         return None
     fmt, n = struct.unpack("<II", raw)
-    if fmt != _FLAT_FORMAT or not 0 < n < (1 << 20):
+    if fmt not in _FLAT_FORMATS or not 0 < n < (1 << 20):
         return None
     return f.read(n).decode("utf-8", errors="replace")
 
@@ -2444,7 +2500,9 @@ def tessellation_state(cache_dir, snapshot, lagrangian=None, periodic: bool | No
         if not desc:
             continue
         fl = _descriptor_fields(desc)
-        if fl.get("format") != _TESS_FORMAT or fl.get("input") != want_input:
+        if fl.get("format") not in _TESS_FORMATS or fl.get("input") != want_input:
+            continue
+        if _rebuilt_format(desc):
             continue
         if lagrangian and not fl.get("lagrange", "").startswith(f"{_canonical(lagrangian)} "):
             continue
@@ -2458,7 +2516,7 @@ def tessellation_state(cache_dir, snapshot, lagrangian=None, periodic: bool | No
         key = nums if on == "1" and len(nums) in (2, 3) else None
         if on == "1" and key is None:
             continue
-        rec = by_split.setdefault(key, {}).setdefault(desc, {"tess": 0, "flat": 0})
+        rec = by_split.setdefault(key, {}).setdefault(cache_match_key(desc), {"tess": 0, "flat": 0})   # (twins: one)
         rec["flat" if flat else "tess"] += size
     best = None
     for split, parts in by_split.items():

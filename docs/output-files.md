@@ -10,7 +10,6 @@ a binary format with a header instead). The density is rho/rho_bar.
 | `density`, `density_a` | `.den`, `.a_den` | 1 |
 | `velocity` | `.vel` | 3 |
 | `gradient`, `divergence`, `shear`, `vorticity` | `.velGrad`, `.velDiv`, `.velShear`, `.velVort` | 9, 1, 5, 3 |
-| `tweb`, `vweb` | `.tweb` + `.twebEig`, `.velVweb` + `.velVwebEig` | class (0 void, 1 wall, 2 filament, 3 node) + 3 eigenvalues |
 | `dispersion` (PS-DTFE) | `.velDisp` + `.velDispTensor` | trace + 6 (xx xy xz yy yz zz) |
 | `scalar`, `scalarGradient` | `.scalar`, `.scalarGrad` | the scalar and its gradient |
 
@@ -19,6 +18,11 @@ import numpy as np
 vel = np.fromfile("out.a_vel", dtype=np.float32).reshape(N, N, N, 3)
 ```
 
+`./lamina field-table` lists every grid file an output can hold, from the one table the programs, the analysis and
+Python read (`src/field_table.h`; `--json` prints `python/dtfelib/field_table.json`): its components in 3D and 2D,
+units, which run writes it, and how its coarse copy is made. A run's own list comes from `--list-outputs`
+(docs/running.md).
+
 ## PS-DTFE's extra files
 
 | File | Holds |
@@ -26,12 +30,52 @@ vel = np.fromfile("out.a_vel", dtype=np.float32).reshape(N, N, N, 3)
 | `.streams`, `.a_streams` | The stream count |
 | `.hidden_streams` | A bitmask of streams the count misses |
 | `.tetTouch` | With the exact deposit: the tetrahedra touching each cell |
-| `.a_velDivStreams`, ... | With the face gradient: the stream average's derivatives |
+| `.a_velDivStreams`, ... | With the face gradient, only those PS_STREAM_TWINS names (none by default): the stream average's derivatives |
 | `.a_massFluxDiv` | With the face gradient: the mass flux divergence |
+| `.a_velRho`, `.a_velDivRho`, `.a_velShearRho`, `.a_velVortRho` | When asked for (`PS_DENSITY_WEIGHTED`, `--field velocityRho_a` ...; the exact CPU deposit): the density-weighted velocity Σρ_s v_s / Σρ_s and its divergence, shear and vorticity (3, 1, 5, 3 components) |
 | `.caustic`, `.causticClass` | With `--ps-caustics`: the caustics |
 
 `--ps-no-stream-average` and `--ps-no-mass-flux` leave the face gradient's extra grids out and lower the run's
 memory peak (in a periodic box the mean-flow grids stay the same to the byte).
+
+## Mean-field grids
+
+After each run the drivers run `./lamina meanfield <output root>` (docs/launcher.md, *Mean-field grids*): each field
+its own grid in the run's precision beside the velocity, vouched for by the output's manifest (below). The
+velocity gradient's fields (a default the run left out, the Q-criterion, the helicity) are made from the run's own
+`.a_velGrad` where it holds the mean flow's (standard DTFE, the face gradient: exact cell averages), else from the
+velocity's spectral derivative.
+
+| File | Holds | Components |
+| --- | --- | --- |
+| `.a_velDivMean`, `.a_velShearMean`, `.a_velVortMean`, `.a_velGradMean` | PS-DTFE without the face gradient: the mean field's divergence, shear, vorticity, gradient (`MEAN_FIELD_GRIDS`) | 1, 5, 3, 9 |
+| `.a_phi`, `.a_tidal`, `.a_accel`, `.a_velLin`, `.a_denGrad`, `.a_momentum` | When asked for (`MEAN_FIELD_EXTRA`): the potential, tidal tensor, acceleration, linear-theory velocity, density gradient, momentum (the last two written by the run itself, exact, where its exact deposit runs on the CPU: `--field densityGradient_a momentum_a`; else by `lamina meanfield`) | 1, 6, 3, 3, 3, 3 |
+| `.a_velQ`, `.a_velHelicity`, `.a_velCurlFree`, `.a_velRot` | When asked for: the Q-criterion, the helicity, the Helmholtz parts of the velocity | 1, 1, 3, 3 |
+
+## The manifest
+
+Each output keeps one record of how its parts were made, `<output root>.manifest.json`, with a section per part:
+
+- `run`: written by the drivers after a run that finished and wrote every file its plan names (`--list-outputs`):
+  the program and its size and time, the run's arguments, the size and time of each file it read (the snapshot, the
+  initial positions, a points file) and of each file it wrote. A later step can see from it whether the run's grids
+  are still the ones that run wrote (`./lamina manifest check-run -- <command>`), and the drivers do not run a
+  snapshot again while it holds for the command they would run (docs/tng.md, *Run logs*).
+- `meanfield`: the mean-field grids (`./lamina meanfield`) and the velocity (and density) grid they were made from.
+- `coarse`: per level, the coarse copies (`./lamina coarse`) and the full grids they were made from.
+- `bricks`: the fast-read copies (`./lamina bricks`) and the grids they copy (size and time of each).
+
+The fast-read copy of a grid, `bricks/<prefix>.<suffix>` beside the output, holds the same bytes as 32³ bricks:
+the bricks in C order (x slowest), each brick's cells in C order, a cell's values together, the last brick along an
+axis padded with zero cells where 32 does not divide the grid. Brick (bx, by, bz) starts at
+((bx·nb + by)·nb + bz)·32³ cells, nb = ⌈n/32⌉ bricks a side, so a plane across any axis is nb² reads of one brick each
+(for a 1024³ float32 grid about 128 MB, where a z-plane of the grid file is a pass over all 4.3 GB). Explore reads a
+copy only while the manifest vouches for it; deleting the `bricks/` folder drops them.
+
+A step that finds its section no longer matching the files makes its part again and rewrites only that section; the
+file is written whole under a folder lock, so steps running side by side keep each other's sections.
+`./lamina manifest <output root>` prints it. Outputs from before the manifest have `<output root>.meanfield.json`
+and `coarse<L>/<prefix>.coarse.json` instead: these are still read, and removed when the step writes its section.
 
 ## The void catalogue
 
@@ -75,6 +119,18 @@ and records them (`omega_m`, `omega_lambda`, `hubble_h`, `cosmology` = header, p
 linear theory and Halofit (Takahashi et al. 2012), each also averaged over the modes of every bin.
 `plot_shear_triaxial` draws `./lamina shear`: the three middle slices' maps and the statistics over every cell of
 the cube, smoothed at the void catalogue's length in Mpc.
+
+The figure scripts in `python/plot` only draw: every number in a figure, legend, summary `.txt` or `.npz` comes from
+a `lamina` table, and the scripts read no grid, catalogue or header themselves (`tests/py_plot_imports_test.py`
+checks their imports). The tables behind the other figures, each written to a temporary folder:
+`./lamina fieldstats` (`plot_PDF_CDF`, `plot_eigenvalues`, `plot_tidal_correlation`, `plot_ellipses_contour_3D`:
+the critical points' height pdf, fit and cdf, eigenvalue percentiles, tidal alignment, ellipse sections),
+`./lamina shapes` (`plot_contour_filter`, `plot_shape_filter`, `plot_smoothing_comparison`: shape statistics,
+KDEs, contour levels, Gaussian fits, the GRF theory curves), `./lamina slices` (`plot_DTFE`, `plot_PS_DTFE`: the
+middle slices, arrows and their statistics), `./lamina skeleton` (`plot_caustic_skeleton`),
+`./lamina pointmaps plane|stack` (`plot_pointeval*`: point-evaluated planes, a stack's slices and slab means), and
+`./lamina redshifts` (a simulation's snapshot -> redshift table, each snapshot folder's own header redshift and the
+box; `dtfelib.config` reads the box of a simulation it does not list and checks the ladder through it).
 
 ## Point outputs
 

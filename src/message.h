@@ -34,7 +34,7 @@
 #include <string>
 #include <sstream>
 #include <cstdlib>
-#include <unistd.h>
+#include "posix_compat.h"
 
 #include "env_knobs.h"
 

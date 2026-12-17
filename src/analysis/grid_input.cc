@@ -9,7 +9,7 @@
 #include <memory>
 #include <sstream>
 #include <stdexcept>
-#include <sys/stat.h>
+#include "../posix_compat.h"
 
 #include <boost/json.hpp>
 #include <hdf5.h>
@@ -115,8 +115,8 @@ std::string first_combined(const fs::path& dir) {
     std::vector<std::string> found;
     std::error_code ec;
     for (const auto& e : fs::directory_iterator(dir, ec)) {
-        const std::string nm = e.path().filename().string();
-        if (nm.rfind("combined_", 0) == 0 && nm.size() > 5 && nm.substr(nm.size() - 5) == ".hdf5") found.push_back(e.path().string());
+        const std::string nm = e.path().filename().generic_string();
+        if (nm.rfind("combined_", 0) == 0 && nm.size() > 5 && nm.substr(nm.size() - 5) == ".hdf5") found.push_back(e.path().generic_string());
     }
     std::sort(found.begin(), found.end());
     return found.empty() ? "" : found.front();
@@ -212,7 +212,7 @@ Grid<float> reduce_blocks(int dim, int64_t planes, int64_t rows, int64_t cols, i
 
 const json::object* stack_sidecar(const fs::path& dir, json::value& keep) {
     auto v = read_json(dir / "stack.json");
-    if (!v || !v->is_object()) fail((dir / "stack.json").string() + " cannot be read");
+    if (!v || !v->is_object()) fail((dir / "stack.json").generic_string() + " cannot be read");
     keep = *v;
     return &keep.as_object();
 }
@@ -227,7 +227,7 @@ std::string OutputInput::field_path(const std::string& field) const {
                       : field == "streams" ? "streams.u16" : "";
         if (!*f) return "";
         const fs::path p = fs::path(root) / f;
-        return fs::is_regular_file(p) ? p.string() : "";
+        return fs::is_regular_file(p) ? p.generic_string() : "";
     }
     if (field == "density") return existing(root, {"a_den", "den"});
     if (field == "divergence") return existing(root, {"a_velDiv", "velDiv"});
@@ -247,7 +247,7 @@ OutputInput find_output(const std::string& path_in, const InputOverrides& ov) {
     if (fs::is_directory(p) && fs::is_regular_file(p / "stack.json")) {
         // ---- a slice stack ----
         in.kind = "stack";
-        in.root = fs::absolute(p).lexically_normal().string();
+        in.root = fs::absolute(p).lexically_normal().generic_string();
         json::value keep;
         const json::object& s = *stack_sidecar(p, keep);
         if (!s.contains("format") || json::value_to<std::string>(s.at("format")) != "lamina-pointstack-1")
@@ -262,7 +262,7 @@ OutputInput find_output(const std::string& path_in, const InputOverrides& ov) {
         if (in.density_path.empty()) fail("the stack " + in.root + " holds no density");
         const std::vector<uint8_t> done = [&] {
             std::vector<uint8_t> d(size_t(in.slices), 0);
-            FILE* f = std::fopen((p / "done.u8").string().c_str(), "rb");
+            FILE* f = std::fopen((p / "done.u8").generic_string().c_str(), "rb");
             if (f) {
                 const size_t got = std::fread(d.data(), 1, d.size(), f);
                 (void)got;
@@ -297,42 +297,42 @@ OutputInput find_output(const std::string& path_in, const InputOverrides& ov) {
         in.full_box_mpc = box > 0 ? box : du * double(in.n);
         in.stamp = stamp_of(in.density_path);
         const fs::path snapdir = fs::absolute(p).parent_path();
-        if (snapdir.filename().string().rfind("snapdir_", 0) == 0) {
-            in.snap = snapdir.filename().string().substr(8);
-            in.sim = snapdir.parent_path().filename().string();
+        if (snapdir.filename().generic_string().rfind("snapdir_", 0) == 0) {
+            in.snap = snapdir.filename().generic_string().substr(8);
+            in.sim = snapdir.parent_path().filename().generic_string();
         }
         if (const std::string c = first_combined(snapdir); !c.empty())
             if (const auto z = header_attr(c, "Redshift")) in.redshift = *z;
         in.method = s.contains("method") ? json::value_to<std::string>(s.at("method")) : "point";
-        in.prefix = fs::path(in.root).filename().string();
+        in.prefix = fs::path(in.root).filename().generic_string();
         return in;
     }
     // ---- a grid set: '<dir>/<prefix>' ----
     std::string root;
     if (fs::is_directory(p)) {                    // a snapshot folder: its PS-DTFE (else DTFE) grids
         const fs::path ps = p / "ps_output", dt = p / "output";
-        const bool has_ps = !existing(ps.string(), {"a_den", "den"}).empty();
-        const bool has_dt = !existing(dt.string(), {"a_den", "den"}).empty();
-        if (ov.estimator == "ps" || (ov.estimator.empty() && has_ps)) root = ps.string();
-        else if (ov.estimator == "dtfe" || has_dt) root = dt.string();
-        else fail("no density grid (ps_output.a_den / output.a_den) in " + p.string());
+        const bool has_ps = !existing(ps.generic_string(), {"a_den", "den"}).empty();
+        const bool has_dt = !existing(dt.generic_string(), {"a_den", "den"}).empty();
+        if (ov.estimator == "ps" || (ov.estimator.empty() && has_ps)) root = ps.generic_string();
+        else if (ov.estimator == "dtfe" || has_dt) root = dt.generic_string();
+        else fail("no density grid (ps_output.a_den / output.a_den) in " + p.generic_string());
     } else if (fs::is_regular_file(p)) {          // a grid file: its set
-        const std::string s = p.string();
+        const std::string s = p.generic_string();
         for (const char* suf : {".a_den", ".den"}) {
             const std::string x = suf;
             if (s.size() > x.size() && s.compare(s.size() - x.size(), x.size(), x) == 0) root = s.substr(0, s.size() - x.size());
         }
         if (root.empty()) fail(s + " is not a density grid (.a_den or .den)");
     } else {
-        root = p.string();
+        root = p.generic_string();
         while (!root.empty() && root.back() == '.') root.pop_back();
     }
     in.kind = "grids";
-    in.root = fs::absolute(root).lexically_normal().string();
+    in.root = fs::absolute(root).lexically_normal().generic_string();
     in.density_path = in.field_path("density");
     if (in.density_path.empty()) fail("no density grid " + in.root + ".a_den (or .den)");
     const fs::path dir = fs::path(in.root).parent_path();
-    const std::string prefix = fs::path(in.root).filename().string();
+    const std::string prefix = fs::path(in.root).filename().generic_string();
     in.stamp = stamp_of(in.density_path);
     const uintmax_t size = fs::file_size(in.density_path);
 
@@ -406,10 +406,10 @@ OutputInput find_output(const std::string& path_in, const InputOverrides& ov) {
             const double bm = *box / 1000.0;
             in.rho_bar = *np * m / (bm * bm * bm);
         }
-        const std::string dn = dir.filename().string();
+        const std::string dn = dir.filename().generic_string();
         if (dn.rfind("snapdir_", 0) == 0) {
             in.snap = dn.substr(8);
-            in.sim = dir.parent_path().filename().string();
+            in.sim = dir.parent_path().filename().generic_string();
         }
     }
     if (ov.region) lohi = *ov.region;

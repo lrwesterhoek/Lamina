@@ -237,7 +237,11 @@ void View3DPanel::build(QVBoxLayout* v) {
     persp_->setChecked(true);
     persp_->setToolTip(kPerspTip);
     connect(persp_, &QCheckBox::toggled, this, [this](bool on) { v3_->set_perspective(on); });
-    for (auto* w : std::initializer_list<QWidget*>{toggle_, reset_, style_, persp_}) row->addWidget(w);
+    for (auto* w : std::initializer_list<QWidget*>{toggle_, reset_, style_}) row->addWidget(w);
+    row->addStretch(1);
+    v->addLayout(row);
+    row = new QHBoxLayout;                // (the perspective tick below: one row held the column wide)
+    row->addWidget(persp_);
     row->addStretch(1);
     v->addLayout(row);
 
@@ -362,6 +366,7 @@ void View3DPanel::build(QVBoxLayout* v) {
         std::string text;
         if (stage == "colouring") text = "colouring the volume…";
         else if (stage == "computing") text = "computing the field from the velocity: " + std::to_string(done) + " of " + std::to_string(total);
+        else if (stage == "reading" && total > 0) text = "reading the mean-field grid: " + fmt("%.0f", 100.0 * double(done) / double(total)) + " %";
         else if (total > 0) text = "averaging the grid to the volume: " + fmt("%.0f", 100.0 * double(done) / double(total)) + " %";
         if (text.empty()) return;
         if (close_) text += " (the close-up's cube)";
@@ -851,7 +856,7 @@ void View3DPanel::state_line() {
     const std::string cells = m[0] == m[1] && m[1] == m[2] ? std::to_string(m[0]) + "³"
                                                            : std::to_string(m[0]) + "×" + std::to_string(m[1]) + "×" + std::to_string(m[2]);
     const std::string where = close_ ? "close-up on void " + std::to_string(close_->row) : "the whole box";
-    const bool computed = vol::computed_field(o, q.c.field);
+    const bool computed = vol::computed_field(o, q.c.field) && o.mean_field_file(q.c.field).empty();
     view_->title->setText(qs("<b>" + q.c.label + ex::component_suffix(q.c.component) + "</b> — " + o.title + " — 3D, " +
                              where + ": a volume of " + cells + " cells" + (computed ? " (computed from the velocity)" : "")));
     double bmax = 0;
@@ -1166,7 +1171,10 @@ bool View3DPanel::wait_settled(int ms) {
         if (!shown_) return true;
         if (!volume_style()) return res_ != nullptr;
         if (!res_) {
-            if (!v3_->volume() && !v3_->message.isEmpty() && !busy_ && t.elapsed() > 200) return true;   // no volume
+            // no volume: a message that says why (not 'averaging the grid…' before the request has started)
+            if (!v3_->volume() && !v3_->message.isEmpty() && !v3_->message.endsWith(QChar(0x2026)) && !busy_ &&
+                t.elapsed() > 200)
+                return true;
             continue;
         }
         v3_->repaint();

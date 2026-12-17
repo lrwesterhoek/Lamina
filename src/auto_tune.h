@@ -36,6 +36,9 @@
 #else
 #include <unistd.h>
 #endif
+#ifdef _WIN32
+#include "posix_compat.h"   // (sysconf, the working set and the available memory, from src/win_compat.cc)
+#endif
 #ifdef OPEN_MP
 #include <omp.h>
 #endif
@@ -80,7 +83,8 @@ inline double psDepositThreadBytes()
 // Bytes free for NEW allocations right now (what every program, this one included, leaves free);
 // < 0 when the OS cannot tell. LAMINA_FREE_GB overrides it (tests).
 //   macOS: RAM minus Activity Monitor's "Memory Used" (app memory = anonymous - purgeable,
-//          + wired + compressed); Linux: MemAvailable. File cache counts as free: it is dropped.
+//          + wired + compressed); Linux: MemAvailable; Windows: the available physical memory (standby
+//          pages count as free there too). File cache counts as free: it is dropped.
 inline double autoTuneSystemFree(double *ownBytes = nullptr)
 {
     if ( double const v = Env::real( "LAMINA_FREE_GB", 0. ); v > 0. )
@@ -107,6 +111,9 @@ inline double autoTuneSystemFree(double *ownBytes = nullptr)
         own = double(ti.phys_footprint);
     if ( ownBytes ) *ownBytes = own;
     return double(mem) - used;
+#elif defined(_WIN32)
+    if ( ownBytes ) *ownBytes = std::max( 0., resident_bytes_self() );
+    return available_physical_bytes();
 #else
     double availKB = -1., ownKB = 0.;
     char key[64];
@@ -137,6 +144,8 @@ inline double autoTuneOwnFootprint()
     task_vm_info_data_t ti;
     mach_msg_type_number_t c = TASK_VM_INFO_COUNT;
     return task_info( mach_task_self(), TASK_VM_INFO, (task_info_t)&ti, &c ) == KERN_SUCCESS ? double(ti.phys_footprint) : -1.;
+#elif defined(_WIN32)
+    return resident_bytes_self();   // the working set, as VmRSS on Linux
 #else
     double kb = -1., value;
     if ( FILE *f = std::fopen( "/proc/self/status", "r" ) )

@@ -12,7 +12,7 @@ from pathlib import Path
 
 import runspec as _rs
 from dtfelib.estimator import STANDARD_PADDING
-from runspec import CUSTOM_OUT_DEFAULT, LAMBDA_TH_DEFAULT, QUALITY_DEFAULT   # the dataclass defaults
+from runspec import CUSTOM_OUT_DEFAULT, QUALITY_DEFAULT   # the dataclass defaults
 
 
 @dataclass
@@ -45,7 +45,6 @@ class CustomSpec:
     output_dir: str = str(CUSTOM_OUT_DEFAULT)
     output_name: str = ""           # "" = the input file's name
     scratch_dir: str = ""
-    lambda_th: float = LAMBDA_TH_DEFAULT   # --lambda-th with a web field (the binary's own default is 0.3 too)
     tess_cache: str = ""            # --tessellation-cache <folder>; "" = none
     sample_points: str = ""         # --sample-points <file>: the fields at these points too ('.pts_*'); "" = none
     pts_vel_grad: bool = True       # ... with the velocity gradient at each point (--pts-vel-grad)
@@ -119,8 +118,6 @@ class CustomSpec:
         if self.scalar_dataset and "scalar_a" not in fields:
             fields.append("scalar_a")
         a += ["--field", *fields]
-        if any(f in _rs.WEB_FIELDS for f in fields):      # the scripts' threshold (the binary's own default too), named
-            a += ["--lambda-th", f"{self.lambda_th:g}"]
         if self.scalar_dataset:
             a += ["--scalar-dataset", self.scalar_dataset]
         if self.tess_cache:
@@ -207,7 +204,7 @@ class CustomSpec:
         return frozenset(n for t in _extra_options(self.extra_args) for n in [t.split("=", 1)[0]] if n in device)
 
     def memory_key(self) -> str:
-        return _rs._memory_key(self, ("output_dir", "output_name", "demo_n", "demo_file", "lambda_th", "tess_cache"))
+        return _rs._memory_key(self, ("output_dir", "output_name", "demo_n", "demo_file", "tess_cache"))
 
     def demo_pending(self) -> bool:
         """The demo snapshot is to be generated first: the demo's own input path, not on disk yet."""
@@ -348,8 +345,6 @@ class CustomSpec:
             elif (len(self.window) != 2 * d or not all(math.isfinite(v) for v in self.window)
                   or any(self.window[2 * i + 1] <= self.window[2 * i] for i in range(d))):
                 out.append(("error", f"the window needs {2 * d} numbers in Mpc, each upper > lower"))
-            elif any(f in _rs.WEB_FIELDS for f in self.fields):
-                out.append(("error", "the T-web / V-web classes need the whole periodic grid: not with a window"))
         if (self.per_stream or self.per_stream_ids) and not self.sample_points:
             out.append(("warning", "the per-stream outputs apply to sample points: choose a points file (or they do "
                                    "nothing)"))
@@ -368,7 +363,7 @@ class CustomSpec:
             except ValueError as e:
                 out.append(("error", f"the extra options do not parse ({e}): close the quotes"))
             else:
-                def names(tokens):      # the option names as typed, no '=value': '--lambda-th=0.4' -> '--lambda-th'.
+                def names(tokens):      # the option names as typed, no '=value': '--padding=40' -> '--padding'.
                     # '--exact' and '--sampled' are one setting, the cell average, which the tab always names: either
                     # one among the extra options repeats it (the other one the binary refuses beside it). The
                     # machine use ('--run-mode', always named) is one setting, whatever value the extra options give

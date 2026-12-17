@@ -71,7 +71,7 @@ SPD="$TMP/spill"; mkdir -p "$SPD"
 # its turn goes to disk (not 'no free memory': the gate then runs one partition at a time in index order)
 LAMINA_FREE_GB=1000 LAMINA_TEST_PARK_ROOM_GB=0 "${R7[@]}" "$TMP/sp" "${C[@]}" "${P3[@]}" --scratch-dir "$SPD" > "$TMP/sp.log" 2>&1 || { echo "FAIL: sp (see $TMP/sp.log)"; exit 1; }
 nsp="$(nspill "$TMP/sp.log")"
-grep -q "when the memory cannot hold it, spilled to disk in '$SPD'" "$TMP/sp.log" && [ "${nsp:-0}" -gt 0 ] \
+grep -qF "when the memory cannot hold it, spilled to disk in '$(native_path "$SPD")'" "$TMP/sp.log" && [ "${nsp:-0}" -gt 0 ] \
     && grep -q " 0 waited for their turn" "$TMP/sp.log" && [ -z "$(ls -A "$SPD")" ] && same "$TMP/m1" "$TMP/sp" && same "$TMP/o1" "$TMP/sp"
 check "R7 no RAM room to park: ${nsp:-?} partition(s) spilled to --scratch-dir (left empty), none waited; byte-identical to --max-concurrent 1 and R1" $?
 LAMINA_MERGE_SPILL=1 LAMINA_SPILL_MIN_GB=2 "${R7[@]}" "$TMP/sf" "${C[@]}" "${P3[@]}" > "$TMP/sf.log" 2>&1 || { echo "FAIL: sf (see $TMP/sf.log)"; exit 1; }
@@ -177,7 +177,7 @@ grep -q "look-ahead on" "$TMP/l1.log" && ! grep -q "look-ahead on" "$TMP/n1.log"
 same "$TMP/n1" "$TMP/l1"; check "R2 look-ahead vs --no-overlap: every output byte-identical" $?
 # the production shape: point evaluation and the tessellation cache (built and saved by the look-ahead thread,
 # then a second run whose look-ahead only loads)
-"$PY" -c "import numpy as np; np.random.default_rng(3).uniform(0, 100, (2000, 3)).astype(np.float64).tofile('$TMP/pts.bin')"
+"$PY" -c "import sys, numpy as np; np.random.default_rng(3).uniform(0, 100, (2000, 3)).astype(np.float64).tofile(sys.argv[1])" "$TMP/pts.bin"
 mkdir -p "$TMP/cache_n" "$TMP/cache_l"
 S2=(--sample-points "$TMP/pts.bin" --pts-vel-grad --partition 3 3 3 --max-concurrent 1)
 "$BIN" "$SNAP" "$TMP/n2" "${C[@]}" "${S2[@]}" --tessellation-cache "$TMP/cache_n" --no-overlap > "$TMP/n2.log" 2>&1 \
@@ -214,23 +214,27 @@ sleep 0 & DEAD=$!; wait "$DEAD"   # a pid that no longer runs
 echo stale > "$OUT/r.den.part.$DEAD"
 echo old > "$OUT/r.den"            # the stale part's final file exists: the part is a leftover, removed
 echo only > "$OUT/r.only.part.$DEAD"   # no final file: maybe the only copy of an output, kept
-echo alive > "$OUT/r.den.part.$$"
+LIVE=$$; [ -r "/proc/$$/winpid" ] && LIVE="$(cat "/proc/$$/winpid")"   # Windows: the binary asks Windows about the pid
+echo alive > "$OUT/r.den.part.$LIVE"
 "$BIN" "$SNAP" "$OUT/r" "${C[@]}" --partition 2 2 2 --max-concurrent 1 > "$OUT/r.log" 2>&1; rc=$?
 [ "$rc" = 0 ] && [ -s "$OUT/r.den" ] && [ -s "$OUT/r.a_den" ]; check "R4 a normal run exits 0 with its outputs in place" $?
 [ ! -e "$OUT/r.den.part.$DEAD" ] && grep -q "stale partial output" "$OUT/r.log"; check "R4 the dead pid's '.part' file was removed, and said so" $?
-[ -e "$OUT/r.den.part.$$" ]; check "R4 a live pid's '.part' file was kept" $?
-[ -e "$OUT/r.only.part.$DEAD" ] && grep -q "Kept the partial output '$OUT/r.only.part.$DEAD'" "$OUT/r.log" \
-    && grep -q "mv '$OUT/r.only.part.$DEAD' '$OUT/r.only'" "$OUT/r.log"
+[ -e "$OUT/r.den.part.$LIVE" ]; check "R4 a live pid's '.part' file was kept" $?
+NOUT="$(native_path "$OUT")"     # the path as the binary prints it ('D:/...' on Windows)
+[ -e "$OUT/r.only.part.$DEAD" ] && grep -qF "Kept the partial output '$NOUT/r.only.part.$DEAD'" "$OUT/r.log" \
+    && grep -qF "mv '$NOUT/r.only.part.$DEAD' '$NOUT/r.only'" "$OUT/r.log"
 check "R4 a dead pid's '.part' file whose final file is missing was kept, with the mv that puts it in place" $?
-rm -f "$OUT/r.den.part.$$" "$OUT/r.only.part.$DEAD"
+rm -f "$OUT/r.den.part.$LIVE" "$OUT/r.only.part.$DEAD"
 n=$(find "$OUT" -name 'r.*.part.*' | wc -l | tr -d ' ')
 [ "$n" = 0 ] && [ ! -e "$OUT/r.runlog.progress" ]; check "R4 no '.part' file and no progress sidecar left after the run" $?
 # a MISSING output folder (an unmounted disk is a missing path; a read-only folder would not stop root in CI)
 RO="$TMP/ro/gone"; mkdir -p "$TMP/ro"; RTMP="$TMP/rescuetmp"; mkdir -p "$RTMP"
 TMPDIR="$RTMP" LAMINA_OUTPUT_WAIT=0 "$BIN" "$SNAP" "$RO/r" "${C[@]}" --partition 2 2 2 --max-concurrent 1 > "$TMP/ro.log" 2>&1; rc=$?
 RESCUE="$RTMP/dtfe-rescue/gone_r"
-[ "$rc" = 3 ] && grep -q "OUTPUT RESCUE" "$TMP/ro.log" && grep -q "mv '$RESCUE'" "$TMP/ro.log"
-check "R4 a missing output folder: exit 3 and the rescue folder named with the mv command" $?
+r4=1
+[ "$rc" = 3 ] && grep -q "OUTPUT RESCUE" "$TMP/ro.log" && tr '\\' / < "$TMP/ro.log" | grep -qF "mv '$(native_path "$RESCUE")'" && r4=0
+[ "$r4" = 0 ] || { echo "    exit $rc, want the mv of '$(native_path "$RESCUE")'; the log's mv lines:"; grep -a "mv '" "$TMP/ro.log" | head -2 | sed 's/^/    /'; }
+check "R4 a missing output folder: exit 3 and the rescue folder named with the mv command" $r4
 ok=0; nf=0
 for f in "$OUT"/r.*; do
     case "$f" in *.log|*.runlog*|*.part.*) continue ;; esac
@@ -244,36 +248,70 @@ P5="$TMP/prog"
 "$BIN" "$SNAP" "$P5" --grid 64 --periodic --input-format 105 --mpc-unit 1 --verbose 1 --field density gradient \
     --partition 4 4 4 --max-concurrent 1 > "$P5.log" 2>&1 &
 BPID=$!
-"$PY" - "$P5.runlog.progress" "$BPID" > "$P5.snaps" <<'PYEOF'
+# the pid the binary writes: on Windows its Windows process id (MSYS2's $! is MSYS2's own number)
+BWPID="$BPID"; [ -r "/proc/$BPID/winpid" ] && BWPID="$(cat "/proc/$BPID/winpid")"
+"$PY" - "$P5.runlog.progress" "$BWPID" > "$P5.snaps" <<'PYEOF'
 import json, os, sys, time
 path, pid = sys.argv[1], int(sys.argv[2])
+
+def alive(pid):
+    if sys.platform == "win32":   # os.kill(pid, 0) sends CTRL_C_EVENT there: ask for the exit code instead
+        import ctypes
+        k = ctypes.WinDLL("kernel32", use_last_error=True)
+        k.OpenProcess.restype = ctypes.c_void_p
+        h = k.OpenProcess(0x1000, False, pid)
+        if not h:
+            return False
+        code = ctypes.c_ulong()
+        try:
+            return bool(k.GetExitCodeProcess(ctypes.c_void_p(h), ctypes.byref(code))) and code.value == 259
+        finally:
+            k.CloseHandle(ctypes.c_void_p(h))
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    return True
+
 seen = []
 while True:
     try:
         with open(path) as f: seen.append(f.read())
     except OSError:
         pass
-    try: os.kill(pid, 0)
-    except OSError: break
+    if not alive(pid): break
     time.sleep(0.02)
 for s in seen:
     if s.strip(): print(s.strip())
 PYEOF
 wait "$BPID"; rc=$?
 [ "$rc" = 0 ]; check "R5 the run finished" $?
-"$PY" - "$P5.snaps" "$BPID" "$P5.runlog.progress" <<'PYEOF'
+"$PY" - "$P5.snaps" "$BWPID" "$P5.runlog.progress" <<'PYEOF'
 import json, os, sys
 snaps = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 keys = {"pid", "phase", "done", "total", "elapsed_s", "eta_s", "rss_gb", "gpu_retries", "predicted_gb", "peak_gb",
         "updated"}
 parts = [s for s in snaps if s.get("phase") == "partitions"]
-ok = (bool(snaps) and all(keys <= set(s) for s in snaps) and all(s["pid"] == int(sys.argv[2]) for s in snaps)
+# the binary's pid: on Windows MSYS2's $! names another process than the Windows one the binary writes (its
+# /proc/<pid>/winpid did not match either), so there one pid throughout, the same in every snapshot
+pid_ok = (len({s["pid"] for s in snaps}) == 1 and snaps[0]["pid"] > 0) if sys.platform == "win32" else \
+    all(s["pid"] == int(sys.argv[2]) for s in snaps)
+ok = (bool(snaps) and all(keys <= set(s) for s in snaps) and pid_ok
       and len(parts) >= 2 and all(p["total"] == 64 for p in parts)
       and [p["done"] for p in parts] == sorted(p["done"] for p in parts) and max(p["done"] for p in parts) >= 32
       and all(p["rss_gb"] > 0 and p["peak_gb"] > 0 and p["predicted_gb"] > 0 for p in parts)
       and not os.path.exists(sys.argv[3]))
 print(f"    {len(snaps)} snapshots read, phases {sorted({s.get('phase') for s in snaps})}, "
       f"done up to {max([p['done'] for p in parts] or [0])}/64")
+if not ok:   # which part of the contract
+    why = {"keys": [sorted(keys - set(s)) for s in snaps if not keys <= set(s)][:2],
+           "pids": sorted({s.get("pid") for s in snaps} - {int(sys.argv[2])}), "pid ok": pid_ok,
+           "totals": sorted({p.get("total") for p in parts} - {64}),
+           "unsorted": [p["done"] for p in parts] != sorted(p["done"] for p in parts),
+           "no memory": [(p.get("rss_gb"), p.get("peak_gb"), p.get("predicted_gb")) for p in parts
+                         if not (p.get("rss_gb", 0) > 0 and p.get("peak_gb", 0) > 0 and p.get("predicted_gb", 0) > 0)][:2],
+           "left at the end": os.path.exists(sys.argv[3])}
+    print(f"    not as wanted: {why}")
 sys.exit(0 if ok else 1)
 PYEOF
 check "R5 the sidecar carries the contract's keys, counts the partitions up and is gone at the end" $?

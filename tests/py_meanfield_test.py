@@ -2,7 +2,6 @@
 """Tests for the MEAN-FIELD velocity derivatives: dtfelib.fields.mean_field_derivatives, the FieldSet API around it.
 Usage:  python3 tests/py_meanfield_test.py        (exit 0 = pass; LAMINA_TEST_TMP = where the binary runs write)"""
 
-import json
 import os
 import shutil
 import subprocess
@@ -38,7 +37,7 @@ MODES = (((1, 0, 0), (3.0, 0.0, 0.0), 0.3),
 
 def analytic_flow(n, box, dtype=np.float64, scale=1.0):
     """(velocity (n,n,n,3), gradient (n,n,n,3,3) with g[..., a, b] = dv_a/dx_b), at the cell centres; 'scale'
-    multiplies the amplitudes (400: gradients of ~100 km/s/Mpc, V-web eigenvalues of order 1)."""
+    multiplies the amplitudes (400: gradients of ~100 km/s/Mpc)."""
     x = (np.arange(n) + 0.5) * box / n
     X = np.stack(np.meshgrid(x, x, x, indexing="ij"), axis=-1)
     v = np.zeros((n, n, n, 3))
@@ -93,53 +92,21 @@ def t_analytic():
         assert np.abs(r["gradient"][..., 0]).max() > 0.1 * scale
 
 
-def t_vweb_normalisation():
-    from dtfelib import fields
-    n, box, a, h, lam = 24, 50.0, 0.5, 0.7, 0.3
-    v, g = analytic_flow(n, box, scale=400.0)
-    r = fields.mean_field_derivatives(v, box, ("vweb", "vweb_eigenvalues"), scale_factor=a, hubble_h=h, lambda_th=lam)
-    sigma = -np.sqrt(a) / (2 * 100 * h) * (g + np.swapaxes(g, -1, -2))
-    ev = np.linalg.eigvalsh(sigma)[..., ::-1]
-    err = np.abs(r["vweb_eigenvalues"] - ev).max() / np.abs(ev).max()
-    assert err < 1e-10, err
-    assert np.array_equal(r["vweb"], (r["vweb_eigenvalues"] > lam).sum(-1).astype(np.float32))
-    assert r["vweb"].dtype == np.float32 and set(np.unique(r["vweb"])) <= {0.0, 1.0, 2.0, 3.0}
-    assert len(np.unique(r["vweb"])) >= 3, np.unique(r["vweb"])            # the flow has several classes
-    # the binary's fallbacks: no scale factor / no h -> 1
-    r1 = fields.mean_field_derivatives(v, box, "vweb_eigenvalues", scale_factor=None, hubble_h=None)
-    ev1 = np.linalg.eigvalsh(-0.5 * (g + np.swapaxes(g, -1, -2)))[..., ::-1]
-    assert np.abs(r1["vweb_eigenvalues"] - ev1).max() / np.abs(ev1).max() < 1e-10
-
-
-def t_cardano():
-    from dtfelib import fields
-    rng = np.random.default_rng(3)
-    m = rng.normal(size=(5000, 3, 3))
-    m = m + np.swapaxes(m, -1, -2)
-    e = fields.symmetric_eigenvalues3(m[:, 0, 0], m[:, 0, 1], m[:, 0, 2], m[:, 1, 1], m[:, 1, 2], m[:, 2, 2])
-    assert np.abs(e - np.linalg.eigvalsh(m)[:, ::-1]).max() < 1e-10
-    iso = fields.symmetric_eigenvalues3(2.0, 0.0, 0.0, 2.0, 0.0, 2.0)
-    assert np.array_equal(iso, [2.0, 2.0, 2.0]), iso
-    pan = fields.symmetric_eigenvalues3(0.0, 0.0, 0.0, 3.096, 0.0, 0.0)  # the pancake's {d, 0, 0}, out of order
-    assert np.abs(pan - [3.096, 0.0, 0.0]).max() < 1e-12, pan
-    assert np.array_equal(fields.classify_web(np.array([[0.5, 0.3, -1.0], [0.31, 0.31, 0.31]]), 0.3), [1.0, 3.0])
-
-
 def t_plan_and_memmap():
     from dtfelib import fields
     spectra = {nm: fields._mf_max_spectra(fields._mf_jobs((nm,))) for nm in fields.MEAN_FIELD_NAMES}
-    assert spectra == {"gradient": 1, "divergence": 1, "shear": 3, "vorticity": 2, "vweb": 2, "vweb_eigenvalues": 2}, spectra
-    assert fields.mean_field_peak_bytes(512, ("divergence",)) < fields.mean_field_peak_bytes(512, ("vweb",)) \
-        < 9 * 512 ** 3 * 8, "the V-web must stay below the naive 9 float64 components"
+    assert spectra == {"gradient": 1, "divergence": 1, "shear": 3, "vorticity": 2}, spectra
+    assert fields.mean_field_peak_bytes(512, ("divergence",)) < fields.mean_field_peak_bytes(512, ("gradient",)) \
+        < 14 * 512 ** 3 * 8, "the gradient must stay below its 9 float64 components and their spectra"
     n, box = 16, 30.0
     v, _ = analytic_flow(n, box, np.float32)
     tmp = Path(tempfile.mkdtemp(prefix="mf_mm_"))
     try:
         v.tofile(str(tmp / "v"))
         mm = np.memmap(tmp / "v", dtype=np.float32, mode="r", shape=v.shape)
-        a = fields.mean_field_derivatives(mm, box, ("divergence", "vweb"), workers=1)
-        b = fields.mean_field_derivatives(v, box, ("divergence", "vweb"))
-        assert np.array_equal(a["divergence"], b["divergence"]) and np.array_equal(a["vweb"], b["vweb"])
+        a = fields.mean_field_derivatives(mm, box, ("divergence", "shear"), workers=1)
+        b = fields.mean_field_derivatives(v, box, ("divergence", "shear"))
+        assert np.array_equal(a["divergence"], b["divergence"]) and np.array_equal(a["shear"], b["shear"])
         del mm
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -169,16 +136,15 @@ def t_plane():
     as 1-D FFTs of the plane; an array in memory (its slabs threaded) gives the slab reader's bits exactly."""
     from dtfelib import fields
     rng = np.random.default_rng(11)
-    names, lam = fields.MEAN_FIELD_NAMES, 0.3
+    names = fields.MEAN_FIELD_NAMES
     for n, dtype, tol in ((24, np.float32, 2e-6), (15, np.float64, 1e-11)):
         v = (300.0 * rng.normal(size=(n, n, n, 3))).astype(dtype)            # every mode up to Nyquist (n even)
-        cube = fields.mean_field_derivatives(v, 40.0, names, scale_factor=0.5, hubble_h=0.7, lambda_th=lam)
+        cube = fields.mean_field_derivatives(v, 40.0, names)
         slab = 4 * n * n * 3 * np.dtype(dtype).itemsize                       # 4 layers a slab: several slabs
         for axis in range(3):
             for index in (0, 4, 7, n - 1):                                    # the faces, a slab's first and last layer
                 src = _Slabs(v)
-                got = fields.mean_field_plane(src, 40.0, names, axis, index, scale_factor=0.5, hubble_h=0.7,
-                                              lambda_th=lam, slab_bytes=slab)
+                got = fields.mean_field_plane(src, 40.0, names, axis, index, slab_bytes=slab)
                 assert src.asked[0] == (0, 4) and src.asked[-1][1] == n and len(src.asked) == -(-n // 4), src.asked
                 if index in (0, 7):                 # an array in memory has its slabs done threaded: the same bits
                     assert np.array_equal(fields.mean_field_gradient_plane(v, 40.0, axis, index, slab_bytes=slab),
@@ -187,11 +153,6 @@ def t_plane():
                 for nm in names:
                     want = np.take(cube[nm], index, axis=axis)
                     assert got[nm].dtype == want.dtype and got[nm].shape == want.shape, (nm, got[nm].dtype, want.shape)
-                    if nm == "vweb":                  # the labels: equal wherever no eigenvalue sits at the threshold
-                        ev = np.take(cube["vweb_eigenvalues"], index, axis=axis)
-                        clear = (np.abs(ev - lam) > 1e-4 * np.abs(ev).max()).all(axis=-1)
-                        assert clear.mean() > 0.9 and np.array_equal(got[nm][clear], want[clear]), (n, axis, index)
-                        continue
                     err = float(np.abs(got[nm].astype(np.float64) - want).max() / np.abs(want).max())
                     assert err < tol, (n, np.dtype(dtype).name, axis, index, nm, err)
     g = fields.mean_field_gradient_plane(v, 40.0, 1, 3)
@@ -220,7 +181,7 @@ def _snapdir(root, z=1.0, h=0.7, box=50.0, n=16):
 
 def t_fieldset_api():
     from dtfelib import FieldSet, fields
-    from dtfelib.io import DEFAULT_LAMBDA_TH, MEAN_FIELD_NAMES
+    from dtfelib.io import MEAN_FIELD_NAMES
     assert MEAN_FIELD_NAMES == fields.MEAN_FIELD_NAMES
     n, box, z, h = 16, 50.0, 1.0, 0.7
     root = Path(tempfile.mkdtemp(prefix="mf_fs_"))
@@ -241,21 +202,9 @@ def t_fieldset_api():
                               fields.mean_field_derivatives(v, box, "divergence")["divergence"])
         assert np.array_equal(dt.load("divergence", mean_field=True), dt.load("divergence")), "standard DTFE: the stored grid"
         assert np.abs(dt.mean_field("divergence") - div * sa).max() < 1e-5 * np.abs(div).max()
-        assert ps.has("vweb", mean_field=True) and not ps.has("vweb") and not dt.has("vweb", mean_field=True), "has()"
-        # lambda_th: the run log's, else the run scripts' default; the V-web is classified with it
-        assert ps.lambda_th == DEFAULT_LAMBDA_TH == 0.3, ps.lambda_th
-        # the log's own threshold, its command's '--lambda-th'
-        (d / "ps_output.runlog").write_text("RUNNING: ./PS-DTFE in out --grid 16 --periodic --lambda-th 0.05 --field vweb_a\n")
-        assert ps.lambda_th == 0.05, ps.lambda_th
-        both = ps.mean_field(("vweb", "vweb_eigenvalues"))
-        assert np.array_equal(both["vweb"], fields.classify_web(both["vweb_eigenvalues"], 0.05))
-        assert not np.array_equal(both["vweb"], ps.mean_field("vweb", lambda_th=0.5)), "lambda_th ignored"
-        (d / "output.runlog").write_text("... Computing the T-web from the tidal tensor of the raw density grid (lambda_th = 0.2) ...\n")
-        assert dt.lambda_th == 0.2, dt.lambda_th                          # the binary's own report, without a RUNNING line
-        e = fields.mean_field_derivatives(v, box, "vweb_eigenvalues", scale_factor=1.0 / (1.0 + z), hubble_h=h)
-        assert np.array_equal(both["vweb_eigenvalues"], e["vweb_eigenvalues"]), "the V-web is never sqrt(a)-scaled twice"
+        assert ps.has("shear", mean_field=True) and not ps.has("shear") and not dt.has("shear", mean_field=True), "has()"
         # refusals
-        for call in (lambda: ps.load("density", mean_field=True), lambda: ps.mean_field("tweb")):
+        for call in (lambda: ps.load("density", mean_field=True), lambda: ps.mean_field("streams")):
             try:
                 call()
                 raise AssertionError("a non-gradient name accepted")
@@ -323,16 +272,43 @@ def t_written_grids():
         stage = root / "stage"
         stage.mkdir()
         rc, out = tool_run([d / "ps_output", d / "output", d / "ps_face", "--stage-dir", stage], env)
-        assert rc == 0 and "wrote ps_output.a_velDivMean, ps_output.a_velShearMean" in out \
-            and "standard DTFE stores the mean field itself" in out and "the face gradient" in out, out
+        # the face-gradient run wrote its divergence (an output from before FIELDS asked for the others): only the
+        # three it left out are made
+        assert rc == 0 and "wrote ps_output.a_velDivMean, ps_output.a_velShearMean, ps_output.a_velVortMean, " \
+            "ps_output.a_velGradMean" in out \
+            and "standard DTFE stores the mean field itself" in out \
+            and "wrote ps_face.a_velShearMean, ps_face.a_velVortMean, ps_face.a_velGradMean (" in out \
+            and "(the run's face gradient wrote divergence)" in out, out
         assert not list(stage.iterdir()), "the staged components are removed"
         written = IO.mean_field_files(d / "ps_output.a_vel", box)
-        assert set(written) == {"divergence", "shear"} and not IO.mean_field_files(d / "output.a_vel", box) \
-            and not IO.mean_field_files(d / "ps_face.a_vel", box), written
-        want = fields.mean_field_derivatives(v, box, ("divergence", "shear"))
+        assert set(written) == {"divergence", "shear", "vorticity", "gradient"} \
+            and not IO.mean_field_files(d / "output.a_vel", box) \
+            and set(IO.mean_field_files(d / "ps_face.a_vel", box)) == {"shear", "vorticity", "gradient"}, written
+        # all four written by the run: nothing to do
+        for nm in ("velShear", "velVort", "velGrad"):
+            ncomp = {"velShear": 5, "velVort": 3, "velGrad": 9}[nm]
+            np.zeros((n, n, n, ncomp), np.float32).tofile(str(d / f"ps_face2.a_{nm}"))
+        v.tofile(str(d / "ps_face2.a_vel"))
+        np.zeros((n, n, n), np.float32).tofile(str(d / "ps_face2.a_velDiv"))
+        np.zeros((n, n, n), np.float32).tofile(str(d / "ps_face2.a_massFluxDiv"))   # the marker without the twins
+        rc, out = tool_run([d / "ps_face2", "--stage-dir", stage], env)
+        assert rc == 0 and "ps_face2: this run stored the mean field itself (the face gradient): nothing to do" in out \
+            and not IO.mean_field_files(d / "ps_face2.a_vel", box), out
+        want = fields.mean_field_derivatives(v, box, ("divergence", "shear", "vorticity", "gradient"))
         got_div = np.fromfile(written["divergence"], np.float32).reshape(n, n, n)
         got_shear = np.fromfile(written["shear"], np.float32).reshape(n, n, n, 5)
+        got_vort = np.fromfile(written["vorticity"], np.float32).reshape(n, n, n, 3)
+        got_grad = np.fromfile(written["gradient"], np.float32).reshape(n, n, n, 9)
         assert near(got_div, want["divergence"]) and near(got_shear, want["shear"])
+        assert near(got_vort, want["vorticity"]) and near(got_grad, want["gradient"])
+        # a field missing (written before vorticity and gradient were): only it is written, the others kept
+        IO.mean_field_paths(d / "ps_output.a_vel")["vorticity"].unlink()
+        div_t = written["divergence"].stat().st_mtime_ns
+        rc, out = tool_run([d / "ps_output", "--stage-dir", stage], env)
+        assert rc == 0 and "wrote ps_output.a_velVortMean (" in out and \
+            written["divergence"].stat().st_mtime_ns == div_t, out
+        assert set(IO.mean_field_files(d / "ps_output.a_vel", box)) == set(written), "all four stamped again"
+        assert np.array_equal(np.fromfile(written["vorticity"], np.float32).reshape(n, n, n, 3), got_vort)
         assert not IO.mean_field_files(d / "ps_output.a_vel", box * 1.01), "another box: not trusted"
         # read, not computed: a 1 kB memory budget would refuse the computation
         ps = FieldSet(d, method="ps")
@@ -364,8 +340,221 @@ def t_written_grids():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def _extras_reference(rho, v, box, z, h=0.7, om=0.3089, ol=0.6911):
+    """numpy's float64 extras (lamina meanfield --extra): the density's from D = FFT(rho / <rho>) (k = 0 dropped),
+    psi = -D / k^2 with the true wave numbers, the odd operators' i k with the Nyquist mode zeroed."""
+    from dtfelib import fields
+    n = rho.shape[0]
+    kt1 = 2 * np.pi * np.fft.fftfreq(n, 1.0 / n) / box
+    kz1 = kt1.copy()
+    if n % 2 == 0:
+        kz1[n // 2] = 0.0
+    KT = np.meshgrid(kt1, kt1, kt1, indexing="ij")
+    KZ = np.meshgrid(kz1, kz1, kz1, indexing="ij")
+    k2t = sum(k * k for k in KT)
+    k2z = sum(k * k for k in KZ)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        it = np.where(k2t > 0, 1.0 / k2t, 0.0)
+        iz = np.where(k2z > 0, 1.0 / k2z, 0.0)
+    D = np.fft.fftn(rho / rho.mean())
+    D[0, 0, 0] = 0.0
+    a = 1.0 / (1.0 + z)
+    e2 = om * (1 + z) ** 3 + (1 - om - ol) * (1 + z) ** 2 + ol
+    hz = 100 * h * np.sqrt(e2)
+    f = (om * (1 + z) ** 3 / e2) ** 0.55
+    C = 1.5 * om * (100 * h) ** 2 / a
+    inv = lambda s: np.real(np.fft.ifftn(s))  # noqa: E731
+    out = {"potential": inv(-C * D * it)}
+    pairs = ((0, 0), (0, 1), (0, 2), (1, 1), (1, 2), (2, 2))
+    out["tidal"] = np.stack([inv((KT[i] ** 2 if i == j else KZ[i] * KZ[j]) * D * it) for i, j in pairs], -1)
+    out["acceleration"] = np.stack([inv(1j * KZ[i] * C * D * it) for i in range(3)], -1)
+    out["velocity_linear"] = np.stack([inv(1j * KZ[i] * a * hz * f * D * it) for i in range(3)], -1)
+    out["density_gradient"] = np.stack([inv(1j * KZ[i] * D) for i in range(3)], -1)
+    out["momentum"] = (rho / rho.mean())[..., None] * v
+    V = [np.fft.fftn(v[..., i]) for i in range(3)]
+    kv = sum(KZ[i] * V[i] for i in range(3))
+    out["velocity_curl_free"] = np.stack([inv(KZ[i] * kv * iz) for i in range(3)], -1)
+    out["velocity_rotational"] = np.stack([inv(V[i] - KZ[i] * kv * iz) for i in range(3)], -1)
+    g = fields.mean_field_derivatives(v.astype(np.float64), box, ("gradient",))["gradient"].reshape(n, n, n, 3, 3)
+    out["qcriterion"] = -0.5 * np.einsum("...ab,...ba->...", g, g)
+    curl = np.stack([g[..., 2, 1] - g[..., 1, 2], g[..., 0, 2] - g[..., 2, 0], g[..., 1, 0] - g[..., 0, 1]], -1)
+    out["helicity"] = np.einsum("...i,...i->...", v, curl)
+    return out
+
+
+def t_extra_grids():
+    """'lamina meanfield --extra': the nine optional fields == numpy's (float32 rounding), each its own file beside
+    the velocity, one stamp; written for standard DTFE too (--no-defaults); the density's extras dropped from the
+    stamp once the density grid is written again, the velocity's kept; the analytic checks: the tidal tensor's trace is
+    delta, curl-free + rotational = v."""
+    from dtfelib import io as IO
+    n, box, z = 16, 50.0, 1.0
+    root = Path(tempfile.mkdtemp(prefix="mf_extra_"))
+    lamina = REPO / "lamina"
+    env = dict(os.environ, LAMINA_FREE_GB="64")
+
+    def tool_run(args):
+        res = subprocess.run([str(lamina), "meanfield"] + [str(a) for a in args], capture_output=True, text=True,
+                             env=env, timeout=600)
+        return res.returncode, res.stdout + res.stderr
+    try:
+        d = _snapdir(root, z, 0.7, box, n)
+        rng = np.random.default_rng(11)
+        v, _ = analytic_flow(n, box, np.float32, scale=400.0)
+        v += rng.normal(scale=50.0, size=v.shape).astype(np.float32)
+        rho = np.exp(rng.normal(scale=0.5, size=(n, n, n))).astype(np.float32)
+        for prefix in ("ps_output", "output"):
+            v.tofile(str(d / f"{prefix}.a_vel"))
+            rho.tofile(str(d / f"{prefix}.a_den"))
+        stage = root / "stage"
+        stage.mkdir()
+        rc, out = tool_run([d / "ps_output", "--extra", "all", "--stage-dir", stage])
+        assert rc == 0 and "ps_output.a_velDivMean" in out and "ps_output.a_phi" in out, out
+        assert not list(stage.iterdir()), "the staged components are removed"
+        files = IO.mean_field_files(d / "ps_output.a_vel", box)
+        assert set(files) == set(IO.MEAN_FIELD_FILES) | set(IO.EXTRA_FIELDS), sorted(files)
+        want = _extras_reference(rho.astype(np.float64), v.astype(np.float64), box, z)
+        bad = []
+        for nm, (sfx, k, _) in IO.EXTRA_FIELDS.items():
+            assert files[nm].name == "ps_output.a_" + sfx, files[nm]
+            got = np.fromfile(files[nm], np.float32).reshape((n, n, n) + ((k,) if k > 1 else ()))
+            ref = want[nm]
+            err = float(np.abs(got - ref).max()) / max(float(np.abs(ref).max()), 1e-30)
+            if got.shape != ref.shape or not err < 5e-6:
+                bad.append((nm, got.shape, ref.shape, err))
+        assert not bad, bad
+        tid = np.fromfile(files["tidal"], np.float32).reshape(n, n, n, 6).astype(np.float64)
+        delta = rho / rho.mean() - 1.0
+        assert np.abs(tid[..., 0] + tid[..., 3] + tid[..., 5] - (delta - delta.mean())).max() < 1e-5 * np.abs(delta).max()
+        cf = np.fromfile(files["velocity_curl_free"], np.float32).reshape(n, n, n, 3)
+        rot = np.fromfile(files["velocity_rotational"], np.float32).reshape(n, n, n, 3)
+        assert np.abs(cf + rot - v).max() < 1e-5 * np.abs(v).max(), "curl-free + rotational != v"
+        # standard DTFE: only the extras asked for
+        rc, out = tool_run([d / "output", "--no-defaults", "--extra", "potential,helmholtz", "--stage-dir", stage])
+        assert rc == 0 and "output.a_phi" in out and "DivMean" not in out, out
+        assert set(IO.mean_field_files(d / "output.a_vel", box)) == {"potential", "velocity_curl_free", "velocity_rotational"}
+        # up to date
+        rc, out = tool_run([d / "output", "--no-defaults", "--extra", "potential", "--stage-dir", stage])
+        assert rc == 0 and "up to date" in out, out
+        # the density written again: its extras no longer vouched for, the velocity's stay; asked again: rewritten
+        time.sleep(0.01)
+        (2.0 * rho).tofile(str(d / "ps_output.a_den"))
+        left = set(IO.mean_field_files(d / "ps_output.a_vel", box))
+        assert left == set(IO.MEAN_FIELD_FILES) | {"qcriterion", "helicity", "velocity_curl_free",
+                                                    "velocity_rotational"}, sorted(left)
+        rc, out = tool_run([d / "ps_output", "--extra", "potential", "--stage-dir", stage])
+        assert rc == 0 and "wrote ps_output.a_phi (" in out, out
+        assert set(IO.mean_field_files(d / "ps_output.a_vel", box)) == left | {"potential"}
+        # a run asking for nothing new keeps every extra stamped
+        rc, out = tool_run([d / "ps_output", "--stage-dir", stage])
+        assert rc == 0 and "up to date" in out, out
+        # an unknown option
+        rc, out = tool_run([d / "ps_output", "--extra", "tweb"])
+        assert rc == 2 and "unknown mean-field extra" in out, out
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
+def t_run_gradient():
+    """'lamina meanfield' takes the velocity-gradient family from the run's own exact gradient grid when the output
+    holds one (standard DTFE, or a face-gradient PS run): Q and the helicity of standard DTFE, a missing default of a
+    face-gradient run, cell by cell from '.a_velGrad' (bit for bit), nothing staged; the record names that grid and
+    vouches for those fields only while it is unchanged; a field made before from the spectral derivative is made
+    again from the run's grid; a PS run without the face gradient (its '.a_velGrad' is the streams' average) still
+    uses the spectral derivative."""
+    from dtfelib import io as IO
+    n, box, z = 16, 50.0, 1.0
+    root = Path(tempfile.mkdtemp(prefix="mf_rungrad_"))
+    lamina = REPO / "lamina"
+    env = dict(os.environ, LAMINA_FREE_GB="64")
+
+    def tool_run(args):
+        res = subprocess.run([str(lamina), "meanfield"] + [str(a) for a in args], capture_output=True, text=True,
+                             env=env, timeout=600)
+        return res.returncode, res.stdout + res.stderr
+
+    def q_ref(g):            # tool_meanfield_write.cc: q += g_ab g_ba over a, b in double; -q/2 stored in float32
+        g = g.astype(np.float64)
+        q = np.zeros(g.shape[:3])
+        for a in range(3):
+            for b in range(3):
+                q = q + g[..., a * 3 + b] * g[..., b * 3 + a]
+        return (-0.5 * q).astype(np.float32)
+
+    def helicity_ref(v, g):  # v . curl v, curl v = (g_zy - g_yz, g_xz - g_zx, g_yx - g_xy), in double
+        g, v = g.astype(np.float64), v.astype(np.float64)
+        w = (g[..., 7] - g[..., 5], g[..., 2] - g[..., 6], g[..., 3] - g[..., 1])
+        return (v[..., 0] * w[0] + v[..., 1] * w[1] + v[..., 2] * w[2]).astype(np.float32)
+
+    def section(prefix):
+        return json.loads(IO.manifest_path(d / prefix).read_text())["meanfield"]
+
+    import json
+    try:
+        d = _snapdir(root, z, 0.7, box, n)
+        rng = np.random.default_rng(5)
+        v, _ = analytic_flow(n, box, np.float32, scale=400.0)
+        # a gradient grid that is NOT the velocity's spectral derivative: what is read shows where it came from
+        g = rng.normal(scale=80.0, size=(n, n, n, 9)).astype(np.float32)
+        stage = root / "stage"
+        stage.mkdir()
+        # standard DTFE: Q and the helicity from its '.a_velGrad'
+        v.tofile(str(d / "output.a_vel"))
+        g.tofile(str(d / "output.a_velGrad"))
+        rc, out = tool_run([d / "output", "--no-defaults", "--extra", "qcriterion,helicity", "--stage-dir", stage])
+        assert rc == 0 and "wrote output.a_velQ, output.a_velHelicity (" in out \
+            and "the gradient family from the run's own output.a_velGrad" in out, out
+        assert not list(stage.iterdir()), "nothing staged"
+        assert "d v_x / d x" not in out, out              # no transform
+        q = np.fromfile(d / "output.a_velQ", np.float32).reshape(n, n, n)
+        hel = np.fromfile(d / "output.a_velHelicity", np.float32).reshape(n, n, n)
+        assert np.array_equal(q, q_ref(g)) and np.array_equal(hel, helicity_ref(v, g))
+        s = section("output")
+        assert s["gradient"]["name"] == "output.a_velGrad" and s["gradient"]["fields"] == ["qcriterion", "helicity"], s
+        assert set(IO.mean_field_files(d / "output.a_vel", box)) == {"qcriterion", "helicity"}
+        rc, out = tool_run([d / "output", "--no-defaults", "--extra", "qcriterion,helicity", "--stage-dir", stage])
+        assert rc == 0 and "up to date" in out, out
+        # the gradient grid written again: those two no longer vouched for; asked again: made again from it
+        time.sleep(0.01)
+        (2.0 * g).tofile(str(d / "output.a_velGrad"))
+        assert not IO.mean_field_files(d / "output.a_vel", box)
+        rc, out = tool_run([d / "output", "--no-defaults", "--extra", "qcriterion", "--stage-dir", stage])
+        assert rc == 0 and "wrote output.a_velQ (" in out, out
+        assert np.array_equal(np.fromfile(d / "output.a_velQ", np.float32).reshape(n, n, n), q_ref(2.0 * g))
+
+        # a face-gradient PS run that wrote its gradient, divergence and vorticity but not its shear: the shear from
+        # the run's gradient (its exact cell average), Q too; before that Q came from the spectral derivative
+        v.tofile(str(d / "ps_face.a_vel"))
+        for nm, k in (("velDiv", 1), ("velVort", 3), ("massFluxDiv", 1)):
+            np.zeros((n, n, n, k), np.float32).tofile(str(d / f"ps_face.a_{nm}"))
+        np.zeros((n, n, n, 9), np.float32).tofile(str(d / "ps_face.a_velGradStreams"))   # (a twin: never read here)
+        rc, out = tool_run([d / "ps_face", "--extra", "qcriterion", "--stage-dir", stage])   # no '.a_velGrad' yet
+        assert rc == 0 and "from the run's own" not in out and "d v_x / d x" in out, out
+        assert "gradient" not in section("ps_face"), section("ps_face")
+        g.tofile(str(d / "ps_face.a_velGrad"))
+        rc, out = tool_run([d / "ps_face", "--extra", "qcriterion", "--stage-dir", stage])
+        assert rc == 0 and "the gradient family from the run's own ps_face.a_velGrad; made again from it: " in out, out
+        assert "qcriterion" in out.split("made again from it: ")[1] and "d v_x / d x" not in out, out
+        assert np.array_equal(np.fromfile(d / "ps_face.a_velQ", np.float32).reshape(n, n, n), q_ref(g))
+        shear = np.fromfile(d / "ps_face.a_velShearMean", np.float32).reshape(n, n, n, 5)
+        ref = cpp_shear(g.astype(np.float64).reshape(n, n, n, 3, 3))
+        assert float(np.abs(shear - ref).max()) <= 1e-6 * float(np.abs(ref).max()), float(np.abs(shear - ref).max())
+        s = section("ps_face")
+        assert set(s["gradient"]["fields"]) >= {"shear", "qcriterion"}, s
+        assert {"shear", "qcriterion"} <= set(IO.mean_field_files(d / "ps_face.a_vel", box))
+
+        # a PS run without the face gradient: its '.a_velGrad' is the streams' average, not read
+        v.tofile(str(d / "ps_output.a_vel"))
+        g.tofile(str(d / "ps_output.a_velGrad"))
+        rc, out = tool_run([d / "ps_output", "--no-defaults", "--extra", "qcriterion", "--stage-dir", stage])
+        assert rc == 0 and "from the run's own" not in out and "d v_x / d x" in out, out
+        assert not np.array_equal(np.fromfile(d / "ps_output.a_velQ", np.float32).reshape(n, n, n), q_ref(g))
+        assert "gradient" not in section("ps_output")
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
 def t_scripts_default():
-    """The figure scripts read PS's mean field by default and the stored grids under '--ps-gradient stored'."""
+    """plot_shear_triaxial reads PS's mean field by default."""
     plot = REPO / "python" / "plot"
     root = Path(tempfile.mkdtemp(prefix="mf_scripts_"))
     try:
@@ -378,32 +567,6 @@ def t_scripts_default():
         np.ones((n, n, n), np.float32).tofile(str(d / "ps_output.a_den"))
         np.where(idx == 0, 3.0, 1.0).astype(np.float32).tofile(str(d / "ps_output.a_streams"))
         np.zeros((n, n, n), np.float32).tofile(str(d / "ps_output.a_hidden_streams"))
-        stored = (idx * 4 // n).astype(np.float32)                         # a stored PS V-web unlike the mean field
-        stored.tofile(str(d / "ps_output.a_velVweb"))
-        stored.tofile(str(d / "ps_output.a_tweb"))
-        out = root / "ws"
-        args = [plot / "plot_web_streams.py", "--sim", "SYN", "--data-root", data, "--snap", "50", "--web", "vweb", "--out", out]
-        rc, log = _run_py(args, {"LAMINA_FIGURES_ROOT": str(figs)})
-        assert rc == 0, log[-1500:]
-        t = json.loads((out / "web_streams_vweb_z0.00.json").read_text())
-        assert t["vweb_source"] == "mean-field", t.get("vweb_source")
-        from dtfelib import FieldSet
-        lab = FieldSet(d, method="ps").load("vweb", mean_field=True)
-        frac = {nm: float(np.mean(lab == k)) for k, nm in enumerate(("void", "wall", "filament", "node"))}
-        assert all(abs(t["classes"][nm]["volume_fraction"] - f) < 1e-12 for nm, f in frac.items() if f > 0), (t["classes"], frac)
-        rc, log = _run_py(args + ["--ps-gradient", "stored"], {"LAMINA_FIGURES_ROOT": str(figs)})
-        assert rc == 0, log[-1500:]
-        names = sorted(q.name for q in out.iterdir())
-        assert "web_streams_vweb_stored_z0.00.json" in names and "web_streams_vweb_z0.00.json" in names, names
-        t2 = json.loads((out / "web_streams_vweb_stored_z0.00.json").read_text())
-        assert t2["vweb_source"] == "stored" and abs(t2["classes"]["void"]["volume_fraction"] - 0.25) < 1e-12, t2["classes"]["void"]
-        # plot_cosmic_web: the mean-field V-web by default, the stored one asked for
-        rc, log = _run_py([plot / "plot_cosmic_web.py", "--sim", "SYN", "--data-root", data, "--snap", "50"],
-                          {"LAMINA_FIGURES_ROOT": str(figs)})
-        assert rc == 0 and "V-web classification + eigenvalues: mean field" in log, log[-1500:]
-        rc, log = _run_py([plot / "plot_cosmic_web.py", "--sim", "SYN", "--data-root", data, "--snap", "50",
-                           "--ps-gradient", "stored"], {"LAMINA_FIGURES_ROOT": str(figs)})
-        assert rc == 0 and "Loaded V-web classification: vweb" in log and "mean field" not in log, log[-1500:]
         # plot_shear_triaxial: the summary's data source
         rc, log = _run_py([plot / "plot_shear_triaxial.py", "--sim", "SYN", "--data-root", data, "--snap", "50", "--estimator", "ps"],
                           {"LAMINA_FIGURES_ROOT": str(figs)})
@@ -492,31 +655,22 @@ def t_binary_standard():
         _zeldovich_snapshot(d / "combined_050.hdf5")
         _run_bin([dtfe_bin, d / "combined_050.hdf5", d / "output", "--grid", grid, "--periodic", "--input-format", 105,
                   "--padding", 15, "--exact", "--field", "density_a", "velocity_a", "gradient_a", "divergence_a",
-                  "shear_a", "vorticity_a", "vweb_a", "--lambda-th", 0.3, "--verbose", 1], d / "output.runlog")
+                  "shear_a", "vorticity_a", "--verbose", 1], d / "output.runlog")
         fs = FieldSet(d, method="dtfe")
-        assert fs.lambda_th == 0.3 and fs._dtype_of("velocity") == real, (fs.lambda_th, fs._dtype_of("velocity"))
+        assert fs._dtype_of("velocity") == real, fs._dtype_of("velocity")
         mf = fs.mean_field(fields.MEAN_FIELD_NAMES)
-        assert all(a.dtype == real for nm, a in mf.items() if nm != "vweb")
+        assert all(a.dtype == real for a in mf.values())
         st = {nm: fs.load(nm) for nm in fields.MEAN_FIELD_NAMES}
         c_div = _corr(mf["divergence"], st["divergence"])
         rel = float(np.std(mf["divergence"] - st["divergence"]) / np.std(st["divergence"]))
         c_comp = {nm: min(_corr(mf[nm][..., c], st[nm][..., c]) for c in range(st[nm].shape[-1]))
                   for nm in ("gradient", "shear", "vorticity")}
-        agree = float(np.mean(mf["vweb"] == st["vweb"]))
         print(f"    standard DTFE {grid}^3: divergence corr {c_div:.4f} (rms difference {100 * rel:.1f}% of its rms), "
               f"lowest component corr gradient {c_comp['gradient']:.4f} shear {c_comp['shear']:.4f} "
-              f"vorticity {c_comp['vorticity']:.4f}, V-web labels {100 * agree:.2f}% equal")
+              f"vorticity {c_comp['vorticity']:.4f}")
         assert c_div >= 0.99 and rel <= 0.15, (grid, c_div, rel)
         assert all(c >= 0.97 for c in c_comp.values()), (grid, c_comp)
-        assert agree >= 0.95, (grid, agree)
         assert abs(float(mf["divergence"].mean())) < 1e-4 * float(mf["divergence"].std())
-        # the V-web convention itself, exactly: our normalisation + Cardano on the binary's OWN gradient
-        g = fs.load("gradient", scaled=False).astype(np.float64).reshape(grid, grid, grid, 3, 3)    # raw u-units/Mpc
-        s = -np.sqrt(0.5) / (2 * 70.0) * (g + np.swapaxes(g, -1, -2))       # a = 0.5, h = 0.7
-        e = fields.symmetric_eigenvalues3(s[..., 0, 0], s[..., 0, 1], s[..., 0, 2], s[..., 1, 1], s[..., 1, 2], s[..., 2, 2])
-        err = float(np.abs(e - st["vweb_eigenvalues"]).max() / np.abs(st["vweb_eigenvalues"]).max())
-        same = float(np.mean(fields.classify_web(e.astype(real), 0.3) == st["vweb"]))
-        assert err < (1e-5 if real == np.float32 else 1e-10) and same > 0.9999, (grid, err, same)
 
 
 def t_binary_ps():
@@ -529,23 +683,24 @@ def t_binary_ps():
     shutil.rmtree(d.parent, ignore_errors=True)
     d.mkdir(parents=True)
     _zeldovich_snapshot(d / "combined_050.hdf5", amp=1.2, rot=0.0)           # shell-crossed: ~4% multi-stream cells
-    common = ["--grid", 64, "--periodic", "--input-format", 105, "--padding", 15, "--lambda-th", 0.3, "--verbose", 1]
+    common = ["--grid", 64, "--periodic", "--input-format", 105, "--padding", 15, "--verbose", 1]
     _run_bin([ps_bin, d / "combined_050.hdf5", d / "ps_output", *common, "--subsamples", 3,
-              "--field", "density_a", "velocity_a", "divergence_a", "vweb_a"], d / "ps_output.runlog")
+              "--field", "density_a", "velocity_a", "divergence_a"], d / "ps_output.runlog")
     _run_bin([dtfe_bin, d / "combined_050.hdf5", d / "output", *common, "--exact",
-              "--field", "density_a", "velocity_a", "divergence_a", "vweb_a"], d / "output.runlog")
+              "--field", "density_a", "velocity_a", "divergence_a"], d / "output.runlog")
     ps, dt = FieldSet(d, method="ps"), FieldSet(d, method="dtfe")
     multi = float(np.mean(ps.load("streams") > 1.001))
     stored, mf = ps.load("divergence"), ps.load("divergence", mean_field=True)
     assert np.array_equal(mf, ps.mean_field("divergence")) and mf.dtype == real
     assert multi > 0.01 and float(stored.mean()) > 0.1 * float(stored.std()), (multi, stored.mean(), stored.std())
     assert abs(float(mf.mean())) < 1e-4 * float(mf.std()), (mf.mean(), mf.std())
-    frac = lambda lab: float(np.mean(np.rint(lab) == 2))
-    f_dt, f_st, f_mf = frac(dt.load("vweb")), frac(ps.load("vweb")), frac(ps.load("vweb", mean_field=True))
+    ref = dt.load("divergence")
+    rms = lambda a: float(np.sqrt(np.mean((a.astype(np.float64) - ref) ** 2)))
+    d_st, d_mf = rms(stored), rms(mf)
     print(f"    PS-DTFE 64^3 ({100 * multi:.1f}% multi-stream): divergence box mean stored {float(stored.mean()):+.2f}, "
-          f"mean field {float(mf.mean()):+.2g} km/s/Mpc; V-web filaments standard DTFE {100 * f_dt:.2f}%, "
-          f"PS stored {100 * f_st:.2f}%, PS mean field {100 * f_mf:.2f}%")
-    assert abs(f_mf - f_dt) < abs(f_st - f_dt), (f_dt, f_st, f_mf)
+          f"mean field {float(mf.mean()):+.2g} km/s/Mpc; rms difference from standard DTFE's: stored {d_st:.3g}, "
+          f"mean field {d_mf:.3g}")
+    assert d_mf < d_st, (d_st, d_mf)
 
 
 def main():
@@ -553,20 +708,24 @@ def main():
     matplotlib.use("Agg")
     print("synthetic")
     check("analytic band-limited flow: gradient / divergence / shear / vorticity == analytic + DTFE.cpp's component loops (float64, float32)", t_analytic)
-    check("V-web: eigenvalues of -sqrt(a)/(2*100h)(g + g^T), descending, labels above lambda_th, the a/h fallbacks", t_vweb_normalisation)
-    check("symmetric_eigenvalues3 (the binary's Cardano) against numpy: random, isotropic, the pancake; classify_web", t_cardano)
     check("the spectra plan, the peak estimate, a memmap input, the shape refusals", t_plan_and_memmap)
-    check("mean_field_plane (Explore): one plane in slabs == the cube's result cut there, six names, every "
+    check("mean_field_plane (Explore): one plane in slabs == the cube's result cut there, four names, every "
           "axis, faces and slab boundaries, float32 / float64, even / odd size, a minimal slab reader (an array in "
           "memory, threaded: the same bits)", t_plane)
-    check("FieldSet: PS mean field == analytic x sqrt(a), standard DTFE's stored grid kept, has(), the run log's lambda_th, refusals, the memory gate", t_fieldset_api)
-    check("lamina meanfield: the divergence and shear written once == FieldSet's mean field to float32 rounding, read "
+    check("FieldSet: PS mean field == analytic x sqrt(a), standard DTFE's stored grid kept, has(), refusals, the memory gate", t_fieldset_api)
+    check("lamina meanfield: divergence, shear, vorticity and gradient written once == FieldSet's mean field to float32 rounding, a missing one written alone, read "
           "instead of computed while the stamp holds, ignored after the velocity is rewritten; up to date / standard / "
           "face-gradient skipped; the memory gate", t_written_grids)
-    check("figure scripts: plot_web_streams / plot_cosmic_web / plot_shear_triaxial read PS's mean field by default, '--ps-gradient stored' the grids", t_scripts_default)
+    check("lamina meanfield --extra: potential, tidal tensor, acceleration, linear velocity, density gradient, "
+          "momentum, Q, helicity and the Helmholtz parts == numpy's; standard DTFE with --no-defaults; the density's "
+          "extras dropped when the density changes; tidal trace = delta, curl-free + rotational = v", t_extra_grids)
+    check("lamina meanfield from the run's own gradient grid (standard DTFE, face gradient): Q, helicity and a "
+          "missing default bit for bit from '.a_velGrad', nothing staged; vouched for while that grid is unchanged; "
+          "spectral ones made again from it; a stream-average '.a_velGrad' not read", t_run_gradient)
+    check("figure scripts: plot_shear_triaxial reads PS's mean field by default", t_scripts_default)
     print("binary (acceptance)")
-    check("standard DTFE: the mean field of its own a_vel reproduces its a_velDiv / gradient / shear / vorticity / V-web (32^3, 64^3)", t_binary_standard)
-    check("PS-DTFE: stored divergence box mean > 0, mean field ~0; the mean-field V-web's filaments closer to standard DTFE's", t_binary_ps)
+    check("standard DTFE: the mean field of its own a_vel reproduces its a_velDiv / gradient / shear / vorticity (32^3, 64^3)", t_binary_standard)
+    check("PS-DTFE: stored divergence box mean > 0, mean field ~0; the mean-field divergence closer to standard DTFE's", t_binary_ps)
     return summary(blank_line=True, show_zero_skips=False)
 
 

@@ -1,7 +1,6 @@
 // What is on disk for the run tabs (jobs.h, runspec.py's discovery helpers): the simulations under a data root, a
 // simulation's merged snapshots and its image planes, and the natural order of simulation names.
-#include <dirent.h>
-#include <sys/stat.h>
+#include "../posix_compat.h"
 
 #include <algorithm>
 #include <cctype>
@@ -156,13 +155,13 @@ std::string analysis_cache_dir() {
         line = a == std::string::npos ? "" : line.substr(a, b - a + 1);
         if (!line.empty()) {
             const std::string d = detail::expanded(line);
-            if (!d.empty() && d[0] == '/') return d;
+            if (lamina_is_abs(d)) return d;
         }
     }
     return places().repo + "/python/cache";
 }
 
-std::string void_cache_dir() { return (std::filesystem::path(cache_root()) / "voids").string(); }
+std::string void_cache_dir() { return (std::filesystem::path(cache_root()) / "voids").generic_string(); }
 std::string lamina_cache_dir() { return cache_root(); }
 
 std::vector<std::pair<std::string, double>> figures(const std::vector<std::string>& roots, std::optional<double> since,
@@ -178,7 +177,7 @@ std::vector<std::pair<std::string, double>> figures(const std::vector<std::strin
             if (ec) break;
             std::error_code fe;
             if (it->is_directory(fe)) continue;
-            std::string name = it->path().filename().string();
+            std::string name = it->path().filename().generic_string();
             for (auto& c : name) c = char(std::tolower(static_cast<unsigned char>(c)));
             bool image = false;
             for (const char* sfx : {".png", ".pdf", ".jpg", ".jpeg", ".svg"}) {
@@ -187,15 +186,15 @@ std::vector<std::pair<std::string, double>> figures(const std::vector<std::strin
             }
             if (!image) continue;
             struct stat st {};
-            if (::stat(it->path().c_str(), &st) != 0) continue;
+            if (::stat(it->path().generic_string().c_str(), &st) != 0) continue;
 #ifdef __APPLE__
             const double mt = double(st.st_mtimespec.tv_sec) + double(st.st_mtimespec.tv_nsec) * 1e-9;
 #else
             const double mt = double(st.st_mtim.tv_sec) + double(st.st_mtim.tv_nsec) * 1e-9;
 #endif
             if (since && mt < *since) continue;
-            const std::string real = fs::weakly_canonical(it->path(), fe).string();
-            found[real.empty() ? it->path().string() : real] = mt;
+            const std::string real = fs::weakly_canonical(it->path(), fe).generic_string();
+            found[real.empty() ? it->path().generic_string() : real] = mt;
         }
     }
     std::vector<std::pair<std::string, double>> out(found.begin(), found.end());

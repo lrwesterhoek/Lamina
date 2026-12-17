@@ -26,27 +26,82 @@ std::optional<double> velocity_scale_exp(const std::string& name);
 // 'ps' or 'dtfe' for the output '<dir>/<prefix>' (io.output_estimator).
 std::string output_estimator(const std::string& root);
 
-// The mean-field divergence and shear written once for a velocity grid (io.MEAN_FIELD_FILES).
+// The mean-field grids written once for a velocity grid (io.MEAN_FIELD_FILES, io.EXTRA_FIELDS): the default four
+// beside it ('<prefix>.a_velDivMean' ...) and the optional extras 'lamina meanfield --extra' writes ('<prefix>.a_phi',
+// '<prefix>.a_velQ' ...), all vouched for by one stamp '<prefix>.meanfield.json'.
+struct ExtraField {
+    std::string name, suffix;   // the field; its file '<prefix>.<a_><suffix>' (the velocity's own a_ or none)
+    int ncomp;
+    bool density;               // made from the density grid (the stamp then records the density grid too)
+};
+const std::vector<ExtraField>& extra_fields();
+const ExtraField* extra_field(const std::string& name);
+// The --extra / MEAN_FIELD_EXTRA options, each one or two fields ('helmholtz': the curl-free and rotational parts).
+const std::vector<std::pair<std::string, std::vector<std::string>>>& extra_options();
+// The fields of a space- or comma-separated option list; throws on an unknown option. "all": every one.
+std::vector<std::string> extra_fields_of(const std::string& options);
 std::map<std::string, std::string> mean_field_paths(const std::string& velocity);
+// The record that vouches for them: the "meanfield" section of the output's manifest (manifest.h), else the stamp
+// '<prefix>.meanfield.json' that lamina wrote before the manifest (still read; removed when the section is written).
+// mean_field_stamp_path: the file holding it now (the manifest when it has the section, else the old stamp's path).
 std::string mean_field_stamp_path(const std::string& velocity);
-void write_mean_field_stamp(const std::string& velocity, double box_mpc, const std::vector<std::string>& names);
+std::string mean_field_old_stamp_path(const std::string& velocity);   // '<prefix>.meanfield.json'
+std::optional<json::object> mean_field_record(const std::string& velocity);
+// 'density': the density grid the extras with ExtraField::density were made from ('' when none of 'names' needs it).
+// 'gradient': the run's own velocity-gradient grid the fields 'from_gradient' were made from (tool_meanfield_write.cc
+// run_gradient_grid; '' when none was): those are vouched for only while it is unchanged too.
+void write_mean_field_stamp(const std::string& velocity, double box_mpc, const std::vector<std::string>& names,
+                            const std::string& density = "", const std::string& gradient = "",
+                            const std::vector<std::string>& from_gradient = {});
+// The fields a record says were made from the run's own gradient grid (its "gradient" object; {} when none).
+std::vector<std::string> mean_field_from_gradient(const json::object& record);
+void clear_mean_field_stamp(const std::string& velocity);   // nothing vouched for (while the step writes)
+// box_mpc <= 0: the box is not checked (an output whose box is not known; the velocity grid's stamp still is). With
+// them the extras the run wrote itself (run_exact_extras), which no meanfield record lists.
 std::map<std::string, std::string> mean_field_files(const std::string& velocity, double box_mpc);
+// The extras a run wrote itself, exact ('--field momentum_a densityGradient_a': '.a_momentum', '.a_denGrad'), name ->
+// path, while the output's run record lists each file as it is now (size, mtime). 'lamina meanfield' keeps them.
+std::map<std::string, std::string> run_exact_extras(const std::string& velocity);
+// The default four 'lamina meanfield' writes for a PS-DTFE output, (name, components), in the stamp's order.
+const std::vector<std::pair<std::string, int>>& mean_field_defaults();
+// What one 'lamina meanfield' pass writes and stages (tool_meanfield_write.cc; the disk plan asks it before the run,
+// disk_plan.h): the defaults when 'defaults' less those the run wrote itself ('run_wrote', a face-gradient run), the
+// extras' fields ('extras': extra_fields' names), less those a stamp vouches for ('have'). Throws for an unknown extra.
+// 'run_gradient': the gradient family (grad_names) is made from the run's own gradient grid: nothing staged for it.
+struct MeanFieldWork {
+    std::vector<std::string> grad_names, helm_names, den_names;   // by pass: the gradient's, the Helmholtz split's, the density's
+    int comps = 0;          // the components written, each an n^3 cube in the velocity grid's precision
+    int staged_cubes = 0;   // the n^3 cubes the stage folder holds at once
+    bool empty() const { return grad_names.empty() && helm_names.empty() && den_names.empty(); }
+    std::vector<std::string> names() const;   // the passes' order
+};
+MeanFieldWork mean_field_work(bool defaults, const std::vector<std::string>& run_wrote,
+                              const std::vector<std::string>& extras, const std::map<std::string, std::string>& have,
+                              bool run_gradient = false);
 
 // The coarse copies (io.COARSE_LEVELS, coarse_mode, coarse_dir, coarse_files).
 inline const std::vector<int> kCoarseLevels{512, 256};
-std::string coarse_mode(const std::string& suffix);          // "mean" | "or" | "mode" | "mass"
+// The grid files 'lamina coarse' copies, by suffix without the dot ('a_den', 'den', ...): io.FIELDS' files of both
+// passes, the scalar's, the velocity's spread and the mean-field divergence and shear.
+std::vector<std::string> coarse_grid_suffixes();
+std::string coarse_mode(const std::string& suffix);          // "mean" | "or" | "mass"
 // The rule the copy of '<root>.<suffix>' takes: coarse_mode, the dispersion's "mass" with the same pass's density and
 // velocity beside it, "mass-den" with the density alone, else "mean"; the velocity's "mass-vel" (sum rho v / sum rho)
 // with its density beside it. A copy is vouched for only under today's rule, its weighting grids unchanged ("deps").
 std::string copy_mode(const std::string& root, const std::string& suffix);
 std::string coarse_dir(const std::string& root, int level);
+// A level's record: the manifest's "coarse" section under the level ("512"), else the stamp
+// 'coarse<L>/<prefix>.coarse.json' lamina wrote before the manifest (still read; removed when the section is written).
+// coarse_stamp_path: the file holding it now (the manifest when it has the level, else the old stamp's path).
 std::string coarse_stamp_path(const std::string& root, int level);
+std::string coarse_old_stamp_path(const std::string& root, int level);
+std::optional<json::object> coarse_record(const std::string& root, int level);
+void write_coarse_record(const std::string& root, int level, const json::object& record);
+void clear_coarse_record(const std::string& root, int level);
 std::map<std::string, std::string> coarse_files(const std::string& root, int level);
 
 // Run-log readers (io.run_face_gradient).
 bool run_face_gradient(const std::string& runlog);
-// io.run_lambda_th: the last '--lambda-th X' in the run log, else the binary's '(lambda_th = X)', else 0.3.
-double run_lambda_th(const std::string& runlog);
 
 // io.run_velocity_weighting: how a run's velocity grid was deposited ('volume' | 'mass') and how that is known, from
 // its run log ('<prefix>.runlog').

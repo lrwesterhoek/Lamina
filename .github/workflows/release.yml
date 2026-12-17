@@ -1,0 +1,162 @@
+# Installers for a release: on a pushed version tag (v2.1.0, ...) GitHub builds the Linux AppImage and the macOS
+# installers (Apple Silicon and Intel), checks that each starts, and puts them on a DRAFT release of that tag with
+# docs/install.md as its text: review it on GitHub and press Publish. Run by hand (Actions > release > Run workflow)
+# it builds the same files as the run's artifacts only, without a release. The scripts are in scripts/package/.
+
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write     # the release job makes the draft release and uploads the files
+
+env:
+  VERSION: ${{ startsWith(github.ref, 'refs/tags/') && github.ref_name || format('dev-{0}', github.sha) }}
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install dependencies
+        run: |
+          sudo grep -rl packages.microsoft.com /etc/apt/sources.list.d/ 2>/dev/null | xargs -r sudo rm -f
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential libgsl-dev libcgal-dev libtbb-dev \
+            libboost-dev libboost-thread-dev libboost-filesystem-dev libboost-program-options-dev \
+            libmpfr-dev libhdf5-dev libgmp-dev libfftw3-dev libdeflate-dev \
+            libvulkan-dev libgl-dev \
+            libxkbcommon0 libfontconfig1 libdbus-1-3 libegl1 patchelf file python3-pip
+      - name: Qt 6.10 with the GPU's RHI and Shader Tools (conda-forge; Ubuntu's Qt 6.4 has no RHI)
+        run: |
+          curl -fsSL --retry 3 https://github.com/mamba-org/micromamba-releases/releases/latest/download/micromamba-linux-64.tar.bz2 \
+            | tar xj -C "$RUNNER_TEMP" bin/micromamba
+          "$RUNNER_TEMP/bin/micromamba" create -y -r "$RUNNER_TEMP/mamba" -p "$RUNNER_TEMP/qt6" -c conda-forge 'qt6-main=6.10'
+          echo "LAMINA_QT_PREFIX=$RUNNER_TEMP/qt6" >> "$GITHUB_ENV"
+      - name: A Python for the figures
+        run: scripts/package/bundle_python.sh "$RUNNER_TEMP/python"
+      - name: Build the AppImage
+        run: scripts/package/linux_appimage.sh --version "$VERSION" --python "$RUNNER_TEMP/python" --out dist
+      - name: Does it start (the window offscreen, the programs, the Python)
+        run: |
+          f=$(ls dist/*.AppImage)
+          chmod +x "$f"
+          export APPIMAGE_EXTRACT_AND_RUN=1 QT_QPA_PLATFORM=offscreen
+          "$f" --help
+          cd "$RUNNER_TEMP" && "$GITHUB_WORKSPACE/$f" --appimage-extract >/dev/null
+          T=squashfs-root/usr/share/lamina
+          "$T/lamina" --help >/dev/null && "$T/DTFE" --help >/dev/null && "$T/PS-DTFE" --help >/dev/null
+          "$T/python-runtime/bin/python3" -c "import numpy, scipy, h5py, matplotlib"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux
+          path: dist/*.AppImage
+          if-no-files-found: error
+
+  macos:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]     # Apple Silicon (with the Metal GPU code), Intel
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    # The oldest macOS the installers support. Homebrew's libraries (Qt, Boost, CGAL, HDF5, ...) are built for the
+    # macOS of the machine that installs them, and macos-15 is GitHub's oldest Mac runner (macos-14 was retired in
+    # Nov 2026), so 15.0 is as low as these builds can go without building every library from source.
+    env:
+      MACOSX_DEPLOYMENT_TARGET: '15.0'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Install dependencies (Homebrew)
+        run: brew install gsl boost cgal tbb mpfr hdf5 gmp fftw libdeflate llvm libomp qt wget
+      - name: A Python for the figures
+        run: scripts/package/bundle_python.sh "$RUNNER_TEMP/python"
+      - name: Build the installer
+        run: scripts/package/macos_pkg.sh --version "$VERSION" --python "$RUNNER_TEMP/python" --out dist
+      - name: The installer must not ask for a newer macOS than the target
+        run: |
+          pkgutil --expand-full dist/*.pkg "$RUNNER_TEMP/minos-check"
+          plist=$(find "$RUNNER_TEMP/minos-check" -path '*Lamina.app/Contents/Info.plist' | head -1)
+          need=$(plutil -extract LSMinimumSystemVersion raw "$plist")
+          echo "the app needs macOS $need (target $MACOSX_DEPLOYMENT_TARGET)"
+          [ "$(printf '%s\n%s\n' "$need" "$MACOSX_DEPLOYMENT_TARGET" | sort -V | tail -1)" = "$MACOSX_DEPLOYMENT_TARGET" ] \
+            || { echo "::error::the app needs macOS $need, newer than $MACOSX_DEPLOYMENT_TARGET"; exit 1; }
+          rm -rf "$RUNNER_TEMP/minos-check"
+      - name: Does it install and start (unpacked into a scratch folder, Homebrew's libraries hidden)
+        run: |
+          pkg=$(ls dist/*.pkg)
+          pkgutil --check-signature "$pkg" || true          # ad-hoc: says 'no signature', which is expected
+          pkgutil --expand-full "$pkg" "$RUNNER_TEMP/expanded"
+          app=$(find "$RUNNER_TEMP/expanded" -maxdepth 3 -name Lamina.app | head -1)
+          CELLAR=$(brew --cellar)     # every Homebrew library lives here (lib/ and opt/ only link into it)
+          sudo mv "$CELLAR" "$CELLAR.hidden"
+          trap 'sudo mv "$CELLAR.hidden" "$CELLAR"' EXIT
+          QT_QPA_PLATFORM=offscreen "$app/Contents/MacOS/lamina-app" --help
+          T="$app/Contents/Resources/lamina"
+          "$T/lamina" --help >/dev/null && "$T/DTFE" --help >/dev/null && "$T/PS-DTFE" --help >/dev/null
+          "$T/bin/wget" --version | head -1
+          "$T/python-runtime/bin/python3" -c "import numpy, scipy, h5py, matplotlib"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-${{ matrix.runner }}
+          path: dist/*.pkg
+          if-no-files-found: error
+
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - run: git config --global core.autocrlf false
+        shell: pwsh
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0      # git describe: the version in the file name
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: make git zip wget ca-certificates coreutils sed grep gawk findutils gzip
+          pacboy: >-
+            gcc:p pkgconf:p cgal:p boost:p hdf5:p fftw:p gsl:p gmp:p mpfr:p libdeflate:p tbb:p
+            qt6-base:p qt6-shadertools:p vulkan-headers:p uv:p python:p
+      - name: A Python for the figures
+        run: scripts/package/bundle_python.sh "$RUNNER_TEMP/pyrt" 3.12
+      # builds for x86-64-v3, packs, checks every program starts from the folder and runs the demo from it
+      - name: Build the zip
+        run: scripts/package/windows_zip.sh --python "$RUNNER_TEMP/pyrt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: dist/*.zip
+          if-no-files-found: error
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/')
+    needs: [linux, macos, windows]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Draft release with the installers
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          ls -la dist
+          (cd dist && sha256sum * > SHA256SUMS.txt)
+          gh release create "$GITHUB_REF_NAME" dist/* --draft --verify-tag \
+            --title "Lamina $GITHUB_REF_NAME" --notes-file docs/install.md

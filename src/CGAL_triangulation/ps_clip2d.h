@@ -15,16 +15,21 @@ struct Polygon
     int n = 0;
 };
 
-// keep the part with sign * (coordinate[axis] - bound) >= 0
-inline void clipHalfPlane(Polygon const &in, int const axis, double const bound, double const sign, Polygon &out)
+// keep the part with sign * (coordinate[axis] - bound) >= 0 (each vertex's value formed once; the next vertex by a
+// comparison, not a remainder)
+template <int AXIS>
+inline void clipHalfPlaneAxis(Polygon const &in, double const bound, double const sign, Polygon &out)
 {
     out.n = 0;
-    if ( in.n == 0 ) return;
-    auto value = [&](int i) { return sign * ( (axis == 0 ? in.x[i] : in.y[i]) - bound ); };
-    for (int i = 0; i < in.n; ++i)
+    int const n = in.n;
+    if ( n == 0 ) return;
+    double const *const c = AXIS == 0 ? in.x : in.y;
+    double v[16];
+    for (int i = 0; i < n; ++i) v[i] = sign * ( c[i] - bound );
+    for (int i = 0; i < n; ++i)
     {
-        int const j = (i + 1) % in.n;
-        double const vi = value(i), vj = value(j);
+        int const j = i + 1 < n ? i + 1 : 0;
+        double const vi = v[i], vj = v[j];
         bool const inI = vi >= 0., inJ = vj >= 0.;
         if ( inI ) { out.x[out.n] = in.x[i]; out.y[out.n] = in.y[i]; ++out.n; }
         if ( inI != inJ )
@@ -32,10 +37,15 @@ inline void clipHalfPlane(Polygon const &in, int const axis, double const bound,
             double const t = vi / (vi - vj);
             out.x[out.n] = in.x[i] + t * (in.x[j] - in.x[i]);
             out.y[out.n] = in.y[i] + t * (in.y[j] - in.y[i]);
-            if ( axis == 0 ) out.x[out.n] = bound; else out.y[out.n] = bound;   // exactly on the edge
+            if ( AXIS == 0 ) out.x[out.n] = bound; else out.y[out.n] = bound;   // exactly on the edge
             ++out.n;
         }
     }
+}
+inline void clipHalfPlane(Polygon const &in, int const axis, double const bound, double const sign, Polygon &out)
+{
+    if ( axis == 0 ) clipHalfPlaneAxis<0>( in, bound, sign, out );
+    else clipHalfPlaneAxis<1>( in, bound, sign, out );
 }
 
 /* tri: counter-clockwise triangle, lo/hi: the cell; mom: moments of the intersection. False when empty. */
@@ -54,7 +64,7 @@ inline bool clipTriangleToCell(double const tri[3][2], double const lo[2], doubl
     // Green's theorem over the boundary, edge (i, j): c = x_i y_j - x_j y_i
     for (int i = 0; i < a.n; ++i)
     {
-        int const j = (i + 1) % a.n;
+        int const j = i + 1 < a.n ? i + 1 : 0;
         double const xi = a.x[i], yi = a.y[i], xj = a.x[j], yj = a.y[j];
         double const c = xi * yj - xj * yi;
         mom[0] += c;

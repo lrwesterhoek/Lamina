@@ -1,9 +1,7 @@
 // This machine now: memory, the DTFE binaries alive and the runs they are (see machine.h).
 #include "machine.h"
 
-#include <dirent.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "../posix_compat.h"
 
 #include <algorithm>
 #include <chrono>

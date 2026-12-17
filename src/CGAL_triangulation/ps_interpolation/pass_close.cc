@@ -18,15 +18,19 @@ static inline void psFixedToReal(PSPassCtx const &passCtx, PSGridsCtx const &gri
     {
         if ( fx.faceCompact )   // (each face once: its upper cell's lower face)
         {
-            psFxToReal( fx.faceS, quantities->face_velocity_lo, totalGrid );
-            psFxToReal( fx.faceN, quantities->face_coverage_lo, totalGrid );
+            if ( !fx.faceS.w.empty() ) psFxToReal( fx.faceS, quantities->face_velocity_lo, totalGrid );
+            if ( !fx.faceN.w.empty() ) psFxToReal( fx.faceN, quantities->face_coverage_lo, totalGrid );
             if ( !fx.faceP.w.empty() ) psFxToReal( fx.faceP, quantities->face_momentum_lo, totalGrid );
+            if ( !fx.faceR.w.empty() ) psFxToReal( fx.faceR, quantities->face_density_lo, totalGrid );
+            if ( !fx.faceM.w.empty() ) psFxToReal( fx.faceM, quantities->face_momentum3_lo, totalGrid );
         }
         else
         {
-            psFxToReal( fx.faceS, quantities->face_velocity, totalGrid );
-            psFxToReal( fx.faceN, quantities->face_coverage, totalGrid );
+            if ( !fx.faceS.w.empty() ) psFxToReal( fx.faceS, quantities->face_velocity, totalGrid );
+            if ( !fx.faceN.w.empty() ) psFxToReal( fx.faceN, quantities->face_coverage, totalGrid );
             if ( !fx.faceP.w.empty() ) psFxToReal( fx.faceP, quantities->face_momentum, totalGrid );
+            if ( !fx.faceR.w.empty() ) psFxToReal( fx.faceR, quantities->face_density, totalGrid );
+            if ( !fx.faceM.w.empty() ) psFxToReal( fx.faceM, quantities->face_momentum3, totalGrid );
         }
     }
     if ( massFxOn )
@@ -79,17 +83,29 @@ static inline void psNormalizeMoments(PSPassCtx const &passCtx, PSGridsCtx const
     std::vector< Pvector<Real,noVelComp> > &dispVel = gridsCtx.dispVel;
     bool const haveVel = gridsCtx.haveVel, needWeight = gridsCtx.needWeight, deferNorm = gridsCtx.deferNorm;
     bool const dispNeedsOwnWeight = gridsCtx.dispNeedsOwnWeight;
+    // 'momentum_a', 'densityGradient_a' (and the density-weighted fields) of a pass normalized here: from the sums (the partition path: normalizePhaseSpace),
+    // before the face gradient frees the face sums; the density's factor 1 / (rho_bar V_cell) in double
+    if ( !deferNorm )
+    {
+        double cellVolumeD = 1.;
+        for (int d = 0; d < NO_DIM; ++d)
+            cellVolumeD *= ( double(passCtx.boxCoordinates[2*d+1]) - double(passCtx.boxCoordinates[2*d]) )
+                           / double(passCtx.nGrid[d]);
+        double const rhoBarD = passCtx.userOptions.rhoBar();
+        quantities->psExactExtras( field, totalGrid, rhoBarD > 0. ? 1. / ( rhoBarD * cellVolumeD ) : 1. / cellVolumeD,
+                                   dispVel, dispWeight );
+    }
+    // the mass-weighted sums (the dispersion's mean and normalizer, 'momentum_a''s sums) must survive the partition
+    // merge: handed on whatever else the pass deposits ('momentum_a' asks for no volume weight, needWeight)
+    if ( deferNorm && dispNeedsOwnWeight )
+    {
+        quantities->disp_weight.swap( dispWeight );
+        quantities->disp_velocity.swap( dispVel );
+    }
     if ( needWeight )
     {
         if ( deferNorm )
-        {
             quantities->mass_weight.swap( massWeight );   // sum(V_s); normalized later by caller
-            if ( dispNeedsOwnWeight )
-            {   // the dispersion's mass-weighted mean/normalizer must survive the partition merge
-                quantities->disp_weight.swap( dispWeight );
-                quantities->disp_velocity.swap( dispVel );
-            }
-        }
         else
         {
             // --face-gradient: the mean flow's gradient from the face sums (Quantities::psFaceGradientCell), the
@@ -120,7 +136,7 @@ static inline void psNormalizeMoments(PSPassCtx const &passCtx, PSGridsCtx const
         // serial path: close out the MASS-weighted dispersion against its own mean/normalizer (the loop above
         // normalized 'velocity' by the VOLUME weight, so it is not the right mean here). Mirrors
         // normalizePhaseSpace's second pass.
-        if ( !deferNorm && dispNeedsOwnWeight )
+        if ( !deferNorm && dispNeedsOwnWeight && field.velocity_dispersion )   // (the own weight may be momentum_a's alone)
             for (size_t i = 0; i < totalGrid; ++i)
             {
                 Real const wm = dispWeight[i];
@@ -172,7 +188,7 @@ static inline void psMassAuditLine(PSPassCtx const &passCtx, bool const massAudi
           << ", gained/shares-1 " << rel(audit.cpuGain, audit.cpuShares) << ")"
           << " (g) grid " << auditGridPre << " post " << gridPost << " (grid/tets-1 " << rel(auditGridPre, audit.tets)
           << ", post/grid-1 " << rel(gridPost, auditGridPre) << ", grid/owned-1 " << rel(auditGridPre, audit.owned) << ")\n";
-        std::fprintf( stderr, "%s", s.str().c_str() );
+        PSMassAudit::emit( s.str() );
         std::lock_guard<std::mutex> lock( PSMassAudit::mutex );
         PSMassAudit::Totals &T = PSMassAudit::totals[&field == &userOptions.aField ? 1 : 0];
         T.owned += audit.owned; T.tets += audit.tets; T.deg0 += audit.deg0; T.dropped += audit.dropped;

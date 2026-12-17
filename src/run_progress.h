@@ -15,8 +15,7 @@
 #include <ctime>
 #include <mutex>
 #include <string>
-#include <unistd.h>
-#include <sys/resource.h>
+#include "posix_compat.h"
 #ifdef __APPLE__
 #include <mach/mach.h>
 #endif
@@ -67,6 +66,8 @@ inline double runProgressRss()
     if ( task_info( mach_task_self(), MACH_TASK_BASIC_INFO, (task_info_t)&info, &count ) == KERN_SUCCESS )
         return double( info.resident_size );
     return -1.;
+#elif defined(_WIN32)
+    return resident_bytes_self();   // the working set (posix_compat.h; there is no /proc/self/statm)
 #else
     double pages = -1.;
     if ( FILE *f = std::fopen( "/proc/self/statm", "r" ) )
@@ -206,7 +207,7 @@ inline void runProgressWriteLocked(RunProgress &p)
                   long( std::time( nullptr ) ) );
     bool const ok = std::fflush( f ) == 0;
     std::fclose( f );
-    if ( not ok or std::rename( tmp.c_str(), p.path.c_str() ) != 0 )
+    if ( not ok or lamina_rename( tmp.c_str(), p.path.c_str() ) != 0 )
         std::remove( tmp.c_str() );
 }
 
@@ -259,7 +260,7 @@ inline void runProgressFinish()
 {
     RunProgress &p = runProgressState();
     std::lock_guard<std::mutex> lock( p.m );
-    if ( p.on ) std::remove( p.path.c_str() );
+    if ( p.on ) lamina_remove( p.path.c_str() );   // (Windows: a reader may hold it a moment)
     p.on = false;
 }
 

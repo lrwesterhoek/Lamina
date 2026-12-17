@@ -6,8 +6,13 @@
 #define PS_MASS_AUDIT_HEADER
 
 #include <cstddef>
+#include <cstdio>
 #include <cstdlib>
 #include <mutex>
+#include <string>
+#ifdef _WIN32
+#include <io.h>
+#endif
 
 #include "../env_knobs.h"
 
@@ -32,6 +37,21 @@ namespace PSMassAudit
     };
     inline std::mutex mutex;
     inline Totals totals[2];
+
+    // one audit line to stderr in one piece. Windows: stderr is unbuffered there (main.cpp) and its fprintf writes a
+    // long line in pieces of the C runtime's small temporary buffer, so stdout's own writes (the same log file) could
+    // land inside it; the whole line goes in one _write, under the stream's lock
+    inline void emit(std::string const &line)
+    {
+#ifdef _WIN32
+        _lock_file( stderr );
+        std::fflush( stderr );
+        (void)_write( _fileno( stderr ), line.data(), unsigned( line.size() ) );
+        _unlock_file( stderr );
+#else
+        std::fputs( line.c_str(), stderr );
+#endif
+    }
 }
 
 #endif

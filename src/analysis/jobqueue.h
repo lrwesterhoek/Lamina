@@ -42,6 +42,19 @@ struct ColumnsJob {
     std::string summary() const;
 };
 
+// The Runs tab's 'Write mean-field grids': lamina meanfield on one PS-DTFE output written before the pipeline wrote
+// them itself (MEAN_FIELD_GRIDS), so Explore and the analysis read them instead of computing them
+struct MeanFieldJob {
+    std::string root, title;           // the output '<dir>/<prefix>'; the run's name for the queue
+    std::string extra;                 // the optional fields too (lamina meanfield --extra; '' none)
+    bool defaults = true;              // the default four (false: --no-defaults, only the extras)
+    static MeanFieldJob from_dict(const json::object& d);
+    json::object to_dict() const;
+    std::vector<jobs::Step> steps() const;
+    jobs::Problems problems() const;
+    std::string summary() const;
+};
+
 // One job of any kind built from its settings.
 class Built {
 public:
@@ -57,6 +70,7 @@ public:
     const jobs::PlotSpec* plots() const { return plots_ ? &*plots_ : nullptr; }
     const VoidsJob* voids() const { return voids_ ? &*voids_ : nullptr; }
     const ColumnsJob* columns() const { return columns_ ? &*columns_ : nullptr; }
+    const MeanFieldJob* meanfield() const { return meanfield_ ? &*meanfield_ : nullptr; }
 
 private:
     std::string kind_;
@@ -65,6 +79,7 @@ private:
     std::optional<jobs::PlotSpec> plots_;
     std::optional<VoidsJob> voids_;
     std::optional<ColumnsJob> columns_;
+    std::optional<MeanFieldJob> meanfield_;
 };
 
 struct QueuedJob {

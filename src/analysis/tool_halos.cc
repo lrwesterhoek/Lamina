@@ -4,8 +4,7 @@
 // ratios, triaxiality and the major axis against the latest snapshot's), the spin direction against the latest, the
 // mergers onto the branch (a secondary progenitor's largest past mass against the branch's mass at that snapshot,
 // Rodriguez-Gomez et al. 2015) and the field environment at the halo from each snapshot's DTFE / PS-DTFE grids
-// (rho / rho_bar trilinear, the T-web and V-web class at the nearest grid point; the mean flow's V-web for PS grids
-// unless --ps-gradient stored).
+// (rho / rho_bar trilinear).
 //
 // The arithmetic is the Python's (dtfelib.trees, groupcat, environment): float32 tree columns stay float32 as numpy kept
 // them, the mass tensor is summed particle by particle, the density divided by its own float32 mean. The eigenvectors
@@ -26,17 +25,13 @@
 #include <tuple>
 #include <vector>
 
-#include <fcntl.h>
+#include "../posix_compat.h"
 #include <omp.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include "cli.h"
 #include "fieldset.h"
 #include "groupcat.h"
 #include "h5util.h"
-#include "meanfield.h"
 #include "numpy_ops.h"
 #include "shells.h"
 #include "spectral.h"
@@ -105,7 +100,7 @@ struct Track {
     // mergers onto the branch, late to early
     std::vector<int64_t> m_snap, m_sec_subfind;
     std::vector<double> m_redshift, m_ratio, m_sec_mass, m_main_mass;
-    std::vector<double> env_density, env_tweb, env_vweb;
+    std::vector<double> env_density;
 };
 
 // The main progenitor branch from 'start' within the rows R (TreeSet._main_branch_rows); false when it leaves them.
@@ -238,24 +233,17 @@ GridView<F> view(int64_t n, F f) {
     return GridView<F>{3, n, f};
 }
 
-// environment.sample_grid(mode='ngp') at one fractional position: the flat index of the nearest cell.
-int64_t ngp_index(const double* f, int64_t n) {
-    int64_t idx[3];
-    for (int a = 0; a < 3; a++) idx[a] = py_mod(int64_t(std::floor(np_mod(f[a], 1.0) * double(n))), n);
-    return (idx[0] * n + idx[1]) * n + idx[2];
-}
-
 struct EnvOptions {
     std::string method = "auto", prefix;
-    bool averaged = true, mean_field = true;
+    bool averaged = true;
 };
 
-// environment.sample_fields_at(sim, snap, pos, ('density', 'tweb', 'vweb')) for the positions 'frac' (box fractions): false
+// environment.sample_fields_at(sim, snap, pos, ('density',)) for the positions 'frac' (box fractions): false
 // when the snapshot has no grid set, box or grid size (the Python's FileNotFoundError / ValueError: the snapshot is
 // skipped); a field it lacks stays NaN.
 bool sample_environment(const std::string& snapdir, const fs::path& sim_root, int64_t snap,
                         const std::vector<std::array<double, 3>>& pos, const EnvOptions& eo,
-                        std::array<std::vector<double>, 3>& out) {
+                        std::vector<double>& out) {
     std::unique_ptr<FieldSet> fs_;
     std::vector<std::array<double, 3>> frac(pos.size());
     int64_t n = 0;
@@ -270,8 +258,7 @@ bool sample_environment(const std::string& snapdir, const fs::path& sim_root, in
     }
     const FieldSet& fs = *fs_;
     const size_t m = pos.size();
-    std::array<std::vector<double>, 3> got;
-    for (auto& v : got) v.assign(m, std::nan(""));
+    std::vector<double> got(m, std::nan(""));
     try {
         if (fs.has("density")) {               // rho / rho_bar through the grid's own mean (mass conservation)
             const MappedGrid g(fs.field_path("density"), n, fs.dtype_bytes("density"));
@@ -281,41 +268,17 @@ bool sample_environment(const std::string& snapdir, const fs::path& sim_root, in
                 const float m32 = float(double(pairwise_sum<float, float>(p, cells)) / double(cells));
                 const bool div = double(m32) > 0;
                 const auto gv = view(n, [&](int64_t i) { return div ? double(p[i] / m32) : double(p[i]); });
-                for (size_t k = 0; k < m; k++) got[0][k] = sample_periodic(gv, frac[k].data());
+                for (size_t k = 0; k < m; k++) got[k] = sample_periodic(gv, frac[k].data());
             } else {
                 const double* p = g.f64();
                 const double mean = pairwise_sum<double, double>(p, cells) / double(cells);
                 const bool div = mean > 0;
                 const auto gv = view(n, [&](int64_t i) { return div ? p[i] / mean : p[i]; });
-                for (size_t k = 0; k < m; k++) got[0][k] = sample_periodic(gv, frac[k].data());
+                for (size_t k = 0; k < m; k++) got[k] = sample_periodic(gv, frac[k].data());
             }
-        }
-        if (fs.has("tweb")) {
-            const MappedGrid g(fs.field_path("tweb"), n, fs.dtype_bytes("tweb"));
-            for (size_t k = 0; k < m; k++) got[1][k] = g.at(ngp_index(frac[k].data(), n));
         }
     } catch (const std::exception&) {   // a grid that is no n^3 grid (the Python's ValueError)
         return false;
-    }
-    // the V-web: the mean flow's for PS grids without the face gradient (derived from the velocity grid, as
-    // FieldSet.load('vweb', mean_field=True)), else the stored one
-    const bool derive = eo.mean_field && fs.method == "ps" && !fs.face_gradient();
-    if (derive ? fs.has("velocity") : fs.has("vweb")) {
-        if (derive) {
-            const double a = 1.0 / (1.0 + fs.meta.redshift);
-            const double lambda_th = run_lambda_th((fs::path(fs.snapdir) / (fs.prefix + "runlog")).string());
-            fftw_threads(omp_get_max_threads());
-            const std::vector<float> web = mean_field_vweb(fs.field_path("velocity"), n, fs.meta.box_mpc,
-                                                           fs.dtype_bytes("velocity"), a, fs.meta.hubble_h, lambda_th);
-            for (size_t k = 0; k < m; k++) got[2][k] = double(web[size_t(ngp_index(frac[k].data(), n))]);
-        } else {
-            try {
-                const MappedGrid g(fs.field_path("vweb"), n, fs.dtype_bytes("vweb"));
-                for (size_t k = 0; k < m; k++) got[2][k] = g.at(ngp_index(frac[k].data(), n));
-            } catch (const std::exception&) {
-                return false;
-            }
-        }
     }
     out = std::move(got);
     return true;
@@ -332,10 +295,10 @@ std::pair<double, double> run_header(const fs::path& root, int64_t snap, const s
     std::vector<std::pair<std::string, std::string>> raw, comb;
     std::error_code ec;
     for (const auto& d : fs::directory_iterator(root, ec)) {
-        const std::string dn = d.path().filename().string();
+        const std::string dn = d.path().filename().generic_string();
         if (dn.rfind("snapdir_", 0) != 0 || !d.is_directory(ec)) continue;
         for (const auto& e : fs::directory_iterator(d.path(), ec)) {
-            const std::string n = e.path().filename().string();
+            const std::string n = e.path().filename().generic_string();
             if (n.size() < 5 || n.compare(n.size() - 5, 5, ".hdf5") != 0) continue;
             if (n.rfind("snap_", 0) == 0) raw.emplace_back(dn, n);
             else if (n.rfind("combined_", 0) == 0) comb.emplace_back(dn, n);
@@ -348,7 +311,7 @@ std::pair<double, double> run_header(const fs::path& root, int64_t snap, const s
         throw std::runtime_error("no header source (groupcat or snapshot) found for " + sim +
                                  "; download groupcats first: ./scripts/download_snapshots.sh -c -s " + sim);
     const fs::path p = root / pick[0].first / pick[0].second;
-    const h5::Id f = h5::open_file(p.string());
+    const h5::Id f = h5::open_file(p.generic_string());
     const h5::Id h = h5::open_group(f, "Header");
     const double hubble = h5::attr_doubles(h, "HubbleParam").at(0);
     double box = h5::attr_doubles(h, "BoxSize").at(0);
@@ -359,7 +322,7 @@ std::pair<double, double> run_header(const fs::path& root, int64_t snap, const s
 }  // namespace
 
 int run_halos(int argc, char** argv) {
-    std::string sim, data_root, out, method = "auto", prefix, gradient = "mean-field";
+    std::string sim, data_root, out, method = "auto", prefix;
     int64_t start_snap = 99, n_halos = 5, max_particles = 2'000'000;
     std::vector<int64_t> subhalos;
     double min_ratio = 0.1;
@@ -383,7 +346,6 @@ int run_halos(int argc, char** argv) {
         ("estimator", po::value(&method), "the grid set's estimator: auto (default), ps or dtfe")
         ("prefix", po::value(&prefix), "another grid set (its file prefix, e.g. ps_caustic)")
         ("raw", po::bool_switch(&raw), "the unaveraged grids")
-        ("ps-gradient", po::value(&gradient), "PS grids' V-web: mean-field (default: the mean flow's) or stored")
         ("out,o", po::value(&out), "the table to write (HDF5)")
         ("threads", po::value(&threads), "threads (default: all cores)");
     po::variables_map vm;
@@ -394,7 +356,6 @@ int run_halos(int argc, char** argv) {
     }
     if (out.empty()) return say("lamina halos: give -o <table.h5> ('lamina halos --help')"), 2;
     if (method != "auto" && method != "ps" && method != "dtfe") return say("lamina halos: --estimator is auto, ps or dtfe"), 2;
-    if (gradient != "mean-field" && gradient != "stored") return say("lamina halos: --ps-gradient is mean-field or stored"), 2;
     if (n_halos < 0 || max_particles < 1) return say("lamina halos: --n-halos and --max-particles must be positive"), 2;
     if (threads > 0) omp_set_num_threads(threads);
     if (!data_root.empty()) ::setenv("LAMINA_DATA_ROOT", data_root.c_str(), 1);
@@ -408,7 +369,7 @@ int run_halos(int argc, char** argv) {
     try {
         sim = require_sim(sim);
         root = sim_dir(sim);
-        tree_dir = SubLinkTrees::find_dir(root.string());
+        tree_dir = SubLinkTrees::find_dir(root.generic_string());
         ts = std::make_unique<SubLinkTrees>(tree_dir);
         say(sim + ": " + std::to_string(ts->paths().size()) + " SubLink chunks in " + tree_dir);
         ztab = redshift_table(root);
@@ -607,10 +568,9 @@ int run_halos(int argc, char** argv) {
         eo.method = method;
         eo.prefix = prefix;
         eo.averaged = !raw;
-        eo.mean_field = gradient != "stored";
         std::map<int64_t, std::vector<std::pair<size_t, size_t>>, std::greater<int64_t>> at_snap;
         for (Track& t : tracks) {
-            for (auto* v : {&t.env_density, &t.env_tweb, &t.env_vweb}) v->assign(t.snap.size(), std::nan(""));
+            t.env_density.assign(t.snap.size(), std::nan(""));
         }
         for (size_t w = 0; w < tracks.size(); w++)
             for (size_t i = 0; i < tracks[w].snap.size(); i++) at_snap[tracks[w].snap[i]].push_back({w, i});
@@ -618,7 +578,7 @@ int run_halos(int argc, char** argv) {
             for (const auto& [s, list] : at_snap) {
                 std::vector<std::array<double, 3>> pos;
                 for (const auto& [w, i] : list) pos.push_back(tracks[w].pos[i]);
-                std::array<std::vector<double>, 3> got;
+                std::vector<double> got;
                 const std::string snapdir = snapdir_path(sim, int(s));
                 if (!sample_environment(snapdir, root, s, pos, eo, got)) {
                     skipped.push_back(s);
@@ -628,9 +588,7 @@ int run_halos(int argc, char** argv) {
                 for (size_t q = 0; q < list.size(); q++) {
                     Track& t = tracks[list[q].first];
                     const size_t i = list[q].second;
-                    t.env_density[i] = got[0][q];
-                    t.env_tweb[i] = got[1][q];
-                    t.env_vweb[i] = got[2][q];
+                    t.env_density[i] = got[q];
                 }
             }
         } catch (const std::exception& e) {
@@ -661,7 +619,6 @@ int run_halos(int argc, char** argv) {
         tw.attr("method", method);
         tw.attr("prefix", prefix);
         tw.attr("raw", raw);
-        tw.attr("ps_gradient", gradient);
         tw.attr("n_halos", int64_t(tracks.size()));
         tw.i64("asked", subhalos);
         tw.i64("not_tracked", not_found);
@@ -701,8 +658,6 @@ int run_halos(int argc, char** argv) {
             tw.i64(pre + "merger_sec_subfind", t.m_sec_subfind);
             if (!no_env) {
                 tw.f64(pre + "env_density", t.env_density);
-                tw.f64(pre + "env_tweb", t.env_tweb);
-                tw.f64(pre + "env_vweb", t.env_vweb);
             }
         }
         tw.close();

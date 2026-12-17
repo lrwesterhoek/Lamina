@@ -14,6 +14,18 @@ PROJECT_DIR = os.path.dirname(SCRIPT_DIR)
 # outputs are float64; the text outputs most tests read are precision-free
 PRECISION = os.environ.get("LAMINA_TEST_PRECISION", "single")
 DTFE_BIN = os.path.join(PROJECT_DIR, "DTFE-double" if PRECISION == "double" else "DTFE")
+if sys.platform == "win32":
+    # Windows starts no '#!' script: a stand-in ./DTFE (tests/run_tests_check.sh) runs through bash
+    _subprocess_run = subprocess.run
+
+    def _run_through_bash(cmd, *args, **kwargs):
+        if isinstance(cmd, (list, tuple)) and cmd and os.path.isfile(cmd[0]):
+            with open(cmd[0], "rb") as f:
+                if f.read(2) == b"#!":
+                    cmd = [shutil.which("bash") or "bash", str(cmd[0]).replace("\\", "/"), *cmd[1:]]
+        return _subprocess_run(cmd, *args, **kwargs)
+
+    subprocess.run = _run_through_bash
 # The run mode and the device, as tests/lib.sh pins them for the shell suites: these tests were written for the
 # program's earlier defaults (performance, and the CPU unless '--gpu'). Started by hand, the suite sets them here; a
 # value the caller set (tests/ci_suite.sh exports lib.sh's) is kept.
@@ -994,6 +1006,74 @@ def test_hi_reader_species_guard(tmpdir):
         report(name, False, str(e))
 
 
+def test_unreadable_hdf5_input(tmpdir):
+    """An input HDF5 cannot read ends the run with the program's own error naming the file and exit 1, not an abort
+    (an uncaught H5::FileIException, exit 134): a file that is not HDF5, one cut short (an interrupted download), one
+    with a damaged header, and one whose positions are not finite (a NaN coordinate would leave the triangulation
+    spinning). Both binaries of the pair."""
+    name = "unreadable_hdf5_input"
+    try:
+        import h5py
+        import numpy as np
+    except ImportError:
+        skip(name, "h5py/numpy not importable", required=False)
+        return
+    n, box = 8, 10.0
+    q = (np.indices((n, n, n)).reshape(3, -1).T + 0.5) * (box / n)
+
+    def snapshot(path, coords):
+        npart = np.array([0, len(coords), 0, 0, 0, 0], dtype=np.int32)
+        with h5py.File(path, "w") as f:
+            h = f.create_group("Header")
+            h.attrs.create("NumPart_ThisFile", npart)
+            h.attrs.create("NumPart_Total", npart.astype(np.uint32))
+            h.attrs.create("MassTable", np.array([0, 1.0, 0, 0, 0, 0]))
+            h.attrs.create("NumFilesPerSnapshot", np.int32(1))
+            h.attrs.create("BoxSize", np.float64(box))
+            for k, v in (("Time", 1.0), ("Redshift", 0.0), ("Omega0", 0.3), ("OmegaLambda", 0.7), ("HubbleParam", 0.7)):
+                h.attrs.create(k, np.float64(v))
+            g = f.create_group("PartType1")
+            g.create_dataset("Coordinates", data=coords.astype(np.float32))
+            g.create_dataset("Velocities", data=np.zeros_like(coords, np.float32))
+            g.create_dataset("InitialCoordinates", data=q.astype(np.float32))
+            g.create_dataset("ParticleIDs", data=np.arange(len(coords), dtype=np.uint64))
+
+    good = os.path.join(tmpdir, "good.hdf5")
+    snapshot(good, q)
+    data = open(good, "rb").read()
+    cases = {}
+    cases["junk"] = (b"this is not a snapshot\n" * 64, "is not an HDF5 file")
+    cases["cut"] = (data[: len(data) // 2], "cut short or damaged")
+    damaged = bytearray(data)
+    damaged[800:2300] = b"\xff" * 1500
+    cases["damaged"] = (bytes(damaged), "")
+    nanq = q.copy()
+    nanq[5, 1] = np.nan
+    snapshot(os.path.join(tmpdir, "nan.hdf5"), nanq)
+    cases["nan"] = (open(os.path.join(tmpdir, "nan.hdf5"), "rb").read(), "1 position coordinate(s) of 512 particles are not finite")
+    ps_bin = os.path.join(os.path.dirname(DTFE_BIN), "PS-" + os.path.basename(DTFE_BIN))
+    try:
+        for label, (content, want) in cases.items():
+            path = os.path.join(tmpdir, f"{label}.hdf5")
+            with open(path, "wb") as f:
+                f.write(content)
+            for b in [DTFE_BIN] + ([ps_bin] if os.path.isfile(ps_bin) else []):
+                r = subprocess.run([b, path, os.path.join(tmpdir, f"out_{label}"), "-i", "105", "-g", "4", "-f",
+                                    "density_a", "--mpc-unit", "1"], capture_output=True, text=True, timeout=120,
+                                   stdin=subprocess.DEVNULL)
+                out = r.stdout + r.stderr
+                if r.returncode != 1 or "~~~ ERROR ~~~" not in out or "terminate called" in out:
+                    raise AssertionError(f"{label} ({os.path.basename(b)}): exit {r.returncode}, "
+                                         f"{out.strip().splitlines()[-1:]}")
+                if want and want not in out:
+                    raise AssertionError(f"{label} ({os.path.basename(b)}): no '{want}' in {out.strip().splitlines()[-1:]}")
+                if label != "damaged" and path not in out:
+                    raise AssertionError(f"{label} ({os.path.basename(b)}): the error does not name the file")
+        report(name, True)
+    except AssertionError as e:
+        report(name, False, str(e))
+
+
 def main():
     global VERBOSE
 
@@ -1038,6 +1118,7 @@ def main():
         test_mass_assignment_centroid(tmpdir)
         test_fractional_region_noncubic(tmpdir)
         test_hi_reader_species_guard(tmpdir)
+        test_unreadable_hdf5_input(tmpdir)
         test_exact_average_lattice(tmpdir)
         test_exact_average_convergence(tmpdir)
         test_regression(tmpdir, update_ref=args.update_ref)

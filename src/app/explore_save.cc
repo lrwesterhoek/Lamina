@@ -27,7 +27,7 @@
 #include <set>
 #include <stdexcept>
 
-#include <unistd.h>
+#include "../posix_compat.h"
 
 #include "../analysis/explore_data.h"
 #include "../analysis/explore_voids.h"
@@ -52,7 +52,7 @@ std::string lower(std::string s) {
     return s;
 }
 std::string suffix_of(const std::string& path) {               // '.png' -> 'png' (lower case), '' without
-    const std::string name = std::filesystem::path(path).filename().string();
+    const std::string name = std::filesystem::path(path).filename().generic_string();
     const auto k = name.rfind('.');
     return k == std::string::npos || k == 0 ? "" : lower(name.substr(k + 1));
 }
@@ -67,7 +67,8 @@ const char* const kSessionKeys[] = {"title_text", "title_for"};
 bool session_key(const std::string& k) { return k == kSessionKeys[0] || k == kSessionKeys[1]; }
 const std::map<std::string, std::pair<double, double>>& ranges() {
     static const std::map<std::string, std::pair<double, double>> r{
-        {"dpi", {kDpiMin, kDpiMax}}, {"width", {0.0, 100000.0}}, {"pad", {0.0, 2.0}}, {"font_scale", {0.5, 3.0}}};
+        {"dpi", {kDpiMin, kDpiMax}}, {"width", {0.0, 100000.0}}, {"pad", {0.0, 2.0}}, {"font_scale", {0.5, 3.0}},
+        {"flow_width", {0.1, 2.0}}};
     return r;
 }
 const std::map<std::string, std::vector<std::string>>& choices() {
@@ -129,7 +130,8 @@ json::object defaults() {
             {"font_scale", 1.0},  {"serif", false},      {"transparent", false}, {"title", true},
             {"panel_titles", true}, {"frame", true},     {"ticks", true},        {"tick_labels", true},
             {"axis_names", true}, {"units", true},       {"unit", "mpc"},        {"colorbar", true},
-            {"colorbar_label", true}, {"arrows", true},  {"voids", true},        {"critical", true}};
+            {"colorbar_label", true}, {"arrows", true},  {"voids", true},        {"critical", true},
+            {"flow_width", 0.5},  {"title_overlays", false}};
 }
 
 json::object options(const json::value& d) {
@@ -291,7 +293,7 @@ std::array<std::string, 4> output_pieces(const ex::OutputSet& o) {
     std::string when;
     if (o.redshift) when = "z" + num(*o.redshift);
     else if (o.snap) when = fmt("snap%03lld", (long long)*o.snap);
-    const std::string sim = o.sim.empty() ? std::filesystem::path(o.dir).filename().string() : o.sim;
+    const std::string sim = o.sim.empty() ? std::filesystem::path(o.dir).filename().generic_string() : o.sim;
     return {piece(sim), when, piece(o.prefix), "grid" + std::to_string(o.n)};
 }
 
@@ -716,6 +718,18 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     critical_ = new QCheckBox("Critical points (when the map shows them)");
     critical_->setToolTip("The minima, saddles and maxima marked on the map, as on screen");
     ol->addWidget(arrows_);
+    auto* fwrow = new QHBoxLayout;
+    fwrow->addSpacing(20);
+    fwrow->addWidget(new QLabel("Flow line width"));
+    flow_width_ = new QSpinBox;
+    flow_width_->setRange(10, 200);
+    flow_width_->setSingleStep(10);
+    flow_width_->setSuffix(" %");
+    flow_width_->setToolTip("The flow lines, their arrowheads and release dots in a saved figure, as a share of how "
+                            "thick they are on screen: 50 % (the default) keeps the field underneath visible");
+    fwrow->addWidget(flow_width_);
+    fwrow->addStretch(1);
+    ol->addLayout(fwrow);
     ol->addWidget(voids_);
     ol->addWidget(critical_);
     left->addStretch(1);
@@ -737,6 +751,10 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
         if (!tt.empty() && tfor == ctx_.auto_title) title_edit_->setText(qs(tt));
     }
     tl->addWidget(title_edit_);
+    title_overlays_ = new QCheckBox("Name the overlays in the title (contours, flow lines, outlines…)");
+    title_overlays_->setToolTip("Adds what is drawn over the field to the title, e.g. '· streamlines' or '· path "
+                                "lines z = 1.00–0.00 · void outlines'; a typed title gets them too");
+    tl->addWidget(title_overlays_);
     panel_titles_ = new QCheckBox("Panel titles (the figure grid)");
     panel_titles_->setToolTip("Each panel's title, or its small label inside when the axes are merged");
     tl->addWidget(panel_titles_);
@@ -821,12 +839,13 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
                                static_cast<QAbstractButton*>(title_), static_cast<QAbstractButton*>(panel_titles_),
                                static_cast<QAbstractButton*>(frame_), static_cast<QAbstractButton*>(ticks_),
                                static_cast<QAbstractButton*>(tick_labels_), static_cast<QAbstractButton*>(axis_names_),
-                               static_cast<QAbstractButton*>(units_)})
+                               static_cast<QAbstractButton*>(units_), static_cast<QAbstractButton*>(title_overlays_)})
         connect(w, &QAbstractButton::toggled, this, [this](bool) { edited(); });
     for (QComboBox* w : {format_, width_unit_, margins_, unit_})
         connect(w, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int) { edited(); });
     connect(dpi_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { edited(); });
     connect(font_scale_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { edited(); });
+    connect(flow_width_, qOverload<int>(&QSpinBox::valueChanged), this, [this](int) { edited(); });
     connect(width_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double) { edited(); });
     connect(pad_, qOverload<double>(&QDoubleSpinBox::valueChanged), this, [this](double) { edited(); });
     sync();
@@ -843,12 +862,14 @@ void OptionsDialog::fill(const json::object& o) {
     margins_->setCurrentIndex(std::max(0, margins_->findData(qs(std::string(o.at("margins").as_string())))));
     pad_->setValue(o.at("pad").as_double());
     font_scale_->setValue(int(std::lround(100 * o.at("font_scale").as_double())));
+    flow_width_->setValue(int(std::lround(100 * o.at("flow_width").as_double())));
     transparent_->setChecked(o.at("transparent").as_bool());
     serif_->setChecked(o.at("serif").as_bool());
     const std::pair<const char*, QCheckBox*> boxes[] = {
         {"title", title_},     {"panel_titles", panel_titles_}, {"frame", frame_},   {"ticks", ticks_},
         {"tick_labels", tick_labels_}, {"axis_names", axis_names_}, {"units", units_}, {"colorbar", colorbar_},
-        {"colorbar_label", colorbar_label_}, {"arrows", arrows_}, {"voids", voids_}, {"critical", critical_}};
+        {"colorbar_label", colorbar_label_}, {"arrows", arrows_}, {"voids", voids_}, {"critical", critical_},
+        {"title_overlays", title_overlays_}};
     for (const auto& [k, w] : boxes) w->setChecked(o.at(k).as_bool());
     std::string unit(o.at("unit").as_string());
     if (unit == "mpc_h" && !ctx_.hubble) unit = "mpc";
@@ -880,6 +901,8 @@ json::object OptionsDialog::options() const {
                    {"arrows", arrows_->isChecked()},
                    {"voids", voids_->isChecked()},
                    {"critical", critical_->isChecked()},
+                   {"flow_width", flow_width_->value() / 100.0},
+                   {"title_overlays", title_overlays_->isChecked()},
                    {"unit", ss(unit_->currentData().toString())}};
     json::object o = save::options(d);
     if (opened_.at("unit").as_string() == "mpc_h" && !ctx_.hubble && o.at("unit").as_string() == "mpc")
@@ -936,6 +959,8 @@ void OptionsDialog::sync() {
     colorbar_label_->setEnabled(deco && colorbar_->isChecked());
     panel_titles_->setEnabled(grid && !full);
     arrows_->setEnabled(!grid && ctx_.arrows);
+    flow_width_->setEnabled(!grid && ctx_.arrows && arrows_->isChecked());
+    title_overlays_->setEnabled(deco && !grid && title_->isChecked());
     voids_->setEnabled(ctx_.voids);
     critical_->setEnabled(!grid && ctx_.critical);
     std::vector<std::string> notes;
@@ -974,6 +999,7 @@ QWidget* OptionsDialog::widget(const std::string& name) const {
         {"pad", pad_},               {"font_scale", font_scale_},   {"serif", serif_},
         {"transparent", transparent_}, {"colorbar", colorbar_},     {"colorbar_label", colorbar_label_},
         {"arrows", arrows_},         {"voids", voids_},             {"critical", critical_},
+        {"flow_width", flow_width_}, {"title_overlays", title_overlays_},
         {"title", title_},           {"title_edit", title_edit_},   {"panel_titles", panel_titles_},
         {"frame", frame_},           {"ticks", ticks_},             {"tick_labels", tick_labels_},
         {"axis_names", axis_names_}, {"units", units_},             {"unit", unit_},
@@ -1062,7 +1088,7 @@ void Drawer::start(const std::string& folder, const std::string& out,
 }
 
 std::string bundle_folder() {
-    std::string t = (std::filesystem::temp_directory_path() / "lamina-figure-XXXXXX").string();
+    std::string t = (std::filesystem::temp_directory_path() / "lamina-figure-XXXXXX").generic_string();
     std::vector<char> b(t.begin(), t.end());
     b.push_back('\0');
     if (!mkdtemp(b.data())) throw std::runtime_error("cannot make a temporary folder for the figure");

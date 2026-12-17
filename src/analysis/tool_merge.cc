@@ -25,9 +25,7 @@
 #include <string>
 #include <vector>
 
-#include <fcntl.h>
-#include <sys/stat.h>
-#include <unistd.h>
+#include "../posix_compat.h"
 
 #include "cli.h"
 #include "h5util.h"
@@ -109,7 +107,7 @@ struct DiskError : std::runtime_error {
 };
 
 std::string first_line(const std::string& s) { return s.substr(0, s.find('\n')); }
-std::string name_of(const std::string& path) { return fs::path(path).filename().string(); }
+std::string name_of(const std::string& path) { return fs::path(path).filename().generic_string(); }
 std::string join(const std::string& a, const std::string& b) { return py_path(a + "/" + b); }
 std::string snap3(int n) {
     char b[16];
@@ -213,7 +211,12 @@ std::string partial_of(const std::string& output) {
 
 // A file's (or a folder's) bytes on the disk itself: macOS' full flush where there is one, else fsync. '' or the error.
 std::string flush_path(const std::string& path) {
+#ifdef _WIN32
+    if (std::filesystem::is_directory(path)) return "";     // (Windows flushes no folder; the rename is the runtime's)
+    const int fd = open(path.c_str(), O_RDWR | O_BINARY);   // (_commit: FlushFileBuffers needs write access)
+#else
     const int fd = open(path.c_str(), O_RDONLY);
+#endif
     if (fd < 0) return os_error(errno, path);
     int rc = -1;
 #ifdef F_FULLFSYNC
@@ -229,7 +232,7 @@ std::string flush_path(const std::string& path) {
 // the name before as it was) when the disk refuses.
 bool put(const std::string& partial, const std::string& output) {
     std::string err = flush_path(partial);
-    if (err.empty() && std::rename(partial.c_str(), output.c_str()) != 0) err = os_error(errno, partial, output);
+    if (err.empty() && lamina_rename(partial.c_str(), output.c_str()) != 0) err = os_error(errno, partial, output);
     if (!err.empty()) {
         unlink_partial(partial);
         say("\nError: could not put " + name_of(output) + " in place: " + err + "\n  Nothing was changed.");
@@ -245,7 +248,7 @@ void delete_chunks(const std::vector<std::string>& files, bool verified, const s
         return;
     }
     std::set<std::string> folders;   // the combined file's name on the disk before its sources go
-    for (const auto& f : files) folders.insert(fs::path(f).parent_path().string());
+    for (const auto& f : files) folders.insert(fs::path(f).parent_path().generic_string());
     for (const auto& d : folders) flush_path(d.empty() ? "." : d);
     for (const auto& f : files)
         if (unlink(f.c_str()) != 0) throw DiskError(os_error(errno, f));
@@ -258,7 +261,7 @@ std::vector<std::string> sorted_chunks(const std::string& dir, const std::string
     std::vector<std::pair<long long, std::string>> found;
     std::error_code ec;
     std::vector<std::string> names;
-    for (const auto& e : fs::directory_iterator(dir, ec)) names.push_back(e.path().filename().string());
+    for (const auto& e : fs::directory_iterator(dir, ec)) names.push_back(e.path().filename().generic_string());
     std::sort(names.begin(), names.end());
     for (const auto& nm : names) {
         if (!starts_with(nm, prefix) || !ends_with(nm, ".hdf5") || nm.size() < prefix.size() + 5) continue;
@@ -1505,11 +1508,11 @@ std::vector<std::string> glob2(const std::string& base, const std::string& dir_p
     std::vector<std::string> out;
     std::error_code ec;
     for (const auto& d : fs::directory_iterator(base, ec)) {
-        const std::string dn = d.path().filename().string();
+        const std::string dn = d.path().filename().generic_string();
         if (!starts_with(dn, dir_prefix)) continue;
         std::error_code e2;
         for (const auto& f : fs::directory_iterator(d.path(), e2)) {
-            const std::string fn = f.path().filename().string();
+            const std::string fn = f.path().filename().generic_string();
             if (starts_with(fn, file_prefix) && ends_with(fn, file_suffix) &&
                 fn.size() >= file_prefix.size() + file_suffix.size())
                 out.push_back(join(join(base, dn), fn));
@@ -1724,10 +1727,14 @@ bool convert_ics(const std::string& base, bool del) {
 }
 
 void install_signals() {
+#ifndef _WIN32
     std::signal(SIGXFSZ, SIG_IGN);   // a file size limit fails the write (reported), as in Python
+#endif
     std::signal(SIGINT, signal_exit);
     std::signal(SIGTERM, signal_exit);
+#ifndef _WIN32
     std::signal(SIGHUP, signal_exit);
+#endif
 }
 
 std::string py_list(const std::vector<int>& v) {

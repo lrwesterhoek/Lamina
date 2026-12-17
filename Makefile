@@ -3,11 +3,20 @@
 # Override paths and flags on the command line (GSL_PATH_OVERRIDE=, BOOST_PATH_OVERRIDE=, CC_OVERRIDE=,
 # EXTRA_FLAGS=, BUILD_MODE=debug); see docs/building.md for the build options and dependencies.
 
-# Detect operating system
+# Detect operating system. Windows: MSYS2's UCRT64 shell (uname MINGW64_NT-...), or a cross build with
+# TARGET_OS=windows (CC_OVERRIDE=x86_64-w64-mingw32-g++ WIN_PREFIX=<the libraries' prefix>); see docs/windows.md.
 UNAME_S := $(shell uname -s)
+ifneq ($(filter MINGW% MSYS% UCRT% CLANG%,$(UNAME_S)),)
+    TARGET_OS ?= windows
+endif
 
 # Set platform-specific variables
-ifeq ($(UNAME_S),Darwin)  # macOS
+ifeq ($(TARGET_OS),windows)
+    PLATFORM := windows
+    SHARED_EXT := .dll
+    EXE_EXT := .exe
+    OBJ_EXT := .o
+else ifeq ($(UNAME_S),Darwin)  # macOS
     PLATFORM := macos
     SHARED_EXT := .dylib
     EXE_EXT :=
@@ -18,7 +27,7 @@ else ifeq ($(UNAME_S),Linux)
     EXE_EXT :=
     OBJ_EXT := .o
 else
-    $(error Unsupported operating system: $(UNAME_S). Only macOS and Linux are supported.)
+    $(error Unsupported operating system: $(UNAME_S). Only macOS, Linux and Windows (MSYS2 UCRT64) are supported.)
 endif
 
 # Platform-specific library paths and compiler settings
@@ -56,6 +65,18 @@ else ifeq ($(PLATFORM),linux)
     HDF5_EXTRA_INC := $(firstword $(wildcard /usr/include/hdf5/serial))
     HDF5_EXTRA_LIB := $(firstword $(wildcard /usr/lib/*/hdf5/serial))
     CC := $(shell which g++ 2>/dev/null || which clang++ 2>/dev/null || echo "g++")
+else ifeq ($(PLATFORM),windows)
+    # MSYS2 (pacman -S mingw-w64-ucrt-x86_64-{toolchain,cgal,boost,hdf5,fftw,gsl,qt6-base,qt6-shadertools,libdeflate}):
+    # every library under $MINGW_PREFIX (/ucrt64)
+    WIN_PREFIX ?= $(or $(MINGW_PREFIX),/ucrt64)
+    GSL_PATH   = $(WIN_PREFIX)
+    BOOST_PATH = $(WIN_PREFIX)
+    CGAL_PATH  = $(WIN_PREFIX)
+    MPFR_PATH  = $(WIN_PREFIX)
+    HDF5_PATH  = $(WIN_PREFIX)
+    GMP_PATH   = $(WIN_PREFIX)
+    FFTW_PATH  = $(WIN_PREFIX)
+    CC := g++
 endif
 
 # Common utilities
@@ -221,7 +242,7 @@ SRC = ./src
 # third-party headers come in by -isystem so their warnings stay out of the log. sysinc skips the compiler's own
 # system folders (a Linux /usr/include): an explicit -isystem there moves them ahead of libstdc++'s headers,
 # whose '#include_next <math.h>' then fails under GCC
-sysinc = $(if $(filter /usr/include /usr/local/include,$(abspath $(strip $(1)))),,-isystem $(strip $(1)))
+sysinc = $(if $(filter /usr/include /usr/local/include $(if $(MINGW_PREFIX),$(MINGW_PREFIX)/include),$(abspath $(strip $(1)))),,-isystem $(strip $(1)))
 INCLUDES =
 LIBRARIES =
 
@@ -302,7 +323,11 @@ endif
 COMPILE_FLAGS = $(BASE_CFLAGS) -std=c++17 -Wno-psabi -Wno-cpp -Wno-deprecated-declarations -frounding-math -MMD -MP $(DEBUG_FLAGS) $(EXTRA_FLAGS) $(MACOS_ISYSROOT)
 COMPILE_FLAGS_PS = $(BASE_CFLAGS_PS) -std=c++17 -Wno-psabi -Wno-cpp -Wno-deprecated-declarations -frounding-math -MMD -MP $(DEBUG_FLAGS) $(EXTRA_FLAGS) $(MACOS_ISYSROOT)
 # NOTE: no -lboost_system: Boost.System is header-only since Boost 1.69.
-BASE_LIBS = -lboost_thread -lboost_filesystem -lboost_program_options -lgsl -lgslcblas -lm -lgmp -lmpfr -lfftw3f -lfftw3
+# Boost's library names: plain, or tagged (Windows: MSYS2 names them -mt; Boost's own install adds the arch: -mt-x64)
+BOOST_SFX := $(if $(filter windows,$(PLATFORM)),$(firstword $(foreach x,-mt-x64 -mt,$(if $(wildcard $(BOOST_PATH)/lib/libboost_program_options$(x).dll.a $(BOOST_PATH)/lib/libboost_program_options$(x).a),$(x)))),)
+BASE_LIBS = -lboost_thread$(BOOST_SFX) -lboost_filesystem$(BOOST_SFX) -lboost_program_options$(BOOST_SFX) -lgsl -lgslcblas -lm -lgmp -lmpfr -lfftw3f -lfftw3
+# FFTW's threads: their own libraries, or (a Windows build made --with-combined-threads) inside libfftw3[f]
+FFTW_THREADS_LIBS := $(if $(and $(filter windows,$(PLATFORM)),$(if $(wildcard $(FFTW_PATH)/lib/libfftw3f_threads*),,1)),,-lfftw3f_threads -lfftw3_threads)
 HDF5_LIBS = -lhdf5 -lhdf5_cpp
 # zlib: the tessellation cache deflates its body (CGAL_triangulation/tessellation_cache.h).
 BASE_LIBS += -lz
@@ -313,6 +338,8 @@ BASE_LIBS += -lz
 LIBDEFLATE ?= auto
 ifeq ($(PLATFORM),macos)
     LIBDEFLATE_PATH := $(or $(LIBDEFLATE_PATH_OVERRIDE),$(BREW_PREFIX)/opt/libdeflate)
+else ifeq ($(PLATFORM),windows)
+    LIBDEFLATE_PATH := $(or $(LIBDEFLATE_PATH_OVERRIDE),$(WIN_PREFIX))
 else
     LIBDEFLATE_PATH := $(or $(LIBDEFLATE_PATH_OVERRIDE),/usr)
 endif
@@ -340,10 +367,14 @@ endif
 TBB ?= auto
 ifeq ($(PLATFORM),macos)
     TBB_PATH := $(or $(TBB_PATH_OVERRIDE),$(BREW_PREFIX)/opt/tbb)
+else ifeq ($(PLATFORM),windows)
+    TBB_PATH := $(or $(TBB_PATH_OVERRIDE),$(WIN_PREFIX))
 else
     TBB_PATH := $(or $(TBB_PATH_OVERRIDE),/usr)
 endif
 TBB_PS := 0
+# (oneTBB built by CMake for Windows names its import library tbb12)
+TBB_LIB = $(if $(wildcard $(TBB_PATH)/lib/libtbb12.dll.a),-ltbb12,-ltbb)
 ifeq ($(TBB),1)
     TBB_PS := 1
 endif
@@ -355,7 +386,7 @@ endif
 ifeq ($(TBB_PS),1)
     OPTIONS_PS   += -DPARALLEL_TRIANGULATION -DCGAL_LINKED_WITH_TBB
     INCLUDES     += $(call sysinc,$(TBB_PATH)/include)
-    PS_TBB_LIBS  := -L$(TBB_PATH)/lib -ltbb -ltbbmalloc
+    PS_TBB_LIBS  := -L$(TBB_PATH)/lib $(TBB_LIB) -ltbbmalloc
     TBB_BUILD_ARG := $(if $(filter 1,$(TBB)),TBB=1,)
 else
     PS_TBB_LIBS  :=
@@ -368,7 +399,7 @@ TBB_STD ?= $(TBB_PS)
 ifeq ($(TBB_STD),1)
     OPTIONS      += -DPARALLEL_TRIANGULATION -DCGAL_LINKED_WITH_TBB
     INCLUDES     += $(call sysinc,$(TBB_PATH)/include)
-    STD_TBB_LIBS := -L$(TBB_PATH)/lib -ltbb -ltbbmalloc
+    STD_TBB_LIBS := -L$(TBB_PATH)/lib $(TBB_LIB) -ltbbmalloc
 else
     STD_TBB_LIBS :=
 endif
@@ -377,7 +408,7 @@ endif
 ifeq ($(PLATFORM),macos)
     COMPILE_FLAGS += -fopenmp=libomp
     COMPILE_FLAGS_PS += -fopenmp=libomp
-else ifeq ($(PLATFORM),linux)
+else
     COMPILE_FLAGS += -fopenmp
     COMPILE_FLAGS_PS += -fopenmp
 endif
@@ -395,6 +426,23 @@ else
 endif
 COMPILE_FLAGS    += $(ARCH_FLAGS)
 COMPILE_FLAGS_PS += $(ARCH_FLAGS)
+
+# Windows (MinGW-w64): 64-bit off_t, lseek and stat; the POSIX calls the programs use come from src/win_compat.cc
+# (posix_compat.h), linked into every program with src/win/lamina.rc (the manifest: UTF-8 code page, long paths).
+# (--scratch-dir: src/scratch_alloc.cc maps self-deleting files through sections there.) WIN_RES: windres of the same
+# toolchain as $(CC).
+WIN_DEFS =
+WIN_LIBS =
+ifeq ($(PLATFORM),windows)
+    WIN_DEFS = -D_FILE_OFFSET_BITS=64 -D_WIN32_WINNT=0x0A00 -D_USE_MATH_DEFINES -D_POSIX_THREAD_SAFE_FUNCTIONS=200112L
+    WIN_RES ?= $(patsubst %g++,%windres,$(patsubst %g++-posix,%windres,$(lastword $(CC))))
+    COMPILE_FLAGS    += $(WIN_DEFS)
+    COMPILE_FLAGS_PS += $(WIN_DEFS)
+    DTFE_GPU_OBJS += $(OBJ_DIR)/win_compat$(OBJ_EXT) $(OBJ_DIR)/lamina_res$(OBJ_EXT)
+    PS_GPU_OBJS   += $(OBJ_DIR_PS)/win_compat$(OBJ_EXT) $(OBJ_DIR_PS)/lamina_res$(OBJ_EXT)
+    WIN_LIBS = -lshell32
+    GPU_LIBS += $(WIN_LIBS)
+endif
 
 # GCC fuses a*b + c (FMA) across statements by default where the target has FMA, so a value's last bit would depend
 # on the optimizer; -ffp-contract=off rounds each product where the source writes it. Clang fuses only within
@@ -470,7 +518,7 @@ PCS_interpolation.deps        = PCS_interpolation.cc interpolations.h define.h g
 SPH_interpolation.deps        = SPH_interpolation.cc interpolations.h define.h
 interlacing.deps              = interlacing.cc interlacing.h define.h
 random.deps                   = random.cc define.h user_options.h
-# the derived velocity fields and the V-web / T-web
+# the derived velocity fields (divergence, shear, vorticity)
 web_fields.deps               = web_fields.cc web_fields.h define.h user_options.h quantities.h message.h fftw_plans64.h
 # the auto-tuner's model (auto_tune.h is its interface: an edit of the model rebuilds this object only)
 auto_tune.deps                = auto_tune.cc $(AUTO_TUNE_PARTS) auto_tune.h user_options.h define.h
@@ -495,7 +543,7 @@ LIBRARY_OBJS = $(call objs,$(OBJ_DIR),DTFE_l triangulation_l kdtree2_l r3d scrat
 # $(call objs,DIR,NAMES): DIR/NAME$(OBJ_EXT) for each of NAMES
 objs = $(patsubst %,$(1)/%$(OBJ_EXT),$(2))
 # -fPIC for the library's objects (the *_l ones), nothing for the programs'
-PIC = $(if $(filter %_l$(OBJ_EXT),$@),-fPIC)
+PIC = $(if $(filter windows,$(PLATFORM)),,$(if $(filter %_l$(OBJ_EXT),$@),-fPIC))
 
 # $(call cxx_rule,OBJECT,NAME,FLAGS): OBJECT$(OBJ_EXT) from NAME's source, with the compile flags in the variable FLAGS
 define cxx_rule
@@ -508,12 +556,20 @@ $(foreach n,DTFE triangulation scratch_alloc_stub $(CC_STEMS) auto_tune input_ou
 
 # kdtree2 keeps flags of its own (-ffast-math, none of the project's defines); one object per build
 $(OBJ_DIR)/kdtree2$(OBJ_EXT) $(OBJ_DIR_PS)/kdtree2$(OBJ_EXT) $(OBJ_DIR)/kdtree2_l$(OBJ_EXT): $(SRC)/kdtree/kdtree2.hpp $(SRC)/kdtree/kdtree2.cpp Makefile
-	$(CC) -O3 -ffast-math -fomit-frame-pointer $(PIC) -Wno-deprecated-declarations -MMD -MP $(MACOS_ISYSROOT) $(DTFE_INC) -o $@ -c $(SRC)/kdtree/kdtree2.cpp
+	$(CC) -O3 -ffast-math -fomit-frame-pointer $(PIC) -Wno-deprecated-declarations -MMD -MP $(MACOS_ISYSROOT) $(WIN_DEFS) $(DTFE_INC) -o $@ -c $(SRC)/kdtree/kdtree2.cpp
+
+# Windows only: the POSIX shims and the manifest resource, one pair per object folder (see WIN_DEFS above)
+$(OBJ_DIR)/win_compat$(OBJ_EXT) $(OBJ_DIR_PS)/win_compat$(OBJ_EXT): $(SRC)/win_compat.cc $(SRC)/posix_compat.h Makefile
+	@$(MKDIR_P) $(dir $@)
+	$(CC) -O2 -std=c++17 -Wall $(WIN_DEFS) -MMD -MP -o $@ -c $(SRC)/win_compat.cc
+$(OBJ_DIR)/lamina_res$(OBJ_EXT) $(OBJ_DIR_PS)/lamina_res$(OBJ_EXT): $(SRC)/win/lamina.rc $(SRC)/win/lamina.manifest Makefile
+	@$(MKDIR_P) $(dir $@)
+	$(WIN_RES) -I $(SRC)/win -O coff -o $@ $(SRC)/win/lamina.rc
 
 # vendored r3d (third_party/r3d, plain C99): exact tetrahedron-cell intersection moments for --exact. One object
 # per dir; -fPIC so the o/ object also links into libDTFE. -x c: $(CC) is a C++ driver.
 R3D_SRC = third_party/r3d/r3d.c
-R3D_FLAGS = -x c -std=c99 -O3 -fPIC -fomit-frame-pointer -MMD -MP $(MACOS_ISYSROOT)
+R3D_FLAGS = -x c -std=c99 -O3 $(if $(filter windows,$(PLATFORM)),,-fPIC) -fomit-frame-pointer -MMD -MP $(MACOS_ISYSROOT)
 
 $(OBJ_DIR)/r3d$(OBJ_EXT) $(OBJ_DIR_PS)/r3d$(OBJ_EXT): $(R3D_SRC) third_party/r3d/r3d.h third_party/r3d/r3d-config.h Makefile
 	$(CC) $(R3D_FLAGS) -o $@ -c $(R3D_SRC)
@@ -569,16 +625,21 @@ library-build: set_directories set_directories_2 copy_headers $(LIBRARY_OBJS) $(
 # C++20, separate from the DTFE objects. -ffp-contract=off with every compiler: the smoothing and the sums keep
 # numpy/scipy's own rounding, so 'lamina voids --python' rebuilds the Python pipeline's catalogues.
 LAMINA_OBJ_DIR = ./o_lamina
-LAMINA_NAMES = lamina_main voids extrema spectral catalogue_io grid_input json_impl util fieldset pointstack tool_coarse tool_columns tool_plane h5util tool_merge tool_meanfield tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_convergence tool_fate tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_webstreams tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos tool_slices tool_export tool_run runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_job critical tool_critical jobrun jobqueue launcher_text jobs_find jobs_setup explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_view3d tess_cache tool_explore
+LAMINA_NAMES = lamina_main voids extrema spectral catalogue_io grid_input json_impl util fieldset pointstack tool_coarse bricks tool_bricks disk_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos tool_slices tool_export tool_run runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_job critical tool_critical jobrun jobqueue launcher_text jobs_find jobs_setup explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_view3d tess_cache tool_explore
 LAMINA_OBJS = $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(LAMINA_NAMES)))
 LAMINA_OPENMP = $(if $(filter macos,$(PLATFORM)),-fopenmp=libomp,-fopenmp)
 LAMINA_FLAGS = $(if $(filter debug,$(BUILD_MODE)),-O0 -g3,-O3 -DNDEBUG) -std=c++20 $(LAMINA_OPENMP) -ffp-contract=off \
-               -Wall -Wno-sign-compare -MMD -MP $(ARCH_FLAGS) $(DEBUG_FLAGS) $(EXTRA_FLAGS) $(MACOS_ISYSROOT)
-LAMINA_LIBS = $(LIBRARIES) -lhdf5 -lboost_program_options -lfftw3f_threads -lfftw3f -lfftw3_threads -lfftw3 -lgsl -lgslcblas -lm
+               -Wall -Wno-sign-compare -MMD -MP $(ARCH_FLAGS) $(DEBUG_FLAGS) $(EXTRA_FLAGS) $(MACOS_ISYSROOT) $(WIN_DEFS)
+# (Boost.JSON from 1.87 formats numbers with Boost.Charconv, a library of its own: MSYS2's Boost)
+BOOST_CHARCONV = $(if $(filter windows,$(PLATFORM)),$(if $(wildcard $(BOOST_PATH)/lib/libboost_charconv$(BOOST_SFX).*),-lboost_charconv$(BOOST_SFX)))
+LAMINA_LIBS = $(LIBRARIES) -lhdf5 -lboost_program_options$(BOOST_SFX) $(BOOST_CHARCONV) $(filter -lfftw3f_threads,$(FFTW_THREADS_LIBS)) -lfftw3f $(filter -lfftw3_threads,$(FFTW_THREADS_LIBS)) -lfftw3 -lgsl -lgslcblas -lm
+# Windows: lamina and lamina-app link the POSIX shims and the manifest too
+LAMINA_WIN_OBJS = $(if $(filter windows,$(PLATFORM)),$(LAMINA_OBJ_DIR)/win_compat$(OBJ_EXT) $(LAMINA_OBJ_DIR)/lamina_res$(OBJ_EXT))
+LAMINA_LIBS += $(WIN_LIBS)
 
 # (the binary is ./lamina, so the target is the file itself, not a phony name beside it)
-lamina$(EXE_EXT): $(LAMINA_OBJS)
-	$(CC) $(LAMINA_FLAGS) $(LAMINA_OBJS) $(LAMINA_LIBS) -o $@
+lamina$(EXE_EXT): $(LAMINA_OBJS) $(LAMINA_WIN_OBJS)
+	$(CC) $(LAMINA_FLAGS) $(LAMINA_OBJS) $(LAMINA_WIN_OBJS) $(LAMINA_LIBS) -o $@
 
 $(LAMINA_OBJ_DIR)/%$(OBJ_EXT): $(SRC)/analysis/%.cc Makefile | $(LAMINA_OBJ_DIR)
 	$(CC) $(LAMINA_FLAGS) $(INCLUDES) -c $< -o $@
@@ -586,14 +647,20 @@ $(LAMINA_OBJ_DIR)/%$(OBJ_EXT): $(SRC)/analysis/%.cc Makefile | $(LAMINA_OBJ_DIR)
 $(LAMINA_OBJ_DIR):
 	@mkdir -p $@
 
+# (Windows only) the shims and the manifest for lamina and lamina-app
+$(LAMINA_OBJ_DIR)/win_compat$(OBJ_EXT): $(SRC)/win_compat.cc $(SRC)/posix_compat.h Makefile | $(LAMINA_OBJ_DIR)
+	$(CC) -O2 -std=c++17 -Wall $(WIN_DEFS) -MMD -MP -o $@ -c $(SRC)/win_compat.cc
+$(LAMINA_OBJ_DIR)/lamina_res$(OBJ_EXT): $(SRC)/win/lamina.rc $(SRC)/win/lamina.manifest Makefile | $(LAMINA_OBJ_DIR)
+	$(WIN_RES) -I $(SRC)/win -O coff -o $@ $(SRC)/win/lamina.rc
+
 -include $(wildcard $(LAMINA_OBJ_DIR)/*.d)
 
 ############################# lamina-app: the desktop app (Qt 6 Widgets, C++; src/app) ################################
 # Built on lamina's library objects. Qt comes from pkg-config (Homebrew: brew install qt; Debian/Ubuntu:
 # qt6-base-dev). No moc: the app's classes use lambdas and plain callbacks, not Qt's signal macros.
 APP_OBJ_DIR = ./o_app
-APP_NAMES = app_main app_icon runs_tab running_tab run_panel widgets widget_dump job_tabs job_tabs_build job_tabs_specs job_tabs_advanced job_tabs_check figures_tab setup_dialog explore_canvas explore_tab explore_voids_ui explore_critical_ui explore_flow_ui explore_grid_ui explore_nested_ui explore_save explore_zoom_ui explore_server_ui volume_rhi volume_check view3d_ui explore_3d_ui
-APP_LAMINA = runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot jobrun jobqueue launcher_text jobs_find jobs_setup h5util util proc json_impl explore_data explore_view explore_slice explore_contours explore_voids explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_meanfield spectral tess_cache query_client fieldset npstats pointstack
+APP_NAMES = app_main app_icon runs_tab running_tab run_panel widgets widget_dump job_tabs job_tabs_build job_tabs_specs job_tabs_advanced job_tabs_check figures_tab setup_dialog explore_canvas explore_tab explore_voids_ui explore_critical_ui explore_flow_ui explore_grid_ui explore_nested_ui explore_save explore_zoom_ui explore_server_ui volume_rhi volume_check gpu_sums view3d_ui explore_3d_ui
+APP_LAMINA = runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot jobrun jobqueue launcher_text jobs_find jobs_setup h5util util proc json_impl explore_data explore_view explore_slice explore_contours explore_voids explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_meanfield spectral tess_cache query_client fieldset manifest npstats pointstack bricks
 APP_OBJS = $(addprefix $(APP_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(APP_NAMES)))
 QT_PKG = Qt6Widgets
 QT_PKG_CONFIG = pkg-config
@@ -623,22 +690,29 @@ endif
 QT_CFLAGS = $(shell $(QT_PKG_CONFIG) --cflags $(QT_PKG) 2>/dev/null) $(QT_RHI_FLAGS)
 QT_LIBS_PKG = $(shell $(QT_PKG_CONFIG) --libs $(QT_PKG) 2>/dev/null)
 QT_LIBS = $(QT_LIBS_PKG)
-ifneq ($(PLATFORM),macos)
+ifeq ($(PLATFORM),linux)
     # a Qt outside the system's library folders (conda, a Qt installer): found at run time without LD_LIBRARY_PATH
     comma := ,
     QT_LIBS = $(QT_LIBS_PKG) $(patsubst -L%,-Wl$(comma)-rpath$(comma)%,$(filter -L%,$(QT_LIBS_PKG)))
 endif
 
-lamina-app$(EXE_EXT): $(APP_OBJS) $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(APP_LAMINA)))
+lamina-app$(EXE_EXT): $(APP_OBJS) $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(APP_LAMINA))) $(LAMINA_WIN_OBJS)
 	@[ -n "$(QT_LIBS)" ] || { echo ">> lamina-app needs Qt 6 (pkg-config $(QT_PKG)): brew install qt / apt install qt6-base-dev"; exit 1; }
-	$(CC) $(LAMINA_FLAGS) $^ $(QT_LIBS) $(LAMINA_LIBS) -o $@
+	$(CC) $(LAMINA_FLAGS) $^ $(QT_LIBS) $(LAMINA_LIBS) $(if $(filter windows,$(PLATFORM)),-mwindows) -o $@
 
 $(APP_OBJ_DIR)/%$(OBJ_EXT): $(SRC)/app/%.cc Makefile | $(APP_OBJ_DIR)
 	@[ -n "$(QT_CFLAGS)" ] || { echo ">> lamina-app needs Qt 6 (pkg-config $(QT_PKG)): brew install qt / apt install qt6-base-dev"; exit 1; }
-	$(CC) $(LAMINA_FLAGS) -fPIC $(QT_CFLAGS) $(INCLUDES) -c $< -o $@
+	$(CC) $(LAMINA_FLAGS) $(if $(filter windows,$(PLATFORM)),,-fPIC) $(QT_CFLAGS) $(INCLUDES) -c $< -o $@
 
 $(APP_OBJ_DIR):
 	@mkdir -p $@
+
+# on Windows 'make lamina lamina-app' builds lamina.exe and lamina-app.exe
+ifeq ($(PLATFORM),windows)
+.PHONY: lamina lamina-app
+lamina: lamina.exe
+lamina-app: lamina-app.exe
+endif
 
 -include $(wildcard $(APP_OBJ_DIR)/*.d)
 
@@ -674,7 +748,7 @@ deps-check:
 	@command -v $(firstword $(CC)) >/dev/null 2>&1 \
 		|| { echo "  MISSING  C++ compiler '$(CC)' (macOS: xcode-select --install && brew install llvm libomp; Linux: install g++)"; exit 1; }
 	@missing_brew=""; missing_apt=""; fail=0; \
-	incdirs="$(subst -I ,,$(INCLUDES)) /usr/include /usr/local/include /usr/include/*-linux-gnu"; \
+	incdirs="$(subst -I ,,$(INCLUDES)) $(if $(filter windows,$(PLATFORM)),$(WIN_PREFIX)/include) /usr/include /usr/local/include /usr/include/*-linux-gnu"; \
 	for spec in $(DEPS_SPECS); do \
 		hdr=$$(echo "$$spec" | cut -d':' -f1); \
 		name=$$(echo "$$spec" | cut -d':' -f2); \

@@ -15,8 +15,6 @@ namespace lamina::explore {
 using Plane = Grid<double>;          // one plane: dim 2, n0 rows, n1 columns (n2 = 1)
 Plane make_plane(int64_t rows, int64_t cols);
 
-inline constexpr const char* kWebCmap = "web classes";
-inline constexpr double kWebRange[2] = {-0.5, 3.5};
 const std::vector<std::string>& cmap_names();         // Explore's colour maps, menu order
 const std::array<uint8_t, 768>& lut(const std::string& cmap);   // 256 RGB entries (a grey ramp for an unknown name)
 
@@ -29,6 +27,11 @@ std::pair<double, double> range_of(const std::vector<double>& scaled_values, dou
 // drawn grey); without it they count at the smallest positive value's level (grids.py's rule)
 std::pair<double, double> value_range(const std::vector<double>& values, bool log = false, double clip_lo = 1.0,
                                       double clip_hi = 99.0, bool symmetric = false, bool nodata = true);
+// ... of the n values at 'v' (the same numbers; no copy of them unless a log scale counts the cells <= 0)
+std::pair<double, double> range_of(const double* scaled_values, int64_t n, double clip_lo, double clip_hi,
+                                   bool symmetric);
+std::pair<double, double> value_range(const double* values, int64_t n, bool log, double clip_lo, double clip_hi,
+                                      bool symmetric, bool nodata);
 inline constexpr std::array<uint8_t, 3> kNoDataRgb{128, 128, 128};    // the "no value" grey (NaN, <= 0 on a log map)
 struct Colored {
     std::vector<uint8_t> rgb;        // rows x cols x 3
@@ -51,6 +54,14 @@ void smooth2(Plane& p, double sigma_rows, double sigma_cols, bool wrap = false);
 void smooth2_fft(Plane& p, double sigma_rows, double sigma_cols, bool wrap, double fft_above);
 // the hi-res planes' smoothing goes by FFT along an axis of more than this many cells (Luuk's choice, 16 Dec)
 inline constexpr double kSmoothFftAbove = 8.0;
+// smooth(p, sigma, true) of a whole periodic plane by one 2D FFT round trip (scipy's weights, truncated at 4 sigma,
+// wrapped on the plane's circles; the cost does not grow with the width, the values differ from the direct sums at
+// rounding level), 'in' (n0 x n1) into 'out' (in place allowed); false, 'out' untouched, when 'in' holds a value
+// that is not finite (smooth keeps such a value local). For colour ranges, not the map's own plane.
+bool smooth_periodic_fft(const double* in, int64_t n0, int64_t n1, double sigma, double* out);
+// a whole-cube colour range's planes smoothed by smooth_periodic_fft above this many cells (below, the direct sums
+// cost less)
+inline constexpr double kRangeFftAbove = 2.5;
 
 // An RGB picture (w x h, rows of w pixels) shrunk to tw x th by averaging each target pixel's area of it (a box
 // filter with fractional edges): a fine pattern becomes its mean colour instead of the moire that sampling makes

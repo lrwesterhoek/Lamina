@@ -32,7 +32,7 @@ C=(--grid 48 --periodic --input-format 105 --mpc-unit 1 --field density velocity
 echo ">> R1: the uninterrupted --ps-merge index-order reference (64 partitions, --max-concurrent 4)"
 OMP_NUM_THREADS=4 "$BIN" "$SNAP" "$TMP/ref" "${C[@]}" --max-concurrent 4 --ps-merge index-order > "$TMP/ref.log" 2>&1 \
     || { echo "FAIL: ref (see $TMP/ref.log)"; exit 1; }
-grep -q "checkpoints of the merged grids go to '$TMP/ref.runlog.checkpoint'" "$TMP/ref.log" \
+grep -q "checkpoints of the merged grids go to '$(native_path "$TMP")/ref.runlog.checkpoint'" "$TMP/ref.log" \
     && grep -q "with the '--sample-points' stream records of every merged partition" "$TMP/ref.log" \
     && grep -q "checkpoints: [0-9]* written" "$TMP/ref.log" && ! grep -q "no checkpoints" "$TMP/ref.log" \
     && [ ! -e "$TMP/ref.runlog.checkpoint" ] && [ -s "$TMP/ref.pts_den" ]
@@ -116,7 +116,7 @@ check "R8 killed and resumed under the look-ahead: every output byte-identical (
 
 echo ">> R10: --scratch-dir holds the point records with the checkpoint"
 SCR="$TMP/scratch"; mkdir -p "$SCR"
-SCK="$(source scripts/config.sh && ps_checkpoint_dir "$TMP/s" "$SCR")"
+SCK="$(ps_checkpoint_dir "$TMP/s" "$SCR")"
 OMP_NUM_THREADS=4 LAMINA_TEST_EXIT_AFTER_PARTITIONS=10 "$BIN" "$SNAP" "$TMP/s" "${C[@]}" --max-concurrent 4 --ps-merge index-order \
     --scratch-dir "$SCR" > "$TMP/s1.log" 2>&1; rc1=$?
 ok1=1

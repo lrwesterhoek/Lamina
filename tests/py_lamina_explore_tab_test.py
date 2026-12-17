@@ -11,6 +11,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -106,7 +107,7 @@ def plane_of(m):
     return np.array([np.nan if v is None else v for v in m["plane"]], float)
 
 
-def cube_range(a, log=True, clip=1.0):
+def cube_range(a, log=True, clip=0.0):
     """The colour range of the whole cube: 16 x slices at (j + 1/2) n / 16 (lamina's range_planes), cells <= 0
     left out of a log scale, the clip percentiles."""
     n = a.shape[0]
@@ -134,8 +135,8 @@ def t_open():
     assert abs(m["lo"] - lo) < 1e-9 and abs(m["hi"] - hi) < 1e-9, (m["lo"], m["hi"], lo, hi)
     # the picture: the plane transposed, its last column on top, coloured as lamina explore view does
     img = a[N // 2].astype(float).T[::-1].ravel()
-    c = view({"op": "colorize", "values": img.tolist(), "cmap": m["cmap"], "log": True, "clip_lo": 1.0,
-              "clip_hi": 99.0, "symmetric": False, "vrange": [m["lo"], m["hi"]]})
+    c = view({"op": "colorize", "values": img.tolist(), "cmap": m["cmap"], "log": True, "clip_lo": 0.0,
+              "clip_hi": 100.0, "symmetric": False, "vrange": [m["lo"], m["hi"]]})
     assert m["rgb"] == c["rgb"], "colours differ from lamina explore view"
     assert (m["w"], m["h"]) == (N, N)
 
@@ -333,7 +334,8 @@ def t_voids():
     return f"{v0['minima']} minima, {len(d[0]['voids']['rows'])} drawn, {len(d[3]['voids']['rows'])} at δ ≤ -0.3"
 
 
-def python_critical(root, sigma, axis, index, persist=0.0, box_only=False, kinds=(0, 1, 2, 3), n=32, box=50.0):
+def python_critical(root, sigma, axis, index, persist=0.0, box_only=False, kinds=(0, 1, 2, 3), n=32, box=50.0,
+                    split=False):
     """explore_critical._crit_overlay's points [x, y, kind, own, row] from lamina critical's JSON (the same cache)."""
     import grids as G
     pr = subprocess.run([str(LAMINA), "critical", str(root) + ".a_den", "--field", "density", "--smooth-mpc",
@@ -355,6 +357,8 @@ def python_critical(root, sigma, axis, index, persist=0.0, box_only=False, kinds
                 keep &= nan(p["persistence"]) >= persist
         if box_only and k in ("minima", "maxima"):
             keep &= np.asarray(p["box_extremum"], bool)
+        if not split:                                   # the grid's split points: hidden unless ticked
+            keep &= ~np.asarray(p["split"], bool)
         rows = np.nonzero(keep)[0]
         if not len(rows):
             continue
@@ -373,21 +377,26 @@ def t_critical():
               {"set": {"crit_persist": 0.2}, "dump": True},
               {"set": {"crit_box": True}, "dump": True},
               {"set": {"crit_saddle1": False, "crit_saddle2": False}, "dump": True},
+              {"set": {"crit_persist": 0.0, "crit_box": False, "crit_saddle1": True, "crit_saddle2": True,
+                       "crit_split": True}, "dump": True},
               dirs=(CUSTOM, root.parent))
     d = [x for x in d if "outputs" in x]
     c0 = d[0]["critical"]
     assert c0["ticked"] and c0["error"] is None and not c0["searching"], c0
     assert c0["suffix"] == " ln(1+δ)", c0["suffix"]           # the density's persistence is in ln(1 + delta)
     m = d[0]["map"]
-    for dump, (persist, box_only, kinds) in zip(d, ((0.0, False, (0, 1, 2, 3)), (0.2, False, (0, 1, 2, 3)),
-                                                    (0.2, True, (0, 1, 2, 3)), (0.2, True, (0, 3)))):
-        want, res = python_critical(root, sig, m["axis"], m["index"], persist, box_only, kinds)
+    for dump, (persist, box_only, kinds, split) in zip(d, ((0.0, False, (0, 1, 2, 3), False),
+                                                           (0.2, False, (0, 1, 2, 3), False),
+                                                           (0.2, True, (0, 1, 2, 3), False), (0.2, True, (0, 3), False),
+                                                           (0.0, False, (0, 1, 2, 3), True))):
+        want, res = python_critical(root, sig, m["axis"], m["index"], persist, box_only, kinds, split=split)
         got = dump["critical"]["points"]
         assert len(got) == len(want), (persist, box_only, kinds, len(got), len(want))
         for a, b in zip(got, want):
             assert np.allclose(a[:2], b[:2], rtol=1e-9, atol=1e-9) and a[2:] == b[2:], (a, b)
     n0, n1 = (len(d[k]["critical"]["points"]) for k in (0, 1))
     assert n1 < n0, "the persistence cut kept every point"
+    assert len(d[4]["critical"]["points"]) >= n0, "the split points ticked drew fewer"
     assert "Euler" in c0["note"] or "χ" in c0["note"], c0["note"]
     # the readout names the point under the mouse
     x, y, t, _own, row = d[0]["critical"]["points"][0]
@@ -395,7 +404,22 @@ def t_critical():
               {"hover": [int(x), int(y)], "dump": True}, dirs=(CUSTOM, root.parent))
     r = [z for z in h if "outputs" in z][0]["readout"]
     assert any(k in r for k in ("minimum", "1-saddle", "2-saddle", "maximum")) and "ν" in r, r
-    return f"{n0} points on the slice, {n1} with persistence >= 0.2, Euler {res['euler']}"
+    # a smoothed map: the points follow the map's own smoothing (default), or the voids' sigma when chosen
+    s = steps({"tab": 5}, {"select": str(root)}, {"set": {"void_sigma": sig, "smooth": 2.0, "crit": True}, "dump": True},
+              {"set": {"crit_smooth": 1}, "dump": True}, dirs=(CUSTOM, root.parent))
+    s = [z for z in s if "outputs" in z]
+    ms = s[0]["map"]
+    assert ms["smooth_mpc"] > 0 and abs(ms["smooth_mpc"] - sig) > 1e-3, ms["smooth_mpc"]
+    c, cv = s[0]["critical"], s[1]["critical"]
+    assert c["smooth"] == "map" and abs(c["sigma"] - ms["smooth_mpc"]) < 1e-9, (c["smooth"], c["sigma"])
+    want, rm = python_critical(root, ms["smooth_mpc"], ms["axis"], ms["index"], 0.0, False, (0, 1, 2, 3))
+    assert abs(float(rm["sigma_mpc"]) - ms["smooth_mpc"]) < 1e-6 and len(c["points"]) == len(want), \
+        (rm["sigma_mpc"], len(c["points"]), len(want))
+    assert cv["smooth"] == "voids" and abs(cv["sigma"] - sig) < 1e-9, (cv["smooth"], cv["sigma"])
+    want, _ = python_critical(root, sig, ms["axis"], ms["index"], 0.0, False, (0, 1, 2, 3))
+    assert len(cv["points"]) == len(want), (len(cv["points"]), len(want))
+    return (f"{n0} points on the slice, {n1} with persistence >= 0.2, Euler {res['euler']}; "
+            f"{len(c['points'])} at the map's sigma {ms['smooth_mpc']:.3g}")
 
 
 def flow_cpp(req):
@@ -422,13 +446,18 @@ def t_flow():
               {"set": {"flow_seeds": "area", "flow_colour": "white"}, "dump": True},
               {"set": {"flow_mode": "streak", "flow_colour": "across"}, "dump": True},
               {"set": {"index": 3}, "dump": True},
-              {"set": {"flow_mode": "off"}, "dump": True})
+              {"set": {"flow_mode": "off"}, "dump": True},
+              {"set": {"flow_count": 24}, "dump": True}, {"set": {"flow_count": 200}, "dump": True},
+              {"set": {"flow_count": 0}, "dump": True}, {"set": {"flow_count": 5}, "dump": True},
+              {"set": {"flow_mode": "particles", "flow_count": 300}, "dump": True},
+              {"set": {"flow_mode": "stream"}, "dump": True}, {"set": {"flow_mode": "particles"}, "dump": True},
+              {"set": {"flow_count": 100}, "dump": True})
     d = [x for x in d if "outputs" in x]
     m = d[0]["map"]
     cell = BOX / N
     rest = [a for a in range(3) if a != m["axis"]]
     base = {"op": "compute", "output": FINE, "axis": m["axis"], "rest": rest, "lo": [0.0, 0.0], "hi": [BOX, BOX],
-            "count": 24, "position": (m["index"] + 0.5) * cell}
+            "count": 32, "position": (m["index"] + 0.5) * cell}
     other = str(ROOT / "TNG50-3-Dark" / "snapdir_003" / "ps_output")
     reqs = [dict(base, mode="stream"), dict(base, mode="stream"), dict(base, mode="path", other=other),
             dict(base, mode="path", other=other, seeding="area"), dict(base, mode="streak", other=other),
@@ -453,7 +482,71 @@ def t_flow():
     assert alphas and set(alphas) <= {0.28, 0.44, 0.6, 0.76, 0.92}, alphas   # a path line fades in to its later end
     assert f4["dots"] > 0 and not f4["seeds_enabled"], f4
     assert d[6]["flow"]["note"] == "" and "lines" not in d[6]["flow"], d[6]["flow"]
+    counts = [d[k]["flow"]["count"] for k in range(7, 11)]
+    assert f0["count"] == 32 and counts == [24, 128, 1, 5], (f0["count"], counts)   # any whole number, 1 .. 128
+    # particle paths go to 256 a side (slow past 128); the other modes stop at 128 and give the choice back after
+    pc = [(d[k]["flow"]["count"], d[k]["flow"]["count_max"], d[k]["flow"]["count_suffix"]) for k in range(11, 15)]
+    assert pc == [(256, 256, "/side · slow"), (128, 128, "/side"), (256, 256, "/side · slow"), (100, 256, "/side")], pc
     return f"{len(f0['lines'])} streamlines, {len(f2['lines'])} path lines, {len(f4['lines'])} streaklines"
+
+
+def t_flow_resolution():
+    """The Flow resolution menu: the quick level, doubling up to the grid's own cells (sizes, 'slow' tips), lines
+    as lamina explore flow makes them at the level chosen (path lines through both snapshots too)."""
+    env = {"LAMINA_FLOW_N": "4"}
+    d = steps({"tab": 5}, {"set": {"flow_mode": "stream"}, "dump": True},
+              {"set": {"flow_res": {"data": 16}}, "dump": True},
+              {"set": {"flow_mode": "path"}, "dump": True},
+              {"set": {"flow_mode": "particles"}, "dump": True}, env=env)
+    d = [x for x in d if "outputs" in x]
+    f0, f1, f2, f3 = (x["flow"] for x in d)
+    levels = [r["n"] for r in f0["resolutions"]]
+    assert levels == [4, 8, 16] and f0["resolution"] == 4 and f0["resolution_enabled"], f0["resolutions"]
+    texts = [r["text"] for r in f0["resolutions"]]
+    assert texts[0] == "4³ · quick" and texts[2].startswith("16³ (the grid's own) · ") and "GB a snapshot" in texts[1], \
+        texts
+    assert "read from disk" in f0["resolutions"][2]["tip"], f0["resolutions"][2]["tip"]
+    assert f1["resolution"] == 16 and f2["resolution"] == 16 and not f3["resolution_enabled"], (f1, f3)
+    m = d[0]["map"]
+    cell = BOX / N
+    rest = [a for a in range(3) if a != m["axis"]]
+    base = {"op": "compute", "output": FINE, "axis": m["axis"], "rest": rest, "lo": [0.0, 0.0], "hi": [BOX, BOX],
+            "count": 32, "position": (m["index"] + 0.5) * cell, "flow_n": 4}
+    other = str(ROOT / "TNG50-3-Dark" / "snapdir_003" / "ps_output")
+    for dump, req in ((d[0], dict(base, mode="stream")), (d[1], dict(base, mode="stream", resolution=16)),
+                      (d[2], dict(base, mode="path", other=other, resolution=16))):
+        f = dump["flow"]
+        want = flow_cpp(req)
+        assert "error" not in want, want
+        assert not f["busy"] and f["lines"], f["note"]
+        same_lines(f["lines"], want["lines"])
+    assert "16³" in f1["note"] and "averaged" not in f1["note"], f1["note"]
+    return f"levels {levels}; stream at 4 and 16, path lines at 16 = lamina explore flow"
+
+
+def t_flow_save():
+    """A saved map with flow lines: the bundle names its overlays (overlay_words) and the title gets them only with
+    the save option 'title_overlays' (and only those its own options draw); the lines at flow_width (default half)."""
+    import shutil
+    import sys
+    bundle = TMP / "fbundle"
+    shutil.rmtree(bundle, ignore_errors=True)
+    bundle.mkdir()
+    d = steps({"tab": 5}, {"set": {"flow_mode": "streak"}, "dump": True}, {"save_bundle": {"dir": str(bundle)}})
+    assert [x for x in d if "outputs" in x][0]["flow"]["lines"]
+    b = json.loads((bundle / "figure.json").read_text())
+    words = b["overlay_words"]
+    flow = [w for k, w in words if k == "arrows" and "streaklines" in w]
+    assert flow and flow[0].startswith("streaklines z = 2.00–1.50"), words
+    sys.path.insert(0, str(REPO / "python" / "plot"))
+    import figsave
+    import plot_explore_figure as PE
+    off, on = figsave.options({}), figsave.options({"title_overlays": True})
+    assert off["flow_width"] == 0.5 and PE.overlay_words(b, off, {}) == "", off
+    got = PE.overlay_words(b, on, {})
+    assert " · " + flow[0] in got, got
+    assert flow[0] not in PE.overlay_words(b, dict(on, arrows=False), {}), "arrows off: the lines are not drawn"
+    return got
 
 
 def particles(snap, on):
@@ -496,7 +589,7 @@ def t_flow_particles():
     m = [x for x in d2 if "outputs" in x][0]["map"]
     rest = [a for a in range(3) if a != m["axis"]]
     req = {"op": "compute", "mode": "particles", "output": FINE, "axis": m["axis"], "rest": rest, "lo": [0.0, 0.0],
-           "hi": [BOX, BOX], "count": 24, "position": (m["index"] + 0.5) * (BOX / N),
+           "hi": [BOX, BOX], "count": 32, "position": (m["index"] + 0.5) * (BOX / N),
            "other": str(ROOT / "TNG50-3-Dark" / "snapdir_003" / "ps_output")}
     try:
         particles(4, True)
@@ -541,7 +634,7 @@ def t_grid():
         assert [p["index"] for p in g["panels"]] == [i, i], g["panels"]
         want = view({"op": "value_range", "values": np.concatenate([img(3, "ps_output", i),
                                                                        img(4, "ps_output", i)]).tolist(),
-                     "log": True, "clip": [1.0, 99.0], "symmetric": False})
+                     "log": True, "clip": [0.0, 100.0], "symmetric": False})
         for p in g["panels"]:
             assert abs(p["lo"] - want[0]) < 1e-12 and abs(p["hi"] - want[1]) < 1e-12, (p, want)
         assert g["bar"] and abs(g["bar"][0] - want[0]) < 1e-12, g["bar"]
@@ -549,7 +642,7 @@ def t_grid():
     # unticked: every panel on its own range
     for p, snap in zip(d[2]["grid"]["panels"], (3, 4)):
         want = view({"op": "value_range", "values": img(snap, "ps_output", 3).tolist(), "log": True,
-                     "clip": [1.0, 99.0], "symmetric": False})
+                     "clip": [0.0, 100.0], "symmetric": False})
         assert abs(p["lo"] - want[0]) < 1e-12 and abs(p["hi"] - want[1]) < 1e-12, (p, want)
     # this snapshot across fields: four quantities, no shared bar, labels name the fields
     g3 = d[3]["grid"]
@@ -732,6 +825,8 @@ def t_open_output():
     assert "Opened files" in dumps[4]["grid"]["sims"], dumps[4]["grid"]["sims"]      # (the figure grid's menus too)
     st = d[-1]["state"]
     assert sorted(st["opened"]) == [cube, fr], st["opened"]
+    if sys.platform == "win32":     # (the files it holds open cannot be removed under it there: no dropping to see)
+        return "file, folder, listed, remembered (dropped once gone: not on Windows, open files are not deleted)"
     # the next session: both listed again before its output is selected; a rescan drops one whose grids have gone
     files = [str(f) for f in far.glob("far.*")]
     e = steps({"tab": 5}, {"restore": dict(st, root=fr)}, {"dump": True}, {"remove": files}, {"rescan": True},
@@ -748,7 +843,8 @@ def t_full_load():
     """The map's whole grid loaded in the background (explore.py _maybe_load_full; mapped, Luuk's choice of 16 Dec):
     the note beside the slice's place while it runs, a z-plane waiting for it and equal to the grid's, another field's
     map loading its component cube instead when the file does not fit, nothing loaded for a hi-res or compared map."""
-    env = {"LAMINA_GUI_CUBE_GB": "0.00004", "LAMINA_CUBE_EAGER_BYTES": "10000", "LAMINA_SLOW_FULL_LOAD": "1500"}
+    env = {"LAMINA_GUI_CUBE_GB": "0.00004", "LAMINA_CUBE_EAGER_BYTES": "10000", "LAMINA_SLOW_FULL_LOAD": "1500",
+           "LAMINA_NO_PLANE_GATHER": "1"}
     d = steps({"tab": 5}, {"dump": True}, {"set": {"axis": 2, "index": 3}, "dump": True},
               {"set": {"field": "velocity"}, "dump": True}, {"set": {"axis": 1, "index": 5}, "dump": True}, env=env)
     first, z, vel, y = [x for x in d if "full_load" in x]
@@ -764,7 +860,16 @@ def t_full_load():
     got = plane_of(vel["map"])
     assert np.allclose(got, want[:, :, 3].ravel(), rtol=2e-7, atol=0), (comp, float(np.abs(got - want[:, :, 3].ravel()).max()))
     np.testing.assert_allclose(plane_of(y["map"]), want[:, 5, :].ravel(), rtol=2e-7, atol=0)
-    return f"cube note '{fl['note']}', z-plane equal, velocity {comp} from its component cube"
+    if sys.platform == "win32":     # (no mincore there: whether the file is in the file cache is not known, no gather)
+        return f"cube note '{fl['note']}', z-plane equal (waited for), velocity {comp} from its component cube"
+    # a file in the file cache: the z-plane gathered from it at once, the load still going, the same plane
+    g = steps({"tab": 5}, {"dump": True}, {"set": {"axis": 2, "index": 3}, "dump": True},
+              env={k: v for k, v in env.items() if k != "LAMINA_NO_PLANE_GATHER"})
+    gz = [x for x in g if "full_load" in x][-1]
+    assert gz["full_load"] and gz["full_load"]["kind"] == "cube", gz["full_load"]
+    np.testing.assert_array_equal(plane_of(gz["map"]), a[:, :, 3].astype(float).ravel())
+    return f"cube note '{fl['note']}', z-plane equal (waited for, or gathered from the file cache meanwhile), " \
+           f"velocity {comp} from its component cube"
 
 
 def t_grid_preview():
@@ -775,7 +880,7 @@ def t_grid_preview():
     assert p.returncode == 0, p.stderr[-1500:]
     try:
         env = {"LAMINA_GUI_CUBE_GB": "0.00004", "LAMINA_CUBE_EAGER_BYTES": "10000", "LAMINA_SLOW_FULL_LOAD": "1500",
-               "LAMINA_PREVIEW_MIN_BYTES": "1", "LAMINA_PREVIEW_LEVELS": str(N // 2)}
+               "LAMINA_PREVIEW_MIN_BYTES": "1", "LAMINA_PREVIEW_LEVELS": str(N // 2), "LAMINA_NO_PLANE_GATHER": "1"}
         d = steps({"tab": 5}, {"set": {"field": "density", "axis": 0, "index": 3}, "dump": True},
                   {"scroll": {"widget": "index", "to": [4], "every": 50}},
                   {"scroll": {"widget": "axis", "to": [2], "every": 50}}, {"dump": True}, env=env)
@@ -799,7 +904,7 @@ def t_grid_preview():
         full_ms = z_scroll[-1]["ms"]
     finally:
         shutil.rmtree(Path(FINE).parent / f"coarse{N // 2}", ignore_errors=True)
-        Path(FINE + ".coarse.json").unlink(missing_ok=True)
+        Path(FINE + ".manifest.json").unlink(missing_ok=True)    # (its coarse record)
     return f"coarse {N // 2}³ preview at {first_ms} ms, the full plane at {full_ms} ms"
 
 
@@ -824,12 +929,55 @@ def t_state():
     return f"{len(st)} settings"
 
 
+def t_ahead():
+    """Work done ahead (Luuk's choice of 16 Dec: preload, colour ranges, slices ahead): the output's other grid loaded
+    while nothing else loads, the neighbouring planes of a grid map made while it is shown, the velocity derivatives'
+    whole-cube colour ranges found in the background. Every map and colour range equals the one made without any of
+    it (LAMINA_NO_PRELOAD / LAMINA_NO_GRID_AHEAD / LAMINA_NO_RANGE_AHEAD)."""
+    st = ({"tab": 5}, {"set": {"field": "density", "axis": 2, "index": 3}}, {"sleep": 2500}, {"dump": True},
+          {"set": {"index": 4}, "dump": True}, {"sleep": 600}, {"set": {"index": 5}, "dump": True},
+          {"set": {"field": "divergence"}, "dump": True}, {"set": {"field": "velocity"}, "dump": True})
+    # (the CPU's passes in both: a GPU's float32 sums differ from them at rounding level, and whether a pass goes to
+    # the GPU depends on timing; py_lamina_gpu_sums_test checks those)
+    env = {"LAMINA_CUBE_EAGER_BYTES": "10000", "LAMINA_GPU_SUMS": "never"}
+    on = [x for x in steps(*st, env=env) if "map" in x]
+    off = [x for x in steps(*st, env={**env, "LAMINA_NO_PRELOAD": "1", "LAMINA_NO_GRID_AHEAD": "1",
+                                       "LAMINA_NO_RANGE_AHEAD": "1"}) if "map" in x]
+    assert len(on) == len(off) == 5, (len(on), len(off))
+    for a, b in zip(on, off):
+        assert (a["map"]["field"], a["map"]["index"]) == (b["map"]["field"], b["map"]["index"]), (a["map"], b["map"])
+        np.testing.assert_array_equal(plane_of(a["map"]), plane_of(b["map"]))
+        assert (a["map"]["lo"], a["map"]["hi"]) == (b["map"]["lo"], b["map"]["hi"]), (a["map"]["field"], a["map"], b["map"])
+    hits = on[2]["hires"]["ahead"]["hits"]
+    assert hits >= 1, on[2]["hires"]["ahead"]
+    assert on[0]["preload"] or on[0]["full_load"] is None, on[0]["preload"]
+    return f"5 maps equal with and without; {hits} plane(s) shown from the ones made ahead"
+
+
+def t_contour_switch():
+    """contours switched on and off: the map made once (MapWorker's map_again), the same maps and lines as made afresh"""
+    st = ({"tab": 5}, {"set": {"field": "density", "contours": True}, "dump": True},
+          {"set": {"contours": False}, "dump": True}, {"set": {"contours": True}, "dump": True},
+          {"set": {"index": 5}}, {"set": {"contours": False}, "dump": True},
+          {"set": {"contours": True}, "dump": True})
+    got = steps(*st)
+    want = steps(*st, env={"LAMINA_NO_MAP_AGAIN": "1"})
+    assert len(got) == len(want) == 5, (len(got), len(want))      # (the dumps)
+    for g, w in zip(got, want):
+        assert g["map"] == w["map"], [k for k in w["map"] if g["map"].get(k) != w["map"][k]]
+    assert not got[1]["map"].get("contours") and not got[3]["map"].get("contours"), got[1]["map"].get("contours")
+    assert all(got[k]["map"]["contours"]["lines"] > 0 for k in (0, 2, 4)), [got[k]["map"].get("contours") for k in (0, 2, 4)]
+    assert got[0]["map"]["index"] != got[4]["map"]["index"], got[4]["map"]["index"]
+    return f"{len(got)} maps equal"
+
+
 check("the tab opens on the latest run's density, its plane and its whole-cube colours", t_open)
 check("Explore's state remembered across sessions (explore.py state / restore_state)", t_state)
 check("arrow keys step slices and fields (not in a number field, not on another tab)", t_keys)
 check("smoothing in Mpc and a slab of 3 slices", t_smooth_slab)
 check("a comparison with a coarser run on its cells (difference, log ratio)", t_compare)
 check("readout under the mouse, mass-weighted arrows, contour lines", t_readout_arrows_contours)
+check("contour lines switched on and off without making the map again: the same maps and lines", t_contour_switch)
 check("a 2D run and the Runs tab's Explore button", t_2d_and_runs)
 check("voids: lamina's catalogue drawn as grids.py draws it (ellipsoids, spheres, dashed), the depth filter "
       "(choice 28), a click names a void, Go to its centre", t_voids)
@@ -837,6 +985,8 @@ check("critical points: lamina critical's points drawn as explore_critical.py dr
       "filters, the kinds' buttons, the readout names the point under the mouse", t_critical)
 check("flow lines: streamlines, path lines (by mass, even) and streaklines as lamina explore flow makes them, "
       "coloured across the slice / by speed / white, faded along a path, gone when off", t_flow)
+check("a saved map with flow lines: overlay words for the title, thinner lines", t_flow_save)
+check("the Flow resolution menu: levels, sizes, lines at the level chosen", t_flow_resolution)
 check("particle paths: the slice's own particles by ID, = lamina explore flow; why not, without particle files",
       t_flow_particles)
 check("figure grid: across redshifts / fields / outputs, the same Mpc slice in every panel (choice 26), one range "
@@ -844,8 +994,10 @@ check("figure grid: across redshifts / fields / outputs, the same Mpc slice in e
 check("nested zoom: squares on whole cells as explore_grid.zoom_region, a drag, the map followed, Reset, the saved "
       "squares and lines, why squares are not evaluated", t_grid_nested)
 check("each grid panel's own voids, clipped to its tile", t_grid_voids)
-check("a run trashed from outside leaves Explore's menus after the Runs tab's rescan", t_rescan_vanished)
+check("a run trashed from outside leaves Explore's menus after the Runs tab's rescan", t_rescan_vanished,
+      windows="the app holds the grid files open (mapped), and Windows deletes no open file: they cannot vanish under it")
 check("Open Output: any grid file or a folder, 'Opened files', remembered across sessions", t_open_output)
 check("the map's whole grid loaded in the background (mapped), a z-plane waiting for it, a component cube", t_full_load)
 check("a z-plane of a grid not in memory previewed from its coarse copy, then the full plane", t_grid_preview)
+check("preload, slices and colour ranges ahead: the same maps and ranges as without", t_ahead)
 raise SystemExit(summary())

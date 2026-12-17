@@ -4,8 +4,9 @@
 #include <algorithm>
 #include <mutex>
 #include <set>
-#include <sys/stat.h>
+#include "../posix_compat.h"
 
+#include "../field_table.h"
 #include "jobs_detail.h"
 #include "proc.h"
 
@@ -513,21 +514,12 @@ std::string ui(const std::string& key) {
 }
 
 std::string field_label(const std::string& name, const std::string& fallback) {
-    static const std::map<std::string, std::string> labels = {
-        {"density", "density ρ/ρ̄"}, {"streams", "stream count"}, {"hidden_streams", "hidden streams"},
-        {"velocity", "velocity"}, {"divergence", "velocity divergence"}, {"vorticity", "vorticity"},
-        {"shear", "shear"}, {"gradient", "velocity gradient"}, {"mass_flux_divergence", "mass flux divergence"},
-        {"dispersion", "velocity dispersion"}, {"dispersion_tensor", "dispersion tensor"},
-        {"caustic", "caustic (fold) cells"}, {"caustic_class", "caustic class"}, {"tet_touch", "tetrahedra touching"},
-        {"tweb", "T-web class"}, {"tweb_eigenvalues", "T-web eigenvalues"}, {"vweb", "V-web class"},
-        {"vweb_eigenvalues", "V-web eigenvalues"}, {"scalar", "per-particle scalar"},
-        {"scalar_gradient", "scalar gradient"}, {"velocity_std", "velocity spread in the cell"},
-    };
     const std::string base = name.size() >= 2 && name.compare(name.size() - 2, 2, "_a") == 0
                                  ? name.substr(0, name.size() - 2)
                                  : name;
-    auto it = labels.find(base);
-    return it == labels.end() ? fallback : it->second;
+    for (const auto& r : fieldtable::kRows)         // the field table's label (src/field_table.h)
+        if (r.group != fieldtable::kMean && base == r.name) return r.label;
+    return fallback;
 }
 
 std::string hint(const std::string& level, const std::string& msg, std::string* level_out) {
@@ -556,7 +548,7 @@ const std::vector<std::pair<std::string, std::string>>& ps_fields() {
     static const std::vector<std::pair<std::string, std::string>> f = {
         {"density_a", "density"},       {"velocity_a", "velocity"}, {"gradient_a", "velocity gradient"},
         {"divergence_a", "divergence"}, {"shear_a", "shear"},       {"vorticity_a", "vorticity"},
-        {"dispersion_a", "velocity dispersion"}, {"tweb_a", "T-web"}, {"vweb_a", "V-web"},
+        {"dispersion_a", "velocity dispersion"},
     };
     return f;
 }
@@ -649,7 +641,9 @@ const char* const kPresetKeys[8] = {"grid",           "quality",        "fields"
 
 const std::vector<std::pair<std::string, Preset>>& builtin_presets() {
     static const std::vector<std::pair<std::string, Preset>> p = [] {
-        auto production = [] { return json::array{"density_a", "velocity_a", "divergence_a", "shear_a"}; };
+        auto production = [] {
+            return json::array{"density_a", "velocity_a", "gradient_a", "divergence_a", "shear_a", "vorticity_a"};
+        };
         std::vector<std::pair<std::string, Preset>> v;
         v.push_back({"Quick look",
                      {"Fast, 128³ grid, density and velocity only: a first look, to check that everything works",

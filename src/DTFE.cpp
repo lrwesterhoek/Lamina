@@ -20,8 +20,8 @@
  *
  */
 
-/* DTFE driver: data setup, padding, partitioning (standard and PS-DTFE), and velocity-derivative/web post-processing.
-   The derived velocity fields and the V-web / T-web classification themselves are in web_fields.cc.
+/* DTFE driver: data setup, padding, partitioning (standard and PS-DTFE), and velocity-derivative post-processing.
+   The derived velocity fields themselves are in web_fields.cc.
    The unit is split: the parts in the folder dtfe/ are included below in order and compiled only as part of this
    one object. */
 
@@ -247,7 +247,7 @@ struct DTFE_State {
 
 #include "dtfe/std_partitioned_run.cc"
 
-// After the interpolation: the point records reduced, the masks finalized, the web fields made, the counts reported.
+// After the interpolation: the point records reduced, the masks finalized, the velocity derivatives made, the counts reported.
 static void dtfeFinishFields(DTFE_State &state, User_options &userOptions, Quantities *uQuantities,
                              Quantities *aQuantities)
 {
@@ -268,7 +268,7 @@ static void dtfeFinishFields(DTFE_State &state, User_options &userOptions, Quant
     aQuantities->finalizeHiddenStreams();
 #endif
 
-    // post-processing: derive velocity divergence/shear/vorticity and cosmic-web labels from the gradient
+    // post-processing: derive the velocity divergence, shear and vorticity from the gradient
     runProgressNoteLoopPeak();   // the SUMMARY's 'before post-proc' figure: which phase set the peak
     runProgressPhase( "post-processing" );
     postProcessWebFields( userOptions, uQuantities, aQuantities );

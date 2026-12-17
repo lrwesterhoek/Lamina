@@ -1,14 +1,13 @@
 // One plane of a run's grids as the Explore map shows it: see explore_slice.h.
 #include "explore_slice.h"
 
-#include <fcntl.h>
+#include "../posix_compat.h"
 #include <fftw3.h>
+#include <omp.h>
 #include <signal.h>
-#include <sys/mman.h>
-#include <sys/stat.h>
-#include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -25,6 +24,7 @@
 #include <thread>
 #include <stdexcept>
 
+#include "bricks.h"
 #include "fieldset.h"
 #include "npstats.h"
 #include "numpy_ops.h"
@@ -62,6 +62,13 @@ struct Window {
     int64_t w0 = 0, w = 0;
     std::shared_ptr<const std::vector<char>> v;
 };
+// a plane normal to 'axis' at 'index'; 'range' a colour range's (kept apart from a map's planes)
+struct PlaneAt {
+    int axis = 0;
+    int64_t index = 0;
+    bool range = false;
+    bool operator==(const PlaneAt& o) const { return axis == o.axis && index == o.index; }
+};
 // the mean-field velocity gradient of a plane shown lately (grids._MF_PLANES)
 struct MfKey {
     CubeKey key;
@@ -78,11 +85,35 @@ std::list<std::pair<CubeKey, Bytes>>& g_cubes = *new std::list<std::pair<CubeKey
 // the map's component for every cell, loaded whole in the background (grids.component_cube): key 'file identity|field|
 // component|factor'; the same budget, dropped after the grids' cubes (a pass over a large file) and before the
 // smoothed ones
-std::list<std::pair<std::string, Floats>>& g_comp = *new std::list<std::pair<std::string, Floats>>;
+std::list<std::pair<std::string, std::shared_ptr<const CompCube>>>& g_comp =
+    *new std::list<std::pair<std::string, std::shared_ptr<const CompCube>>>;
 std::list<std::pair<SmoothKey, Floats>>& g_smooth = *new std::list<std::pair<SmoothKey, Floats>>;   // the same budget as g_cubes, dropped after them
 uint64_t g_drop_gen = 0;                            // bumped by drop_cubes (grids._DROP_GEN)
 std::list<Window>& g_windows = *new std::list<Window>;                        // the last two
+// the maps' planes of stored grids made lately: going back to a field or a slice shown a moment ago reads nothing
+// again, also when its grid has left the cube cache for another field's (a z-plane is a pass over the file)
+struct RecentPlane {
+    CubeKey key;
+    std::string name, component;
+    int axis = 0;
+    int64_t index = 0;
+    Doubles v;
+};
+std::list<RecentPlane>& g_recent = *new std::list<RecentPlane>;        // (under g_lock) least recently used first
 std::list<std::pair<MfKey, Doubles>>& g_mf = *new std::list<std::pair<MfKey, Doubles>>;
+// ... and of the whole cube's colour-range planes (cube_range's x-planes), apart: a range's 16 planes never push the
+// map's own out, and another derivative of the same velocity takes its range from them without a pass over the grid
+std::list<std::pair<MfKey, Doubles>>& g_mf_range = *new std::list<std::pair<MfKey, Doubles>>;
+// the passes over the velocity grid under way: a plane one of them finds is waited for, never found again by another
+struct MfPass {
+    std::vector<MfKey> keys;
+    std::vector<Doubles> got;
+    bool done = false, failed = false;
+    bool background = false;              // made by work ahead of the user (a BackgroundWork thread, not urgent)
+    std::atomic<bool> boost{false};       // a map (or the shown view's range) now waits for it: full speed
+};
+std::list<std::shared_ptr<MfPass>>& g_mf_passes = *new std::list<std::shared_ptr<MfPass>>;
+std::condition_variable& g_mf_cv = *new std::condition_variable;
 bool g_capped = false;
 constexpr int64_t kMfPlaneBytes = int64_t(256e6);
 
@@ -104,13 +135,49 @@ std::atomic<int>& foreground_count() {
 }
 thread_local int t_foreground = 0;                              // this thread's ForegroundReads holding
 thread_local int t_released = 0;                                // ... and those let go (reads_done)
+thread_local int t_background = 0;                              // this thread's BackgroundWorks holding
+thread_local int t_compute = 0;                                 // this thread's ForegroundComputes holding
+std::atomic<int>& compute_count() {
+    static std::atomic<int>* n = new std::atomic<int>(0);
+    return *n;
+}
+thread_local int t_qos_before = -1;                             // its QoS class before the first (lower_thread_qos)
+thread_local int t_urgent = 0;                                  // this thread's UrgentWorks holding
+thread_local MfPass* t_pass = nullptr;                          // the mean-field pass this thread makes
+thread_local bool t_boosted = false;                            // ... sped up for one waiting on it (boost_pass)
+std::mutex& g_sums_lock = *new std::mutex;                       // (never destroyed: workers may ask at exit)
+std::shared_ptr<GradientSums>& g_sums = *new std::shared_ptr<GradientSums>;
+std::shared_ptr<GradientSums> gradient_sums() {
+    static const bool off = [] {
+        const char* e = std::getenv("LAMINA_NO_GPU_SUMS");
+        return e && *e && std::string(e) != "0";
+    }();
+    if (off) return nullptr;
+    std::lock_guard<std::mutex> l(g_sums_lock);
+    return g_sums;
+}
 // a background load's pause for maps being made: until none is, at most 'left' in all (taken off it: a load that
 // is somehow waited for by a map still ends); false once the load is cancelled; 'waited' set when it paused
+// maps waiting for a background load (await_loading): work ahead of the user pauses for them too, so the load they wait
+// for has the disk to itself
+std::atomic<int>& awaited_count() {
+    static std::atomic<int>* n = new std::atomic<int>(0);
+    return *n;
+}
 bool yield_to_maps(LoadProgress* progress, std::chrono::steady_clock::duration& left, std::atomic<bool>& waited) {
-    if (left <= std::chrono::steady_clock::duration::zero() || foreground_count().load() <= 0) return true;
+    // read afresh at every check: a map that comes to wait for this load promotes it (await_loading), and a load
+    // that maps wait for must never pause for them (it did, read once: the map and its load each waited for the
+    // other until the 30 s ran out -- the Mac's intermittent 31 s first velocity map)
+    auto held = [&] {
+        if (foreground_count().load() > 0) return true;
+        if (progress && progress->awaited.load() > 0) return false;
+        const bool ahead = t_background > 0 || (progress && progress->background.load());
+        return ahead && awaited_count().load() > 0;
+    };
+    if (left <= std::chrono::steady_clock::duration::zero() || !held()) return true;
     waited.store(true);
     const auto t0 = std::chrono::steady_clock::now();
-    while (foreground_count().load() > 0 && std::chrono::steady_clock::now() - t0 < left) {
+    while (held() && std::chrono::steady_clock::now() - t0 < left) {
         if (progress && progress->cancel.load()) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
@@ -183,6 +250,20 @@ void await_loading(const std::string& key) {
         job = it->second;
     }
     const ForegroundRead::Pause pause;      // (the load this map waits for goes on)
+    struct Awaited {                        // (... and work ahead of the user waits; this load is the user's now)
+        std::shared_ptr<LoadProgress> p;
+        explicit Awaited(std::shared_ptr<LoadProgress> p_) : p(std::move(p_)) {
+            if (p) {
+                p->awaited.fetch_add(1);
+                p->background.store(false);
+            }
+            awaited_count().fetch_add(1);
+        }
+        ~Awaited() {
+            awaited_count().fetch_sub(1);
+            if (p) p->awaited.fetch_sub(1);
+        }
+    } awaited(job->progress);
     std::unique_lock<std::mutex> l(job->m);
     job->cv.wait(l, [&] { return job->done; });
 }
@@ -196,9 +277,12 @@ struct MapSlot {
 };
 MapSlot g_slots[kSlots];                            // (atomics: nothing to destroy)
 std::mutex& g_slot_lock = *new std::mutex;
+#ifndef _WIN32
 struct sigaction g_prev_bus {};
 long g_page = 0;
+#endif
 
+#ifndef _WIN32
 void on_bus(int sig, siginfo_t* si, void* ctx) {
     const uintptr_t a = reinterpret_cast<uintptr_t>(si ? si->si_addr : nullptr);
     for (auto& sl : g_slots) {
@@ -226,7 +310,11 @@ void on_bus(int sig, siginfo_t* si, void* ctx) {
     ::signal(sig, SIG_DFL);                         // the fault repeats and ends the program as it would have
 }
 
+#endif
+
+// (Windows: no SIGBUS; a page that cannot be read raises an exception the program does not catch)
 void install_bus_handler() {
+#ifndef _WIN32
     static std::once_flag once;
     std::call_once(once, [] {
         g_page = ::sysconf(_SC_PAGESIZE) > 0 ? ::sysconf(_SC_PAGESIZE) : 4096;
@@ -236,6 +324,7 @@ void install_bus_handler() {
         sigemptyset(&sa.sa_mask);
         ::sigaction(SIGBUS, &sa, &g_prev_bus);
     });
+#endif
 }
 
 std::optional<CubeKey> cube_key(const std::string& path) {
@@ -248,7 +337,7 @@ std::optional<CubeKey> cube_key(const std::string& path) {
 #else
     const int64_t mt = int64_t(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
 #endif
-    return CubeKey{canon.string(), mt, int64_t(st.st_size)};
+    return CubeKey{canon.generic_string(), mt, int64_t(st.st_size)};
 }
 
 int64_t cache_bytes() {
@@ -259,7 +348,7 @@ int64_t cache_bytes() {
     }
     const long page = ::sysconf(_SC_PAGESIZE), pages = ::sysconf(_SC_PHYS_PAGES);
     const double ram = page > 0 && pages > 0 ? double(page) * double(pages) : 8e9;
-    return int64_t(std::min(std::max(0.25 * ram, 1.5e9), 16.0 * double(int64_t(1) << 30)));
+    return int64_t(std::max(0.5 * ram, 1.5e9));     // half the memory (Luuk, 16 Dec: memory for speed is fine)
 }
 const int64_t kCacheBytes = cache_bytes();
 int64_t eager_bytes() {         // (LAMINA_CUBE_EAGER_BYTES: tests, small grids loaded in the background)
@@ -274,6 +363,7 @@ const int64_t kEagerBytes = eager_bytes();
 constexpr int64_t kRunCubeBytes = int64_t(1e9);
 
 int64_t budget_now() { return g_capped ? std::min(kCacheBytes, kRunCubeBytes) : kCacheBytes; }
+int64_t recent_budget() { return std::max<int64_t>(int64_t(256) << 20, budget_now() / 16); }
 
 // under g_lock: the least recently used cubes dropped, the grids' own before the smoothed ones (a re-read is cheap, a
 // smoothing is not), until 'nbytes' more fit in the budget both share (grids._make_room)
@@ -312,7 +402,7 @@ std::vector<char> read_bytes(const std::string& path, int64_t offset, int64_t co
 constexpr int64_t kReadChunk = int64_t(64) << 20;     // grids.READ_CHUNK
 void warm(const std::string& path, const CubeBytes& c, LoadProgress* progress) {
     const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) throw std::runtime_error(fs::path(path).filename().string() + " cannot be read");
+    if (fd < 0) throw std::runtime_error(fs::path(path).filename().generic_string() + " cannot be read");
 #ifdef POSIX_FADV_SEQUENTIAL
     (void)::posix_fadvise(fd, 0, off_t(c.size()), POSIX_FADV_SEQUENTIAL);
 #endif
@@ -354,7 +444,7 @@ void warm(const std::string& path, const CubeBytes& c, LoadProgress* progress) {
                     const ssize_t r = ::pread(fd, buf.data() + got, size_t(want - got), off_t(at + got));
                     if (r < 0 && errno == EINTR) continue;
                     if (r <= 0)
-                        throw std::runtime_error(fs::path(path).filename().string() +
+                        throw std::runtime_error(fs::path(path).filename().generic_string() +
                                                  (r == 0 ? ": shorter than its grid" : ": cannot be read"));
                     got += r;
                 }
@@ -406,7 +496,7 @@ void warm(const std::string& path, const CubeBytes& c, LoadProgress* progress) {
             static const bool say = std::getenv("LAMINA_DISK_READERS_LOG") != nullptr;   // (timing checks)
             if (say)
                 std::fprintf(stderr, "lamina readers %s: 1 reader %.2f GB/s, 4 readers %.2f GB/s -> %d%s "
-                             "(in cache before %.0f%%%s%s)\n", fs::path(path).filename().c_str(), r1 / 1e9, r4 / 1e9,
+                             "(in cache before %.0f%%%s%s)\n", fs::path(path).filename().generic_string().c_str(), r1 / 1e9, r4 / 1e9,
                              k, keep ? ", kept for the disk" : "", 100.0 * cached, alone ? "" : ", another read",
                              waited.load() ? ", paused for a map" : "");
         }
@@ -459,7 +549,7 @@ void check_lost(const std::string& path, const Bytes& cube) {
         std::lock_guard<std::mutex> l(g_lock);
         g_cubes.remove_if([&](const auto& e) { return e.second == cube; });
     }
-    throw std::runtime_error(fs::path(path).filename().string() +
+    throw std::runtime_error(fs::path(path).filename().generic_string() +
                              ": its disk stopped answering while it was read (unplugged?)");
 }
 
@@ -576,40 +666,51 @@ std::vector<double> derivative_kernel(int64_t n, double box) {
     return K;
 }
 
-// the derivative along one axis of a plane (rows x cols x 3), spectral: rfft, times i k, irfft (pocketfft's way)
+// the derivative along one axis of a plane (rows x cols x 3), spectral: rfft, times i k, irfft (pocketfft's way). The
+// lines are independent: shared across threads (one plan, each thread its own arrays), the output the same
 void spectral_derivative(const std::vector<double>& plane, int64_t n, int pa, double box, std::vector<double>& out) {
     const auto k = half_wavenumbers(n, box);
-    std::vector<double> line(static_cast<size_t>(n));
-    fftw_complex* spec = fftw_alloc_complex(size_t(n / 2 + 1));
     static std::mutex& plan_lock = *new std::mutex;   // (never destroyed: a worker may plan at exit)
+    double* pline = fftw_alloc_real(size_t(n));
+    fftw_complex* pspec = fftw_alloc_complex(size_t(n / 2 + 1));
     fftw_plan fwd, inv;
     {
         std::lock_guard<std::mutex> l(plan_lock);
-        fwd = fftw_plan_dft_r2c_1d(int(n), line.data(), spec, FFTW_ESTIMATE);
-        inv = fftw_plan_dft_c2r_1d(int(n), spec, line.data(), FFTW_ESTIMATE);
+        fwd = fftw_plan_dft_r2c_1d(int(n), pline, pspec, FFTW_ESTIMATE);
+        inv = fftw_plan_dft_c2r_1d(int(n), pspec, pline, FFTW_ESTIMATE);
     }
-    for (int64_t a = 0; a < n; a++)
-        for (int c = 0; c < 3; c++) {
-            for (int64_t m = 0; m < n; m++)
-                line[size_t(m)] = pa == 0 ? plane[size_t((m * n + a) * 3 + c)] : plane[size_t((a * n + m) * 3 + c)];
-            fftw_execute(fwd);
-            for (int64_t m = 0; m <= n / 2; m++) {
-                const double re = spec[m][0], im = spec[m][1], km = k[size_t(m)];
-                spec[m][0] = -im * km;              // (re + i im) * (i k)
-                spec[m][1] = re * km;
+#pragma omp parallel if (n >= 128)
+    {
+        // (fftw_alloc_*: the alignment the plans were made for, so fftw_execute_dft_* may run on these arrays)
+        double* line = fftw_alloc_real(size_t(n));
+        fftw_complex* spec = fftw_alloc_complex(size_t(n / 2 + 1));
+#pragma omp for schedule(static)
+        for (int64_t a = 0; a < n; a++)
+            for (int c = 0; c < 3; c++) {
+                for (int64_t m = 0; m < n; m++)
+                    line[m] = pa == 0 ? plane[size_t((m * n + a) * 3 + c)] : plane[size_t((a * n + m) * 3 + c)];
+                fftw_execute_dft_r2c(fwd, line, spec);
+                for (int64_t m = 0; m <= n / 2; m++) {
+                    const double re = spec[m][0], im = spec[m][1], km = k[size_t(m)];
+                    spec[m][0] = -im * km;              // (re + i im) * (i k)
+                    spec[m][1] = re * km;
+                }
+                spec[0][1] = 0.0;
+                if (n % 2 == 0) spec[n / 2][1] = 0.0;
+                fftw_execute_dft_c2r(inv, spec, line);
+                for (int64_t m = 0; m < n; m++) {
+                    const size_t at = pa == 0 ? size_t((m * n + a) * 3 + c) : size_t((a * n + m) * 3 + c);
+                    out[at] = line[m] / double(n);
+                }
             }
-            spec[0][1] = 0.0;
-            if (n % 2 == 0) spec[n / 2][1] = 0.0;
-            fftw_execute(inv);
-            for (int64_t m = 0; m < n; m++) {
-                const size_t at = pa == 0 ? size_t((m * n + a) * 3 + c) : size_t((a * n + m) * 3 + c);
-                out[at] = line[size_t(m)] / double(n);
-            }
-        }
+        fftw_free(spec);
+        fftw_free(line);
+    }
     std::lock_guard<std::mutex> l(plan_lock);
     fftw_destroy_plan(fwd);
     fftw_destroy_plan(inv);
-    fftw_free(spec);
+    fftw_free(pspec);
+    fftw_free(pline);
 }
 
 // dtfelib.fields._velgrad_terms: each output component as (a, b, coef) terms of g_ab
@@ -635,12 +736,6 @@ Terms velgrad_terms(const std::string& name) {
     } else if (name == "vorticity") {
         for (int i = 0; i < 3; i++)
             for (int j = i + 1; j < 3; j++) t.push_back({{i, j, 0.5}, {j, i, -0.5}});
-    } else if (name == "vweb_tensor") {
-        const int pairs[6][2] = {{0, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}, {2, 2}};
-        for (const auto& p : pairs) {
-            if (p[0] == p[1]) t.push_back({{p[0], p[0], 2.0}});
-            else t.push_back({{p[0], p[1], 1.0}, {p[1], p[0], 1.0}});
-        }
     } else {
         throw std::invalid_argument("no mean-field derivative '" + name + "'");
     }
@@ -649,27 +744,33 @@ Terms velgrad_terms(const std::string& name) {
 
 double to_real(double v, int bytes) { return bytes == 4 ? double(float(v)) : v; }
 
-void eigen3_desc(double a00, double a01, double a02, double a11, double a12, double a22, double e[3]) {
-    const double p1 = a01 * a01 + a02 * a02 + a12 * a12;
-    const double q = (a00 + a11 + a22) / 3.0;
-    const double b00 = a00 - q, b11 = a11 - q, b22 = a22 - q;
-    const double p = std::sqrt((b00 * b00 + b11 * b11 + b22 * b22 + 2.0 * p1) / 6.0);
-    if (p < 1.0e-15) {
-        e[0] = a00, e[1] = a11, e[2] = a22;
-    } else {
-        const double inv_p = 1.0 / p;
-        const double B00 = b00 * inv_p, B01 = a01 * inv_p, B02 = a02 * inv_p, B11 = b11 * inv_p, B12 = a12 * inv_p,
-                     B22 = b22 * inv_p;
-        const double det = B00 * (B11 * B22 - B12 * B12) - B01 * (B01 * B22 - B12 * B02) + B02 * (B01 * B12 - B11 * B02);
-        const double phi = std::acos(std::min(1.0, std::max(-1.0, det / 2.0))) / 3.0;
-        e[0] = q + 2.0 * p * std::cos(phi);
-        e[2] = q + 2.0 * p * std::cos(phi + 2.0 * M_PI / 3.0);
-        e[1] = 3.0 * q - e[0] - e[2];
-    }
-    std::sort(e, e + 3, [](double x, double y) { return x > y; });
-}
 
 }  // namespace
+
+BackgroundWork::BackgroundWork() {
+    if (t_background++ == 0) t_qos_before = lower_thread_qos();
+}
+bool background_thread() { return t_background > 0; }
+UrgentWork::UrgentWork() {
+    if (t_urgent++ == 0 && t_background > 0) restore_thread_qos(t_qos_before);
+}
+UrgentWork::~UrgentWork() {
+    if (--t_urgent == 0 && t_background > 0) (void)lower_thread_qos();
+}
+void set_gradient_sums(std::shared_ptr<GradientSums> g) {
+    std::lock_guard<std::mutex> l(g_sums_lock);
+    g_sums = std::move(g);
+}
+std::shared_ptr<GradientSums> gradient_sums_set() {
+    std::lock_guard<std::mutex> l(g_sums_lock);
+    return g_sums;
+}
+BackgroundWork::~BackgroundWork() {
+    if (--t_background == 0) {
+        restore_thread_qos(t_qos_before);
+        t_qos_before = -1;
+    }
+}
 
 ForegroundRead::ForegroundRead() {
     t_foreground++;
@@ -689,18 +790,71 @@ void ForegroundRead::reads_done() {
     t_released += t_foreground;
     t_foreground = 0;
 }
-ForegroundRead::Pause::Pause() : n_(t_foreground) {
+ForegroundRead::Pause::Pause() : n_(t_foreground), c_(t_compute) {
     if (n_ > 0) foreground_count().fetch_sub(n_);
+    if (c_ > 0) compute_count().fetch_sub(c_);
     t_foreground = 0;
+    t_compute = 0;
 }
 ForegroundRead::Pause::~Pause() {
     t_foreground += n_;
     if (n_ > 0) foreground_count().fetch_add(n_);
+    t_compute += c_;
+    if (c_ > 0) compute_count().fetch_add(c_);
+}
+ForegroundCompute::ForegroundCompute() {
+    t_compute++;
+    compute_count().fetch_add(1);
+}
+ForegroundCompute::~ForegroundCompute() {
+    if (t_compute > 0) {
+        t_compute--;
+        compute_count().fetch_sub(1);
+    }
+}
+// a pass ahead of the user that a map now waits for (MfPass::boost): the thread making it back at its own QoS class
+// for the rest of it, without pausing (its OpenMP workers are at the default class throughout)
+static void boost_pass_if_asked() {
+    if (t_boosted || !t_pass || !t_pass->boost.load()) return;
+    t_boosted = true;
+    restore_thread_qos(t_qos_before);
+    static const bool times = std::getenv("LAMINA_RANGE_TIMES") != nullptr;
+    if (times) std::fprintf(stderr, "range: a pass ahead boosted (taken)\n");
+}
+
+// inside a pass's parallel loops: the team's own thread takes a boost asked meanwhile (the cube's x-plane sums are one
+// slab, cstep = n: no check between slabs). The OpenMP workers keep the default QoS class: lowered with the pass
+// ahead (gui-speed-18) they stretched it to 5-8 s on the Mac and slowed the smoothing finals made beside it
+// (130-180 -> 250-480 ms), with no gain in the finals that wait on a pass
+static void follow_pass_qos(const MfPass* p) {
+    if (p && omp_get_thread_num() == 0) boost_pass_if_asked();
+}
+
+// work ahead of the user (a BackgroundWork thread) waits here between its slabs while a map is computed
+// (ForegroundCompute), each time at most 250 ms and in all at most 'left'
+static void yield_cpu_to_maps(std::chrono::steady_clock::duration& left) {
+    static const bool off = ::Env::flag("LAMINA_NO_CPU_YIELD");
+    if (off || t_background <= 0 || t_urgent > 0 || t_boosted || left <= std::chrono::steady_clock::duration::zero())
+        return;
+    if (compute_count().load() <= 0) return;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto most = std::min<std::chrono::steady_clock::duration>(left, std::chrono::milliseconds(250));
+    while (compute_count().load() > 0 && std::chrono::steady_clock::now() - t0 < most)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    left -= std::chrono::steady_clock::now() - t0;
 }
 
 
 // ------------------------------------------------------------------------------------------------ cache
 int64_t cube_budget() { return budget_now(); }
+int64_t cube_room() {
+    std::lock_guard<std::mutex> l(g_lock);
+    int64_t used = 0;
+    for (const auto& e : g_cubes) used += int64_t(e.second->size());
+    for (const auto& e : g_comp) used += int64_t(e.second->size() * sizeof(float));
+    for (const auto& e : g_smooth) used += int64_t(e.second->size() * sizeof(float));
+    return std::max<int64_t>(0, budget_now() - used);
+}
 void cap_cubes(bool on) {
     g_capped = on;
     if (on) drop_cubes();
@@ -782,6 +936,7 @@ std::optional<std::string> file_identity(const std::string& path) {
 }
 
 int64_t drop_cubes() {
+    if (auto g = gradient_sums()) g->drop();
     std::lock_guard<std::mutex> l(g_lock);
     int64_t freed = 0;
     g_drop_gen++;
@@ -790,11 +945,15 @@ int64_t drop_cubes() {
     for (const auto& e : g_cubes) freed += int64_t(e.second->size());
     for (const auto& e : g_smooth) freed += int64_t(e.second->size() * sizeof(float));
     for (const auto& w : g_windows) freed += int64_t(w.v->size());
+    for (const auto& r : g_recent) freed += int64_t(r.v->size() * sizeof(double));
     for (const auto& e : g_mf) freed += int64_t(e.second->size() * sizeof(double));
+    for (const auto& e : g_mf_range) freed += int64_t(e.second->size() * sizeof(double));
     g_cubes.clear();
     g_smooth.clear();
     g_windows.clear();
+    g_recent.clear();
     g_mf.clear();
+    g_mf_range.clear();
     return freed;
 }
 int64_t drop_smoothed3d(const OutputSet* keep) {
@@ -815,6 +974,80 @@ int64_t drop_smoothed3d(const OutputSet* keep) {
 }
 
 // ------------------------------------------------------------------------------------------------ planes
+
+namespace {
+// a grid file mapped read-only (CubeBytes::map: a page its disk cannot give any more reads as zeros, marked lost),
+// kept with its identity: the next planes find its pages mapped already
+struct FileMap {
+    std::string path;
+    CubeKey key;
+    std::shared_ptr<const CubeBytes> bytes;
+};
+// the mapping of a grid file whose first 'nbytes' bytes are all in the file cache now (mincore), null when they are
+// not (or it cannot be mapped); the last two kept
+std::shared_ptr<const CubeBytes> cached_map(const std::string& path, int64_t nbytes) {
+    static std::mutex m;
+    static auto& kept = *new std::list<FileMap>;
+    const auto key = cube_key(path);
+    if (!key || nbytes <= 0) return nullptr;
+    std::shared_ptr<const CubeBytes> f;
+    {
+        std::lock_guard<std::mutex> l(m);
+        for (const auto& e : kept)
+            if (e.key == *key && int64_t(e.bytes->size()) >= nbytes && !e.bytes->lost()) f = e.bytes;
+    }
+    if (!f) {
+        std::shared_ptr<CubeBytes> c;
+        try {
+            c = CubeBytes::map(path, nbytes);
+        } catch (const std::exception&) {
+            return nullptr;                         // (the usual read says why)
+        }
+        if (!c) return nullptr;
+        ::madvise(const_cast<char*>(c->data()), c->size(), MADV_RANDOM);   // (a plane's pages one by one)
+        f = c;
+        std::lock_guard<std::mutex> l(m);
+        kept.remove_if([&](const FileMap& x) { return x.path == path; });
+        kept.push_back(FileMap{path, *key, f});
+        while (kept.size() > 2) kept.pop_front();
+    }
+    // (its pages may have left the file cache since: checked each time)
+    if (resident_share(f->data(), 0, nbytes) < 0.99) return nullptr;
+    return f;
+}
+}  // namespace
+
+// the pipeline's fast-read copy of a grid file ('<dir>/bricks/<prefix>.<suffix>', bricks.h) while its manifest vouches
+// for it; checked again whenever the grid file's size or time changes (LAMINA_NO_BRICKS: never used)
+std::optional<BrickedGrid> bricks_of(const OutputSet& o, const FieldFile& ff) {
+    static const bool off = std::getenv("LAMINA_NO_BRICKS") != nullptr;
+    if (off || ff.path.size() <= o.root.size() + 1 || ff.path.compare(0, o.root.size() + 1, o.root + ".") != 0)
+        return std::nullopt;
+    struct Seen {
+        int64_t size = -1, mtime_ns = 0;
+        std::optional<BrickedGrid> copy;
+    };
+    static std::mutex& lock = *new std::mutex;                       // (never destroyed: workers may ask at exit)
+    static auto& seen = *new std::map<std::string, Seen>;
+    const FileStamp st = file_stamp(ff.path);
+    if (!st.ok()) return std::nullopt;
+    {
+        std::lock_guard<std::mutex> l(lock);
+        auto it = seen.find(ff.path);
+        if (it != seen.end() && it->second.size == st.size && it->second.mtime_ns == st.mtime_ns) return it->second.copy;
+    }
+    std::optional<BrickedGrid> copy;
+    try {
+        copy = bricked_grid(o.root, ff.path.substr(o.root.size() + 1));
+        if (copy && (copy->n != o.n || copy->ncomp != ff.ncomp || copy->itemsize != o.bytes)) copy.reset();
+    } catch (const std::exception&) {
+        copy.reset();
+    }
+    std::lock_guard<std::mutex> l(lock);
+    seen[ff.path] = Seen{st.size, st.mtime_ns, copy};
+    return copy;
+}
+
 std::vector<double> raw_plane(const OutputSet& o, const FieldFile& ff, int axis, int64_t index) {
     const int64_t n = o.n;
     const int bytes = o.bytes;
@@ -830,7 +1063,40 @@ std::vector<double> raw_plane(const OutputSet& o, const FieldFile& ff, int axis,
     }
     if (index < 0 || index >= n)
         throw std::runtime_error("plane " + std::to_string(index) + " outside 0.." + std::to_string(n - 1));
-    // a z-plane is a pass over the file: the load running in the background serves it (full_load_plan)
+    // a z-plane is a pass over the file: the load running in the background serves it (full_load_plan) -- unless the
+    // file, larger than a grid read whole at once (cube_eager_bytes), is all in the file cache (a grid read lately,
+    // the load's own pages), when its values are gathered from a mapping of the file (a page an (x, y) row: a small
+    // part of the pass; on a file not cached such random reads lose to one sequential pass on the disk)
+    if (axis == 2 && nbytes > cube_eager_bytes() && !std::getenv("LAMINA_NO_PLANE_GATHER") && !cube_kept(ff.path))
+        if (const auto m = cached_map(ff.path, nbytes)) {
+            const int64_t row = n * ff.ncomp, layer = n * row;
+            std::vector<double> out(static_cast<size_t>(n * n * ff.ncomp));
+            const char* base = m->data();
+            parallel_for(n, 4, [&](int64_t i) {
+                for (int64_t j = 0; j < n; j++)
+                    for (int c = 0; c < ff.ncomp; c++)
+                        out[size_t((i * n + j) * ff.ncomp + c)] =
+                            value_at(base, i * layer + j * row + index * ff.ncomp + c, bytes);
+            });
+            check_lost(ff.path, m);
+            return out;
+        }
+    // a z-plane off the fast-read copy (32^3 bricks: a few MB read instead of a pass over the file), unless the grid
+    // itself is in memory
+    if (axis == 2 && !cube_kept(ff.path))
+        if (const auto copy = bricks_of(o, ff)) {
+            try {
+                std::vector<unsigned char> b;
+                copy->read_plane(2, index, b);
+                std::vector<double> out(static_cast<size_t>(n * n * ff.ncomp));
+                parallel_for(n, 16, [&](int64_t i) {
+                    for (int64_t k = i * n * ff.ncomp; k < (i + 1) * n * ff.ncomp; k++)
+                        out[size_t(k)] = value_at(reinterpret_cast<const char*>(b.data()), k, bytes);
+                });
+                return out;
+            } catch (const std::exception&) {   // (a short read: the copy changed under us; the grid file then)
+            }
+        }
     if (axis == 2)
         if (const auto id = file_identity(ff.path)) await_loading("cube|" + *id);
     if (Bytes cube = cached_cube(ff.path, nbytes, axis)) {
@@ -905,8 +1171,10 @@ std::vector<double> raw_plane(const OutputSet& o, const FieldFile& ff, int axis,
 std::vector<double> component_values(const OutputSet& o, const std::string& name, const std::vector<double>& arr_in,
                                      int64_t cells, const std::string& component_in) {
     const int nc = o.ncomp(name);
-    std::vector<double> arr = arr_in;
+    std::vector<double> curl;                // (a copy only where the values change: the curl's)
+    const std::vector<double>& arr = is_curl_field(name) ? (curl = arr_in) : arr_in;
     if (is_curl_field(name)) {          // [W_xy, W_xz, W_yz] = [-w_z, w_y, -w_x] / 2 -> the curl w
+        std::vector<double>& arr = curl;
         if (nc == 1) {
             for (double& v : arr) v = -2.0 * v;
         } else {
@@ -925,6 +1193,7 @@ std::vector<double> component_values(const OutputSet& o, const std::string& name
         const std::string component =
             std::find(comps.begin(), comps.end(), component_in) == comps.end() ? comps[0] : component_in;
         if (component == "norm") {
+#pragma omp parallel for schedule(static) if (cells >= 65536)
             for (int64_t i = 0; i < cells; i++) {
                 double acc = 0.0;
                 for (int c = 0; c < nc; c++) {
@@ -943,6 +1212,7 @@ std::vector<double> component_values(const OutputSet& o, const std::string& name
         } else {
             const int shift = comps[0] == "norm" || comps[0].rfind("trace", 0) == 0 ? 1 : 0;
             const int idx = int(std::find(comps.begin(), comps.end(), component) - comps.begin()) - shift;
+#pragma omp parallel for schedule(static) if (cells >= 65536)
             for (int64_t i = 0; i < cells; i++) out[size_t(i)] = arr[size_t(i * nc + idx)];
         }
     } else {
@@ -989,80 +1259,120 @@ std::vector<double> fold_plane(const OutputSet& o, int axis, int64_t index) {
 }  // namespace
 
 namespace {
-// One pass over the velocity grid for the planes 'idx' normal to 'axis': each plane's derivative along the axis (the
-// grid's line through each point summed with the spectral kernel, 'normal') and its own velocity ('plane', for the two
-// derivatives in it). Every sum runs over the line in the same order as a pass for one plane alone, so a plane comes
-// out the same whichever planes share its pass. Slabs of x-layers: the cached cube, else read off the file on a thread
-// of its own while the one before is summed on all of them.
+// One pass over the velocity grid for the planes 'at' (each normal to its own axis: a map's plane and the colour
+// range's x-planes share a pass): each plane's derivative along its axis (the grid's line through each point summed
+// with the spectral kernel, 'normal') and its own velocity ('plane', for the two derivatives in it). Every sum runs
+// over the line in the same order as a pass for one plane alone, so a plane comes out the same whichever planes share
+// its pass. Slabs of x-layers: the cached cube, else read off the file on a thread of its own while the one before is
+// summed on all of them.
 struct GradPass {
     std::vector<std::vector<double>> normal, plane;
 };
 template <class T>
-GradPass gradient_pass(const OutputSet& o, const FieldFile* vf, int axis, const std::vector<int64_t>& idx,
+GradPass gradient_pass(const OutputSet& o, const FieldFile* vf, const std::vector<PlaneAt>& at,
                        const std::vector<std::vector<double>>& w) {
-    const int64_t n = o.n, row = n * 3, layer = n * row, K = int64_t(idx.size());
+    const int64_t n = o.n, row = n * 3, layer = n * row, K = int64_t(at.size());
     constexpr int64_t bytes = sizeof(T);
     GradPass gp;
     gp.normal.assign(size_t(K), std::vector<double>(static_cast<size_t>(n * n * 3), 0.0));
     gp.plane.assign(size_t(K), std::vector<double>(static_cast<size_t>(n * n * 3), 0.0));
+    std::array<std::vector<int64_t>, 3> by;             // the planes normal to each axis (their places in 'at')
+    for (int64_t k = 0; k < K; k++) by[size_t(at[size_t(k)].axis)].push_back(k);
+    const MfPass* pass = t_pass;                         // (follow_pass_qos in the loops)
     auto sum_slab = [&](const char* base, int64_t s, int64_t e) {
         auto val = [&](int64_t i, int64_t t) {          // value t of x-layer i (s <= i < e)
             T x;
             std::memcpy(&x, base + ((i - s) * layer + t) * bytes, bytes);
             return double(x);
         };
-        if (axis == 0) {                                // normal[t] += w[i] v[i, t], i in order
+        if (!by[0].empty()) {                           // normal[t] += w[i] v[i, t], i in order
+            // a chunk of the layer at a time, every layer of the slab summed into it (its sums stay in the core's
+            // cache), each value made a double once for all the planes
             constexpr int64_t kChunk = 2048;
             const int64_t chunks = (layer + kChunk - 1) / kChunk;
 #pragma omp parallel for schedule(static)
             for (int64_t ch = 0; ch < chunks; ch++) {
-                const int64_t t0 = ch * kChunk, t1 = std::min(layer, t0 + kChunk);
-                for (int64_t i = s; i < e; i++)
-                    for (int64_t k = 0; k < K; k++) {
+                follow_pass_qos(pass);
+                const int64_t t0 = ch * kChunk, m = std::min(layer, t0 + kChunk) - t0;
+                double v[kChunk];
+                for (int64_t i = s; i < e; i++) {
+                    for (int64_t t = 0; t < m; t++) v[t] = val(i, t0 + t);
+                    for (int64_t k : by[0]) {
                         const double wi = w[size_t(k)][size_t(i)];
-                        double* nm = gp.normal[size_t(k)].data();
-                        for (int64_t t = t0; t < t1; t++) nm[t] += wi * val(i, t);
-                        if (i == idx[size_t(k)])
-                            for (int64_t t = t0; t < t1; t++) gp.plane[size_t(k)][size_t(t)] = val(i, t);
+                        double* nm = gp.normal[size_t(k)].data() + t0;
+                        for (int64_t t = 0; t < m; t++) nm[t] += wi * v[t];
+                        if (i == at[size_t(k)].index)
+                            std::copy(v, v + m, gp.plane[size_t(k)].data() + t0);
                     }
+                }
             }
-        } else if (axis == 1) {                         // normal[i, l, c] += v[i, j, l, c] w[j], j in order
+        }
+        if (!by[1].empty()) {                           // normal[i, l, c] += v[i, j, l, c] w[j], j in order
             constexpr int64_t kChunk = 768;
             const int64_t chunks = (row + kChunk - 1) / kChunk;
 #pragma omp parallel for collapse(2) schedule(static)
             for (int64_t i = s; i < e; i++)
                 for (int64_t ch = 0; ch < chunks; ch++) {
+                    follow_pass_qos(pass);
                     const int64_t t0 = ch * kChunk, t1 = std::min(row, t0 + kChunk);
                     for (int64_t j = 0; j < n; j++)
-                        for (int64_t k = 0; k < K; k++) {
+                        for (int64_t k : by[1]) {
                             const double wj = w[size_t(k)][size_t(j)];
                             double* nm = gp.normal[size_t(k)].data() + i * row;
                             for (int64_t t = t0; t < t1; t++) nm[t] += val(i, j * row + t) * wj;
-                            if (j == idx[size_t(k)])
+                            if (j == at[size_t(k)].index)
                                 for (int64_t t = t0; t < t1; t++)
                                     gp.plane[size_t(k)][size_t(i * row + t)] = val(i, j * row + t);
                         }
                 }
-        } else {                                        // normal[i, j, c] += v[i, j, l, c] w[l], l in order
-#pragma omp parallel for collapse(2) schedule(static)
-            for (int64_t i = s; i < e; i++)
-                for (int64_t j = 0; j < n; j++)
-                    for (int64_t k = 0; k < K; k++) {
-                        const double* wk = w[size_t(k)].data();
-                        double acc[3] = {0.0, 0.0, 0.0};
+        }
+        if (!by[2].empty()) {                           // normal[i, j, c] = sum over l of v[i, j, l, c] w[l]
+            // each line made doubles once, a component at a time (contiguous), for all the planes; each sum in kLanes
+            // running sums (l mod kLanes, each in order, added pairwise at the end, then the rest in order): a fixed
+            // order the compiler can put in vector registers, the same for a plane whichever planes share the pass
+            constexpr int64_t kLanes = 8;
+            const int64_t body = n - n % kLanes;
+#pragma omp parallel
+            {
+                std::vector<double> line(static_cast<size_t>(3 * n));
+#pragma omp for collapse(2) schedule(static)
+                for (int64_t i = s; i < e; i++)
+                    for (int64_t j = 0; j < n; j++) {
+                        if (j % 64 == 0) follow_pass_qos(pass);
+                        double* lc[3] = {line.data(), line.data() + n, line.data() + 2 * n};
                         for (int64_t l = 0; l < n; l++)
-                            for (int c = 0; c < 3; c++) acc[c] += val(i, j * row + l * 3 + c) * wk[l];
-                        for (int c = 0; c < 3; c++) {
-                            gp.normal[size_t(k)][size_t((i * n + j) * 3 + c)] = acc[c];
-                            gp.plane[size_t(k)][size_t((i * n + j) * 3 + c)] = val(i, j * row + idx[size_t(k)] * 3 + c);
+                            for (int c = 0; c < 3; c++) lc[c][l] = val(i, j * row + l * 3 + c);
+                        for (int64_t k : by[2]) {
+                            const double* wk = w[size_t(k)].data();
+                            const size_t at_ij = size_t((i * n + j) * 3);
+                            for (int c = 0; c < 3; c++) {
+                                const double* x = lc[c];
+                                double a[kLanes] = {};
+                                for (int64_t l = 0; l < body; l += kLanes)
+                                    for (int64_t q = 0; q < kLanes; q++) a[q] += x[l + q] * wk[l + q];
+                                double sum = ((a[0] + a[1]) + (a[2] + a[3])) + ((a[4] + a[5]) + (a[6] + a[7]));
+                                for (int64_t l = body; l < n; l++) sum += x[l] * wk[l];
+                                gp.normal[size_t(k)][at_ij + size_t(c)] = sum;
+                                gp.plane[size_t(k)][at_ij + size_t(c)] = x[at[size_t(k)].index];
+                            }
                         }
                     }
+            }
         }
     };
     Bytes cube = cached_cube(vf->path, n * layer * bytes, std::nullopt);
-    const int64_t step = std::max<int64_t>(1, (int64_t(64) << 20) / (layer * bytes));
+    // slabs of 64 MB; planes normal to x sum every layer into a whole layer of their own, so the slabs read off the file
+    // are larger for them (each slab is one sweep over those sums, which no cache holds), and the cached cube is one slab
+    int64_t step = std::max<int64_t>(1, (int64_t(64) << 20) / (layer * bytes));
+    if (!by[0].empty()) step = std::max(step, std::min(n, budget_now() / 8 / (2 * layer * bytes)));
     if (cube) {
-        for (int64_t s = 0; s < n; s += step) sum_slab(cube->data() + s * layer * bytes, s, std::min(n, s + step));
+        const int64_t cstep = by[0].empty() ? step : n;
+        auto cpu_left = std::chrono::steady_clock::duration(std::chrono::seconds(2));
+        for (int64_t s = 0; s < n; s += cstep) {
+            boost_pass_if_asked();
+            yield_cpu_to_maps(cpu_left);
+            sum_slab(cube->data() + s * layer * bytes, s, std::min(n, s + cstep));
+        }
         check_lost(vf->path, cube);
         return gp;
     }
@@ -1087,8 +1397,19 @@ GradPass gradient_pass(const OutputSet& o, const FieldFile* vf, int axis, const 
         for (auto& t : ts) t.join();
         if (err) std::rethrow_exception(err);
     };
+    // work ahead of the user lets a map being made read first (its slabs would queue the map's reads behind them)
+    auto pause_left = std::chrono::steady_clock::duration(std::chrono::seconds(30));
+    std::atomic<bool> paused{false};
+    auto cpu_left = std::chrono::steady_clock::duration(std::chrono::seconds(2));
+    auto yield = [&] {
+        boost_pass_if_asked();
+        if (t_background > 0 && t_urgent == 0 && !t_boosted) yield_to_maps(nullptr, pause_left, paused);
+        yield_cpu_to_maps(cpu_left);
+    };
+    yield();
     read_slab(cur, 0);
     for (int64_t s = 0; s < n; s += step) {
+        yield();
         std::exception_ptr err;
         std::thread ahead;
         if (s + step < n)
@@ -1112,28 +1433,93 @@ GradPass gradient_pass(const OutputSet& o, const FieldFile* vf, int axis, const 
     return gp;
 }
 
-// the gradient planes g[p * 9 + a * 3 + b] = dv_a/dx_b of the planes 'idx' normal to 'axis', one pass for all
-std::vector<std::vector<double>> compute_gradient_planes(const OutputSet& o, const FieldFile* vf, int axis,
-                                                         const std::vector<int64_t>& idx) {
+// the gradient planes g[p * 9 + a * 3 + b] = dv_a/dx_b of the planes 'at' (each normal to its axis), one pass for all
+std::vector<std::vector<double>> compute_gradient_planes(const OutputSet& o, const FieldFile* vf,
+                                                         const std::vector<PlaneAt>& at) {
     const int64_t n = o.n;
-    for (int64_t index : idx)
-        if (axis < 0 || axis > 2 || index < 0 || index >= n)
-            throw std::runtime_error("plane " + std::to_string(index) + " along axis " + std::to_string(axis) +
+    for (const PlaneAt& p : at)
+        if (p.axis < 0 || p.axis > 2 || p.index < 0 || p.index >= n)
+            throw std::runtime_error("plane " + std::to_string(p.index) + " along axis " + std::to_string(p.axis) +
                                      " is outside an " + std::to_string(n) + "^3 grid");
     const double box = o.length()[0];
     const auto Kd = derivative_kernel(n, box);
     std::vector<std::vector<double>> w;
-    for (int64_t index : idx) {
+    for (const PlaneAt& p : at) {
         std::vector<double> wk(static_cast<size_t>(n));
-        for (int64_t j = 0; j < n; j++) wk[size_t(j)] = Kd[size_t(((index - j) % n + n) % n)];
+        for (int64_t j = 0; j < n; j++) wk[size_t(j)] = Kd[size_t(((p.index - j) % n + n) % n)];
         w.push_back(std::move(wk));
     }
-    GradPass gp = o.bytes == 4 ? gradient_pass<float>(o, vf, axis, idx, w) : gradient_pass<double>(o, vf, axis, idx, w);
-    int rest[2], r = 0;
-    for (int a = 0; a < 3; a++)
-        if (a != axis) rest[r++] = a;
+    GradPass gp;
+    bool made = false;
+    if (auto g = o.bytes == 4 ? gradient_sums() : nullptr) {
+        const int64_t layer = n * n * 3 * 4;
+        const std::string key = vf->path + "|" + file_identity(vf->path).value_or("");
+        // the file in the cube cache (loaded if it fits); not when the GPU keeps the grid already: no reads then
+        Bytes cube;
+        if (g->holds(key, n)) {
+            if (const auto ck = cube_key(vf->path)) {
+                std::lock_guard<std::mutex> l(g_lock);
+                cube = find_cube_locked(*ck);
+            }
+        } else {
+            cube = cached_cube(vf->path, n * layer, std::nullopt);
+        }
+        std::unique_ptr<ReadFd> in;
+        // work ahead of the user lets a map being made read first, as gradient_pass does (read runs on the GPU's thread)
+        const bool background = t_background > 0;
+        auto pause_left = std::chrono::steady_clock::duration(std::chrono::seconds(30));
+        std::atomic<bool> paused{false};
+        auto read = [&](int64_t s, int64_t e, char* out) {     // in 4 parts side by side, as gradient_pass reads
+            if (background) yield_to_maps(nullptr, pause_left, paused);
+            if (!in) in = std::make_unique<ReadFd>(vf->path);
+            const int64_t total = (e - s) * layer, part = (total + 3) / 4;
+            std::exception_ptr err;
+            std::mutex m;
+            std::vector<std::thread> ts;
+            for (int64_t p0 = 0; p0 < total; p0 += part)
+                ts.emplace_back([&, p0] {
+                    try {
+                        in->read(out + p0, std::min(part, total - p0), s * layer + p0);
+                    } catch (...) {
+                        std::lock_guard<std::mutex> l(m);
+                        if (!err) err = std::current_exception();
+                    }
+                });
+            for (auto& t : ts) t.join();
+            if (err) std::rethrow_exception(err);
+        };
+        std::vector<int> axes;
+        std::vector<int64_t> idx;
+        for (const PlaneAt& p : at) axes.push_back(p.axis), idx.push_back(p.index);
+        made = g->sums(key, cube ? cube->data() : nullptr, n, read, axes, idx, w, gp.normal, gp.plane);
+        if (made && cube) check_lost(vf->path, cube);
+    }
+    // (the GPU may take the grid for the passes after this) -- only for a map the user waits for: a pass ahead of
+    // the user (another field's ranges or slices while the density is shown) copied the 12.9 GB grid to the GPU on
+    // the Mac for nothing
+    if (!made && o.bytes == 4 && t_background == 0)
+        if (auto g = gradient_sums()) {
+            const int64_t layer = n * n * 3 * 4;
+            const std::string key = vf->path + "|" + file_identity(vf->path).value_or("");
+            if (!g->holds(key, n))
+                if (Bytes cube = cached_cube(vf->path, n * layer, std::nullopt)) g->warm(key, n, cube, cube->data());
+        }
+    if (!made) {
+        const bool in_memory = cube_kept(vf->path);         // (a pass from memory: its time tells the GPU's choice)
+        const auto t0 = std::chrono::steady_clock::now();
+        gp = o.bytes == 4 ? gradient_pass<float>(o, vf, at, w) : gradient_pass<double>(o, vf, at, w);
+        if (auto g = o.bytes == 4 && in_memory ? gradient_sums() : nullptr)
+            g->cpu_pass(n, at.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
+    }
     std::vector<std::vector<double>> out;
-    for (size_t q = 0; q < idx.size(); q++) {
+    const MfPass* pass = t_pass;
+    for (size_t q = 0; q < at.size(); q++) {
+#pragma omp parallel
+        follow_pass_qos(pass);                          // (a boost asked during the sums, taken before the planes')
+        const int axis = at[q].axis;
+        int rest[2], r = 0;
+        for (int a = 0; a < 3; a++)
+            if (a != axis) rest[r++] = a;
         std::vector<double> g(static_cast<size_t>(n * n * 9));
         std::vector<double> d(static_cast<size_t>(n * n * 3));
         const std::vector<double>& normal = gp.normal[q];
@@ -1155,117 +1541,185 @@ std::vector<std::vector<double>> compute_gradient_planes(const OutputSet& o, con
 }  // namespace
 
 namespace {
-// mean_field_gradient_plane for several planes: the cached ones as kept, the rest found in one pass and kept as one
-std::vector<std::shared_ptr<const std::vector<double>>> gradient_planes(const OutputSet& o, int axis,
-                                                                        const std::vector<int64_t>& indices) {
+// mean_field_gradient_plane for several planes: the kept ones as kept (either store), the rest found in one pass and
+// kept, each in its store: a map's planes within the largest of kMfPlaneBytes, two planes and a quarter of the cube
+// budget (room for the planes made ahead while scrolling), the colour range's while all of a pass's fit a quarter of the cube budget (else none: a range that
+// cannot be kept whole would need its pass again anyway)
+std::vector<std::shared_ptr<const std::vector<double>>> gradient_planes(const OutputSet& o,
+                                                                        const std::vector<PlaneAt>& at) {
     const FieldFile* vf = o.file("velocity");
     if (!vf) throw std::runtime_error("no velocity grid");
     const auto key = cube_key(vf->path);
     if (!key) throw std::runtime_error(vf->path + " cannot be read");
-    std::vector<std::shared_ptr<const std::vector<double>>> out(indices.size());
-    std::vector<int64_t> missing;
+    std::vector<std::shared_ptr<const std::vector<double>>> out(at.size());
+    std::vector<PlaneAt> missing;
+    std::vector<std::pair<size_t, std::shared_ptr<MfPass>>> waits;     // (plane asked for, the pass finding it)
+    auto mine = std::make_shared<MfPass>();
     {
         std::lock_guard<std::mutex> l(g_lock);
-        for (size_t q = 0; q < indices.size(); q++) {
-            const MfKey k{*key, axis, indices[q], o.length()[0]};
-            for (auto it = g_mf.begin(); it != g_mf.end(); ++it)
-                if (it->first == k) {
-                    g_mf.splice(g_mf.end(), g_mf, it);
-                    out[q] = g_mf.back().second;
-                    break;
+        for (size_t q = 0; q < at.size(); q++) {
+            const MfKey k{*key, at[q].axis, at[q].index, o.length()[0]};
+            for (auto* store : {&g_mf, &g_mf_range}) {
+                for (auto it = store->begin(); it != store->end(); ++it)
+                    if (it->first == k) {
+                        store->splice(store->end(), *store, it);
+                        out[q] = store->back().second;
+                        break;
+                    }
+                if (out[q]) break;
+            }
+            if (out[q]) continue;
+            std::shared_ptr<MfPass> other;
+            for (const auto& p : g_mf_passes)
+                if (std::find(p->keys.begin(), p->keys.end(), k) != p->keys.end()) other = p;
+            if (other) waits.emplace_back(q, other);
+            else if (std::find(missing.begin(), missing.end(), at[q]) == missing.end()) {
+                missing.push_back(at[q]);
+                mine->keys.push_back(k);
+            }
+        }
+        mine->background = t_background > 0 && t_urgent == 0;
+        if (!missing.empty()) g_mf_passes.push_back(mine);
+    }
+    if (!missing.empty()) {
+        std::vector<std::vector<double>> found;
+        struct PassScope {                          // (t_pass for boost_pass_if_asked; back at utility after a boost)
+            explicit PassScope(MfPass* p) { t_pass = p; }
+            ~PassScope() {
+                t_pass = nullptr;
+                if (t_boosted) {
+                    t_boosted = false;
+                    if (t_background > 0 && t_urgent == 0) (void)lower_thread_qos();
                 }
-            if (!out[q] && std::find(missing.begin(), missing.end(), indices[q]) == missing.end())
-                missing.push_back(indices[q]);
+            }
+        };
+        try {
+            const PassScope scope(mine.get());
+            found = compute_gradient_planes(o, vf, missing);
+        } catch (...) {
+            std::lock_guard<std::mutex> l(g_lock);
+            mine->done = mine->failed = true;
+            g_mf_passes.remove(mine);
+            g_mf_cv.notify_all();
+            throw;
+        }
+        std::lock_guard<std::mutex> l(g_lock);
+        for (auto* store : {&g_mf, &g_mf_range})
+            store->remove_if([&](const auto& e) { return e.first.key.path == key->path && !(e.first.key == *key); });
+        const int64_t nb = int64_t(o.n * o.n * 9 * int64_t(sizeof(double)));
+        int64_t ranged = 0;
+        for (const PlaneAt& p : missing) ranged += p.range ? nb : 0;
+        const bool keep_range = ranged <= budget_now() / 4;
+        for (size_t m = 0; m < missing.size(); m++) {
+            auto g = std::make_shared<const std::vector<double>>(std::move(found[m]));
+            mine->got.push_back(g);
+            for (size_t q = 0; q < at.size(); q++)
+                if (at[q] == missing[m]) out[q] = g;
+            auto& store = missing[m].range ? g_mf_range : g_mf;
+            const int64_t budget = missing[m].range ? (keep_range ? budget_now() / 4 : 0)
+                                                    : std::max({kMfPlaneBytes, 2 * nb, budget_now() / 4});
+            if (nb <= budget) {
+                int64_t used = 0;
+                for (const auto& e : store) used += int64_t(e.second->size() * sizeof(double));
+                while (!store.empty() && used + nb > budget) {
+                    used -= int64_t(store.front().second->size() * sizeof(double));
+                    store.pop_front();
+                }
+                store.emplace_back(mine->keys[m], g);
+            }
+        }
+        mine->done = true;
+        g_mf_passes.remove(mine);
+        g_mf_cv.notify_all();
+    }
+    if (waits.empty()) return out;
+    std::vector<PlaneAt> again;                          // (another pass failed: found here)
+    std::vector<size_t> again_q;
+    {
+        const ForegroundRead::Pause pause;      // (a pass ahead of the user finds them: it goes on meanwhile)
+        std::unique_lock<std::mutex> l(g_lock);
+        for (auto& [q, p] : waits) {
+            if ((t_background == 0 || t_urgent > 0) && p->background && !p->boost.exchange(true)) {   // (its maker speeds up)
+                static const bool times = std::getenv("LAMINA_RANGE_TIMES") != nullptr;
+                if (times) std::fprintf(stderr, "range: a pass ahead asked to boost (a %s waits on it)\n", t_urgent ? "range" : "map");
+            }
+            g_mf_cv.wait(l, [&] { return p->done; });
+            if (!p->failed) {
+                const MfKey k{*key, at[q].axis, at[q].index, o.length()[0]};
+                const size_t i = size_t(std::find(p->keys.begin(), p->keys.end(), k) - p->keys.begin());
+                if (i < p->got.size()) out[q] = p->got[i];
+            }
+            if (!out[q]) again.push_back(at[q]), again_q.push_back(q);
         }
     }
-    if (missing.empty()) return out;
-    auto found = compute_gradient_planes(o, vf, axis, missing);
-    std::lock_guard<std::mutex> l(g_lock);
-    g_mf.remove_if([&](const auto& e) { return e.first.key.path == key->path && !(e.first.key == *key); });
-    for (size_t m = 0; m < missing.size(); m++) {
-        auto g = std::make_shared<const std::vector<double>>(std::move(found[m]));
-        for (size_t q = 0; q < indices.size(); q++)
-            if (indices[q] == missing[m]) out[q] = g;
-        const int64_t nb = int64_t(g->size() * sizeof(double)), budget = std::min(kMfPlaneBytes, budget_now() / 4);
-        if (nb <= budget) {
-            int64_t used = 0;
-            for (const auto& e : g_mf) used += int64_t(e.second->size() * sizeof(double));
-            while (!g_mf.empty() && used + nb > budget) {
-                used -= int64_t(g_mf.front().second->size() * sizeof(double));
-                g_mf.pop_front();
-            }
-            g_mf.emplace_back(MfKey{*key, axis, missing[m], o.length()[0]}, g);
-        }
+    if (!again.empty()) {
+        auto g = gradient_planes(o, again);
+        for (size_t i = 0; i < again.size(); i++) out[again_q[i]] = g[i];
     }
     return out;
 }
 }  // namespace
 
+void prefetch_mean_field(const OutputSet& o, int axis, const std::vector<int64_t>& indices) {
+    if (indices.empty() || o.dim != 3 || !o.box || !o.file("velocity")) return;
+    const int64_t n = o.n, per = 6 * 8 * n * n;
+    const size_t group = size_t(std::clamp<int64_t>(budget_now() / 4 / std::max<int64_t>(1, per), 1, 32));
+    for (size_t b = 0; b < indices.size(); b += group) {
+        std::vector<PlaneAt> at;
+        for (size_t i = b; i < std::min(indices.size(), b + group); i++)
+            if (indices[i] >= 0 && indices[i] < n) at.push_back(PlaneAt{axis, indices[i], false});
+        if (!at.empty()) gradient_planes(o, at);
+    }
+}
+
+std::vector<std::vector<double>> mean_field_gradient_planes(const OutputSet& o, int axis,
+                                                            const std::vector<int64_t>& indices) {
+    std::vector<PlaneAt> at;
+    for (int64_t i : indices) at.push_back(PlaneAt{axis, i, false});
+    std::vector<std::vector<double>> out;
+    for (const auto& p : gradient_planes(o, at)) out.push_back(*p);
+    return out;
+}
+
 std::vector<double> mean_field_gradient_plane(const OutputSet& o, int axis, int64_t index) {
-    return *gradient_planes(o, axis, {index})[0];
+    return *gradient_planes(o, {PlaneAt{axis, index, false}})[0];
 }
 
 std::vector<double> mean_field_from_gradient(const std::vector<double>& g, int64_t cells, const std::string& name,
-                                             int bytes, std::optional<double> scale_factor,
-                                             std::optional<double> hubble_h, double lambda_th) {
-    auto combine = [&](const std::vector<std::tuple<int, int, double>>& t, int64_t i) {
-        double s = 0.0;
-        for (const auto& [a, b, coef] : t) s = s + coef * g[size_t(i * 9 + a * 3 + b)];
-        return s;
-    };
-    if (name == "vweb" || name == "vweb_eigenvalues") {
-        const auto tensor = velgrad_terms("vweb_tensor");
-        const double sqrt_a = scale_factor && *scale_factor > 0 ? std::sqrt(*scale_factor) : 1.0;
-        const double h0 = hubble_h && *hubble_h > 0 ? 100.0 * *hubble_h : 1.0;
-        const double norm = -sqrt_a / (2.0 * h0);
-        const bool eig = name == "vweb_eigenvalues";
-        std::vector<double> out(static_cast<size_t>(cells * (eig ? 3 : 1)));
-#pragma omp parallel for schedule(static)
-        for (int64_t i = 0; i < cells; i++) {
-            double c[6];
-            for (int k = 0; k < 6; k++) c[k] = norm * to_real(combine(tensor[size_t(k)], i), bytes);
-            double e[3];
-            eigen3_desc(c[0], c[1], c[2], c[3], c[4], c[5], e);
-            if (eig) {
-                for (int k = 0; k < 3; k++) out[size_t(i * 3 + k)] = to_real(e[k], bytes);
-            } else {
-                int count = 0;
-                for (int k = 0; k < 3; k++)
-                    count += bytes == 4 ? int(float(e[k]) > float(lambda_th)) : int(e[k] > lambda_th);
-                out[size_t(i)] = double(count);
-            }
-        }
-        return out;
-    }
+                                             int bytes) {
+    // (the terms flattened once: a component's (offset, coef) pairs, summed in the order the table gives them)
     const auto terms = velgrad_terms(name);
     const int nc = int(terms.size());
+    std::vector<int> start(size_t(nc) + 1, 0), off;
+    std::vector<double> coef;
+    for (int c = 0; c < nc; c++) {
+        for (const auto& [a, b, k] : terms[size_t(c)]) off.push_back(a * 3 + b), coef.push_back(k);
+        start[size_t(c) + 1] = int(off.size());
+    }
     std::vector<double> out(static_cast<size_t>(cells * nc));
-#pragma omp parallel for schedule(static)
-    for (int64_t i = 0; i < cells; i++)
-        for (int c = 0; c < nc; c++) out[size_t(i * nc + c)] = to_real(combine(terms[size_t(c)], i), bytes);
+#pragma omp parallel for schedule(static) if (cells >= 16384)
+    for (int64_t i = 0; i < cells; i++) {
+        const double* gi = g.data() + i * 9;
+        for (int c = 0; c < nc; c++) {
+            double s = 0.0;
+            for (int t = start[size_t(c)]; t < start[size_t(c) + 1]; t++) s = s + coef[size_t(t)] * gi[off[size_t(t)]];
+            out[size_t(i * nc + c)] = to_real(s, bytes);
+        }
+    }
     return out;
 }
 
 namespace {
 // the grid 'lamina meanfield' wrote of a mean-field derivative, when it did
 std::optional<FieldFile> written_mean_field(const OutputSet& o, const std::string& name) {
-    const FieldFile* vel = o.file("velocity");
-    if (!vel || o.dim != 3 || !o.box) return std::nullopt;
-    const auto written = mean_field_files(vel->path, o.length()[0]);
-    const auto it = written.find(name);
-    if (it == written.end()) return std::nullopt;
-    const int nc = ncomp_of(name, 3);
-    struct stat st {};
-    if (::stat(it->second.c_str(), &st) != 0 || int64_t(st.st_size) != o.n * o.n * o.n * nc * o.bytes) return std::nullopt;
-    return FieldFile{name, it->second, nc, vel->averaged};
+    const std::string path = o.mean_field_file(name);
+    if (path.empty()) return std::nullopt;
+    return FieldFile{name, path, ncomp_of(name, 3), o.file("velocity")->averaged};
 }
 
 // a mean-field derivative's values on a plane from its velocity gradient there
 std::vector<double> mean_values(const OutputSet& o, const std::string& name, const std::vector<double>& g) {
-    const bool web = name == "vweb" || name == "vweb_eigenvalues";
-    const auto a = o.redshift ? std::optional<double>(1.0 / (1.0 + *o.redshift)) : std::nullopt;
-    return mean_field_from_gradient(g, o.n * o.n, name, o.bytes, a, web ? o.header_hubble() : std::nullopt,
-                                    web ? run_lambda_th(o.root + ".runlog") : 0.3);
+    return mean_field_from_gradient(g, o.n * o.n, name, o.bytes);
 }
 
 // the plane a map takes its values from: as stored (components last), or the mean field from the velocity
@@ -1274,16 +1728,19 @@ std::vector<double> slice_source(const OutputSet& o, const std::string& name, in
     const bool mean = o.from_velocity(name, gradient);
     if (mean) {
         if (const auto ff = written_mean_field(o, name)) return raw_plane(o, *ff, axis, index);
-        return mean_values(o, name, mean_field_gradient_plane(o, axis, index));
+        const auto gp = gradient_planes(o, {PlaneAt{axis, index, false}})[0];      // (shared, not copied: 9 n^2 doubles)
+        return mean_values(o, name, *gp);
     }
     const FieldFile* f = o.file(name);
     if (!f) throw std::runtime_error("no " + name + " grid");
     return raw_plane(o, *f, axis, index);
 }
+
 }  // namespace
 
-Plane slice(const OutputSet& o, const std::string& name, int axis, std::optional<int64_t> index_in,
-            const std::string& component, const std::string& gradient) {
+namespace {
+Plane make_slice(const OutputSet& o, const std::string& name, int axis, std::optional<int64_t> index_in,
+                 const std::string& component, const std::string& gradient) {
     const int64_t index = index_in ? *index_in : o.n / 2;
     const int64_t n = o.n;
     Plane p = make_plane(n, n);
@@ -1309,11 +1766,47 @@ Plane slice(const OutputSet& o, const std::string& name, int axis, std::optional
     p.v = component_values(o, name, slice_source(o, name, axis, index, gradient), n * n, component);
     return p;
 }
+}  // namespace
+
+Plane slice(const OutputSet& o, const std::string& name, int axis, std::optional<int64_t> index_in,
+            const std::string& component, const std::string& gradient) {
+    const int64_t index = index_in ? *index_in : o.n / 2;
+    const FieldFile* f =
+        o.dim == 3 && name != "caustic" && !o.from_velocity(name, gradient) ? o.file(name) : nullptr;
+    const auto key = f ? cube_key(f->path) : std::nullopt;
+    if (!key || index < 0 || index >= o.n) return make_slice(o, name, axis, index_in, component, gradient);
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        for (auto it = g_recent.begin(); it != g_recent.end(); ++it)
+            if (it->axis == axis && it->index == index && it->name == name && it->component == component &&
+                it->key == *key) {
+                g_recent.splice(g_recent.end(), g_recent, it);
+                Plane p = make_plane(o.n, o.n);
+                p.v = *g_recent.back().v;
+                return p;
+            }
+    }
+    Plane p = make_slice(o, name, axis, index_in, component, gradient);
+    auto v = std::make_shared<const std::vector<double>>(p.v);
+    {
+        std::lock_guard<std::mutex> l(g_lock);
+        g_recent.remove_if([&](const RecentPlane& r) { return r.key.path == key->path && !(r.key == *key); });
+        g_recent.push_back(RecentPlane{*key, name, component, axis, index, std::move(v)});
+        int64_t used = 0;
+        for (const auto& r : g_recent) used += int64_t(r.v->size() * sizeof(double));
+        while (g_recent.size() > 1 && used > recent_budget()) {
+            used -= int64_t(g_recent.front().v->size() * sizeof(double));
+            g_recent.pop_front();
+        }
+    }
+    return p;
+}
 
 std::vector<Plane> slices(const OutputSet& o, const std::string& name, int axis, const std::vector<int64_t>& indices,
-                          const std::string& component, const std::string& gradient) {
+                          const std::string& component, const std::string& gradient, bool range,
+                          std::optional<std::pair<int, int64_t>> also) {
     std::vector<Plane> out;
-    const bool batch = indices.size() > 1 && o.dim == 3 && o.box && o.from_velocity(name, gradient) &&
+    const bool batch = (indices.size() > 1 || also) && o.dim == 3 && o.box && o.from_velocity(name, gradient) &&
                        o.file("velocity") && !written_mean_field(o, name);
     if (!batch) {
         for (int64_t i : indices) out.push_back(slice(o, name, axis, i, component, gradient));
@@ -1325,7 +1818,10 @@ std::vector<Plane> slices(const OutputSet& o, const std::string& name, int axis,
     const size_t group = size_t(std::clamp<int64_t>(budget_now() / 4 / std::max<int64_t>(1, per), 1, 32));
     for (size_t b = 0; b < indices.size(); b += group) {
         const std::vector<int64_t> part(indices.begin() + b, indices.begin() + std::min(indices.size(), b + group));
-        auto g = gradient_planes(o, axis, part);
+        std::vector<PlaneAt> at;
+        for (int64_t i : part) at.push_back(PlaneAt{axis, i, range});
+        if (b == 0 && also) at.push_back(PlaneAt{also->first, also->second, false});    // (kept as a map's plane)
+        auto g = gradient_planes(o, at);
         for (size_t q = 0; q < part.size(); q++) {
             Plane p = make_plane(n, n);
             p.v = component_values(o, name, mean_values(o, name, *g[q]), n * n, component);
@@ -1364,7 +1860,7 @@ Plane map_plane(const OutputSet& o, const std::string& name, int axis, int64_t i
 }
 
 std::string average_why_not(const std::string& name, const std::string& component) {
-    if (name == "tweb" || name == "vweb" || component == "class") return "a class map shows one plane";
+    if (component == "class") return "a class map shows one plane";
     if (name == "caustic" || name == "caustic_class" || name == "hidden_streams")
         return "a map of flags shows one plane";
     return "";
@@ -1484,7 +1980,7 @@ std::pair<double, double> cube_range(const OutputSet& o, const std::string& name
     if (o.dim == 2) {
         all = slice(o, name, 2, 0, component, gradient).v;
     } else {
-        for (const Plane& p : slices(o, name, 0, range_planes(o.n, planes), component, gradient)) {
+        for (const Plane& p : slices(o, name, 0, range_planes(o.n, planes), component, gradient, true)) {
             all.insert(all.end(), p.v.begin(), p.v.end());
         }
     }
@@ -1682,14 +2178,14 @@ std::shared_ptr<const OutputSet> coarse_output(const std::shared_ptr<const Outpu
     }
     std::shared_ptr<const OutputSet> made;
     if (!vouched.empty()) {
-        const std::string root = (fs::path(vouched.begin()->second).parent_path() / o->prefix).string();
+        const std::string root = (fs::path(vouched.begin()->second).parent_path() / o->prefix).generic_string();
         auto c = std::make_shared<OutputSet>(root, o->box, o->redshift, o->title, 3, o->sim, o->snap);
         std::set<std::string> keep;
-        for (const auto& [k, v] : vouched) keep.insert(fs::path(v).lexically_normal().string());
+        for (const auto& [k, v] : vouched) keep.insert(fs::path(v).lexically_normal().generic_string());
         std::vector<FieldFile> files;
         if (c->n == level)
             for (const auto& f : c->files)
-                if (keep.count(fs::path(f.path).lexically_normal().string())) files.push_back(f);
+                if (keep.count(fs::path(f.path).lexically_normal().generic_string())) files.push_back(f);
         c->files = files;
         c->parent = o;
         c->level = level;
@@ -1814,7 +2310,6 @@ std::string smooth3d_kind(const OutputSet& o, const std::string& name, const std
     if (o.dim != 3) return "a 2D grid is its one plane";
     if (hires) return "a hi-res slice is a plane of points, not a slice of the grid";
     if (name == "caustic" && fold_exact(o)) return "the fold map is computed slice by slice";
-    if (name == "tweb" || name == "vweb") return "a class map is not smoothed";
     if (is_derived || (gradient == "mean-field" && o.gradient_family(name, gradient) == "mean" &&
                        o.estimator_label() == "PS-DTFE" && !o.face_gradient())) {
         bool written = false;
@@ -1826,8 +2321,9 @@ std::string smooth3d_kind(const OutputSet& o, const std::string& name, const std
                           int64_t(st.st_size) == o.n * o.n * o.n * ncomp_of(name, 3) * o.bytes;
             }
         }
-        return written ? "the mean field from the velocity is smoothed in 2D only"
-                       : "this map is computed slice by slice from the velocity (the mean field)";
+        return written ? "the pipeline's mean-field grid is smoothed in 2D only"
+                       : "this map is computed slice by slice from the velocity (the mean field): this output's "
+                         "mean-field grids are not written (Runs tab: Write mean-field grids)";
     }
     return "";
 }
@@ -2014,6 +2510,68 @@ bool loading(const std::string& key) {
     return g_loading.count(key) > 0;
 }
 
+namespace {
+// component_values for a whole chunk of a grid file, straight from its bytes, for a field that is not a curl: a scalar,
+// a vector's norm, one component or a tensor's trace (the same numbers, in the same order of operations); mode -1:
+// another case (component_values itself)
+struct DirectValues {
+    int mode = -1;                       // 0 the value, 1 the norm, 2 component idx, 3 the trace of a d x d tensor
+    int idx = 0, d = 0;
+    double factor = 1.0;
+    DirectValues(const OutputSet& o, const std::string& name, const std::string& component_in) {
+        if (is_curl_field(name)) return;
+        const int nc = o.ncomp(name);
+        factor = o.velocity_factor(name);
+        if (nc <= 1) {
+            mode = 0;
+            return;
+        }
+        const auto comps = components(name, nc, o.dim);
+        const std::string component =
+            std::find(comps.begin(), comps.end(), component_in) == comps.end() ? comps[0] : component_in;
+        if (component == "norm") {
+            mode = 1;
+        } else if (component.rfind("trace", 0) == 0) {
+            mode = 3;
+            d = int(std::lround(std::sqrt(double(nc))));
+        } else {
+            const int shift = comps[0] == "norm" || comps[0].rfind("trace", 0) == 0 ? 1 : 0;
+            idx = int(std::find(comps.begin(), comps.end(), component) - comps.begin()) - shift;
+            mode = 2;
+        }
+    }
+    template <class T>
+    void run(const char* bytes, int64_t c0, int64_t c1, int64_t nc, float* dst) const {
+        auto at = [&](int64_t i) {
+            T x;
+            std::memcpy(&x, bytes + i * int64_t(sizeof(T)), sizeof(T));
+            return double(x);
+        };
+        for (int64_t t = c0; t < c1; t++) {
+            const int64_t b = t * nc;
+            double v;
+            if (mode == 0) {
+                v = at(b);
+            } else if (mode == 1) {
+                double acc = 0.0;
+                for (int64_t c = 0; c < nc; c++) {
+                    const double x = at(b + c);
+                    acc += x * x;
+                }
+                v = std::sqrt(acc);
+            } else if (mode == 2) {
+                v = at(b + idx);
+            } else {
+                double s = 0.0;
+                for (int c = 0; c < d; c++) s += at(b + c * d + c);
+                v = s;
+            }
+            dst[t - c0] = float(v * factor);
+        }
+    }
+};
+}  // namespace
+
 void load_full(const FullLoadPlan& plan, LoadProgress& progress) {
     struct End {
         const FullLoadPlan& p;
@@ -2052,36 +2610,99 @@ void load_full(const FullLoadPlan& plan, LoadProgress& progress) {
         gen = g_drop_gen;
         make_room_locked(out_bytes);
     }
-    auto out = std::make_shared<std::vector<float>>(static_cast<size_t>(cells));
+    auto out = std::make_shared<CompCube>(static_cast<size_t>(cells));      // (every value written below)
     const int64_t layer = n * n * nc * item;
     const int64_t step = std::max<int64_t>(1, kReadChunk / layer);
     const int fd = ::open(f->path.c_str(), O_RDONLY | O_CLOEXEC);
-    if (fd < 0) throw std::runtime_error(fs::path(f->path).filename().string() + " cannot be read");
+    if (fd < 0) throw std::runtime_error(fs::path(f->path).filename().generic_string() + " cannot be read");
     struct Close {
         int fd;
         ~Close() { ::close(fd); }
     } closer{fd};
-    std::vector<char> buf;
-    std::vector<double> arr;
-    for (int64_t i0 = 0; i0 < n; i0 += step) {
+#ifdef POSIX_FADV_SEQUENTIAL
+    (void)::posix_fadvise(fd, 0, off_t(n * layer), POSIX_FADV_SEQUENTIAL);
+#endif
+    // the next chunk read (by the disk's readers side by side, warm()'s choice) while this one's values are made on
+    // every core; maps being made go first between chunks (at most 30 s in all), as warm() lets them
+    const int readers = std::max(1, known_readers(fd));
+    const bool yields = t_foreground == 0;
+    std::chrono::steady_clock::duration pause_left = std::chrono::seconds(30);
+    std::atomic<bool> waited{false};
+    auto read_chunk = [&](std::vector<char>& buf, int64_t i0) {
         if (progress.cancel.load()) throw LoadCancelled("the load was stopped");
-        const int64_t k = std::min(step, n - i0), want = k * layer;
+        if (yields && !yield_to_maps(&progress, pause_left, waited)) throw LoadCancelled("the load was stopped");
+        const int64_t want = std::min(step, n - i0) * layer, part = (want + readers - 1) / readers;
         buf.resize(size_t(want));
-        int64_t got = 0;
-        while (got < want) {
-            const ssize_t r = ::pread(fd, buf.data() + got, size_t(want - got), off_t(i0 * layer + got));
-            if (r < 0 && errno == EINTR) continue;
-            if (r <= 0)
-                throw std::runtime_error(fs::path(f->path).filename().string() +
-                                         (r == 0 ? ": shorter than its grid" : ": cannot be read"));
-            got += r;
+        std::exception_ptr err;
+        std::mutex m;
+        auto piece = [&](int64_t p0) {
+            try {
+                const int64_t end = std::min(want, p0 + part);
+                int64_t got = p0;
+                while (got < end) {
+                    const ssize_t r = ::pread(fd, buf.data() + got, size_t(end - got), off_t(i0 * layer + got));
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0)
+                        throw std::runtime_error(fs::path(f->path).filename().generic_string() +
+                                                 (r == 0 ? ": shorter than its grid" : ": cannot be read"));
+                    got += r;
+                }
+            } catch (...) {
+                std::lock_guard<std::mutex> l(m);
+                if (!err) err = std::current_exception();
+            }
+        };
+        std::vector<std::thread> ts;
+        for (int64_t p0 = part; p0 < want; p0 += part) ts.emplace_back(piece, p0);
+        piece(0);
+        for (auto& t : ts) t.join();
+        if (err) std::rethrow_exception(err);
+    };
+    const DirectValues direct(o, name, plan.component);
+    std::vector<char> cur, next;
+    read_chunk(cur, 0);
+    for (int64_t i0 = 0; i0 < n; i0 += step) {
+        const int64_t k = std::min(step, n - i0);
+        std::exception_ptr ahead_err;
+        std::thread ahead;
+        if (i0 + step < n)
+            ahead = std::thread([&] {
+                try {
+                    read_chunk(next, i0 + step);
+                } catch (...) {
+                    ahead_err = std::current_exception();
+                }
+            });
+        // the layers' values in parts, one per thread, each as component_values makes them for its cells (cell by
+        // cell, so the parts give the numbers one call for the chunk would); the usual cases straight from the bytes
+        const int64_t per = n * n, parts = std::min<int64_t>(k * n, 64);
+        std::exception_ptr err;
+        std::mutex m;
+#pragma omp parallel for schedule(dynamic)
+        for (int64_t q = 0; q < parts; q++) {
+            try {
+                const int64_t c0 = k * per * q / parts, c1 = k * per * (q + 1) / parts;
+                if (direct.mode >= 0) {
+                    float* dst = out->data() + i0 * per + c0;
+                    if (item == 4) direct.run<float>(cur.data(), c0, c1, nc, dst);
+                    else direct.run<double>(cur.data(), c0, c1, nc, dst);
+                    continue;
+                }
+                std::vector<double> arr(static_cast<size_t>((c1 - c0) * nc));
+                for (size_t t = 0; t < arr.size(); t++) arr[t] = value_at(cur.data(), c0 * nc + int64_t(t), int(item));
+                const auto vals = component_values(o, name, arr, c1 - c0, plan.component);
+                float* dst = out->data() + i0 * per + c0;
+                for (size_t t = 0; t < vals.size(); t++) dst[t] = float(vals[t]);
+            } catch (...) {
+                std::lock_guard<std::mutex> l(m);
+                if (!err) err = std::current_exception();
+            }
         }
-        arr.resize(size_t(k * n * n * nc));
-        for (size_t q = 0; q < arr.size(); q++) arr[q] = value_at(buf.data(), int64_t(q), int(item));
-        const auto vals = component_values(o, name, arr, k * n * n, plan.component);
-        float* dst = out->data() + i0 * n * n;
-        for (size_t q = 0; q < vals.size(); q++) dst[q] = float(vals[q]);
-        progress.done.fetch_add(want);
+        if (ahead.joinable()) ahead.join();
+        if (err) std::rethrow_exception(err);
+        if (ahead_err) std::rethrow_exception(ahead_err);
+        progress.done.fetch_add(k * layer);
+        std::swap(cur, next);
     }
     const auto key = comp_key(o, name, plan.component);
     std::lock_guard<std::mutex> l(g_lock);
@@ -2090,8 +2711,8 @@ void load_full(const FullLoadPlan& plan, LoadProgress& progress) {
     g_comp.emplace_back(*key, out);
 }
 
-std::shared_ptr<const std::vector<float>> component_cube(const OutputSet& o, const std::string& name,
-                                                         const std::string& component, bool wait) {
+std::shared_ptr<const CompCube> component_cube(const OutputSet& o, const std::string& name,
+                                               const std::string& component, bool wait) {
     const auto key = comp_key(o, name, component);
     if (!key) return nullptr;
     if (wait) await_loading(*key);

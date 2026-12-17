@@ -12,7 +12,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
-from dtfelib import lamina, pipeline
+from dtfelib import lamina, settings
 from dtfelib.cli import make_parser, add_snaps_arg, add_out_arg, add_list_arg, use_data_root
 from dtfelib import figures as style
 
@@ -90,10 +90,10 @@ def main():
     parser.add_argument("--n-boot", type=int, default=DEFAULT_N_BOOT, help="bootstrap resamples for the bands")
     parser.add_argument("--no-linear", action="store_true", help="no linear-theory v_r overlay")
     add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
-    pipeline.add_smoothing_mpc_arg(parser)
+    settings.add_smoothing_mpc_arg(parser)
     args = parser.parse_args()
     style.apply()
-    pipeline.apply_smoothing_args(args, "void-profiles")
+    settings.apply_smoothing_args(args, "void-profiles")
     use_data_root(args.data_root)
     if args.raw:
         raise SystemExit("--raw: lamina profiles reads the volume-averaged grids only")
@@ -123,7 +123,7 @@ def main():
         tag = args.prefix or t["@method"]                 # named by what it holds, as the pk files are
         kind = args.sample + ("" if args.radius == "r_v" else "_reff") + ("_overlaps" if args.keep_overlaps else "") \
             + edges_tag(t["edges"], t["default_edges"]) \
-            + (f"_{pipeline.smoothing_tag()}" if pipeline.smoothing_tag() else "")    # a non-default sigma: its own file
+            + (f"_{settings.smoothing_tag()}" if settings.smoothing_tag() else "")    # a non-default sigma: its own file
         base = out_dir / f"void_profiles_{tag}_{kind}_z{z:.2f}"    # suffixes APPENDED
         work.replace(f"{base}.h5")
         what = f"{'' if args.keep_overlaps else 'distinct '}{args.sample}"

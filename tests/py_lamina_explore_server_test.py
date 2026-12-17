@@ -296,7 +296,10 @@ def t_texts():
              "~~~ ERROR ~~~ " + "word " * 120]
     me = server(*[{"op": "failure", "text": t} for t in texts])
     for t, m in zip(texts, me):
-        assert m["reason"] == XS.failure_reason(t), (m["reason"], XS.failure_reason(t))
+        want = XS.failure_reason(t)
+        if sys.platform == "win32":     # (Windows' Python has no signal.SIGKILL to name: the reason it gives elsewhere)
+            want = want.replace("killed (signal 9)", "killed (SIGKILL): most likely the machine ran out of memory")
+        assert m["reason"] == want, (m["reason"], want)
     return f"2 Source lines, {len(lines)} progress lines, {len(texts)} failure reasons"
 
 
@@ -395,7 +398,7 @@ def t_point_zoom():
 
 
 
-def app(*st):
+def app(*st, env=None):
     """lamina-app --explore-steps (offscreen) on the test root, the dumps only; Explore is tab 5."""
     need()
     if not APP.is_file():
@@ -404,7 +407,7 @@ def app(*st):
     f.write_text(json.dumps({"steps": [{"tab": 5}, {"select": str(build() / "ps_output")}, *st]}))
     p = subprocess.run([str(APP), "--root", str(ROOT), "--explore-steps", str(f)], capture_output=True, text=True,
                        timeout=900, env={**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen",
-                                         "HOME": str(TMP / "home"), "LAMINA_GPU": "0"})
+                                         "HOME": str(TMP / "home"), "LAMINA_GPU": "0", **(env or {})})
     assert p.returncode == 0, p.stderr[-2000:]
     return [e for e in json.loads(p.stdout) if "outputs" in e]
 
@@ -438,6 +441,23 @@ def t_qt():
     return f"{z['zoom']['state'][:70]}…; click: {len(ref['rows'])} stream(s)"
 
 
+def t_qt_cancel():
+    """Cancel while the tessellation builds: the build stops, and the tab says cancelled, not failed (it used to
+    blame the SIGKILL on memory)."""
+    build()
+    sl = {"field": "density", "axis": 2, "index": 12}
+    first, gone = app({"set": sl, "dump": True}, {"press": "server_button"}, {"press": "server_button"},
+                      {"sleep": 500, "dump": True},
+                      env={"LAMINA_TEST_START_DELAY_MS": "20000"})
+    assert first["server"]["phase"] == "stopped" and first["server"]["button"] in ("Build tessellation", "Load"), \
+        first["server"]
+    st = gone["server"]
+    assert st["phase"] == "stopped" and st["button"] in ("Build tessellation", "Load"), st
+    assert st["state"] in ("Tessellation: building cancelled", "Tessellation: loading cancelled"), st["state"]
+    assert "fail" not in st["state"] and "memory" not in st["state"], st["state"]
+    return st["state"]
+
+
 def t_qt_grid_point():
     """The figure grid's nested zoom with point values: the squares load the tessellation as a drag does, the second
     panel of 1 x 2 the middle third at one point per pixel on the panel's plane: the plane of lamina explore server."""
@@ -464,10 +484,37 @@ def t_qt_grid_point():
     return g["zoom_text"]
 
 
+def t_keep_tessellation():
+    """lamina run's KEEP_TESSELLATION step ('lamina explore keep-tessellation', Luuk's choice 16 Dec): the run's
+    tessellation built where the app's server looks for it (the default cache folder, beside the snapshot), so the
+    Source line then reads 'ready'; a second call keeps it; the disk guard refuses when too little would stay free."""
+    need()
+    d = build()
+    env = {**os.environ, "HOME": str(TMP / "home"), "LAMINA_GPU": "0", "LAMINA_KEEP_TESS_FREE": "0"}   # (any disk)
+    keep = [str(LAMINA), "explore", "keep-tessellation", str(d / "ps_output"), "--root", str(ROOT)]
+    cache = d / ".dtfe-tessellation-cache"
+    import shutil
+    shutil.rmtree(cache, ignore_errors=True)
+    p = subprocess.run(keep, capture_output=True, text=True, timeout=900, env={**env, "LAMINA_KEEP_TESS_FREE": "1"})
+    assert p.returncode == 0 and "not kept" in p.stdout and "disk free" in p.stdout, p.stdout + p.stderr[-2000:]
+    assert not any(cache.glob("*.tess")), "the disk guard built it anyway"
+    p = subprocess.run(keep, capture_output=True, text=True, timeout=900, env=env)
+    assert p.returncode == 0 and "Tessellation kept:" in p.stdout, p.stdout + p.stderr[-2000:]
+    assert any(cache.glob("*.tess")), f"nothing in {cache}: {p.stdout}"
+    plan = server(req("ps_output", "plan", cache_dir=""))[0]
+    assert plan["cache_dir"] == str(cache), plan
+    assert plan["text"].startswith("Tessellation: ready"), plan["text"]
+    p = subprocess.run(keep, capture_output=True, text=True, timeout=900, env=env)
+    assert p.returncode == 0 and "kept already" in p.stdout, p.stdout
+    shutil.rmtree(cache, ignore_errors=True)
+
+
 check("the server's command is the Python Estimator's", t_command)
 check("the fields at points bit for bit, the click readout as ServerMixin._answered", t_points)
 check("the Source line, a build's progress, why a load failed", t_texts)
 check("point zoom: Python's plane, 2×2 per pixel (34), slab (33), square pixels (31)", t_point_zoom)
 check("the Qt tab: Point values load the tessellation, the same plane, a click's streams, Unload", t_qt)
+check("the Qt tab: Cancel while the tessellation builds says cancelled, not failed", t_qt_cancel)
 check("the Qt tab: the figure grid's nested zoom by point values (the tessellation loaded for it)", t_qt_grid_point)
+check("a run keeps its tessellation where the app's server looks (disk guard, kept already)", t_keep_tessellation)
 raise SystemExit(summary())

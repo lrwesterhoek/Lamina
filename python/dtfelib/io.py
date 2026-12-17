@@ -9,57 +9,69 @@ from pathlib import Path
 
 import numpy as np
 
+# The field table: every grid file an output holds, written once in C++ (src/field_table.h) and read here from its
+# copy python/dtfelib/field_table.json ('lamina field-table --json'; tests/py_field_table_test.py keeps the two the
+# same). Each row: name, group (grid: the run grids FieldSet reads; aux: run grids it leaves out; mean: the four
+# mean-field grids; extra: 'lamina meanfield --extra'), suffix, ncomp (3D) / ncomp2d, ps_only, velocity_exp, coarse
+# rule, from_density, the word that asks for it, source, unit, label, diverging, log.
+def _field_table() -> dict:
+    import json
+    return json.loads((Path(__file__).with_name("field_table.json")).read_text(encoding="utf-8"))
+
+
+FIELD_TABLE = _field_table()
+_ROWS = FIELD_TABLE["fields"]
+
 # canonical field name -> (file suffix, components, ps_only); the 'a_' averaged prefix is inserted automatically.
 # Velocity-gradient family under PS-DTFE: a face-gradient run (the default where it qualifies) stores the MEAN flow's
 # grad<v> and writes '.a_velDivStreams' (FieldSet.face_gradient); any other run stores the STREAM AVERAGE <grad v>,
 # which differs from standard DTFE's in folds. load(name, mean_field=True) gives the mean-field derivatives for BOTH
 # methods (fields.mean_field_derivatives); '--ps-gradient stored' restores the stored grids.
-FIELDS = {
-    "density":           ("den",           1, False),
-    "velocity":          ("vel",           3, False),
-    "streams":           ("streams",       1, True),
-    "hidden_streams":    ("hidden_streams", 1, True),  # bitmask: bit 1 = multi-stream volume the stream count does not show (a fold thinner than the sampling), bit 2 = mass from a tetrahedron none of whose sub-samples lies in the cell. Single-stream mask = velocity_single_stream; '.unresolved' outputs hold a 0/1 mass flag instead (read as bit 1)
-    "caustic":         ("caustic",       1, True),   # 0/1 fold-caustic cell flag (--ps-caustics): tetrahedra of BOTH orientations overlap the cell. Older grids miss folds thinner than the sampling: read the fold with FieldSet.fold_mask()
-    "caustic_class":     ("causticClass",  1, True),   # --ps-caustics: caustic stratification bitmask (bits 0/1 parity = fold, 2-5 collapsed axes, 6 umbilic indicator, 7 A3 cusp, 8 A4 swallowtail; per sample); see src/CGAL_triangulation/ps_caustic_class.h and io.caustic_collapse_max / caustic_is_fold
-    "tet_touch":         ("tetTouch",      1, True),   # --exact: raw count of tetrahedra touching the cell (NOT a stream count; use 'streams')
-    "dispersion":        ("velDisp",       1, True),
-    "dispersion_tensor": ("velDispTensor", 6, True),   # xx,xy,xz,yy,yz,zz
-    "divergence":        ("velDiv",        1, False),   # PS: grad<v> (face gradient) or <grad v> (note above FIELDS)
-    "shear":             ("velShear",      5, False),   # PS: grad<v> (face gradient) or <grad v> (note above FIELDS)
-    "vorticity":         ("velVort",       3, False),   # PS: grad<v> (face gradient) or <grad v> (note above FIELDS)
-    "gradient":          ("velGrad",       9, False),   # PS: grad<v> (face gradient) or <grad v> (note above FIELDS)
-    "tweb":              ("tweb",          1, False),
-    "tweb_eigenvalues":  ("twebEig",       3, False),
-    "vweb":              ("velVweb",       1, False),   # PS: from grad<v> (face gradient) or <grad v> (see FIELDS)
-    "vweb_eigenvalues":  ("velVwebEig",    3, False),   # PS: from grad<v> (face gradient) or <grad v> (see FIELDS)
-    # the face gradient: the velocity-gradient family above is then the MEAN flow's grad<v> (from exact face sums),
-    # and this one holds the divergence of the stream average <grad v>; these three its gradient, shear and
-    # vorticity, each where the run wrote the mean flow's. load(name, stream_average=True) reads them
-    "divergence_streams": ("velDivStreams", 1, True),
-    "gradient_streams":   ("velGradStreams", 9, True),
-    "shear_streams":      ("velShearStreams", 5, True),
-    "vorticity_streams":  ("velVortStreams", 3, True),
-    # ... and the mass flux divergence div(sum_s rho_s v_s) (rho/rho_bar times velocity per Mpc) from exact face momentum
-    # sums: by continuity -a d(1+delta)/dt, the rate a region gains or loses mass, caustic sheets included
-    "mass_flux_divergence": ("massFluxDiv", 1, True),
-}
+# - hidden_streams: bitmask: bit 1 = multi-stream volume the stream count does not show (a fold thinner than the
+#   sampling), bit 2 = mass from a tetrahedron none of whose sub-samples lies in the cell. Single-stream mask =
+#   velocity_single_stream; '.unresolved' outputs hold a 0/1 mass flag instead (read as bit 1)
+# - caustic: 0/1 fold-caustic cell flag (--ps-caustics): tetrahedra of BOTH orientations overlap the cell. Older grids
+#   miss folds thinner than the sampling: read the fold with FieldSet.fold_mask()
+# - caustic_class: --ps-caustics: caustic stratification bitmask (bits 0/1 parity = fold, 2-5 collapsed axes, 6
+#   umbilic indicator, 7 A3 cusp, 8 A4 swallowtail; per sample); see src/CGAL_triangulation/ps_caustic_class.h and
+#   io.caustic_collapse_max / caustic_is_fold
+# - tet_touch: --exact: raw count of tetrahedra touching the cell (NOT a stream count; use 'streams')
+# - dispersion_tensor: xx,xy,xz,yy,yz,zz
+# - divergence, shear, vorticity, gradient: PS: grad<v> (face gradient) or <grad v> (note above)
+# - the face gradient: the velocity-gradient family is then the MEAN flow's grad<v> (from exact face sums), and
+#   divergence_streams holds the divergence of the stream average <grad v>; gradient/shear/vorticity_streams its
+#   gradient, shear and vorticity, each where the run wrote the mean flow's. load(name, stream_average=True) reads them
+# - mass_flux_divergence: div(sum_s rho_s v_s) (rho/rho_bar times velocity per Mpc) from exact face momentum sums: by
+#   continuity -a d(1+delta)/dt, the rate a region gains or loses mass, caustic sheets included
+FIELDS = {r["name"]: (r["suffix"], r["ncomp"], r["ps_only"]) for r in _ROWS if r["group"] == "grid"}
 
 _PREFIX = {"ps": "ps_output.", "dtfe": "output."}
 
 # The velocity-gradient family load(..., mean_field=True) serves (fields.MEAN_FIELD_NAMES, kept here too so that
-# importing io never needs scipy), and the V-web threshold of a run whose log does not say it (the run scripts'
-# LAMBDA_TH default: 0.3).
-MEAN_FIELD_NAMES = ("gradient", "divergence", "shear", "vorticity", "vweb", "vweb_eigenvalues")
-DEFAULT_LAMBDA_TH = 0.3
+# importing io never needs scipy).
+MEAN_FIELD_NAMES = ("gradient", "divergence", "shear", "vorticity")
 # The family load(..., stream_average=True) serves: the stream average <grad v> under either gradient route
 STREAM_AVERAGE_NAMES = ("gradient", "divergence", "shear", "vorticity")
 
-# The mean-field divergence and shear of a whole output, written ONCE from its velocity grid ('lamina meanfield':
+# The mean-field divergence, shear, vorticity and gradient of a whole output, each written ONCE from its velocity grid ('lamina meanfield':
 # what mean_field() computes, raw u-units per Mpc, the binary's layout and component order) for
-# readers to take instead of computing them: '<prefix>.a_velDivMean' and '<prefix>.a_velShearMean' beside '<prefix>.a_vel'
+# readers to take instead of computing them: '<prefix>.a_velDivMean', '.a_velShearMean', '.a_velVortMean' and
+# '.a_velGradMean' beside '<prefix>.a_vel'
 # (their own suffixes: a PS output's '.a_velDiv' is the stream average unless the face gradient wrote it), trusted only
-# while '<prefix>.meanfield.json' -- written last -- names the velocity grid as it is now (size, mtime) and the same box.
-MEAN_FIELD_FILES = {"divergence": "DivMean", "shear": "ShearMean"}
+# while their record -- written last: the "meanfield" section of '<prefix>.manifest.json' (manifest_section), or the
+# '<prefix>.meanfield.json' stamp of before -- names the velocity grid as it is now (size, mtime) and the same box.
+MEAN_FIELD_FILES = {r["name"]: r["suffix"][3:] for r in _ROWS if r["group"] == "mean"}   # 'velDivMean' -> 'DivMean'
+# The optional extras 'lamina meanfield --extra' (MEAN_FIELD_EXTRA) writes beside them, none by default: name ->
+# (file suffix, components, made from the density grid). Each file is the velocity's name with its 'vel' replaced
+# ('<prefix>.a_phi'); the same stamp vouches for them, those from the density only while the density grid it records
+# is unchanged. The potential phi ((km/s)^2, nabla^2 phi = 3/2 Omega_m H0^2 delta / a), the tidal tensor d_i d_j
+# nabla^-2 delta (xx xy xz yy yz zz; its trace delta), the acceleration -grad phi ((km/s)^2/Mpc), the linear-theory
+# velocity -a H f grad nabla^-2 delta (km/s), the density gradient grad delta (1/Mpc), the momentum rho/rho_bar v, the
+# Q-criterion (|Omega|^2 - |S|^2)/2 and the helicity v . curl v of the velocity gradient, and the Helmholtz parts of
+# the velocity: curl-free k (k . v)/k^2 and rotational v minus it (the box mean stays in the rotational part).
+EXTRA_FIELDS = {r["name"]: (r["suffix"], r["ncomp"], r["from_density"]) for r in _ROWS if r["group"] == "extra"}
+# the options that choose them ('helmholtz' writes both parts)
+EXTRA_OPTIONS = {opt: tuple(names) for opt, names in FIELD_TABLE["extra_options"].items()}
 
 
 def output_estimator(root, streams: bool | None = None) -> str:
@@ -81,53 +93,144 @@ def output_estimator(root, streams: bool | None = None) -> str:
 
 def mean_field_paths(velocity) -> dict:
     """name -> where the mean-field grid of the velocity grid file 'velocity' ('<prefix>.a_vel') is written: beside
-    it, '<prefix>.a_velDivMean' and '<prefix>.a_velShearMean'."""
+    it, '<prefix>.a_velDivMean', '.a_velShearMean', '.a_velVortMean' and '.a_velGradMean'."""
     velocity = Path(velocity)
-    return {nm: velocity.with_name(velocity.name + sfx) for nm, sfx in MEAN_FIELD_FILES.items()}
+    out = {nm: velocity.with_name(velocity.name + sfx) for nm, sfx in MEAN_FIELD_FILES.items()}
+    base = velocity.name[:-3] if velocity.name.endswith("vel") else velocity.name + "_"
+    out.update({nm: velocity.with_name(base + sfx) for nm, (sfx, _, _) in EXTRA_FIELDS.items()})
+    return out
 
 
-def mean_field_stamp_path(velocity) -> Path:
-    """The stamp vouching for mean_field_paths(velocity): '<prefix>.meanfield.json'."""
+def manifest_path(root) -> Path:
+    """An output's manifest '<dir>/<prefix>.manifest.json' (src/analysis/manifest.h): how each part of the output was
+    made and from what, a section per step: "run", "meanfield", "coarse" (per level), "bricks" (the fast-read copies)."""
+    root = Path(root)
+    return root.with_name(f"{root.name}.manifest.json")
+
+
+def manifest_section(root, key: str):
+    """One section of the output's manifest (a dict); None when the manifest or the section is missing."""
+    import json
+    try:
+        m = json.loads(manifest_path(root).read_text())
+    except (OSError, ValueError):
+        return None
+    s = m.get(key) if isinstance(m, dict) else None
+    return s if isinstance(s, dict) else None
+
+
+def _root_of_grid(grid_file) -> Path:
+    grid_file = Path(grid_file)
+    return grid_file.with_name(grid_file.stem)
+
+
+def mean_field_old_stamp_path(velocity) -> Path:
+    """The stamp lamina wrote before the manifest: '<prefix>.meanfield.json' (still read where the manifest has no
+    "meanfield" section; removed when lamina writes the section)."""
     velocity = Path(velocity)
     return velocity.with_name(f"{velocity.stem}.meanfield.json")
 
 
-def mean_field_files(velocity, box_mpc: float) -> dict:
-    """name -> path of the mean-field grids written for the velocity grid file 'velocity' that its stamp vouches for
-    (the velocity grid's size and mtime and the box as stamped, the file present); {} when none."""
+def mean_field_stamp_path(velocity) -> Path:
+    """The file vouching for mean_field_paths(velocity) now: the output's manifest when it has a "meanfield" section,
+    else the old stamp '<prefix>.meanfield.json'."""
+    root = _root_of_grid(velocity)
+    return manifest_path(root) if manifest_section(root, "meanfield") is not None else mean_field_old_stamp_path(velocity)
+
+
+def _mean_field_record(velocity):
     import json
+    s = manifest_section(_root_of_grid(velocity), "meanfield")
+    if s is not None:
+        return s
+    return json.loads(mean_field_old_stamp_path(velocity).read_text())
+
+
+def run_exact_extras(velocity) -> dict:
+    """name -> path of the extras the run wrote itself, exact ('--field momentum_a densityGradient_a': '.a_momentum',
+    '.a_denGrad'), while the output's run record lists each file as it is now (size, mtime); {} when none
+    (fieldset.cc run_exact_extras)."""
     velocity = Path(velocity)
+    out = {}
     try:
-        s = json.loads(mean_field_stamp_path(velocity).read_text())
-        st = velocity.stat()
-        if s["velocity"] != velocity.name or s["size"] != st.st_size or s["mtime_ns"] != st.st_mtime_ns \
-                or abs(float(s["box_mpc"]) - float(box_mpc)) > 1e-9 * abs(float(box_mpc)):
-            return {}
+        run = manifest_section(_root_of_grid(velocity), "run")
+        files = run.get("files") if isinstance(run, dict) else None
+        if not isinstance(files, dict):
+            return out
         want = mean_field_paths(velocity)
-        return {nm: want[nm] for nm, fname in s["fields"].items()
-                if nm in want and fname == want[nm].name and want[nm].is_file()}
+        prefix = Path(_root_of_grid(velocity)).name + "."
+        for nm in ("momentum", "density_gradient"):
+            p = want.get(nm)
+            rec = files.get(p.name[len(prefix):]) if p is not None else None
+            if isinstance(rec, dict):
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                if rec.get("size") == st.st_size and rec.get("mtime_ns") == st.st_mtime_ns:
+                    out[nm] = p
     except (OSError, ValueError, KeyError, TypeError):
         return {}
+    return out
+
+
+def mean_field_files(velocity, box_mpc: float) -> dict:
+    """name -> path of the mean-field grids written for the velocity grid file 'velocity' that its stamp vouches for
+    (the velocity grid's size and mtime and the box as stamped -- box_mpc <= 0: not checked --, the file present, an
+    extra made from the density only while the density grid is as stamped, a field made from the run's own gradient
+    grid only while that grid is as stamped), with the extras the run wrote itself (run_exact_extras); {} when none."""
+    velocity = Path(velocity)
+    run = run_exact_extras(velocity)
+    try:
+        s = _mean_field_record(velocity)
+        st = velocity.stat()
+        if s["velocity"] != velocity.name or s["size"] != st.st_size or s["mtime_ns"] != st.st_mtime_ns \
+                or (box_mpc > 0 and abs(float(s["box_mpc"]) - float(box_mpc)) > 1e-9 * abs(float(box_mpc))):
+            return run
+        density_ok = False
+        if isinstance(s.get("density"), dict):
+            d = s["density"]
+            try:
+                ds = velocity.with_name(d["name"]).stat()
+                density_ok = d["size"] == ds.st_size and d["mtime_ns"] == ds.st_mtime_ns
+            except OSError:
+                density_ok = False
+        gradient_ok, from_gradient = False, ()
+        if isinstance(s.get("gradient"), dict):
+            g = s["gradient"]
+            from_gradient = tuple(g.get("fields", ()))
+            try:
+                gs = velocity.with_name(g["name"]).stat()
+                gradient_ok = g["size"] == gs.st_size and g["mtime_ns"] == gs.st_mtime_ns
+            except OSError:
+                gradient_ok = False
+        want = mean_field_paths(velocity)
+        return {**run, **{nm: want[nm] for nm, fname in s["fields"].items()
+                          if nm in want and fname == want[nm].name and want[nm].is_file()
+                          and (density_ok or not EXTRA_FIELDS.get(nm, ("", 0, False))[2])
+                          and (gradient_ok or nm not in from_gradient)}}
+    except (OSError, ValueError, KeyError, TypeError):
+        return run
 
 
 # The coarse copies of a 3D output's grids ('lamina coarse'), for the launcher's Explore to show at once while a
 # full-resolution plane is read (a z-plane of a 1024^3 grid is a pass over the whole file) and for its 3D view:
 # '<dir>/coarse<L>/<prefix>.<suffix>', each grid at L^3 (L = 512, 256), over each block of the full grid's cells: the
 # mean (exact for the cell averages a run writes: density, velocity, the face gradient), a bitwise OR for the bitmasks
-# and flags, the most common class for the web classes (ties: the lower class), and for the velocity dispersion its
+# and flags, and for the velocity dispersion its
 # value over the block's mass: sum rho (sigma^2 + (v - V)(v - V)) / sum rho, V the block's density-weighted velocity
-# ('mass'; 'mass-den' without a velocity grid). Trusted file by file only while '<dir>/coarse<L>/<prefix>.coarse.json'
-# -- written last -- names the full grid as it is now (size, mtime) and the rule its copy took is today's.
-COARSE_LEVELS = (512, 256)
-COARSE_MODE = ("tweb", "velVweb")                           # classes: the block's most common class
-COARSE_OR = ("hidden_streams", "caustic", "causticClass")   # bitmasks and flags: OR over the block
-COARSE_MASS = ("velDisp", "velDispTensor")                  # the dispersion over the block's mass
+# ('mass'; 'mass-den' without a velocity grid). Trusted file by file only while the level's record -- written last:
+# the manifest's "coarse" section, or the stamp of before, '<dir>/coarse<L>/<prefix>.coarse.json' -- names the full
+# grid as it is now (size, mtime) and the rule its copy took is today's.
+COARSE_LEVELS = tuple(FIELD_TABLE["coarse_levels"])
+COARSE_OR = tuple(r["suffix"] for r in _ROWS if r["coarse"] == "or")      # bitmasks and flags: OR over the block
+COARSE_MASS = tuple(r["suffix"] for r in _ROWS if r["coarse"] == "mass")  # the dispersion over the block's mass
 
 
 def coarse_mode(suffix: str) -> str:
-    """How a grid file's suffix ('a_den', 'causticClass') is coarsened: 'mean', 'or', 'mode' or 'mass'."""
+    """How a grid file's suffix ('a_den', 'causticClass') is coarsened: 'mean', 'or' or 'mass'."""
     s = suffix[2:] if suffix.startswith("a_") else suffix
-    return "mode" if s in COARSE_MODE else "or" if s in COARSE_OR else "mass" if s in COARSE_MASS else "mean"
+    return "or" if s in COARSE_OR else "mass" if s in COARSE_MASS else "mean"
 
 
 def copy_mode(root, suffix: str) -> str:
@@ -151,7 +254,7 @@ def _stamped_mode(suffix: str, rec: dict) -> str:
     if "mode" in rec:
         return str(rec["mode"])
     s = suffix[2:] if suffix.startswith("a_") else suffix
-    return "ngp" if s in COARSE_MODE else "or" if s in COARSE_OR else "mean"
+    return "or" if s in COARSE_OR else "mean"
 
 
 def _deps_unchanged(root: Path, rec: dict) -> bool:
@@ -172,19 +275,36 @@ def coarse_dir(root, level: int) -> Path:
     return root.parent / f"coarse{int(level)}"
 
 
-def coarse_stamp_path(root, level: int) -> Path:
+def coarse_old_stamp_path(root, level: int) -> Path:
+    """The stamp lamina wrote before the manifest: 'coarse<L>/<prefix>.coarse.json' (still read where the manifest has
+    no record of the level; removed when lamina writes it)."""
     root = Path(root)
     return coarse_dir(root, level) / f"{root.name}.coarse.json"
+
+
+def coarse_stamp_path(root, level: int) -> Path:
+    """The file vouching for the level-L copies now: the output's manifest when its "coarse" section holds the level,
+    else the old stamp."""
+    c = manifest_section(root, "coarse")
+    return manifest_path(root) if c is not None and isinstance(c.get(str(int(level))), dict) \
+        else coarse_old_stamp_path(root, level)
+
+
+def _coarse_record(root, level: int):
+    import json
+    c = manifest_section(root, "coarse")
+    if c is not None and isinstance(c.get(str(int(level))), dict):
+        return c[str(int(level))]
+    return json.loads(coarse_old_stamp_path(root, level).read_text())
 
 
 def coarse_files(root, level: int) -> dict:
     """suffix -> path of the level-L coarse copies of the output '<dir>/<prefix>' that the stamp vouches for: the full
     grid '<prefix>.<suffix>' still of the size and mtime stamped, the copy present and L^3 x the full grid's components,
     and made by today's rule for it (copy_mode); {} when none."""
-    import json
     root = Path(root)
     try:
-        s = json.loads(coarse_stamp_path(root, level).read_text())
+        s = _coarse_record(root, level)
         if int(s["level"]) != int(level) or s["prefix"] != root.name:
             return {}
         n, item = int(s["n"]), int(s["itemsize"])
@@ -290,19 +410,17 @@ def caustic_collapse_max(mask):
 
 # Velocity-derived fields are stored in Gadget u-units (u = v_pec/sqrt(a)). FieldSet.load() converts them to
 # peculiar km/s by scaling with a**exp: 0.5 for first moments, 1.0 for second moments (the dispersion is a
-# velocity VARIANCE). At z=0 the factor is exactly 1.0 (bit for bit). NOT listed: vweb/vweb_eigenvalues -- the
-# BINARY applies sqrt(a) itself (scaling here would double-correct); tweb, caustic, streams, tetTouch are
+# velocity VARIANCE). At z=0 the factor is exactly 1.0 (bit for bit). NOT listed: caustic, streams, tetTouch are
 # dimensionless or density-based.
-_VELOCITY_SCALE_EXP = {
-    "velocity": 0.5, "divergence": 0.5, "shear": 0.5, "vorticity": 0.5, "gradient": 0.5,
-    "divergence_streams": 0.5, "gradient_streams": 0.5, "shear_streams": 0.5, "vorticity_streams": 0.5,
-    "mass_flux_divergence": 0.5,
-    "dispersion": 1.0, "dispersion_tensor": 1.0,
-}
+_VELOCITY_SCALE_EXP = {}
+for _r in _ROWS:   # the field table's velocity_exp; the extras made from the density (potential ...) are physical
+    if _r["velocity_exp"] is not None:
+        _VELOCITY_SCALE_EXP.setdefault(_r["name"], _r["velocity_exp"])
+del _r
 
 # Tolerance for comparing 'streams' against an integer multiplicity: '.streams' is a float32 under every deposit,
 # so an exact '== 1' test is never correct.
-STREAM_TOL = 1e-3
+from .names import STREAM_TOL  # noqa: E402  (written once, in names.py)
 
 
 # ---------------------------------------------------------------- machine awareness
@@ -383,23 +501,6 @@ def run_velocity_weighting(method: str, runlog) -> tuple[str, str]:
         return "volume", f"{log.name}: --ps-volume-weighted"
     return "mass", (f"{log.name}: no --ps-volume-weighted and no 'velocity moments' header line "
                     "(an older PS-DTFE run, mass-weighted)")
-
-
-def run_lambda_th(runlog) -> float:
-    """The web threshold of the run whose log is 'runlog': the last '--lambda-th X' in it, else the binary's own
-    T-web report '(lambda_th = X)', else DEFAULT_LAMBDA_TH (0.3; also for a log that cannot be read)."""
-    import re
-    try:
-        text = Path(runlog).read_text(errors="replace")
-    except OSError:
-        return DEFAULT_LAMBDA_TH
-    # the option first; the report's 'lambda_th =' is not an option
-    found = (re.findall(r"--lambda-th[ =]+([-+0-9.eE]+)", text)
-             or re.findall(r"lambda_th = ([-+0-9.eE]+)", text))
-    try:
-        return float(found[-1]) if found else DEFAULT_LAMBDA_TH
-    except ValueError:
-        return DEFAULT_LAMBDA_TH
 
 
 # the run-log header's line on the velocity gradient's route (src/user_options.cc, printed where a field built on the
@@ -507,17 +608,20 @@ class FieldSet:
 
     @property
     def face_gradient(self) -> bool:
-        """Did this PS run store the MEAN flow's velocity derivatives itself (the face gradient)? Marker: the
-        stream-average divergence '.a_velDivStreams'; the unaveraged grids have no marker, so the run log's route
-        decides (run_face_gradient). Standard DTFE: False."""
+        """Did this PS run store the MEAN flow's velocity derivatives itself (the face gradient)? Markers: the
+        stream-average divergence '.a_velDivStreams' or the mass flux divergence '.a_massFluxDiv' (each written only
+        by the face gradient, unless PS_STREAM_TWINS / PS_MASS_FLUX left it out); else the run log's route decides
+        (run_face_gradient), as for the unaveraged grids. Standard DTFE: False. (fieldset.cc FieldSet::face_gradient)"""
         if self.method != "ps":
             return False
         try:
             if self._field_path("divergence_streams").exists():
                 return True
+            if self.averaged and self._field_path("mass_flux_divergence").exists():
+                return True
         except (KeyError, ValueError):
             return False
-        return not self.averaged and run_face_gradient(self.snapdir / f"{self.prefix}runlog")
+        return run_face_gradient(self.snapdir / f"{self.prefix}runlog")
 
     def has(self, name: str, mean_field: bool = False, stream_average: bool = False) -> bool:
         """Is the grid on disk? mean_field=True asks whether load(name, mean_field=True) can serve it (PS-DTFE needs
@@ -682,16 +786,10 @@ class FieldSet:
         coarser run of the SAME deposit gives."""
         return run_velocity_weighting(self.method, self.snapdir / f"{self.prefix}runlog")
 
-    @property
-    def lambda_th(self) -> float:
-        """The web threshold this output was classified with (run_lambda_th of its run log '<prefix>runlog', else
-        DEFAULT_LAMBDA_TH). mean_field() classifies its V-web with it."""
-        return run_lambda_th(self.snapdir / f"{self.prefix}runlog")
-
-    def mean_field(self, names, scaled: bool = True, lambda_th: float | None = None):
+    def mean_field(self, names, scaled: bool = True):
         """The MEAN-FIELD velocity derivatives computed from this output's 'velocity' grid, for either method
         (fields.mean_field_derivatives). names: one name of MEAN_FIELD_NAMES (returns its grid) or a sequence (returns
-        {name: grid}). Units follow load(); classified with lambda_th. Raises MemoryError rather than swap."""
+        {name: grid}). Units follow load(). Raises MemoryError rather than swap."""
         from . import fields as _fields
         single = isinstance(names, str)
         wanted = (names,) if single else tuple(names)
@@ -714,10 +812,7 @@ class FieldSet:
         if peak > _available_ram_bytes():
             raise MemoryError(f"the mean-field {', '.join(wanted)} of a {self.grid_n}^3 grid needs ~{peak / 1e9:.1f} GB "
                               f"(available {_available_ram_bytes() / 1e9:.1f} GB; LAMINA_PY_RAM_GB overrides the detection)")
-        a = 1.0 / (1.0 + self.meta.redshift)
-        out = _fields.mean_field_derivatives(vel, self.meta.box_mpc, wanted, scale_factor=a,
-                                             hubble_h=self.meta.hubble_h,
-                                             lambda_th=self.lambda_th if lambda_th is None else float(lambda_th))
+        out = _fields.mean_field_derivatives(vel, self.meta.box_mpc, wanted)
         del vel
         return self._mean_field_scaled(out, wanted, single, scaled)
 
@@ -725,7 +820,7 @@ class FieldSet:
         """mean_field()'s answer from its raw grids 'out'."""
         if scaled:
             for nm in out:
-                factor = self._scale_factor32(nm)                         # vweb/vweb_eigenvalues: none (as stored)
+                factor = self._scale_factor32(nm)
                 if factor is not None:
                     out[nm] *= factor
         return out[wanted[0]] if single else {nm: out[nm] for nm in wanted}
@@ -826,7 +921,7 @@ class FieldSet:
         # read-only memmap that mode='auto' returns for over-budget grids. The mask grids are
         # only compared against, so auto (possibly memmap) is fine there.
         vel = self.load("velocity", mode="ram")
-        multi = ~single_stream_mask(self.load("streams"),            # THE rule, shared with webstreams and profiles
+        multi = ~single_stream_mask(self.load("streams"),            # THE rule, shared with profiles
                                     self.load("hidden_streams") if self.has("hidden_streams") else None)
         vel[multi] = np.nan
         return vel
@@ -1044,7 +1139,7 @@ class PointPlane:
 
 def single_stream_mask(streams, hidden=None, tol: float = STREAM_TOL):
     """Boolean (N,N,N): the single-stream cells, |streams - 1| <= tol, and, when 'hidden_streams' is given,
-    bit 1 clear. THE one rule: velocity_single_stream masks its complement, webstreams.stream_bins and
+    bit 1 clear. THE one rule: velocity_single_stream masks its complement,
     profiles.sample it."""
     import numpy as np
     s = np.asarray(streams, dtype=np.float32)

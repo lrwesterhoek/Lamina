@@ -13,7 +13,6 @@ import json
 import math
 import os
 import shutil
-import signal
 import subprocess
 import sys
 import time
@@ -368,15 +367,17 @@ def t_app_voids_column():
 
 try:
     ROOT, CUSTOM, LIVE = build_root()
-    check("lamina runs scan == results.scan_runs, every field of every record", t_scan)
+    check("lamina runs scan == results.scan_runs, every field of every record", t_scan,
+          windows="the made-up runs carry POSIX process ids, which the launcher's Python reference and lamina read differently there (a live check of a pid that never ran)")
     check("lamina runs log == results.parse_runlog", t_log)
     check("lamina runs diagnose == results.diagnose (log tails, exit codes)", t_diagnose)
     check("lamina runs: the table", t_table)
-    check("lamina-app's Runs tab == the PySide6 launcher's (table texts, details, row by row)", t_app_runs_tab)
+    check("lamina-app's Runs tab == the PySide6 launcher's (table texts, details, row by row)", t_app_runs_tab,
+          windows="the made-up runs carry POSIX process ids, which the launcher's Python reference and lamina read differently there (a live check of a pid that never ran)")
     check("lamina-app's Voids column: lamina's catalogue absent, cached, stale after a rewrite, an unreadable grid",
           t_app_voids_column)
 finally:
     if LIVE is not None:
-        LIVE.send_signal(signal.SIGKILL)
+        LIVE.kill()   # (SIGKILL; TerminateProcess on Windows)
         LIVE.wait()
 raise SystemExit(summary())

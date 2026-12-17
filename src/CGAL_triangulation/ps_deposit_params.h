@@ -8,6 +8,9 @@
 #include <cstring>
 
 #include "../env_knobs.h"
+#if defined(__x86_64__) && defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 constexpr int PS_TET_STRIDE = 16;
 
 // Fills one record from cv (the tet's vertices in the canonical frame of the exact inside test, in the build's own
@@ -88,13 +91,17 @@ struct PSFixedBounds
     }
     // --face-gradient (CPU only; not a PSFxGrid): face sums of the streams' velocity and covered area. S = an upper bound
     // on the tet's section area over the grid planes it crosses.
-    double faceS = 0., faceN = 0., faceP = 0.;
-    // rho = the tet's uniform density in rho/rho_bar (its mass over its Eulerian volume): the normal momentum's bound
-    void addFace(double vMax, double S, double rho) { faceS += vMax * S; faceN += S; faceP += rho * vMax * S; }
+    double faceS = 0., faceN = 0., faceP = 0., faceR = 0.;
+    // rho = the tet's uniform density in rho/rho_bar (its mass over its Eulerian volume): the normal momentum's bound, and
+    // the face density's (faceR, 'densityGradient_a')
+    void addFace(double vMax, double S, double rho)
+    {
+        faceS += vMax * S; faceN += S; faceP += rho * vMax * S; faceR += rho * S;
+    }
     void add(PSFixedBounds const &o)
     {
         for (int g = 0; g < PS_FX_CPU_N; ++g) B[g] += o.B[g];
-        faceS += o.faceS; faceN += o.faceN; faceP += o.faceP;
+        faceS += o.faceS; faceN += o.faceN; faceP += o.faceP; faceR += o.faceR;
     }
 };
 
@@ -114,7 +121,7 @@ struct PSFixedUnits
 // product's bits (fast math cannot fold that away), the CPU the double product, the same value; in-range shares are unaffected.
 // The 128-bit run-wide words (src/fixed_units.h) use their share cap 2^capLog2 in place of 2^63. Slots: g = PSFxGrid, the mass grid, the per-tet weight totals; standard DTFE 0..4 = its grids, 5 = face pass.
 enum FixedShareSlot { FX_DROP_MASS = 10, FX_DROP_SUMW = 11, FX_DROP_FACE_S = 12, FX_DROP_FACE_N = 13, FX_DROP_FACE_P = 14,
-                      FX_DROP_SLOTS = 16 };
+                      FX_DROP_FACE_R = 15, FX_DROP_SLOTS = 16 };
 static_assert( int(PS_FX_CPU_N) <= int(FX_DROP_MASS), "a moment grid's slot would be the mass grid's" );
 // The run's dropped shares by slot: every pass (CPU, or a GPU host after a deposit it kept) adds its counts here
 inline std::atomic<unsigned long long> fixedShareDrops[FX_DROP_SLOTS] = {};
@@ -139,6 +146,17 @@ inline void fixedShareDropped(int const slot, unsigned long long const n = 1)
     if ( fixedShareDropSink ) { fixedShareDropSink[slot] += n; return; }
     fixedShareDrops[slot].fetch_add( n, std::memory_order_relaxed );
 }
+// std::llrint for |x| < 2^63 (the guards' range below): the integer in the current rounding mode. On x86-64 the
+// instruction glibc's llrint itself runs (cvtsd2si), without the library call GCC keeps while math sets errno;
+// elsewhere std::llrint, which clang inlines.
+inline int64_t psRint64(double const x)
+{
+#if defined(__x86_64__) && defined(__SSE2__)
+    return _mm_cvtsd_si64( _mm_set_sd( x ) );
+#else
+    return int64_t( std::llrint( x ) );
+#endif
+}
 // The guard: the share's integer in q, or false (q = 0, counted in 'slot'). The share times the 2^k unit is exact in float and
 // double alike, so rint gives the integer the kernels add (metal/ps_deposit.metal addMoment, depositMass): a share adds the same
 // units whichever side deposits it, and the grid is ONE exact integer sum independent of order and thread count.
@@ -150,7 +168,7 @@ inline bool psFixedShareOk(double const product, int const slot, int64_t &q)
         q = 0;
         return false;
     }
-    q = int64_t( std::llrint( product ) );
+    q = psRint64( product );
     return true;
 }
 // ... for the run-wide 128-bit words: below cap = 2^capLog2 the share's integer (as src/fixed_units.h fxShare), else false

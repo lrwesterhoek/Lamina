@@ -1,6 +1,7 @@
 #include "util.h"
 #include "../env_knobs.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cerrno>
 #include <charconv>
@@ -9,14 +10,14 @@
 #include <cstdlib>
 #include <cstring>
 #include <ctime>
-#include <fcntl.h>
+#include "../posix_compat.h"
 #include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
-#include <sys/stat.h>
-#include <sys/statvfs.h>
-#include <unistd.h>
+#ifdef __APPLE__
+#include <pthread/qos.h>
+#endif
 
 #include <chrono>
 
@@ -147,15 +148,47 @@ void dump(std::string& out, const json::value& v, int indent, int level) {
 
 }  // namespace
 
+int lower_thread_qos() {
+#ifdef __APPLE__
+    if (Env::flag("LAMINA_NO_BACKGROUND_QOS")) return -1;
+    qos_class_t was = QOS_CLASS_UNSPECIFIED;
+    int rel = 0;
+    if (pthread_get_qos_class_np(pthread_self(), &was, &rel) != 0) return -1;
+    if (was == QOS_CLASS_UTILITY || was == QOS_CLASS_BACKGROUND) return -1;       // (already as low)
+    return pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0) == 0 ? int(was) : -1;
+#else
+    return -1;
+#endif
+}
+
+void restore_thread_qos(int before) {
+#ifdef __APPLE__
+    if (before >= 0)
+        pthread_set_qos_class_self_np(before == int(QOS_CLASS_UNSPECIFIED) ? QOS_CLASS_DEFAULT : qos_class_t(before), 0);
+#else
+    (void)before;
+#endif
+}
+
+void default_thread_qos() {
+#ifdef __APPLE__
+    if (!Env::flag("LAMINA_NO_BACKGROUND_QOS")) pthread_set_qos_class_self_np(QOS_CLASS_DEFAULT, 0);
+#endif
+}
+
+void background_process_qos() {
+    if (Env::flag("LAMINA_BACKGROUND")) (void)lower_thread_qos();
+}
+
 // lamina's cache root (declared in util.h): LAMINA_CACHE_DIR, else the platform's user cache
 std::string cache_root() {
     if (const char* e = std::getenv("LAMINA_CACHE_DIR")) return e;
 #ifdef __APPLE__
-    if (const char* h = std::getenv("HOME")) return (fs::path(h) / "Library" / "Caches" / "lamina").string();
+    if (const char* h = std::getenv("HOME")) return (fs::path(h) / "Library" / "Caches" / "lamina").generic_string();
 #endif
-    if (const char* x = std::getenv("XDG_CACHE_HOME")) return (fs::path(x) / "lamina").string();
-    if (const char* h = std::getenv("HOME")) return (fs::path(h) / ".cache" / "lamina").string();
-    return (fs::temp_directory_path() / "lamina").string();
+    if (const char* x = std::getenv("XDG_CACHE_HOME")) return (fs::path(x) / "lamina").generic_string();
+    if (const char* h = std::getenv("HOME")) return (fs::path(h) / ".cache" / "lamina").generic_string();
+    return (fs::temp_directory_path() / "lamina").generic_string();
 }
 
 std::string legacy_cache_dir() {
@@ -171,7 +204,7 @@ std::string legacy_cache_dir() {
 #endif
     for (const auto& d : c) {
         std::error_code ec;
-        if (fs::is_directory(d, ec)) return d.string();
+        if (fs::is_directory(d, ec)) return d.generic_string();
     }
     return "";
 }
@@ -340,7 +373,11 @@ void full_flush(FILE* f) {
 }
 
 void full_flush_path(const std::string& path) {
+#ifdef _WIN32
+    const int fd = open(path.c_str(), O_RDWR | O_BINARY);   // (_commit needs write access; a folder: not opened)
+#else
     const int fd = open(path.c_str(), O_RDONLY);
+#endif
     if (fd < 0) return;
     full_flush(fd);
     close(fd);
@@ -400,6 +437,8 @@ double available_memory_bytes() {
         return double(page) * double(uint64_t(vs.free_count) + vs.inactive_count + vs.speculative_count + vs.purgeable_count);
     }
     return 0.0;
+#elif defined(_WIN32)
+    return std::max(0.0, available_physical_bytes());
 #else
     std::ifstream f("/proc/meminfo");
     std::string key;

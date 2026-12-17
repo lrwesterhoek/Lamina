@@ -17,7 +17,7 @@ Every `LAMINA_` variable was called `DTFE_` before 16 Dec 2026; the old name is 
 | `LAMINA_EXACT_AVERAGE` | `1` as `--exact`, `0` as `--sampled` | Exact |
 | `LAMINA_FACE_GRADIENT` | `1` as `--face-gradient`, `0` as `--per-tet-gradient` | the mode's |
 | `LAMINA_RAM_GB` | the RAM the auto-tuner plans with, in GB (it then skips the free-memory cap) | the machine's |
-| `LAMINA_FREE_GB` | the free memory the auto-tuner, the memory gate and the void tools see, in GB | the system's |
+| `LAMINA_FREE_GB` | the free memory the auto-tuner, the memory gate and the void tools see, in GB (the void tools otherwise plan with 60% of the RAM, so that their block average does not change with what else is running) | the system's |
 | `LAMINA_MEM_FRACTION` | the auto-tuner's budget as a fraction of the RAM, 0.1 to 0.95 | 0.60 |
 | `LAMINA_MEM_BUDGET_GB` | the budget outright, in GB, still capped by the free memory less 4 GB | unset |
 | `LAMINA_MERGE_STAGE_GB`, `LAMINA_MERGE_SPILL` | PS-DTFE: a cap on the parked partitions in GB; `1` spills them all to disk, `0` none | the free-memory rule |

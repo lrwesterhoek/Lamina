@@ -52,7 +52,7 @@ void psFxAdd(PSFxSink const &s, size_t const at, double const share, int const s
     }
     if ( std::fabs( product ) < s.fast )   // (false for a NaN too)
     {
-        int64_t const q = int64_t( std::llrint( product ) );
+        int64_t const q = psRint64( product );
         if ( q == 0 ) return;
         if ( atomic )
         {
@@ -151,12 +151,14 @@ inline void psFxToReal(PSFxWords &F, std::vector<Elem> &grid, size_t const nCell
 /* --face-gradient: one kept tetrahedron's FACE sums. Every grid plane it owns a section of (face_sweep.h's half-open rule) is
    cut into the face squares it covers; a piece's integral of the stream's linear velocity is its centroid value times its
    area, going to the UPPER face of the cell below and the LOWER face of the cell above. S = velocities, N = covered area,
-   P = momentum rho_s v_a through the face. A cell outside the sub-box or slab gets nothing here. Fixed point (psFxAdd): order-free. */
-static void psDepositFaces( Real const (&eulerPos)[NO_DIM+1][NO_DIM], Real const *boxL, Real const *dxL,
+   P = momentum rho_s v_a through the face, R = the stream's density rho_s/rho_bar times the area ('densityGradient_a'; its
+   sink empty: none), M = the whole momentum rho_s v_s,j (3 per face; the density-weighted derivatives; empty: none). A cell outside the sub-box or slab gets nothing here. Fixed point (psFxAdd): order-free. */
+static void psDepositFaces( PosReal const (&eulerPos)[NO_DIM+1][NO_DIM], Real const *boxL, Real const *dxL,
                             size_t const *nGridL, bool const periodic, size_t const *subOrigin, size_t const *subDims,
                             long const slabLo, long const slabHi, Real const (&velGrad)[NO_DIM][noVelComp],
                             double const (&v0)[noVelComp], PSFxSink const &S, PSFxSink const &N, PSFxSink const &P,
-                            double const rhoTet, bool const atomic, bool const compact )
+                            PSFxSink const &R, PSFxSink const &M, double const rhoTet, bool const atomic,
+                            bool const compact )
 {
     double p[4][3], X[4][3];
     for (int v = 0; v < 4; ++v)
@@ -169,7 +171,8 @@ static void psDepositFaces( Real const (&eulerPos)[NO_DIM+1][NO_DIM], Real const
     auto local = [&](int const d, long const raw) -> long
     {
         long const n = long( nGridL[d] );
-        long const wg = periodic ? ( ( raw % n ) + n ) % n : raw;
+        // (the wrap only off the grid's own range: the same index without two integer divisions)
+        long const wg = ( periodic && ( raw < 0 || raw >= n ) ) ? ( ( raw % n ) + n ) % n : raw;
         if ( !periodic && ( wg < 0 || wg >= n ) ) return -1;
         long loc = wg - long( subOrigin[d] );
         if ( loc < 0 ) loc += n;
@@ -238,13 +241,24 @@ static void psDepositFaces( Real const (&eulerPos)[NO_DIM+1][NO_DIM], Real const
                         size_t const flat = ( size_t( cl[0] ) * subDims[1] + size_t( cl[1] ) ) * subDims[2] + size_t( cl[2] );
                         size_t const slot = compact ? size_t( a )
                                                     : size_t( ( c2 == 0 ? 1 : 0 ) * NO_DIM + a );   // side 1 = upper, 0 = lower
-                        for (size_t j = 0; j < noVelComp; ++j)
-                            psFxAdd( S, flat * ( faces * noVelComp ) + slot * noVelComp + j, F[j],
-                                     FX_DROP_FACE_S, atomic );
-                        psFxAdd( N, flat * faces + slot, m[0], FX_DROP_FACE_N, atomic );
+                        if ( S.w )   // (null: only the density's sums, 'densityGradient_a' without the face gradient)
+                        {
+                            for (size_t j = 0; j < noVelComp; ++j)
+                                psFxAdd( S, flat * ( faces * noVelComp ) + slot * noVelComp + j, F[j],
+                                         FX_DROP_FACE_S, atomic );
+                            psFxAdd( N, flat * faces + slot, m[0], FX_DROP_FACE_N, atomic );
+                        }
                         // the mass flux: the stream's uniform density times its velocity's NORMAL component
                         // ('--ps-no-mass-flux': no words)
                         if ( P.w ) psFxAdd( P, flat * faces + slot, rhoTet * F[a], FX_DROP_FACE_P, atomic );
+                        // the density through the face: the stream's uniform density times the piece's area
+                        if ( R.w ) psFxAdd( R, flat * faces + slot, rhoTet * m[0], FX_DROP_FACE_R, atomic );
+                        // the whole momentum through the face (the density-weighted derivatives): every component of
+                        // the stream's density times its velocity (counted with the normal momentum's drops)
+                        if ( M.w )
+                            for (size_t j = 0; j < noVelComp; ++j)
+                                psFxAdd( M, flat * ( faces * noVelComp ) + slot * noVelComp + j, rhoTet * F[j],
+                                         FX_DROP_FACE_P, atomic );
                     }
                 } );
         }

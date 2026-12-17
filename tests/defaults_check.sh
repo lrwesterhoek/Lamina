@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # The programs' own choice of the device: '--gpu', LAMINA_GPU (1 = GPU, 0 = CPU, unset/empty/'auto' = the program picks),
 # the run log's device line, the checkpoint key's device line, the header's padding, PS-DTFE's default GPU share and the
-# 2^32-cell grid limit of the GPU kernels. Other defaults: tests/run_mode_check.sh, tweb_check.sh, ps_2d_check.sh.
+# 2^32-cell grid limit of the GPU kernels. Other defaults: tests/run_mode_check.sh, ps_2d_check.sh.
 # Usage: tests/defaults_check.sh [--no-build]   (--no-build is accepted and ignored: the binaries are used as built)
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -85,6 +85,10 @@ NOGPU="CPU (this binary was built without GPU support)"
 NOPATH="CPU (the default: this average has no GPU path)"
 NOPATH_PS="CPU (the default: this deposit has no GPU path)"
 SAMPLED_STD="CPU (the default for the sampled average; --gpu runs it on the GPU)"
+# PS-DTFE's own pick on a GPU build: the exact deposit on the CPU (17 Dec: the GPU's float32 clipping misplaces up to a
+# few % of a thin caustic tetrahedron's share), the sampled one on the GPU; a '--gpu-share' other than 0 asks for the GPU
+EXACT_PS="CPU (the default for the exact deposit; --gpu, LAMINA_GPU=1 or a --gpu-share runs it on the GPU)"
+SAMPLED_PS="$BN GPU (the default for the sampled deposit; LAMINA_GPU=0 keeps the run on the CPU)"
 SHARE_AUTO="auto (the run mode's share, resolved with the plan)"
 asked_cpu() { echo "CPU ($1 given but this binary was built without GPU support; falling back)"; }
 M2="accelerates only the method-1 ('--average-method 1') volume-averaged interpolation; method 2 will run on the CPU."
@@ -94,7 +98,7 @@ B0=(--input-format 105 --mpc-unit 1 --periodic --grid 16 --verbose 2)
 D=("${B0[@]}" --partition 1 --field density_a velocity_a)
 for b in STD PS; do
     if [ "$b" = STD ]; then bin="$STD"; g="$GPU_STD"; pick="$BN GPU (the default for the exact average; LAMINA_GPU=0 keeps the run on the CPU)"
-    else bin="$PS"; g="$GPU_PS"; pick="$BN GPU (the default; LAMINA_GPU=0 keeps the run on the CPU)"; fi
+    else bin="$PS"; g="$GPU_PS"; pick="$EXACT_PS"; fi
     if [ "$g" = 1 ]; then L1="$BN GPU (--gpu)"; L2="$BN GPU (LAMINA_GPU=1)"; LP="$pick"
     else L1="$(asked_cpu --gpu)"; L2="$(asked_cpu LAMINA_GPU=1)"; LP="$NOGPU"; fi
     echo ">> D: $b, the device (GPU path: $g)"
@@ -121,14 +125,15 @@ for b in STD PS; do
         && ! dispatched "$TMP/D4_$b.log" && ! dispatched "$TMP/D4o_$b.log" && quiet "$TMP/D4_$b.log" && quiet "$TMP/D4o_$b.log" \
         && buffers "$TMP/D4_$b.log" no && same "$TMP/D4_$b" "$TMP/D4o_$b"
     check "D4 $b: LAMINA_GPU=0 and LAMINA_GPU=OFF keep the CPU ('CPU (LAMINA_GPU=0)', 'CPU (LAMINA_GPU=OFF)'), silently, the same outputs (exit $r4, $r4o)" $?
-    if [ "$g" = 1 ]; then
+    if [ "$g$b" = 1STD ]; then
         [ "$r5$r5a$r5e" = 000 ] && is_dev "$TMP/D5_$b.log" "$LP" && is_dev "$TMP/D5a_$b.log" "$LP" && is_dev "$TMP/D5e_$b.log" "$LP" \
             && on_gpu "$TMP/D5_$b.log" && buffers "$TMP/D5_$b.log" yes && same "$TMP/D1_$b" "$TMP/D5_$b"
         check "D5 $b: nothing given (LAMINA_GPU unset, auto, empty) picks the GPU: '$LP', on the GPU without a word, the outputs of '--gpu' byte for byte (exit $r5, $r5a, $r5e)" $?
     else
         [ "$r5$r5a$r5e" = 000 ] && is_dev "$TMP/D5_$b.log" "$LP" && is_dev "$TMP/D5a_$b.log" "$LP" && is_dev "$TMP/D5e_$b.log" "$LP" \
             && quiet "$TMP/D5_$b.log" && ! dispatched "$TMP/D5_$b.log" && same "$TMP/D4_$b" "$TMP/D5_$b"
-        check "D5 $b: nothing given (LAMINA_GPU unset, auto, empty) in a build without a GPU path: '$LP', no warning, the outputs of LAMINA_GPU=0 (exit $r5, $r5a, $r5e)" $?
+        rc=$?; why="in a build without a GPU path"; [ "$g" = 1 ] && why="for the exact deposit"
+        check "D5 $b: nothing given (LAMINA_GPU unset, auto, empty) $why: '$LP', no warning, the outputs of LAMINA_GPU=0 (exit $r5, $r5a, $r5e)" $rc
     fi
     if [ "$b" = STD ]; then
         L6="$NOGPU"; [ "$g" = 1 ] && L6="$SAMPLED_STD"
@@ -136,8 +141,8 @@ for b in STD PS; do
             && same "$TMP/D6c_$b" "$TMP/D6_$b"
         check "D6 $b: '--sampled' with nothing given keeps the CPU: '$L6', no warning, the outputs of LAMINA_GPU=0 (exit $r6, $r6c)" $?
     elif [ "$g" = 1 ]; then
-        [ "$r6" = 0 ] && is_dev "$TMP/D6_$b.log" "$LP" && on_gpu "$TMP/D6_$b.log"
-        check "D6 $b: '--sampled' with nothing given picks the GPU too: '$LP', on the GPU without a word (exit $r6)" $?
+        [ "$r6" = 0 ] && is_dev "$TMP/D6_$b.log" "$SAMPLED_PS" && on_gpu "$TMP/D6_$b.log"
+        check "D6 $b: '--sampled' with nothing given picks the GPU: '$SAMPLED_PS', on the GPU without a word (exit $r6)" $?
     else
         [ "$r6$r6c" = 00 ] && is_dev "$TMP/D6_$b.log" "$LP" && quiet "$TMP/D6_$b.log" && same "$TMP/D6c_$b" "$TMP/D6_$b"
         check "D6 $b: '--sampled' with nothing given: '$LP', no warning, the outputs of LAMINA_GPU=0 (exit $r6, $r6c)" $?
@@ -165,8 +170,8 @@ for b in STD PS; do
         [ "$r8" = 0 ] && [ "$n8" = 0 ] && ! dispatched "$TMP/D8_$b.log" && quiet "$TMP/D8_$b.log"
         check "D8 $b: no '_a' field, nothing given: no device line (${n8:-?}), no GPU deposit, no GPU warning (exit $r8)" $?
     elif [ "$g" = 1 ]; then
-        [ "$r8" = 0 ] && is_dev "$TMP/D8_$b.log" "$LP" && on_gpu "$TMP/D8_$b.log"
-        check "D8 $b: no '_a' field, nothing given: the deposit picks the GPU as for an '_a' field: '$LP', on the GPU without a word (exit $r8)" $?
+        [ "$r8" = 0 ] && is_dev "$TMP/D8_$b.log" "$SAMPLED_PS" && on_gpu "$TMP/D8_$b.log"
+        check "D8 $b: no '_a' field, nothing given: the sampled deposit picks the GPU: '$SAMPLED_PS', on the GPU without a word (exit $r8)" $?
     else
         [ "$r8" = 0 ] && is_dev "$TMP/D8_$b.log" "$LP" && ! dispatched "$TMP/D8_$b.log" && quiet "$TMP/D8_$b.log"
         check "D8 $b: no '_a' field, nothing given, a build without a GPU path: '$LP', no GPU deposit, no warning (exit $r8)" $?
@@ -176,13 +181,13 @@ for b in STD PS; do
     [ "$got" = "$want" ]
     check "D9 $b: the header's 'number padding particles: ${got:-none}' ($want, the binary's default)" $?
     # the header's GPU share line without '--gpu-share': where a given 'auto' is resolved (PS-DTFE's exact deposit on
-    # the GPU of a Metal build), nowhere else
+    # the GPU of a Metal build, asked for: D1-D3), nowhere else (D5: the exact deposit's own pick is the CPU)
     wshare=""; [ "$b" = PS ] && [ "$g" = 1 ] && wshare="$SHARE_AUTO"
     sbad=""
-    for t in D1 D2 D3 D5 D5a D5e; do [ "$(share_of "$TMP/${t}_$b.log")" = "$wshare" ] || sbad="$sbad $t"; done
-    for t in D4 D4o D6 D6c D7 D8; do [ -z "$(share_of "$TMP/${t}_$b.log")" ] || sbad="$sbad $t"; done
+    for t in D1 D2 D3; do [ "$(share_of "$TMP/${t}_$b.log")" = "$wshare" ] || sbad="$sbad $t"; done
+    for t in D4 D4o D5 D5a D5e D6 D6c D7 D8; do [ -z "$(share_of "$TMP/${t}_$b.log")" ] || sbad="$sbad $t"; done
     [ -z "$sbad" ]
-    check "D10 $b: the header's GPU share line: '${wshare:-none}' for the exact deposit on the GPU (D1-D3, D5), none in D4, D6-D8${sbad:+; differ:$sbad}" $?
+    check "D10 $b: the header's GPU share line: '${wshare:-none}' for the exact deposit on the GPU (D1-D3), none in D4-D8${sbad:+; differ:$sbad}" $?
 done
 
 # ---- K: the checkpoint key's device line
@@ -204,14 +209,14 @@ for b in STD PS; do
     mv "$TMP/K_$b.log" "$TMP/K_$b.asked.log"
     [ "$r2" != 0 ] && refused_dev "$TMP/K_$b.asked.log" && [ -s "$TMP/K_$b.runlog.checkpoint/checkpoint" ]
     check "K2 $b: '--resume' under LAMINA_GPU=1 is refused, naming 'checkpoint: device=cpu' and 'this run  : device=gpu'; the checkpoint is kept (exit $r2)" $?
-    if [ "$g" = 1 ]; then
+    if [ "$g$b" = 1STD ]; then
         RUN_ENV=(OMP_NUM_THREADS=2); go "$TMP/K_$b" "$bin" "${KA[@]}" --resume; r3=$?
         mv "$TMP/K_$b.log" "$TMP/K_$b.picked.log"
         [ "$r3" != 0 ] && refused_dev "$TMP/K_$b.picked.log" && [ -s "$TMP/K_$b.runlog.checkpoint/checkpoint" ]
         check "K3 $b: '--resume' with nothing given (the program picks the GPU) is refused likewise (exit $r3)" $?
         RUN_ENV=(OMP_NUM_THREADS=2 LAMINA_GPU=0); keep="LAMINA_GPU=0"
     else
-        echo "  SKIP K3 $b: no GPU path in this build, so the program picks the CPU (K4 resumes with nothing given)"
+        echo "  SKIP K3 $b: the program picks the CPU here (no GPU path, or PS-DTFE's exact deposit; K4 resumes with nothing given)"
         RUN_ENV=(OMP_NUM_THREADS=2); keep="nothing given"
     fi
     go "$TMP/K_$b" "$bin" "${KA[@]}" --resume; r4=$?
@@ -219,7 +224,7 @@ for b in STD PS; do
     [ "$r4" = 0 ] && has "$TMP/K_$b.log" "--resume: " && same "$TMP/K_${b}_ref" "$TMP/K_$b" && [ ! -e "$TMP/K_$b.runlog.checkpoint" ]
     check "K4 $b: the resume with $keep finishes (exit $r4): every output of the uninterrupted run, the checkpoint removed" $?
     # K5: the sampled average's key, selected by the count alone (no '--sampled')
-    K5O=("${B0[@]}" --partition 2 2 2 --max-concurrent 2 --subsamples 2 --lambda-th 0.3 --no-overlap)
+    K5O=("${B0[@]}" --partition 2 2 2 --max-concurrent 2 --subsamples 2 --no-overlap)
     if [ "$b" = PS ]; then K5O+=(--ps-lagrangian-padding 8 --ps-merge index-order --field density_a velocity_a dispersion_a)
     else K5O+=(--field density_a velocity_a); fi
     RUN_ENV=(OMP_NUM_THREADS=2 LAMINA_GPU=0 LAMINA_TEST_EXIT_AFTER_PARTITIONS=3); go "$TMP/K5_$b" "$bin" "${K5O[@]}"; r5s=$?
@@ -230,8 +235,8 @@ for b in STD PS; do
     check "K5 $b: a sampled run ('--subsamples 2', no flag) killed after 3 partitions (exit $r5s): its key's 'average=' line is 'average=sampled'" $?
 done
 
-# ---- S: PS-DTFE's GPU share without '--gpu-share' is '--gpu-share auto'
-SX=("${B0[@]}" --field density_a velocity_a --exact --run-mode performance)
+# ---- S: PS-DTFE's GPU share: '--gpu' without '--gpu-share' is '--gpu-share auto'; a share alone asks for the GPU
+SX=("${B0[@]}" --field density_a velocity_a --exact --run-mode performance --gpu)
 echo ">> S: PS, the GPU share without '--gpu-share' (GPU path: $GPU_PS)"
 if [ "$GPU_PS" != 1 ]; then
     echo "  SKIP S1-S2 PS: no GPU path in this build (the share is the GPU deposit's; D10: no share line)"
@@ -265,6 +270,17 @@ else
         && case "$n0" in "PS-DTFE: GPU share "*" (--gpu-share auto: performance"*) true ;; *) false ;; esac \
         && ! grep -aqE "$FALLBACK" "$TMP/S2_none.log" "$TMP/S2_auto.log" && same "$TMP/S2_auto" "$TMP/S2_none"
     check "S2 PS: a run without '--gpu-share' is '--gpu-share auto': the loop note '${n0%% (*}', every output byte for byte, no fall-back (exit $r0, $ra)" $?
+    # S3: without '--gpu', a share other than 0 asks for the GPU (a stack's Speed, the launcher's), 0 keeps the CPU
+    SY=("${B0[@]}" --field density_a velocity_a --exact --partition 2 2 2 --max-concurrent 2)
+    RUN_ENV=(OMP_NUM_THREADS=2)
+    go "$TMP/S3_auto" "$PS" "${SY[@]}" --gpu-share auto; ra=$?
+    go "$TMP/S3_half" "$PS" "${SY[@]}" --gpu-share 0.5; rh=$?
+    go "$TMP/S3_zero" "$PS" "${SY[@]}" --gpu-share 0; rz=$?
+    RUN_ENV=()
+    [ "$ra$rh$rz" = 000 ] && is_dev "$TMP/S3_auto.log" "$BN GPU (--gpu-share auto)" && is_dev "$TMP/S3_half.log" "$BN GPU (--gpu-share 0.5)" \
+        && is_dev "$TMP/S3_zero.log" "$EXACT_PS" && ! grep -aqE "$FALLBACK" "$TMP/S3_auto.log" "$TMP/S3_half.log" \
+        && ! dispatched "$TMP/S3_zero.log"
+    check "S3 PS: '--gpu-share auto' or '0.5' without '--gpu' asks for the GPU ('$BN GPU (--gpu-share ...)'), '--gpu-share 0' keeps the CPU (exit $ra, $rh, $rz)" $?
 fi
 
 # ---- C: a full grid above 2^32 cells is picked for the GPU; the passes test their own grids against the cap
@@ -273,14 +289,16 @@ CAP=4294967296   # 2^32: the GPU kernels number a sub-grid's cells with 32 bits
 WARN32="above the 2^32 the GPU kernels number"
 for b in STD PS; do
     if [ "$b" = STD ]; then bin="$STD"; g="$GPU_STD"; pick="$BN GPU (the default for the exact average; LAMINA_GPU=0 keeps the run on the CPU)"
-    else bin="$PS"; g="$GPU_PS"; pick="$BN GPU (the default; LAMINA_GPU=0 keeps the run on the CPU)"; fi
+    else bin="$PS"; g="$GPU_PS"; pick="$BN GPU (--gpu-share auto)"; fi
+    # the GPU taken without '--gpu': standard DTFE's pick; PS-DTFE's exact deposit only by a '--gpu-share' (its pick is the CPU)
+    ASK=(); [ "$b" = PS ] && ASK=(--gpu-share auto)
     echo ">> C: $b, a 2048^3 grid planned (GPU path: $g)"
     if [ "$g" != 1 ]; then
         echo "  SKIP C1-C2 $b: no GPU path in this build (the pick is the CPU: D5)"
         continue
     fi
     RUN_ENV=(OMP_NUM_THREADS=2 LAMINA_RAM_GB=64 LAMINA_AUTO_TUNE_DEBUG=1)
-    go "$TMP/C1_$b" "$bin" "${CG[@]}"; r0=$?
+    go "$TMP/C1_$b" "$bin" "${CG[@]}" ${ASK[@]+"${ASK[@]}"}; r0=$?
     go "$TMP/C1g_$b" "$bin" "${CG[@]}" --gpu; rg=$?
     RUN_ENV=()
     rep="$(rep_of "$TMP/C1_$b.log")"
@@ -294,9 +312,9 @@ for b in STD PS; do
     np="$(LC_ALL=C sed -n 's/^AUTO-TUNE-REPORT partition=\([0-9]*\) .*/\1/p' "$TMP/C1_$b.log" | head -n 1)"
     sg="$(LC_ALL=C sed -n 's/^AUTO-TUNE-DEBUG PS booked sub-grid: \([0-9]*\) cells.*/\1/p' "$TMP/C1_$b.log" | tail -n 1)"
     [ "$rc" = 0 ] && [ "${np:-0}" -ge 2 ] && [ -n "$sg" ] && [ "$sg" -lt "$CAP" ]
-    check "C1 $b: '--grid 2048', nothing given: the GPU, planned as '--gpu' is: --partition ${np:-?}, ${sg:-?} cells booked per sub-grid, under 2^32 (exit $r0, $rg)" $?
+    check "C1 $b: '--grid 2048', '--gpu-share auto' without '--gpu': the GPU, planned as '--gpu' is: --partition ${np:-?}, ${sg:-?} cells booked per sub-grid, under 2^32 (exit $r0, $rg)" $?
     RUN_ENV=(OMP_NUM_THREADS=2 LAMINA_RAM_GB=64)
-    go "$TMP/C2_$b" "$bin" "${CG[@]}" --partition 1 1 1; r0=$?
+    go "$TMP/C2_$b" "$bin" "${CG[@]}" --partition 1 1 1 ${ASK[@]+"${ASK[@]}"}; r0=$?
     go "$TMP/C2g_$b" "$bin" "${CG[@]}" --partition 1 1 1 --gpu; rg=$?
     RUN_ENV=()
     [ "$r0$rg" = 00 ] && is_dev "$TMP/C2_$b.log" "$pick" && has "$TMP/C2_$b.log" "$WARN32" && has "$TMP/C2g_$b.log" "$WARN32"

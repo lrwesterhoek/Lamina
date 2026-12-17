@@ -47,6 +47,14 @@ private:
 std::vector<double> np_percentiles(std::vector<double>& v, const std::vector<double>& q);
 double np_percentile(std::vector<double> v, double q);
 
+// np.percentile of the finite values of v[0 .. n) (NaN and infinities left out; NaN where none), v unchanged: the
+// same numbers; a large sample by a parallel selection (the values near each needed place found from a sample of
+// them, then only those ordered), not a copy of it all reordered.
+// 'positive': only the values above 0 taken, and 'f' (increasing, as log10) applied to the places' values before the
+// interpolation: the percentiles of f of them, without f made for every value.
+std::vector<double> finite_percentiles(const double* v, int64_t n, const std::vector<double>& q, bool positive = false,
+                                       double (*f)(double) = nullptr);
+
 // np.nanpercentile: the finite values' percentiles (NaN where none).
 std::vector<double> np_nanpercentiles(const std::vector<double>& v, const std::vector<double>& q);
 

@@ -13,7 +13,7 @@ import numpy as np
 import matplotlib.pyplot as plt
 
 from dtfelib import config
-from dtfelib import pipeline
+from dtfelib import settings
 from dtfelib import lamina
 from dtfelib.cli import make_parser, use_data_root, snapshot_ladder
 from dtfelib.cli import DEFAULT_SNAP
@@ -58,7 +58,7 @@ def parse_args(argv=None):
                          snap_option="--start-snap",
                          snap_help="the snapshot whose voids are tracked, followed back from there (default 99)")
     extra(parser)
-    pipeline.add_smoothing_mpc_arg(parser)
+    settings.add_smoothing_mpc_arg(parser)
     args = parser.parse_args(argv)
     if args.exclusive and args.link != "particles":
         parser.error("--exclusive goes with --link particles (the merger-tree tracers have no member particles)")
@@ -120,14 +120,14 @@ def main(argv=None):
     args = parse_args(argv)
     # keep the pipeline's cache/param hash in charge of consistency: an explicit --smooth / --smooth-mpc changes
     # SMOOTHING_SIGMA_CELLS (and, in Mpc, the footprint) exactly the way a pipeline run with that value would
-    pipeline.apply_smoothing_args(args, "void-tracking")
+    settings.apply_smoothing_args(args, "void-tracking")
     use_data_root(args.data_root)      # --data-root for the snapshots and the trees
     with tempfile.TemporaryDirectory(prefix="void-track-") as work:
         t = track_table(args, work)
     method = str(t["@method"])
     prefix = str(t["@prefix"]) or {"ps": "ps_output", "dtfe": "output"}.get(method, "")    # '': the estimator's own
     grids0 = (method, prefix.rstrip(".") + ".")
-    outdir = FIGURE_ROOT / args.sim / pipeline.smoothing_tag()     # a non-default sigma: its own folder
+    outdir = FIGURE_ROOT / args.sim / settings.smoothing_tag()     # a non-default sigma: its own folder
     outdir.mkdir(parents=True, exist_ok=True)
     args.tag = _set_tag(args, grids0)
     summary = tracks_of(t)

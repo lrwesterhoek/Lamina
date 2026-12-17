@@ -1,0 +1,3 @@
+// The manifest of every Lamina program on Windows (Makefile: windres -> lamina_res.o)
+#include <winuser.h>
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "lamina.manifest"

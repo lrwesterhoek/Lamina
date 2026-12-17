@@ -39,7 +39,6 @@ inline const char* const kAdvancedKeys[] = {"gpu", "nsub", "face_gradient", "par
                                             "mem_budget_gb", "parallel_triangulation", "ordered_merge", "precision"};
 inline constexpr const char* kDeviceMixed = "mixed";
 inline constexpr const char* kAutomatic = "Automatic";
-inline constexpr double kLambdaThDefault = 0.3;
 extern const std::vector<std::string> kDefaultFields;          // both drivers' FIELDS default
 extern const std::vector<std::string> kDtfeAllowedFields;      // what the standard binary computes
 extern const std::vector<std::string> kStackDefaultFields;
@@ -128,6 +127,17 @@ public:
     std::vector<std::string> fields;
     bool caustics = true, caustic_cusps = false, start_over = false;
     std::string tess_cache;
+    bool keep_tess = true;   // each snapshot's tessellation kept for Explore's zoom (KEEP_TESSELLATION; not Custom)
+    bool brick_grids = true; // fast-read copies of the density and velocity for Explore (BRICK_GRIDS; not Custom)
+    // the optional mean-field fields written after each snapshot, space-separated lamina meanfield --extra options
+    // (MEAN_FIELD_EXTRA; not Custom; none by default)
+    std::string mean_field_extra;
+    // the face gradient's stream-average twins, space-separated PS_STREAM_TWINS words (divergence gradient shear
+    // vorticity; not Custom; none by default, Luuk's choice of 16 Dec)
+    std::string stream_twins;
+    // PS-DTFE's density-weighted velocity and its derivatives (Hahn, Angulo & Abel 2015), space-separated
+    // PS_DENSITY_WEIGHTED words (velocity divergence shear vorticity; not Custom; none by default, Luuk's choice of 17 Dec)
+    std::string density_weighted;
     json::value advanced = json::object();   // as saved; cleaned where read (job_advanced)
 };
 
@@ -176,8 +186,12 @@ Problems busy_problems();
 Problems scratch_problems(const std::string& scratch_dir);
 Problems precision_problems(const std::string& estimator, const std::string& precision, int dim = 3);
 std::vector<std::string> dtfe_fields(const std::vector<std::string>& fields);
+// 'twins': the face gradient's stream-average twins as PS_STREAM_TWINS words ('all': the binary's default, a Custom
+// run's; 'none' or empty: none and no stream average deposited)
+// 'density_weighted': PS_DENSITY_WEIGHTED words (empty or 'none': none)
 double grids_gb(int64_t grid, const std::vector<std::string>& fields, const std::string& precision = "single",
-                int dim = 3, bool face = false);
+                int dim = 3, bool face = false, const std::string& twins = "all",
+                const std::string& density_weighted = "");
 std::string num(double v);                        // runspec._num
 std::string size_gb(double bytes);                // '1,234 GB' / '3.4 GB' / '< 0.1 GB'
 std::string snaps_text(const std::vector<int64_t>& snaps);
@@ -255,7 +269,6 @@ public:
     std::string slice_plane;
     bool slice_vel_grad = true;
     std::string scratch_dir, output_prefix = "ps_output";
-    double lambda_th = kLambdaThDefault;
     std::string output_ = "grids";
     std::vector<std::string> stack_fields;
     bool stack_columns = false;
@@ -326,7 +339,6 @@ public:
     std::string window_;
     bool vel_grad = true;
     int64_t grid = 512;
-    double lambda_th = kLambdaThDefault;
     std::string output_prefix = "ps_output", scratch_dir;
     bool force = false, plan_only = false, render = true;
     std::string render_fields, render_project = "plane";
@@ -394,7 +406,6 @@ public:
     std::string precision = "single";
     double alpha_shape = 3.0;
     std::string scalar_dataset, output_dir, output_name, scratch_dir;
-    double lambda_th = kLambdaThDefault;
     std::string sample_points;
     bool pts_vel_grad = true;
     std::vector<double> window;

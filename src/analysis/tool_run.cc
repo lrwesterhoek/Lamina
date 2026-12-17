@@ -1,20 +1,22 @@
-// lamina run ps|dtfe: the batch drivers scripts/run_ps_dtfe.sh and scripts/run_dtfe.sh (and the scripts/config.sh
-// steps they share) in the program, rewrite phase R4. It reads the same options and knobs by the same rules, plans a
-// batch as the drivers' dry run does (DRY_RUN=1, or --dry-run: the same refusals, banner, per-snapshot lines and
-// expanded commands, the same exit status) and runs it as they do: the free-space preflight, the single-instance lock
+// lamina run ps|dtfe: the batch drivers, which scripts/run_ps_dtfe.sh and scripts/run_dtfe.sh hand their arguments
+// to (they were bash until the rewrite's R4; their steps, once shared in scripts/config.sh, live here now). It reads
+// their options and knobs, plans a batch (DRY_RUN=1, or --dry-run: the refusals, banner, per-snapshot lines and
+// expanded commands, the exit status) and runs it: a snapshot whose manifest records the very run it would start is
+// up to date and not run again (FORCE=1 runs it; the steps after it still make what is missing), the free-space
+// preflight, the single-instance lock
 // '<prefix>.runlog.lock', the run log (.runlog.partial while it runs, then .runlog or .runlog.failed, de-ANSI'd),
-// superseding the earlier run's leftovers, the coarse copies, the void catalogue, the peak-memory line (through
-// /usr/bin/time, as the scripts, so the run logs stay the same), keeping the Mac awake, and a stop (INT, TERM, HUP)
-// that waits for the binary, files its log and exits 128 + the signal. tests/py_lamina_run_test.py compares the dry
-// runs with the bash drivers' over the options and knobs; tests/run_scripts_check.sh with LAMINA_RUN=1 runs the
-// drivers' whole contract through this (the scripts hand over to it when it is built; LAMINA_RUN=0 keeps bash).
-// lamina run pipeline is scripts/run_ps_pipeline.sh the same way: SIMS (or all) discovered, one image plane per
+// superseding the earlier run's leftovers, the coarse and fast-read copies, the void catalogue, the peak-memory line (through
+// /usr/bin/time, so the run logs stay as they were), keeping the Mac awake, and a stop (INT, TERM, HUP) that waits for
+// the binary, files its log and exits 128 + the signal. What the bash drivers printed and wrote is recorded in
+// tests/golden/ (tests/_golden.py): tests/py_lamina_run_test.py compares the dry runs over the options and knobs,
+// tests/py_lamina_driver_parity_test.py real runs; tests/run_scripts_check.sh runs the drivers' whole contract.
+// lamina run pipeline is scripts/run_ps_pipeline.sh's the same way: SIMS (or all) discovered, one image plane per
 // simulation ('lamina plane', remade when its geometry changes), and run_ps_dtfe.sh on the snapshots whose slice is
 // missing, stale, of another plane or made with other settings (its own dry run says what it would run); compared
-// with the script by tests/py_lamina_pipeline_test.py.
+// with the bash pipeline's recorded output by tests/py_lamina_pipeline_test.py.
 //
-// The knobs are read as the scripts read them: an empty value is an unset one, a switch is off for 0, false, no or off
-// (any case) and on for anything else. Unquoted expansions (GRID_SIZE, PADDING, PARTITION, FIELDS, LAMBDA_TH) are
+// The knobs are read as the bash drivers read them: an empty value is an unset one, a switch is off for 0, false, no or off
+// (any case) and on for anything else. Unquoted expansions (GRID_SIZE, PADDING, PARTITION, FIELDS) are
 // split into words at blanks as bash splits them; bash would also expand a word with * ? [ against the repository's
 // files, which this does not.
 #include <algorithm>
@@ -39,20 +41,25 @@
 #include <string>
 #include <vector>
 
-#include <dirent.h>
-#include <fcntl.h>
+#include "../posix_compat.h"
+#ifndef _WIN32
 #include <spawn.h>
-#include <sys/stat.h>
-#include <sys/statvfs.h>
+#endif
+#ifndef _WIN32
 #include <sys/wait.h>
-#include <unistd.h>
+#endif
 
-extern char** environ;
+#ifndef _WIN32
+extern char** environ;   // (Windows: the C runtime's, a macro)
+#endif
 
 #include <hdf5.h>
 
 #include "proc.h"
 #include "tools.h"
+#include "disk_plan.h"
+#include "manifest.h"
+#include "fieldset.h"
 #include "util.h"
 #include "../env_knobs.h"
 
@@ -84,14 +91,18 @@ bool is_file(const std::string& p) {
     struct stat st {};
     return !p.empty() && stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
 }
+#ifdef _WIN32
+bool is_exec(const std::string& p) { return !p.empty() && !spawn_resolve(p, false).empty(); }   // p or p.exe
+#else
 bool is_exec(const std::string& p) { return !p.empty() && access(p.c_str(), X_OK) == 0; }
+#endif
 
 std::string lower(std::string s) {
     for (auto& c : s) c = char(std::tolower(static_cast<unsigned char>(c)));
     return s;
 }
 
-// config.sh knob_on / knob_bool
+// knob_on / knob_bool: the switch rule (the binaries' own, src/env_knobs.h)
 bool knob_on(const std::string& v) {
     if (v.empty() || v == "0") return false;
     const std::string l = lower(v);
@@ -101,6 +112,11 @@ void knob_bool(std::string& v) {
     if (!v.empty()) v = knob_on(v) ? "1" : "0";
 }
 
+std::string join_words(const std::vector<std::string>& w) {  // "$*"
+    std::string s;
+    for (size_t i = 0; i < w.size(); i++) s += (i ? " " : "") + w[i];
+    return s;
+}
 // bash's word splitting of an unquoted expansion (the default IFS)
 std::vector<std::string> words(const std::string& s) {
     std::vector<std::string> w;
@@ -122,6 +138,13 @@ std::vector<std::string> words(const std::string& s) {
 // before the shell's special characters, a leading '#', and a '~' at the start or after ':' or '='
 std::string shell_q(const std::string& s) {
     if (s.empty()) return "''";
+#ifdef _WIN32
+    // the C locale of the Windows runtime reads each byte as a character; POSIX's (bash's under LC_ALL=C) has none
+    // above 0x7f, so those bytes go as octal escapes there
+    const bool bytes_only = MB_CUR_MAX == 1;
+#else
+    const bool bytes_only = false;
+#endif
     std::mbstate_t st {};
     bool ansic = false;
     for (size_t i = 0; i < s.size() && !ansic;) {
@@ -132,7 +155,7 @@ std::string shell_q(const std::string& s) {
             continue;
         }
         wchar_t wc;
-        const size_t n = std::mbrtowc(&wc, s.data() + i, s.size() - i, &st);
+        const size_t n = bytes_only ? size_t(-1) : std::mbrtowc(&wc, s.data() + i, s.size() - i, &st);
         if (n == size_t(-1) || n == size_t(-2) || n == 0 || !std::iswprint(wint_t(wc))) {
             ansic = true;
             break;
@@ -145,7 +168,7 @@ std::string shell_q(const std::string& s) {
         st = {};
         for (size_t i = 0; i < s.size();) {
             const unsigned char c = static_cast<unsigned char>(s[i]);
-            if (c >= 0x80) {
+            if (c >= 0x80 && !bytes_only) {
                 wchar_t wc;
                 const size_t n = std::mbrtowc(&wc, s.data() + i, s.size() - i, &st);
                 if (n != size_t(-1) && n != size_t(-2) && n > 0 && std::iswprint(wint_t(wc))) {
@@ -241,10 +264,11 @@ std::string cwd_physical() {
     return realpath(b, r) ? std::string(r) : std::string(b);
 }
 
-// config.sh ps_checkpoint_dir (src/partition_checkpoint.h directoryFor)
+// where a partitioned run keeps its checkpoint (src/partition_checkpoint.h directoryFor; tests/lib.sh ps_checkpoint_dir)
 std::string checkpoint_dir(std::string out, std::string scratch) {
     if (scratch.empty()) return out + ".runlog.checkpoint";
-    if (out.empty() || out[0] != '/') out = cwd_physical() + "/" + out;
+    out = lamina_slashes(out);
+    if (!lamina_is_abs(out)) out = cwd_physical() + "/" + out;
     uint64_t h = 14695981039346656037ull;
     for (unsigned char c : out) h = (h ^ c) * 1099511628211ull;
     while (scratch != "/" && !scratch.empty() && scratch.back() == '/') scratch.pop_back();
@@ -254,7 +278,7 @@ std::string checkpoint_dir(std::string out, std::string scratch) {
 }
 
 
-// ---------------------------------------------------------------- a real run's steps (config.sh)
+// ---------------------------------------------------------------- a real run's steps
 
 volatile std::sig_atomic_t g_stop = 0;  // the first SIGINT / SIGTERM / SIGHUP: handled once the binary has ended
 void on_signal(int s) {
@@ -324,6 +348,8 @@ int run_piped(const std::vector<std::string>& argv, const std::string& log, cons
     if (pipe(p) != 0) return 127;
     fcntl(p[0], F_SETFD, FD_CLOEXEC);
     fcntl(p[1], F_SETFD, FD_CLOEXEC);
+    // (Windows: no tee program, and a driver killed outright takes its pipe with it: the copy below, in this process)
+#ifndef _WIN32
     if (!log.empty() && indent.empty()) {
         const pid_t pid = spawn(argv, p[1]);
         ::close(p[1]);
@@ -333,6 +359,7 @@ int run_piped(const std::vector<std::string>& argv, const std::string& log, cons
         wait_rc(tee);
         return rc;
     }
+#endif
     int logfd = -1;
     if (!log.empty()) {
         logfd = ::open(log.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0666);
@@ -361,12 +388,25 @@ int run_piped(const std::vector<std::string>& argv, const std::string& log, cons
     }
     if (!indent.empty() && !line_start) write_all(1, "\n", 1);
     ::close(p[0]);
+#ifdef _WIN32
+    // no /usr/bin/time: the program's peak working set goes into its log as GNU time words it (peak_memory_text)
+    const int rc = wait_rc(pid);
+    if (logfd >= 0 && indent.empty()) {
+        if (const long kb = lamina_last_waited_maxrss_kb(); kb > 0) {
+            const std::string l = "\tMaximum resident set size (kbytes): " + std::to_string(kb) + "\n";
+            write_all(logfd, l.data(), l.size());
+        }
+    }
+    if (logfd >= 0) ::close(logfd);
+    return rc;
+#else
     if (logfd >= 0) ::close(logfd);
     return wait_rc(pid);
+#endif
 }
 
 int run_quiet(const std::vector<std::string>& argv) {
-    const int dn = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+    const int dn = ::open(LAMINA_DEVNULL, O_WRONLY | O_CLOEXEC);
     const int rc = wait_rc(spawn(argv, dn));
     if (dn >= 0) ::close(dn);
     return rc;
@@ -415,7 +455,7 @@ struct timespec mtime_of(const struct stat& st) {
 #endif
 }
 
-// config.sh finish_runlog: the log without colour codes becomes '<prefix>.runlog' (exit 0, a stale .failed removed)
+// finish_runlog: the log without colour codes becomes '<prefix>.runlog' (exit 0, a stale .failed removed)
 // or '<prefix>.runlog.failed'
 void finish_runlog(const std::string& part, int rc) {
     if (!is_file(part)) return;
@@ -426,17 +466,17 @@ void finish_runlog(const std::string& part, int rc) {
         std::ofstream o(part + ".tmp", std::ios::binary | std::ios::trunc);
         o << text;
         o.close();
-        if (o) std::rename((part + ".tmp").c_str(), part.c_str());
+        if (o) lamina_rename((part + ".tmp").c_str(), part.c_str());
         else std::remove((part + ".tmp").c_str());
     }
     if (rc == 0) {
-        if (std::rename(part.c_str(), final_.c_str()) == 0) std::remove((final_ + ".failed").c_str());
+        if (lamina_rename(part.c_str(), final_.c_str()) == 0) std::remove((final_ + ".failed").c_str());
     } else {
-        std::rename(part.c_str(), (final_ + ".failed").c_str());
+        lamina_rename(part.c_str(), (final_ + ".failed").c_str());
     }
 }
 
-// config.sh expected_output_bytes
+// expected_output_bytes
 int64_t expected_output_bytes(int64_t g, int64_t b, const std::vector<std::string>& fields) {
     int64_t n = 2;
     for (auto f : fields) {
@@ -446,7 +486,6 @@ int64_t expected_output_bytes(int64_t g, int64_t b, const std::vector<std::strin
         else if (f == "gradient") n += 9;
         else if (f == "shear") n += 5;
         else if (f == "dispersion") n += 7;
-        else if (f == "tweb" || f == "vweb") n += 4;
         else n += 1;
     }
     return g * g * g * b * n * 11 / 10;
@@ -458,7 +497,7 @@ std::string gb1(double bytes) {
     return b;
 }
 
-// config.sh peak_memory_text: '<F> GB footprint, <R> GB resident' or '<R> GB resident' from the time wrapper's lines
+// peak_memory_text: '<F> GB footprint, <R> GB resident' or '<R> GB resident' from the time wrapper's lines
 std::string peak_memory_text(const std::string& log) {
     std::istringstream in(read_file(log));
     std::string line, peak, fp;
@@ -514,21 +553,21 @@ struct Driver {
     std::string as;            // $0: the name the usage line and getopts' messages give
     std::string repo;          // REPO_ROOT
 
-    // config.sh
+    // the shared settings
     std::string DATA_ROOT, SIMULATION, CALLER_PADDING, GRID_SIZE, PADDING;
     std::vector<std::string> SNAPSHOTS{"99"};
     // the drivers'
     std::string PARTITION, MAX_CONCURRENT, SUBSAMPLES, THREADS, SCRATCH_DIR, SAMPLE_POINTS, PTS_VEL_GRAD, GPU_SHARE,
         PS_MERGE, LAMINA_RESUME, AUTO_TUNE_REPORT, PS_VERTEX_MASS, PS_CAUSTICS, PS_CAUSTIC_CUSPS, PS_MASS_FLUX,
-        PS_STREAM_AVERAGE, COARSE_GRIDS, VOIDS, TESSELLATION_CACHE, caller_exact, LAMINA_EXACT_AVERAGE, FACE_GRADIENT,
+        PS_STREAM_AVERAGE, PS_STREAM_TWINS, PS_DENSITY_WEIGHTED, MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA, COARSE_GRIDS, BRICK_GRIDS, VOIDS, KEEP_TESSELLATION, TESSELLATION_CACHE, caller_exact, LAMINA_EXACT_AVERAGE, FACE_GRADIENT,
         DATA_DIR, PARALLEL_TRIANGULATION, PS_LAGRANGIAN_PADDING, OUTPUT_PREFIX, DRY_RUN, FIELDS, SCALAR_DATASET,
-        LAMBDA_TH, LAMINA_PRECISION, PS_LAGRANGIAN_INPUT, BIN, DTFE_GPU, OMP;
+        LAMINA_PRECISION, PS_LAGRANGIAN_INPUT, BIN, DTFE_GPU, OMP, FORCE;
     std::string MPC_UNIT = "1000";
-    std::vector<std::string> scalar_args, run_mode_args;
+    std::vector<std::string> scalar_args, run_mode_args, exact_extras_args, exact_extras_added, density_weighted_added;
     std::string avg_flag, average_src;
     bool gpu_flag = false, run_mode_given_set = false;
     std::string SPACE_CHECK;
-    // a real run's state (config.sh runlog_contract_start)
+    // a real run's state (runlog_contract_start)
     std::vector<std::string> TIME_WRAP;
     std::string live_log, live_rc, live_lock, sup_marker, sup_oldlog, sup_list, cur_n;
     time_t seconds0 = 0;
@@ -539,7 +578,7 @@ struct Driver {
             "[--run-mode MODE] [snapshot ...]");
     }
 
-    // config.sh driver_help_version
+    // driver_help_version
     void help_version(const std::string& first) const {
         if (first == "-h" || first == "--help") {
             std::string text;
@@ -572,7 +611,7 @@ struct Driver {
         }
     }
 
-    // config.sh driver_long_options: each long option spelled as its letter, token for token
+    // driver_long_options: each long option spelled as its letter, token for token
     std::vector<std::string> long_options(const std::string& spec, const std::vector<std::string>& a) const {
         std::vector<std::string> r;
         bool want = false, stop = false;
@@ -644,7 +683,7 @@ struct Driver {
         }
     }
 
-    // config.sh driver_options (bash getopts over the translated arguments); returns the index of the first operand
+    // driver_options (bash getopts over the translated arguments); returns the index of the first operand
     size_t options(const std::vector<std::string>& a) {
         const std::string spec = "d:s:g:n:meSR:h";
         const std::vector<std::string> t = long_options(spec, a);
@@ -716,7 +755,7 @@ struct Driver {
         return ind;
     }
 
-    // config.sh average_resolve
+    // average_resolve
     void average_resolve(const std::string& what) {
         if (lower(caller_exact) == "auto") caller_exact.clear();
         if (avg_flag == "both") {
@@ -742,7 +781,7 @@ struct Driver {
                 "it)");
     }
 
-    // config.sh scalar_dataset_resolve
+    // scalar_dataset_resolve
     void scalar_dataset_resolve() {
         bool has_den = false, has_scalar = false;
         scalar_args.clear();
@@ -776,7 +815,7 @@ struct Driver {
         scalar_args = {"--scalar-dataset", SCALAR_DATASET};
     }
 
-    // config.sh snapshot_args
+    // snapshot_args
     void snapshot_args(const std::vector<std::string>& a) {
         if (!a.empty()) SNAPSHOTS = a;
         for (auto& s : SNAPSHOTS) {
@@ -808,7 +847,7 @@ struct Driver {
         throw Stop{2};
     }
 
-    // config.sh driver_binary
+    // driver_binary
     void driver_binary(const std::string& name) {
         if (LAMINA_PRECISION == "single") BIN = "./" + name;
         else if (LAMINA_PRECISION == "double") BIN = "./" + name + "-double";
@@ -863,9 +902,48 @@ struct Driver {
         out("  outputs: " + root + ".* and the run log " + log);
     }
 
-    int dry_run_exit(int planned, int skipped) const {
-        out("DRY RUN: " + std::to_string(planned) + " snapshot(s) planned, " + std::to_string(skipped) +
-            " skipped for missing inputs; nothing was run.");
+    // a snapshot whose manifest records this very run (the same binary build, arguments and input files, every file
+    // as the run left it: manifest.h run_record_holds) is not run again; FORCE=1 runs it, a killed run's checkpoint
+    // is taken up or replaced, an auto-tune report always runs. A dry run plans it and says so (the command is still
+    // printed after 'would run:', which the pipeline reads). cmd: the run's command without --resume.
+    bool up_to_date(const std::vector<std::string>& cmd, const std::string& input, const std::string& root,
+                    const std::string& log) const {
+        std::string why;
+        if (FORCE == "1" || AUTO_TUNE_REPORT == "1" || is_file(checkpoint_dir(root, SCRATCH_DIR) + "/checkpoint"))
+            return false;
+        // the run recorded without the MEAN_FIELD_EXTRA fields exact_extras_resolve adds (or with them, now not asked
+        // for) serves too: the mean-field step makes what it did not deposit (run_record_holds_but_extras)
+        bool plain = false;
+        if (!run_record_holds(cmd, why)) {
+            bool record_had = false;
+            if (!run_record_holds_but_extras(cmd, why, record_had)) return false;
+            plain = !exact_extras_added.empty() && !record_had;
+        }
+        out("  Up to date: " + after_last_slash(root) + ".manifest.json records this run (the same build, options "
+            "and inputs; every file as it left them). FORCE=1 runs it again.");
+        if (plain)
+            out("    (that run did not deposit " + join_words(exact_extras_added) + ": the mean-field step makes " +
+                (exact_extras_added.size() > 1 ? "them" : "it") + " from its grids; FORCE=1 deposits " +
+                (exact_extras_added.size() > 1 ? "them" : "it") + " exactly)");
+        if (DRY_RUN == "1") {
+            out("  DRY RUN -- would run: nothing for this snapshot (FORCE=1 would run:)");
+            std::string line;
+            for (const auto& a : cmd) line += "    " + shell_q(a);
+            out(line);
+            out("  input:   " + input + " (exists)");
+            out("  outputs: " + root + ".* and the run log " + log + " (all there)");
+        }
+        return true;
+    }
+
+    static std::string up_to_date_count(int current) {
+        return current > 0 ? ", " + std::to_string(current) + " up to date (not run again)" : std::string();
+    }
+
+    int dry_run_exit(int planned, int skipped, int current = 0) const {
+        out("DRY RUN: " + std::to_string(planned) + " snapshot(s) planned" +
+            (current > 0 ? " (" + std::to_string(current) + " of them up to date)" : std::string()) + ", " +
+            std::to_string(skipped) + " skipped for missing inputs; nothing was run.");
         if (planned > 0) return 0;
         err("ERROR: nothing to run (looked under '" + DATA_DIR + "').");
         return 1;
@@ -879,7 +957,7 @@ struct Driver {
     static void add(std::vector<std::string>& v, const std::vector<std::string>& w) { v.insert(v.end(), w.begin(), w.end()); }
 
 
-    // ---------------------------------------------------------------- a real run (config.sh)
+    // ---------------------------------------------------------------- a real run
     void time_wrap_resolve() {
         TIME_WRAP.clear();
         if (!is_exec("/usr/bin/time")) return;
@@ -926,9 +1004,11 @@ struct Driver {
         }
         lock_release(live_lock);
         sup_clean();
+#ifndef _WIN32
         std::signal(sg, SIG_DFL);
         std::raise(sg);
-        std::_Exit(128 + sg);
+#endif
+        std::_Exit(128 + sg);   // (Windows: the status the shells report for the signal)
     }
     void check_stop() {
         if (g_stop) on_stop(g_stop);
@@ -1024,12 +1104,27 @@ struct Driver {
         }
         return true;
     }
-    // snapshot_preflight: room for the grids, then the lock (held in live_lock)
-    bool preflight(const std::string& input_dir, const std::string& run_log) {
-        const int64_t bpv = LAMINA_PRECISION == "double" ? 8 : 4;
-        const std::string g0 = GRID_SIZE.substr(0, GRID_SIZE.find(' '));
-        const int64_t need = expected_output_bytes(std::strtoll(g0.c_str(), nullptr, 10), bpv, words(FIELDS));
-        if (!space_ok(input_dir, need)) {
+    // snapshot_preflight: room for the grids, then the lock (held in live_lock). The room: what the binary lists for
+    // 'cmd' ('--list-outputs') and what the after-steps make of it (disk_plan.h), on each file system; a binary that
+    // gives no plan (a stand-in) leaves the estimate from GRID_SIZE and FIELDS (expected_output_bytes)
+    bool preflight(const std::string& input_dir, const std::string& run_log, const std::vector<std::string>& cmd,
+                   const AfterSteps& after) {
+        bool room = true;
+        if (access(input_dir.c_str(), W_OK) != 0 || SPACE_CHECK == "0") {
+            room = space_ok(input_dir, 0);
+        } else {
+            const DiskPlan plan = disk_plan(cmd, after);
+            if (plan.error.empty()) {
+                const std::string problem = disk_plan_problem(plan);
+                if (!problem.empty()) err(problem.substr(0, problem.size() - 1));   // (out/err add the newline)
+                room = problem.empty();
+            } else {
+                const int64_t bpv = LAMINA_PRECISION == "double" ? 8 : 4;
+                const std::string g0 = GRID_SIZE.substr(0, GRID_SIZE.find(' '));
+                room = space_ok(input_dir, expected_output_bytes(std::strtoll(g0.c_str(), nullptr, 10), bpv, words(FIELDS)));
+            }
+        }
+        if (!room) {
             out("  Error processing snapshot " + cur_n + ": no room for its grids (nothing was run)");
             return false;
         }
@@ -1124,7 +1219,7 @@ struct Driver {
             }
             const std::string to = dest + "/" + n;
             struct stat tst {};
-            if (lstat(to.c_str(), &tst) == 0 || std::rename(f.c_str(), to.c_str()) != 0 || stat(f.c_str(), &tst) == 0) {
+            if (lstat(to.c_str(), &tst) == 0 || lamina_rename(f.c_str(), to.c_str()) != 0 || stat(f.c_str(), &tst) == 0) {
                 err("  Warning: could not move '" + n + "' into " + dest + " (left in place)");
                 continue;
             }
@@ -1141,6 +1236,13 @@ struct Driver {
             ::rmdir(dest.c_str());
             ::rmdir((root + ".superseded").c_str());
         }
+    }
+    // record_run: after a run that exited 0, the "run" section of '<prefix>.manifest.json' (its files as
+    // the run left them, checked against the binary's own list); quiet when the binary lists none (an older build)
+    void record_run_after(const std::vector<std::string>& cmd) const {
+        std::string why;
+        if (record_run(cmd, why) == RunRecord::mismatch)
+            out("  WARNING: the run's record was not written to its manifest: " + why);
     }
     // run_finish: the log's final name, the earlier run's leftovers moved aside on exit 0, the lock released
     void run_finish(int rc, const std::string& root) {
@@ -1172,6 +1274,167 @@ struct Driver {
     std::string report_temp() const {  // mktemp -t dtfe-auto-tune-report.XXXXXX
         return temp_file("dtfe-auto-tune-report");
     }
+    // mean_field_extra_check: MEAN_FIELD_EXTRA's words are lamina meanfield --extra options, or 'all'
+    // stream_twins_check: PS_STREAM_TWINS's words are twins, or 'all' or 'none' alone
+    void stream_twins_check() const {
+        std::string spaced = PS_STREAM_TWINS;
+        std::replace(spaced.begin(), spaced.end(), ',', ' ');
+        const auto w = words(spaced);
+        if (w.empty()) {
+            err("Error: PS_STREAM_TWINS is empty (divergence, gradient, shear, vorticity, all or none)");
+            throw Stop{2};
+        }
+        for (const auto& t : w) {
+            if (t != "divergence" && t != "gradient" && t != "shear" && t != "vorticity" && t != "all" && t != "none") {
+                err("Error: unknown PS_STREAM_TWINS '" + t + "' (divergence, gradient, shear, vorticity, or all or none)");
+                throw Stop{2};
+            }
+            if ((t == "all" || t == "none") && w.size() > 1) {
+                err("Error: PS_STREAM_TWINS '" + t + "' stands alone (got '" + PS_STREAM_TWINS + "')");
+                throw Stop{2};
+            }
+        }
+    }
+
+    // density_weighted_check: PS_DENSITY_WEIGHTED's words are the density-weighted fields, or 'all' or 'none' alone
+    void density_weighted_check() const {
+        std::string spaced = PS_DENSITY_WEIGHTED;
+        std::replace(spaced.begin(), spaced.end(), ',', ' ');
+        const auto w = words(spaced);
+        if (w.empty()) {
+            err("Error: PS_DENSITY_WEIGHTED is empty (velocity, divergence, shear, vorticity, all or none)");
+            throw Stop{2};
+        }
+        for (const auto& t : w) {
+            if (t != "velocity" && t != "divergence" && t != "shear" && t != "vorticity" && t != "all" && t != "none") {
+                err("Error: unknown PS_DENSITY_WEIGHTED '" + t + "' (velocity, divergence, shear, vorticity, or all or none)");
+                throw Stop{2};
+            }
+            if ((t == "all" || t == "none") && w.size() > 1) {
+                err("Error: PS_DENSITY_WEIGHTED '" + t + "' stands alone (got '" + PS_DENSITY_WEIGHTED + "')");
+                throw Stop{2};
+            }
+        }
+    }
+    // density_weighted_resolve (PS-DTFE, after FIELDS and exact_extras_resolve): PS_DENSITY_WEIGHTED's fields, the
+    // density-weighted velocity sum_s rho_s v_s / sum_s rho_s (Hahn, Angulo & Abel 2015) and its derivatives, join FIELDS
+    // as 'velocityRho_a' ... with '--exact-extras-cpu-only': the program makes them where its exact CPU deposit runs
+    // and leaves them out with a note where it cannot (a GPU deposit, the sampled one, the derivatives without the face
+    // sums). A FIELDS that names one itself is the caller's: it stays as given. No other step makes them, so a snapshot
+    // recorded without them is run again when they are asked for (FORCE is not needed).
+    void density_weighted_resolve() {
+        density_weighted_added.clear();
+        std::string spaced = PS_DENSITY_WEIGHTED;
+        std::replace(spaced.begin(), spaced.end(), ',', ' ');
+        const auto w = words(spaced);
+        if (w.empty() || (w.size() == 1 && w[0] == "none")) return;
+        const std::string padded = " " + FIELDS + " ";
+        for (const char* own : {"velocityRho_a", "divergenceRho_a", "shearRho_a", "vorticityRho_a"})
+            if (padded.find(std::string(" ") + own + " ") != std::string::npos) return;
+        const bool all = w.size() == 1 && w[0] == "all";
+        for (const auto& [name, word] : {std::pair<const char*, const char*>{"velocity", "velocityRho_a"},
+                                         {"divergence", "divergenceRho_a"}, {"shear", "shearRho_a"},
+                                         {"vorticity", "vorticityRho_a"}})
+            if (all || std::find(w.begin(), w.end(), name) != w.end()) density_weighted_added.push_back(word);
+        if (density_weighted_added.empty()) return;
+        FIELDS += " " + join_words(density_weighted_added);
+        exact_extras_args = {"--exact-extras-cpu-only"};
+    }
+
+    // stream_twins_args
+    std::vector<std::string> stream_twins_args() const {
+        std::string spaced = PS_STREAM_TWINS;
+        std::replace(spaced.begin(), spaced.end(), ',', ' ');
+        const auto w = words(spaced);
+        if (PS_STREAM_AVERAGE == "0" || (w.size() == 1 && w[0] == "none")) return {"--ps-no-stream-average"};
+        if (w.size() == 1 && w[0] == "all") return {};
+        std::vector<std::string> out{"--ps-stream-twins"};
+        out.insert(out.end(), w.begin(), w.end());
+        return out;
+    }
+
+    void mean_field_extra_check() const {
+        try {
+            (void)extra_fields_of(MEAN_FIELD_EXTRA);
+        } catch (const std::exception&) {
+            std::string names;
+            for (const auto& [opt, _] : extra_options()) names += (names.empty() ? "" : ", ") + opt;
+            std::string spaced = MEAN_FIELD_EXTRA;
+            std::replace(spaced.begin(), spaced.end(), ',', ' ');
+            for (const auto& w : words(spaced)) {
+                bool ok = w == "all";
+                for (const auto& [opt, _] : extra_options()) ok = ok || w == opt;
+                if (!ok) {
+                    err("Error: unknown MEAN_FIELD_EXTRA '" + w + "' (one of " + names + ", or all)");
+                    throw Stop{2};
+                }
+            }
+        }
+    }
+    // exact_extras_resolve (both drivers, after FIELDS): the MEAN_FIELD_EXTRA fields the run can deposit exactly itself,
+    // 'momentum_a' and 'densityGradient_a', join FIELDS with '--exact-extras-cpu-only': the program makes them where its
+    // exact CPU deposit runs and leaves them out (a note) where the deposit runs on the GPU or cannot make them (sampled;
+    // PS-DTFE's density gradient without the face sums); the mean-field step then makes only what the run left out. A
+    // FIELDS that names either itself is the caller's: it stays as given (strict, no flag). A snapshot whose manifest
+    // records the same run without them stays up to date (up_to_date): the mean-field step makes them from its grids.
+    void exact_extras_resolve() {
+        exact_extras_args.clear();
+        exact_extras_added.clear();
+        if (MEAN_FIELD_EXTRA.empty()) return;
+        std::vector<std::string> asked;
+        try {
+            asked = extra_fields_of(MEAN_FIELD_EXTRA);
+        } catch (const std::exception&) {
+            return;  // (mean_field_extra_check refused it already)
+        }
+        const std::string padded = " " + FIELDS + " ";
+        if (padded.find(" momentum_a ") != std::string::npos || padded.find(" densityGradient_a ") != std::string::npos)
+            return;
+        for (const auto& [name, word] : {std::pair<const char*, const char*>{"momentum", "momentum_a"},
+                                         {"density_gradient", "densityGradient_a"}})
+            if (std::find(asked.begin(), asked.end(), name) != asked.end()) exact_extras_added.push_back(word);
+        if (exact_extras_added.empty()) return;
+        FIELDS += " " + join_words(exact_extras_added);
+        exact_extras_args = {"--exact-extras-cpu-only"};
+    }
+    // the after-steps a good run takes (the disk preflight counts their files): PS-DTFE's mean-field grids
+    // (MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA) and coarse copies (COARSE_GRIDS, a grid of 512 and up); standard DTFE's
+    // optional mean-field fields. None without ./lamina (the steps then only say so).
+    AfterSteps ps_after_steps() const {
+        AfterSteps a;
+        if (!is_exec(repo + "/lamina")) return a;
+        a.meanfield_defaults = MEAN_FIELD_GRIDS == "1";
+        a.meanfield_extra = MEAN_FIELD_EXTRA;
+        a.coarse = COARSE_GRIDS == "1" && integer_ge(GRID_SIZE, 512);
+        return a;
+    }
+    AfterSteps dtfe_after_steps() const {
+        AfterSteps a;
+        if (!is_exec(repo + "/lamina")) return a;
+        a.meanfield_extra = MEAN_FIELD_EXTRA;
+        return a;
+    }
+    // mean_field_grids (both drivers): after a run, './lamina meanfield <root>' for the default four when
+    // 'defaults' (MEAN_FIELD_GRIDS, PS-DTFE) and the optional fields MEAN_FIELD_EXTRA names
+    void mean_field_grids(const std::string& root, bool defaults) const {
+        if (!defaults && MEAN_FIELD_EXTRA.empty()) return;
+        std::vector<std::string> a{root};
+        if (!MEAN_FIELD_EXTRA.empty()) a.insert(a.end(), {"--extra", MEAN_FIELD_EXTRA});
+        if (!defaults) a.push_back("--no-defaults");
+        const std::string lam = repo + "/lamina";
+        if (!is_exec(lam)) {
+            out("  Note: no mean-field grids: ./lamina is not built (make lamina; MEAN_FIELD_GRIDS=0 and an empty "
+                "MEAN_FIELD_EXTRA leave this out)");
+            return;
+        }
+        std::vector<std::string> cmd{lam, "meanfield"};
+        cmd.insert(cmd.end(), a.begin(), a.end());
+        if (wait_rc(spawn(cmd, -1)) != 0) {
+            std::string shown;
+            for (const auto& x : a) shown += (shown.empty() ? "" : " ") + x;
+            out("  WARNING: the mean-field grids were not written ('./lamina meanfield " + shown + "' retries)");
+        }
+    }
     // void_catalogue: './lamina voids <root>' after a run that wrote the density
     void void_catalogue(const std::string& root) const {
         if (VOIDS != "1" || !is_file(root + ".a_den")) return;
@@ -1183,6 +1446,70 @@ struct Driver {
         out("  Void catalogue: ./lamina voids " + root);
         if (run_piped({lam, "voids", root}, "", "    ") != 0)
             out("  WARNING: no void catalogue was written ('./lamina voids " + root + "' retries)");
+    }
+    // keep_tessellation (both drivers; Luuk's choice 16 Dec): after a run, the tessellation Explore's zoom
+    // and point values load, built where the app looks for it ('./lamina explore keep-tessellation': not when it is
+    // there already or would leave less than 15% of its disk free), so the app never waits for it
+    void keep_tessellation(const std::string& root) const {
+        if (KEEP_TESSELLATION != "1") return;
+        const std::string lam = repo + "/lamina";
+        if (!is_exec(lam)) {
+            out("  Note: the tessellation is not kept for Explore: ./lamina is not built (make lamina; "
+                "KEEP_TESSELLATION=0 leaves this out)");
+            return;
+        }
+        const char* dr = std::getenv("LAMINA_DATA_ROOT");
+        const std::string data_root = dr && *dr ? std::string(dr) : std::filesystem::path(DATA_DIR).parent_path().generic_string();
+        if (run_piped({lam, "explore", "keep-tessellation", root, "--root", data_root}, "") != 0)
+            out("  WARNING: the tessellation was not kept ('./lamina explore keep-tessellation " + root + "' retries)");
+    }
+    // brick_grids_check: BRICK_GRIDS is a switch (src/env_knobs.h's words) or 'all'
+    void brick_grids_check() {
+        if (lower(BRICK_GRIDS) == "all") BRICK_GRIDS = "all";
+        else knob_bool(BRICK_GRIDS);
+    }
+    // fast_read_copies (both drivers; Luuk 17 Dec): after a run of 512^3 or more, './lamina bricks <root>': the density
+    // and velocity grids as 32^3 bricks, from which Explore reads any x, y or z plane in a fraction of a second
+    // (BRICK_GRIDS=all: every grid; 0: none). Not where they would leave less than 15% of their disk free (the
+    // tessellation's rule: the step says so and the run goes on), so the disk preflight does not count them.
+    void fast_read_copies(const std::string& root) const {
+        if (BRICK_GRIDS == "0" || !integer_ge(GRID_SIZE, 512)) return;
+        const std::string lam = repo + "/lamina";
+        if (!is_exec(lam)) {
+            out("  Note: no fast-read copies: ./lamina is not built (make lamina; BRICK_GRIDS=0 leaves this out)");
+            return;
+        }
+        std::vector<std::string> cmd{lam, "bricks", root, "--keep-free", "15"};
+        if (BRICK_GRIDS == "all") cmd.push_back("--all");
+        if (wait_rc(spawn(cmd, -1)) != 0)
+            out("  WARNING: the fast-read copies were not written ('./lamina bricks " + root + "' retries)");
+    }
+    // the steps after a good PS-DTFE run, in order: the mean-field grids (MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA), the coarse
+    // copies Explore previews (COARSE_GRIDS, a grid of 512 and up), the fast-read copies (BRICK_GRIDS, 512 and up), the
+    // void catalogue and the kept tessellation. Each makes only what is not up to date, so they also run after a
+    // snapshot that was up to date.
+    void ps_after(const std::string& root) const {
+        mean_field_grids(root, MEAN_FIELD_GRIDS == "1");
+        if (COARSE_GRIDS == "1" && integer_ge(GRID_SIZE, 512)) {
+            const std::string lam = repo + "/lamina";
+            if (is_exec(lam)) {
+                if (wait_rc(spawn({lam, "coarse", root}, -1)) != 0)
+                    out("  WARNING: the coarse copies were not written ('./lamina coarse " + root + "' retries)");
+            } else {
+                out("  Note: no coarse copies: ./lamina is not built (make lamina; COARSE_GRIDS=0 leaves this out)");
+            }
+        }
+        fast_read_copies(root);
+        void_catalogue(root);
+        keep_tessellation(root);
+    }
+    // the same after a good standard DTFE run: its optional mean-field fields, the fast-read copies, the void catalogue,
+    // the tessellation
+    void dtfe_after(const std::string& root) const {
+        mean_field_grids(root, false);
+        fast_read_copies(root);
+        void_catalogue(root);
+        keep_tessellation(root);
     }
     // snapshot_outcome: the wall time and the snapshot's line; true when it was processed
     bool outcome(int rc, const std::string& log) const {
@@ -1221,8 +1548,14 @@ struct Driver {
         PS_CAUSTIC_CUSPS = envd("PS_CAUSTIC_CUSPS", "0");
         PS_MASS_FLUX = envd("PS_MASS_FLUX", "1");
         PS_STREAM_AVERAGE = envd("PS_STREAM_AVERAGE", "1");
+        PS_STREAM_TWINS = envd("PS_STREAM_TWINS", "none");
+        PS_DENSITY_WEIGHTED = envd("PS_DENSITY_WEIGHTED", "none");
+        MEAN_FIELD_GRIDS = envd("MEAN_FIELD_GRIDS", "1");
+        MEAN_FIELD_EXTRA = env("MEAN_FIELD_EXTRA");
         COARSE_GRIDS = envd("COARSE_GRIDS", "1");
+        BRICK_GRIDS = envd("BRICK_GRIDS", "1");
         VOIDS = envd("VOIDS", "1");
+        KEEP_TESSELLATION = envd("KEEP_TESSELLATION", "1");
         TESSELLATION_CACHE = env("TESSELLATION_CACHE");
         caller_exact = env("LAMINA_EXACT_AVERAGE");
         LAMINA_EXACT_AVERAGE = envd("LAMINA_EXACT_AVERAGE", "1");
@@ -1230,14 +1563,19 @@ struct Driver {
         PARALLEL_TRIANGULATION = envd("PARALLEL_TRIANGULATION", "0");
         PS_LAGRANGIAN_PADDING = env("PS_LAGRANGIAN_PADDING");
         OUTPUT_PREFIX = envd("OUTPUT_PREFIX", "ps_output");
+        FORCE = envd("FORCE", "0");
 
         help_version(args.empty() ? "" : args[0]);
 
         DRY_RUN = envd("DRY_RUN", "0");
         for (std::string* k : {&DRY_RUN, &AUTO_TUNE_REPORT, &PTS_VEL_GRAD, &LAMINA_RESUME, &PS_VERTEX_MASS, &PS_CAUSTICS,
-                               &PS_CAUSTIC_CUSPS, &PS_MASS_FLUX, &PS_STREAM_AVERAGE, &COARSE_GRIDS, &VOIDS,
-                               &LAMINA_EXACT_AVERAGE, &FACE_GRADIENT, &PARALLEL_TRIANGULATION})
+                               &PS_CAUSTIC_CUSPS, &PS_MASS_FLUX, &PS_STREAM_AVERAGE, &MEAN_FIELD_GRIDS, &COARSE_GRIDS, &VOIDS, &KEEP_TESSELLATION,
+                               &LAMINA_EXACT_AVERAGE, &FACE_GRADIENT, &PARALLEL_TRIANGULATION, &FORCE})
             knob_bool(*k);
+        mean_field_extra_check();
+        stream_twins_check();
+        density_weighted_check();
+        brick_grids_check();
         const size_t first = options(args);
         average_resolve("deposit");
         snapshot_args(std::vector<std::string>(args.begin() + long(first), args.end()));
@@ -1249,10 +1587,11 @@ struct Driver {
         data_root_problem(DATA_DIR);
         const char* lag = std::getenv("PS_LAGRANGIAN_INPUT");  // ${VAR-default}: an empty one stays empty
         PS_LAGRANGIAN_INPUT = lag ? std::string(lag) : DATA_DIR + "/combined_ics.hdf5";
-        LAMBDA_TH = envd("LAMBDA_TH", "0.3");
-        FIELDS = envd("FIELDS", "density_a velocity_a divergence_a shear_a");
+        FIELDS = envd("FIELDS", "density_a velocity_a gradient_a divergence_a shear_a vorticity_a");
         SCALAR_DATASET = env("SCALAR_DATASET");
         scalar_dataset_resolve();
+        exact_extras_resolve();
+        density_weighted_resolve();
         if (chdir(repo.c_str()) != 0) throw Stop{1};
         LAMINA_PRECISION = envd("LAMINA_PRECISION", "single");
         driver_binary("PS-DTFE");
@@ -1284,7 +1623,7 @@ struct Driver {
             (OMP.empty() ? "" : " (OMP_NUM_THREADS=" + OMP + " keeps its thread count)"));
         out("");
 
-        int planned = 0, skipped = 0, ok = 0, failed = 0;
+        int planned = 0, skipped = 0, ok = 0, failed = 0, current = 0;
         for (const auto& snap : SNAPSHOTS) {
             check_stop();
             const std::string n = n_str_of(snap);
@@ -1317,7 +1656,7 @@ struct Driver {
             if (FACE_GRADIENT == "1") grad.push_back("--face-gradient");
             if (FACE_GRADIENT == "0") grad.push_back("--per-tet-gradient");
             if (PS_MASS_FLUX == "0") grad.push_back("--ps-no-mass-flux");
-            if (PS_STREAM_AVERAGE == "0") grad.push_back("--ps-no-stream-average");
+            add(grad, stream_twins_args());
             if (PARALLEL_TRIANGULATION == "1") ptri = {"--parallel-triangulation"};
             if (!PS_LAGRANGIAN_PADDING.empty()) add(ptri, {"--ps-lagrangian-padding", PS_LAGRANGIAN_PADDING});
             if (!SAMPLE_POINTS.empty()) sp = {"--sample-points", SAMPLE_POINTS};
@@ -1345,7 +1684,6 @@ struct Driver {
                 }
             }
             if (isatty(1)) setenv("CLICOLOR_FORCE", "1", 1);
-            out("  Running PS-DTFE on " + input_file + "...");
             std::string run_log = input_dir + "/" + OUTPUT_PREFIX + ".runlog";
             if (AUTO_TUNE_REPORT == "1" && DRY_RUN != "1") run_log = report_temp();  // a report writes nothing beside the data
             seconds0 = std::time(nullptr);
@@ -1359,30 +1697,43 @@ struct Driver {
             add(part, {"--ps-merge", PS_MERGE});
             add(part, run_mode_args);
             if (GPU_SHARE != "auto") add(part, {"--gpu-share", GPU_SHARE});
-            const std::vector<std::string> resume = resume_args_for(root);
-
-            std::vector<std::string> cmd{BIN, input_file, root, "--grid"};
-            add(cmd, words(GRID_SIZE));
-            cmd.push_back("--padding");
-            add(cmd, words(PADDING));
-            cmd.push_back("--periodic");
-            add(cmd, part);
-            add(cmd, {"--input-format", "105", "--mpc-unit"});
-            add(cmd, words(MPC_UNIT));
-            cmd.push_back("--field");
-            add(cmd, words(FIELDS));
-            cmd.push_back("--lambda-th");
-            add(cmd, words(LAMBDA_TH));
-            for (const std::vector<std::string>* v : std::initializer_list<const std::vector<std::string>*>{&scalar_args, &exact, &vmass, &ptri, &grad, &sp, &caustic, &tess, &report, &resume, &lagr})
-                add(cmd, *v);
+            auto command = [&](const std::vector<std::string>& resume) {
+                std::vector<std::string> cmd{BIN, input_file, root, "--grid"};
+                add(cmd, words(GRID_SIZE));
+                cmd.push_back("--padding");
+                add(cmd, words(PADDING));
+                cmd.push_back("--periodic");
+                add(cmd, part);
+                add(cmd, {"--input-format", "105", "--mpc-unit"});
+                add(cmd, words(MPC_UNIT));
+                cmd.push_back("--field");
+                add(cmd, words(FIELDS));
+                for (const std::vector<std::string>* v : std::initializer_list<const std::vector<std::string>*>{&scalar_args, &exact_extras_args, &exact, &vmass, &ptri, &grad, &sp, &caustic, &tess, &report, &resume, &lagr})
+                    add(cmd, *v);
+                return cmd;
+            };
+            const bool current_run = up_to_date(command({}), input_file, root, run_log);
+            std::vector<std::string> cmd;
+            if (!current_run) {
+                out("  Running PS-DTFE on " + input_file + "...");
+                cmd = command(resume_args_for(root));
+            }
             if (DRY_RUN == "1") {
-                dry_run_print(input_file, root, run_log, cmd);
+                if (current_run) current++;
+                else dry_run_print(input_file, root, run_log, cmd);
                 planned++;
                 out("");
                 continue;
             }
+            if (current_run) {  // the steps after the run only, each of which skips what is up to date
+                ps_after(root);
+                out("  Snapshot " + n + " up to date");
+                current++;
+                out("");
+                continue;
+            }
             // a real run: room and the lock (a report takes neither), the run log, the earlier run's files recorded
-            if (AUTO_TUNE_REPORT != "1" && !preflight(input_dir, run_log)) {
+            if (AUTO_TUNE_REPORT != "1" && !preflight(input_dir, run_log, cmd, ps_after_steps())) {
                 failed++;
                 out("");
                 continue;
@@ -1406,17 +1757,9 @@ struct Driver {
                 continue;
             }
             run_finish(rc, root);
+            if (rc == 0) record_run_after(cmd);
             const std::string log = rc == 0 ? run_log : run_log + ".failed";
-            if (rc == 0 && COARSE_GRIDS == "1" && integer_ge(GRID_SIZE, 512)) {  // the coarse copies Explore previews
-                const std::string lam = repo + "/lamina";
-                if (is_exec(lam)) {
-                    if (wait_rc(spawn({lam, "coarse", root}, -1)) != 0)
-                        out("  WARNING: the coarse copies were not written ('./lamina coarse " + root + "' retries)");
-                } else {
-                    out("  Note: no coarse copies: ./lamina is not built (make lamina; COARSE_GRIDS=0 leaves this out)");
-                }
-            }
-            if (rc == 0) void_catalogue(root);
+            if (rc == 0) ps_after(root);
             std::string peak = peak_memory_text(log);
             if (!peak.empty()) {
                 peak += ";";
@@ -1441,15 +1784,15 @@ struct Driver {
             out("");
         }
         check_stop();
-        if (DRY_RUN == "1") return dry_run_exit(planned, skipped);
+        if (DRY_RUN == "1") return dry_run_exit(planned, skipped, current);
         out("PS-DTFE processing complete: " + std::to_string(ok) + " processed, " + std::to_string(skipped) +
-            " skipped, " + std::to_string(failed) + " failed.");
+            " skipped, " + std::to_string(failed) + " failed" + up_to_date_count(current) + ".");
         if (failed > 0) {
             err("ERROR: " + std::to_string(failed) +
                 " snapshot(s) failed; see the messages above and their .runlog.failed files.");
             return 1;
         }
-        if (ok == 0) {
+        if (ok == 0 && current == 0) {
             err("ERROR: no snapshot was processed. " + std::to_string(skipped) + " were skipped for missing inputs -- check");
             err("       DATA_ROOT/SIMULATION (looked under '" + DATA_DIR + "'), and that each snapshot has");
             err("       Lagrangian positions: either a combined_ics.hdf5 beside it or its own");
@@ -1476,10 +1819,9 @@ struct Driver {
         SAMPLE_POINTS = env("SAMPLE_POINTS");
         PTS_VEL_GRAD = envd("PTS_VEL_GRAD", "0");
         TESSELLATION_CACHE = env("TESSELLATION_CACHE");
-        LAMBDA_TH = envd("LAMBDA_TH", "0.3");
         LAMINA_RESUME = envd("LAMINA_RESUME", "1");
         OUTPUT_PREFIX = envd("OUTPUT_PREFIX", "output");
-        FIELDS = envd("FIELDS", "density_a velocity_a divergence_a shear_a");
+        FIELDS = envd("FIELDS", "density_a velocity_a gradient_a divergence_a shear_a vorticity_a");
         if ((" " + FIELDS + " ").find(" dispersion") != std::string::npos) {
             out("Note: the velocity dispersion is a PS-DTFE field; standard DTFE leaves it out");
             std::string kept;
@@ -1495,13 +1837,20 @@ struct Driver {
             throw Stop{2};
         }
         SCALAR_DATASET = env("SCALAR_DATASET");
+        MEAN_FIELD_EXTRA = env("MEAN_FIELD_EXTRA");
+        BRICK_GRIDS = envd("BRICK_GRIDS", "1");
         VOIDS = envd("VOIDS", "1");
+        KEEP_TESSELLATION = envd("KEEP_TESSELLATION", "1");
+        FORCE = envd("FORCE", "0");
         for (std::string* k : {&LAMINA_EXACT_AVERAGE, &FACE_GRADIENT, &DRY_RUN, &AUTO_TUNE_REPORT, &PTS_VEL_GRAD,
-                               &LAMINA_RESUME, &VOIDS})
+                               &LAMINA_RESUME, &VOIDS, &KEEP_TESSELLATION, &FORCE})
             knob_bool(*k);
+        mean_field_extra_check();
+        brick_grids_check();
 
         help_version(args.empty() ? "" : args[0]);
         scalar_dataset_resolve();
+        exact_extras_resolve();
         if (OUTPUT_PREFIX.empty() || OUTPUT_PREFIX.find('/') != std::string::npos ||
             OUTPUT_PREFIX.find(' ') != std::string::npos || OUTPUT_PREFIX[0] == '.') {
             err("Error: OUTPUT_PREFIX must be one word without '/' or spaces (got '" + OUTPUT_PREFIX + "').");
@@ -1543,7 +1892,7 @@ struct Driver {
         if (!SCRATCH_DIR.empty()) out("Scratch directory: " + SCRATCH_DIR + " (grids out of core)");
         out("");
 
-        int planned = 0, skipped = 0, ok = 0, failed = 0;
+        int planned = 0, skipped = 0, ok = 0, failed = 0, current = 0;
         for (const auto& snap : SNAPSHOTS) {
             check_stop();
             const std::string n = n_str_of(snap);
@@ -1581,27 +1930,40 @@ struct Driver {
                 }
                 tess = {"--tessellation-cache", TESSELLATION_CACHE};
             }
-            const std::vector<std::string> resume = resume_args_for(root);
             if (isatty(1)) setenv("CLICOLOR_FORCE", "1", 1);
-            out("  Running DTFE on " + input_file + "...");
             std::string run_log = root + ".runlog";
             if (AUTO_TUNE_REPORT == "1" && DRY_RUN != "1") run_log = report_temp();  // a report writes nothing beside the data
             if (AUTO_TUNE_REPORT == "1") report = {"--auto-tune-report"};
             seconds0 = std::time(nullptr);
-            std::vector<std::string> cmd{BIN, input_file, root, "--grid"};
-            add(cmd, words(GRID_SIZE));
-            cmd.push_back("--padding");
-            add(cmd, words(PADDING));
-            cmd.push_back("--periodic");
-            add(cmd, part);
-            cmd.push_back("--field");
-            add(cmd, words(FIELDS));
-            cmd.push_back("--lambda-th");
-            add(cmd, words(LAMBDA_TH));
-            for (const std::vector<std::string>* v : std::initializer_list<const std::vector<std::string>*>{&scalar_args, &scratch, &tess, &sp, &exact, &report, &resume}) add(cmd, *v);
+            auto command = [&](const std::vector<std::string>& resume) {
+                std::vector<std::string> cmd{BIN, input_file, root, "--grid"};
+                add(cmd, words(GRID_SIZE));
+                cmd.push_back("--padding");
+                add(cmd, words(PADDING));
+                cmd.push_back("--periodic");
+                add(cmd, part);
+                cmd.push_back("--field");
+                add(cmd, words(FIELDS));
+                for (const std::vector<std::string>* v : std::initializer_list<const std::vector<std::string>*>{&scalar_args, &exact_extras_args, &scratch, &tess, &sp, &exact, &report, &resume}) add(cmd, *v);
+                return cmd;
+            };
+            const bool current_run = up_to_date(command({}), input_file, root, run_log);
+            std::vector<std::string> cmd;
+            if (!current_run) {
+                cmd = command(resume_args_for(root));
+                out("  Running DTFE on " + input_file + "...");
+            }
             if (DRY_RUN == "1") {
-                dry_run_print(input_file, root, run_log, cmd);
+                if (current_run) current++;
+                else dry_run_print(input_file, root, run_log, cmd);
                 planned++;
+                out("");
+                continue;
+            }
+            if (current_run) {  // the steps after the run only, each of which skips what is up to date
+                dtfe_after(root);
+                out("  Snapshot " + n + " up to date");
+                current++;
                 out("");
                 continue;
             }
@@ -1613,7 +1975,7 @@ struct Driver {
                 out("");
                 continue;
             }
-            if (!preflight(input_dir, run_log)) {
+            if (!preflight(input_dir, run_log, cmd, dtfe_after_steps())) {
                 failed++;
                 out("");
                 continue;
@@ -1625,8 +1987,9 @@ struct Driver {
             check_stop();
             live_rc = std::to_string(rc);
             run_finish(rc, root);
+            if (rc == 0) record_run_after(cmd);
             const std::string log = rc == 0 ? run_log : run_log + ".failed";
-            if (rc == 0) void_catalogue(root);
+            if (rc == 0) dtfe_after(root);
             const std::string peak = peak_memory_text(log);
             if (!peak.empty()) out("  Peak memory: " + peak);
             if (outcome(rc, log)) ok++;
@@ -1634,15 +1997,15 @@ struct Driver {
             out("");
         }
         check_stop();
-        if (DRY_RUN == "1") return dry_run_exit(planned, skipped);
+        if (DRY_RUN == "1") return dry_run_exit(planned, skipped, current);
         out("DTFE processing complete: " + std::to_string(ok) + " processed, " + std::to_string(skipped) +
-            " skipped, " + std::to_string(failed) + " failed.");
+            " skipped, " + std::to_string(failed) + " failed" + up_to_date_count(current) + ".");
         if (failed > 0) {
             err("ERROR: " + std::to_string(failed) +
                 " snapshot(s) failed; see the messages above and their .runlog.failed files.");
             return 1;
         }
-        if (ok == 0) {
+        if (ok == 0 && current == 0) {
             err("ERROR: no snapshot was processed (" + std::to_string(skipped) +
                 " skipped for missing inputs) -- check DATA_ROOT/SIMULATION (looked under '" + DATA_DIR + "').");
             return 1;
@@ -1695,7 +2058,7 @@ std::string pipeline_capture(const std::vector<std::string>& argv, int which, in
     if (pipe(p) != 0) return "";
     fcntl(p[0], F_SETFD, FD_CLOEXEC);
     fcntl(p[1], F_SETFD, FD_CLOEXEC);
-    const int dn = ::open("/dev/null", O_WRONLY | O_CLOEXEC);
+    const int dn = ::open(LAMINA_DEVNULL, O_WRONLY | O_CLOEXEC);
     g_child_running = 1;
     const pid_t pid = which == 1 ? spawn(argv, p[1], search, -1, dn) : spawn(argv, dn, search, -1, p[1]);
     ::close(p[1]);
@@ -1730,11 +2093,6 @@ std::string join_lines(const std::vector<std::string>& l) {  // $(... | <lines>)
     std::string s;
     for (const auto& x : l) s += x + "\n";
     return chomp(s);
-}
-std::string join_words(const std::vector<std::string>& w) {  // "$*"
-    std::string s;
-    for (size_t i = 0; i < w.size(); i++) s += (i ? " " : "") + w[i];
-    return s;
 }
 // sort / comm order: the locale's collation, bytes on a tie (sort's last-resort comparison)
 bool coll_less(const std::string& a, const std::string& b) {
@@ -1853,7 +2211,7 @@ std::string plane_points(const std::string& sidecar) {
 
 // run_ps_pipeline.sh run_settings: a command's grid-changing options, one per line, sorted
 std::string run_settings(const std::string& cmd) {
-    static const std::vector<std::string> val = {"--grid", "--padding", "--subsamples", "--field", "--lambda-th",
+    static const std::vector<std::string> val = {"--grid", "--padding", "--subsamples", "--field",
                                                  "--scalar-dataset", "--ps-lagrangian-padding", "--ps-alpha-shape",
                                                  "--ps-halo-release"};
     static const std::vector<std::string> flag = {"--periodic", "--ps-vertex-mass", "--exact", "--ps-caustics",
@@ -1932,9 +2290,14 @@ bool same_settings(const std::string& have, const std::string& want) {
             if (l.rfind("--field ", 0) == 0) r.push_back(l.substr(8));
         return join_lines(r);
     };
+    // (the gradient and vorticity joined the default FIELDS on 17 Dec: grids made without them still serve, the
+    // mean-field step, lamina meanfield, writes them beside the output; so do the momentum and the density gradient that
+    // MEAN_FIELD_EXTRA adds, exact_extras_resolve)
     const std::string have_f = " " + fields(hl) + " ";
     for (const auto& f : words(fields(wl)))
-        if (have_f.find(" " + f + " ") == std::string::npos) return false;
+        if (f != "gradient_a" && f != "vorticity_a" && f != "momentum_a" && f != "densityGradient_a" &&
+            have_f.find(" " + f + " ") == std::string::npos)
+            return false;
     return true;
 }
 
@@ -2012,15 +2375,21 @@ std::vector<std::string> comm_only(const std::vector<std::string>& a, const std:
 // '.' and '..' taken out as text (cd's logical rule); the repository's scripts/ when 'as' is no path
 std::string script_dir_of(const std::string& as, const std::string& repo) {
     if (as.find('/') == std::string::npos) return repo + "/scripts";
-    std::string dir = dir_name(as);
-    if (dir[0] != '/') {
+    std::string dir = lamina_slashes(dir_name(as));
+    if (!lamina_is_abs(dir)) {
+#ifdef _WIN32
+        const std::string pwd = cwd_physical();   // (no inode numbers to check $PWD by; no symbolic links to keep)
+#else
         std::string pwd = env("PWD");
         struct stat a {}, b {};
         if (pwd.empty() || pwd[0] != '/' || stat(pwd.c_str(), &a) != 0 || stat(".", &b) != 0 || a.st_dev != b.st_dev ||
             a.st_ino != b.st_ino)
             pwd = cwd_physical();
+#endif
         dir = pwd + "/" + dir;
     }
+    const std::string drive = lamina_drive(dir);   // (Windows: 'C:' stays in front)
+    dir = dir.substr(drive.size());
     std::vector<std::string> parts;
     std::string cur;
     for (size_t i = 0; i <= dir.size(); i++) {
@@ -2037,11 +2406,11 @@ std::string script_dir_of(const std::string& as, const std::string& repo) {
     }
     std::string r;
     for (const auto& x : parts) r += "/" + x;
-    return r.empty() ? "/" : r;
+    return drive + (r.empty() ? "/" : r);
 }
 
 struct Pipeline {
-    Driver d;  // config.sh's shared steps (average_resolve, device_given, run_mode_given, sim_dir)
+    Driver d;  // the drivers' shared steps (average_resolve, device_given, run_mode_given, sim_dir)
     std::string as, script_dir;
 
     void say(const std::string& s) const { out(s); }
@@ -2086,7 +2455,7 @@ struct Pipeline {
             err("Error: run_ps_pipeline.sh takes no arguments (its knobs are environment variables; --help lists them)");
             return 2;
         }
-        // config.sh, then require_data_root
+        // the data root (require_data_root)
         d.DATA_ROOT = env("LAMINA_DATA_ROOT");
         if (d.DATA_ROOT.empty()) {
             err("Error: no data root: set LAMINA_DATA_ROOT to the folder that holds the simulations (e.g. "
@@ -2311,7 +2680,10 @@ struct Pipeline {
                     say("-- snap " + ns + ": " + PREFIX + ".pts_den up to date by file times (this run's settings "
                         "could not be worked out: run_ps_dtfe.sh's dry run failed), skipping compute");
                 } else {
-                    const std::string log = read_file(rl);
+                    std::string log = read_file(rl);
+#ifdef _WIN32
+                    log.erase(std::remove(log.begin(), log.end(), '\r'), log.end());   // (a log saved with CRLF)
+#endif
                     const std::string have_s =
                         run_settings(first_line_starting(log, "RUNNING:") + " " + log_subsamples(log));
                     const std::string want_s = run_settings(want);
@@ -2362,15 +2734,16 @@ struct Pipeline {
 }  // namespace
 
 int run_run(int argc, char** argv) {
-    std::setlocale(LC_CTYPE, "");
-    std::setlocale(LC_COLLATE, "");
+    lamina_setlocale_env(LC_CTYPE);
+    lamina_setlocale_env(LC_COLLATE);
     const std::string help =
         "lamina run ps|dtfe [--as NAME] [--dry-run] [--] [driver options] [snapshot ...]\n"
-        "lamina run pipeline [--as NAME] [--dry-run]\n\n"
+        "lamina run pipeline [--as NAME] [--dry-run]\n"
+        "lamina run settings CMD | same-settings HAVE WANT   (the pipeline's settings test, for the checks)\n\n"
         "The batch drivers scripts/run_ps_dtfe.sh (ps) and scripts/run_dtfe.sh (dtfe), with their options and knobs\n"
         "('lamina run ps --help' lists the options), and scripts/run_ps_pipeline.sh (pipeline; its knobs are\n"
-        "environment variables): runs a batch as they do, or plans it as their dry run does (DRY_RUN=1, or\n"
-        "--dry-run). The scripts hand over to this when it is built (LAMINA_RUN=0: their bash steps).\n\n"
+        "environment variables): runs a batch, or plans it as a dry run (DRY_RUN=1, or --dry-run). The scripts\n"
+        "are wrappers of this: they hand it their arguments.\n\n"
         "  --as NAME   the script this stands in for: the name its usage line and option errors give, its --help\n"
         "  --dry-run   the same as DRY_RUN=1\n"
         "  --          ends these options (the rest is the driver's)";
@@ -2379,6 +2752,14 @@ int run_run(int argc, char** argv) {
         (a.empty() ? std::cerr : std::cout) << help << std::endl;
         return a.empty() ? 2 : 0;
     }
+    // the pipeline's test of a run log's command against a planned one, on its own (tests/run_scripts_check.sh):
+    // 'settings CMD' prints the command's grid-changing options, one per line; 'same-settings HAVE WANT' exits 0
+    // when grids made with the settings HAVE serve the settings WANT, 1 when not
+    if (a[0] == "settings" && a.size() == 2) {
+        std::cout << run_settings(a[1]) << '\n';
+        return 0;
+    }
+    if (a[0] == "same-settings" && a.size() == 3) return same_settings(a[1], a[2]) ? 0 : 1;
     Driver d;
     const bool pipeline = a[0] == "pipeline";
     if (a[0] == "ps") d.ps = true;

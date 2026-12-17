@@ -11,10 +11,9 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from dtfelib import config
-from dtfelib import pipeline, catalog, lamina
+from dtfelib import settings, lamina
 from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, add_out_arg
 from dtfelib import figures as style
-from dtfelib import groupcat as gc
 
 FIGURE_ROOT = Path(config.figures_path("void_convergence"))
 CROSSBOX_ROOT = Path(config.figures_path("void_crossbox"))
@@ -49,6 +48,7 @@ def _match_of(t, pre) -> dict:
     m = {k: np.asarray(t[f"{pre}{k}"]) for k in ("ref", "test", "test_rows", "dist_mpc", "r_v_ref", "r_v_test",
                                                   "delta_ref", "delta_test")}
     m["mutual"] = np.asarray(t[f"{pre}mutual"]).astype(bool)
+    m["ratio"] = np.asarray(t[f"{pre}ratio"], dtype=float)           # R_v(test) / R_v(ref), NaN unmatched
     m["test_matched"] = np.asarray(t[f"{pre}test_matched"]).astype(bool)
     m["max_dist_mpc"] = float(t[f"@{pre}max_dist_mpc"])
     return m
@@ -63,6 +63,12 @@ def _summary_of(t, pre) -> dict:
     return s
 
 
+def _dn_of(t, pre) -> dict:
+    """dn/dlnR_v from the table: the bins' edges, the values, their Poisson errors and the counts."""
+    return {"edges": np.asarray(t["dn_edges_mpc"], dtype=float), "dn": np.asarray(t[f"{pre}dn_dlnr"], dtype=float),
+            "err": np.asarray(t[f"{pre}dn_dlnr_err"], dtype=float), "count": np.asarray(t[f"{pre}dn_count"])}
+
+
 def grid_of(t) -> dict:
     """(a) from a 'lamina convergence' table: per grid (the full one, then each block average) the distinct voids'
     R_v, the stacked profile, the counts, and the match to the full grid."""
@@ -75,10 +81,13 @@ def grid_of(t) -> dict:
         st = {"bins": bins, "count": np.array([int(t[f"@{pre}stack_count"])]),
               "profiled": int(t[f"@{pre}stack_profiled"]), "dropped": int(t[f"@{pre}stack_dropped"]),
               "density": {part: np.asarray(t[f"{pre}stack_density_{part}"]) for part in ("mean", "lo", "hi")}}
+        st["density_max"] = (float(t[f"@{pre}stack_density_max"]), float(t[f"@{pre}stack_density_max_at"]))
         if f"{pre}stack_v_r_mean" in t:
             st["v_r"] = {part: np.asarray(t[f"{pre}stack_v_r_{part}"]) for part in ("mean", "lo", "hi")}
+            st["v_r_max"] = (float(t[f"@{pre}stack_v_r_max"]), float(t[f"@{pre}stack_v_r_max_at"]))
         lev = {"n_grid": int(t[f"@{pre}n_grid"]), "factor": int(t[f"@{pre}factor"]), "r_v": np.asarray(t[f"{pre}r_v"]),
                "stack": st, "n_minima": int(t[f"@{pre}n_minima"]), "n_resolved": int(t[f"@{pre}n_resolved"]),
+               "r_v_median": float(t[f"@{pre}r_v_median"]), "dn": _dn_of(t, pre),
                "summary": None, "match": None}
         if f"{pre}match_ref" in t:
             lev["match"], lev["summary"] = _match_of(t, f"{pre}match_"), _summary_of(t, f"{pre}match_")
@@ -128,6 +137,7 @@ def estimator_rows(s, args, work=None, log=print):
     m = _match_of(t, "")
     return {"box": float(t["@box_mpc"]), "n": int(t["@n_grid"]), "match": m, "summary": _summary_of(t, ""),
             "r_v_ps": m["r_v_ref"], "r_v_dtfe": np.asarray(t["r_v_pair"]), "pos_ps": np.asarray(t["pos_ref_mpc"]),
+            "dn_ps": _dn_of(t, "ref_"), "dn_dtfe": _dn_of(t, "pair_"),
             "snap": int(s), "sets": sets}
 
 
@@ -140,7 +150,7 @@ def estimator_table(est, path):
              "# ps_row dtfe_row  x_mpc   y_mpc   z_mpc   r_v_ps  r_v_dtfe  ratio   offset_mpc  delta_ps  delta_dtfe  mutual"]
     for i in range(m["ref"].size):
         x = est["pos_ps"][i]
-        ratio = m["r_v_test"][i] / m["r_v_ref"][i] if m["test"][i] >= 0 else np.nan
+        ratio = m["ratio"][i]
         lines.append(f"{m['ref'][i]:7d} {m['test'][i]:8d} {x[0]:7.3f} {x[1]:7.3f} {x[2]:7.3f} {m['r_v_ref'][i]:7.3f} "
                      f"{m['r_v_test'][i]:8.3f} {ratio:7.3f} {m['dist_mpc'][i]:10.3f} {m['delta_ref'][i]:9.4f} "
                      f"{m['delta_test'][i]:10.4f} {int(m['mutual'][i]):6d}")
@@ -162,7 +172,7 @@ def load_crossbox(args):
             print(f"  crossbox: {p.name} unreadable ({e}), left out")
     if not out:
         print(f"  crossbox: no per-box products in {d} at sigma {args.crossbox_smooth_mpc:g} Mpc under the "
-              f"{pipeline.void_gate()} gate (*_{tag}.npz): row (b) not drawn (run plot_void_crossbox.py first with the "
+              f"{settings.void_gate()} gate (*_{tag}.npz): row (b) not drawn (run plot_void_crossbox.py first with the "
               f"same LAMINA_VOID_GATE, or give --crossbox-dir)")
     return out
 
@@ -173,7 +183,8 @@ def no_panel(ax, text):
 
 
 def mass_summary(results, z):
-    """(b) at z per box: (sim, snap, n distinct, median R_v, 16, 84, dn/dlnR_v-ready R_v array)."""
+    """(b) at z per box: (its crossbox result, the snapshot, its distinct voids' R_v, its row in the per-snapshot
+    arrays)."""
     import plot_void_crossbox as cb
     rows = []
     for r in results:
@@ -181,15 +192,12 @@ def mass_summary(results, z):
         if not np.isfinite(zz).any() or np.nanmin(np.abs(zz - z)) > Z_TOLERANCE:
             continue
         snap = int(r["snaps"][np.nanargmin(np.abs(zz - z))])
-        rv = cb.r_v_at(r, snap)
-        rows.append((str(r["sim"]), snap, rv, float(r["box_mpc"])))
+        rows.append((r, snap, cb.r_v_at(r, snap), cb.snap_row(r, snap)))
     return rows
 
 
 def draw(z, grid, est, cross, args, sigma, path):
     fig, axes = plt.subplots(3, 4, figsize=(19, 13))
-    edges = np.geomspace(0.3 * sigma, 30.0 * sigma, 16)
-    mid = np.sqrt(edges[1:] * edges[:-1])
     colors = plt.cm.viridis(np.linspace(0.05, 0.8, 4))
     # ---- (a) grid resolution
     if grid is None:
@@ -202,15 +210,16 @@ def draw(z, grid, est, cross, args, sigma, path):
             if s is not None:
                 m = lev["match"]
                 ok = m["test"] >= 0
-                ratio = m["r_v_test"][ok] / m["r_v_ref"][ok]
+                ratio = m["ratio"][ok]
                 axes[0, 0].hist(ratio[np.isfinite(ratio)], bins=np.linspace(0.4, 1.6, 31), histtype="step", lw=1.5,
                                 color=c, label=f"{lab}: {s['ratio_pct'][1]:.3f}, {s['n_matched']}/{s['n_ref']} matched")
                 axes[0, 1].hist(m["dist_mpc"][ok] / sigma, bins=np.linspace(0, args.match_sigma, 21), histtype="step",
                                 lw=1.5, color=c, label=f"{lab}: unmatched {s['frac_ref_unmatched']:.0%} native, "
                                                        f"{s['frac_test_unmatched']:.0%} coarse")
-            dn, derr, cnt = catalog.void_dn_dlnr(lev["r_v"], grid["box"], edges)
-            ok = cnt > 0
-            axes[0, 2].errorbar(mid[ok], dn[ok] * PER_VOLUME, yerr=derr[ok] * PER_VOLUME, fmt="o-", ms=3, capsize=2,
+            d = lev["dn"]
+            mid = np.sqrt(d["edges"][1:] * d["edges"][:-1])
+            ok = d["count"] > 0
+            axes[0, 2].errorbar(mid[ok], d["dn"][ok] * PER_VOLUME, yerr=d["err"][ok] * PER_VOLUME, fmt="o-", ms=3, capsize=2,
                                 color=c, label=f"{lab} (n={lev['r_v'].size})")
             st = lev["stack"]
             mean = st["density"]["mean"][0]
@@ -239,17 +248,17 @@ def draw(z, grid, est, cross, args, sigma, path):
                          f"{args.crossbox_smooth_mpc:g} Mpc; --crossbox-dir)")
     else:
         sig_b = float(cross[0]["sigma_mpc"])
-        e_b = np.geomspace(0.3 * sig_b, 30.0 * sig_b, 16)
-        m_b = np.sqrt(e_b[1:] * e_b[:-1])
         bc = dict(zip([r["sim"] for r in cross], plt.cm.tab10(np.arange(len(cross)))))
-        for sim, snap, rv, box in rows:
-            dn, derr, cnt = catalog.void_dn_dlnr(rv, box, e_b)
-            ok = cnt > 0
-            axes[1, 0].errorbar(m_b[ok], dn[ok] * PER_VOLUME, yerr=derr[ok] * PER_VOLUME, fmt="o-", ms=3, capsize=2,
-                                color=bc[sim], label=f"{sim} (n={rv.size})")
+        for r, snap, rv, j in rows:                      # lamina population's dn/dlnR_v and R_v percentiles
+            sim = r["sim"]
+            e_b = np.asarray(r["dn_edges_mpc"][j], float)
+            m_b = np.sqrt(e_b[1:] * e_b[:-1])
+            ok = np.asarray(r["dn_count"][j]) > 0
+            axes[1, 0].errorbar(m_b[ok], r["dn_dlnr"][j][ok] * PER_VOLUME, yerr=r["dn_dlnr_err"][j][ok] * PER_VOLUME,
+                                fmt="o-", ms=3, capsize=2, color=bc[sim], label=f"{sim} (n={rv.size})")
             if rv.size:
                 axes[1, 1].hist(rv / sig_b, bins=np.linspace(0, 10, 26), density=True, histtype="step", lw=1.5,
-                                color=bc[sim], label=f"{sim}: median {np.median(rv):.3g} Mpc")
+                                color=bc[sim], label=f"{sim}: median {float(r['r_v_pct'][j][1]):.3g} Mpc")
         for r in cross:
             zz = np.asarray(r["redshift"], float)
             ok = np.isfinite(zz)
@@ -280,7 +289,7 @@ def draw(z, grid, est, cross, args, sigma, path):
     else:
         m, s = est["match"], est["summary"]
         ok = m["test"] >= 0
-        ratio = m["r_v_test"][ok] / m["r_v_ref"][ok]
+        ratio = m["ratio"][ok]
         axes[2, 0].hist(ratio[np.isfinite(ratio)], bins=np.linspace(0.4, 1.6, 31), histtype="step", lw=1.5,
                         color="tab:blue", label=f"median {s['ratio_pct'][1]:.3f}, {s['n_matched']}/{s['n_ref']} matched")
         axes[2, 0].axvline(1.0, color="gray", lw=0.7, ls=":")
@@ -289,10 +298,11 @@ def draw(z, grid, est, cross, args, sigma, path):
         lim = [min(-1.0, np.nanmin(m["delta_ref"]) if m["delta_ref"].size else -1.0), 0.0]
         axes[2, 1].plot(lim, lim, color="gray", lw=0.7, ls=":")
         axes[2, 1].set_xlabel(r"central $\delta$ PS-DTFE"); axes[2, 1].set_ylabel(r"central $\delta$ DTFE")
-        for rv, lab, c in ((est["r_v_ps"], "PS-DTFE", "tab:blue"), (est["r_v_dtfe"], "DTFE", "tab:orange")):
-            dn, derr, cnt = catalog.void_dn_dlnr(rv, est["box"], edges)
-            okd = cnt > 0
-            axes[2, 2].errorbar(mid[okd], dn[okd] * PER_VOLUME, yerr=derr[okd] * PER_VOLUME, fmt="o-", ms=3, capsize=2,
+        for rv, d, lab, c in ((est["r_v_ps"], est["dn_ps"], "PS-DTFE", "tab:blue"),
+                              (est["r_v_dtfe"], est["dn_dtfe"], "DTFE", "tab:orange")):
+            mid = np.sqrt(d["edges"][1:] * d["edges"][:-1])
+            okd = d["count"] > 0
+            axes[2, 2].errorbar(mid[okd], d["dn"][okd] * PER_VOLUME, yerr=d["err"][okd] * PER_VOLUME, fmt="o-", ms=3, capsize=2,
                                 color=c, label=f"{lab} (n={rv.size})")
         axes[2, 2].set_xscale("log"); axes[2, 2].set_yscale("log")
         axes[2, 2].set_xlabel(r"$R_v$ [Mpc]"); axes[2, 2].set_ylabel(r"$dn/d\ln R_v$ per $(100\,$Mpc$)^3$")
@@ -323,7 +333,7 @@ def summary_lines(z, snap, grid, est, cross, sigma):
                  "coarse_unmatched  R_v ratio 16/50/84       offset [Mpc] [sigma]")
         for lev in grid["levels"]:
             s = lev["summary"]
-            med = np.median(lev["r_v"]) if lev["r_v"].size else np.nan
+            med = lev["r_v_median"]
             row = (f"           {lev['n_grid']:6d} {lev['n_minima']:7d} {lev['n_resolved']:9d} {lev['r_v'].size:9d} "
                    f"{med:10.3f}")
             if s is not None:
@@ -335,18 +345,19 @@ def summary_lines(z, snap, grid, est, cross, sigma):
             st = lev["stack"]
             mean = st["density"]["mean"][0]
             if np.isfinite(mean).any():
-                vr = st["v_r"]["mean"][0] if "v_r" in st else None
+                dmax, dat = st["density_max"]
+                vmax, vat = st.get("v_r_max", (np.nan, np.nan))
                 L.append(f"             stack: {int(st['count'][0])} voids, rho/rho_bar at r/R_v = 0.1: {mean[0]:.3f}, "
-                         f"max {np.nanmax(mean):.3f} at {st['bins'][int(np.nanargmax(mean))]:.2f}"
-                         + (f"; v_r max {np.nanmax(vr):.1f} km/s at {st['bins'][int(np.nanargmax(vr))]:.2f}"
-                            if vr is not None and np.isfinite(vr).any() else ""))
+                         f"max {dmax:.3f} at {dat:.2f}"
+                         + (f"; v_r max {vmax:.1f} km/s at {vat:.2f}" if np.isfinite(vmax) else ""))
     rows = mass_summary(cross, z) if cross else []
     if not rows:
         L.append("  (b) not drawn: no crossbox products at this z")
-    for sim, s, rv, box in rows:
-        pc = np.percentile(rv, (16, 50, 84)) if rv.size else np.full(3, np.nan)
-        L.append(f"  (b) {sim:14s} snap {s:3d}: {rv.size:5d} distinct, {rv.size / box ** 3 * PER_VOLUME:7.1f} per "
-                 f"(100 Mpc)^3, R_v {pc[0]:.3f} {pc[1]:.3f} {pc[2]:.3f} Mpc")
+    for r, s, rv, j in rows:
+        pc = np.asarray(r["r_v_pct"][j], float)
+        L.append(f"  (b) {str(r['sim']):14s} snap {s:3d}: {rv.size:5d} distinct, "
+                 f"{float(r['counted_per_mpc3'][j]) * PER_VOLUME:7.1f} per (100 Mpc)^3, "
+                 f"R_v {pc[0]:.3f} {pc[1]:.3f} {pc[2]:.3f} Mpc")
     if est is None:
         L.append("  (c) not drawn: no snapshot with both estimators' grids")
     else:
@@ -381,19 +392,19 @@ def main(argv=None):
     p.add_argument("--crossbox-smooth-mpc", type=float, default=CROSSBOX_SIGMA_MPC,
                    help=f"their common sigma in Mpc (default {CROSSBOX_SIGMA_MPC})")
     add_out_arg(p, f"{FIGURE_ROOT}/<sim>")
-    pipeline.add_smoothing_mpc_arg(p)
+    settings.add_smoothing_mpc_arg(p)
     args = p.parse_args(argv)
     style.apply()
-    pipeline.apply_smoothing_args(args, "void-convergence")
+    settings.apply_smoothing_args(args, "void-convergence")
     method = "ps" if args.method == "auto" else args.method
     args.method = method
     name = set_name(method, args.prefix)                 # 'ps' / 'dtfe' for the default grids: untagged names
     tag = "" if name == method else f"_{name}"
     use_data_root(args.data_root)
-    ztab = gc.redshift_table(args.sim)
+    ztab = lamina.redshift_table(args.sim)
     ladder = snapshot_ladder(args.sim, args.data_root)
-    sigma = pipeline.smoothing_length_mpc()
-    out_dir = (args.out or FIGURE_ROOT / args.sim / pipeline.smoothing_tag()).expanduser()
+    sigma = settings.smoothing_length_mpc()
+    out_dir = (args.out or FIGURE_ROOT / args.sim / settings.smoothing_tag()).expanduser()
     out_dir.mkdir(parents=True, exist_ok=True)
     cross = load_crossbox(args)
     lines, arrays, written = [f"{args.sim} ({name}), sigma {sigma:.6g} Mpc = {config.SMOOTHING_SIGMA_CELLS:g} cells, "

@@ -81,6 +81,7 @@ private:
     void poll_build();
     void on_started(const std::string& info);
     void on_failed_start(const std::string& full);
+    void on_cancelled_start();
     void on_request_failed(const std::string& what, const std::string& msg, bool exited,
                            const std::function<void(const std::string&)>& fail = nullptr);
     void post(std::function<void()> job);
@@ -118,6 +119,7 @@ private:
     std::deque<std::function<void()>> jobs_;
     bool stop_ = false;
     std::atomic<int> spawn_pid_{-1}, server_pid_{-1};
+    std::atomic<bool> start_cancelled_{false};    // Cancel during a build/load: its SIGKILL is not a failure
     std::atomic<bool> zoom_cancel_{false}, shut_{false};
 };
 

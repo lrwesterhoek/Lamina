@@ -86,6 +86,39 @@ merged_count() { grep -a -m1 '^merged_count' "$1/checkpoint" | awk '{print $2}';
 merged_bits() { grep -a -m1 '^merged ' "$1/checkpoint" | awk '{print $2}'; }
 merged_list() { merged_bits "$1" | fold -w1 | grep -n 1 | cut -d: -f1 | awk '{print $1-1}' | tr '\n' ' '; }
 points_list() { ls "$1" 2>/dev/null | sed -n 's/^points\.\([0-9]*\)$/\1/p' | sort -n | tr '\n' ' '; }
+# native_path <path>: the path as a native program prints it (Windows' MSYS2: 'D:/...' for '/tmp/...'; else as it is)
+native_path() {
+    if command -v cygpath > /dev/null 2>&1; then cygpath -m "$1"; else printf '%s\n' "$1"; fi
+}
+# on_windows: true under Windows' MSYS2 / Git bash (the programs are Windows programs there)
+on_windows() { case "$(uname -s)" in MINGW* | MSYS* | UCRT* | CLANG*) return 0 ;; esac; return 1; }
+# windows_skip <label> <why>: the SKIP line of a check that cannot hold on Windows (it builds a POSIX-only setting:
+# symbolic links, signals to a process, file size limits, deleting an open file ...); never counted as passed
+windows_skip() { echo "   SKIP  $1  (not on Windows: $2)"; }
+# posix_check_rc <why not on Windows> <rc> <label>: check_rc elsewhere; on Windows the SKIP line with the reason
+posix_check_rc() { local why="$1"; shift; if on_windows; then windows_skip "$2" "${why}"; else check_rc "$@"; fi; }
+# ps_checkpoint_dir <output root> [<scratch dir>]: where a partitioned run keeps its checkpoint, for PS-DTFE and
+# standard DTFE alike, worked out on its own so the checks test the binaries' and lamina run's place
+# (src/partition_checkpoint.h directoryFor, tool_run.cc checkpoint_dir): '<output>.runlog.checkpoint'
+# beside the outputs, or '<scratch>/<basename>.<FNV-1a 64 of the absolute output path, 16 hex>.runlog.checkpoint'.
+# The absolute path is the one the binary sees (a relative output is taken from 'pwd -P').
+ps_checkpoint_dir() {
+    local out="$1" scratch="${2:-}"
+    if [ -z "${scratch}" ]; then
+        printf '%s.runlog.checkpoint\n' "${out}"
+        return 0
+    fi
+    case "${out}" in /*) ;; *) out="$(pwd -P)/${out}" ;; esac
+    # Windows (MSYS2's bash): the programs get the path as 'D:/...' and hash that
+    case "$(uname -s)" in MINGW* | MSYS* | UCRT* | CLANG*) out="$(cygpath -m "${out}")" ;; esac
+    local LC_ALL=C h=-3750763034362895579 i c   # the FNV-1a offset basis 14695981039346656037, as a signed 64-bit
+    for (( i = 0; i < ${#out}; i++ )); do
+        printf -v c '%d' "'${out:i:1}"
+        h=$(( (h ^ (c & 255)) * 1099511628211 ))   # bash wraps at 64 bits, as the C++ uint64_t does
+    done
+    while [ "${scratch}" != "/" ] && [ "${scratch%/}" != "${scratch}" ]; do scratch="${scratch%/}"; done
+    printf '%s/%s.%016x.runlog.checkpoint\n' "${scratch}" "${out##*/}" "${h}"
+}
 # key_of <output>: the settings key block of its checkpoint (the header is text; the grids follow it)
 key_of() { LC_ALL=C sed -n '/^key-begin$/,/^key-end$/p;/^header-end$/q' "$1.runlog.checkpoint/checkpoint" 2>/dev/null; }
 # mode_of <log>: the value of the header's 'run mode' line; share_of <log>: of its 'GPU share' line

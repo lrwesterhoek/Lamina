@@ -486,7 +486,6 @@ class MainWindow(TabsMixin, SpecsMixin, RunMixin, MenusMixin, CheckMixin, Advanc
             cb.setEnabled(ps or name in rs.DTFE_ALLOWED_FIELDS)
         self.fields_note.setText("" if ps else "Standard DTFE: the velocity dispersion is a phase-space field.")
         self.fields_note.setVisible(not ps)
-        self.fields_box.sync_lambda()
         self.cu_check.setEnabled(s.caustics)
         self.vg_check.setEnabled(bool(s.slice_plane))       # the hi-res slice works with both estimators
         self._sync_output()                 # grid files or a slice stack: their own groups and rows
@@ -503,7 +502,6 @@ class MainWindow(TabsMixin, SpecsMixin, RunMixin, MenusMixin, CheckMixin, Advanc
         self.o_pvg.setEnabled(bool(c.sample_points))
         for name, cb in self.o_fields.items():
             cb.setEnabled(cps or name in rs.DTFE_ALLOWED_FIELDS)
-        self.o_fields_box.sync_lambda()
         self.o_grid_cells.setText(("²" if flat else "³") + " cells")
         self.o_grid.validator().setTop(65536 if flat else 4096)        # a 2D grid may be 65536² (4096³ in 3D)
         self.o_box.setToolTip(f"Optional: xlo xhi ylo yhi{'' if flat else ' zlo zhi'} in the file's units (all >= 0)")

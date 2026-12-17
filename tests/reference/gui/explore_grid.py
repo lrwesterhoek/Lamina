@@ -194,11 +194,9 @@ def grid_items(req: dict) -> list:
                 plane = plane[cells[0]:cells[1], cells[2]:cells[3]]
             regions.append(region)
         log, cmap = p["log"], p["cmap"]
-        web = cmap == G.WEB_CMAP                            # a class map: its classes over their fixed range
-        log = log and not web
-        symmetric = G.diverging(o, name, comp) and not log and not web
+        symmetric = G.diverging(o, name, comp) and not log
         img = np.ascontiguousarray(plane.T[::-1])          # the map's orientation: horizontal = first rest axis
-        lo, hi = G.WEB_RANGE if web else G.value_range(img, log, (clip, 100 - clip), symmetric)
+        lo, hi = G.value_range(img, log, (clip, 100 - clip), symmetric)
         finite = bool(np.isfinite(plane).any() and (not log or bool((plane > 0).any())))
         rest = [a for a in range(3) if a != axis] if o.dim == 3 else [0, 1]
         ext = [o.lo[rest[0]], o.lo[rest[0]] + o.length[rest[0]], o.lo[rest[1]], o.lo[rest[1]] + o.length[rest[1]]]
@@ -617,7 +615,7 @@ def grid_figure(req: dict, items: list, dpi: float = 200.0, opts: dict | None = 
         if it["log"]:
             data = np.log10(np.where(data > 0, data, np.nan))
         hi = it["hi"] if it["hi"] > it["lo"] else it["lo"] + 1.0
-        im = ax.imshow(data, origin="lower", extent=e, cmap=G.mpl_cmap(it["cmap"]), vmin=it["lo"], vmax=hi,
+        im = ax.imshow(data, origin="lower", extent=e, cmap=it["cmap"], vmin=it["lo"], vmax=hi,
                        aspect="equal", interpolation="nearest")
         lines = it.get("lines")
         if lines:                           # the panel's contour lines, as on screen
@@ -661,8 +659,6 @@ def grid_figure(req: dict, items: list, dpi: float = 200.0, opts: dict | None = 
                     cb.set_label(("log₁₀ " if it["log"] else "") + label + ctext + unit_text(it), fontsize=8 * fs)
                 cb.ax.tick_params(labelsize=7 * fs)
                 G.mark_levels_mpl(cb, lines, it["lo"], hi, CT.LINE_WIDTH_PT)
-                if it["cmap"] == G.WEB_CMAP:
-                    G.class_colorbar_mpl(cb, o.dim)
     auto = shown = grid_suptitle(req, items)
     first = next((it["output"] for it in items if it is not None), None)
     if o_["unit"] != "mpc" and req.get("position_at") and first is not None:
@@ -702,8 +698,6 @@ def grid_figure(req: dict, items: list, dpi: float = 200.0, opts: dict | None = 
             label, ctext, _w, _t = panel_names(it)
             text = ("log₁₀ " if it["log"] else "") + label + ("\n" + ctext.strip(", ") if ctext else "") \
                 + unit_text(it)
-            if it["cmap"] == G.WEB_CMAP:
-                G.class_colorbar_mpl(cb, it["output"].dim)
             size = 8 * fs * float(np.clip(h * H / 1.6, 0.6, 1.0))   # a short bar (many of them): smaller text
             if o_["colorbar_label"]:
                 cb.set_label(text, fontsize=size)
@@ -1161,7 +1155,6 @@ class GridMixin:
         if self._same_as_map(o, name):
             return self.cmap.currentText()
         return "RdBu_r" if G.diverging(o, name, G.components(name, o.ncomp(name), o.dim)[0]) else \
-            G.WEB_CMAP if name in G.WEB_FIELDS else \
             "magma" if name in ("density", "dispersion") else "viridis"
 
     def _grid_log(self, o, name: str) -> bool:

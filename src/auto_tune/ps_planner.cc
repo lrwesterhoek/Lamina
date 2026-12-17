@@ -26,22 +26,25 @@ struct AutoTunePSPlanner : AutoTunePSInputs
         for (Field *f : { &u.uField, &u.aField })
         {
             if ( not f->selected() ) continue;
-            bool const massFx = ps.phaseSpace and sizeof(Real) == 4 and ( f->density or f->velocity_tweb );   // fxCell
+            bool const massFx = ps.phaseSpace and sizeof(Real) == 4 and f->density;   // fxCell
             std::vector<double> const G = fxOn ? autoTuneFxGrids(*f, ps) : std::vector<double>();
             double sumG = 0.;
             for (double const g : G) sumG += g;
             double const faceRf = autoTuneFaceBytes(*f, ps), faceW = faceRf * 8. / R;   // the face sums' grids, words
             double const mask = ps.caustics ? double(sizeof(PSCausticClass::CausticMask)) : 0.;
             double const E = R + R + ( ps.caustics ? R : 0. )                                    // the export grids
-                           + ( ( f->velocity_dispersion and massFx ) ? R : 0. );
+                           + ( ( ( f->velocity_dispersion or f->momentum or f->velocity_rho ) and massFx ) ? R : 0. );
             // the loop's temporaries: the pass's slots, less the grids made after it, plus the words and the int count
             double const pre = autoTuneBytesPerCell(*f, ps, 0) - E - sumG - ( massFx ? R : 0. ) - faceRf
                              + 2.*sumG + ( massFx ? 8. : 0. ) + faceW + double(sizeof(int));
             alloc( pre );
             peak = std::max( peak, live + loopBytes );   // the deposit's loop, then its copies and lists are freed
             for (double const g : G) { alloc( g ); release( 2.*g ); }
-            if ( faceRf > 0. )   // fx.faceS, faceN, faceP: each one's Real grid beside its words, the words then freed
-                for (double const c : { double(noVelComp), 1., ps.noMassFlux ? 0. : 1. })
+            if ( faceRf > 0. )   // fx.faceS, faceN, faceP, faceR, faceM: each one's Real grid beside its words, the words then freed
+                for (double const c : { autoTuneFaceOn( *f, ps ) ? double(noVelComp) : 0., autoTuneFaceOn( *f, ps ) ? 1. : 0.,
+                                        ( autoTuneFaceOn( *f, ps ) and not ps.noMassFlux ) ? 1. : 0.,
+                                        autoTuneFaceDensity( *f, ps ) ? 1. : 0.,
+                                        autoTuneFaceMomentum3( *f, ps ) ? double(noVelComp) : 0. })
                 {
                     double const slots = autoTuneFaceSlots( ps );   // (both faces per axis, or the lower ones: faceCompact)
                     alloc( slots*c*R );
@@ -51,11 +54,12 @@ struct AutoTunePSPlanner : AutoTunePSInputs
             // a face pass's stream-average divergence, made in its normalization and kept to the output (its mass
             // flux grid is in 'pre' already: autoTuneFaceOutputBytes)
             alloc( autoTuneFaceOutputBytes( *f, ps, false ) );
+            alloc( autoTuneExactExtrasBytes( *f, ps ) );   // ('momentum_a', 'densityGradient_a', the density-weighted: made there too)
             alloc( E );
             release( double(sizeof(int)) + 2. + mask );   // the int count, the flags, the caustic mask (pass end)
         }
         // the regular part's twins (made in the normalization, beside the face sums this model still counts), the
-        // derived fields and the T-web stage come on top of what the passes left
+        // the derived fields come on top of what the passes left
         alloc( autoTuneStreamsTwinBytes(u.uField, ps) + autoTuneStreamsTwinBytes(u.aField, ps)
                + autoTuneDerivedBytes(u.uField) + autoTuneDerivedBytes(u.aField) );
         return peak;

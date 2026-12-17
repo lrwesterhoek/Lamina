@@ -26,6 +26,52 @@ namespace tx = texts;
 using jobs::detail::one_of;
 
 namespace {
+// the ticked optional mean-field fields as MEAN_FIELD_EXTRA's words, and back
+std::string mf_extra_of(const RunTabWidgets& w) {
+    std::string out;
+    for (const auto& [opt, cb] : w.mf_extra)
+        if (cb->isChecked()) out += (out.empty() ? "" : " ") + opt;
+    return out;
+}
+void set_mf_extra(const RunTabWidgets& w, const std::string& words) {
+    std::string padded = " " + words + " ";
+    for (char& c : padded)
+        if (c == ',') c = ' ';
+    for (const auto& [opt, cb] : w.mf_extra)
+        cb->setChecked(padded.find(" " + opt + " ") != std::string::npos || padded.find(" all ") != std::string::npos);
+}
+// the ticked stream-average twins as PS_STREAM_TWINS's words (empty: none), and back
+std::string twins_of(const RunTabWidgets& w) {
+    std::string out;
+    for (const auto& [opt, cb] : w.twins)
+        if (cb->isChecked()) out += (out.empty() ? "" : " ") + opt;
+    return out;
+}
+void set_twins(const RunTabWidgets& w, const std::string& words) {
+    std::string padded = " " + words + " ";
+    for (char& c : padded)
+        if (c == ',') c = ' ';
+    for (const auto& [opt, cb] : w.twins)
+        cb->setChecked(padded.find(" " + opt + " ") != std::string::npos || padded.find(" all ") != std::string::npos);
+}
+// the ticked density-weighted fields as PS_DENSITY_WEIGHTED's words (empty: none), and back
+std::string rho_of(const RunTabWidgets& w) {
+    std::string out;
+    for (const auto& [opt, cb] : w.rho)
+        if (cb->isChecked()) out += (out.empty() ? "" : " ") + opt;
+    return out;
+}
+void set_rho(const RunTabWidgets& w, const std::string& words) {
+    std::string padded = " " + words + " ";
+    for (char& c : padded)
+        if (c == ',') c = ' ';
+    for (const auto& [opt, cb] : w.rho)
+        cb->setChecked(padded.find(" " + opt + " ") != std::string::npos || padded.find(" all ") != std::string::npos);
+}
+}  // namespace
+
+
+namespace {
 
 std::string known_quality(const std::string& q) { return one_of(jobs::kQualities, q) ? q : jobs::kQualityDefault; }
 std::string known_mode(const std::string& m) { return one_of(jobs::kRunModes, m) ? m : "balanced"; }
@@ -159,7 +205,11 @@ void JobTabs::load_into_widgets() {
     vg_check_->setChecked(s.slice_vel_grad);
     g.scratch->setText(qs(s.scratch_dir));
     g.tess->setText(qs(s.tess_cache));
-    g.fields.lambda->setValue(s.lambda_th);
+    if (g.keep_tess) g.keep_tess->setChecked(s.keep_tess);
+    if (g.brick_grids) g.brick_grids->setChecked(s.brick_grids);
+    set_mf_extra(g, s.mean_field_extra);
+    set_twins(g, s.stream_twins);
+    set_rho(g, s.density_weighted);
     g.prefix->setText(qs(s.output_prefix));
     g.start_over->setChecked(s.start_over);
     g.run_mode->setCurrentIndex(g.run_mode->findData(qs(known_mode(s.run_mode))));
@@ -187,7 +237,11 @@ void JobTabs::load_into_widgets() {
     pw.start_over->setChecked(p.start_over);
     pw.scratch->setText(qs(p.scratch_dir));
     pw.tess->setText(qs(p.tess_cache));
-    pw.fields.lambda->setValue(p.lambda_th);
+    if (pw.keep_tess) pw.keep_tess->setChecked(p.keep_tess);
+    if (pw.brick_grids) pw.brick_grids->setChecked(p.brick_grids);
+    set_mf_extra(pw, p.mean_field_extra);
+    set_twins(pw, p.stream_twins);
+    set_rho(pw, p.density_weighted);
     pw.prefix->setText(qs(p.output_prefix));
     pw.run_mode->setCurrentIndex(pw.run_mode->findData(qs(known_mode(p.run_mode))));
     p_force_->setChecked(p.force);
@@ -233,7 +287,6 @@ void JobTabs::load_into_widgets() {
     o_name_->setText(qs(c.output_name));
     ow.scratch->setText(qs(c.scratch_dir));
     ow.tess->setText(qs(c.tess_cache));
-    ow.fields.lambda->setValue(c.lambda_th);
     ow.run_mode->setCurrentIndex(ow.run_mode->findData(qs(known_mode(c.run_mode))));
     own_last_file_ = c.input_file;
     // Plots
@@ -290,7 +343,11 @@ void JobTabs::read_widgets() {
     s.slice_vel_grad = vg_check_->isChecked();
     s.scratch_dir = text_of(g.scratch);
     s.tess_cache = text_of(g.tess);
-    s.lambda_th = g.fields.lambda->value();
+    s.keep_tess = !g.keep_tess || g.keep_tess->isChecked();
+    s.brick_grids = !g.brick_grids || g.brick_grids->isChecked();
+    s.mean_field_extra = mf_extra_of(g);
+    s.stream_twins = twins_of(g);
+    s.density_weighted = rho_of(g);
     s.output_prefix = text_of(g.prefix);
     s.start_over = g.start_over->isChecked();
     s.run_mode = g.run_mode->currentData().toString().isEmpty() ? "balanced" : ss(g.run_mode->currentData().toString());
@@ -323,7 +380,11 @@ void JobTabs::read_widgets() {
     p.start_over = pw.start_over->isChecked();
     p.scratch_dir = text_of(pw.scratch);
     p.tess_cache = text_of(pw.tess);
-    p.lambda_th = pw.fields.lambda->value();
+    p.keep_tess = !pw.keep_tess || pw.keep_tess->isChecked();
+    p.brick_grids = !pw.brick_grids || pw.brick_grids->isChecked();
+    p.mean_field_extra = mf_extra_of(pw);
+    p.stream_twins = twins_of(pw);
+    p.density_weighted = rho_of(pw);
     p.output_prefix = text_of(pw.prefix);
     p.run_mode = pw.run_mode->currentData().toString().isEmpty() ? "balanced" : ss(pw.run_mode->currentData().toString());
     p.force = p_force_->isChecked();
@@ -369,7 +430,6 @@ void JobTabs::read_widgets() {
     c.output_name = text_of(o_name_);
     c.scratch_dir = text_of(ow.scratch);
     c.tess_cache = text_of(ow.tess);
-    c.lambda_th = ow.fields.lambda->value();
     c.run_mode = ow.run_mode->currentData().toString().isEmpty() ? "balanced" : ss(ow.run_mode->currentData().toString());
     // Plots
     plots.sets.clear();

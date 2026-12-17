@@ -374,6 +374,8 @@ else
         mkdir -p "$(dirname "$HOST_APP")"
         rm -rf "$HOST_APP"
         mv "$HB" "$HOST_APP"
+        # the build its copy came from (gui.sh copies and signs again only after a rebuild)
+        stat -f '%z %m %i' "$REPO/lamina-app" > "${HOST_APP%/}.from" 2>/dev/null || rm -f "${HOST_APP%/}.from"
         [ "$REGISTER" -eq 0 ] || "$LSREGISTER" -f "$HOST_APP" >/dev/null 2>&1 || true
         echo "app bundle: $HOST_APP (the Dock and Cmd-Tab say $NAME)"
     else

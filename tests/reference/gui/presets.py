@@ -9,7 +9,7 @@ from pathlib import Path
 REPO_ROOT = Path(__file__).resolve().parents[3]   # (frozen copy under tests/reference/gui)
 
 # the production fields: the drivers' default (runspec.DEFAULT_FIELDS; tests/py_gui_runspec_test.py checks it)
-_PRODUCTION = ["density_a", "velocity_a", "divergence_a", "shear_a"]
+_PRODUCTION = ["density_a", "velocity_a", "gradient_a", "divergence_a", "shear_a", "vorticity_a"]
 
 # name -> (one-line description, settings). The settings are RunSpec / CustomSpec fields among PRESET_KEYS; a preset
 # leaves every field it does not name as it was. 'slice_plane': "largest" = the largest image plane found for the

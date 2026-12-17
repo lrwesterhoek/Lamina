@@ -394,6 +394,8 @@ struct Avg1Grids
     std::vector< Pvector<Real,noGradComp> >       *velocity_gradient;
     std::vector< Pvector<Real,noScalarComp> >     *scalar;
     std::vector< Pvector<Real,noScalarGradComp> > *scalar_gradient;
+    std::vector< Pvector<Real,noVelComp> >        *momentum;           // 'momentum_a' (3D, the exact CPU average)
+    std::vector< Pvector<Real,NO_DIM> >           *density_gradient;   // 'densityGradient_a' (the same)
 };
 
 // Prints the opening line: the grid, the region and how the volume average is done (Monte Carlo or exact).
@@ -428,6 +430,8 @@ static inline void avg1ZeroGrids(User_options &userOptions, Field &field, size_t
     if ( field.velocity_gradient ) assingZeroValues< Pvector<Real,noGradComp> >( velocity_gradient, gridSize );
     if ( field.scalar ) assingZeroValues< Pvector<Real,noScalarComp> >( scalar, gridSize );
     if ( field.scalar_gradient ) assingZeroValues< Pvector<Real,noScalarGradComp> >( scalar_gradient, gridSize );
+    if ( field.momentum ) assingZeroValues< Pvector<Real,noVelComp> >( grids.momentum, gridSize );
+    if ( field.density_gradient ) assingZeroValues< Pvector<Real,NO_DIM> >( grids.density_gradient, gridSize );
     if ( field.velocity_std )
     {
         MESSAGE::Warning warning(userOptions.verboseLevel);
@@ -451,6 +455,8 @@ static void avg1OnThreads(int const n, Work const &work)
 static inline bool avg1GpuUsable(User_options &userOptions, Field &field, size_t const gridSize)
 {
     bool tryMetal = userOptions.useMetal;   // (--exact runs on the GPU too: depositExactAverage)
+    if ( field.momentum or field.density_gradient )   // the CPU's only (User_options::checkExactExtras keeps it there)
+        tryMetal = false;
 #ifdef SCALAR
     if ( tryMetal and (field.scalar or field.scalar_gradient) and noScalarComp != 1 )
     {
@@ -706,6 +712,10 @@ static inline void avg1Normalize(Field &field, Avg1Grids const &grids, Real cons
         for (vector< Pvector<Real,noScalarGradComp> >::iterator it=scalar_gradient->begin(); it!=scalar_gradient->end(); ++it)
             *it /= gridCellVolume;
 #endif
+    if (field.momentum)
+        for (Pvector<Real,noVelComp> &x : *grids.momentum) x /= gridCellVolume;
+    if (field.density_gradient)
+        for (Pvector<Real,NO_DIM> &x : *grids.density_gradient) x /= gridCellVolume;
 }
 
 // Whether this pass's CPU sums (the exact average's and the face pass's) take the run-wide fixed-point words
@@ -723,11 +733,12 @@ static inline bool avg1RunWords(User_options const &userOptions)
 // thread's own list (fxCarryFinish). The sums are exact: independent of thread count, walk order and split.
 struct Avg1Words
 {
-    bool    on[5] = {};
-    FxWords f[5];
-    double  scale[5] = {}, cap[5] = {};     // 2^K as a double, and the cap on one share's integer (RunUnits::cap)
-    double  fast[5] = {};                   // fxFast64(cap): below it a share takes the 64-bit add
-    std::vector<FxCarryList> lists[5];      // [grid][thread]
+    // (indexed by RunUnitGrid: RU_DENSITY .. RU_SCALAR_GRADIENT, RU_MOMENTUM, RU_DENSITY_GRADIENT; the others unused)
+    bool    on[RU_N] = {};
+    FxWords f[RU_N];
+    double  scale[RU_N] = {}, cap[RU_N] = {};   // 2^K as a double, and the cap on one share's integer (RunUnits::cap)
+    double  fast[RU_N] = {};                    // fxFast64(cap): below it a share takes the 64-bit add
+    std::vector<FxCarryList> lists[RU_N];       // [grid][thread]
     // one share of grid g into component 'at' by thread th: its integer at the unit (the exact product rounded to
     // nearest even, fxShare); a share without one below the cap (a NaN, an infinity) adds nothing and is counted in the
     // grid's slot, as the GPU's guard does. Shares below 2^63 units take the 64-bit add (fxAddOwned64: same result).
@@ -864,7 +875,42 @@ static inline void avg1SingleCellExact(Avg1CpuCtx const &C, int const th, McCell
         else
             (*velocity_gradient)[index] += pg;
     }
+#if NO_DIM==3
+    if (field.momentum)
+    {
+        // the whole tetrahedron: the integral of a product of two linear fields, V/20 (sum_a f_a sum_a g_a + sum_a f_a g_a)
+        double sr = 0., sv[noVelComp] = {}, srv[noVelComp] = {};
+        for (int a = 0; a <= NO_DIM; ++a)
+        {
+            double const r = double( mc.v[a]->info().density() );
+            sr += r;
+            for (size_t j = 0; j < noVelComp; ++j)
+            {
+                double const v = double( mc.v[a]->info().velocity(j) );
+                sv[j] += v;
+                srv[j] += r * v;
+            }
+        }
+        Pvector<Real,noVelComp> pm;
+        for (size_t j = 0; j < noVelComp; ++j) pm[j] = Real( double( cellVolume ) * ( sr * sv[j] + srv[j] ) / 20. );
+        if ( W and W->on[RU_MOMENTUM] )
+            for (size_t j = 0; j < noVelComp; ++j) W->add( th, RU_MOMENTUM, index*noVelComp + j, pm[j] );
+        else
+            (*C.grids.momentum)[index] += pm;
+    }
 #endif
+#endif
+    if (field.density_gradient)
+    {
+        double densGrad[NO_DIM];
+        densityGradDouble( mc, posInvD, densGrad );
+        Pvector<Real,NO_DIM> pd;
+        for (int i = 0; i < NO_DIM; ++i) pd[size_t(i)] = Real( densGrad[i] * double( cellVolume ) );
+        if ( W and W->on[RU_DENSITY_GRADIENT] )
+            for (size_t i = 0; i < size_t(NO_DIM); ++i) W->add( th, RU_DENSITY_GRADIENT, index*NO_DIM + i, pd[i] );
+        else
+            (*C.grids.density_gradient)[index] += pd;
+    }
 #ifdef SCALAR
     std::vector< Pvector<Real,noScalarComp> >     * const &scalar = C.grids.scalar;
     std::vector< Pvector<Real,noScalarGradComp> > * const &scalar_gradient = C.grids.scalar_gradient;
@@ -1011,7 +1057,47 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
             else
                 (*velocity_gradient)[index] += pg;
         }
+        if (field.momentum)
+        {
+            // the integral of the product of two linear fields over the piece: dV (rho(c) v_j(c) + g . Cov . G_j), c
+            // the piece's centroid and Cov its position covariance from the order-2 moments (xx xy xz yy yz zz)
+            double cov[NO_DIM][NO_DIM];
+            {
+                int k = 1 + NO_DIM;
+                for (int a = 0; a < NO_DIM; ++a)
+                    for (int b = a; b < NO_DIM; ++b, ++k)
+                        cov[a][b] = cov[b][a] = mom[k] / dV - cen[a] * cen[b];
+            }
+            double rc = dens0, gCov[NO_DIM];
+            for (int i = 0; i < NO_DIM; ++i) rc += densGrad[i] * cen[i];
+            for (int k = 0; k < NO_DIM; ++k)
+            {
+                gCov[k] = 0.;
+                for (int i = 0; i < NO_DIM; ++i) gCov[k] += densGrad[i] * cov[i][k];
+            }
+            Pvector<Real,noVelComp> pm;
+            for (size_t j = 0; j < noVelComp; ++j)
+            {
+                double vc = vel0[j], x = 0.;
+                for (int i = 0; i < NO_DIM; ++i) vc += velGrad[i][j] * cen[i];
+                for (int k = 0; k < NO_DIM; ++k) x += gCov[k] * velGrad[k][j];
+                pm[j] = Real( ( rc * vc + x ) * dV );
+            }
+            if ( W and W->on[RU_MOMENTUM] )
+                for (size_t j = 0; j < noVelComp; ++j) W->add( th, RU_MOMENTUM, index*noVelComp + j, pm[j] );
+            else
+                (*C.grids.momentum)[index] += pm;
+        }
 #endif
+        if (field.density_gradient)   // (the density interpolant is continuous: the cell's integral is its pieces')
+        {
+            Pvector<Real,NO_DIM> pd;
+            for (int i = 0; i < NO_DIM; ++i) pd[size_t(i)] = Real( densGrad[i] * dV );
+            if ( W and W->on[RU_DENSITY_GRADIENT] )
+                for (size_t i = 0; i < size_t(NO_DIM); ++i) W->add( th, RU_DENSITY_GRADIENT, index*NO_DIM + i, pd[i] );
+            else
+                (*C.grids.density_gradient)[index] += pd;
+        }
 #ifdef SCALAR
         if (field.scalar)
         {
@@ -1045,13 +1131,17 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
         if ( dummy.dummyVertices ) updateDummyGridCells( index, dummy.incompleteCells );
 #endif
     };
+    // 'momentum_a' integrates a product of two linear fields: the pieces' second moments too (the lower moments are
+    // the same sums either way, so the other grids keep their bytes)
+    bool const order2 = field.momentum;
     if ( projL )
     {
         double pv[NO_DIM+1][NO_DIM];
         for (int v = 0; v <= NO_DIM; ++v)
             for (int d = 0; d < NO_DIM; ++d) pv[v][d] = tv[v].xyz[d];
-        exactProj::sweepMoments<1>( pv, iLo, iHi, cellPlane, cellLocal,
-            [&](int const *g, long const *, double const *mom) { piece( g, mom ); } );
+        auto const visit = [&](int const *g, long const *, double const *mom) { piece( g, mom ); };
+        if ( order2 ) exactProj::sweepMoments<2>( pv, iLo, iHi, cellPlane, cellLocal, visit );
+        else exactProj::sweepMoments<1>( pv, iLo, iHi, cellPlane, cellLocal, visit );
     }
     else
         exactSweep::sweep( tetPoly, iLo, iHi,
@@ -1063,8 +1153,9 @@ static inline void avg1ExactTet(Avg1CpuCtx const &C, int const th, McCell &mc, d
             cellLocal,
             [&](int const *g, long const *, r3d_poly &rp)
             {
-                r3d_real mom[4];
-                exactSweep::reduce<1>( rp, mom );
+                r3d_real mom[10];
+                if ( order2 ) exactSweep::reduce<2>( rp, mom );
+                else exactSweep::reduce<1>( rp, mom );
                 piece( g, mom );
             } );
 }
@@ -1688,7 +1779,8 @@ void interpolateGrid_averaged_1(DT &dt,
     std::vector< Pvector<Real,noGradComp> >   *velocity_gradient = &(quantities->velocity_gradient);
     std::vector< Pvector<Real,noScalarComp> > *scalar = &(quantities->scalar);
     std::vector< Pvector<Real,noScalarGradComp> > *scalar_gradient = &(quantities->scalar_gradient);
-    Avg1Grids const grids{ density, velocity, velocity_gradient, scalar, scalar_gradient };
+    Avg1Grids const grids{ density, velocity, velocity_gradient, scalar, scalar_gradient, &(quantities->momentum),
+                           &(quantities->density_gradient) };
 
 
     MESSAGE::Message message( userOptions.verboseLevel );
@@ -2122,8 +2214,12 @@ void interpolateGrid_averaged_1(DT &dt,
     if ( exactAvg and avg1RunWords( userOptions ) )
     {
         RunUnits const &ru = userOptions.runUnits;
-        size_t const comps[5] = { 1, noVelComp, noGradComp, noScalarComp, noScalarGradComp };
-        bool sel[5] = { field.density, false, false, false, false };
+        size_t comps[RU_N] = { 1, noVelComp, noGradComp, noScalarComp, noScalarGradComp };
+        comps[RU_MOMENTUM] = noVelComp;
+        comps[RU_DENSITY_GRADIENT] = NO_DIM;
+        bool sel[RU_N] = { field.density, false, false, false, false };
+        sel[RU_MOMENTUM] = field.momentum;
+        sel[RU_DENSITY_GRADIENT] = field.density_gradient;
 #ifdef VELOCITY
         sel[RU_VELOCITY] = field.velocity;
         sel[RU_GRADIENT] = field.velocity_gradient;   // (off under the face default: the face pass supplies it)
@@ -2132,14 +2228,14 @@ void interpolateGrid_averaged_1(DT &dt,
         sel[RU_SCALAR] = field.scalar;
         sel[RU_SCALAR_GRADIENT] = field.scalar_gradient;
 #endif
-        for (int g = 0; g < 5; ++g)
+        for (int g = 0; g < RU_N; ++g)
         {
-            if ( not sel[g] or not ru.has( RU_DENSITY + g ) ) continue;
+            if ( not sel[g] or not ru.has( g ) ) continue;
             words.on[g] = wordsOn = true;
             words.f[g].w.assign( gridSize * comps[g], 0 );
-            words.f[g].K = ru.K[RU_DENSITY + g];
-            words.scale[g] = ru.scaleD( RU_DENSITY + g );
-            words.cap[g] = ru.cap( RU_DENSITY + g );
+            words.f[g].K = ru.K[g];
+            words.scale[g] = ru.scaleD( g );
+            words.cap[g] = ru.cap( g );
             words.fast[g] = fxFast64( words.cap[g] );
             words.lists[g].resize( size_t( nT ) );
         }
@@ -2359,10 +2455,11 @@ void interpolateGrid_averaged_1(DT &dt,
     // assigned (the loop added nothing to these grids). The words are freed here.
     if ( wordsOn )
     {
-        static char const *const what[5] = { "the exact average's density", "the exact average's velocity",
-                                             "the exact average's velocity gradient", "the exact average's scalar",
-                                             "the exact average's scalar gradient" };
-        for (int g = 0; g < 5; ++g)
+        static char const *const what[RU_N] = { "the exact average's density", "the exact average's velocity",
+                                                "the exact average's velocity gradient", "the exact average's scalar",
+                                                "the exact average's scalar gradient", "", "",
+                                                "the exact average's momentum", "the exact average's density gradient" };
+        for (int g = 0; g < RU_N; ++g)
             if ( words.on[g] ) fxCarryFinish( words.f[g], words.lists[g], what[g] );
         if ( words.on[RU_DENSITY] ) fxToRealGrid( words.f[RU_DENSITY], density->data(), gridSize );
 #ifdef VELOCITY
@@ -2373,6 +2470,8 @@ void interpolateGrid_averaged_1(DT &dt,
         if ( words.on[RU_SCALAR] ) avg1WordsToGrid( words.f[RU_SCALAR], *scalar );
         if ( words.on[RU_SCALAR_GRADIENT] ) avg1WordsToGrid( words.f[RU_SCALAR_GRADIENT], *scalar_gradient );
 #endif
+        if ( words.on[RU_MOMENTUM] ) avg1WordsToGrid( words.f[RU_MOMENTUM], *grids.momentum );
+        if ( words.on[RU_DENSITY_GRADIENT] ) avg1WordsToGrid( words.f[RU_DENSITY_GRADIENT], *grids.density_gradient );
         for (FxWords &f : words.f)
         {
             std::vector<int64_t>().swap( f.w );

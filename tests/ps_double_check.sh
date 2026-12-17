@@ -80,6 +80,12 @@ for name, per_want in (("ps_f.a_den", 4), ("ps_d.a_den", 8), ("dt_f.a_den", 4), 
 fd, _ = rd(tmp / "ps_f.a_den"); dd, _ = rd(tmp / "ps_d.a_den")
 m, p, f = cmp(fd, dd)
 check("D2 PS density, double vs single: mean 1e-5, per cell 5e-2 of peak outside a 1e-3 fraction", close(m, p, f), f"mean-rel {m:.1e} peak-rel {p:.1e} frac {f:.1e}")
+# ... and cell by cell: the Eulerian positions are double in both builds (17 Dec), so a caustic cell no longer moves
+# with float-rounded vertex positions (before: up to 11% in a cell here, 101 cells off by more than 1e-3)
+pos = dd > 0
+rel = np.abs(fd - dd)[pos] / dd[pos]
+check("D2 PS exact density, double vs single: every cell to 1e-5 of its own value", pos.any() and float(rel.max()) < 1e-5,
+      f"max rel {float(rel.max()):.1e}, {int((rel > 1e-5).sum())} cells above")
 fs, _ = rd(tmp / "ps_f.a_streams"); ds, _ = rd(tmp / "ps_d.a_streams")
 check("D2 PS stream counts identical", np.array_equal(fs, ds), f"{(fs != ds).sum()} cells differ")
 fv, _ = rd(tmp / "ps_f.a_vel", 3); dv, _ = rd(tmp / "ps_d.a_vel", 3)

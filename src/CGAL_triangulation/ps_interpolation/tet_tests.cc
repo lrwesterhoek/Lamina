@@ -92,7 +92,7 @@ struct PSBeyondGrid
 struct PSBeyondTet
 {
     int    iMinU[NO_DIM], iMaxU[NO_DIM];   // the unclamped window
-    Real   eulerPos[NO_DIM+1][NO_DIM];
+    PosReal   eulerPos[NO_DIM+1][NO_DIM];
     double invD[NO_DIM][NO_DIM];
     double band1;
     Cell_handle cell;
@@ -105,11 +105,11 @@ static PSBeyondCount psCountBeyondGrid(PSBeyondGrid const &grid, PSBeyondTet con
 {
 #if NO_DIM==3
     int const *iMinU = T.iMinU, *iMaxU = T.iMaxU;
-    Real const (&eulerPos)[NO_DIM+1][NO_DIM] = T.eulerPos;
+    PosReal const (&eulerPos)[NO_DIM+1][NO_DIM] = T.eulerPos;
     double const (&invD)[NO_DIM][NO_DIM] = T.invD;
     double const band1 = T.band1;
     Cell_handle const &cell = T.cell;
-    Real rawPos[NO_DIM+1][NO_DIM];
+    PosReal rawPos[NO_DIM+1][NO_DIM];
     bool rawPosReady = false;
     psExactInside::TetTest exactTet;
     size_t nOutside = 0;
@@ -319,7 +319,7 @@ static PSBeyondCount psCountBeyondGrid(PSBeyondGrid const &grid, PSBeyondTet con
         S0[d] = long(T.iMinU[d]) * nS; S1[d] = long(T.iMaxU[d]) * nS; G[d] = long(grid.nGrid[d]) * nS;
     }
     double const e0[NO_DIM] = { double(T.eulerPos[0][0]), double(T.eulerPos[0][1]) };
-    Real rawPos[NO_DIM+1][NO_DIM];
+    PosReal rawPos[NO_DIM+1][NO_DIM];
     bool rawPosReady = false;
     psExactInside::TetTest exactTet;
     for (long s0 = S0[0]; s0 < S1[0]; ++s0)

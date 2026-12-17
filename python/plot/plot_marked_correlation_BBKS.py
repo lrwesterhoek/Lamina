@@ -12,7 +12,6 @@ from dtfelib.cli import make_parser
 from dtfelib.cli import snapshot_series
 from dtfelib import config
 from dtfelib import figures as style
-from dtfelib import pipeline
 from dtfelib import lamina
 
 style.apply()
@@ -96,9 +95,25 @@ def plot_panel(r, curve, lo, hi, color, label, ylabel, null_level, ylim,
 
 
 def process_snapshot(snapshot, redshift, args):
-    p = pipeline.products(snapshot, redshift, sim=args.sim, method=args.method, prefix=args.prefix,
-                          data_root=args.data_root)
-    redshift = p.redshift
+    try:
+        with tempfile.TemporaryDirectory(prefix="correlation_") as work:
+            try:
+                t = correlation_table(snapshot, args, str(Path(work) / "correlation.h5"))
+            except RuntimeError as e:
+                if "valid shape marks" in str(e):
+                    print(f"\nsnapshot {snapshot}: Warning: {e}; skipping")
+                    return False
+                raise
+    except FileNotFoundError:
+        print(f"  skipping snapshot {snapshot} (no {args.method} fields)")
+        return None
+    except Exception as e:
+        print(f"  Error processing snapshot {snapshot}: {e}")
+        import traceback
+        traceback.print_exc()
+        return False
+    z = t.get('@redshift')
+    redshift = float(z) if z is not None and np.isfinite(z) else redshift
     if redshift is None:
         print(f"\nskipping snapshot {snapshot} (unknown redshift)")
         return None
@@ -107,17 +122,8 @@ def process_snapshot(snapshot, redshift, args):
     output_dir.mkdir(parents=True, exist_ok=True)
 
     try:
-        p.release()
-        with tempfile.TemporaryDirectory(prefix="correlation_") as work:
-            try:
-                t = correlation_table(snapshot, args, str(Path(work) / "correlation.h5"))
-            except RuntimeError as e:
-                if "valid shape marks" in str(e):
-                    print(f"  Warning: {e}; skipping")
-                    return False
-                raise
         n, n_pairs, n_masked = t['@n_voids'], t['@n_pairs'], t['@n_masked']
-        r_eval, counts = t['r'], t['pairs']
+        r_eval = t['r']
         print(f"  Sample: {n} voids (full catalog, BBKS validity cuts)")
         print(f"  Pairs: {n_pairs}; windows: {len(r_eval)} "
               f"({n_masked} masked, < {t['@min_pairs']} pairs)")
@@ -145,8 +151,8 @@ def process_snapshot(snapshot, redshift, args):
             f"+/- {t['@p_std']:.3f}", "",
             f"Windows: {len(r_eval)} over 0 - "
             f"{t['@max_sep']:.1f} Mpc",
-            f"  Pairs per window: min {counts.min()}, "
-            f"median {int(np.median(counts))}, max {counts.max()}",
+            f"  Pairs per window: min {t['@pairs_min']}, "
+            f"median {t['@pairs_median']}, max {t['@pairs_max']}",
             f"  Masked windows (< {t['@min_pairs']} pairs): {n_masked}", "",
             f"Null band: central 95% of {t['@permutations']} mark shuffles "
             f"(seed {config.CORRELATION_SEED})", "",
@@ -163,9 +169,6 @@ def process_snapshot(snapshot, redshift, args):
         print(f"  Output saved to: {output_dir}")
         return True
 
-    except FileNotFoundError:
-        print(f"  skipping snapshot {snapshot} (no {args.method} fields)")
-        return None
     except Exception as e:
         print(f"  Error processing snapshot {snapshot}: {e}")
         import traceback

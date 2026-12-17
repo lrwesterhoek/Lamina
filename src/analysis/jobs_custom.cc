@@ -1,6 +1,6 @@
 // The launcher's Custom job (see jobs.h): runspec_custom.py's CustomSpec, the program itself on the user's own snapshot
 // file, and the snapshot-file probes it uses.
-#include <sys/stat.h>
+#include "../posix_compat.h"
 
 #include <algorithm>
 #include <cmath>
@@ -286,7 +286,6 @@ CustomSpec CustomSpec::from_dict(const json::object& d) {
     str("output_dir", s.output_dir);
     str("output_name", s.output_name);
     str("scratch_dir", s.scratch_dir);
-    real("lambda_th", s.lambda_th);
     str("tess_cache", s.tess_cache);
     str("sample_points", s.sample_points);
     boolean("pts_vel_grad", s.pts_vel_grad);
@@ -332,7 +331,6 @@ json::object CustomSpec::to_dict() const {
     d["output_dir"] = output_dir;
     d["output_name"] = output_name;
     d["scratch_dir"] = scratch_dir;
-    d["lambda_th"] = lambda_th;
     d["tess_cache"] = tess_cache;
     d["sample_points"] = sample_points;
     d["pts_vel_grad"] = pts_vel_grad;
@@ -349,7 +347,7 @@ json::object CustomSpec::to_dict() const {
 }
 
 std::string CustomSpec::memory_key() const {
-    return memory_key_of(*this, {"output_dir", "output_name", "demo_n", "demo_file", "lambda_th", "tess_cache"});
+    return memory_key_of(*this, {"output_dir", "output_name", "demo_n", "demo_file", "tess_cache"});
 }
 
 std::set<std::string> CustomSpec::extra_device_flags() const {
@@ -382,7 +380,7 @@ std::string CustomSpec::name() const {
 
 std::string CustomSpec::output_root() const {
     const std::string n = name();
-    return !n.empty() && n[0] == '/' ? py_path(n) : join(expanded(output_dir), n);
+    return lamina_is_abs(n) ? py_path(n) : join(expanded(output_dir), n);
 }
 
 std::string CustomSpec::binary() const { return join(places().repo, binary_name(estimator_, precision, int(dim_))); }
@@ -404,7 +402,6 @@ std::vector<std::string> CustomSpec::own_command() const {
     if (!scalar_dataset.empty() && !contains(fs, "scalar_a")) fs.push_back("scalar_a");
     a.push_back("--field");
     a.insert(a.end(), fs.begin(), fs.end());
-    if (contains(fs, "tweb_a") || contains(fs, "vweb_a")) a.insert(a.end(), {"--lambda-th", g_text(lambda_th)});
     if (!scalar_dataset.empty()) a.insert(a.end(), {"--scalar-dataset", scalar_dataset});
     if (!tess_cache.empty()) a.insert(a.end(), {"--tessellation-cache", expanded(tess_cache)});
     if (ps) {
@@ -620,8 +617,6 @@ Problems CustomSpec::problems() const {
             if (bad)
                 out.emplace_back("error", "the window needs " + std::to_string(2 * d) +
                                               " numbers in Mpc, each upper > lower");
-            else if (contains(fields, "tweb_a") || contains(fields, "vweb_a"))
-                out.emplace_back("error", "the T-web / V-web classes need the whole periodic grid: not with a window");
         }
     }
     if ((per_stream || per_stream_ids) && sample_points.empty())

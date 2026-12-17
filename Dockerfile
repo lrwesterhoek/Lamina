@@ -32,10 +32,19 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-h5py \
         python3-scipy \
         python3-matplotlib \
+        python3-pip \
         qt6-base-dev \
         libgl-dev \
+        libxkbcommon0 libfontconfig1 libdbus-1-3 libegl1 \
         ca-certificates \
     && rm -rf /var/lib/apt/lists/*
+
+# the suites compare the C++ against the old Python (tests/reference), which needs Python 3.13 or later, numpy 2
+# and PySide6, as in CI (.github/workflows/ci.yml): a Python of its own beside Ubuntu's 3.12
+RUN pip3 install --break-system-packages --no-cache-dir uv \
+    && uv venv --python 3.13 /opt/py \
+    && uv pip install --python /opt/py/bin/python --no-cache numpy scipy h5py matplotlib psutil pillow PySide6-Essentials
+ENV PYTHON=/opt/py/bin/python PATH=/opt/py/bin:$PATH
 
 WORKDIR /opt/dtfe
 COPY . .

@@ -103,21 +103,16 @@ PS_FIELDS = [
     ("shear_a", "shear"),
     ("vorticity_a", "vorticity"),
     ("dispersion_a", "velocity dispersion"),
-    ("tweb_a", "T-web"),
-    ("vweb_a", "V-web"),
 ]
 # both drivers' FIELDS default: density, velocity, its divergence and shear (the binaries derive these two from the
 # per-tet velocity gradient without writing it). A Grids or Pipeline job passes FIELDS only when its ticks differ,
 # so this must stay the scripts' default (tests/py_gui_runspec_test.py checks it against both).
-DEFAULT_FIELDS = ["density_a", "velocity_a", "divergence_a", "shear_a"]
+DEFAULT_FIELDS = ["density_a", "velocity_a", "gradient_a", "divergence_a", "shear_a", "vorticity_a"]
 PS_DEFAULT_FIELDS = list(DEFAULT_FIELDS)
-WEB_FIELDS = ("tweb_a", "vweb_a")        # the cosmic-web classes: the only consumers of lambda_th
-LAMBDA_TH_DEFAULT = 0.3                  # run_ps_dtfe.sh / run_dtfe.sh LAMBDA_TH, and the binaries' own default (a
-                                         # Custom run with a web field names it all the same)
 # run_dtfe.sh's FIELDS default: the same set (it has no PS-only field, so dtfe_fields() keeps it whole)
 DTFE_DEFAULT_FIELDS = list(DEFAULT_FIELDS)
 # what the standard binary computes (no dispersion: PS only)
-DTFE_ALLOWED_FIELDS = ["density_a", "velocity_a", "gradient_a", "divergence_a", "shear_a", "vorticity_a"] + list(WEB_FIELDS)
+DTFE_ALLOWED_FIELDS = ["density_a", "velocity_a", "gradient_a", "divergence_a", "shear_a", "vorticity_a"]
 
 
 def dtfe_fields(fields) -> list[str]:
@@ -127,14 +122,14 @@ def dtfe_fields(fields) -> list[str]:
 
 # full-resolution grid bytes per cell, roughly (src/auto_tune.cc has the exact model): each field's own grid, and
 # the 9-component velocity gradient ONCE for any field derived from it (the binaries deposit it for all of them).
-# Not all at once: the deposited grids stay from the deposit to the output, but the derived fields and the web
-# classes (_POST_FIELDS; the T-web with its tidal stage) are made only after the deposit (auto_tune.cc
+# Not all at once: the deposited grids stay from the deposit to the output, but the derived fields
+# (_POST_FIELDS) are made only after the deposit (auto_tune.cc
 # autoTuneBytesPerCell's two phases, autoTuneDerivedBytes)
 _FIELD_BYTES = {"density_a": 4, "velocity_a": 12, "gradient_a": 0, "divergence_a": 4,
-                "shear_a": 20, "vorticity_a": 12, "dispersion_a": 24, "tweb_a": 72, "vweb_a": 16}
-_POST_FIELDS = ("divergence_a", "shear_a", "vorticity_a", "tweb_a", "vweb_a")
+                "shear_a": 20, "vorticity_a": 12, "dispersion_a": 24}
+_POST_FIELDS = ("divergence_a", "shear_a", "vorticity_a")
 _GRADIENT_BYTES = 36
-_FROM_GRADIENT = ("gradient_a", "divergence_a", "shear_a", "vorticity_a", "vweb_a")
+_FROM_GRADIENT = ("gradient_a", "divergence_a", "shear_a", "vorticity_a")
 # ... and a PS-DTFE run that takes the face gradient (face_route_on) keeps more full-resolution grids, per cell
 # (src/quantities.h, one Real each): the face sums from the deposit to the normalization, 15 numbers in a periodic box
 # (each face's sums held once, by the cell above it: face_velocity_lo 3 axes x 3 components, face_coverage_lo 3,
@@ -734,7 +729,6 @@ class RunSpec:
     slice_vel_grad: bool = True
     scratch_dir: str = ""
     output_prefix: str = "ps_output"
-    lambda_th: float = LAMBDA_TH_DEFAULT   # T-web / V-web eigenvalue threshold (LAMBDA_TH; the scripts' default)
     tess_cache: str = ""             # TESSELLATION_CACHE: reuse the tessellation across runs (a local folder); "" = none
     start_over: bool = False         # DTFE_RESUME=0 (both drivers): a killed run's checkpoint is NOT resumed, the run
                                      # starts from the beginning and replaces it (the way out of a refused resume --
@@ -820,7 +814,7 @@ class RunSpec:
 
     def grid_gb(self) -> float:
         return grids_gb(self.grid, self.fields if self.estimator == "ps" else dtfe_fields(self.fields),
-                        job_precision(self), face=face_route_on(self))
+                        job_precision(self), face=face_route_on(self), twins=getattr(self, "stream_twins", ""))
 
     # ------------------------------------------------------------------ command
     def command(self) -> tuple[list[str], dict[str, str]]:
@@ -837,8 +831,6 @@ class RunSpec:
             env["MAX_CONCURRENT"] = str(conc)
         if self.scratch_dir:                # both scripts take it (run_dtfe.sh too, so a
             env["SCRATCH_DIR"] = str(Path(self.scratch_dir).expanduser())   # standard run does not keep the grids in RAM)
-        if self.lambda_th != LAMBDA_TH_DEFAULT:
-            env["LAMBDA_TH"] = f"{self.lambda_th:g}"
         env.update(_run_option_env(self))
         # SCALAR_DATASET pinned EMPTY (the drivers' default, read as unset): the Grids tab grids no particle field,
         # and one exported in the login shell would add scalar_a and '--scalar-dataset' behind the command it shows
@@ -846,7 +838,7 @@ class RunSpec:
         snaps = [str(n) for n in sorted(self.snapshots)]
         if self.estimator == "dtfe":
             argv = [str(DTFE_SCRIPT), "-s", self.sim, "-g", str(self.grid)]
-            if dtfe_fields(self.fields) != DTFE_DEFAULT_FIELDS:   # the ticks (T-web / V-web, a lighter set); else the script's
+            if dtfe_fields(self.fields) != DTFE_DEFAULT_FIELDS:   # the ticks (a lighter or fuller set); else the script's
                 env["FIELDS"] = " ".join(dtfe_fields(self.fields))
             if self.slice_plane:                            # the hi-res slice: the standard interpolant at the points
                 env["SAMPLE_POINTS"] = str(self.slice_plane)
@@ -913,7 +905,7 @@ class RunSpec:
         return shell(*self.command())
 
     def memory_key(self) -> str:
-        return _memory_key(self, ("snapshots", "lambda_th", "tess_cache", "start_over"))
+        return _memory_key(self, ("snapshots", "tess_cache", "start_over"))
 
     def check_step(self) -> "Step":
         """The same run_ps_dtfe.sh / run_dtfe.sh call in report mode: the binary's own memory prediction per
@@ -1484,15 +1476,22 @@ def words(text) -> list[str]:
     return str(text).replace(",", " ").split()
 
 
-def grids_gb(grid: int, fields: list[str], precision: str = "single", dim: int = 3, face: bool = False) -> float:
+def grids_gb(grid: int, fields: list[str], precision: str = "single", dim: int = 3, face: bool = False,
+             twins: str = "all") -> float:
     """The full-resolution grids a run holds at once at its peak, in GB (roughly: src/auto_tune.cc has the exact
-    model): the deposited grids throughout."""
+    model): the deposited grids throughout. 'twins': the face gradient's stream-average twins as PS_STREAM_TWINS
+    words ('all' the binary's default; 'none' or empty none, and no stream average deposited)."""
+    words = set(twins.replace(",", " ").split())
+    every = "all" in words
+    none = not every and (not words or "none" in words)
     b = 8 + sum(_FIELD_BYTES.get(f, 12) for f in fields if f not in _POST_FIELDS)   # + stream counts/weights
     before, after = 0, sum(_FIELD_BYTES[f] for f in fields if f in _POST_FIELDS)
     if any(f in _FROM_GRADIENT for f in fields):
-        b += _GRADIENT_BYTES
-        if face and dim == 3:                               # (the face gradient is 3D only)
-            kept = _FACE_OUTPUT_BYTES + sum(_FACE_TWIN_BYTES.get(f, 0) for f in fields)
+        face3 = face and dim == 3                           # (the face gradient is 3D only)
+        b += _GRADIENT_BYTES                                # (the gradient the derivatives are made from)
+        if face3:
+            kept = 4 + (4 if not none and (every or "divergence" in words) else 0) + sum(
+                _FACE_TWIN_BYTES.get(f, 0) for f in fields if every or f[:-2] in words)
             before = (_FACE_SUM_BYTES + kept
                       + (0 if "velocity_a" in fields else _FIELD_BYTES["velocity_a"]))
             after += kept
@@ -1622,10 +1621,6 @@ _OVERLAPS = Opt("keep_overlaps", "keep overlapping voids", "bool", False,
 
 CROSSBOX_SIMS = "TNG50-3-Dark TNG100-3-Dark TNG300-3-Dark"     # the boxes the launcher's cross-box figure compares
 
-# halo tracking's PS velocity-gradient family (dtfelib.cli PS_GRADIENT_CHOICES)
-_PS_GRADIENT = Opt("ps_gradient", "PS velocity gradient", "choice", "mean-field", ("mean-field", "stored"),
-                   help="PS grids only: mean-field, the derivatives of the mean velocity (as standard DTFE stores "
-                        "them); stored, the PS program's own gradient grids")
 # plot_void_halos.py's options (its DEFAULTS; only a changed value reaches the command)
 HALO_ROW, CUT_ROW, SHELL_ROW, BIAS_ROW, CENSUS_ROW, STATS_ROW = (
     "Halos", "Halo cut", "Shells", "Bias", "Census", "Statistics")
@@ -1771,14 +1766,10 @@ _SKEL_OPTS = (
 
 FIGURE_SETS: tuple[FigureSet, ...] = (
     FigureSet("fields", "Field slice maps", "plot/plot_PS_DTFE.py", "snapshot",
-              "Slices through every field grid of a snapshot: density, streams, velocity, "
-              "dispersion and web eigenvalues, plus the point-evaluated maps when a hi-res "
-              "slice exists.", "fields/<sim>/snapNNN",
+              "Slices through every field grid of a snapshot: density, streams, velocity and "
+              "dispersion, plus the point-evaluated maps when a hi-res slice exists.", "fields/<sim>/snapNNN",
               opts=(Opt("pointeval_only", "Only the point-evaluated maps", "bool",
                         False, help="Skips every grid load"), _RAW)),
-    FigureSet("web", "Cosmic-web classification", "plot/plot_cosmic_web.py", "snapshot",
-              "T-web and V-web classes and eigenvalue maps. Needs the T-web / V-web fields.",
-              "cosmic_web", opts=(_RAW,)),
     FigureSet("series", "Standard-DTFE field series", "plot/plot_DTFE.py", "series",
               "Density, velocity, divergence and shear slices across the selected snapshots "
               "(standard DTFE unless the estimator says otherwise).", "dtfe"),
@@ -1869,7 +1860,7 @@ FIGURE_SETS: tuple[FigureSet, ...] = (
                     Opt("min_ratio", "Merger ratio to mark", "float", 0.1),
                     Opt("max_particles", "Shape particles (at most)", "int", 2_000_000,
                         help="a halo with more particles is measured from every k-th one"),
-                    _RAW, _PS_GRADIENT)),
+                    _RAW)),
     FigureSet("voidprof", "Void profiles", "plot/plot_void_profiles.py", "series",
               "Stacked density, radial velocity and single-stream fraction around the voids, in units of each "
               "void's radius, per size bin, at the selected snapshots.", "void_profiles/<sim>",
@@ -1881,10 +1872,6 @@ FIGURE_SETS: tuple[FigureSet, ...] = (
               "halo mass function inside the voids against the box, and a census of the halos near each void "
               "against random spheres. Needs the group catalogue of each snapshot, or the merger trees.",
               "void_halos/<sim>", opts=VOID_HALO_OPTS),
-    FigureSet("webstreams", "Streams by web environment", "plot/plot_web_streams.py", "series",
-              "Volume and mass fractions of every T-web and V-web class by stream multiplicity, per snapshot "
-              "and across redshift.", "web_streams/<sim>",
-              opts=(Opt("web", "Web", "choice", "both", ("both", "tweb", "vweb")),)),
     FigureSet("pk", "Power spectrum", "plot/plot_pk_compare.py", "series",
               "P(k) of the density grids against linear theory, with the cosmic-variance band, and divided by "
               "the same box's early spectrum grown linearly (its random fluctuations cancel there).",

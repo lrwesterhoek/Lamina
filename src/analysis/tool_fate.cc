@@ -26,7 +26,9 @@
 #include "cli.h"
 #include "grid_input.h"
 #include "h5util.h"
+#include "npstats.h"
 #include "table_io.h"
+#include "theory.h"
 #include "tools.h"
 #include "util.h"
 #include "void_source.h"
@@ -699,7 +701,7 @@ std::string cache_path(const std::string& dir, const Snap& a, const Snap& b, con
     const std::string sim = b.in.sim.empty() ? "out" : b.in.sim;
     return (fs::path(dir) / (sim + tag + "_" + (b.in.method.empty() ? std::string("grid") : b.in.method) + "_fate" +
                              (exclusive ? "_excl" : "") + "_" + snap_label(a) + "_" + snap_label(b) + "_" + hx + ".h5"))
-        .string();
+        .generic_string();
 }
 
 std::vector<double> flat(const Spheres& s) {
@@ -786,6 +788,23 @@ void write_fate(TableWriter& tw, const std::string& pre, const Fate& F, const Li
     tw.i64(pre + "n_split", F.n_split);
     tw.i64(pre + "n_main", F.n_main);
     tw.i64(pre + "class_counts", class_counts(F));
+    // the census line's numbers: the vanished voids' median largest share still in one void (NaN: none vanished), how
+    // many of them have no member in any void, and the surviving fraction (survive or merge; NaN without voids)
+    {
+        std::vector<double> vf;
+        int64_t none = 0, alive = 0;
+        for (size_t p = 0; p < F.cls.size(); p++) {
+            if (F.cls[p] == kVanish) {
+                vf.push_back(F.f_max[p]);
+                none += F.f_max[p] == 0.0;
+            }
+            alive += F.cls[p] == kSurvive || F.cls[p] == kMerge;
+        }
+        tw.attr(pre + "vanish_f_max_median", vf.empty() ? std::nan("") : np_median(vf));
+        tw.attr(pre + "vanish_no_member", none);
+        tw.attr(pre + "survive_fraction",
+                F.cls.empty() ? std::nan("") : double(alive) / double(F.cls.size()));
+    }
     // the descendant's catalogue row (-1: none) and whether it is followed (-1: none), as the fate table lists them
     std::vector<int64_t> drow, din;
     for (size_t p = 0; p < F.desc.size(); p++) {
@@ -859,7 +878,7 @@ int run_fate(int argc, char** argv) {
     if (box_mpc > 0) ov.box_mpc = box_mpc;
     ov.estimator = estimator;
     h5::quiet();
-    const std::string cache_dir = link_cache.empty() ? (fs::path(cache_root()) / "fate").string() : link_cache;
+    const std::string cache_dir = link_cache.empty() ? (fs::path(cache_root()) / "fate").generic_string() : link_cache;
 
     // the snapshots: each with its particle file and catalogue; one without either is left out (said)
     std::vector<Snap> snaps;
@@ -877,12 +896,12 @@ int run_fate(int argc, char** argv) {
             return 1;
         }
         const fs::path dir = fs::path(s.in.root).parent_path();
-        if (s.in.snap.empty() && dir.filename().string().rfind("snapdir_", 0) == 0) {   // a folder without its header
-            s.in.snap = dir.filename().string().substr(8);
-            if (s.in.sim.empty()) s.in.sim = dir.parent_path().filename().string();
+        if (s.in.snap.empty() && dir.filename().generic_string().rfind("snapdir_", 0) == 0) {   // a folder without its header
+            s.in.snap = dir.filename().generic_string().substr(8);
+            if (s.in.sim.empty()) s.in.sim = dir.parent_path().filename().generic_string();
         }
         s.combined = (dir / (s.in.snap.empty() ? std::string("combined.hdf5")
-                                               : "combined_" + s.in.snap + ".hdf5")).string();
+                                               : "combined_" + s.in.snap + ".hdf5")).generic_string();
         if (!fs::is_regular_file(s.combined)) {
             say("lamina fate: snapshot " + snap_label(s) + " left out: no merged particle file " + s.combined +
                 " ('lamina merge' makes it)");
@@ -1078,6 +1097,47 @@ int run_fate(int argc, char** argv) {
         chain_snap.push_back(int64_t(i));
         chain_frac.push_back(alive.empty() ? std::nan("") : double(na) / double(alive.size()));
         chain_n.push_back(int64_t(alive.size()));
+    }
+    // the census figure's class fractions over every interval's progenitors, in 7 bins of R_v / sigma (snapshot 0's
+    // smoothing length; log-spaced from max(min, 1e-3) to 1.0001 max) and of the smoothed central delta (linear, min to
+    // just above max); np.digitize's bins, a bin's fraction 0 when it is empty
+    {
+        const double sig = std::max(snaps[0].sigma_cells, 1.0) * snaps[0].cell;
+        std::vector<double> rv, dc;
+        std::vector<int64_t> cls;
+        for (size_t i = 0; i < links.size(); i++) {
+            for (double r : snaps[i].r_v_mpc) rv.push_back(r / sig);
+            dc.insert(dc.end(), snaps[i].delta_c.begin(), snaps[i].delta_c.end());
+            cls.insert(cls.end(), fates[i].cls.begin(), fates[i].cls.end());
+        }
+        auto finite_range = [](const std::vector<double>& v, double& lo, double& hi) {
+            lo = std::numeric_limits<double>::infinity(), hi = -lo;
+            for (double x : v)
+                if (!std::isnan(x)) lo = std::min(lo, x), hi = std::max(hi, x);
+            return lo <= hi;
+        };
+        auto census = [&](const std::string& name, const std::vector<double>& x, std::vector<double> edges) {
+            const size_t nb = edges.size() - 1, nc = kClasses.size();
+            std::vector<double> n(nb, 0.0), frac(nc * nb, 0.0);
+            for (size_t j = 0; j < x.size(); j++) {
+                if (!std::isfinite(x[j])) continue;
+                const auto b = std::upper_bound(edges.begin(), edges.end(), x[j]) - edges.begin() - 1;
+                if (b < 0 || size_t(b) >= nb) continue;
+                n[size_t(b)] += 1;
+                frac[size_t(cls[j]) * nb + size_t(b)] += 1;
+            }
+            for (size_t c = 0; c < nc; c++)
+                for (size_t b = 0; b < nb; b++) frac[c * nb + b] = n[b] > 0 ? frac[c * nb + b] / n[b] : 0.0;
+            tw.f64("census_" + name + "_edges", edges);
+            tw.f64("census_" + name + "_n", n);
+            tw.f64("census_" + name + "_frac", frac, {hsize_t(nc), hsize_t(nb)});
+        };
+        double lo, hi;
+        census("rv", rv, !rv.empty() && finite_range(rv, lo, hi)
+                             ? theory::geomspace(std::max(lo, 1e-3), hi * 1.0001, 8) : std::vector<double>{0.0, 1.0});
+        census("dc", dc, !dc.empty() && finite_range(dc, lo, hi)
+                             ? np_linspace(lo, hi * (1 - 1e-9) + 1e-9, 8) : std::vector<double>{0.0, 1.0});
+        tw.attr("census_sigma_mpc", sig);
     }
     tw.i64("chain_snap_index", chain_snap);
     tw.f64("chain_frac", chain_frac);

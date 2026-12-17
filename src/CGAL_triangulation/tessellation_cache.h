@@ -1,6 +1,7 @@
 /* On-disk cache of the Delaunay tessellation and its per-vertex payload ('--tessellation-cache'). Written after the
    vertex densities are computed; a later run with identical inputs loads it instead of rebuilding. Every input that can
-   change the result is a plain-text DESCRIPTOR stored in the file and compared VERBATIM on load (makeDescriptor). */
+   change the result is a plain-text DESCRIPTOR stored in the file and compared on load (makeDescriptor), verbatim but
+   for the one line that changes no tessellation (cache_key_lines.h cacheMatchKey). */
 
 #ifndef TESSELLATION_CACHE_HEADER
 #define TESSELLATION_CACHE_HEADER
@@ -36,12 +37,9 @@
 #include <mutex>
 #include <type_traits>
 
-#include <sys/stat.h>
-#include <sys/statvfs.h>
+#include "../posix_compat.h"
 #include <cerrno>
-#include <dirent.h>
 #include <signal.h>
-#include <unistd.h>
 
 #include "../canonical_path.h"
 #include "../cache_key_lines.h"
@@ -56,8 +54,23 @@ namespace TessellationCache
 {
 
 // bumped whenever the on-disk layout changes, so old files miss instead of misreading: the descriptor's first line
-// names it, and the file's name is the descriptor's hash (cachePath)
+// names it, and the file's name is the descriptor's hash (cachePath). PS-DTFE's 4 (17 Dec) stores the Eulerian positions
+// in PosReal (double); its format-3 files are still read, as twins (cache_key_lines.h cacheMatchKey), with Real positions.
+#ifdef PHASE_SPACE
+static const uint32_t FORMAT_VERSION = 4;
+#else
 static const uint32_t FORMAT_VERSION = 3;
+#endif
+// a stored descriptor of a PS format-3 file: its payload holds the Eulerian positions in Real (readPayload)
+inline bool legacyEulerDescriptor(std::string const &stored)
+{
+#ifdef PHASE_SPACE
+    return stored.compare( 0, 9, "format=3\n" ) == 0;
+#else
+    (void)stored;
+    return false;
+#endif
+}
 static const char     MAGIC[8]       = { 'D','T','F','E','T','E','S','S' };
 
 /* Bytes per tessellation vertex for the free-space check (the deflated body; fitted on a 1.5e6-vertex
@@ -367,7 +380,8 @@ inline std::string fileStamp(std::string const &path) { return cacheFileStamp( p
 
 
 /* The cache identity. EVERYTHING that can change the tessellation or the per-vertex payload must
-   appear here -- a value that is missing is a silently stale cache. Compared verbatim on load. */
+   appear here -- a value that is missing is a silently stale cache. Compared verbatim on load, but for the Eulerian
+   padding of a Lagrangian-padded partition (cacheDescriptorMatches). */
 inline std::string makeDescriptor(User_options const &userOptions)
 {
     std::ostringstream d;
@@ -453,12 +467,11 @@ inline std::string makeDescriptor(User_options const &userOptions)
 }
 
 
-/* '<dir>/tess_<descriptor hash>_p<partNo>.tess'. The name derives from the DESCRIPTOR (the inputs), never from the
-   output name, so a run with different outputs reuses the tessellation. The full descriptor inside is still compared
-   verbatim, so a hash collision cannot produce a wrong load. */
-inline std::string cachePath(User_options const &userOptions)
+/* '<dir>/tess_<descriptor hash>_p<partNo>.tess': the file this run writes. The name derives from the DESCRIPTOR (the
+   inputs), never from the output name, so a run with different outputs reuses the tessellation. The descriptor inside
+   is still compared on load (cacheDescriptorMatches), so a hash collision cannot produce a wrong load. */
+inline std::string ownCachePath(User_options const &userOptions, std::string const &desc)
 {
-    std::string const desc = makeDescriptor( userOptions );
     uint64_t h = 1469598103934665603ull;                  // FNV-1a
     for (size_t i=0; i<desc.size(); ++i)
     {
@@ -470,6 +483,79 @@ inline std::string cachePath(User_options const &userOptions)
     std::ostringstream os;
     os << userOptions.tessellationCacheDir << "/tess_" << hex << "_p" << userOptions.partNo << ".tess";
     return os.str();
+}
+inline std::string ownCachePath(User_options const &userOptions)
+{
+    return ownCachePath( userOptions, makeDescriptor( userOptions ) );
+}
+
+/* The cache file in 'dir' of another name whose descriptor matches 'key' (cacheMatchKey: a twin written with another
+   Eulerian '--padding', or a double PS-DTFE build's format 3), '' when there is none; the first by name when there are several. The folder's descriptors
+   are read once and again only after it changed (its modification time), so the lookups of a run's partitions cost
+   one pass over the folder. */
+inline std::string twinCachePath(std::string const &dir, std::string const &key)
+{
+    struct Scan
+    {
+        long long mtime = -1;
+        std::unordered_map<std::string, std::string> byKey;     // cacheMatchKey -> the first file by name
+    };
+    static std::mutex mutex;
+    static std::unordered_map<std::string, Scan> scans;
+    struct stat ds;
+    if ( ::stat( dir.c_str(), &ds ) != 0 ) return std::string();
+    std::lock_guard<std::mutex> lock( mutex );
+    Scan &s = scans[dir];
+    if ( s.mtime != (long long)ds.st_mtime )
+    {
+        s.mtime = (long long)ds.st_mtime;
+        s.byKey.clear();
+        std::vector<std::string> names;
+        if ( DIR *d = ::opendir( dir.c_str() ) )
+        {
+            while ( struct dirent *e = ::readdir( d ) )
+            {
+                std::string const name = e->d_name;
+                if ( name.size() > 10 and name.compare( 0, 5, "tess_" ) == 0
+                     and name.compare( name.size() - 5, 5, ".tess" ) == 0 )
+                    names.push_back( name );
+            }
+            ::closedir( d );
+        }
+        std::sort( names.begin(), names.end() );
+        for (std::string const &name : names)
+        {
+            std::string const path = dir + "/" + name;
+            std::ifstream is( path.c_str(), std::ios::binary );
+            char magic[8] = {0};
+            uint32_t len = 0;
+            if ( not is.read( magic, 8 ) or std::memcmp( magic, MAGIC, 8 ) != 0 ) continue;
+            if ( not is.read( reinterpret_cast<char*>(&len), sizeof len ) or len == 0 or len > (1u<<20) ) continue;
+            std::string stored( size_t(len), '\0' );
+            if ( not is.read( &stored[0], std::streamsize(len) ) ) continue;
+            std::string const k = cacheMatchKey( stored );
+            if ( k != stored ) s.byKey.emplace( k, path );       // (only a descriptor a twin can stand in for)
+        }
+    }
+    auto const it = s.byKey.find( key );
+    return it == s.byKey.end() ? std::string() : it->second;
+}
+
+/* The cache file this run reads: its own (ownCachePath) when it is there, else a twin that holds the same tessellation
+   (twinCachePath; cache_key_lines.h cacheMatchKey), else its own name. Its occupancy map and flat mesh are the file's
+   '.occ' and '.flat'. A rebuild is saved under its own name (save). */
+inline std::string cachePath(User_options const &userOptions)
+{
+    std::string const desc = makeDescriptor( userOptions );
+    std::string const own = ownCachePath( userOptions, desc );
+    struct stat st;
+    if ( ::stat( own.c_str(), &st ) == 0 ) return own;
+    std::string const key = cacheMatchKey( desc );
+#ifndef PHASE_SPACE
+    if ( key == desc ) return own;      // (PS-DTFE looks on: a double build's format-3 file is a twin of its format 4)
+#endif
+    std::string const twin = twinCachePath( userOptions.tessellationCacheDir, key );
+    return twin.empty() ? own : twin;
 }
 
 
@@ -820,9 +906,10 @@ inline void writePayload(std::ostream &os, DT &dt)
     perVertex += noScalarComp;
 #endif
 #ifdef PHASE_SPACE
-    perVertex += NO_DIM;
+    std::vector<PosReal>  euler;   // format 4: the Eulerian positions in their own PosReal block, after the degrees
     std::vector<uint64_t> ids;
     std::vector<int32_t>  degs;
+    euler.reserve( n * NO_DIM );
     ids.reserve( n );
     degs.reserve( n );
 #endif
@@ -841,7 +928,7 @@ inline void writePayload(std::ostream &os, DT &dt)
         for (size_t c=0; c<noScalarComp; ++c) reals.push_back( info.scalar()[c] );
 #endif
 #ifdef PHASE_SPACE
-        for (int c=0; c<NO_DIM; ++c) reals.push_back( info.eulerianPosition(c) );
+        for (int c=0; c<NO_DIM; ++c) euler.push_back( info.eulerianPosition(c) );
         ids.push_back( info.particleID() );
         degs.push_back( info.psDegree() );
 #endif
@@ -855,12 +942,14 @@ inline void writePayload(std::ostream &os, DT &dt)
 #ifdef PHASE_SPACE
     os.write( reinterpret_cast<char const*>(ids.data()),  std::streamsize( ids.size()*sizeof(uint64_t) ) );
     os.write( reinterpret_cast<char const*>(degs.data()), std::streamsize( degs.size()*sizeof(int32_t) ) );
+    os.write( reinterpret_cast<char const*>(euler.data()), std::streamsize( euler.size()*sizeof(PosReal) ) );
 #endif
 }
 
 
 // returns false when the payload does not match the loaded structure (treated as a cache miss)
-inline bool readPayload(std::istream &is, DT &dt)
+// legacyEuler: a PS format-3 file (legacyEulerDescriptor), its Eulerian positions among the Real values
+inline bool readPayload(std::istream &is, DT &dt, bool const legacyEuler = false)
 {
     uint64_t count = 0;
     is.read( reinterpret_cast<char*>(&count), sizeof count );
@@ -874,7 +963,7 @@ inline bool readPayload(std::istream &is, DT &dt)
     perVertex += noScalarComp;
 #endif
 #ifdef PHASE_SPACE
-    perVertex += NO_DIM;
+    if ( legacyEuler ) perVertex += NO_DIM;
 #endif
     size_t const nVert = static_cast<size_t>( count );
     std::vector<Real>    reals( nVert * perVertex );
@@ -886,6 +975,9 @@ inline bool readPayload(std::istream &is, DT &dt)
     std::vector<int32_t>  degs( nVert );
     is.read( reinterpret_cast<char*>(ids.data()),  std::streamsize( ids.size()*sizeof(uint64_t) ) );
     is.read( reinterpret_cast<char*>(degs.data()), std::streamsize( degs.size()*sizeof(int32_t) ) );
+    std::vector<PosReal> euler( legacyEuler ? 0 : nVert * NO_DIM );
+    if ( not legacyEuler )
+        is.read( reinterpret_cast<char*>(euler.data()), std::streamsize( euler.size()*sizeof(PosReal) ) );
 #endif
     if ( !is ) return false;
 
@@ -906,7 +998,8 @@ inline bool readPayload(std::istream &is, DT &dt)
         for (size_t c=0; c<noScalarComp; ++c) info.scalar()[c] = reals[r++];
 #endif
 #ifdef PHASE_SPACE
-        for (int c=0; c<NO_DIM; ++c) info.eulerianPosition(c) = reals[r++];
+        for (int c=0; c<NO_DIM; ++c)
+            info.eulerianPosition(c) = legacyEuler ? PosReal( reals[r++] ) : euler[k*NO_DIM + size_t(c)];
         info.setParticleID( ids[k] );
         info.psDegree() = degs[k];
 #endif
@@ -1176,7 +1269,8 @@ struct MemReadBuf : std::streambuf
    runs the full load, which also judges a damaged file). The body's layout is the block writer's: int d, size_t n, n
    points, size_t m, m x 4 vertex indices, m x 4 neighbour indices, then the payload (writePayload). */
 template <class Tr>
-inline int readTriangulationWindow(BodyChunks const &B, Tr &dt, User_options const &o, WindowLoad &info)
+inline int readTriangulationWindow(BodyChunks const &B, Tr &dt, User_options const &o, WindowLoad &info,
+                                   bool const legacyEuler = false)
 {
     typedef typename Tr::Triangulation_data_structure Tds;
     typedef typename Tr::Vertex_handle                Vertex_handle;
@@ -1220,8 +1314,9 @@ inline int readTriangulationWindow(BodyChunks const &B, Tr &dt, User_options con
 #ifdef SCALAR
     perVertex += noScalarComp; eulOff += noScalarComp;
 #endif
-    perVertex += NO_DIM;
-    uint64_t const payBytes = 8 + n * ( uint64_t( perVertex * sizeof(Real) ) + 1 + 8 + 4 );
+    if ( legacyEuler ) perVertex += NO_DIM;   // format 3: the Eulerian positions among the Real values (readPayload)
+    uint64_t const eulBlock = 8 + n * ( uint64_t( perVertex * sizeof(Real) ) + 1 + 8 + 4 );   // format 4: PosReal block here
+    uint64_t const payBytes = eulBlock + ( legacyEuler ? 0 : n * uint64_t( NO_DIM * sizeof(PosReal) ) );
     if ( B.total() < 20 + 24 * n + payBytes or ( B.total() - 20 - 24 * n - payBytes ) % 64 != 0 ) return 0;
     m = ( B.total() - 20 - 24 * n - payBytes ) / 64;
     if ( m == 0 or m > ( uint64_t(1) << 42 ) ) return 0;
@@ -1266,6 +1361,14 @@ inline int readTriangulationWindow(BodyChunks const &B, Tr &dt, User_options con
         if ( count != n ) return 0;
     }
     Real const *const reals = reinterpret_cast<Real const*>( payload.data() + 8 );
+    char const *const eulerBytes = payload.data() + eulBlock;
+    auto const storedEuler = [&](size_t const v, int const k) -> double
+    {
+        if ( legacyEuler ) return double( reals[v * perVertex + eulOff + size_t(k)] );
+        PosReal x;
+        std::memcpy( &x, eulerBytes + ( v * NO_DIM + size_t(k) ) * sizeof(PosReal), sizeof x );   // (not aligned)
+        return double( x );
+    };
     lap( "payload" );
 
     // each vertex's window-grid cell (floor of its position in cells; 16 bits: a cache-friendly table), INT16_MIN where not
@@ -1288,7 +1391,7 @@ inline int readTriangulationWindow(BodyChunks const &B, Tr &dt, User_options con
         for (size_t v = a; v < b; ++v)
             for (int k = 0; k < NO_DIM; ++k)
             {
-                double const q = ( double( reals[v * perVertex + eulOff + size_t(k)] ) - lo[k] ) / dxd[k];
+                double const q = ( storedEuler( v, k ) - lo[k] ) / dxd[k];
                 if ( q > -30000. and q < 30000. ) ix[3 * ( v + 1 ) + size_t(k)] = int16_t( std::floor( q ) );
             }
     } );
@@ -1566,7 +1669,7 @@ inline int readTriangulationWindow(BodyChunks const &B, Tr &dt, User_options con
     {
         MemReadBuf mb( payload.data(), payload.size() );
         std::istream pin( &mb );
-        if ( not readPayload( pin, dt ) ) return 0;
+        if ( not readPayload( pin, dt, legacyEuler ) ) return 0;
     }
     lap( "payload-apply" );
     if ( prof )
@@ -1601,7 +1704,7 @@ inline bool headerMatches(User_options const &userOptions)
     if ( !is or len == 0 or len > (1u<<20) ) return false;
     std::string stored( static_cast<size_t>(len), '\0' );
     is.read( &stored[0], std::streamsize(len) );
-    if ( !is or stored != makeDescriptor( userOptions ) ) return false;
+    if ( !is or not cacheDescriptorMatches( stored, makeDescriptor( userOptions ) ) ) return false;
     char marker[8] = {0};
     is.read( marker, 8 );
     return is and std::memcmp( marker, CHUNK_MARKER, 8 ) == 0;
@@ -1633,7 +1736,7 @@ inline bool tryLoad(DT &dt, User_options const &userOptions, bool const windowAl
     is.read( &stored[0], std::streamsize(len) );
     if ( !is ) return false;
     std::string const current = makeDescriptor( userOptions );
-    if ( stored != current )
+    if ( not cacheDescriptorMatches( stored, current ) )
     {
         // A miss is normal (different inputs), but "why does my cache never hit?" is otherwise
         // impossible to answer, so name the first line that differs at the highest verbosity.
@@ -1667,7 +1770,7 @@ inline bool tryLoad(DT &dt, User_options const &userOptions, bool const windowAl
         std::shared_ptr<WindowLoad> info( new WindowLoad );
         int r = 0;
         dt.clear();
-        try { r = readTriangulationWindow( body, dt, userOptions, *info ); }
+        try { r = readTriangulationWindow( body, dt, userOptions, *info, legacyEulerDescriptor( stored ) ); }
         catch ( std::bad_alloc const & ) { r = 0; }
         catch ( std::system_error const & ) { r = 0; }   // (no thread)
         if ( r > 0 )
@@ -1715,7 +1818,7 @@ inline bool tryLoad(DT &dt, User_options const &userOptions, bool const windowAl
 #if NO_DIM == 3
     if ( Env::flag( "LAMINA_TESSELLATION_CACHE_FINGERPRINT" ) ) printStructureFingerprint( dt );
 #endif
-    if ( not readPayload( zin, dt ) )           { dt.clear(); return false; }
+    if ( not readPayload( zin, dt, legacyEulerDescriptor( stored ) ) ) { dt.clear(); return false; }
     return true;
 }
 
@@ -1767,7 +1870,7 @@ inline void save(DT &dt, User_options const &userOptions)
         return;
     }
 
-    std::string const path = cachePath( userOptions );
+    std::string const path = ownCachePath( userOptions );    // (never a twin's name: cachePath)
     // write aside, rename: a crash leaves no half file. The temp name is this writer's own: two processes saving one
     // partition at once (a batch run beside the composite server) would otherwise truncate one shared '<path>.part'.
     std::string const tmp  = path + ".part." + std::to_string( long( ::getpid() ) );
@@ -1815,7 +1918,7 @@ inline void save(DT &dt, User_options const &userOptions)
             return;
         }
     }
-    if ( ::rename( tmp.c_str(), path.c_str() ) != 0 )
+    if ( lamina_rename( tmp.c_str(), path.c_str() ) != 0 )
     {
         ::remove( tmp.c_str() );
         warning << "--tessellation-cache: could not finalize '" << path << "'; continuing.\n"

@@ -108,11 +108,11 @@ agrep "D '--max-concurrent 2' with the split left to the tuner: reported mc=2" "
 
 # ---------- (E) the SUMMARY's memory model line, predicted vs measured ----------
 echo ">> E: predicted vs measured peak on real runs (128^3, the production fields)"
-FIELDS=(density_a velocity_a gradient_a divergence_a shear_a vorticity_a tweb_a vweb_a)
+FIELDS=(density_a velocity_a gradient_a divergence_a shear_a vorticity_a)
 run_e() {  # $1 = tag, rest = extra args
     local tag="$1"; shift
     env LAMINA_RAM_GB=64 LAMINA_FREE_GB=1000 "${BIN}" "${SNAP}" "${TMP}/da_${tag}" --grid 128 "${COMMON[@]}" --field "${FIELDS[@]}" \
-        --lambda-th 0.3 --partition 2 2 2 "$@" > "${TMP}/da_${tag}.txt" 2>&1 || true
+        --partition 2 2 2 "$@" > "${TMP}/da_${tag}.txt" 2>&1 || true
     "${PY}" - "${TMP}/da_${tag}.txt" <<'PYEOF'
 import re, sys
 m = re.search(r"memory model\s*: ([0-9.]+) GB predicted \(auto-tune\) vs ([0-9.]+) GB measured", open(sys.argv[1], errors="replace").read())
@@ -478,7 +478,7 @@ fexp="$(awk -v n="${N}" -v p="${npb}" -v r="${nrb}" 'BEGIN{heap = 0; split("1 3 
 check_ok "N3 --scratch-dir: after the loop the derived divergence on the heap beside the heap grids: fixed ${nf:-?} GB (${fexp})" \
       "$(awk -v a="${nf:-0}" -v e="${fexp}" 'BEGIN{d = a - e; exit !(d > -0.011 && d < 0.011)}' && echo 1 || echo 0)"
 NA=("${SNAP}" "${TMP}/da_n" --grid 128 "${COMMON[@]}" --field density_a velocity_a gradient_a divergence_a shear_a
-    vorticity_a tweb_a vweb_a --lambda-th 0.3 --partition 2 2 2 --max-concurrent 1 --auto-tune-report)
+    vorticity_a --partition 2 2 2 --max-concurrent 1 --auto-tune-report)
 env LAMINA_RAM_GB=64 LAMINA_SCRATCH_MIN_GB=1000 "${BIN}" "${NA[@]}" --scratch-dir "${NSC}" > "${TMP}/da_n4s.txt" 2>&1 || true
 env LAMINA_RAM_GB=64 "${BIN}" "${NA[@]}" > "${TMP}/da_n4.txt" 2>&1 || true
 r4s="$(grep -E "${REPORT_RE}" "${TMP}/da_n4s.txt" | head -1 || true)"

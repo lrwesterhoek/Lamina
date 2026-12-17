@@ -6,6 +6,8 @@
 #pragma once
 #include <QObject>
 
+class QProcess;
+
 #include <array>
 #include <functional>
 #include <map>
@@ -51,6 +53,14 @@ struct SliceGeom {
 bool heavy_ok(QWidget* owner, const std::string& title, const std::string& what, std::optional<double> need_gb,
               const std::function<bool(const std::string&, const std::string&)>& confirm,
               const std::function<void(const std::string&)>& status);
+// lamina-app --explore-steps sets this: it answers every heavy_ok question (title, text) in place of the hooks and the
+// dialog, so a test run beside a real DTFE run never waits on a dialog nobody sees. Unset in the app
+extern std::function<bool(const std::string&, const std::string&)> heavy_ok_test_answer;
+
+// work ahead (a search the user has not asked for yet): only with no DTFE run going and need_gb fitting the free
+// memory with 4 GB to spare; nice_child starts a process on a lower priority (Unix)
+bool ahead_room(std::optional<double> need_gb);
+void nice_child(QProcess* p);
 
 class VoidsPanel : public QObject {
 public:
@@ -65,7 +75,11 @@ public:
     bool click(double x, double y);
     std::string hover_text(double x, double y) const;          // the void under image (x, y), short, or ''
     double sigma_now() const { return sigma_now_; }            // the committed smoothing (0: production)
-    bool searching() const;
+    bool searching() const;                                    // (not a search ahead)
+    // the shown output's catalogue found ahead while the voids are not ticked (true: started); ahead_done follows it
+    bool ahead();
+    std::function<void()> ahead_done;
+    bool running() const { return proc_ != nullptr; }          // a search, asked for or ahead
 
     std::function<void()> changed;                             // the overlay changed: redraw
     std::function<void(const std::string&)> status;
@@ -109,6 +123,7 @@ private:
     // nothing (the map's own search asked for this smoothing)
     void request_for(std::shared_ptr<const explore::OutputSet> o, bool queued);
     void next();                                               // the next catalogue a grid panel waits for
+    void start_search(std::shared_ptr<const explore::OutputSet> o, const std::string& key, bool queued, double cells);
     void done(int code);
     void stop();
     void sync();                                               // enabled / tips / the sigma box's grid
@@ -137,6 +152,7 @@ private:
     std::string proc_key_;
     std::shared_ptr<const explore::OutputSet> proc_out_;
     bool proc_queued_ = false;                                 // the search running is a grid panel's
+    bool ahead_ = false;                                       // the search running is one ahead (ahead())
     std::vector<std::shared_ptr<const explore::OutputSet>> queue_;      // grid panels' outputs waiting, in order
     double t0_ = 0, est_ = 0;
     // the last overlay: its outlines and marks (picks), the geometry it was made for

@@ -23,9 +23,9 @@ os.environ.pop("LAMINA_VOID_GATE", None)          # this process tests the defau
 _PY = REPO / "python"
 
 
-def check(name, fn):
-    """A crash is a failure, named, without its traceback."""
-    _check(name, fn, crash_traceback=False)
+def check(name, fn, windows=None):
+    """A crash is a failure, named, without its traceback (windows: as _harness.check's)."""
+    _check(name, fn, crash_traceback=False, windows=windows)
 
 
 # ------------------------------------------------------------------ fixtures
@@ -621,7 +621,8 @@ def main():
     check("R_v search cap 24 sigma (a sigma short of L/2 at production): a 20-sigma void is measured, "
           "not NaN", t_r_v_cap)
     check("analyze.py cache --move: dry run by default; refused while in use, on a clash or a failed "
-          "verify (nothing touched); moved byte for byte, the setting read by a new interpreter", t_cache_move)
+          "verify (nothing touched); moved byte for byte, the setting read by a new interpreter", t_cache_move,
+          windows="moving the caches out of iCloud Drive is a macOS case; its refusals fake macOS file flags")
     check("the setup offers the caches out of iCloud Drive only when the repository and the caches are "
           "in it, and its button runs the same move", t_setup_wizard_cache_offer)
     check("the half-box clause has a sigma's margin; the reach is recorded, a legacy record served "

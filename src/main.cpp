@@ -23,7 +23,7 @@
 #include <vector>
 #include <iomanip>
 #include <chrono>
-#include <sys/resource.h>
+#include "posix_compat.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -40,7 +40,11 @@
 #include "ps_globals_record.h"
 #include "run_progress.h"
 #include "output_staging.h"
+#include "output_plan.h"
 #include "env_knobs.h"
+#ifdef HDF5
+#include <H5Cpp.h>
+#endif
 
 using namespace std;
 
@@ -90,8 +94,12 @@ static void dtfeAllocatorReexec(char *argv[])
 #endif
 
 
-// Reads options/input, runs the interpolation (with optional interlacing), writes output, prints a run summary.
+// Reads options/input, runs the interpolation (with optional interlacing), writes output, prints a run summary. An
+// HDF5 read that fails in this thread (a file cut short or damaged) ends the run with an error, not an abort.
 int main( int argc, char *argv[] )
+#ifdef HDF5
+try
+#endif
 {
 #ifdef __APPLE__
     dtfeAllocatorReexec( argv );   // first: before anything is printed or opened
@@ -99,8 +107,14 @@ int main( int argc, char *argv[] )
 
     // stderr line-buffered: each diagnostic line leaves in ONE write (unbuffered, glibc stages an fprintf in 128-byte pieces,
     // so a long line from one partition thread could be cut by another thread's output in a log holding both streams).
+#ifdef _WIN32
+    // (Windows' C runtime takes _IOLBF as full buffering: every diagnostic would wait for the exit. Unbuffered, its
+    // fprintf still writes a call's text in one piece: a temporary buffer per call)
+    std::setvbuf( stderr, nullptr, _IONBF, 0 );
+#else
     static char stderrBuffer[1 << 16];
     std::setvbuf( stderr, stderrBuffer, _IOLBF, sizeof stderrBuffer );
+#endif
 
     // '--version': the build stamp only (checked before option parsing, which needs an input file)
     for (int i = 1; i < argc; ++i)
@@ -117,6 +131,13 @@ int main( int argc, char *argv[] )
 
     User_options userOptions;		// program options plus program-wide constants
     userOptions.readOptions( argc, argv );
+
+    // '--list-outputs': the files this run would write (output_plan.h), before anything is read or written
+    if ( userOptions.listOutputs )
+    {
+        printOutputPlan( userOptions );
+        return 0;
+    }
 
     // one parseable provenance line per run: the binary, its git revision and its link time, so the run log
     // names the exact code that made the outputs
@@ -376,3 +397,12 @@ int main( int argc, char *argv[] )
     }
     return exitStatus;
 }
+#ifdef HDF5
+catch ( H5::Exception const &e )
+{
+    throwError( "HDF5 failed while reading an input file (" + e.getFuncName() + ": " + e.getDetailMsg() + "): the file "
+                "may be cut short or damaged (an interrupted download? fetch it again). HDF5's own messages above name "
+                "the cause." );
+    return EXIT_FAILURE;
+}
+#endif

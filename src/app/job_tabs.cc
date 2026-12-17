@@ -2,11 +2,12 @@
 // tests/reference/gui/app.py and app_tabs.py do them.
 #include "job_tabs.h"
 
-#include <sys/statvfs.h>
+#include "../posix_compat.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <filesystem>
 #include <set>
 
 #include <QApplication>
@@ -31,6 +32,7 @@
 #include <QScrollArea>
 #include <QSettings>
 #include <QSpinBox>
+#include <QHeaderView>
 #include <QStackedWidget>
 #include <QStyle>
 #include <QTabBar>
@@ -89,6 +91,7 @@ JobTabs::JobTabs(RunPanel* panel, QSettings* settings, QWidget* parent)
     const int align = style()->styleHint(QStyle::SH_TabBar_Alignment, nullptr, tab_bar_);
     lv->addWidget(tab_bar_, 0, Qt::Alignment(align) | Qt::AlignTop);
     data_box_ = build_data_panel();
+    data_box_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);   // (its rows' height, never more)
     lv->addWidget(data_box_);
     tabs_ = new QTabWidget;
     tabs_->addTab(app::scroll(build_data_tab()), "Data");
@@ -101,23 +104,40 @@ JobTabs::JobTabs(RunPanel* panel, QSettings* settings, QWidget* parent)
     ev->addWidget(note("Explore is not available in this window."));
     ev->addStretch(1);
     tabs_->addTab(app::scroll(explore), "Explore");
-    tabs_->setTabToolTip(OWN, "Run DTFE / PS-DTFE on a snapshot file of your own (not IllustrisTNG)");
+    tabs_->setTabToolTip(GRIDS, "Run DTFE / PS-DTFE: on an IllustrisTNG simulation's snapshots, or on a snapshot file of "
+                                "your own (the switch at the top)");
+    tabs_->setTabToolTip(OWN, tabs_->tabToolTip(GRIDS));
     tabs_->setTabToolTip(EXPLORE, "Look at any run's grids, and click to list the streams at a point");
     tabs_->tabBar()->hide();
     tabs_->setDocumentMode(true);
     for (int i = 0; i < tabs_->count(); i++) {
+        if (i == OWN) continue;                 // (the Grids tab's other page)
         tab_bar_->addTab(tabs_->tabText(i));
-        tab_bar_->setTabToolTip(i, tabs_->tabToolTip(i));
+        tab_bar_->setTabToolTip(tab_bar_->count() - 1, tabs_->tabToolTip(i));
     }
-    connect(tab_bar_, &QTabBar::currentChanged, tabs_, &QTabWidget::setCurrentIndex);
-    connect(tabs_, &QTabWidget::currentChanged, tab_bar_, &QTabBar::setCurrentIndex);
+    connect(tab_bar_, &QTabBar::currentChanged, this, [this](int b) { tabs_->setCurrentIndex(page_of_bar(b)); });
+    connect(tabs_, &QTabWidget::currentChanged, this, [this](int page) {
+        if (page == GRIDS || page == OWN) {
+            own_page_ = page == OWN;
+            source_->set_value(own_page_ ? "file" : "tng");      // (its on_changed asks for this page: no change)
+        }
+        const QSignalBlocker block(tab_bar_);
+        tab_bar_->setCurrentIndex(bar_of_page(page));
+    });
+    source_->on_changed.push_back([this] { tabs_->setCurrentIndex(source_->value() == "file" ? OWN : GRIDS); });
     lv->addWidget(tabs_, 1);
-    setMinimumWidth(690);
+    // (the reference app held this column at 690 px for its three columns of field ticks; here every page's own
+    // minimum keeps them whole, and the narrower pages leave the window that much narrower)
 }
 
 
 int JobTabs::current_tab() const { return tabs_->currentIndex(); }
 void JobTabs::set_current_tab(int tab) { tabs_->setCurrentIndex(tab); }
+int JobTabs::bar_of_page(int page) { return page <= GRIDS ? page : page - 1; }
+int JobTabs::page_of_bar(int bar) const {
+    if (bar == bar_of_page(GRIDS)) return own_page_ ? OWN : GRIDS;
+    return bar < GRIDS ? bar : bar + 1;
+}
 
 void JobTabs::set_explore(QWidget* controls) {
     const QString tip = tabs_->tabToolTip(EXPLORE);
@@ -183,6 +203,7 @@ void JobTabs::fill_sims() {
         it->setCheckState(wanted.count(s) ? Qt::Checked : Qt::Unchecked);
         p_sims_->addItem(it);
     }
+    fit_rows(p_sims_, 2, 6);
     d_sim_->clear();
     std::set<std::string> all(sims.begin(), sims.end());
     for (const auto& s : jobs::tng_simulations()) all.insert(s);
@@ -267,6 +288,7 @@ void JobTabs::fill_snaps() {
         if (s.done) it->setForeground(tabs_->currentIndex() == GRIDS ? QColor("gray") : kOkColor);
         snap_list_->addItem(it);
     }
+    fit_rows(snap_list_, 3, 8);         // (one snapshot no longer leaves an empty box over the settings)
     loading_ = was;
 }
 
@@ -356,6 +378,10 @@ void JobTabs::fill_data_table() {
                              "   ·   Initial conditions: " +
                              (w.ics_converted ? "converted" : w.ics_raw ? "downloaded, not converted" : "—")));
     }
+    // every row at once (at least 4): the page scrolls, not a table inside it
+    const int rows = std::max(4, d_table_->rowCount());
+    d_table_->setFixedHeight(rows * d_table_->verticalHeader()->defaultSectionSize() +
+                             d_table_->horizontalHeader()->sizeHint().height() + 2 * d_table_->frameWidth() + 2);
     loading_ = was;
 }
 
@@ -413,8 +439,12 @@ void JobTabs::tab_changed(int i) {
 void JobTabs::tab_view(int tab) {
     const bool shared_rows = tab == GRIDS || tab == PLOTS;
     for (QWidget* field : std::vector<QWidget*>{sim_combo_, snap_list_}) data_form_->setRowVisible(field, shared_rows);
-    // the buttons' row: the last one of the form
-    data_form_->setRowVisible(data_form_->rowCount() - 1, shared_rows);
+    data_form_->setRowVisible(snap_buttons_, shared_rows);
+    // the Grids tab's input switch; a file of one's own in place of the data root
+    data_form_->setRowVisible(source_, tab == GRIDS || tab == OWN);
+    data_form_->setRowVisible(root_row_, tab != OWN);
+    data_form_->setRowVisible(file_row_, tab == OWN);
+    data_form_->setRowVisible(own_tng_, tab == OWN && own_tng_snap_.has_value());
     if (on_tab_view) on_tab_view(tab);
 }
 
@@ -434,6 +464,47 @@ void JobTabs::own_file_changed() {
     if (guess) o_type_->setCurrentIndex(std::max(o_type_->findData(qlonglong(*guess)), 0));
     const auto dim = guess ? jobs::snapshot_dim(jobs::detail::expanded(f), *guess) : std::nullopt;
     if (dim) o_dim_->setCurrentIndex(std::max(o_dim_->findData(*dim), 0));
+    changed();
+}
+
+// A file of one's own inside the data root's layout (<simulation>/snapdir_NNN/...) of a simulation listed there: the
+// note says which, and its button runs it as that simulation's snapshot (stacks, planes and the Pipeline then apply).
+// Looked at again only when the file or the data root changed.
+void JobTabs::detect_tng_file() {
+    const std::string f = ss(o_file_->text().trimmed()), root = ss(root_edit_->text().trimmed());
+    const std::string key = f + '\x1f' + root;
+    if (key == own_tng_key_) return;
+    own_tng_key_ = key;
+    own_tng_snap_.reset();
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    if (!f.empty() && !root.empty()) {
+        const fs::path file = fs::weakly_canonical(fs::path(jobs::detail::expanded(f)), ec);
+        const std::string dir = file.parent_path().filename().generic_string();
+        int64_t n = -1;
+        if (!ec && dir.rfind("snapdir_", 0) == 0 && dir.size() > 8 &&
+            std::all_of(dir.begin() + 8, dir.end(), [](char c) { return c >= '0' && c <= '9'; }))
+            n = std::stoll(dir.substr(8));
+        for (const auto& sim : n < 0 ? std::vector<std::string>{} : jobs::simulations(root)) {
+            std::error_code e2;
+            if (fs::weakly_canonical(fs::path(jobs::sim_dir(sim, root)), e2) == file.parent_path().parent_path() && !e2) {
+                own_tng_snap_ = std::pair{sim, n};
+                break;
+            }
+        }
+    }
+    if (own_tng_snap_)
+        own_tng_note_->setText(qs("This is snapshot " + n3(own_tng_snap_->second) + " of " + own_tng_snap_->first +
+                                  " in the data root."));
+    data_form_->setRowVisible(own_tng_, tabs_->currentIndex() == OWN && own_tng_snap_.has_value());
+}
+
+void JobTabs::run_as_tng() {
+    if (!own_tng_snap_) return;
+    const auto [sim, n] = *own_tng_snap_;
+    sim_combo_->setCurrentText(qs(sim));         // (sim_changed: the other simulation's ticks dropped)
+    spec.snapshots = {n};
+    set_current_tab(GRIDS);                      // (tab_changed: the list filled with that tick, a refresh)
     changed();
 }
 
@@ -841,6 +912,7 @@ std::vector<std::pair<std::string, std::string>> JobTabs::memory_lines(int tab) 
 void JobTabs::refresh() {
     const int tab = tabs_->currentIndex();
     update_summaries();
+    detect_tng_file();
     // ---- Grids tab
     const bool ps = spec.estimator() == "ps";
     RunTabWidgets& g = shared_["grids"];
@@ -850,23 +922,21 @@ void JobTabs::refresh() {
         cb->setEnabled(ps || jobs::detail::contains(jobs::kDtfeAllowedFields, name));
     fields_note_->setText(ps ? "" : "Standard DTFE: the velocity dispersion is a phase-space field.");
     fields_note_->setVisible(!ps);
-    g.fields.sync_lambda();
     g.cusps->setEnabled(spec.caustics);
     vg_check_->setEnabled(!spec.slice_plane.empty());
     sync_output();
-    // ---- Custom snapshot tab
+    // ---- the Grids tab on a file of one's own (page OWN)
     const bool cps = custom.estimator() == "ps";
     const bool flat = custom.dim() == 2;
     RunTabWidgets& o = shared_["custom"];
     o.ps_group->setVisible(cps);
-    o_lag_box_->setEnabled(cps);
+    o_snap_form_->setRowVisible(o_lag_box_, cps);
     o_window_->setEnabled(cps);
     for (QCheckBox* w : {o_pstream_, o_pids_}) w->setEnabled(cps && !custom.sample_points.empty());
     o.cusps->setEnabled(custom.caustics);
     o_pvg_->setEnabled(!custom.sample_points.empty());
     for (auto& [name, cb] : o.fields.checks)
         cb->setEnabled(cps || jobs::detail::contains(jobs::kDtfeAllowedFields, name));
-    o.fields.sync_lambda();
     o.grid_cells->setText(QString::fromUtf8(flat ? "² cells" : "³ cells"));
     if (auto* v = qobject_cast<const QIntValidator*>(o.grid->validator()))
         const_cast<QIntValidator*>(v)->setTop(flat ? 65536 : 4096);

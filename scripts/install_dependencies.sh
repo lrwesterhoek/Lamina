@@ -108,7 +108,7 @@ install_macos() {
 
     print_info "Installing DTFE dependencies..."
 
-    # fftw: T-web tidal-tensor FFT; llvm + libomp: the Makefile prefers Homebrew clang++
+    # fftw: the interlacing and the analysis' transforms; llvm + libomp: the Makefile prefers Homebrew clang++
     # (Apple's clang has no bundled OpenMP runtime, so a plain CLT setup fails on -fopenmp); qt: the app (lamina-app)
     PACKAGES=(gsl boost cgal tbb mpfr hdf5 gmp fftw libdeflate llvm libomp qt)
     

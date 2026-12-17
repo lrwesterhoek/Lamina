@@ -5,9 +5,8 @@
 #include <cerrno>
 #include <cstdlib>
 #include <cstring>
-#include <fcntl.h>
+#include "../posix_compat.h"
 #include <filesystem>
-#include <unistd.h>
 
 #include "h5util.h"
 #include "util.h"
@@ -178,7 +177,7 @@ QueryServer::QueryServer(const QueryServerOptions& o) {
         read_or_fail(a, 8, "closed its output unexpectedly");
         n_partitions = a[0];
         resident = a[1];
-        const std::string name = fs::path(o.binary).filename().string();
+        const std::string name = fs::path(o.binary).filename().generic_string();
         if (o.dim == 3 && o.phase_space) {        // the stack tool's words
             if (d != 3) throw std::runtime_error(name + " is a 2D build: a stack needs a 3D one");
             if (!(flags & F_PS)) throw std::runtime_error(name + " is not a PS-DTFE binary");

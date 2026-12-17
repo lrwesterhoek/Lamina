@@ -169,8 +169,9 @@ def t_script_numbers():
     out = C.process_snapshot("050", Z, "SIM", "ps", None, str(TMP))
     assert out is not None, "plot_contour_filter found no catalogue"
     cat = lamina.voids_of(products(), say=quiet)
-    assert np.array_equal(out["minima_indices"], cat["coords"])
-    assert np.array_equal(out["axis_ratios"], cat["axis_ratios"], equal_nan=True)
+    assert out["@n_voids"] == len(cat["coords"]), (out["@n_voids"], len(cat["coords"]))
+    assert np.array_equal(out["ba"], cat["axis_ratios"][:, 0], equal_nan=True)
+    assert np.array_equal(out["ca"], cat["axis_ratios"][:, 1], equal_nan=True)
     frame()
     assert C.process_snapshot("033", Z, "SIM", "ps", None, str(TMP)) is None, "a snapshot without grids was not skipped"
 
@@ -286,17 +287,16 @@ def t_fields_scripts():
         out = T.analyze_snapshot("050", Z, TMP / "fig_tidal", "SIM", "ps", None, str(TMP))
     assert out is not None and out["n"] >= 10, out
     cat = lamina.voids_of(products(), say=quiet)
-    major, minor = T.void_axes(cat)
+    # the old script's void axes: the eigenvector of the smallest |lambda| (major) and of the largest (minor)
+    evals, evecs = np.asarray(cat["eigenvalues"], dtype=float), np.asarray(cat["eigenvectors"], dtype=float)
+    rows = np.arange(len(evals))
+    major = evecs[rows, :, np.argmin(np.abs(evals), axis=1)]
+    major /= np.linalg.norm(major, axis=1, keepdims=True)
     _, tvec = pipeline.eigh_at_coords(pipeline.hessian_from_field(products().phi), cat["coords"])
     want = float(np.mean(np.clip(np.abs(np.einsum("nk,nk->n", major, tvec[:, :, 0])), 0, 1)))
     # the axes agree to 1 - |cos| ~ 1e-8, but each void's |cos| with its own major axis moves with the transforms'
     # rounding (FFTW against numpy's; up to 5e-5 a void on macOS arm64): the mean to 1e-4
     assert abs(out["major_t3"]["mean"] - want) < 1e-4, (out["major_t3"]["mean"], want)
-    try:
-        T.tidal_frame_at(cat["coords"][:-1], fl)
-        raise AssertionError("a frame at other voids was taken")
-    except RuntimeError:
-        pass
 
 
 for name, fn in (("voids_of reads lamina's catalogue as the Python catalogue's dict", t_read_and_columns),

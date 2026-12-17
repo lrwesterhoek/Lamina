@@ -4,7 +4,7 @@
 namespace {
 
 // ---- The model's constants: one name and one source each ----
-// a finished PS-DTFE tessellation, per vertex: the 112 B vertex + 6.77 cells x 72 B (CGAL's cell) + slack (sizeof probe and runs)
+// a finished PS-DTFE tessellation, per vertex: the 120 B vertex (112 B before its Eulerian position went to double, 17 Dec) + 6.77 cells x 72 B (CGAL's cell) + slack (sizeof probe and runs)
 constexpr double kPSVertexBytes = 666.;
 // Delaunay tetrahedra per vertex of a 3D tessellation (the Poisson mean, which the measured runs follow)
 constexpr double kTetsPerVertex = 6.77;
@@ -167,6 +167,7 @@ struct AutoTunePS
     bool faceCompact = false;      // PS-DTFE: the face sums held once per face (a periodic box, no '--grid-window')
     bool noMassFlux = false;       // '--ps-no-mass-flux': no momentum face sums, no mass flux grid
     bool noStreamAverage = false;  // '--ps-no-stream-average': no per-tetrahedron gradient deposit, no stream-average grids
+    unsigned streamTwins = 15u;    // '--ps-stream-twins': the twins it lets through (bit 0 gradient, 1 shear, 2 vorticity)
 };
 
 // '--face-gradient' in PS-DTFE: the pass deposits the face sums (ps_interpolation.cc fx.faceS, faceN, faceP; 2 x NO_DIM x
@@ -176,8 +177,7 @@ struct AutoTunePS
 inline bool autoTuneFaceOn(Field &f, AutoTunePS const &ps)
 {
     return f.selected() and ps.phaseSpace and ps.faceGradient and ps.exactDeposit
-           and ( f.velocity_gradient or f.velocity_divergence or f.velocity_shear or f.velocity_vorticity
-                 or f.velocity_vweb );
+           and ( f.velocity_gradient or f.velocity_divergence or f.velocity_shear or f.velocity_vorticity );
 }
 
 // ... and whether such a pass deposits the cell mean velocity, selected or not: the '_a' pass does (DTFE.cpp
@@ -193,10 +193,37 @@ inline bool autoTuneFaceVelocity(Field &f, AutoTunePS const &ps)
 inline double autoTuneFaceSlots(AutoTunePS const &ps) { return ps.faceCompact ? double(NO_DIM) : 2.*NO_DIM; }
 inline double autoTuneFaceComps(AutoTunePS const &ps) { return noVelComp + 1. + ( ps.noMassFlux ? 0. : 1. ); }
 
+// 'densityGradient_a' (PS-DTFE, the exact deposit, '--face-gradient'): one more sum per face, the streams' density
+// (fx.faceR, Quantities::face_density), with the velocity's face sums or without them (pass_setup.cc psFaceUnits)
+inline bool autoTuneFaceDensity(Field &f, AutoTunePS const &ps)
+{
+    return ( f.density_gradient or f.selectedDensityWeightedDerivatives() ) and ps.phaseSpace and ps.faceGradient
+           and ps.exactDeposit;
+}
+// the density-weighted derivatives ('divergenceRho_a' ...): three more sums per face, the whole momentum vector
+// (fx.faceM, Quantities::face_momentum3)
+inline bool autoTuneFaceMomentum3(Field &f, AutoTunePS const &ps)
+{
+    return f.selectedDensityWeightedDerivatives() and ps.phaseSpace and ps.faceGradient and ps.exactDeposit;
+}
+
+// 'momentum_a', 'densityGradient_a' of a PS pass: made in its normalization (Quantities::psExactExtras), beside the
+// deposit phase's grids, and kept to the output, in Real bytes per cell (standard DTFE pre-sizes them as its other grids)
+inline double autoTuneExactExtrasBytes(Field &f, AutoTunePS const &ps)
+{
+    if ( not f.selected() or not ps.phaseSpace ) return 0.;
+    double const R = double(sizeof(Real));
+    return ( f.momentum ? double(noVelComp) * R : 0. ) + ( f.density_gradient ? double(NO_DIM) * R : 0. )
+           + ( f.velocity_rho ? double(noVelComp) * R : 0. ) + ( f.divergence_rho ? R : 0. )
+           + ( f.shear_rho ? double(noShearComp) * R : 0. ) + ( f.vorticity_rho ? double(noVortComp) * R : 0. );
+}
+
 // ... and the face sums' Real grids, in bytes per cell (their words: 8 B per component, x 8 / sizeof(Real))
 inline double autoTuneFaceBytes(Field &f, AutoTunePS const &ps)
 {
-    return autoTuneFaceOn( f, ps ) ? autoTuneFaceSlots( ps ) * autoTuneFaceComps( ps ) * double(sizeof(Real)) : 0.;
+    double const comps = ( autoTuneFaceOn( f, ps ) ? autoTuneFaceComps( ps ) : 0. ) + ( autoTuneFaceDensity( f, ps ) ? 1. : 0. )
+                         + ( autoTuneFaceMomentum3( f, ps ) ? double(noVelComp) : 0. );
+    return autoTuneFaceSlots( ps ) * comps * double(sizeof(Real));
 }
 
 // ... where the gradient's fields ask for the deposit's own gradient: not beside the face sums under
@@ -204,21 +231,23 @@ inline double autoTuneFaceBytes(Field &f, AutoTunePS const &ps)
 inline bool autoTuneGradDeposited(Field &f, AutoTunePS const &ps)
 {
     bool const gradient = f.velocity_gradient or f.velocity_divergence or f.velocity_shear
-                          or f.velocity_vorticity or f.velocity_vweb;
+                          or f.velocity_vorticity;
     return gradient and not ( ps.noStreamAverage and autoTuneFaceOn( f, ps ) );
 }
 
 // ... and the regular part's twins: the stream average's own gradient, shear and
 // vorticity a face pass keeps beside the mean flow's, each where the '_a' pass writes its mean-flow twin
-// (Quantities::psStreamsTwinsCell; DTFE_setup sets User_options::psStreamsTwins from these flags), in Real bytes per
-// cell. Made in the normalization, after the partition loop, beside the face sums; kept to the output. (The tuner runs
-// before DTFE_setup folds the derived fields into the gradient, so the flags here are the user's.)
+// (Quantities::psStreamsTwinsCell; DTFE_setup sets User_options::psStreamsTwins from these flags and
+// '--ps-stream-twins'), in Real bytes per cell. Made in the normalization, after the partition loop, beside the face
+// sums; kept to the output. (The tuner runs before DTFE_setup folds the derived fields into the gradient, so the flags
+// here are the user's.)
 inline double autoTuneStreamsTwinBytes(Field &f, AutoTunePS const &ps)
 {
     if ( not autoTuneFaceVelocity( f, ps ) or ps.noStreamAverage ) return 0.;   // (the '_a' pass, the writer's; either pass when not set)
     double const R = double(sizeof(Real));
-    return ( ( f.velocity_gradient ? double(noGradComp) : 0. ) + ( f.velocity_shear ? double(noShearComp) : 0. )
-             + ( f.velocity_vorticity ? double(noVortComp) : 0. ) ) * R;
+    return ( ( f.velocity_gradient and ( ps.streamTwins & 1u ) ? double(noGradComp) : 0. )
+             + ( f.velocity_shear and ( ps.streamTwins & 2u ) ? double(noShearComp) : 0. )
+             + ( f.velocity_vorticity and ( ps.streamTwins & 4u ) ? double(noVortComp) : 0. ) ) * R;
 }
 
 // ... and the two grids every face pass's normalization makes and keeps (Quantities::psFaceGradientBegin, one Real per cell
@@ -243,11 +272,11 @@ inline double autoTuneFxMomentBytes(Field &f, AutoTunePS const &ps)
     if ( not f.selected() or not ps.phaseSpace ) return 0.;
     double const R = double(sizeof(Real));
     bool const gradient = f.velocity_gradient or f.velocity_divergence or f.velocity_shear
-                          or f.velocity_vorticity or f.velocity_vweb;
-    bool const densityGrid = f.density or f.velocity_tweb;
+                          or f.velocity_vorticity;
+    bool const densityGrid = f.density;
     bool const needWeight = f.velocity or f.velocity_gradient or f.velocity_dispersion
                             or f.velocity_divergence or f.velocity_shear or f.velocity_vorticity
-                            or f.velocity_vweb or f.scalar or f.scalar_gradient;
+                            or f.scalar or f.scalar_gradient;
     double b = 0.;
     if ( f.velocity or autoTuneFaceVelocity( f, ps ) ) b += 3.*R;
     if ( gradient and autoTuneGradDeposited( f, ps ) ) b += 9.*R;
@@ -255,7 +284,7 @@ inline double autoTuneFxMomentBytes(Field &f, AutoTunePS const &ps)
     if ( f.scalar ) b += noScalarComp*R;
     if ( f.scalar_gradient ) b += noScalarGradComp*R;
     if ( needWeight ) b += R;                                                                // mass_weight
-    if ( f.velocity_dispersion ) b += 3.*R + (densityGrid ? 0. : R);                         // disp_velocity (+ disp_weight)
+    if ( f.velocity_dispersion or f.momentum or f.velocity_rho ) b += 3.*R + (densityGrid ? 0. : R);       // disp_velocity (+ disp_weight)
     if ( ps.exactDeposit ) b += R;                                                           // the exact multiplicity
     if ( ps.haloRelease and not ps.exactDeposit ) b += R;                                    // the released multiplicity
     // (not the face sums: words in every build, booked on their own -- autoTuneFaceBytes above)
@@ -272,18 +301,18 @@ inline std::vector<double> autoTuneFxGrids(Field &f, AutoTunePS const &ps)
     if ( not f.selected() or not ps.phaseSpace ) return g;
     double const R = double(sizeof(Real));
     bool const gradient = f.velocity_gradient or f.velocity_divergence or f.velocity_shear
-                          or f.velocity_vorticity or f.velocity_vweb;
-    bool const densityGrid = f.density or f.velocity_tweb;
+                          or f.velocity_vorticity;
+    bool const densityGrid = f.density;
     bool const needWeight = f.velocity or f.velocity_gradient or f.velocity_dispersion
                             or f.velocity_divergence or f.velocity_shear or f.velocity_vorticity
-                            or f.velocity_vweb or f.scalar or f.scalar_gradient;
+                            or f.scalar or f.scalar_gradient;
     if ( f.velocity or autoTuneFaceVelocity( f, ps ) )
         g.push_back( 3.*R );                                                                  // PS_FX_MOM
     if ( f.velocity_dispersion ) g.push_back( 6.*R );                                         // PS_FX_M2
     if ( gradient and autoTuneGradDeposited( f, ps ) ) g.push_back( 9.*R );                   // PS_FX_GRAD
     if ( needWeight ) g.push_back( R );                                                       // PS_FX_MOMW
     if ( ps.exactDeposit ) g.push_back( R );                                                  // PS_FX_SV
-    if ( f.velocity_dispersion )
+    if ( f.velocity_dispersion or f.momentum or f.velocity_rho )   // (the mass-weighted sums 'momentum_a' is made from too)
     {
         g.push_back( 3.*R );                                                                  // PS_FX_DV
         if ( not densityGrid ) g.push_back( R );                                              // PS_FX_DW
@@ -325,16 +354,16 @@ inline double autoTuneMergeGrownBytes(Field &f, AutoTunePS const &ps)
     double const R = double(sizeof(Real));
     bool const needWeight = f.velocity or f.velocity_gradient or f.velocity_dispersion
                             or f.velocity_divergence or f.velocity_shear or f.velocity_vorticity
-                            or f.velocity_vweb or f.scalar or f.scalar_gradient;
+                            or f.scalar or f.scalar_gradient;
     double b = 0.;
     if ( needWeight ) b += R;                                                   // mass_weight
-    if ( f.velocity_dispersion ) b += R + 3.*R;                                 // disp_weight + disp_velocity
-    b += autoTuneFaceBytes( f, ps );                                            // face_velocity, _coverage, _momentum
+    if ( f.velocity_dispersion or f.momentum or f.velocity_rho ) b += R + 3.*R;                   // disp_weight + disp_velocity
+    b += autoTuneFaceBytes( f, ps );                                            // face_velocity, _coverage, _momentum, _density
     return b;
 }
 
 // The grids only the POST phase allocates (autoTuneBytesPerCell's phase 1, below), in bytes per cell: the derived
-// fields and the T-web tidal stage, both made after the deposit loop by postProcessWebFields (web_fields.cc).
+// fields, made after the deposit loop by postProcessWebFields (web_fields.cc).
 inline double autoTuneDerivedBytes(Field &f)
 {
     if ( not f.selected() ) return 0.;
@@ -343,19 +372,11 @@ inline double autoTuneDerivedBytes(Field &f)
     if ( f.velocity_divergence ) b += R;
     if ( f.velocity_shear ) b += 5.*R;
     if ( f.velocity_vorticity ) b += 3.*R;
-    if ( f.velocity_tweb ) b += R + 3.*R;                      // web label + eigenvalues
-    if ( f.velocity_vweb ) b += R + 3.*R;
-    // T-web tidal stage (computeTidalWebClassification, web_fields.cc): all live at
-    // once -- work(N) 8 B + deltaK/tensK fftw_complex ~16.03 B + tens[0..5] 6*R. 48 B/cell
-    // on top of every resident grid.
-    if ( f.velocity_tweb ) b += 8. + 16.032 + 6.*R;
     return b;
 }
 
 // ... the same grids one entry per allocation, for the standard plan under --scratch-dir (auto_tune.cc: an allocation of
-// at least LAMINA_SCRATCH_MIN_GB is a file): the derived grids and the web labels and eigenvalues, and the tidal stage's
-// work array, its two half-spectra (each ~8.016 B: n/2+1 complex values per row) and its six tensor components, all
-// through operator new (web_fields.cc FftwAligned). Their sum is autoTuneDerivedBytes.
+// at least LAMINA_SCRATCH_MIN_GB is a file): the derived grids, through operator new. Their sum is autoTuneDerivedBytes.
 inline std::vector<double> autoTuneStdDerivedPerCell(Field &f)
 {
     std::vector<double> g;
@@ -364,15 +385,6 @@ inline std::vector<double> autoTuneStdDerivedPerCell(Field &f)
     if ( f.velocity_divergence ) g.push_back( R );
     if ( f.velocity_shear ) g.push_back( 5.*R );
     if ( f.velocity_vorticity ) g.push_back( 3.*R );
-    if ( f.velocity_tweb ) { g.push_back( R ); g.push_back( 3.*R ); }
-    if ( f.velocity_vweb ) { g.push_back( R ); g.push_back( 3.*R ); }
-    if ( f.velocity_tweb )
-    {
-        g.push_back( 8. );
-        g.push_back( 16.032 / 2. );
-        g.push_back( 16.032 / 2. );
-        for (int c = 0; c < 6; ++c) g.push_back( R );
-    }
     return g;
 }
 
@@ -387,11 +399,8 @@ inline double autoTuneBytesPerCell(Field &f, AutoTunePS const &ps, int const pha
     double const R = double(sizeof(Real));
     double b = 0.;
     bool const gradient = f.velocity_gradient or f.velocity_divergence or f.velocity_shear
-                          or f.velocity_vorticity or f.velocity_vweb;
-    // 'density||tweb' mirrors the tweb->density folding in DTFE_setup (DTFE.cpp), which happens AFTER
-    // autoTunePartitioning is called there -- so use this predicate anywhere the deposit sees
-    // field.density, not the raw f.density.
-    bool const densityGrid = f.density or f.velocity_tweb;
+                          or f.velocity_vorticity;
+    bool const densityGrid = f.density;
     if ( densityGrid ) b += R;
     // velocityStd_a: sized before the loop (reserveMemory) and filled by the deposit (averaged_interpolation_2.cc;
     // deselectVelocityDerivatives keeps it), so both phases hold it
@@ -404,6 +413,10 @@ inline double autoTuneBytesPerCell(Field &f, AutoTunePS const &ps, int const pha
     if ( f.velocity_dispersion ) b += 6.*R;
     if ( f.scalar ) b += noScalarComp*R;
     if ( f.scalar_gradient ) b += noScalarGradComp*R;
+    // 'momentum_a', 'densityGradient_a': standard DTFE pre-sizes them (both phases); PS-DTFE makes them in the
+    // normalization (the post phase, below)
+    if ( not ps.phaseSpace )
+        b += ( f.momentum ? double(noVelComp)*R : 0. ) + ( f.density_gradient ? double(NO_DIM)*R : 0. );
     // --face-gradient, the deposit phase: PS-DTFE's merged face sums (Quantities::face_velocity,
     // face_coverage and face_momentum, 2 x NO_DIM x (3 + 1 + 1) Real per cell, freed in the normalization:
     // autoTuneFaceBytes) and the cell mean velocity the mean-flow gradient needs, written or not. (Standard DTFE's face
@@ -412,22 +425,25 @@ inline double autoTuneBytesPerCell(Field &f, AutoTunePS const &ps, int const pha
     if ( phase == 0 and autoTuneFaceOn( f, ps ) )
         b += autoTuneFaceBytes( f, ps ) + ( ( f.velocity or not autoTuneFaceVelocity( f, ps ) ) ? 0. : 3.*R )
              + ( ps.noMassFlux ? 0. : R );                                  // (+ the mass flux's output grid)
+    else if ( phase == 0 and autoTuneFaceDensity( f, ps ) )   // the density's face sums alone ('densityGradient_a')
+        b += autoTuneFaceBytes( f, ps );
 
     if ( phase == 1 )   // the derived fields, the regular part's twins and a face pass's two output grids: allocated
                         // only after the deposit loop
-        b += autoTuneDerivedBytes( f ) + autoTuneStreamsTwinBytes( f, ps ) + autoTuneFaceOutputBytes( f, ps, true );
+        b += autoTuneDerivedBytes( f ) + autoTuneStreamsTwinBytes( f, ps ) + autoTuneFaceOutputBytes( f, ps, true )
+             + autoTuneExactExtrasBytes( f, ps );
     else if ( ps.phaseSpace )
     {
         // ---- deposit-phase PS weight grids (freed in psNormalizeMoments, before the derived fields) ----
         bool const needWeight = f.velocity or f.velocity_gradient or f.velocity_dispersion
                                 or f.velocity_divergence or f.velocity_shear or f.velocity_vorticity
-                                or f.velocity_vweb or f.scalar or f.scalar_gradient;
+                                or f.scalar or f.scalar_gradient;
         // The weight carries Eulerian-volume shares (the volume-weighted velocity moments), which are not the
         // density's mass sums, so it has its own grid even when density is selected.
         if ( needWeight ) b += R;                                                   // mass_weight
         // dispersion stays MASS-weighted beside the volume-weighted velocity, so it carries its OWN
-        // mean+normalizer (ps_interpolation.cc: dispNeedsOwnWeight)
-        if ( f.velocity_dispersion ) b += R + 3.*R;                                 // disp_weight + disp_velocity
+        // mean+normalizer (ps_interpolation.cc: dispNeedsOwnWeight; 'momentum_a' is made from the same sums)
+        if ( f.velocity_dispersion or f.momentum or f.velocity_rho ) b += R + 3.*R;                   // disp_weight + disp_velocity
     }
 
     if ( ps.phaseSpace )
@@ -450,14 +466,16 @@ inline std::vector<double> autoTuneStdGridsPerCell(Field &f)
     if ( not f.selected() ) return g;
     double const R = double(sizeof(Real));
     bool const gradient = f.velocity_gradient or f.velocity_divergence or f.velocity_shear
-                          or f.velocity_vorticity or f.velocity_vweb;
-    if ( f.density or f.velocity_tweb ) g.push_back( R );
+                          or f.velocity_vorticity;
+    if ( f.density ) g.push_back( R );
     if ( f.velocity_std ) g.push_back( R );
     if ( f.velocity or f.velocity_dispersion ) g.push_back( 3.*R );
     if ( gradient ) g.push_back( 9.*R );
     if ( f.velocity_dispersion ) g.push_back( 6.*R );
     if ( f.scalar ) g.push_back( double(noScalarComp)*R );
     if ( f.scalar_gradient ) g.push_back( double(noScalarGradComp)*R );
+    if ( f.momentum ) g.push_back( double(noVelComp)*R );
+    if ( f.density_gradient ) g.push_back( double(NO_DIM)*R );
     return g;
 }
 
@@ -471,14 +489,15 @@ inline double autoTuneLargestGridBytesPerCell(Field &f, AutoTunePS const &ps)
     if ( not f.selected() ) return 0.;
     double const R = double(sizeof(Real));
     bool const gradient = f.velocity_gradient or f.velocity_divergence or f.velocity_shear
-                          or f.velocity_vorticity or f.velocity_vweb;
+                          or f.velocity_vorticity;
     double comps = 0.;
-    if ( f.density or f.velocity_tweb or f.velocity_std ) comps = 1.;
+    if ( f.density or f.velocity_std ) comps = 1.;
     if ( f.velocity or (f.velocity_dispersion and not ps.phaseSpace) ) comps = std::max( comps, 3. );
     if ( gradient ) comps = std::max( comps, 9. );
     if ( f.velocity_dispersion ) comps = std::max( comps, 6. );
     if ( f.scalar ) comps = std::max( comps, double(noScalarComp) );
     if ( f.scalar_gradient ) comps = std::max( comps, double(noScalarGradComp) );
+    if ( not ps.phaseSpace and ( f.momentum or f.density_gradient ) ) comps = std::max( comps, 3. );
     if ( ps.phaseSpace ) comps = std::max( comps, 1. );          // the counts, flags and masks (autoTunePSCountBytes)
     return comps * R;
 }
@@ -505,11 +524,12 @@ inline double autoTunePadWidths(User_options const &u, double const padFracAxis,
 /* The partition splits of THIS snapshot already in the tessellation cache folder: n -> the number of cached n^3 partition
    files. Reads only each file's uncompressed header and the chunked body's marker, and compares the format line and the lines
    that name the snapshot and the build, exactly the text tessellation_cache.h writes (FORMAT_VERSION and CHUNK_MARKER there,
-   KEEP IN STEP; cache_key_lines.h), plus periodicity and length unit. A file of another format misses in the run, so it does
+   KEEP IN STEP; cache_key_lines.h), plus periodicity and length unit; twins of one partition (cacheMatchKey) count once. A file of another format misses in the run, so it does
    not steer the split either. Read-only. */
 inline std::map<int,int> cachedServeSplits(User_options const &u)
 {
     std::map<int,int> out;
+    std::map<int, std::set<std::string>> seen;     // a partition cached twice (twins of another padding) counts once
     if ( u.tessellationCacheDir.empty() ) return out;
     std::string const wantInput = cacheFileLine( "input", u.inputFilename ) + '\n';
 #ifdef PHASE_SPACE
@@ -544,8 +564,15 @@ inline std::map<int,int> cachedServeSplits(User_options const &u)
         if ( not f.read( &desc[0], len ) or not f.read( marker, 8 ) or std::string( marker, 8 ) != "DTFECHK1" )
             continue;
         // the descriptor's first line (tessellation_cache.h makeDescriptor)
+        // (PS-DTFE: 4 since 17 Dec, its format-3 files read as twins: cache_key_lines.h cacheMatchKey)
         static char const FORMAT[] = "format=3\n";
-        if ( desc.compare( 0, sizeof(FORMAT) - 1, FORMAT ) != 0 ) continue;
+        static char const FORMAT4[] = "format=4\n";
+        if ( desc.compare( 0, sizeof(FORMAT) - 1, FORMAT ) != 0 and desc.compare( 0, sizeof(FORMAT4) - 1, FORMAT4 ) != 0 )
+            continue;
+#ifdef PHASE_SPACE
+        // a single-precision build's format 3 is built again, not read (cacheMatchKey keeps only a double build's as a twin)
+        if ( cacheMatchKey( desc ).compare( 0, sizeof(FORMAT) - 1, FORMAT ) == 0 ) continue;
+#endif
         if ( desc.find( wantBuild ) == std::string::npos or desc.find( wantInput ) == std::string::npos
              or desc.find( wantOther ) == std::string::npos )
             continue;
@@ -560,7 +587,8 @@ inline std::map<int,int> cachedServeSplits(User_options const &u)
         size_t const p = desc.find( SPLIT );
         if ( p == std::string::npos ) continue;
         int a = 0, b = 0, c = 0;
-        if ( std::sscanf( desc.c_str() + p + sizeof(SPLIT) - 1, "%d,%d,%d", &a, &b, &c ) == 3 and a == b and ( NO_DIM == 2 or b == c ) and a > 1 )
+        if ( std::sscanf( desc.c_str() + p + sizeof(SPLIT) - 1, "%d,%d,%d", &a, &b, &c ) == 3 and a == b and ( NO_DIM == 2 or b == c ) and a > 1
+             and seen[a].insert( cacheMatchKey( desc ) ).second )
             ++out[a];
     }
     ::closedir( dir );
