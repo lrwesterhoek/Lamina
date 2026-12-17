@@ -6,12 +6,11 @@ the DTFE and PS-DTFE programs, the analysis tools and a Python for the figures a
 | Computer | File |
 |---|---|
 | Mac with Apple Silicon (M1 and later) | `Lamina-<version>-macOS-arm64.pkg` |
-| Mac with an Intel processor | `Lamina-<version>-macOS-x86_64.pkg` |
 | Linux PC (x86-64) | `Lamina-<version>-x86_64.AppImage` |
 | Windows 10 or 11 PC (64-bit) | `Lamina-<version>-windows-x86_64.zip` |
 
-Not sure which Mac you have? Apple menu > About This Mac: "Chip: Apple M…" is Apple Silicon, "Processor: … Intel" is
-Intel. The Mac installers need the macOS version named on the release (macOS 15 Sequoia or later).
+The Mac installer is for Apple Silicon (Apple menu > About This Mac says "Chip: Apple M…") and needs the macOS
+version named on the release (macOS 15 Sequoia or later). There is no installer for Macs with an Intel processor.
 
 ## Mac
 
@@ -53,8 +52,7 @@ Before each run the app's **Checks** and estimate say what it will write and whe
 before writing anything when the disk is too small. The grids are large: one 1024³ float32 grid is 4.3 GB per component, and a
 PS-DTFE run at 1024³ also writes its mean-field grids (divergence, shear, vorticity, gradient: about 77 GB per
 snapshot; the optional fields and stream-average twins, ticked in the Grids and Pipeline tabs, add their own size).
-Keep the data folder on a fast disk with room to spare. On a Mac with Apple Silicon, DTFE and PS-DTFE use the GPU
-(Metal); on an Intel Mac they run on the CPU.
+Keep the data folder on a fast disk with room to spare. On a Mac, DTFE and PS-DTFE use the GPU (Metal).
 
 ## Where Lamina keeps things
 

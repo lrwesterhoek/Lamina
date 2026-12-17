@@ -8,6 +8,8 @@
 # The interpreter is a python-build-standalone build (relocatable, no system libraries beyond libc), fetched by uv
 # (installed with pip when missing). Needs the network: github.com (the build) and pypi.org (uv, the packages).
 set -euo pipefail
+# say where it stopped: a step that fails quietly (or with its output cut by --quiet) still names its line
+trap 'rc=$?; echo "bundle_python.sh: stopped at line $LINENO (exit $rc)" >&2; exit $rc' ERR
 DEST="${1:?usage: bundle_python.sh DEST [VERSION]}"
 VER="${2:-3.12}"
 [ ! -e "$DEST" ] || { echo "error: $DEST exists" >&2; exit 1; }
@@ -16,8 +18,13 @@ trap 'rm -rf "$WORK"' EXIT
 UV="$(command -v uv || true)"
 if [ -z "$UV" ]; then
     python3 -m pip install --quiet --target "$WORK/uvpkg" uv
-    UV="$(ls "$WORK"/uvpkg/bin/uv "$WORK"/uvpkg/bin/uv.exe 2>/dev/null | head -1)"
+    # (not `ls uv uv.exe | head`: ls exits 2 for the one that is missing, which pipefail turns into a silent exit)
+    for c in "$WORK/uvpkg/bin/uv" "$WORK/uvpkg/bin/uv.exe"; do
+        if [ -x "$c" ]; then UV="$c"; break; fi
+    done
+    [ -n "$UV" ] || { echo "error: pip installed no uv in $WORK/uvpkg/bin" >&2; exit 1; }
 fi
+echo "uv: $UV ($("$UV" --version))"
 # UV_PYTHON_BIN_DIR: uv would otherwise also link python$VER into ~/.local/bin, pointing into $WORK (gone at exit)
 UV_PYTHON_INSTALL_DIR="$WORK/py" UV_PYTHON_BIN_DIR="$WORK/bin" "$UV" python install "$VER"
 # a real folder, not a minor-version link to one (cp -R would copy the link)

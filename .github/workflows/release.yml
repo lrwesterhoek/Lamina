@@ -1,5 +1,5 @@
 # Installers for a release: on a pushed version tag (v2.1.0, ...) GitHub builds the Linux AppImage and the macOS
-# installers (Apple Silicon and Intel), checks that each starts, and puts them on a DRAFT release of that tag with
+# installer (Apple Silicon), the Windows zip, checks that each starts, and puts them on a DRAFT release of that tag with
 # docs/install.md as its text: review it on GitHub and press Publish. Run by hand (Actions > release > Run workflow)
 # it builds the same files as the run's artifacts only, without a release. The scripts are in scripts/package/.
 
@@ -64,7 +64,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-15-intel]     # Apple Silicon (with the Metal GPU code), Intel
+        # Apple Silicon (with the Metal GPU code). No Intel Mac: Homebrew no longer builds bottles for Intel Macs, so on
+        # macos-15-intel `brew install` compiles LLVM, Qt, Boost, ... from source and runs past the 2-hour limit.
+        runner: [macos-15]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 120
     # The oldest macOS the installers support. Homebrew's libraries (Qt, Boost, CGAL, HDF5, ...) are built for the
