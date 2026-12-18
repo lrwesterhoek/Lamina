@@ -1,4 +1,5 @@
 #include "spectral.h"
+#include "ndfilter.h"
 
 #include <algorithm>
 #include <cmath>
@@ -343,6 +344,35 @@ Grid<float> potential_from_delta(const Grid<float>& delta, double box_mpc, doubl
 
 template class SpectrumT<float>;
 template class SpectrumT<double>;
+
+void gaussian_filter_fourier(Grid<float>& g, double sigma) {
+    if (g.dim != 3) throw std::invalid_argument("gaussian_filter_fourier takes a 3D grid");
+    if (!(sigma > 1e-15)) return;                         // (scipy smooths no axis whose sigma is below 1e-15)
+    const std::vector<double> w = gaussian_weights(sigma);
+    const int64_t r = int64_t(w.size()) / 2;
+    // the kernel's DFT on an axis of n cells at frequency index m: sum_t w_t cos(2 pi m t / n), t = -r .. r (the weights
+    // are symmetric, so it is real), each phase reduced exactly (m t mod n) before the cosine
+    auto transfer = [&](int64_t n, int64_t count) {
+        std::vector<double> h(static_cast<size_t>(count));
+#pragma omp parallel for schedule(static)
+        for (int64_t m = 0; m < count; m++) {
+            double s = w[size_t(r)];
+            for (int64_t t = 1; t <= r; t++) {
+                const int64_t q = (m * t) % n;
+                s += (w[size_t(r + t)] + w[size_t(r - t)]) * std::cos(2.0 * M_PI * double(q) / double(n));
+            }
+            h[size_t(m)] = s;
+        }
+        return h;
+    };
+    const std::vector<double> h0 = transfer(g.n0, g.n0), h1 = transfer(g.n1, g.n1), h2 = transfer(g.n2, g.n2 / 2 + 1);
+    SpectrumD spec(g);
+    const int64_t n0 = g.n0, n1 = g.n1, n2 = g.n2;
+    g.release();                                          // the spectrum holds it now
+    g = spec.filtered_at([&](int64_t i, int64_t j, int64_t l) { return (h0[size_t(i)] * h1[size_t(j)]) * h2[size_t(l)]; },
+                         true);
+    if (g.n0 != n0 || g.n1 != n1 || g.n2 != n2) throw std::logic_error("gaussian_filter_fourier: the grid's shape changed");
+}
 template Grid<float> potential<float>(SpectrumT<float>&, double, double, bool);
 template Grid<float> potential<double>(SpectrumT<double>&, double, double, bool);
 

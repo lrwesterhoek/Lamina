@@ -135,6 +135,8 @@ bool void_candidate(const RunRecord& rec);
 // a finished 3D run with a velocity grid: the Runs tab's 'Write mean-field grids' ('lamina meanfield' on it; standard
 // DTFE for the optional fields only)
 bool meanfield_candidate(const RunRecord& rec);
+// a finished 3D run with a density grid: the Runs tab's 'Make fast-read copies' (lamina coarse and lamina bricks)
+bool copies_candidate(const RunRecord& rec);
 // its output '<dir>/<prefix>'
 std::string output_root(const RunRecord& rec);
 

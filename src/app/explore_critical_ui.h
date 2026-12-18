@@ -66,6 +66,9 @@ public:
     bool ahead();
     std::function<void()> ahead_done;
     bool running() const { return proc_ != nullptr; }          // a search, asked for or ahead
+    void stop_ahead() {                                        // a heavy job starts: a search ahead stops
+        if (proc_ && ahead_) stop();
+    }
     std::function<void()> changed;
     std::function<void(const std::string&)> status;
     std::function<bool(const std::string&, const std::string&)> confirm_heavy;   // beside a DTFE run (title, text)

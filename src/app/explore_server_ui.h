@@ -49,6 +49,9 @@ public:
     // why 'o' has no tessellation to answer from ('' when Build tessellation would make one)
     std::string why_not(const explore::OutputSet& o);
     int n_partitions() const;                // the loaded tessellation's split (an exact zoom reuses its cache); 0: none
+    // the tessellation folder this panel uses for output o: the loaded one's, else the folder typed there or the
+    // roomier disk a load moved it to ('' = the default beside the data, which an exact zoom finds the same way)
+    std::string cache_dir_for(const explore::OutputSet& o) const;
     std::string state_text() const;
     std::string button_text() const;
     QWidget* widget(const std::string& name) const;   // tests: snapshot, ics, cache, button, state
@@ -105,7 +108,7 @@ private:
     std::shared_ptr<const explore::OutputSet> current_, server_output_;
     std::map<std::string, std::string> snapshots_, ics_by_;   // chosen by hand: output root -> snapshot; sim -> ICs
     bool cache_user_set_ = false, starting_ = false, running_ = false, build_ready_ = false, flat_ = false;
-    std::string info_, log_path_, note_, note_for_;
+    std::string info_, log_path_, note_, note_for_, server_cache_;
     std::chrono::steady_clock::time_point build_t0_;
     std::vector<std::pair<std::shared_ptr<const explore::OutputSet>, std::function<void()>>> after_load_;
     std::map<std::string, TessState> tess_memo_;

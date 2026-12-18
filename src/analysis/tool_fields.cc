@@ -375,8 +375,17 @@ std::string fields_table(const FieldsRequest& r) {
                 Spectrum sp(phi);
                 H = hessian_at(sp, vc);
             } else {
+                // the six second derivatives at the voids only (SpectrumT::hessian_at, as the catalogue's own Hessian in
+                // voids.cc): about one inverse transform's work and no work copy, where six whole transforms took six
+                // (~25 -> ~8 s at 1024^3, 8 GB less); the same values to rounding (sums in another order)
                 SpectrumD sp(phi);
-                H = hessian_at(sp, vc);
+                const std::vector<double> h6 = sp.hessian_at(vc);
+                static constexpr int kAb[6][2] = {{0, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}, {2, 2}};
+                H.assign(vc.size() * 9, 0.0);
+                for (size_t i = 0; i < vc.size(); i++)
+                    for (int c = 0; c < 6; c++)
+                        H[i * 9 + size_t(kAb[c][0] * 3 + kAb[c][1])] = H[i * 9 + size_t(kAb[c][1] * 3 + kAb[c][0])] =
+                            h6[i * 6 + size_t(c)];
             }
             std::vector<double> tev, tvec;
             eigen_all(H, vc.size(), tev, &tvec);

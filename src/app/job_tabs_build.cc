@@ -328,7 +328,7 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
         set_tip(keep,
                 "Ticked, after each snapshot the run builds the tessellation that Explore's zoom and point values\n"
                 "load, where Explore looks for it, so the app never waits for it (KEEP_TESSELLATION, both run scripts).",
-                "It is left out when it is there already, or when it would leave less than 15% of its disk free (the "
+                "It is left out when it is there already, or when it would leave less than 100 GB of its disk free (the "
                 "run then says so, and Explore builds it on its first zoom). A split tessellation takes about 0.6 kB "
                 "a particle, its compact copies half as much again.");
         connect(keep, &QCheckBox::toggled, this, [this](bool) { changed(); });
@@ -342,10 +342,19 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
                 "bricks (BRICK_GRIDS, both run scripts), from which Explore reads any z-plane at once.",
                 "A z-plane of a grid file is a pass over all of it (seconds on a disk); off the copy it is a few MB. "
                 "The copies take as much room as the grids (about 16 GB at 1024³ in float32) and are left out when "
-                "they would leave less than 15% of their disk free; ./lamina bricks writes them for older runs.");
+                "they would leave less than 100 GB of their disk free; ./lamina bricks writes them for older runs.");
         connect(bricks, &QCheckBox::toggled, this, [this](bool) { changed(); });
         f->addRow("", bricks);
         sh.brick_grids = bricks;
+        // the default mean-field grids (MEAN_FIELD_GRIDS: on, the drivers' default since 16 Dec; ~77 GB at 1024³)
+        auto* mf = new QCheckBox("Write the mean-field grids (divergence, shear, vorticity, gradient)");
+        mf->setChecked(true);
+        set_tip(mf,
+                "Ticked, after each PS-DTFE snapshot the run writes the mean-field divergence, shear, vorticity and\ngradient as grids of their own (MEAN_FIELD_GRIDS, both run scripts), which Explore and the analysis read.",
+                "Unticked, Explore computes them from the velocity on each map (the first one reads the whole velocity grid); they take 18 cubes, about 77 GB a snapshot at 1024³ in float32, counted in the run's disk check; the Runs tab's Write mean-field grids writes them later.");
+        connect(mf, &QCheckBox::toggled, this, [this](bool) { changed(); });
+        f->addRow("", mf);
+        sh.mean_field_grids = mf;
         // the optional mean-field fields written after each snapshot (MEAN_FIELD_EXTRA; Luuk's choice of 16 Dec: none
         // by default, a tick each), 3 to a row
         auto* box = new QWidget;

@@ -1,7 +1,8 @@
 // The Explore tab's Save (Luuk's choice 29, 15 Dec): the app writes what is on screen -- the map's values, colours and
 // range, its contour lines and labels, arrows, flow lines, void outlines and critical points, or the figure grid's
-// panels -- as data (figure.json and .npy arrays in a folder), and python/plot/plot_explore_figure.py draws the figure
-// with matplotlib, with the Save options of the launcher (tests/reference/gui/figsave.py: presets, title, axes, unit, colour
+// panels -- as data (figure.json and .npy arrays in a folder), and the app's own drawer (figure_draw.h) draws the figure
+// in matplotlib's layout, or python/plot/plot_explore_figure.py with matplotlib (LAMINA_NATIVE_FIGURES=0, and what the
+// drawer cannot draw), with the Save options of the launcher (tests/reference/gui/figsave.py: presets, title, axes, unit, colour
 // bar, overlays, margins, dpi, width, full resolution, PNG/PDF/SVG/TIFF). A PNG as on screen, the values (.npy, .csv)
 // and the voids' CSV are written here. This file: the options (figsave.options and friends), the file names a save
 // offers (explore_save.map_stem / grid_stem), the .npy writer, the overlays in the data frame, the values' files, the
@@ -14,8 +15,10 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <optional>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -179,13 +182,21 @@ class Drawer : public QObject {
 public:
     explicit Drawer(QObject* parent = nullptr);
     ~Drawer() override;
-    // done(ok, the files written or the error, a note)
+    // done(ok, the files written or the error, a note). The app draws the figure itself (unless LAMINA_NATIVE_FIGURES=0)
+    // on a worker thread (figure_draw.h); what that drawer cannot draw, or a drawing that fails, goes to the script.
+    // (figure: the folder's figure.json not written, its description handed over: the native drawer reads it, and
+    // writes it into the folder only for the script)
     void start(const std::string& folder, const std::string& out,
-               std::function<void(bool, const std::string&, const std::string&)> done);
+               std::function<void(bool, const std::string&, const std::string&)> done,
+               std::shared_ptr<const boost::json::object> figure = nullptr);
     bool busy() const;
 
 private:
+    void start_python(const std::string& out, const std::string& why_not_native);
+    void finish(bool ok, const std::string& text, const std::string& note);
     QProcess* proc_ = nullptr;
+    std::thread native_;              // the native drawer's worker (joined before the next one, and at the end)
+    bool native_busy_ = false;
     std::string folder_;
     std::function<void(bool, const std::string&, const std::string&)> done_;
 };

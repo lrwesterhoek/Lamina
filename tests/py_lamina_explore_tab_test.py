@@ -872,6 +872,86 @@ def t_full_load():
            f"velocity {comp} from its component cube"
 
 
+def t_job_memory():
+    """A job's start lets go of Explore's caches and caps them while it runs (app_run._begin: grids.drop_cubes +
+    cap_cubes): the cube cache at most 1 GB, back to full at the job's end; a download (data) lets go of nothing;
+    macOS's memory-pressure warning trims the cache to the run-time cap, critical empties it; the map stays right."""
+    d = steps({"tab": 5}, {"set": {"axis": 2, "index": 3}, "dump": True}, {"memory": "job:grids"},
+              {"set": {"index": 4}, "dump": True}, {"memory": "job_end"}, {"set": {"index": 5}, "dump": True},
+              {"memory": "job:data"}, {"memory": "job_end"}, {"memory": "warn"}, {"memory": "critical"},
+              {"set": {"index": 6}, "dump": True})
+    mem = [x for x in d if "cube_budget" in x]
+    maps = [x for x in d if "map" in x]
+    start, end, data, data_end, warn, crit = mem
+    full = end["cube_budget"]
+    # (the cache emptied: 'freed' counts only the app's own bytes, so a mapped grid's pages, the file's, add nothing)
+    assert start["freed"] >= 0 and start["cube_room"] == start["cube_budget"] == min(full, 10 ** 9), (start, end)
+    assert data["freed"] == 0 and data["cube_budget"] == full, data
+    assert warn["cube_budget"] == full and crit["cube_budget"] == full, (warn, crit)
+    a = G[(4, "ps_output", "a_den")]
+    for m, k in zip(maps, (3, 4, 5, 6)):
+        np.testing.assert_array_equal(plane_of(m["map"]), a[:, :, k].astype(float).ravel())
+    return f"job start let go of {start['freed']} B (budget {start['cube_budget']:.3g} during the job, {full:.3g} " \
+           f"after), a download nothing, pressure warn {warn['freed']} B / critical {crit['freed']} B, maps equal"
+
+
+def t_preload_after_job():
+    """After a job Explore loads the output's grids ahead again (round 8; the Mac found it never did: the grids were
+    marked loaded for good while the job's start had let go of them): the same grids kept after the job's end as before
+    its start, with no map asked for in between."""
+    st = ({"tab": 5}, {"set": {"field": "density", "axis": 2, "index": 3}}, {"sleep": 2500}, {"memory": "job:data"},
+          {"memory": "job:grids"}, {"memory": "job_end"}, {"sleep": 2500}, {"memory": "job:data"})
+    env = {"LAMINA_CUBE_EAGER_BYTES": "10000", "LAMINA_GPU_SUMS": "never"}
+    mem = [x for x in steps(*st, env=env) if "cube_room" in x]
+    before, start, end, after = mem
+    assert before["cube_room"] < before["cube_budget"], before        # (grids loaded ahead before the job)
+    assert start["cube_room"] == start["cube_budget"], start            # (let go of at its start)
+    assert after["cube_room"] == before["cube_room"], (before, after)
+    return f"{(before['cube_budget'] - before['cube_room']) / 1e6:.2f} MB kept before the job and again after it"
+
+
+KEPT_RANGE_GOLD = (-2.4248467415231243, 0.7866811947725318)   # the fixture's density range under "range-code-1"
+                                                              # (Linux; compared to 1e-9: another libm's last bits)
+
+
+def t_kept_ranges():
+    """Whole-cube colour ranges kept between sessions (Luuk's choice of 17 Dec): a range found is written to
+    '<lamina cache>/explore/ranges-v1.tsv' with its files' identity; the next session draws in the kept range without
+    reading its planes again; a grid written again (another identity) has its range found afresh."""
+    cache = TMP / "ranges_cache"
+    shutil.rmtree(cache, ignore_errors=True)
+    env = {"LAMINA_CACHE_DIR": str(cache)}
+    m1 = steps({"tab": 5, "dump": True}, env=env)[0]["map"]
+    kept = cache / "explore" / "ranges-v1.tsv"
+    lines = kept.read_text().splitlines()
+    mine = [ln for ln in lines if ln.split("\t")[0].startswith(str(FINE) + "|density|")]
+    assert mine, lines
+    lo, hi = float(mine[0].split("\t")[3]), float(mine[0].split("\t")[4])
+    assert (lo, hi) == (m1["lo"], m1["hi"]), (lo, hi, m1["lo"], m1["hi"])
+    # kept ranges are keyed on the range code's version (explore_tab.cc kRangeCode), not on the app's binary: when the
+    # fixture's range changes, the range code changed -- bump kRangeCode there and record the new range here
+    assert any(f"\trange-code-" in ln for ln in mine), mine
+    assert all(abs(a - b) <= 1e-9 * abs(b) for a, b in zip((m1["lo"], m1["hi"]), KEPT_RANGE_GOLD)), (f"the range code gives ({m1['lo']!r}, {m1['hi']!r}), not "
+                                                     f"{KEPT_RANGE_GOLD}: bump kRangeCode in src/app/explore_tab.cc")
+    # the kept values are the ones drawn next time: put others there, the same files' identity
+    fake = [ln if ln not in mine else "\t".join(ln.split("\t")[:3] + ["0.125", "4.5"]) for ln in lines]
+    kept.write_text("\n".join(fake) + "\n")
+    m2 = steps({"tab": 5, "dump": True}, env=env)[0]["map"]
+    assert (m2["lo"], m2["hi"]) == (0.125, 4.5), (m2["lo"], m2["hi"])
+    # the grid written again (its time): the range found afresh, the true one
+    den = Path(str(FINE) + ".a_den")
+    st = den.stat()
+    try:
+        os.utime(den, ns=(st.st_atime_ns, st.st_mtime_ns + 5_000_000_000))
+        m3 = steps({"tab": 5, "dump": True}, env=env)[0]["map"]
+    finally:
+        os.utime(den, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert (m3["lo"], m3["hi"]) == (m1["lo"], m1["hi"]), (m3["lo"], m3["hi"], m1["lo"], m1["hi"])
+    off = steps({"tab": 5, "dump": True}, env=dict(env, LAMINA_NO_KEPT_RANGES="1"))[0]["map"]
+    assert (off["lo"], off["hi"]) == (m1["lo"], m1["hi"])
+    return f"{len(lines)} ranges kept; the kept one drawn next session; a rewritten grid's found again"
+
+
 def t_grid_preview():
     """A z-plane of a grid that is not in memory drawn first from the output's coarse copy (explore.py _maybe_preview;
     'lamina coarse'): the copy's picture at once, labelled, no values meanwhile, then the full plane in its place; a
@@ -999,5 +1079,8 @@ check("a run trashed from outside leaves Explore's menus after the Runs tab's re
 check("Open Output: any grid file or a folder, 'Opened files', remembered across sessions", t_open_output)
 check("the map's whole grid loaded in the background (mapped), a z-plane waiting for it, a component cube", t_full_load)
 check("a z-plane of a grid not in memory previewed from its coarse copy, then the full plane", t_grid_preview)
+check("a job's start lets go of Explore's caches and caps them; memory pressure trims them", t_job_memory)
+check("whole-cube colour ranges kept between sessions, found again for a rewritten grid", t_kept_ranges)
 check("preload, slices and colour ranges ahead: the same maps and ranges as without", t_ahead)
+check("after a job the output's grids are loaded ahead again (the same kept as before the job)", t_preload_after_job)
 raise SystemExit(summary())

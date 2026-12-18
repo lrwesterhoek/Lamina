@@ -129,6 +129,7 @@ public:
     std::string tess_cache;
     bool keep_tess = true;   // each snapshot's tessellation kept for Explore's zoom (KEEP_TESSELLATION; not Custom)
     bool brick_grids = true; // fast-read copies of the density and velocity for Explore (BRICK_GRIDS; not Custom)
+    bool mean_field_grids = true;   // a PS-DTFE run's divergence, shear, vorticity, gradient (MEAN_FIELD_GRIDS; not Custom)
     // the optional mean-field fields written after each snapshot, space-separated lamina meanfield --extra options
     // (MEAN_FIELD_EXTRA; not Custom; none by default)
     std::string mean_field_extra;

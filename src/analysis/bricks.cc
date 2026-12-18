@@ -360,7 +360,8 @@ void brick_file(const std::string& src, const std::string& dst, int64_t n, int64
 
 }  // namespace
 
-std::string write_bricks(const std::string& root_in, const std::vector<std::string>& suffixes, bool force, double keep_free) {
+std::string write_bricks(const std::string& root_in, const std::vector<std::string>& suffixes, bool force, double keep_free,
+                         double keep_free_bytes) {
     std::string root = root_in;
     while (root.size() > 1 && root.back() == '/') root.pop_back();
     const auto [n, item] = output_shape(root);
@@ -409,14 +410,17 @@ std::string write_bricks(const std::string& root_in, const std::vector<std::stri
     const std::string parent = fs::path(root).parent_path().generic_string();
     const std::string where = parent.empty() ? "." : parent;
     const double free_now = disk_free_bytes(where);
-    if (keep_free > 0) {
+    if (keep_free > 0 || keep_free_bytes > 0) {
         std::error_code ec;
         const auto space = fs::space(where, ec);
-        if (!ec && space.capacity > 0 && free_now - need < keep_free * double(space.capacity))
+        const double share = !ec && space.capacity > 0 ? keep_free * double(space.capacity) : 0.0;
+        const double floor = std::max(share, keep_free_bytes);
+        if (floor > 0 && free_now - need < floor)
             return root + ": no fast-read copies: " +
                    (need > 0 ? gb_text(need) + " would leave less than " : std::string("less than ")) +
-                   std::to_string(int(std::lround(keep_free * 100))) + "% of " + where + " free (" + gb_text(free_now) +
-                   " free now; 'lamina bricks " + root + "' makes them anyway)";
+                   (share >= keep_free_bytes ? std::to_string(int(std::lround(keep_free * 100))) + "% of " + where
+                                             : gb_text(keep_free_bytes) + " of " + where) +
+                   " free (" + gb_text(free_now) + " free now; 'lamina bricks " + root + "' makes them anyway)";
     }
     if (free_now > 0 && free_now < peak + 1e9)
         throw std::runtime_error(root + ": " + where + " needs " + gb_text(peak) + " free for the fast-read copies");

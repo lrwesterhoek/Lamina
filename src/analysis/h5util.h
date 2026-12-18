@@ -83,6 +83,9 @@ Id create_dataset(hid_t loc, const std::string& name, hid_t type, const std::vec
 // Rows lo .. lo+n of a dataset (all its other dims), as 'memtype' into buf / from buf; a scalar dataset reads whole.
 void read_rows(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, void* buf);
 void write_rows(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, const void* buf);
+// The listed rows of a 1D or 2D dataset (every column), in the list's order, as 'memtype' into buf: one read, each
+// chunk touched once when the list is ascending (in place of a read per row)
+void read_row_list(hid_t dset, const std::vector<hsize_t>& rows, hid_t memtype, void* buf);
 
 // Attributes.
 bool has_attr(hid_t obj, const std::string& name);

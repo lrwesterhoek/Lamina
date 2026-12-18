@@ -15,6 +15,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
+#include <future>
 #include <filesystem>
 #include <iostream>
 #include <map>
@@ -23,6 +25,9 @@
 #include <stdexcept>
 
 #include "cli.h"
+#include "../posix_compat.h"
+#include <cerrno>
+#include <fcntl.h>
 
 #include "fieldset.h"
 #include "tools.h"
@@ -56,33 +61,56 @@ Shape density_shape(const std::string& root) {
     return {};
 }
 
-// Reads x-layers [s, s+k) of a grid file of n^2 x ncomp values per layer, as double.
+// Reads x-layers [s, s+k) of a grid file of n^2 x ncomp values per layer, in file order: read() the raw bytes (the
+// read-ahead thread's part), then values() as double (on all cores)
 struct LayerFile {
-    FILE* f = nullptr;
+    int fd = -1;
     std::string path;
     int64_t n, ncomp;
     int item;
-    std::vector<unsigned char> raw;
+    int64_t at = 0;                             // the next layer's offset
     LayerFile(const std::string& p, int64_t n_, int64_t nc, int it) : path(p), n(n_), ncomp(nc), item(it) {
-        f = std::fopen(p.c_str(), "rb");
-        if (!f) throw std::runtime_error("cannot open " + p);
+        fd = ::open(p.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd < 0) throw std::runtime_error("cannot open " + p);
     }
     ~LayerFile() {
-        if (f) std::fclose(f);
+        if (fd >= 0) ::close(fd);
     }
-    // next k layers (the file is read in order)
-    void next(int64_t k, std::vector<double>& out) {
-        const size_t count = size_t(k * n * n * ncomp);
-        raw.resize(count * size_t(item));
-        if (std::fread(raw.data(), 1, raw.size(), f) != raw.size())
+    LayerFile(const LayerFile&) = delete;
+    LayerFile& operator=(const LayerFile&) = delete;
+    // the next k layers' bytes (the file is read in order), in 4 parts side by side (a fast disk's speed)
+    void read(int64_t k, std::vector<unsigned char>& raw) {
+        const int64_t count = k * n * n * ncomp * item;
+        raw.resize(size_t(count));
+        const int64_t part = std::max<int64_t>(int64_t(16) << 20, (count + 3) / 4);
+        std::vector<std::future<bool>> parts;
+        for (int64_t p0 = 0; p0 < count; p0 += part)
+            parts.push_back(std::async(std::launch::async, [this, &raw, p0, len = std::min(part, count - p0)] {
+                int64_t got = 0;
+                while (got < len) {
+                    const ssize_t r = ::pread(fd, raw.data() + p0 + got, size_t(std::min<int64_t>(len - got, int64_t(1) << 30)),
+                                              off_t(at + p0 + got));
+                    if (r < 0 && errno == EINTR) continue;
+                    if (r <= 0) return false;
+                    got += r;
+                }
+                return true;
+            }));
+        bool ok = true;
+        for (auto& f : parts) ok = f.get() && ok;
+        if (!ok)
             throw std::runtime_error(path + ": shorter than " + std::to_string(n) + "^3 x " + std::to_string(ncomp));
-        out.resize(count);
+        at += count;
+    }
+    void values(const std::vector<unsigned char>& raw, std::vector<double>& out) const {
+        const int64_t count = int64_t(raw.size()) / item;
+        out.resize(size_t(count));
         if (item == 4) {
             const float* v = reinterpret_cast<const float*>(raw.data());
-            for (size_t i = 0; i < count; i++) out[i] = double(v[i]);
+#pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < count; i++) out[size_t(i)] = double(v[i]);
         } else {
-            const double* v = reinterpret_cast<const double*>(raw.data());
-            for (size_t i = 0; i < count; i++) out[i] = v[i];
+            std::memcpy(out.data(), raw.data(), raw.size());
         }
     }
 };
@@ -106,14 +134,18 @@ struct Level {
 
 // One pass over the full grid 'src' writing each level's copy. The finest level from the full grid, each coarser one
 // from the level before it: sums of sums, ORs of ORs, class counts of counts, (mass, mean, scatter) combined.
+// The next slab is read while this one is summed (a thread), and a slab's output x-layers are summed side by side:
+// each output cell's sums still add its input cells in file order (layer, row, column), so the copies are the same
+// bytes as one thread's.
 void coarsen_file(const std::string& root, const std::string& sfx, const std::string& src, std::vector<Level>& levels,
                   int64_t n, int item, int64_t ncomp, const std::string& mode) {
     std::sort(levels.begin(), levels.end(), [](const Level& a, const Level& b) { return a.lv > b.lv; });  // finest first
     const int64_t fmax = n / levels.back().lv;
-    const int64_t layer = n * n * ncomp * item;
+    const bool mass = mode == "mass" || mode == "mass-den" || mode == "mass-vel";
+    // a slab: kSlabBytes of this file and the density and velocity read beside it (two slabs read at a time)
+    const int64_t layer = n * n * (ncomp + (mass ? 1 : 0) + (mode == "mass" ? 3 : 0)) * item;
     int64_t step = std::max<int64_t>(fmax, (kSlabBytes / layer) / fmax * fmax);
     LayerFile main(src, n, ncomp, item);
-    const bool mass = mode == "mass" || mode == "mass-den" || mode == "mass-vel";
     const std::string pass = starts_with(sfx, "a_") ? "a_" : "";
     std::unique_ptr<LayerFile> den, vel;
     if (mass) {
@@ -124,51 +156,74 @@ void coarsen_file(const std::string& root, const std::string& sfx, const std::st
     const int64_t T = tensor ? 6 : 1;                         // scatter components
     // the (i, j) of each tensor component: xx xy xz yy yz zz
     const int ti[6] = {0, 0, 0, 1, 1, 2}, tj[6] = {0, 1, 2, 1, 2, 2};
+    struct Raw {
+        std::vector<unsigned char> a, d, v;
+    };
+    Raw cur, ahead;
+    auto read_slab = [&](int64_t s, Raw& r) {
+        const int64_t k = std::min(step, n - s);
+        main.read(k, r.a);
+        if (den) den->read(k, r.d);
+        if (vel) vel->read(k, r.v);
+    };
+    read_slab(0, cur);
     std::vector<double> a, d, v;
+    std::vector<std::vector<double>> acc(levels.size());      // each level's accumulators (kept: no page faults anew)
     for (int64_t s = 0; s < n; s += step) {
         const int64_t k = std::min(step, n - s);
-        main.next(k, a);
-        if (den) den->next(k, d);
-        if (vel) vel->next(k, v);
+        std::future<void> next;
+        if (s + step < n) next = std::async(std::launch::async, [&, s] { read_slab(s + step, ahead); });
+        try {
+            main.values(cur.a, a);
+            if (den) den->values(cur.d, d);
+            if (vel) vel->values(cur.v, v);
+        } catch (...) {
+            if (next.valid()) next.wait();
+            throw;
+        }
         int64_t side = n, kk = k;               // the current resolution: kk x side x side cells
-        // the current accumulators per cell
-        std::vector<double> x;                  // mean: sums; or: int64 as double; mode: counts; mass: M, V(3), W(T)
+        const std::vector<double>* xp = nullptr;   // the finer level's accumulators (null: the full grid's values)
         int64_t width = 0;                      // numbers per current cell
         bool fine = true;
-        for (auto& L : levels) {
+        for (size_t li = 0; li < levels.size(); li++) {
+            Level& L = levels[li];
             const int64_t g = side / L.lv, mk = kk / g, ml = L.lv;
-            std::vector<double> y;              // this level's accumulators
+            std::vector<double>& y = acc[li];   // this level's accumulators
+            const std::vector<double>& x = fine ? a : *xp;
             if (mode == "mean") {
                 width = ncomp;
                 y.assign(size_t(mk * ml * ml * ncomp), 0.0);
-                const std::vector<double>& srcv = fine ? a : x;
-                for (int64_t p = 0; p < kk; p++)
-                    for (int64_t r = 0; r < side; r++)
-                        for (int64_t c = 0; c < side; c++) {
-                            const size_t si = size_t(((p * side + r) * side + c) * ncomp);
-                            const size_t di = size_t((((p / g) * ml + r / g) * ml + c / g) * ncomp);
-                            for (int64_t q = 0; q < ncomp; q++) y[di + size_t(q)] += srcv[si + size_t(q)];
-                        }
+#pragma omp parallel for schedule(dynamic, 1)
+                for (int64_t pp = 0; pp < mk; pp++)
+                    for (int64_t p = pp * g; p < (pp + 1) * g; p++)
+                        for (int64_t r = 0; r < side; r++)
+                            for (int64_t c = 0; c < side; c++) {
+                                const size_t si = size_t(((p * side + r) * side + c) * ncomp);
+                                const size_t di = size_t((((p / g) * ml + r / g) * ml + c / g) * ncomp);
+                                for (int64_t q = 0; q < ncomp; q++) y[di + size_t(q)] += x[si + size_t(q)];
+                            }
                 const double div = double((n / ml) * (n / ml) * (n / ml));
                 std::vector<double> o(y.size());
+#pragma omp parallel for schedule(static)
                 for (size_t i = 0; i < y.size(); i++) o[i] = y[i] / div;
                 write_values(L.out, o, item, L.path);
             } else if (mode == "or") {
                 width = ncomp;
                 std::vector<int64_t> yi(size_t(mk * ml * ml * ncomp), 0);
-                const std::vector<double>& srcv = fine ? a : x;
-                for (int64_t p = 0; p < kk; p++)
-                    for (int64_t r = 0; r < side; r++)
-                        for (int64_t c = 0; c < side; c++) {
-                            const size_t si = size_t(((p * side + r) * side + c) * ncomp);
-                            const size_t di = size_t((((p / g) * ml + r / g) * ml + c / g) * ncomp);
-                            for (int64_t q = 0; q < ncomp; q++) {
-                                const double val = srcv[si + size_t(q)];
-                                // numpy's astype(int64): toward zero (a NaN as the minimum int64, as on arm64/x86)
-                                const int64_t iv = std::isfinite(val) ? int64_t(val) : INT64_MIN;
-                                yi[di + size_t(q)] |= iv;
+#pragma omp parallel for schedule(dynamic, 1)
+                for (int64_t pp = 0; pp < mk; pp++)
+                    for (int64_t p = pp * g; p < (pp + 1) * g; p++)
+                        for (int64_t r = 0; r < side; r++)
+                            for (int64_t c = 0; c < side; c++) {
+                                const size_t si = size_t(((p * side + r) * side + c) * ncomp);
+                                const size_t di = size_t((((p / g) * ml + r / g) * ml + c / g) * ncomp);
+                                for (int64_t q = 0; q < ncomp; q++) {
+                                    const double val = x[si + size_t(q)];
+                                    // numpy's astype(int64): toward zero (a NaN as the minimum int64, as on arm64/x86)
+                                    const int64_t iv = std::isfinite(val) ? int64_t(val) : INT64_MIN;
+                                    yi[di + size_t(q)] |= iv;
+                                }
                             }
-                        }
                 y.resize(yi.size());
                 for (size_t i = 0; i < yi.size(); i++) y[i] = double(yi[i]);
                 write_values(L.out, y, item, L.path);
@@ -176,27 +231,31 @@ void coarsen_file(const std::string& root, const std::string& sfx, const std::st
                 width = 1 + 2 * ncomp;
                 const int64_t cells = mk * ml * ml;
                 y.assign(size_t(cells * width), 0.0);
-                for (int64_t p = 0; p < kk; p++)
-                    for (int64_t r = 0; r < side; r++)
-                        for (int64_t c = 0; c < side; c++) {
-                            const int64_t ci = (p * side + r) * side + c;
-                            const int64_t di = ((p / g) * ml + r / g) * ml + c / g;
-                            double* Y = &y[size_t(di * width)];
-                            if (fine) {
-                                const double r0 = d[size_t(ci)];
-                                const double rho = std::isfinite(r0) && r0 > 0 ? r0 : 0.0;   // no negative mass
-                                Y[0] += rho;
-                                for (int64_t q = 0; q < ncomp; q++) {
-                                    Y[1 + q] += rho * a[size_t(ci * ncomp + q)];
-                                    Y[1 + ncomp + q] += a[size_t(ci * ncomp + q)];
+                const int64_t fw = fine ? 0 : width;
+#pragma omp parallel for schedule(dynamic, 1)
+                for (int64_t pp = 0; pp < mk; pp++)
+                    for (int64_t p = pp * g; p < (pp + 1) * g; p++)
+                        for (int64_t r = 0; r < side; r++)
+                            for (int64_t c = 0; c < side; c++) {
+                                const int64_t ci = (p * side + r) * side + c;
+                                const int64_t di = ((p / g) * ml + r / g) * ml + c / g;
+                                double* Y = &y[size_t(di * width)];
+                                if (fine) {
+                                    const double r0 = d[size_t(ci)];
+                                    const double rho = std::isfinite(r0) && r0 > 0 ? r0 : 0.0;   // no negative mass
+                                    Y[0] += rho;
+                                    for (int64_t q = 0; q < ncomp; q++) {
+                                        Y[1 + q] += rho * a[size_t(ci * ncomp + q)];
+                                        Y[1 + ncomp + q] += a[size_t(ci * ncomp + q)];
+                                    }
+                                } else {
+                                    const double* X = &x[size_t(ci * fw)];
+                                    for (int64_t q = 0; q < width; q++) Y[q] += X[q];
                                 }
-                            } else {
-                                const double* X = &x[size_t(ci * width)];
-                                for (int64_t q = 0; q < width; q++) Y[q] += X[q];
                             }
-                        }
                 std::vector<double> o(size_t(cells * ncomp));
                 const double blk = double((n / ml) * (n / ml) * (n / ml));
+#pragma omp parallel for schedule(static)
                 for (int64_t i = 0; i < cells; i++) {
                     const double* Y = &y[size_t(i * width)];
                     for (int64_t q = 0; q < ncomp; q++)
@@ -211,55 +270,61 @@ void coarsen_file(const std::string& root, const std::string& sfx, const std::st
                 y.assign(size_t(cells * width), 0.0);
                 const int64_t fw = fine ? 0 : width;
                 // pass 1: M, the plain sums and the density-weighted velocity of each block
-                for (int64_t p = 0; p < kk; p++)
-                    for (int64_t r = 0; r < side; r++)
-                        for (int64_t c = 0; c < side; c++) {
-                            const int64_t ci = (p * side + r) * side + c;
-                            const int64_t di = ((p / g) * ml + r / g) * ml + c / g;
-                            double* Y = &y[size_t(di * width)];
-                            if (fine) {
-                                const double rho = d[size_t(ci)];
-                                Y[0] += rho;
-                                if (vel)
-                                    for (int q = 0; q < 3; q++) Y[1 + q] += rho * v[size_t(ci * 3 + q)];
-                                for (int64_t q = 0; q < ncomp; q++) Y[P0 + q] += a[size_t(ci * ncomp + q)];
-                            } else {
-                                const double* X = &x[size_t(ci * fw)];
-                                Y[0] += X[0];
-                                for (int q = 0; q < 3; q++) Y[1 + q] += X[0] * X[1 + q];
-                                for (int64_t q = 0; q < ncomp; q++) Y[P0 + q] += X[P0 + q];
+#pragma omp parallel for schedule(dynamic, 1)
+                for (int64_t pp = 0; pp < mk; pp++)
+                    for (int64_t p = pp * g; p < (pp + 1) * g; p++)
+                        for (int64_t r = 0; r < side; r++)
+                            for (int64_t c = 0; c < side; c++) {
+                                const int64_t ci = (p * side + r) * side + c;
+                                const int64_t di = ((p / g) * ml + r / g) * ml + c / g;
+                                double* Y = &y[size_t(di * width)];
+                                if (fine) {
+                                    const double rho = d[size_t(ci)];
+                                    Y[0] += rho;
+                                    if (vel)
+                                        for (int q = 0; q < 3; q++) Y[1 + q] += rho * v[size_t(ci * 3 + q)];
+                                    for (int64_t q = 0; q < ncomp; q++) Y[P0 + q] += a[size_t(ci * ncomp + q)];
+                                } else {
+                                    const double* X = &x[size_t(ci * fw)];
+                                    Y[0] += X[0];
+                                    for (int q = 0; q < 3; q++) Y[1 + q] += X[0] * X[1 + q];
+                                    for (int64_t q = 0; q < ncomp; q++) Y[P0 + q] += X[P0 + q];
+                                }
                             }
-                        }
+#pragma omp parallel for schedule(static)
                 for (int64_t i = 0; i < cells; i++) {
                     double* Y = &y[size_t(i * width)];
                     for (int q = 0; q < 3; q++) Y[1 + q] = Y[0] > 0 ? Y[1 + q] / Y[0] : 0.0;
                 }
                 // pass 2: the scatter about it, the cells' own dispersion (or the finer blocks' scatter) included
-                for (int64_t p = 0; p < kk; p++)
-                    for (int64_t r = 0; r < side; r++)
-                        for (int64_t c = 0; c < side; c++) {
-                            const int64_t ci = (p * side + r) * side + c;
-                            const int64_t di = ((p / g) * ml + r / g) * ml + c / g;
-                            double* Y = &y[size_t(di * width)];
-                            double dv[3] = {0, 0, 0}, w, own[6];
-                            if (fine) {
-                                w = d[size_t(ci)];
-                                if (vel)
-                                    for (int q = 0; q < 3; q++) dv[q] = v[size_t(ci * 3 + q)] - Y[1 + q];
-                                for (int64_t t = 0; t < T; t++) own[t] = w * a[size_t(ci * ncomp + t)];
-                            } else {
-                                const double* X = &x[size_t(ci * fw)];
-                                w = X[0];
-                                for (int q = 0; q < 3; q++) dv[q] = X[1 + q] - Y[1 + q];
-                                for (int64_t t = 0; t < T; t++) own[t] = X[4 + t];
+#pragma omp parallel for schedule(dynamic, 1)
+                for (int64_t pp = 0; pp < mk; pp++)
+                    for (int64_t p = pp * g; p < (pp + 1) * g; p++)
+                        for (int64_t r = 0; r < side; r++)
+                            for (int64_t c = 0; c < side; c++) {
+                                const int64_t ci = (p * side + r) * side + c;
+                                const int64_t di = ((p / g) * ml + r / g) * ml + c / g;
+                                double* Y = &y[size_t(di * width)];
+                                double dv[3] = {0, 0, 0}, w, own[6];
+                                if (fine) {
+                                    w = d[size_t(ci)];
+                                    if (vel)
+                                        for (int q = 0; q < 3; q++) dv[q] = v[size_t(ci * 3 + q)] - Y[1 + q];
+                                    for (int64_t t = 0; t < T; t++) own[t] = w * a[size_t(ci * ncomp + t)];
+                                } else {
+                                    const double* X = &x[size_t(ci * fw)];
+                                    w = X[0];
+                                    for (int q = 0; q < 3; q++) dv[q] = X[1 + q] - Y[1 + q];
+                                    for (int64_t t = 0; t < T; t++) own[t] = X[4 + t];
+                                }
+                                for (int64_t t = 0; t < T; t++) {
+                                    const double spread = tensor ? dv[ti[t]] * dv[tj[t]] : dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2];
+                                    Y[4 + t] += own[t] + w * spread;
+                                }
                             }
-                            for (int64_t t = 0; t < T; t++) {
-                                const double spread = tensor ? dv[ti[t]] * dv[tj[t]] : dv[0] * dv[0] + dv[1] * dv[1] + dv[2] * dv[2];
-                                Y[4 + t] += own[t] + w * spread;
-                            }
-                        }
                 std::vector<double> o(size_t(cells * ncomp));
                 const double blk = double((n / ml) * (n / ml) * (n / ml));
+#pragma omp parallel for schedule(static)
                 for (int64_t i = 0; i < cells; i++) {
                     const double* Y = &y[size_t(i * width)];
                     for (int64_t t = 0; t < ncomp; t++) {
@@ -275,12 +340,14 @@ void coarsen_file(const std::string& root, const std::string& sfx, const std::st
                 }
                 write_values(L.out, o, item, L.path);
             }
-            x.swap(y);
+            xp = &y;
             side = ml;
             kk = mk;
             fine = false;
         }
         (void)width;
+        if (next.valid()) next.get();           // (a read error is this slab's)
+        std::swap(cur, ahead);
     }
 }
 
@@ -445,13 +512,18 @@ int run_coarse(int argc, char** argv) {
         std::cout << opts << std::endl;
         return vm.count("help") ? 0 : 2;
     }
-    try {
-        for (const auto& o : outputs) std::cout << write_output(o, levels, force) << std::endl;
-    } catch (const std::exception& e) {
-        std::cerr << e.what() << std::endl;
-        return 1;
+    int failed = 0;     // each output on its own: one that fails is reported, the rest are still written
+    for (const auto& o : outputs) {
+        try {
+            std::cout << write_output(o, levels, force) << std::endl;
+        } catch (const std::exception& e) {
+            std::cerr << o << ": " << e.what() << std::endl;
+            failed++;
+        }
     }
-    return 0;
+    if (failed && outputs.size() > 1)
+        std::cerr << "lamina coarse: " << failed << " of " << outputs.size() << " outputs failed (above)" << std::endl;
+    return failed ? 1 : 0;
 }
 
 }  // namespace lamina

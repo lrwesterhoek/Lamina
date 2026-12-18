@@ -13,6 +13,9 @@
 #ifndef EXACT_PROJ_HEADER
 #define EXACT_PROJ_HEADER
 
+#include <cmath>
+#include <cstdlib>
+
 namespace exactProj {
 
 // a convex polygon in the xy plane with z linear on it (a face, or its part in a strip or column)
@@ -105,6 +108,139 @@ inline double below( ColPoly const *P, int const np, double const c )
 inline bool beyondLo( double const mn, double const mx, double const lo ) { return mn < lo && mx <= lo; }
 inline bool beyondHi( double const mn, double const mx, double const hi ) { return mn >= hi && mx > hi; }
 
+// The tetrahedron's part within the sweep's z planes (a --grid-window run's slab: [edge(2, cLo[2]), edge(2, cHi[2])]) seen
+// from above: a column whose rectangle misses it has its whole z range beyond the slab, so the sweep would visit none of
+// its cells. A thin window (a stack's run) holds a few cells of a tetrahedron's columns: without this every column of the
+// tetrahedron is clipped and prepared for nothing. The slab is widened by eta (1e-6 of a cell, and 1e-12 of the
+// tetrahedron's extent), and so is the footprint: far beyond the rounding of the column polygons, so every column the sweep
+// would visit is kept, its polygons, planes and volumes formed as before (the pieces are the same to the bit).
+// The footprint is the convex hull of the tetrahedron's vertices in the slab and its edges' crossings of the two planes
+// (at most 8 points); each x strip asks for its y range (the hull clipped to the strip). A tetrahedron within the slab
+// (a full run's: cLo, cHi from its own bbox) skips nothing, and nor does one whose bbox spans fewer than kMinColumns
+// columns: there the hull costs more than the columns it could skip (measured on an M1 Max: 1-2-cell tetrahedra 24-31%
+// slower in a 1-cell window without this gate, neutral with it).
+struct SlabFoot
+{
+    static constexpr long kMinColumns = 6;                 // x strips times y columns of the bbox, below which: off
+    // LAMINA_TEST_EXACT_NO_FOOTPRINT=1: never on (tests/ps_exact_proj_check.sh J7: the same bytes either way)
+    static bool disabled() { static bool const v = std::getenv( "LAMINA_TEST_EXACT_NO_FOOTPRINT" ) != nullptr; return v; }
+    bool on = false;
+    double eta = 0., x0 = 0., x1 = 0., y0 = 0., y1 = 0.;   // the footprint's bbox, widened by eta
+    int nh = 0;                                            // its hull (counter-clockwise; fewer than 3: the bbox alone)
+    double hx[8], hy[8];
+    bool empty = false;                                    // the tetrahedron misses the widened slab
+
+    template <class Edge>
+    void init( double const (&p)[4][3], int const cLo[3], int const cHi[3], Edge &&edge )
+    {
+        if ( long( cHi[0] - cLo[0] ) * long( cHi[1] - cLo[1] ) < kMinColumns ) return;   // too few columns to skip
+        if ( disabled() ) return;
+        double zmn = p[0][2], zmx = p[0][2], ext = 0.;
+        for (int v = 0; v < 4; ++v)
+        {
+            if ( p[v][2] < zmn ) zmn = p[v][2];
+            if ( p[v][2] > zmx ) zmx = p[v][2];
+            for (int d = 0; d < 3; ++d) { double const a = p[v][d] < 0. ? -p[v][d] : p[v][d]; if ( a > ext ) ext = a; }
+        }
+        double const lo = edge( 2, cLo[2] ), hi = edge( 2, cHi[2] );
+        double const h = cHi[2] > cLo[2] ? ( hi - lo ) / double( cHi[2] - cLo[2] ) : 0.;
+        eta = 1e-6 * ( h < 0. ? -h : h ) + 1e-12 * ext;
+        double const s0 = lo - eta, s1 = hi + eta;
+        if ( zmn >= s0 && zmx <= s1 ) return;   // within the slab
+        on = true;
+        double px[16], py[16];
+        int np = 0;
+        for (int v = 0; v < 4; ++v)
+            if ( p[v][2] >= s0 && p[v][2] <= s1 ) { px[np] = p[v][0]; py[np] = p[v][1]; ++np; }
+        for (int a = 0; a < 4; ++a)
+            for (int b = a + 1; b < 4; ++b)
+            {
+                double const za = p[a][2], zb = p[b][2];
+                for (int k = 0; k < 2; ++k)
+                {
+                    double const c = k ? s1 : s0;
+                    if ( ( za < c && zb > c ) || ( za > c && zb < c ) )
+                    {
+                        double const t = ( c - za ) / ( zb - za );
+                        px[np] = p[a][0] + t * ( p[b][0] - p[a][0] );
+                        py[np] = p[a][1] + t * ( p[b][1] - p[a][1] );
+                        ++np;
+                    }
+                }
+            }
+        if ( np == 0 ) { empty = true; return; }
+        x0 = x1 = px[0]; y0 = y1 = py[0];
+        for (int i = 1; i < np; ++i)
+        {
+            if ( px[i] < x0 ) x0 = px[i];
+            if ( px[i] > x1 ) x1 = px[i];
+            if ( py[i] < y0 ) y0 = py[i];
+            if ( py[i] > y1 ) y1 = py[i];
+        }
+        x0 -= eta; x1 += eta; y0 -= eta; y1 += eta;
+        // the hull (monotone chain); collinear and repeated points dropped
+        int ord[16];
+        for (int i = 0; i < np; ++i) ord[i] = i;
+        for (int i = 1; i < np; ++i)          // insertion sort by x, then y
+        {
+            int const o = ord[i];
+            int j = i;
+            while ( j > 0 && ( px[ord[j-1]] > px[o] || ( px[ord[j-1]] == px[o] && py[ord[j-1]] > py[o] ) ) ) { ord[j] = ord[j-1]; --j; }
+            ord[j] = o;
+        }
+        auto turn = [&](int const o, int const a, int const c)
+        { return ( px[a] - px[o] ) * ( py[c] - py[o] ) - ( py[a] - py[o] ) * ( px[c] - px[o] ); };
+        int H[34], k = 0;
+        for (int i = 0; i < np; ++i) { while ( k >= 2 && turn( H[k-2], H[k-1], ord[i] ) <= 0. ) --k; H[k++] = ord[i]; }
+        for (int i = np - 2, t = k + 1; i >= 0; --i) { while ( k >= t && turn( H[k-2], H[k-1], ord[i] ) <= 0. ) --k; H[k++] = ord[i]; }
+        if ( k > 1 ) --k;
+        if ( k < 3 || k > 8 ) return;
+        nh = k;
+        for (int i = 0; i < k; ++i) { hx[i] = px[H[i]]; hy[i] = py[H[i]]; }
+    }
+
+    // a strip [xl, xh] that misses the footprint (x0, x1 widened already)
+    bool stripBefore( double const xh ) const { return on && xh < x0; }
+    bool stripAfter( double const xl ) const { return on && xl > x1; }
+
+    // the footprint's y range in the strip [xl, xh] (widened by eta): the hull clipped to the widened strip
+    void yRange( double const xl, double const xh, double &lo, double &hi ) const
+    {
+        if ( !on ) { lo = -HUGE_VAL; hi = HUGE_VAL; return; }
+        lo = y0; hi = y1;
+        if ( nh < 3 ) return;
+        double ax[12], ay[12], bx[12], by[12];
+        int na = 0, nb = 0;
+        double const c0 = xl - eta, c1 = xh + eta;
+        for (int i = 0; i < nh; ++i)                      // x >= c0
+        {
+            int const j = i + 1 < nh ? i + 1 : 0;
+            bool const ia = hx[i] >= c0, ib = hx[j] >= c0;
+            if ( ia ) { ax[na] = hx[i]; ay[na] = hy[i]; ++na; }
+            if ( ia != ib )
+            {
+                double const t = ( c0 - hx[i] ) / ( hx[j] - hx[i] );
+                ax[na] = c0; ay[na] = hy[i] + t * ( hy[j] - hy[i] ); ++na;
+            }
+        }
+        for (int i = 0; i < na; ++i)                      // x <= c1
+        {
+            int const j = i + 1 < na ? i + 1 : 0;
+            bool const ia = ax[i] <= c1, ib = ax[j] <= c1;
+            if ( ia ) { bx[nb] = ax[i]; by[nb] = ay[i]; ++nb; }
+            if ( ia != ib )
+            {
+                double const t = ( c1 - ax[i] ) / ( ax[j] - ax[i] );
+                bx[nb] = c1; by[nb] = ay[i] + t * ( ay[j] - ay[i] ); ++nb;
+            }
+        }
+        if ( nb == 0 ) return;                            // (rounding at the bbox's edge: keep the bbox's range)
+        double l = by[0], h = by[0];
+        for (int i = 1; i < nb; ++i) { if ( by[i] < l ) l = by[i]; if ( by[i] > h ) h = by[i]; }
+        lo = l - eta; hi = h + eta;
+    }
+};
+
 // Every cell of the window [cLo, cHi) that the tetrahedron p (vertices in its own frame, POSITIVELY oriented) reaches,
 // in gi-gj-gk order, with its volume (rounding can leave a grazed cell's at or below 0: the caller drops those).
 // edge(axis, i) is cell i's lower plane in p's frame (cell i is [edge(i), edge(i + 1)]); local(axis, i) the grid
@@ -127,6 +263,9 @@ inline void sweep( double const (&p)[4][3], int const cLo[3], int const cHi[3], 
     if ( nt == 0 ) return;
     double xmn = p[0][0], xmx = p[0][0];
     for (int v = 1; v < 4; ++v) { if ( p[v][0] < xmn ) xmn = p[v][0]; if ( p[v][0] > xmx ) xmx = p[v][0]; }
+    SlabFoot foot;
+    foot.init( p, cLo, cHi, edge );
+    if ( foot.empty ) return;
     Poly strip[4], tmp, cpoly;
     ColPoly col[4];
     int idx[3];
@@ -136,6 +275,8 @@ inline void sweep( double const (&p)[4][3], int const cLo[3], int const cHi[3], 
         double const xl = edge( 0, idx[0] ), xh = edge( 0, idx[0] + 1 );
         if ( beyondLo( xmn, xmx, xl ) ) break;
         if ( beyondHi( xmn, xmx, xh ) ) continue;
+        if ( foot.stripBefore( xh ) ) continue;
+        if ( foot.stripAfter( xl ) ) break;
         if ( (loc[0] = local( 0, idx[0] )) < 0 ) continue;
         int ns = 0;
         double ymn = 0., ymx = 0.;
@@ -150,11 +291,15 @@ inline void sweep( double const (&p)[4][3], int const cLo[3], int const cHi[3], 
             ++ns;
         }
         if ( ns == 0 ) continue;
+        double fy0, fy1;                  // the footprint's y range in this strip
+        foot.yRange( xl, xh, fy0, fy1 );
         for (idx[1] = cLo[1]; idx[1] < cHi[1]; ++idx[1])
         {
             double const yl = edge( 1, idx[1] ), yh = edge( 1, idx[1] + 1 );
             if ( beyondLo( ymn, ymx, yl ) ) break;
             if ( beyondHi( ymn, ymx, yh ) ) continue;
+            if ( yh < fy0 ) continue;
+            if ( yl > fy1 ) break;
             if ( (loc[1] = local( 1, idx[1] )) < 0 ) continue;
             int nc = 0;
             double zmn = 0., zmx = 0.;
@@ -304,6 +449,9 @@ inline void sweepMoments( double const (&p)[4][3], int const cLo[3], int const c
     if ( nt == 0 ) return;
     double xmn = p[0][0], xmx = p[0][0];
     for (int v = 1; v < 4; ++v) { if ( p[v][0] < xmn ) xmn = p[v][0]; if ( p[v][0] > xmx ) xmx = p[v][0]; }
+    SlabFoot foot;
+    foot.init( p, cLo, cHi, edge );
+    if ( foot.empty ) return;
     Poly strip[4], tmp, cpoly;
     ColPoly col[4];
     int idx[3];
@@ -313,6 +461,8 @@ inline void sweepMoments( double const (&p)[4][3], int const cLo[3], int const c
         double const xl = edge( 0, idx[0] ), xh = edge( 0, idx[0] + 1 );
         if ( beyondLo( xmn, xmx, xl ) ) break;
         if ( beyondHi( xmn, xmx, xh ) ) continue;
+        if ( foot.stripBefore( xh ) ) continue;
+        if ( foot.stripAfter( xl ) ) break;
         if ( (loc[0] = local( 0, idx[0] )) < 0 ) continue;
         int ns = 0;
         double ymn = 0., ymx = 0.;
@@ -327,11 +477,15 @@ inline void sweepMoments( double const (&p)[4][3], int const cLo[3], int const c
             ++ns;
         }
         if ( ns == 0 ) continue;
+        double fy0, fy1;                  // the footprint's y range in this strip
+        foot.yRange( xl, xh, fy0, fy1 );
         for (idx[1] = cLo[1]; idx[1] < cHi[1]; ++idx[1])
         {
             double const yl = edge( 1, idx[1] ), yh = edge( 1, idx[1] + 1 );
             if ( beyondLo( ymn, ymx, yl ) ) break;
             if ( beyondHi( ymn, ymx, yh ) ) continue;
+            if ( yh < fy0 ) continue;
+            if ( yl > fy1 ) break;
             if ( (loc[1] = local( 1, idx[1] )) < 0 ) continue;
             int nc = 0;
             double zmn = 0., zmx = 0.;

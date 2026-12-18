@@ -625,7 +625,7 @@ library-build: set_directories set_directories_2 copy_headers $(LIBRARY_OBJS) $(
 # C++20, separate from the DTFE objects. -ffp-contract=off with every compiler: the smoothing and the sums keep
 # numpy/scipy's own rounding, so 'lamina voids --python' rebuilds the Python pipeline's catalogues.
 LAMINA_OBJ_DIR = ./o_lamina
-LAMINA_NAMES = lamina_main voids extrema spectral catalogue_io grid_input json_impl util fieldset pointstack tool_coarse bricks tool_bricks disk_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos tool_slices tool_export tool_run runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_job critical tool_critical jobrun jobqueue launcher_text jobs_find jobs_setup explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_view3d tess_cache tool_explore
+LAMINA_NAMES = lamina_main voids extrema spectral catalogue_io grid_input json_impl util fieldset pointstack tool_coarse bricks tool_bricks disk_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos tool_slices tool_export tool_run runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_job critical tool_critical jobrun jobqueue launcher_text jobs_find jobs_setup explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_view3d tess_cache tool_explore
 LAMINA_OBJS = $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(LAMINA_NAMES)))
 LAMINA_OPENMP = $(if $(filter macos,$(PLATFORM)),-fopenmp=libomp,-fopenmp)
 LAMINA_FLAGS = $(if $(filter debug,$(BUILD_MODE)),-O0 -g3,-O3 -DNDEBUG) -std=c++20 $(LAMINA_OPENMP) -ffp-contract=off \
@@ -659,7 +659,7 @@ $(LAMINA_OBJ_DIR)/lamina_res$(OBJ_EXT): $(SRC)/win/lamina.rc $(SRC)/win/lamina.m
 # Built on lamina's library objects. Qt comes from pkg-config (Homebrew: brew install qt; Debian/Ubuntu:
 # qt6-base-dev). No moc: the app's classes use lambdas and plain callbacks, not Qt's signal macros.
 APP_OBJ_DIR = ./o_app
-APP_NAMES = app_main app_icon runs_tab running_tab run_panel widgets widget_dump job_tabs job_tabs_build job_tabs_specs job_tabs_advanced job_tabs_check figures_tab setup_dialog explore_canvas explore_tab explore_voids_ui explore_critical_ui explore_flow_ui explore_grid_ui explore_nested_ui explore_save explore_zoom_ui explore_server_ui volume_rhi volume_check gpu_sums view3d_ui explore_3d_ui
+APP_NAMES = app_main app_icon runs_tab running_tab run_panel widgets widget_dump job_tabs job_tabs_build job_tabs_specs job_tabs_advanced job_tabs_check figures_tab setup_dialog explore_canvas explore_tab explore_voids_ui explore_critical_ui explore_flow_ui explore_grid_ui explore_nested_ui explore_save figure_draw explore_zoom_ui explore_server_ui volume_rhi volume_check gpu_sums view3d_ui explore_3d_ui
 APP_LAMINA = runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot jobrun jobqueue launcher_text jobs_find jobs_setup h5util util proc json_impl explore_data explore_view explore_slice explore_contours explore_voids explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_meanfield spectral tess_cache query_client fieldset manifest npstats pointstack bricks
 APP_OBJS = $(addprefix $(APP_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(APP_NAMES)))
 QT_PKG = Qt6Widgets
@@ -687,7 +687,13 @@ else
         endif
     endif
 endif
-QT_CFLAGS = $(shell $(QT_PKG_CONFIG) --cflags $(QT_PKG) 2>/dev/null) $(QT_RHI_FLAGS)
+# Explore's native figure save (src/app/figure_draw.cc) writes .svg with Qt SVG when it is there (Homebrew's qt has it;
+# Debian/Ubuntu: qt6-svg-dev); without it an .svg save goes to the Python drawer as before.
+ifneq ($(shell $(QT_PKG_CONFIG) --exists Qt6Svg 2>/dev/null && echo yes),)
+    QT_PKG += Qt6Svg
+    QT_SVG_FLAGS = -DLAMINA_HAVE_QTSVG
+endif
+QT_CFLAGS = $(shell $(QT_PKG_CONFIG) --cflags $(QT_PKG) 2>/dev/null) $(QT_RHI_FLAGS) $(QT_SVG_FLAGS)
 QT_LIBS_PKG = $(shell $(QT_PKG_CONFIG) --libs $(QT_PKG) 2>/dev/null)
 QT_LIBS = $(QT_LIBS_PKG)
 ifeq ($(PLATFORM),linux)
@@ -698,7 +704,7 @@ endif
 
 lamina-app$(EXE_EXT): $(APP_OBJS) $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(APP_LAMINA))) $(LAMINA_WIN_OBJS)
 	@[ -n "$(QT_LIBS)" ] || { echo ">> lamina-app needs Qt 6 (pkg-config $(QT_PKG)): brew install qt / apt install qt6-base-dev"; exit 1; }
-	$(CC) $(LAMINA_FLAGS) $^ $(QT_LIBS) $(LAMINA_LIBS) $(if $(filter windows,$(PLATFORM)),-mwindows) -o $@
+	$(CC) $(LAMINA_FLAGS) $^ $(QT_LIBS) $(LAMINA_LIBS) -lz $(if $(filter windows,$(PLATFORM)),-mwindows) -o $@
 
 $(APP_OBJ_DIR)/%$(OBJ_EXT): $(SRC)/app/%.cc Makefile | $(APP_OBJ_DIR)
 	@[ -n "$(QT_CFLAGS)" ] || { echo ">> lamina-app needs Qt 6 (pkg-config $(QT_PKG)): brew install qt / apt install qt6-base-dev"; exit 1; }

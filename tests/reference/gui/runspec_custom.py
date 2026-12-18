@@ -234,8 +234,10 @@ class CustomSpec:
             out.append(_rs.Step("create the demo folder", ["mkdir", "-p", str(demo.parent)], {}))
             out.append(_rs.Step(f"generate the demo snapshot ({self.demo_n}{'²' if self.dim == 2 else '³'} particles, "
                                 "crossed waves)",
-                                [_rs.PYTHON, str(_rs.DEMO_GENERATOR), "--out", str(demo), "--n", str(self.demo_n),
-                                 "--box", "100", "--amplitude-factor", "1.5", "--crossed-waves"]
+                                ([str(_rs.LAMINA), "demo-snapshot"] if _rs.LAMINA.is_file()
+                                 else [_rs.PYTHON, str(_rs.DEMO_GENERATOR)])
+                                + ["--out", str(demo), "--n", str(self.demo_n),
+                                   "--box", "100", "--amplitude-factor", "1.5", "--crossed-waves"]
                                 + (["--dim", "2"] if self.dim == 2 else []), {}))
         root = self.output_root()
         if not root.parent.is_dir() and str(root.parent) != str(Path(self.input_file).expanduser().parent):

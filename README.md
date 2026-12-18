@@ -67,11 +67,12 @@ import numpy as np
 rho = np.fromfile("z0_64.a_den", dtype=np.float32).reshape(64, 64, 64)
 ```
 
-PS-DTFE needs initial positions, which the demo lacks. `tests/generate_ps_test_data.py` writes a test snapshot with
-them, 32^3 particles in a 100 Mpc box displaced so that up to 27 streams overlap:
+PS-DTFE needs initial positions, which the demo lacks. `./lamina demo-snapshot` writes a test snapshot with them,
+32^3 particles in a 100 Mpc box displaced so that up to 27 streams overlap (the same particles as
+`tests/generate_ps_test_data.py`, which the tests use):
 
 ```bash
-python3 tests/generate_ps_test_data.py --out waves.hdf5 --crossed-waves
+./lamina demo-snapshot --out waves.hdf5 --crossed-waves
 ./PS-DTFE waves.hdf5 waves --grid 64 --periodic --mpc-unit 1 --field density_a dispersion_a
 ```
 

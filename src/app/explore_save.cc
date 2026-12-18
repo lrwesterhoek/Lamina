@@ -10,6 +10,8 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QLocale>
+#include <QMetaObject>
+#include <QPointer>
 #include <QProcess>
 #include <QPushButton>
 #include <QRadioButton>
@@ -33,6 +35,7 @@
 #include "../analysis/explore_voids.h"
 #include "../analysis/jobs.h"
 #include "../analysis/util.h"
+#include "figure_draw.h"
 
 namespace lamina::app::save {
 
@@ -1012,6 +1015,7 @@ QWidget* OptionsDialog::widget(const std::string& name) const {
 Drawer::Drawer(QObject* parent) : QObject(parent) {}
 
 Drawer::~Drawer() {
+    if (native_.joinable()) native_.join();         // (its answer, posted to this object, is dropped with it)
     if (proc_) {
         proc_->disconnect();
         proc_->kill();
@@ -1019,31 +1023,90 @@ Drawer::~Drawer() {
     }
 }
 
-bool Drawer::busy() const { return proc_ != nullptr; }
+bool Drawer::busy() const { return proc_ != nullptr || native_busy_; }
+
+void Drawer::finish(bool ok, const std::string& text, const std::string& note) {
+    auto done = std::move(done_);
+    done_ = nullptr;
+    if (std::getenv("LAMINA_KEEP_FIGURE_DATA") == nullptr) {
+        std::error_code ec;
+        std::filesystem::remove_all(folder_, ec);
+    }
+    if (done) done(ok, text, note);
+}
 
 void Drawer::start(const std::string& folder, const std::string& out,
-                   std::function<void(bool, const std::string&, const std::string&)> done) {
-    if (proc_) {
+                   std::function<void(bool, const std::string&, const std::string&)> done,
+                   std::shared_ptr<const json::object> figure) {
+    if (busy()) {
         done(false, "a figure is being drawn: wait for it", "");
         return;
     }
     folder_ = folder;
     done_ = std::move(done);
+    // the description for the script (written on the worker thread when the native drawer hands the figure over)
+    auto write_figure = [folder](const json::object& f) {
+        std::ofstream o(folder + "/figure.json", std::ios::binary);
+        o << py_json_dumps(f);
+        if (!o) throw std::runtime_error("cannot write " + folder + "/figure.json");
+    };
+    if (!native_figures_on()) {
+        try {
+            if (figure) write_figure(*figure);
+        } catch (const std::exception& e) {
+            finish(false, e.what(), "");
+            return;
+        }
+        start_python(out, "");
+        return;
+    }
+    prepare_native_fonts();                          // (Qt's font list is filled on the GUI thread)
+    if (native_.joinable()) native_.join();          // the last drawing's finished worker
+    native_busy_ = true;
+    QPointer<Drawer> self(this);
+    native_ = std::thread([self, folder, out, figure, write_figure, this] {
+        NativeResult r = draw_native(folder, out, figure.get());
+        const bool to_script = r.status == NativeResult::Status::unsupported || r.status == NativeResult::Status::failed;
+        std::string unwritten;                       // (the description could not be written for the script)
+        if (figure && (to_script || std::getenv("LAMINA_KEEP_FIGURE_DATA"))) {
+            try {
+                write_figure(*figure);
+            } catch (const std::exception& e) {
+                unwritten = e.what();
+            }
+        }
+        QMetaObject::invokeMethod(
+            this,
+            [self, r = std::move(r), out, to_script, unwritten] {
+                if (!self) return;
+                Drawer& d = *self;
+                d.native_busy_ = false;
+                if (to_script && !unwritten.empty()) {
+                    d.finish(false, unwritten, "");
+                    return;
+                }
+                switch (r.status) {
+                    case NativeResult::Status::written: d.finish(true, r.text, r.note); break;
+                    case NativeResult::Status::too_large: d.finish(false, r.text, "too_large"); break;
+                    case NativeResult::Status::unsupported: d.start_python(out, ""); break;
+                    case NativeResult::Status::failed: d.start_python(out, r.text); break;
+                }
+            },
+            Qt::QueuedConnection);
+    });
+}
+
+void Drawer::start_python(const std::string& out, const std::string& why_not_native) {
     proc_ = new QProcess(this);
     proc_->setProcessChannelMode(QProcess::SeparateChannels);
     const std::string script = jobs::places().repo + "/python/plot/plot_explore_figure.py";
+    const std::string native_note = why_not_native.empty() ? "" : "the app's own drawing failed (" + why_not_native + ")";
     QObject::connect(proc_, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
-                     [this](int code, QProcess::ExitStatus st) {
+                     [this, native_note](int code, QProcess::ExitStatus st) {
                          const std::string out = ss(QString::fromUtf8(proc_->readAllStandardOutput()));
                          const std::string err = ss(QString::fromUtf8(proc_->readAllStandardError()));
                          proc_->deleteLater();
                          proc_ = nullptr;
-                         auto done = std::move(done_);
-                         done_ = nullptr;
-                         if (std::getenv("LAMINA_KEEP_FIGURE_DATA") == nullptr) {
-                             std::error_code ec;
-                             std::filesystem::remove_all(folder_, ec);
-                         }
                          // the last line is the script's answer: {"written": [...], "note": ...} or {"error": ...}
                          std::string line;
                          for (size_t a = 0; a < out.size();) {
@@ -1057,7 +1120,7 @@ void Drawer::start(const std::string& folder, const std::string& out,
                          if (!ec && v.is_object()) {
                              const auto& o = v.as_object();
                              if (const json::value* e = o.if_contains("error"); e && e->is_string()) {
-                                 done(false, std::string(e->as_string()), "too_large");
+                                 finish(false, std::string(e->as_string()), "too_large");
                                  return;
                              }
                              std::string written, note;
@@ -1065,8 +1128,9 @@ void Drawer::start(const std::string& folder, const std::string& out,
                                  for (const auto& x : w->as_array())
                                      if (x.is_string()) written += (written.empty() ? "" : ", ") + std::string(x.as_string());
                              if (const json::value* n = o.if_contains("note"); n && n->is_string()) note = std::string(n->as_string());
+                             if (!native_note.empty()) note += (note.empty() ? "" : "; ") + native_note;
                              if (code == 0 && st == QProcess::NormalExit && !written.empty()) {
-                                 done(true, written, note);
+                                 finish(true, written, note);
                                  return;
                              }
                          }
@@ -1074,17 +1138,15 @@ void Drawer::start(const std::string& folder, const std::string& out,
                          const auto k = why.find_last_not_of("\n ");
                          why = k == std::string::npos ? "" : why.substr(0, k + 1);
                          if (const auto nl = why.rfind('\n'); nl != std::string::npos) why = why.substr(nl + 1);
-                         done(false, why.empty() ? "the figure script failed (exit " + std::to_string(code) + ")" : why, "");
+                         finish(false, why.empty() ? "the figure script failed (exit " + std::to_string(code) + ")" : why, "");
                      });
     QObject::connect(proc_, &QProcess::errorOccurred, this, [this](QProcess::ProcessError e) {
         if (e != QProcess::FailedToStart || !proc_) return;
         proc_->deleteLater();
         proc_ = nullptr;
-        auto done = std::move(done_);
-        done_ = nullptr;
-        if (done) done(false, "could not start " + jobs::analysis_python() + " for the figure", "");
+        finish(false, "could not start " + jobs::analysis_python() + " for the figure", "");
     });
-    proc_->start(qs(jobs::analysis_python()), {qs(script), qs(folder), qs(out)});
+    proc_->start(qs(jobs::analysis_python()), {qs(script), qs(folder_), qs(out)});
 }
 
 std::string bundle_folder() {

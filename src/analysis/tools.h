@@ -13,6 +13,7 @@ int run_manifest(int argc, char** argv);    // an output's manifest; record or c
 int run_plane(int argc, char** argv);       // an image plane's sample points
 int run_compare(int argc, char** argv);     // A/B two grid sets of one snapshot
 int run_ics(int argc, char** argv);         // h-free initial conditions
+int run_demo_snapshot(int argc, char** argv); // the Custom job's demo snapshot (tool_demo.cc)
 int run_merge(int argc, char** argv);       // TNG chunks -> combined files
 int run_columns(int argc, char** argv);     // a stack's column copies
 int run_stack(int argc, char** argv);       // slice stacks, point or exact

@@ -1,0 +1,165 @@
+// The Explore tab's voids (tests/reference/gui/explore_voids.py, reviewed): the Overlays rows that find a 3D output's voids
+// (lamina voids --json in a helper process, one at a time, cached per output, density file stamp and smoothing),
+// choose which are drawn (ellipsoids or spheres of R_v, the other radius dashed, a size range and -- Luuk's choice 28
+// -- a depth: only voids with delta_min at or below it) and give the map its outlines, the centres' marks and the shown
+// field's own extrema (the catalogue's), the void under a click and a jump to its centre.
+#pragma once
+#include <QObject>
+
+class QProcess;
+
+#include <array>
+#include <functional>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
+
+#include <boost/json.hpp>
+
+#include "../analysis/explore_voids.h"
+#include "explore_canvas.h"
+
+class QCheckBox;
+class QComboBox;
+class QDoubleSpinBox;
+class QFormLayout;
+class QLabel;
+class QProcess;
+class QPushButton;
+class QTimer;
+class QWidget;
+
+namespace lamina::app {
+
+class VoidSigmaBox;
+
+// where the shown map lies: the plane's axis and position along it (Mpc), its two axes, their extent (Mpc), the
+// picture's size (image pixels), half the slab along the normal, the field, and how the map is smoothed
+struct SliceGeom {
+    int axis = 0;
+    double position = 0;
+    std::array<int, 2> rest{1, 2};
+    std::array<double, 2> lo{0, 0}, hi{1, 1};
+    double n0 = 1, n1 = 1, half = 0.5;
+    std::string field;
+    double smooth_mpc = 0;
+    bool smooth3d = false, compared = false;
+};
+
+// explore.heavy_ok: a heavy action (a void or critical-point search) started beside a DTFE run can push the run into
+// swap or get it killed (its auto-tuner budgets only from the memory free at its own start). True when no run is
+// going, or need_gb fits the free memory with 4 GB to spare (said on 'status'); else asks (confirm, default a dialog).
+bool heavy_ok(QWidget* owner, const std::string& title, const std::string& what, std::optional<double> need_gb,
+              const std::function<bool(const std::string&, const std::string&)>& confirm,
+              const std::function<void(const std::string&)>& status);
+// lamina-app --explore-steps sets this: it answers every heavy_ok question (title, text) in place of the hooks and the
+// dialog, so a test run beside a real DTFE run never waits on a dialog nobody sees. Unset in the app
+extern std::function<bool(const std::string&, const std::string&)> heavy_ok_test_answer;
+
+// work ahead (a search the user has not asked for yet): only with no DTFE run going and need_gb fitting the free
+// memory with 4 GB to spare; nice_child starts a process on a lower priority (Unix)
+bool ahead_room(std::optional<double> need_gb);
+void nice_child(QProcess* p);
+
+class VoidsPanel : public QObject {
+public:
+    // the rows go into 'form' (the Overlays tab); 'lamina' the program, 'cache_dir' its catalogues' folder
+    VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, std::string cache_dir);
+    ~VoidsPanel() override;
+
+    void set_output(std::shared_ptr<explore::OutputSet> o);    // the output shown (a search when ticked)
+    // the overlay for this map (nullopt: off, not applicable, not found yet)
+    std::optional<VoidLayer> layer(const SliceGeom& g);
+    // a click at image (x, y): the void there named under the rows (true when one was hit)
+    bool click(double x, double y);
+    std::string hover_text(double x, double y) const;          // the void under image (x, y), short, or ''
+    double sigma_now() const { return sigma_now_; }            // the committed smoothing (0: production)
+    bool searching() const;                                    // (not a search ahead)
+    // the shown output's catalogue found ahead while the voids are not ticked (true: started); ahead_done follows it
+    bool ahead();
+    std::function<void()> ahead_done;
+    bool running() const { return proc_ != nullptr; }          // a search, asked for or ahead
+
+    std::function<void()> changed;                             // the overlay changed: redraw
+    std::function<void(const std::string&)> status;
+    std::function<void(int axis, double mpc)> go_to;           // show the slice through this point along 'axis'
+    std::function<bool(const std::string&)> confirm;           // a long search: ask (default a dialog)
+    std::function<bool(const std::string&, const std::string&)> confirm_heavy;   // beside a DTFE run (title, text)
+
+    // the voids drawn on the map now as a CSV table (tools/void_outlines.write_csv + the drawn ellipsoid's columns);
+    // the path written; throws when no outline is drawn or the file cannot be written
+    std::string write_csv(const std::string& path) const;
+    bool outlines_shown() const;                               // outlines or marks on the map now
+    boost::json::object dump() const;                          // tests
+    QWidget* widget(const std::string& name) const;            // voids, shape, dashed, sigma, rmin, rmax, depth, go
+
+    // the 3D view (explore_3d_ui): the catalogue the rows draw (null: off, not found yet), its key, its rows in the
+    // Sizes range, how they are drawn, the inspected row
+    std::shared_ptr<const explore::VoidCatalogue> shown_catalogue() const;
+    std::string shown_key() const;
+    std::vector<int64_t> shown_rows() const;
+    bool ellipsoids() const;
+    bool dashed() const;
+    std::optional<int64_t> picked_row() const;
+    void pick_row(int64_t row);                                // inspect this row (as a click on its outline)
+    std::string info(int64_t row, bool short_text) const;      // void_info of the shown catalogue's row
+    // a figure grid panel's voids (explore_voids._panel_voids): its own output's catalogue at the committed smoothing,
+    // the rows in the Sizes range, the shape chosen; a catalogue not found yet is asked for (queued: one search at a
+    // time, the map's own first; 'changed' follows its arrival). Null when off, not applicable or not found yet.
+    std::shared_ptr<const explore::VoidSet> panel_set(std::shared_ptr<const explore::OutputSet> o);
+    int queued() const { return int(queue_.size()); }          // tests: grid panels' catalogues waiting
+
+private:
+    struct Entry {
+        std::shared_ptr<explore::VoidCatalogue> cat;
+        std::string error;
+    };
+    std::string key_of(const explore::OutputSet& o, double sigma) const;
+    const Entry* entry() const;                                // the shown output's, at the committed smoothing
+    std::optional<int64_t> pick(double x, double y) const;     // the row under image (x, y): outlines, then marks
+    void request();                                            // the shown output's catalogue
+    // output o's catalogue; 'queued' (a grid panel's): waits for the search running instead of stopping it, and asks
+    // nothing (the map's own search asked for this smoothing)
+    void request_for(std::shared_ptr<const explore::OutputSet> o, bool queued);
+    void next();                                               // the next catalogue a grid panel waits for
+    void start_search(std::shared_ptr<const explore::OutputSet> o, const std::string& key, bool queued, double cells);
+    void done(int code);
+    void stop();
+    void sync();                                               // enabled / tips / the sigma box's grid
+    void note();
+    void count_note();
+    void sigma_commit();
+    std::vector<int64_t> rows(const explore::VoidCatalogue& c) const;
+    std::string density_text(const explore::VoidCatalogue& c) const;
+
+    QWidget* owner_;
+    std::string lamina_, cache_dir_;
+    QCheckBox *tick_ = nullptr, *dashed_ = nullptr;
+    QComboBox* shape_ = nullptr;
+    VoidSigmaBox* sigma_ = nullptr;
+    QDoubleSpinBox *rmin_ = nullptr, *rmax_ = nullptr, *depth_ = nullptr;
+    QPushButton* go_ = nullptr;
+    QLabel *note_ = nullptr, *count_ = nullptr, *info_ = nullptr;
+    QTimer *tick_timer_ = nullptr, *pause_ = nullptr;
+    QFormLayout* form_;
+
+    std::shared_ptr<explore::OutputSet> out_;
+    double sigma_now_ = 0, sigma_back_ = 0;                    // the committed smoothing (0: production)
+    std::string refused_;
+    std::map<std::string, Entry> cache_;
+    QProcess* proc_ = nullptr;
+    std::string proc_key_;
+    std::shared_ptr<const explore::OutputSet> proc_out_;
+    bool proc_queued_ = false;                                 // the search running is a grid panel's
+    bool ahead_ = false;                                       // the search running is one ahead (ahead())
+    std::vector<std::shared_ptr<const explore::OutputSet>> queue_;      // grid panels' outputs waiting, in order
+    double t0_ = 0, est_ = 0;
+    // the last overlay: its outlines and marks (picks), the geometry it was made for
+    std::optional<SliceGeom> geom_;
+    explore::Overlay shown_;
+    int64_t shown_w_ = 0;                                               // the picture's larger side (pick reach)
+    std::optional<std::pair<std::string, int64_t>> picked_;             // (catalogue key, row)
+};
+
+}  // namespace lamina::app

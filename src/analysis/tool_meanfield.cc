@@ -35,7 +35,7 @@ using namespace mfdetail;
 namespace {
 
 template <class R>
-std::vector<double> divergence_in_memory(const std::string& vel_path, size_t n, double box) {
+std::vector<R> divergence_in_memory(const std::string& vel_path, size_t n, double box) {
     Padded<R> acc(n), comp(n);
     std::memset(acc.p, 0, acc.count * sizeof(R));
     const auto k_full = wavenumbers(int64_t(n), box, false), k_half = wavenumbers(int64_t(n), box, true);
@@ -83,11 +83,11 @@ std::vector<double> divergence_in_memory(const std::string& vel_path, size_t n, 
     FFT<R>::execute(c2r);
     FFT<R>::destroy(c2r);
     const R inv = R(1.0 / (double(n) * double(n) * double(n)));
-    std::vector<double> out(n * n * n);
+    std::vector<R> out(n * n * n);
 #pragma omp parallel for schedule(static)
     for (int64_t i = 0; i < int64_t(n); i++)
         for (size_t j = 0; j < n; j++)
-            for (size_t l = 0; l < n; l++) out[(size_t(i) * n + j) * n + l] = double(R(acc.real(size_t(i), j, l) * inv));
+            for (size_t l = 0; l < n; l++) out[(size_t(i) * n + j) * n + l] = R(acc.real(size_t(i), j, l) * inv);
     return out;
 }
 
@@ -203,6 +203,11 @@ void mean_field_components(const std::string& vel_path, int64_t n, double box_mp
 
 std::vector<double> mean_field_divergence(const std::string& vel_path, int64_t n, double box_mpc, int bytes) {
     if (bytes == 8) return divergence_in_memory<double>(vel_path, size_t(n), box_mpc);
+    const std::vector<float> f = divergence_in_memory<float>(vel_path, size_t(n), box_mpc);
+    return std::vector<double>(f.begin(), f.end());
+}
+
+std::vector<float> mean_field_divergence_f32(const std::string& vel_path, int64_t n, double box_mpc) {
     return divergence_in_memory<float>(vel_path, size_t(n), box_mpc);
 }
 

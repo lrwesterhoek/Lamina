@@ -31,6 +31,7 @@
 #include <regex>
 #include <set>
 #include <sstream>
+#include <thread>
 
 #include "cli.h"
 #include "fieldset.h"
@@ -58,12 +59,16 @@ constexpr int kRefused = 3;                     // exit status: the folder holds
 // --estimate: memory of a request per point (server records + finalize outputs + both sides' request and reply arrays)
 constexpr int64_t kRecBytes[2] = {46, 118};     // one stream's packed record, without / with the velocity gradient
 constexpr int64_t kPointBytes = 24 + 88 + 24 + 88;
-// --method exact: the program's memory per WINDOW cell for each stored field, and the share of the memory a window may
-// take when --slices-per-run is not given (the partitions' tessellations need the rest)
-const std::map<std::string, int64_t> kExactCellBytes{{"density", 86}, {"streams", 0}, {"caustic", 27},
-                                                     {"velocity", 108}, {"dispTrace", 282}, {"velDiv", 710}};
-constexpr double kExactMemoryShare = 0.30;
-constexpr int64_t kExactMaxSlicesPerRun = 64;
+// --method exact: the program's peak memory per WINDOW cell for each stored field (density with the stream counts,
+// then what each other field adds), measured on 17 Dec 2026 from the peak RSS of CPU runs of 8 and 24 slices with
+// '--ps-no-diagnostics' (the window cropped per partition, 3 partitions in flight; the 10 Dec model booked 2-4x
+// more); the run books 25% more. A run's slices: as many as fit in kExactMemoryShare of the memory, and in
+// kExactAvailableShare of what the other programs leave free when the stack starts, at most kExactMaxSlicesPerRun
+// (bigger runs load each partition for more slices: 32 slices of 1024^2 took 1.56x less time than four runs of 8)
+const std::map<std::string, int64_t> kExactCellBytes{{"density", 24}, {"streams", 0}, {"caustic", 6},
+                                                     {"velocity", 46}, {"dispTrace", 115}, {"velDiv", 262}};
+constexpr double kExactMemoryShare = 0.45, kExactAvailableShare = 0.75;
+constexpr int64_t kExactMaxSlicesPerRun = 128;
 // --method exact: partitions in flight per run, what the program's memory gate books for each once they all come from
 // the cache (LAMINA_CACHED_PARTITION_GB), and the RAM where an early-finished partition waits for the ordered merge
 constexpr int kExactMaxConcurrent = 3;
@@ -395,6 +400,12 @@ int64_t exact_cell_bytes(const std::vector<std::string>& fields) {
     return b;
 }
 
+// What the stack tool itself holds per window cell while the next run computes: one field's slices at a time
+// (store_run), the velocity's 12 bytes or 4
+int64_t exact_driver_bytes(const std::vector<std::string>& fields) {
+    return std::find(fields.begin(), fields.end(), "velocity") != fields.end() ? 12 : 4;
+}
+
 // Python's float // float
 double py_floordiv(double a, double b) {
     const double mod = std::fmod(a, b);
@@ -407,8 +418,11 @@ double py_floordiv(double a, double b) {
 
 int64_t exact_slices_per_run(const Args& a, const std::vector<std::string>& fields, int64_t nu, int64_t nv) {
     if (a.slices_per_run > 0) return a.slices_per_run;
-    const double per_slice = double(nu * nv * exact_cell_bytes(fields)) * 1.25;
-    const int64_t fit = int64_t(py_floordiv(kExactMemoryShare * physical_memory_bytes(), per_slice));
+    const double per_slice = double(nu * nv) * (double(exact_cell_bytes(fields)) * 1.25 + double(exact_driver_bytes(fields)));
+    double room = kExactMemoryShare * physical_memory_bytes();
+    const double avail = available_memory_bytes();
+    if (avail > 0) room = std::min(room, kExactAvailableShare * avail);
+    const int64_t fit = int64_t(py_floordiv(room, per_slice));
     return std::max<int64_t>(1, std::min<int64_t>(kExactMaxSlicesPerRun, fit));
 }
 
@@ -872,6 +886,8 @@ std::vector<std::string> exact_command(const Args& a, const std::string& binary,
     cmd.insert(cmd.end(), grids.begin(), grids.end());
     cmd.push_back("--exact");
     cmd.insert(cmd.end(), switches.begin(), switches.end());
+    // (the stack stores none of the diagnostic grids: the run leaves them out, 8 B a cell less and half the writing)
+    cmd.push_back("--ps-no-diagnostics");
     if (!a.no_vertex_mass) cmd.push_back("--ps-vertex-mass");
     if (!ics.empty()) cmd.insert(cmd.end(), {"--ps-lagrangian-input", ics});
     cmd.insert(cmd.end(), {"--run-mode", a.run_mode, "--tessellation-cache", cache});
@@ -885,91 +901,49 @@ std::vector<std::string> exact_command(const Args& a, const std::string& binary,
     return cmd;
 }
 
-// A window run's field as the stack stores it, (slices, nv, nu[, 3]) bytes in the stack's dtype, the velocities in
-// peculiar km/s; 'full' streams: the uncapped counts as uint32.
-struct WindowField {
-    std::vector<char> bytes;
+// One finished PS-DTFE run of the stack: its slices [k0, k1), the grids it wrote ('<root>.<suffix>' over the window's
+// 'count' cells, x slowest) and its wall time.
+struct ExactRunOut {
+    int64_t k0 = 0, k1 = 0;
+    std::string root, scratch;
+    std::array<int64_t, 3> count{};
+    double run_s = 0;
 };
 
-template <class T>
-void convert_window(const std::vector<T>& raw, const std::string& name, const std::array<int64_t, 3>& count, int comps,
-                    const std::array<int, 3>& ax, int64_t cap, float fscale, bool full, std::vector<char>& out) {
-    const int64_t ns = count[size_t(ax[0])], nu = count[size_t(ax[1])], nv = count[size_t(ax[2])];
-    const int64_t cells = ns * nv * nu;
-    auto src = [&](int64_t s, int64_t j, int64_t i) {
-        int64_t c[3];
-        c[ax[0]] = s;
-        c[ax[1]] = i;
-        c[ax[2]] = j;
-        return ((c[0] * count[1] + c[1]) * count[2] + c[2]) * comps;
-    };
-    const T sc = T(fscale);
-    auto at = [&](int64_t o) -> size_t { return size_t(o); };
-    if (name == "density") {
-        out.resize(size_t(cells) * 4);
-        float* o = reinterpret_cast<float*>(out.data());
-        for (int64_t s = 0, p = 0; s < ns; s++)
-            for (int64_t j = 0; j < nv; j++)
-                for (int64_t i = 0; i < nu; i++, p++) o[p] = float(raw[at(src(s, j, i))]);
-    } else if (name == "streams") {
-        out.resize(size_t(cells) * (full ? 4 : 2));
-        for (int64_t s = 0, p = 0; s < ns; s++)
-            for (int64_t j = 0; j < nv; j++)
-                for (int64_t i = 0; i < nu; i++, p++) {
-                    const T r = std::nearbyint(raw[at(src(s, j, i))]);
-                    if (full) {
-                        const double c = std::max(0.0, std::min(double(r), 4294967295.0));
-                        reinterpret_cast<uint32_t*>(out.data())[p] = uint32_t(c);
-                    } else {
-                        const double c = std::max(0.0, std::min(double(r), double(cap)));
-                        reinterpret_cast<uint16_t*>(out.data())[p] = uint16_t(c);
-                    }
-                }
-    } else if (name == "caustic") {
-        out.resize(size_t(cells));
-        for (int64_t s = 0, p = 0; s < ns; s++)
-            for (int64_t j = 0; j < nv; j++)
-                for (int64_t i = 0; i < nu; i++, p++)
-                    reinterpret_cast<uint8_t*>(out.data())[p] = uint8_t(int64_t(std::nearbyint(raw[at(src(s, j, i))])) & 0xFF);
-    } else if (name == "velocity") {
-        out.resize(size_t(cells) * 12);
-        float* o = reinterpret_cast<float*>(out.data());
-        for (int64_t s = 0, p = 0; s < ns; s++)
-            for (int64_t j = 0; j < nv; j++)
-                for (int64_t i = 0; i < nu; i++, p++) {
-                    const int64_t b = src(s, j, i);
-                    for (int c = 0; c < 3; c++) o[3 * p + c] = float(raw[at(b + c)] * sc);
-                }
-    } else if (name == "dispTrace") {
-        out.resize(size_t(cells) * 4);
-        float* o = reinterpret_cast<float*>(out.data());
-        for (int64_t s = 0, p = 0; s < ns; s++)
-            for (int64_t j = 0; j < nv; j++)
-                for (int64_t i = 0; i < nu; i++, p++) {
-                    const T x = raw[at(src(s, j, i))];
-                    const T m = std::isnan(x) ? x : std::max(x, T(0));
-                    o[p] = float(std::sqrt(m * sc));
-                }
-    } else if (name == "velDiv") {        // the grid's [j*3+i] = dv_j/dx_i: the trace is entries 0, 4, 8
-        out.resize(size_t(cells) * 4);
-        float* o = reinterpret_cast<float*>(out.data());
-        for (int64_t s = 0, p = 0; s < ns; s++)
-            for (int64_t j = 0; j < nv; j++)
-                for (int64_t i = 0; i < nu; i++, p++) {
-                    const int64_t b = src(s, j, i);
-                    o[p] = float(((raw[at(b)] + raw[at(b + 4)]) + raw[at(b + 8)]) * sc);
-                }
-    } else {
-        throw std::runtime_error("unknown field " + name);
+// Streams a window grid file in pieces of whole x-planes (at most ~64 MB each) and hands each cell's values to 'cell'
+// with the cell's index in the stack's (slice, row, column) order over the run's slices. Float32 or float64 files.
+template <class T, class Cell>
+void scan_window_file(std::ifstream& in, const std::string& path, const std::array<int64_t, 3>& count, int comps,
+                      const std::array<int, 3>& ax, Cell&& cell) {
+    const int64_t nu = count[size_t(ax[1])], nv = count[size_t(ax[2])];
+    // the stack index's stride along each grid axis: (s nv + j) nu + i, s = c[ax0], i = c[ax1], j = c[ax2]
+    int64_t st[3];
+    st[ax[0]] = nv * nu;
+    st[ax[1]] = 1;
+    st[ax[2]] = nu;
+    const int64_t plane = count[1] * count[2] * comps;
+    const int64_t per_read = std::max<int64_t>(1, (int64_t(64) << 20) / (plane * int64_t(sizeof(T))));
+    std::vector<T> buf;
+    for (int64_t x0 = 0; x0 < count[0]; x0 += per_read) {
+        const int64_t nx = std::min(per_read, count[0] - x0);
+        buf.resize(size_t(nx * plane));
+        if (!in.read(reinterpret_cast<char*>(buf.data()), std::streamsize(buf.size() * sizeof(T))))
+            throw std::runtime_error("cannot read " + path);
+        const T* r = buf.data();
+        for (int64_t x = x0; x < x0 + nx; x++)
+            for (int64_t y = 0; y < count[1]; y++) {
+                int64_t p = x * st[0] + y * st[1];
+                for (int64_t z = 0; z < count[2]; z++, p += st[2], r += comps) cell(p, r);
+            }
     }
 }
 
-std::vector<char> read_window(const std::string& root, const std::string& name, const std::array<int64_t, 3>& count,
-                              const Geometry& geo, double redshift, int64_t cap, bool full = false) {
+// Opens a window grid of the run: float32 or float64 (by its size), 'comps' values a cell.
+std::pair<std::string, bool> open_window_file(const ExactRunOut& r, const std::string& name, std::ifstream& in, int& comps) {
     const ExactSource& src = exact_sources().at(name);
-    const std::string path = path_parent(root) + "/" + path_name(root) + "." + src.suffix;
-    const int comps = src.suffix == "a_vel" ? 3 : src.suffix == "a_velGrad" ? 9 : 1;
-    const int64_t cells = count[0] * count[1] * count[2];
+    const std::string path = path_parent(r.root) + "/" + path_name(r.root) + "." + src.suffix;
+    comps = src.suffix == "a_vel" ? 3 : src.suffix == "a_velGrad" ? 9 : 1;
+    const int64_t cells = r.count[0] * r.count[1] * r.count[2];
     const int64_t n = cells * comps;
     struct stat st {};
     if (stat(path.c_str(), &st) != 0) throw std::runtime_error("[Errno 2] No such file or directory: '" + path + "'");
@@ -977,20 +951,105 @@ std::vector<char> read_window(const std::string& root, const std::string& name, 
     if (size != 4 * n && size != 8 * n)
         throw std::runtime_error(path_name(path) + " holds " + std::to_string(size) + " bytes, not the window's " +
                                  std::to_string(cells) + " x " + std::to_string(comps) + " values");
-    const double scale = src.exp != 0.0 ? std::pow(1.0 / (1.0 + redshift), src.exp) : 1.0;
-    const auto ax = plane_axes(geo.axis);
-    std::vector<char> out;
-    std::ifstream in(path, std::ios::binary);
-    if (size == 4 * n) {
-        std::vector<float> raw(static_cast<size_t>(n));
-        if (!in.read(reinterpret_cast<char*>(raw.data()), size)) throw std::runtime_error("cannot read " + path);
-        convert_window(raw, name, count, comps, ax, cap, float(scale), full, out);
+    in.open(path, std::ios::binary);
+    if (!in) throw std::runtime_error("cannot read " + path);
+    return {path, size == 8 * n};
+}
+
+// A window run's field as the stack stores it, (slices, nv, nu[, 3]) in the stack's dtype, the velocities in peculiar
+// km/s, into 'out' (null: not stored); the stream counts above 'cap' per slice into 'over' (sorted by their index in the
+// slice) and each slice's largest count into 'top'.
+template <class T>
+void convert_window_file(std::ifstream& in, const std::string& path, const std::string& name,
+                         const std::array<int64_t, 3>& count, int comps, const std::array<int, 3>& ax, int64_t cap,
+                         float fscale, char* out, std::vector<std::vector<std::pair<int64_t, uint64_t>>>* over,
+                         std::vector<uint32_t>* top) {
+    const int64_t per = count[size_t(ax[1])] * count[size_t(ax[2])];
+    const T sc = T(fscale);
+    if (name == "density") {
+        float* o = reinterpret_cast<float*>(out);
+        scan_window_file<T>(in, path, count, comps, ax, [&](int64_t p, const T* v) { o[p] = float(v[0]); });
+    } else if (name == "streams") {
+        uint16_t* o = reinterpret_cast<uint16_t*>(out);
+        scan_window_file<T>(in, path, count, comps, ax, [&](int64_t p, const T* v) {
+            const T r = std::nearbyint(v[0]);
+            const double c = std::max(0.0, std::min(double(r), 4294967295.0));
+            const uint32_t full = uint32_t(c);
+            const int64_t s = p / per;
+            if (full > (*top)[size_t(s)]) (*top)[size_t(s)] = full;
+            if (int64_t(full) > cap) (*over)[size_t(s)].push_back({p - s * per, full});
+            if (o) o[p] = uint16_t(std::min<int64_t>(full, cap));
+        });
+        for (auto& v : *over) std::sort(v.begin(), v.end());
+    } else if (name == "caustic") {
+        uint8_t* o = reinterpret_cast<uint8_t*>(out);
+        scan_window_file<T>(in, path, count, comps, ax,
+                            [&](int64_t p, const T* v) { o[p] = uint8_t(int64_t(std::nearbyint(v[0])) & 0xFF); });
+    } else if (name == "velocity") {
+        float* o = reinterpret_cast<float*>(out);
+        scan_window_file<T>(in, path, count, comps, ax, [&](int64_t p, const T* v) {
+            for (int c = 0; c < 3; c++) o[3 * p + c] = float(v[c] * sc);
+        });
+    } else if (name == "dispTrace") {
+        float* o = reinterpret_cast<float*>(out);
+        scan_window_file<T>(in, path, count, comps, ax, [&](int64_t p, const T* v) {
+            const T x = v[0];
+            const T m = std::isnan(x) ? x : std::max(x, T(0));
+            o[p] = float(std::sqrt(m * sc));
+        });
+    } else if (name == "velDiv") {        // the grid's [j*3+i] = dv_j/dx_i: the trace is entries 0, 4, 8
+        float* o = reinterpret_cast<float*>(out);
+        scan_window_file<T>(in, path, count, comps, ax,
+                            [&](int64_t p, const T* v) { o[p] = float(((v[0] + v[4]) + v[8]) * sc); });
     } else {
-        std::vector<double> raw(static_cast<size_t>(n));
-        if (!in.read(reinterpret_cast<char*>(raw.data()), size)) throw std::runtime_error("cannot read " + path);
-        convert_window(raw, name, count, comps, ax, cap, float(scale), full, out);
+        throw std::runtime_error("unknown field " + name);
     }
-    return out;
+}
+
+// Stores a finished run's slices in the stack: field by field (one field's slices in memory at a time), each slice
+// marked done once every field of it is on the disk; then the run's scratch folder goes. Runs beside the next run's
+// PS-DTFE (run_exact), so the stack tool's own work hides behind the program's.
+void store_run(const ExactRunOut& r, const std::vector<std::string>& fields, const Geometry& geo, double redshift,
+               int64_t cap, SliceWriter& wr) {
+    const auto ax = plane_axes(geo.axis);
+    const int64_t K = r.k1 - r.k0, per = geo.nv * geo.nu;
+    auto has = [&](const std::string& n) { return std::find(fields.begin(), fields.end(), n) != fields.end(); };
+    std::vector<double> mean(size_t(K), 0.0);
+    std::vector<uint32_t> top(size_t(K), 0);
+    std::vector<std::vector<std::pair<int64_t, uint64_t>>> over(static_cast<size_t>(K));
+    // the stream counts and the density first (every slice's largest count and mean density, stored or not)
+    std::vector<std::string> order{"streams", "density"};
+    for (const auto& n : fields)
+        if (n != "streams" && n != "density") order.push_back(n);
+    for (const auto& n : order) {
+        const bool store = has(n);
+        const StackField* sf = stack_field(n);
+        const size_t sb = size_t(per * sf->comps * sf->item);
+        std::vector<char> buf;
+        if (store || n == "density") buf.resize(sb * size_t(K));
+        std::ifstream in;
+        int comps = 1;
+        const auto [path, dbl] = open_window_file(r, n, in, comps);
+        const ExactSource& src = exact_sources().at(n);
+        const double scale = src.exp != 0.0 ? std::pow(1.0 / (1.0 + redshift), src.exp) : 1.0;
+        char* o = buf.empty() ? nullptr : buf.data();
+        if (dbl) convert_window_file<double>(in, path, n, r.count, comps, ax, cap, float(scale), o, &over, &top);
+        else convert_window_file<float>(in, path, n, r.count, comps, ax, cap, float(scale), o, &over, &top);
+        if (n == "density")
+            for (int64_t i = 0; i < K; i++) mean[size_t(i)] = np_mean_f32(reinterpret_cast<const float*>(o) + i * per, per);
+        if (store)
+            for (int64_t i = 0; i < K; i++) wr.write_rows(n, r.k0 + i, 0, o + size_t(i) * sb, sb);
+    }
+    for (int64_t i = 0; i < K; i++) {
+        int64_t saturated = 0;
+        if (has("streams")) {
+            wr.write_overflow(r.k0 + i, over[size_t(i)]);
+            saturated = int64_t(over[size_t(i)].size());
+        }
+        wr.finish(r.k0 + i, r.run_s / double(K), mean[size_t(i)], int64_t(top[size_t(i)]), saturated, " (its run's share)");
+    }
+    std::error_code ec;
+    fs::remove_all(r.scratch, ec);
 }
 
 // the float size of a PS-DTFE build by its name (jobs binary_name: 'PS-DTFE-double' is the DOUBLE=1 one; '' = the
@@ -1015,7 +1074,8 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
                     : cached_split(cache, combined, ics, binary_real_bytes(binary));
     const auto ax = plane_axes(geo.axis);
     const double d[3] = {head.box / double(vgrid[0]), head.box / double(vgrid[1]), head.box / double(vgrid[2])};
-    const std::string scratch = path_join(out, ".exact_run");
+    // two scratch folders: a run writes into one while the stack tool stores the run before it from the other
+    const std::string scratches[2] = {path_join(out, ".exact_run"), path_join(out, ".exact_run2")};
     const auto runs = runs_of(todo, k_run);
     log("   " + std::to_string(runs.size()) + " PS-DTFE run(s) of up to " + std::to_string(k_run) + " slices on the virtual " +
         std::to_string(vgrid[0]) + " x " + std::to_string(vgrid[1]) + " x " + std::to_string(vgrid[2]) + " grid, " +
@@ -1046,6 +1106,9 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
         setdefault("LAMINA_MERGE_STAGE_GB", g(kExactMergeParkGb));
         setdefault("LAMINA_MERGE_SPILL", "0");
     }
+    // no checkpoints of the merged window: the stack goes on from its last finished run anyway, and each would write
+    // the window's grids to the disk once more
+    setdefault("LAMINA_CHECKPOINT", "0");
     SliceWriter wr(out, fields, geo, todo.size(), log, cap);
     const std::string split_file = path_join(out, "gpu_split.json");
     json::object splits;
@@ -1055,9 +1118,22 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
     }
     int rc = 0;
     std::unique_ptr<Child> proc;
-    auto has = [&](const char* n) { return std::find(fields.begin(), fields.end(), n) != fields.end(); };
+    // the run before this one, stored by 'storer' while this one's PS-DTFE works (store_run)
+    std::optional<ExactRunOut> pending;
+    std::thread storer;
+    std::exception_ptr store_err;
+    auto store_wait = [&]() {
+        if (storer.joinable()) storer.join();
+        if (store_err) {
+            std::exception_ptr e = store_err;
+            store_err = nullptr;
+            std::rethrow_exception(e);
+        }
+    };
     try {
-        for (const auto& run : runs) {
+        for (size_t ri = 0; ri < runs.size(); ri++) {
+            const auto& run = runs[ri];
+            const std::string& scratch = scratches[ri % 2];
             const int64_t k0 = run.front(), k1 = run.back() + 1;
             std::string gpu_share;
             if (a.gpu_split == "share" && !a.gpu_share.empty() && a.gpu_share != "auto") gpu_share = a.gpu_share;
@@ -1095,7 +1171,6 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
                 window[size_t(axis)] = {(double(lc.first) + inset) * d[axis], (double(lc.first + lc.second) - inset) * d[axis]};
                 count[size_t(axis)] = lc.second;
             }
-            std::error_code ec;
             if (exists(scratch)) fs::remove_all(scratch);
             fs::create_directory(scratch);
             const std::string root = path_join(scratch, "w");
@@ -1112,6 +1187,16 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
             spec.pipe_stdout = true;
             spec.stderr_to_stdout = true;
             proc = std::make_unique<Child>(spec);
+            if (pending) {
+                storer = std::thread([&, r = *pending]() {
+                    try {
+                        store_run(r, fields, geo, head.redshift, cap, wr);
+                    } catch (...) {
+                        store_err = std::current_exception();
+                    }
+                });
+                pending.reset();
+            }
             std::map<std::string, std::string> notes;
             std::optional<std::map<int64_t, DepositTimes>> parts_split;
             static const std::regex re_parts(R"((\d+) of (\d+) partitions never reach)");
@@ -1141,27 +1226,13 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
                 }
             }
             const int rc_run = proc->wait();
+            const double run_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
             proc.reset();
             std::fflush(plog);
+            store_wait();
             if (rc_run != 0)
                 throw std::runtime_error("PS-DTFE failed (" + std::to_string(rc_run) + ") on slices " + std::to_string(k0 + 1) +
                                          ".." + std::to_string(k1) + "; its log: " + path_join(out, "exact.log"));
-            const double run_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count();
-            const std::vector<char> stm_b = read_window(root, "streams", count, geo, head.redshift, cap, true);
-            const uint32_t* stm = reinterpret_cast<const uint32_t*>(stm_b.data());
-            std::map<std::string, std::vector<char>> data;
-            for (const auto& n : fields) {
-                if (n == "streams") {
-                    std::vector<char> b(stm_b.size() / 2);
-                    for (size_t i = 0; i < b.size() / 2; i++)
-                        reinterpret_cast<uint16_t*>(b.data())[i] = uint16_t(std::min<int64_t>(stm[i], cap));
-                    data[n] = std::move(b);
-                } else {
-                    data[n] = read_window(root, n, count, geo, head.redshift, cap);
-                }
-            }
-            const std::vector<char> den_b = has("density") ? std::vector<char>() : read_window(root, "density", count, geo, head.redshift, cap);
-            const float* den = reinterpret_cast<const float*>(has("density") ? data["density"].data() : den_b.data());
             std::string msg = "   run of slices " + std::to_string(k0 + 1) + ".." + std::to_string(k1) + ": " + f("%.1f", run_s) + " s";
             for (const char* k : {"parts", "build"})
                 if (notes.count(k)) msg += ", " + notes[k];
@@ -1209,33 +1280,26 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
                 gl += "; deposits " + f("%.0f", s_g) + " s GPU, " + f("%.0f", s_c) + " s CPU";
                 log(gl);
             }
-            const int64_t per = geo.nv * geo.nu;
-            for (int64_t i = 0, k = k0; k < k1; i++, k++) {
-                for (const auto& n : fields) {
-                    const StackField* sf = stack_field(n);
-                    const size_t sb = size_t(per * sf->comps * sf->item);
-                    wr.write_rows(n, k, 0, data[n].data() + size_t(i) * sb, sb);
-                }
-                int64_t saturated = 0;
-                const uint32_t* sl = stm + i * per;
-                if (has("streams")) {
-                    std::vector<std::pair<int64_t, uint64_t>> big;
-                    for (int64_t p = 0; p < per; p++)
-                        if (int64_t(sl[p]) > cap) big.push_back({p, sl[p]});
-                    wr.write_overflow(k, big);
-                    saturated = int64_t(big.size());
-                }
-                uint32_t mx = 0;
-                for (int64_t p = 0; p < per; p++) mx = std::max(mx, sl[p]);
-                wr.finish(k, run_s / double(k1 - k0), np_mean_f32(den + i * per, per), int64_t(mx), saturated,
-                          " (its run's share)");
-            }
-            fs::remove_all(scratch, ec);
+            pending = ExactRunOut{k0, k1, root, scratch, count, run_s};
+        }
+        if (pending) {
+            const ExactRunOut r = *pending;
+            pending.reset();
+            store_run(r, fields, geo, head.redshift, cap, wr);
         }
     } catch (const Interrupted&) {
+        try {
+            store_wait();                       // (the run before is stored: its slices are finished)
+        } catch (...) {
+        }
         log("stopped (Ctrl-C): the finished slices are kept; the same command goes on from the next one");
         rc = 130;
     } catch (const std::exception& e) {
+        try {
+            store_wait();
+        } catch (const std::exception& e2) {
+            log(std::string("!! ") + e2.what());
+        }
         log(std::string("!! stopped: ") + e.what());
         log("   the finished slices are kept; the program's log: " + path_join(out, "exact.log"));
         rc = 1;
@@ -1249,10 +1313,11 @@ int run_exact(const Args& a, const std::string& combined, const std::string& ics
     }
     wr.close();
     std::fclose(plog);
-    if (rc != 0 && exists(scratch)) {
-        std::error_code ec;
-        fs::remove_all(scratch, ec);
-    }
+    for (const auto& sdir : scratches)
+        if (exists(sdir)) {
+            std::error_code ec;
+            fs::remove_all(sdir, ec);
+        }
     if (rc == 0) wr.summary();
     return rc;
 }
@@ -1332,7 +1397,8 @@ bool parse_args(int argc, char** argv, Args& a, int& rc) {
         ("out,o", po::value(&a.out), "the stack folder (default <snapdir>/pointeval_stack_<axis><nu>x<slices>, or "
                                      "exact_stack_..., '_sub' added for a --range or --window)")
         ("cache", po::value(&a.cache), "the tessellation cache, a local disk with room (~0.15 KB per vertex; default "
-                                       "<data root>/.dtfe-tessellation-cache)")
+                                       "<snapshot folder>/.dtfe-tessellation-cache, where Explore's Point values and "
+                                       "exact zooms look)")
         ("partition", po::value(&a.partition), "partitions per axis (default: the server's choice for the memory; exact: "
                                                "the split already in the cache, else the program's)")
         ("run-mode", po::value(&a.run_mode), "the program's thread budget: gentle, balanced or performance (default)")
@@ -1430,7 +1496,7 @@ int stack_main(Args& a) {
         if (!a.snap) die("--snap is required with --sim / LAMINA_SIM");
         try {
             snapdir = py_path(snapdir_path(sim, *a.snap));
-            near = py_path(require_data_root());
+            near = snapdir;               // (Explore's default folder too: one cache serves both)
         } catch (const std::exception& e) {
             die(e.what());
         }
@@ -1494,12 +1560,13 @@ int stack_main(Args& a) {
     std::cout << "Disk:   " << dl << "  = " << gb_text(double(total)) << " in " << out << " (free there: " << gb_text(free) << ")\n";
     if (exact) {
         const double win = double(k_run * pts_slice * exact_cell_bytes(fields));
-        const int64_t per_cell = 6 + 3 * has("velocity") + 7 * has("dispTrace") + 9 * vel_grad;
+        const int64_t per_cell = 2 + has("caustic") + 3 * has("velocity") + 7 * has("dispTrace") + 9 * vel_grad;
         std::cout << "Runs:   " << k_run << " slices per PS-DTFE run (" << (ns + k_run - 1) / k_run
                   << " runs for the whole stack) on the virtual " << vgrid[0] << " x " << vgrid[1] << " x " << vgrid[2]
                   << " grid; a run's window holds about " << gb_text(win) << " beside the partitions' tessellations (memory "
                   << gb_text(physical_memory_bytes()) << "); each run also writes about "
-                  << gb_text(double(k_run * pts_slice * 4 * per_cell)) << " of grids into the stack folder before they are copied in\n";
+                  << gb_text(double(k_run * pts_slice * 4 * per_cell)) << " of grids into the stack folder, copied in while "
+                  << "the next run computes\n";
         const auto split = a.partition ? std::optional<std::array<int, 3>>(std::array<int, 3>{a.partition, a.partition, a.partition})
                                        : cached_split(cache, combined, ics, binary_real_bytes(a.binary));
         std::cout << "Cache:  " << cache << ": "

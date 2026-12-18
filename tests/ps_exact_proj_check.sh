@@ -10,6 +10,8 @@
 #   J6  with velocity (order-1 moments) and with the dispersion (order 2): projection vs r3d to float rounding (the
 #       dispersion, E[v^2] - E[v]^2, to 1e-3 of its peak), counts and flags but in grazed cells; a window and a seam window
 #       of the order-2 run == its full run
+#   J7  a window across the z seam == the full run; and the windows' column skip (exact_proj.h SlabFoot) changes no byte:
+#       each window with LAMINA_TEST_EXACT_NO_FOOTPRINT=1 gives the same files
 # Usage: tests/ps_exact_proj_check.sh [--no-build]   (--no-build is accepted and ignored)
 set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -24,9 +26,11 @@ SNAP="$TMP/waves.hdf5"
 [ -f "$SNAP" ] || "$PY" tests/generate_ps_test_data.py --out "$SNAP" --n 32 --box 100 --seed 9 --crossed-waves >/dev/null || { echo "FAIL data gen"; exit 1; }
 G=64
 # volume only: density, the multiplicity and counts, the caustics, the per-tetrahedron gradient (LAMINA_GPU=0: the CPU's deposit)
-BASE=(--grid $G --periodic --mpc-unit 1 --field density gradient --ps-caustics --per-tet-gradient --exact --max-concurrent 1)
+BASE=(--grid $G --periodic --mpc-unit 1 --field density gradient --ps-caustics --per-tet-gradient --exact --max-concurrent 1
+      --ps-tet-touch)   # (a whole-box run's '.tetTouch' is opt-in; J2 compares it)
 WA=(--grid-window 12.5 37.5 62.5 81.25 46.875 48.4375)
 WB=(--grid-window 87.5 112.5 62.5 81.25 46.875 48.4375)
+WZ=(--grid-window 12.5 37.5 62.5 81.25 96.875 103.125)   # across the z seam: z cells 62, 63, 0, 1
 run() { local out="$1"; shift; local t0=$SECONDS; env LAMINA_GPU=0 "$@" > "$out.log" 2>&1 || { echo "FAIL: $* (see $out.log)"; exit 1; }; echo "   $(basename "$out"): $((SECONDS - t0)) s"; }
 echo ">> volume-only exact deposits: projection (default) and r3d, full, windows, a 2x2x2 split"
 run "$TMP/proj"      "$PS_BIN" "$SNAP" "$TMP/proj"      "${BASE[@]}"
@@ -35,15 +39,26 @@ run "$TMP/proj_win"  "$PS_BIN" "$SNAP" "$TMP/proj_win"  "${BASE[@]}" "${WA[@]}"
 run "$TMP/proj_seam" "$PS_BIN" "$SNAP" "$TMP/proj_seam" "${BASE[@]}" "${WB[@]}"
 run "$TMP/proj_part" "$PS_BIN" "$SNAP" "$TMP/proj_part" "${BASE[@]}" --partition 2 2 2
 run "$TMP/proj_partwin" "$PS_BIN" "$SNAP" "$TMP/proj_partwin" "${BASE[@]}" --partition 2 2 2 "${WA[@]}"
+run "$TMP/proj_zseam" "$PS_BIN" "$SNAP" "$TMP/proj_zseam" "${BASE[@]}" "${WZ[@]}"
+# (the column skip on and off at 128^3 too: there the tetrahedra span 4-5 cells, past its size gate)
+BASE128=("${BASE[@]}"); BASE128[1]=128
+for w in win seam zseam; do
+    case $w in win) W=("${WA[@]}");; seam) W=("${WB[@]}");; zseam) W=("${WZ[@]}");; esac
+    run "$TMP/proj_${w}_nofoot" env LAMINA_TEST_EXACT_NO_FOOTPRINT=1 "$PS_BIN" "$SNAP" "$TMP/proj_${w}_nofoot" "${BASE[@]}" "${W[@]}"
+    run "$TMP/p128_${w}" "$PS_BIN" "$SNAP" "$TMP/p128_${w}" "${BASE128[@]}" "${W[@]}"
+    run "$TMP/p128_${w}_nofoot" env LAMINA_TEST_EXACT_NO_FOOTPRINT=1 "$PS_BIN" "$SNAP" "$TMP/p128_${w}_nofoot" "${BASE128[@]}" "${W[@]}"
+done
 echo ">> with velocity (order-1 moments) and the dispersion (order 2): projection and r3d"
-V1=(--grid $G --periodic --mpc-unit 1 --field density velocity --ps-caustics --per-tet-gradient --exact --max-concurrent 1)
-V2=(--grid $G --periodic --mpc-unit 1 --field density velocity dispersion gradient --ps-caustics --per-tet-gradient --exact --max-concurrent 1)
+V1=(--grid $G --periodic --mpc-unit 1 --field density velocity --ps-caustics --per-tet-gradient --exact --max-concurrent 1 --ps-tet-touch)
+V2=(--grid $G --periodic --mpc-unit 1 --field density velocity dispersion gradient --ps-caustics --per-tet-gradient --exact --max-concurrent 1 --ps-tet-touch)
 run "$TMP/vel1"     "$PS_BIN" "$SNAP" "$TMP/vel1" "${V1[@]}"
 run "$TMP/vel0"     env LAMINA_TEST_EXACT_R3D=1 "$PS_BIN" "$SNAP" "$TMP/vel0" "${V1[@]}"
 run "$TMP/disp1"    "$PS_BIN" "$SNAP" "$TMP/disp1" "${V2[@]}"
 run "$TMP/disp0"    env LAMINA_TEST_EXACT_R3D=1 "$PS_BIN" "$SNAP" "$TMP/disp0" "${V2[@]}"
 run "$TMP/disp1win" "$PS_BIN" "$SNAP" "$TMP/disp1win" "${V2[@]}" "${WA[@]}"
 run "$TMP/disp1seam" "$PS_BIN" "$SNAP" "$TMP/disp1seam" "${V2[@]}" "${WB[@]}"
+run "$TMP/disp1zseam" "$PS_BIN" "$SNAP" "$TMP/disp1zseam" "${V2[@]}" "${WZ[@]}"
+run "$TMP/disp1zseam_nofoot" env LAMINA_TEST_EXACT_NO_FOOTPRINT=1 "$PS_BIN" "$SNAP" "$TMP/disp1zseam_nofoot" "${V2[@]}" "${WZ[@]}"
 
 "$PY" - "$TMP" "$G" <<'PYEOF'
 import numpy as np, sys
@@ -142,6 +157,26 @@ for tag, win_p, lo in (("window", "disp1win", LO), ("seam window", "disp1seam", 
         f = grid("disp1", name); w = grid(win_p, name, 1, DIMS)
         ok = f is not None and w is not None and np.array_equal(window_of(f, lo, DIMS), w)
         say(ok, f"J6 order-2 {tag} == full {name:15s} identical bytes")
+# J7: across the z seam, and the column skip on and off
+ZSEAM, ZDIMS = (8, 40, 62), (16, 12, 4)
+for name, nc in SUMMED + tuple((c, 1) for c in COUNTS):
+    f = grid("proj", name, nc); w = grid("proj_zseam", name, nc, ZDIMS)
+    if f is None or w is None:
+        say(False, f"J7 z-seam window {name}: missing or wrongly sized"); continue
+    a = window_of(f, ZSEAM, ZDIMS)
+    if name in COUNTS:
+        say(np.array_equal(a, w), f"J7 z-seam window == full {name:15s} identical bytes")
+    else:
+        p = float(np.abs(a.astype(float) - w).max() / max(np.abs(a).max(), 1e-30))
+        say(p < 1e-5, f"J7 z-seam window == full {name:15s} peak-rel={p:.2e} (< 1e-5)")
+for on, off in (("proj_win", "proj_win_nofoot"), ("proj_seam", "proj_seam_nofoot"), ("proj_zseam", "proj_zseam_nofoot"),
+                ("disp1zseam", "disp1zseam_nofoot"), ("p128_win", "p128_win_nofoot"), ("p128_seam", "p128_seam_nofoot"),
+                ("p128_zseam", "p128_zseam_nofoot")):
+    files = sorted(q.name[len(on) + 1:] for q in tmp.glob(on + ".*") if not q.name.endswith(".log"))
+    same = [n for n in files if (tmp / f"{off}.{n}").is_file()
+            and (tmp / f"{on}.{n}").read_bytes() == (tmp / f"{off}.{n}").read_bytes()]
+    say(len(files) > 2 and len(same) == len(files),
+        f"J7 {on}: column skip on == off, {len(same)} of {len(files)} files identical bytes")
 print("ps_exact_proj_check:", "ALL PASS" if fails == 0 else f"{fails} FAILED")
 sys.exit(1 if fails else 0)
 PYEOF

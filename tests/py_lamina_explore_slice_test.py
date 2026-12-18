@@ -613,6 +613,62 @@ def t_full_load(tmp):
             f"{len(planes)} planes equal, a cut file: '{lost['read']}'")
 
 
+def t_load_rules(tmp):
+    """Which whole-grid loads Explore starts (round 8, the Mac's T7 analysis): a field computed from the velocity
+    (divergence, no mean-field grid) loads the velocity grid whole, its derived planes the same values with and without
+    that load; a grid with fast-read copies (bricks) gets no load of its own -- the velocity still does while fields are
+    computed from it; LAMINA_SLOW_DISK marks the plans of a slow disk; LAMINA_NO_DERIVED_LOAD turns the first rule off."""
+    rng = np.random.default_rng(11)
+    c = tmp / "lr"
+    n = 32
+    grid(c / "lr.a_den", n, rng=rng)
+    grid(c / "lr.a_vel", n, 3, rng=rng)
+    grid(c / "lr.a_streams", n, rng=rng, kind="streams")
+    (c / "lr.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 20, 0, 20, 0, 20]}))
+    root = tmp / "nodata"
+    root.mkdir(parents=True, exist_ok=True)
+    lr = str(c / "lr")
+    # budget 1 MB (three quarters: 750 kB): every grid here fits whole; eager reads only up to 100 kB
+    env = {**os.environ, "LAMINA_GUI_CUBE_GB": "0.001", "LAMINA_CUBE_EAGER_BYTES": "100000"}
+
+    def run(reqs, extra=None):
+        pr = subprocess.run([str(LAMINA), "explore", "slice", "--root", str(root), "--dir", str(c)],
+                            input=json.dumps(reqs), capture_output=True, text=True, timeout=600, env={**env, **(extra or {})})
+        assert pr.returncode == 0, pr.stderr[-800:]
+        return json.loads(pr.stdout)
+
+    div = [{"output": lr, "name": "divergence", "component": "value", "axis": ax, "index": i, "gradient": "stored",
+            "smooth": 0.0, "edges": "wrap"} for ax, i in ((2, 5), (0, 9), (1, 30))]
+    load = {"output": lr, "name": "divergence", "component": "value", "gradient": "stored", "full_load": True}
+    got = run([load, load] + div)
+    first, again = got[:2]
+    assert first["plan"] and first["plan"]["kind"] == "cube" and first["plan"]["names"] == ["velocity"], first
+    assert first["plan"]["for_derived"] and first["plan"]["feeds_derived"] and first["ran"] and first["kept"], first
+    assert first["done"] == first["total"] == n ** 3 * 3 * 4, first
+    assert again["plan"] is None, again                                  # (kept: nothing to load)
+    cold = run(div, {"LAMINA_NO_DERIVED_LOAD": "1"})
+    for r, a, b in zip(div, got[2:], cold):
+        assert as_floats(a["values"]).tolist() == as_floats(b["values"]).tolist(), r
+    off = run([load], {"LAMINA_NO_DERIVED_LOAD": "1"})[0]
+    assert off["plan"] is None, off
+    # the density: a load of its own without copies, none with them; the velocity keeps its load (fields read it whole)
+    den = {"output": lr, "name": "density", "component": "value", "full_load": True}
+    vel = {"output": lr, "name": "velocity", "component": "x", "full_load": True}
+    before = run([den, vel], {"LAMINA_SLOW_DISK": "0"})
+    assert before[0]["plan"]["names"] == ["density"] and not before[0]["plan"]["feeds_derived"], before[0]
+    assert before[1]["plan"]["feeds_derived"] and not before[1]["plan"]["slow_disk"], before[1]
+    pr = subprocess.run([str(LAMINA), "bricks", lr, "--suffixes", "a_den,a_vel,a_streams"], capture_output=True,
+                        text=True, timeout=120)
+    assert pr.returncode == 0, pr.stderr[-800:]
+    stm = {"output": lr, "name": "streams", "component": "value", "full_load": True}
+    after = run([den, vel, stm], {"LAMINA_SLOW_DISK": "1"})
+    assert after[0]["plan"] is None and after[2]["plan"] is None, after
+    assert after[1]["plan"]["feeds_derived"] and after[1]["plan"]["slow_disk"] and after[1]["ran"], after[1]
+    nob = run([den], {"LAMINA_NO_BRICKS": "1"})[0]
+    assert nob["plan"] and nob["plan"]["names"] == ["density"], nob
+    return f"derived load {first['plan']['bytes']} B, {len(div)} derived planes equal, bricked grids skipped"
+
+
 def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
@@ -631,6 +687,9 @@ def main():
     check("whole grids loaded in the background: mapped (no copy) or the map's component; the planes from them, a "
           "stopped load, a file cut short under its mapping (grids.full_load_plan / load_full)",
           lambda: t_full_load(TMP / "full"), required=True)
+    check("which whole-grid loads start: the velocity for a field computed from it, none for a grid with fast-read "
+          "copies unless the derived fields need it, slow-disk marks (round 8)", lambda: t_load_rules(TMP / "lr"),
+          required=True)
     return summary()
 
 

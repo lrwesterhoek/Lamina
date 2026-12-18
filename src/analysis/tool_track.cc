@@ -30,6 +30,7 @@
 
 #include <omp.h>
 
+#include "spectral.h"
 #include "cli.h"
 #include "groupcat.h"
 #include "h5util.h"
@@ -341,6 +342,7 @@ int run_track(int argc, char** argv) {
                    "positive"), 2;
     if (o.smooth_mpc > 0 && o.smooth_cells > 0) return say("lamina track: give --smooth-mpc or --smooth-cells, not both"), 2;
     if (threads > 0) omp_set_num_threads(threads);
+    fftw_threads(omp_get_max_threads());          // the catalogues it builds: their smoothing and Hessian FFTs threaded
     if (box_mpc > 0) ov.box_mpc = box_mpc;
     ov.estimator = estimator;
     h5::quiet();

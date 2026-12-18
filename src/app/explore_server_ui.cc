@@ -217,6 +217,11 @@ bool ServerPanel::running_for(const ex::OutputSet* o) const { return running_ &&
 
 int ServerPanel::n_partitions() const { return running_ ? parts_.load() : 0; }
 
+std::string ServerPanel::cache_dir_for(const ex::OutputSet& o) const {
+    if ((running_ || starting_) && same(server_output_.get(), &o)) return server_cache_;
+    return ss(cache_->text());
+}
+
 std::string ServerPanel::state_text() const { return ss(state_->text()); }
 std::string ServerPanel::button_text() const { return ss(btn_->text()); }
 
@@ -364,8 +369,9 @@ void ServerPanel::start(bool confirm) {
         return;
     }
     double room = free_gb(cache);
+    const double need_gb = cost ? cost->cache_gb + (p.opts.flat_mesh ? cost->flat_gb : 0.0) : 0.0;   // .tess + .flat
     std::string moved;
-    if (cost && !cache_user_set_ && room < 1.1 * cost->cache_gb && !st.built &&
+    if (cost && !cache_user_set_ && room < 1.1 * need_gb && !st.built &&
         cached_partition_sets(cache, kw.snapshot, kw.lagrangian_input).empty()) {
         // the default folder's disk has no room (and holds none of them yet): the roomiest other disk with simulations
         std::string best;
@@ -378,7 +384,7 @@ void ServerPanel::start(bool confirm) {
             const double f = free_gb(r);
             if (f > best_free) best = r, best_free = f;
         }
-        if (!best.empty() && best_free >= 1.1 * cost->cache_gb) {
+        if (!best.empty() && best_free >= 1.1 * need_gb) {
             moved = pf(" (moved from %s: %.0f GB free there)", cache.c_str(), room);
             cache = (fs::path(best) / ".dtfe-tessellation-cache").generic_string();
             room = best_free;
@@ -388,7 +394,7 @@ void ServerPanel::start(bool confirm) {
         }
     }
     if (confirm && cost && cost->split && !st.ready) {
-        const std::string full = room >= 1.1 * cost->cache_gb
+        const std::string full = room >= 1.1 * need_gb
                                      ? std::string()
                                      : "\n\n⚠ Not enough room there: choose a tessellation folder on a disk with more "
                                        "free space (…).";
@@ -400,7 +406,7 @@ void ServerPanel::start(bool confirm) {
         const std::string text =
             pf("%s particles: one tessellation would need ~%.0f GB, more than the %.0f GB this machine allows a run. "
                "It is kept on disk as partitions instead:\n\n  folder  ~%.0f GB in %s  (%.0f GB free)%s\n  now  ",
-               commas(cost->particles).c_str(), cost->single_gb, cost->budget_gb, cost->cache_gb, cache.c_str(), room,
+               commas(cost->particles).c_str(), cost->single_gb, cost->budget_gb, need_gb, cache.c_str(), room,
                moved.c_str()) +
             first + full + "\n\nBuild it?";
         const bool go = confirm_build ? confirm_build(text)
@@ -424,6 +430,7 @@ void ServerPanel::start(bool confirm) {
     if (fd >= 0) ::close(fd);
     log_path_ = fd >= 0 ? tmpl : std::string();
     server_output_ = current_;
+    server_cache_ = cache;
     if (on_load_start) on_load_start();
     note_.clear();
     starting_ = true;

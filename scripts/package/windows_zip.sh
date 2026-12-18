@@ -125,13 +125,14 @@ for cmd in ([bash, "-c", "wget --version | head -1; command -v sed grep stat"], 
 PYEOF
 fi
 
-# a real run, not only --help: the demo's snapshot by the bundled Python, PS-DTFE on it, lamina voids on the grids
+# a real run, not only --help: the bundled Python's packages, the demo's snapshot (lamina demo-snapshot, as the app
+# makes it), PS-DTFE on it, lamina voids on the grids
 if [ -n "$PYRT" ]; then
     R="$WORK/smoke"; mkdir -p "$R"
     PYB="$PKG/python-runtime/python.exe"
     E=(env -i HOME="$R" PATH="$SYS/System32:$SYS" SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" PYTHONNOUSERSITE=1)
     "${E[@]}" "$PYB" -c "import numpy, scipy, h5py, matplotlib.pyplot" \
-        && "${E[@]}" "$PYB" "$PKG/tests/generate_ps_test_data.py" \
+        && "${E[@]}" "$PKG/lamina.exe" demo-snapshot \
             --out "$(cygpath -w "$R/cw16.hdf5")" --n 16 --box 100 --amplitude-factor 1.5 --crossed-waves >/dev/null \
         && "${E[@]}" "$PKG/PS-DTFE.exe" "$R/cw16.hdf5" "$R/demo" --grid 16 --input-format 105 \
             --mpc-unit 1 --periodic --field density_a velocity_a --exact > "$R/ps.log" 2>&1 \

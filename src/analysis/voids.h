@@ -19,6 +19,10 @@ namespace lamina {
 // raw_radius.py).
 struct VoidSettings {
     double sigma_cells = 10.0;        // Gaussian smoothing of the contrast, in cells
+    // how a periodic 3D grid is smoothed: "real" in three float32 passes as scipy's gaussian_filter (Python's; a grid
+    // with edges always), "fourier" as one product in Fourier space (gaussian_filter_fourier: the same kernel, the result
+    // rounded once: the double-precision smoothing's float32 in nearly every cell, where the passes match it in ~3 of 4)
+    std::string smoothing = "real";
     int footprint = 11;               // the minima finder's box, in cells (odd)
     std::string criterion = "trace";  // "trace": sum of the Hessian eigenvalues > 0; "positive": all > 0; "none"
     double deep_threshold = -0.1;     // 'deep': the smoothed contrast at the minimum below this
@@ -127,6 +131,9 @@ private:
 
 // (rho - mean) / mean in place, float32 as calculate_density_contrast; returns the mean (float32).
 float density_contrast_inplace(Grid<float>& rho);
+// The catalogue's Gaussian smoothing of 'g' (in place) at sigma cells: on a periodic 3D frame with smoothing "fourier"
+// gaussian_filter_fourier, else scipy's gaussian_filter (mode 'wrap' on a periodic frame, 'reflect' on one with edges).
+void smooth_catalogue_field(Grid<float>& g, double sigma, const Frame& fr, const std::string& smoothing);
 
 // The full catalogue of a density grid in rho/rho_bar units (float32). 'rho' is consumed: on return it holds the
 // smoothed contrast. 'reload' gives the raw density again for the raw radii (the grid is not kept meanwhile);

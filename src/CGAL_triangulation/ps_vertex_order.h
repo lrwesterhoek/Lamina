@@ -12,6 +12,7 @@
 #include <utility>
 
 #include "triangulation_common.h"
+#include "cell_chunks.h"
 
 
 // strict lexicographic order of two Lagrangian points (a tessellation holds no point twice)
@@ -59,22 +60,35 @@ inline bool psCanonicalCell(Cell_handle const &c)
 }
 
 // The pass over the finite cells; returns how many it renumbers (none for a tessellation of lower dimension).
-// One thread per tessellation: CGAL keeps the compact container's bookkeeping in a cell's neighbour slot, so
-// renumbering a cell while another thread's iterator passes it would be a data race.
+// CGAL keeps the compact container's bookkeeping in a cell's neighbour slot, so renumbering a cell while an iterator
+// passes it would be a data race: in 3D the cells go in chunks whose handles one thread collects (cell_chunks.h), each
+// chunk's cells then renumbered on the free cores, each by one thread (a cell's renumbering reads only its vertices'
+// points). The numbering is the same at any split.
 inline size_t psCanonicalVertexOrder(DT &dt)
 {
     if ( dt.dimension() != NO_DIM ) return 0;
-    size_t changed = 0;
 #if NO_DIM==2
+    size_t changed = 0;
     for (DT::Finite_faces_iterator it = dt.finite_faces_begin(); it != dt.finite_faces_end(); ++it)
-#else
-    for (DT::Finite_cells_iterator it = dt.finite_cells_begin(); it != dt.finite_cells_end(); ++it)
-#endif
     {
         Cell_handle const c = it;
         if ( psCanonicalCell( c ) ) ++changed;
     }
     return changed;
+#else
+    std::atomic<size_t> changed{ 0 };
+    forFiniteCellChunks( dt, [&](Cell_handle const *cells, size_t const n)
+    {
+        chunkRanges( n, [&](size_t const lo, size_t const hi)
+        {
+            size_t k = 0;
+            for (size_t i = lo; i < hi; ++i)
+                if ( psCanonicalCell( cells[i] ) ) ++k;
+            changed.fetch_add( k, std::memory_order_relaxed );
+        } );
+    } );
+    return changed.load();
+#endif
 }
 
 // The pass after a tessellation is built; a tessellation loaded from the cache holds the order already.

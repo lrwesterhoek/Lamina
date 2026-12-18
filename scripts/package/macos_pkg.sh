@@ -149,12 +149,13 @@ fi
 for b in "$C/MacOS/lamina-app" "$TREE/lamina" "$TREE/DTFE" "$TREE/PS-DTFE"; do
     QT_QPA_PLATFORM=offscreen "$b" --help >/dev/null 2>&1 || { echo "error: $b does not start" >&2; "$b" --help 2>&1 | tail -5 >&2; exit 1; }
 done
-# a real run, not only --help: the demo's snapshot by the bundled Python, PS-DTFE on it (on the CPU: a build machine
-# may have no GPU), lamina voids on the grids (a library copied twice, two HDF5s in one process, shows only here)
+# a real run, not only --help: the bundled Python's packages, the demo's snapshot (lamina demo-snapshot, as the app
+# makes it), PS-DTFE on it (on the CPU: a build machine may have no GPU), lamina voids on the grids (a library copied
+# twice, two HDF5s in one process, shows only here)
 if [ -n "$PYRT" ]; then
     R="$WORK/smoke"; mkdir -p "$R"
     env -i HOME="$R" PATH=/usr/bin:/bin PYTHONNOUSERSITE=1 "$TREE/python-runtime/bin/python3" -c "import numpy, scipy, h5py, matplotlib.pyplot" \
-        && env -i HOME="$R" PATH=/usr/bin:/bin PYTHONNOUSERSITE=1 "$TREE/python-runtime/bin/python3" "$TREE/tests/generate_ps_test_data.py" \
+        && env -i HOME="$R" PATH=/usr/bin:/bin "$TREE/lamina" demo-snapshot \
             --out "$R/cw16.hdf5" --n 16 --box 100 --amplitude-factor 1.5 --crossed-waves >/dev/null \
         && env -i HOME="$R" PATH=/usr/bin:/bin LAMINA_GPU=0 "$TREE/PS-DTFE" "$R/cw16.hdf5" "$R/demo" --grid 16 --input-format 105 --mpc-unit 1 \
             --periodic --field density_a velocity_a --exact > "$R/ps.log" 2>&1 \

@@ -2,6 +2,10 @@
 #include "explore_slice.h"
 
 #include "../posix_compat.h"
+#ifdef __APPLE__
+#include <sys/mount.h>
+#include <sys/param.h>
+#endif
 #include <fftw3.h>
 #include <omp.h>
 #include <signal.h>
@@ -20,6 +24,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <set>
 #include <thread>
 #include <stdexcept>
@@ -164,15 +169,34 @@ std::atomic<int>& awaited_count() {
     static std::atomic<int>* n = new std::atomic<int>(0);
     return *n;
 }
-bool yield_to_maps(LoadProgress* progress, std::chrono::steady_clock::duration& left, std::atomic<bool>& waited) {
+// the colour ranges the user waits for (UrgentWork: the map shown in colours for now): work ahead pauses for them too,
+// so the shown map's whole-cube pass has the disk (the Mac's cold T7 output: 19.4 s to its colours beside the velocity's
+// pass ahead, 4.9 s without it)
+std::atomic<int>& urgent_count() {
+    static std::atomic<int>* n = new std::atomic<int>(0);
+    return *n;
+}
+// the thread-local marks of the thread whose work this is (taken where the work started: readers it spawns have none)
+struct AheadOf {
+    bool background = false, urgent = false, boosted = false;
+    MfPass* pass = nullptr;
+};
+AheadOf ahead_here() { return AheadOf{t_background > 0, t_urgent > 0, t_boosted, t_pass}; }
+// some map or the shown view's range may be waiting (cheap: three counters; yield_to_maps says whether to pause)
+bool maps_may_wait() { return foreground_count().load() > 0 || awaited_count().load() > 0 || urgent_count().load() > 0; }
+bool yield_to_maps(LoadProgress* progress, std::chrono::steady_clock::duration& left, std::atomic<bool>& waited,
+                   const AheadOf& me = ahead_here()) {
     // read afresh at every check: a map that comes to wait for this load promotes it (await_loading), and a load
     // that maps wait for must never pause for them (it did, read once: the map and its load each waited for the
     // other until the 30 s ran out -- the Mac's intermittent 31 s first velocity map)
     auto held = [&] {
         if (foreground_count().load() > 0) return true;
         if (progress && progress->awaited.load() > 0) return false;
-        const bool ahead = t_background > 0 || (progress && progress->background.load());
-        return ahead && awaited_count().load() > 0;
+        const bool ahead = me.background || (progress && progress->background.load());
+        if (!ahead) return false;
+        if (awaited_count().load() > 0) return true;
+        // (not a pass the urgent work waits on: boost asked, read afresh -- it goes on at once)
+        return !me.urgent && !me.boosted && !(me.pass && me.pass->boost.load()) && urgent_count().load() > 0;
     };
     if (left <= std::chrono::steady_clock::duration::zero() || !held()) return true;
     waited.store(true);
@@ -181,7 +205,12 @@ bool yield_to_maps(LoadProgress* progress, std::chrono::steady_clock::duration& 
         if (progress && progress->cancel.load()) return false;
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
     }
-    left -= std::chrono::steady_clock::now() - t0;
+    const auto dt = std::chrono::steady_clock::now() - t0;
+    left -= dt;
+    static const bool times = std::getenv("LAMINA_RANGE_TIMES") != nullptr;
+    if (times && dt > std::chrono::milliseconds(20))
+        std::fprintf(stderr, "range: %s ahead paused %.2f s for the user's reads or the shown map's range\n",
+                     progress ? "a grid load" : "a pass", std::chrono::duration<double>(dt).count());
     return true;
 }
 
@@ -225,19 +254,121 @@ std::optional<uint64_t> disk_of(int fd) {
     if (::fstat(fd, &st) != 0) return std::nullopt;
     return uint64_t(st.st_dev);
 }
+// ---- what was learnt of each disk, kept between sessions ('<lamina cache>/explore/disks-v2.tsv': the disk -- its
+// mount point on macOS, else its device number -- the readers its probe chose and its last measured read rate), so a
+// new session neither probes a known disk again nor preloads more than a slow one wants before it has measured it
+// (the Mac: reopened with the velocity in the file cache, the T7 gave no rate and one more 4.3 GB grid was preloaded).
+// LAMINA_NO_DISK_MEMORY=1: neither read nor kept
+struct DiskMemo {
+    int readers = 0;
+    double rate = 0;
+};
+std::string disk_name(int fd) {
+#ifdef __APPLE__
+    struct statfs sf {};
+    if (::fstatfs(fd, &sf) == 0 && sf.f_mntonname[0]) return std::string("mount:") + sf.f_mntonname;
+#endif
+    const auto d = disk_of(fd);
+    return d ? "dev:" + std::to_string(*d) : std::string();
+}
+std::string disk_memo_path() {
+    if (const char* e = std::getenv("LAMINA_NO_DISK_MEMORY"); e && *e && std::string(e) != "0") return "";
+    return cache_root() + "/explore/disks-v2.tsv";     // (v1: chosen by the probe's earlier rule, 1 for the T7)
+}
+std::map<std::string, DiskMemo>& disk_memo_locked() {     // (read once, under disk_lock)
+    static auto* m = [] {
+        auto* r = new std::map<std::string, DiskMemo>();
+        const std::string p = disk_memo_path();
+        if (p.empty()) return r;
+        std::ifstream in(p);
+        std::string line;
+        while (std::getline(in, line)) {
+            const auto a = line.find('\t'), b = a == std::string::npos ? a : line.find('\t', a + 1);
+            if (b == std::string::npos) continue;
+            DiskMemo d;
+            d.readers = std::clamp(std::atoi(line.substr(a + 1, b - a - 1).c_str()), 0, 16);
+            d.rate = std::atof(line.substr(b + 1).c_str());
+            (*r)[line.substr(0, a)] = d;
+        }
+        return r;
+    }();
+    return *m;
+}
+void save_disk_memo_locked() {
+    const std::string p = disk_memo_path();
+    if (p.empty()) return;
+    std::error_code ec;
+    fs::create_directories(fs::path(p).parent_path(), ec);
+    const std::string tmp = p + ".tmp" + std::to_string(::getpid());
+    {
+        std::ofstream out(tmp, std::ios::trunc);
+        if (!out) return;
+        char b[64];
+        for (const auto& [name, d] : disk_memo_locked()) {
+            std::snprintf(b, sizeof b, "\t%d\t%.6g\n", d.readers, d.rate);
+            out << name << b;
+        }
+    }
+    fs::rename(tmp, p, ec);
+    if (ec) fs::remove(tmp, ec);
+}
 int known_readers(int fd) {
     if (const int f = forced_readers()) return f;
     const auto d = disk_of(fd);
     if (!d) return 0;
+    const std::string name = disk_name(fd);
     std::lock_guard<std::mutex> l(disk_lock());
     const auto it = disk_readers_map().find(*d);
-    return it == disk_readers_map().end() ? 0 : it->second;
+    if (it != disk_readers_map().end()) return it->second;
+    const auto m = disk_memo_locked().find(name);
+    if (name.empty() || m == disk_memo_locked().end() || m->second.readers <= 0) return 0;
+    disk_readers_map()[*d] = m->second.readers;
+    return m->second.readers;
 }
 void note_readers(int fd, int k) {
     if (const auto d = disk_of(fd)) {
+        const std::string name = disk_name(fd);
         std::lock_guard<std::mutex> l(disk_lock());
         disk_readers_map()[*d] = k;
+        if (!name.empty()) {
+            disk_memo_locked()[name].readers = k;
+            save_disk_memo_locked();
+        }
     }
+}
+// ---- how fast a whole-file read went on the disk (bytes/s; the last one measured: not in the file cache before, no
+// other whole-file read beside it, pauses for maps left out). A slow disk (under 1.5 GB/s: a USB disk such as the T7,
+// ~0.9 GB/s; an internal SSD reads 5+) gets no preload of grids nothing needs whole (preload_next); LAMINA_SLOW_DISK=1
+// calls every disk slow, =0 none
+std::map<uint64_t, double>& disk_rate_map() {
+    static auto* m = new std::map<uint64_t, double>();
+    return *m;
+}
+void note_rate(int fd, double bps) {
+    if (const auto d = disk_of(fd)) {
+        const std::string name = disk_name(fd);
+        std::lock_guard<std::mutex> l(disk_lock());
+        disk_rate_map()[*d] = bps;
+        if (!name.empty()) {
+            disk_memo_locked()[name].rate = bps;
+            save_disk_memo_locked();
+        }
+    }
+}
+bool slow_disk_of(const std::string& path) {
+    if (const char* e = std::getenv("LAMINA_SLOW_DISK"); e && *e) return std::string(e) != "0";
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return false;
+    const auto d = disk_of(fd);
+    const std::string name = disk_name(fd);
+    ::close(fd);
+    if (!d) return false;
+    std::lock_guard<std::mutex> l(disk_lock());
+    if (const auto it = disk_rate_map().find(*d); it != disk_rate_map().end()) return it->second < 1.5e9;
+    const auto m = disk_memo_locked().find(name);         // (a rate measured in an earlier session)
+    if (name.empty() || m == disk_memo_locked().end() || !(m->second.rate > 0)) return false;
+    disk_rate_map()[*d] = m->second.rate;
+    return m->second.rate < 1.5e9;
 }
 
 // wait for the background load 'key' when one runs (grids._await_loading)
@@ -266,6 +397,34 @@ void await_loading(const std::string& key) {
     } awaited(job->progress);
     std::unique_lock<std::mutex> l(job->m);
     job->cv.wait(l, [&] { return job->done; });
+}
+
+// a whole grid file about to be read into the cube cache: when a background load of it runs (a map's own load or a
+// preload, FullLoader), wait for it rather than read the file a second time beside it. A map waits as for a z-plane
+// (await_loading: the load is the user's now); work ahead of the user waits quietly (the load keeps its place)
+void await_cube_load(const std::string& path) {
+    const auto id = file_identity(path);
+    if (!id) return;
+    const std::string key = "cube|" + *id;
+    if (!(t_background > 0 && t_urgent == 0 && !t_boosted)) {
+        await_loading(key);
+        return;
+    }
+    std::shared_ptr<LoadJob> job;
+    {
+        std::lock_guard<std::mutex> l(g_load_lock);
+        auto it = g_loading.find(key);
+        if (it == g_loading.end()) return;
+        job = it->second;
+    }
+    // (a map that comes to wait on this pass meanwhile -- boost -- makes the load the user's: await_loading's rules)
+    std::unique_lock<std::mutex> l(job->m);
+    while (!job->cv.wait_for(l, std::chrono::milliseconds(50), [&] { return job->done; }))
+        if (t_pass && t_pass->boost.load()) {
+            l.unlock();
+            await_loading(key);
+            return;
+        }
 }
 
 // ---- the mapped files' address ranges, for the SIGBUS handler: a page that cannot be read (its disk unplugged, the
@@ -367,12 +526,11 @@ int64_t recent_budget() { return std::max<int64_t>(int64_t(256) << 20, budget_no
 
 // under g_lock: the least recently used cubes dropped, the grids' own before the smoothed ones (a re-read is cheap, a
 // smoothing is not), until 'nbytes' more fit in the budget both share (grids._make_room)
-void make_room_locked(int64_t nbytes) {
+void make_room_locked(int64_t nbytes, int64_t budget = budget_now()) {
     int64_t used = 0;
     for (const auto& e : g_cubes) used += int64_t(e.second->size());
     for (const auto& e : g_comp) used += int64_t(e.second->size() * sizeof(float));
     for (const auto& e : g_smooth) used += int64_t(e.second->size() * sizeof(float));
-    const int64_t budget = budget_now();
     while (!g_cubes.empty() && used + nbytes > budget) {
         used -= int64_t(g_cubes.front().second->size());
         g_cubes.pop_front();
@@ -409,7 +567,7 @@ void warm(const std::string& path, const CubeBytes& c, LoadProgress* progress) {
     // chunks taken in file order by readers side by side, each chunk's pages then touched through the mapping. A
     // background load (load_full's: 'progress', on a thread making no map) lets maps being made go first
     // (yield_to_maps between chunks, at most 30 s in all). How many readers: the disk's (known_readers), else the
-    // first 2 chunks read by 1 and the next 6 by 4 decide it (4 only when they go 1.25x faster, pauses for maps left out); the choice is
+    // first 2 chunks read by 1, the next 4 by 2 and the next 6 by 4 decide it (below; pauses for maps left out); the choice is
     // kept for the disk only when it measured the disk: those chunks not in the file cache before (mincore), no
     // pause for a map between its chunks (the map that started the load is waited for before) and no other
     // whole-file read meanwhile
@@ -419,7 +577,13 @@ void warm(const std::string& path, const CubeBytes& c, LoadProgress* progress) {
     std::atomic<bool> stop{false}, waited{false};
     std::exception_ptr err;
     std::mutex err_lock;
-    const bool yields = progress && t_foreground == 0;
+    // who yields: a background load (progress), and a whole-file read made by work ahead of the user with none (the
+    // colour ranges' and planes' passes over a velocity grid: cached_cube on a BackgroundWork thread -- it read all
+    // 12.9 GB of a_vel beside the shown z map's own load on the Mac's T7, 18 s for that map instead of 4.9 s). The
+    // reader threads below have no marks of their own: the caller's, taken here
+    const AheadOf me = ahead_here();
+    const bool ahead_read = !progress && me.background && !me.urgent && !me.boosted && t_foreground == 0;
+    const bool yields = (progress && t_foreground == 0) || ahead_read;
     std::chrono::steady_clock::duration pause_left = std::chrono::seconds(30);
     std::mutex pause_lock;
     auto reader = [&](int64_t limit) {
@@ -428,10 +592,11 @@ void warm(const std::string& path, const CubeBytes& c, LoadProgress* progress) {
         try {
             for (;;) {
                 if (stop.load()) return;
-                if (progress && progress->cancel.load()) throw LoadCancelled("the load was stopped");
-                if (yields && foreground_count().load() > 0) {
+                if (progress && (progress->cancel.load() || (progress->cancel_too && progress->cancel_too->load())))
+                    throw LoadCancelled("the load was stopped");
+                if (yields && maps_may_wait() && !(ahead_read && me.pass && me.pass->boost.load())) {
                     std::lock_guard<std::mutex> l(pause_lock);         // (one reader waits, the others behind it)
-                    if (!yield_to_maps(progress, pause_left, waited)) throw LoadCancelled("the load was stopped");
+                    if (!yield_to_maps(progress, pause_left, waited, me)) throw LoadCancelled("the load was stopped");
                 }
                 const int64_t at = next.fetch_add(chunk);
                 if (at >= limit) {
@@ -467,41 +632,56 @@ void warm(const std::string& path, const CubeBytes& c, LoadProgress* progress) {
         for (auto& t : ts) t.join();
         return std::chrono::duration<double>(std::chrono::steady_clock::now() - t0 - (left0 - pause_left)).count();
     };
+    // (the file's first chunks in the file cache before: a read measured off the disk when hardly any, note_rate)
+    const double cached0 = c.mapped() ? resident_share(c.data(), 0, std::min<int64_t>(size, 8 * chunk)) : -1.0;
     struct Running {
         Running() { warms_running().fetch_add(1); }
         ~Running() { warms_running().fetch_sub(1); }
     } running;
     int k = known_readers(fd);
-    if (k == 0 && size >= 8 * chunk) {
+    if (k == 0 && size >= 12 * chunk) {
         if (yields) {                           // (the map that started this load reads first: no probe pause)
             std::atomic<bool> before{false};
-            if (!yield_to_maps(progress, pause_left, before)) {
+            if (!yield_to_maps(progress, pause_left, before, me)) {
                 ::close(fd);
                 throw LoadCancelled("the load was stopped");
             }
         }
-        const double cached = c.mapped() ? resident_share(c.data(), 0, 8 * chunk) : -1.0;
+        // the first 2 chunks by 1 reader, the next 4 by 2, the next 6 by 4: 4 only when clearly faster than both, else
+        // 2 unless clearly slower than 1. (The Mac's T7: its short probe reads put 2 readers 2-3% behind 1, yet a whole
+        // 12.9 GB read went ~1 s faster with 2 -- 14.7 s instead of 15.7 -- so only a 2 a tenth slower loses; 4 gained
+        // <= 1.28x there, an internal SSD >= 1.47x)
+        const double cached = c.mapped() ? resident_share(c.data(), 0, 12 * chunk) : -1.0;
         const bool alone = warms_running().load() == 1;
         const double t1 = run(1, 2 * chunk);
-        const double t4 = err ? 0.0 : run(4, 8 * chunk);
+        const double t2 = err ? 0.0 : run(2, 6 * chunk);
+        const double t4 = err ? 0.0 : run(4, 12 * chunk);
         if (!err) {
-            const double r1 = 2.0 * double(chunk) / std::max(t1, 1e-6), r4 = 6.0 * double(chunk) / std::max(t4, 1e-6);
-            k = r4 > 1.25 * r1 ? 4 : 1;
-            if (waited.load()) {                // (a pause between its chunks flatters the 4 readers a little: the
-                const int kk = known_readers(fd);   //  disk's choice if one came meanwhile, else 4 only when clear)
-                k = kk > 0 ? kk : r4 > 1.4 * r1 ? 4 : 1;   // (paused, Mac: T7 <= 1.28, SSD >= 1.47)
-            }
+            const double r1 = 2.0 * double(chunk) / std::max(t1, 1e-6), r2 = 4.0 * double(chunk) / std::max(t2, 1e-6),
+                         r4 = 6.0 * double(chunk) / std::max(t4, 1e-6);
+            // (a pause between its chunks flatters the later phases a little: then 4 only when clearer still)
+            const double m4 = waited.load() ? 1.4 : 1.25;
+            k = r4 > m4 * r1 && r4 > 1.1 * r2 ? 4 : r2 >= 0.9 * r1 ? 2 : 1;
+            if (waited.load())
+                if (const int kk = known_readers(fd); kk > 0) k = kk;   // (the disk's choice if one came meanwhile)
             const bool keep = cached >= 0 && cached < 0.05 && alone && warms_running().load() == 1 && !waited.load();
             if (keep) note_readers(fd, k);
             static const bool say = std::getenv("LAMINA_DISK_READERS_LOG") != nullptr;   // (timing checks)
             if (say)
-                std::fprintf(stderr, "lamina readers %s: 1 reader %.2f GB/s, 4 readers %.2f GB/s -> %d%s "
-                             "(in cache before %.0f%%%s%s)\n", fs::path(path).filename().generic_string().c_str(), r1 / 1e9, r4 / 1e9,
-                             k, keep ? ", kept for the disk" : "", 100.0 * cached, alone ? "" : ", another read",
-                             waited.load() ? ", paused for a map" : "");
+                std::fprintf(stderr, "lamina readers %s: 1 reader %.2f GB/s, 2 readers %.2f GB/s, 4 readers %.2f GB/s -> %d%s "
+                             "(in cache before %.0f%%%s%s)\n", fs::path(path).filename().generic_string().c_str(), r1 / 1e9,
+                             r2 / 1e9, r4 / 1e9, k, keep ? ", kept for the disk" : "", 100.0 * cached,
+                             alone ? "" : ", another read", waited.load() ? ", paused for a map" : "");
         }
     }
-    if (!err) run(k > 0 ? k : 4, size);
+    if (!err) {
+        const int64_t from = next.load();
+        const bool alone0 = warms_running().load() == 1;
+        const double t = run(k > 0 ? k : 4, size);
+        if (!err && cached0 >= 0 && cached0 < 0.05 && alone0 && warms_running().load() == 1 && size - from >= 4 * chunk &&
+            t > 0)
+            note_rate(fd, double(size - from) / t);
+    }
     ::close(fd);
     if (err) std::rethrow_exception(err);
 }
@@ -752,10 +932,12 @@ BackgroundWork::BackgroundWork() {
 }
 bool background_thread() { return t_background > 0; }
 UrgentWork::UrgentWork() {
+    urgent_count().fetch_add(1);
     if (t_urgent++ == 0 && t_background > 0) restore_thread_qos(t_qos_before);
 }
 UrgentWork::~UrgentWork() {
     if (--t_urgent == 0 && t_background > 0) (void)lower_thread_qos();
+    urgent_count().fetch_sub(1);
 }
 void set_gradient_sums(std::shared_ptr<GradientSums> g) {
     std::lock_guard<std::mutex> l(g_sums_lock);
@@ -855,9 +1037,9 @@ int64_t cube_room() {
     for (const auto& e : g_smooth) used += int64_t(e.second->size() * sizeof(float));
     return std::max<int64_t>(0, budget_now() - used);
 }
-void cap_cubes(bool on) {
-    g_capped = on;
-    if (on) drop_cubes();
+int64_t cap_cubes(bool on) {
+    g_capped = on;                       // first: a reader finishing now keeps nothing beyond the job's budget
+    return on ? drop_cubes() : 0;
 }
 int64_t cube_eager_bytes() { return std::min(kEagerBytes, budget_now()); }
 std::shared_ptr<const CubeBytes> kept_cube(const std::string& path) {
@@ -868,6 +1050,19 @@ std::shared_ptr<const CubeBytes> kept_cube(const std::string& path) {
 }
 std::shared_ptr<const CubeBytes> read_cube(const std::string& path, int64_t nbytes) {
     return cached_cube(path, nbytes, std::nullopt);
+}
+std::shared_ptr<const CubeBytes> mapped_grid(const std::string& path, int64_t nbytes, LoadProgress* progress) {
+    if (auto c = kept_cube(path); c && int64_t(c->size()) >= nbytes && !c->lost()) return c;
+    std::shared_ptr<CubeBytes> m = CubeBytes::map(path, nbytes);
+    if (!m) return nullptr;
+    {
+        ForegroundRead fg;          // (what the user waits for: never paused for maps; loads ahead pause for it)
+        warm(path, *m, progress);
+    }
+    if (m->lost())
+        throw std::runtime_error(fs::path(path).filename().generic_string() +
+                                 ": its disk stopped answering while it was read (unplugged?)");
+    return m;
 }
 
 // ------------------------------------------------------------------------------------------------ mapped cubes
@@ -935,14 +1130,21 @@ std::optional<std::string> file_identity(const std::string& path) {
     return key->path + "|" + std::to_string(key->mtime_ns) + "|" + std::to_string(key->size);
 }
 
+namespace {
+std::atomic<int64_t> g_closed_mapped{0};        // the mapped cubes the last drop closed (their bytes)
+}
+int64_t last_closed_mapped() { return g_closed_mapped.load(); }
+
 int64_t drop_cubes() {
     if (auto g = gradient_sums()) g->drop();
     std::lock_guard<std::mutex> l(g_lock);
-    int64_t freed = 0;
+    int64_t freed = 0, mapped = 0;
     g_drop_gen++;
     for (const auto& e : g_comp) freed += int64_t(e.second->size() * sizeof(float));
     g_comp.clear();
-    for (const auto& e : g_cubes) freed += int64_t(e.second->size());
+    for (const auto& e : g_cubes)                     // (a mapped cube's pages are the file's: macOS drops them itself)
+        (e.second->mapped() ? mapped : freed) += int64_t(e.second->size());
+    g_closed_mapped = mapped;
     for (const auto& e : g_smooth) freed += int64_t(e.second->size() * sizeof(float));
     for (const auto& w : g_windows) freed += int64_t(w.v->size());
     for (const auto& r : g_recent) freed += int64_t(r.v->size() * sizeof(double));
@@ -956,6 +1158,21 @@ int64_t drop_cubes() {
     g_mf_range.clear();
     return freed;
 }
+int64_t trim_cubes() {
+    std::lock_guard<std::mutex> l(g_lock);
+    auto used = [] {   // (the app's own bytes: a mapped cube's pages are the file's)
+        int64_t u = 0;
+        for (const auto& e : g_cubes)
+            if (!e.second->mapped()) u += int64_t(e.second->size());
+        for (const auto& e : g_comp) u += int64_t(e.second->size() * sizeof(float));
+        for (const auto& e : g_smooth) u += int64_t(e.second->size() * sizeof(float));
+        return u;
+    };
+    const int64_t before = used();
+    make_room_locked(0, std::min(budget_now(), kRunCubeBytes));
+    return before - used();
+}
+
 int64_t drop_smoothed3d(const OutputSet* keep) {
     std::set<std::string> files;
     if (keep)
@@ -1019,6 +1236,21 @@ std::shared_ptr<const CubeBytes> cached_map(const std::string& path, int64_t nby
 
 // the pipeline's fast-read copy of a grid file ('<dir>/bricks/<prefix>.<suffix>', bricks.h) while its manifest vouches
 // for it; checked again whenever the grid file's size or time changes (LAMINA_NO_BRICKS: never used)
+namespace {
+std::mutex g_whole_lock;
+std::set<std::string> g_whole_reads;           // outputs whose z-planes read a whole grid file (no fast-read copy)
+constexpr int64_t kWholeReadTipBytes = int64_t(1) << 30;
+void note_whole_read(const std::string& root) {
+    std::lock_guard<std::mutex> l(g_whole_lock);
+    g_whole_reads.insert(root);
+}
+}  // namespace
+
+std::set<std::string> take_whole_reads() {
+    std::lock_guard<std::mutex> l(g_whole_lock);
+    return std::exchange(g_whole_reads, {});
+}
+
 std::optional<BrickedGrid> bricks_of(const OutputSet& o, const FieldFile& ff) {
     static const bool off = std::getenv("LAMINA_NO_BRICKS") != nullptr;
     if (off || ff.path.size() <= o.root.size() + 1 || ff.path.compare(0, o.root.size() + 1, o.root + ".") != 0)
@@ -1097,6 +1329,7 @@ std::vector<double> raw_plane(const OutputSet& o, const FieldFile& ff, int axis,
             } catch (const std::exception&) {   // (a short read: the copy changed under us; the grid file then)
             }
         }
+    if (axis == 2 && !cube_kept(ff.path) && nbytes >= kWholeReadTipBytes) note_whole_read(o.root);
     if (axis == 2)
         if (const auto id = file_identity(ff.path)) await_loading("cube|" + *id);
     if (Bytes cube = cached_cube(ff.path, nbytes, axis)) {
@@ -1360,6 +1593,7 @@ GradPass gradient_pass(const OutputSet& o, const FieldFile* vf, const std::vecto
             }
         }
     };
+    await_cube_load(vf->path);                      // (a load of this grid running: its cube, not a second read)
     Bytes cube = cached_cube(vf->path, n * layer * bytes, std::nullopt);
     // slabs of 64 MB; planes normal to x sum every layer into a whole layer of their own, so the slabs read off the file
     // are larger for them (each slab is one sweep over those sums, which no cache holds), and the cached cube is one slab
@@ -1462,6 +1696,7 @@ std::vector<std::vector<double>> compute_gradient_planes(const OutputSet& o, con
                 cube = find_cube_locked(*ck);
             }
         } else {
+            await_cube_load(vf->path);              // (a load of this grid running: its cube, not a second read)
             cube = cached_cube(vf->path, n * layer, std::nullopt);
         }
         std::unique_ptr<ReadFd> in;
@@ -2394,22 +2629,32 @@ std::shared_ptr<const std::vector<float>> smoothed3d_cube(const OutputSet& o, co
     Bytes raw = cached_cube(f->path, nbytes, std::nullopt);
     if (!raw) raw = std::make_shared<const CubeBytes>(read_bytes(f->path, 0, nbytes));
     auto cube = std::make_shared<std::vector<float>>(static_cast<size_t>(cells));
+    // (the whole-grid conversions on every core, a plane or a chunk each: 1.5-3.5 s of a velocity's first 3D-smoothed
+    // 1024^3 map on one thread before; each value is made as before, so the same cube)
+    float* const dst = cube->data();
+    const char* const src = raw->data();
     if (f->ncomp == 1 && !is_curl_field(name)) {
-        for (int64_t i = 0; i < cells; i++) (*cube)[size_t(i)] = float(value_at(raw->data(), i, o.bytes));
+        const int64_t per = n * n;
+        parallel_for(n, 4, [&](int64_t p) {
+            for (int64_t i = p * per; i < (p + 1) * per; i++) dst[i] = float(value_at(src, i, o.bytes));
+        });
         gauss3d(*cube, n, n, n, sigma, o.wraps());
         const double factor = o.velocity_factor(name);
-        if (factor != 1.0)
-            for (float& v : *cube) v *= float(factor);
+        if (factor != 1.0) {
+            const float ff = float(factor);
+            parallel_for(n, 4, [&](int64_t p) {
+                for (int64_t i = p * per; i < (p + 1) * per; i++) dst[i] *= ff;
+            });
+        }
     } else {                                // a vector's or tensor's component: the map's values first, in chunks
         const int64_t chunk = std::max<int64_t>(1, int64_t(4) << 20);
-        std::vector<double> part;
-        for (int64_t s = 0; s < cells; s += chunk) {
-            const int64_t k = std::min(chunk, cells - s);
-            part.resize(size_t(k * f->ncomp));
-            for (int64_t i = 0; i < k * f->ncomp; i++) part[size_t(i)] = value_at(raw->data(), s * f->ncomp + i, o.bytes);
+        parallel_for((cells + chunk - 1) / chunk, 1, [&](int64_t c) {
+            const int64_t s = c * chunk, k = std::min(chunk, cells - s);
+            std::vector<double> part(size_t(k * f->ncomp));
+            for (int64_t i = 0; i < k * f->ncomp; i++) part[size_t(i)] = value_at(src, s * f->ncomp + i, o.bytes);
             const auto vals = component_values(o, name, part, k, component);
-            for (int64_t i = 0; i < k; i++) (*cube)[size_t(s + i)] = float(vals[size_t(i)]);
-        }
+            for (int64_t i = 0; i < k; i++) dst[s + i] = float(vals[size_t(i)]);
+        });
         raw.reset();
         gauss3d(*cube, n, n, n, sigma, o.wraps());
     }
@@ -2438,9 +2683,52 @@ std::optional<std::string> comp_key(const OutputSet& o, const std::string& name,
 }
 }  // namespace
 
+namespace {
+// the velocity grid is read whole by the fields computed from it (divergence, shear, ... where no mean-field grid is
+// written: an n-long spectral kernel along the plane's normal takes every plane of the cube)
+bool velocity_feeds_derived(const OutputSet& o) {
+    if (!o.file("velocity")) return false;
+    for (const auto& [nm, _] : o.derived_fields())
+        if (o.mean_field_file(nm).empty()) return true;
+    return false;
+}
+// the velocity grid whole in the cube cache for a field computed from it: its map's first pass then reads nothing, and
+// the load shows its progress (the Mac's T7: 15 s of a 12.9 GB read before the first divergence map, no bar before)
+std::optional<FullLoadPlan> velocity_load_plan(const std::shared_ptr<const OutputSet>& o, const std::string& name) {
+    const FieldFile* vf = o->file("velocity");
+    if (!vf) return std::nullopt;
+    const int64_t read = file_bytes(*o, "velocity");
+    if (read <= kEagerBytes || read > budget_now() * 3 / 4 || cube_kept(vf->path)) return std::nullopt;
+    const auto id = file_identity(vf->path);
+    if (!id) return std::nullopt;
+    if (auto g = o->bytes == 4 ? gradient_sums() : nullptr; g && g->holds(vf->path + "|" + *id, o->n))
+        return std::nullopt;                            // (the GPU keeps it: a pass reads nothing)
+    FullLoadPlan p;
+    p.names = {"velocity"};
+    p.bytes = read;
+    p.label = o->field_label(name);
+    p.output = o;
+    p.field = name;
+    p.component = "";
+    p.kind = "cube";
+    p.key = "cube|" + *id;
+    p.keys = {p.key};
+    p.for_derived = true;
+    p.feeds_derived = true;
+    p.slow_disk = slow_disk_of(vf->path);
+    return p;
+}
+}  // namespace
+
+bool slow_disk(const std::string& path) { return slow_disk_of(path); }
+
 std::optional<FullLoadPlan> full_load_plan(const std::shared_ptr<const OutputSet>& o, const std::string& name,
                                            const std::string& component, const std::string& gradient) {
-    if (!o || o->dim != 3 || o->parent || o->from_velocity(name, gradient)) return std::nullopt;
+    if (!o || o->dim != 3 || o->parent) return std::nullopt;
+    if (o->from_velocity(name, gradient))
+        return o->computes_mean_field(name, gradient) && !std::getenv("LAMINA_NO_DERIVED_LOAD")
+                   ? velocity_load_plan(o, name)
+                   : std::nullopt;
     const auto names = preview_names(*o, name);
     if (names.empty()) return std::nullopt;
     const int64_t budget = budget_now();
@@ -2454,6 +2742,20 @@ std::optional<FullLoadPlan> full_load_plan(const std::shared_ptr<const OutputSet
     p.output = o;
     p.field = name;
     p.component = component;
+    p.feeds_derived = names.size() == 1 && names[0] == "velocity" && velocity_feeds_derived(*o);
+    p.slow_disk = slow_disk_of(o->file(names[0])->path);
+    // grids with fast-read copies (bricks) read any plane of any axis off them in a fraction of a second: no whole
+    // load for their planes (on the Mac's T7 the density's 4.3 GB load, queued after a z map the copy had served
+    // already, held up the velocity the first divergence map waited for) -- unless the fields computed from the
+    // velocity grid need it whole anyway
+    if (!p.feeds_derived) {                            // (bricks_of: none under LAMINA_NO_BRICKS)
+        bool all = true;
+        for (const auto& nm : names) {
+            const FieldFile* f = o->file(nm);
+            all = all && f && bricks_of(*o, *f).has_value();
+        }
+        if (all) return std::nullopt;
+    }
     if (read <= budget * 3 / 4) {
         bool all = true;
         for (const auto& nm : names) {

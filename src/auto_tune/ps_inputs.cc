@@ -6,9 +6,13 @@
    floor (laneSpread). Partitions crop their grids to the Eulerian span of their kept tets (psSubgridBox); a single domain never
    crops. Partitions are equal slices of the Lagrangian box (periodic: [seam - L, seam), psPeriodicSeam replayed below), owned by
    the tets' centroids: particles binned on a B^NO_DIM grid, each bin's Eulerian extent per axis widened, then psSubgridBox's rule. */
+/* With 'window' (--grid-window, a split that crops each partition's grid: psOccupancyWindowCrop from a cached map, or
+   psOccupancyAfterBuild from the map its tessellation makes): the cells of each partition's crop of the window instead,
+   its span widened as the crop is made from the 64-bucket map (a bucket below, two above, two cells each side), and 0
+   for a partition that reaches no window cell (skipped, or cropped to one cell). */
 inline void psPartitionSpans(std::vector<Particle_data> const &p, User_options &u, double const padFrac[NO_DIM],
                              int const *userK, double (&cells)[7], double &cellsUser, double (&mean)[7],
-                             double &meanUser)
+                             double &meanUser, bool const window = false)
 {
     for (double &c : cells) c = 0.;
     cellsUser = 0.;
@@ -134,6 +138,12 @@ inline void psPartitionSpans(std::vector<Particle_data> const &p, User_options &
             auto mark = [&](int d, double a, double z) {   // planes floor(a) - 1 .. floor(z) + 1 on axis d (the
                                                            // sampled deposit's +-1 cell, psSubgridBox)
                 long lo0 = long( std::floor( a ) ) - 1, hi0 = long( std::floor( z ) ) + 1;
+                if ( window )
+                {   // the occupancy map's buckets (ps_serve.cc OCC_N = 64 over the box) and the crop's widening
+                    double const bc = double( G[d] ) / 64.;
+                    lo0 = long( std::floor( ( std::floor( double(lo0) / bc ) - 1. ) * bc ) ) - 3;
+                    hi0 = long( std::ceil( ( std::floor( double(hi0) / bc ) + 2. ) * bc ) ) + 3;
+                }
                 any[d] = true;
                 if ( full[d] ) return;
                 if ( hi0 - lo0 + 1 >= G[d] ) { full[d] = true; return; }
@@ -168,7 +178,32 @@ inline void psPartitionSpans(std::vector<Particle_data> const &p, User_options &
                 if ( e < 0 ) break;
             }
             double c = 1.;
-            for (int d=0; d<NO_DIM; ++d)
+            for (int d=0; d<NO_DIM and window; ++d)
+            {   // the window's cells on axis d that the partition's crop keeps: from the first covered one to the last
+                // (window-local), less the largest interior gap where the window is a whole periodic axis
+                long const wLo = long( u.psWindowLo[d] ), wD = long( u.psWindowDims[d] );
+                long len = 0;
+                if ( any[d] and full[d] ) len = wD;
+                else if ( any[d] )
+                {
+                    std::vector<char> cover( size_t( G[d] ), char(0) );
+                    int run = 0;
+                    for (int g=0; g<G[d]; ++g) { run += diff[d][size_t(g)]; cover[size_t(g)] = run > 0; }
+                    long first = -1, last = -1, gap = 0, cur = 0;
+                    for (long j=0; j<wD; ++j)
+                    {
+                        long g = wLo + j;
+                        if ( u.periodic ) g %= long( G[d] );
+                        bool const in = g >= 0 and g < long( G[d] ) and cover[size_t(g)];
+                        if ( in ) { if ( first < 0 ) first = j; else gap = std::max( gap, cur ); last = j; cur = 0; }
+                        else if ( first >= 0 ) ++cur;
+                    }
+                    if ( first >= 0 )
+                        len = ( u.periodic and wD == long( G[d] ) and first == 0 and last == wD - 1 ) ? wD - gap : last - first + 1;
+                }
+                c *= double( len );
+            }
+            for (int d=0; d<NO_DIM and not window; ++d)
             {
                 double span = G[d];
                 if ( any[d] and not full[d] )
@@ -367,6 +402,7 @@ struct AutoTunePSInputs
     bool userNonCubic = false;       // ... when its counts differ (the planner's n is then u.partition[0]: partsOf)
     double spanUser = 0.;            // ... and its largest sub-grid (psPartitionSpans; 0: unknown)
     double spanMeanUser = 0.;        // ... and the mean of its sub-grids
+    bool windowCrop = false;         // --grid-window and its partitions crop the window: the spans above are the crops
     AutoTunePS ps;                   // the PS flags
     double bCellDeposit = 0.;        // full-grid bytes per cell during the deposit (both passes)
     double bCell = 0.;               // ... the larger of the deposit and the post phase

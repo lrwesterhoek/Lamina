@@ -166,6 +166,8 @@ struct AutoTunePS
                                             // (the '_a' field: autoTuneFaceVelocity; not set = either pass)
     bool faceCompact = false;      // PS-DTFE: the face sums held once per face (a periodic box, no '--grid-window')
     bool noMassFlux = false;       // '--ps-no-mass-flux': no momentum face sums, no mass flux grid
+    bool noDiagnostics = false;    // '--ps-no-diagnostics': no hidden-stream flags, no tet-touch count
+    bool tetTouch = true;          // the tet-touch count grid (User_options::psTetTouchOut: a window run's, or '--ps-tet-touch')
     bool noStreamAverage = false;  // '--ps-no-stream-average': no per-tetrahedron gradient deposit, no stream-average grids
     unsigned streamTwins = 15u;    // '--ps-stream-twins': the twins it lets through (bit 0 gradient, 1 shear, 2 vorticity)
 };
@@ -334,10 +336,10 @@ inline double autoTunePSCountBytes(Field &f, AutoTunePS const &ps, int const pha
     double const R = double(sizeof(Real));
     double b = 0.;
     b += R;                                                    // stream_count (both phases)
-    b += R;                                                    // hidden_streams (both phases, DTFE.cpp)
+    if ( not ps.noDiagnostics ) b += R;                        // hidden_streams (both phases, DTFE.cpp)
     if ( phase == 0 )      b += 2.;                            // subSampleMassFlag + flippedFlag, the deposit's byte accumulators
     if ( ps.caustics )     b += R;                             // caustic_bits (psReserveGrids, DTFE.cpp)
-    if ( ps.exactDeposit ) b += R;                             // tet_touch    (psReserveGrids, DTFE.cpp)
+    if ( ps.exactDeposit and ps.tetTouch ) b += R;             // tet_touch    (psReserveGrids, DTFE.cpp)
     /* orientBits, the deposit's per-cell accumulator (ps_interpolation.cc): a CausticMask, not a byte, since the A4 indicator
        needs bit 8. Deposit phase only. Counted once per selected Quantities, like caustic_bits; with only one of the u/a pair
        deposited that over-counts slightly, deliberately (the safe rounding direction is up). */

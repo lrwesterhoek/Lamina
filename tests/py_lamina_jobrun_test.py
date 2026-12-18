@@ -429,6 +429,32 @@ def t_custom_sidecar(qa, w, tmp):
     return f"{got['app'][2]}; {len(got['app'][1])} files"
 
 
+def t_copies_job(tmp):
+    """The Runs tab's 'Make fast-read copies' as a queued job (lamina-only, no launcher twin): lamina coarse, then lamina
+    bricks with the drivers' 100 GB floor (here --keep-free-gb is met by asking for a tiny grid on the test disk, so
+    the copy is written whatever the disk holds: a refusal is a note, not a failure)."""
+    import numpy as np
+    d = tmp / "copies"
+    d.mkdir(exist_ok=True)
+    root = d / "ps_output"
+    np.arange(32 ** 3, dtype=np.float32).tofile(f"{root}.a_den")
+    entries = [{"kind": "copies", "spec": {"root": str(root), "title": "copies test"}, "title": "copies test",
+                "state": "waiting", "note": ""}]
+    f = tmp / "queue_copies.json"
+    f.write_text(json.dumps({"queue": entries, "wait": False, "stop_on_fail": True}))
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", LAMINA_GUI_NO_NOTIFY="1", LAMINA_REPO=str(REPO))
+    pr = subprocess.run([str(APP), "--run-queue", str(f)], capture_output=True, text=True, env=env, timeout=300)
+    assert pr.returncode == 0, pr.stderr[-800:]
+    got = json.loads(pr.stdout.strip().splitlines()[-1])
+    log = got["panel"]["log"]
+    assert f"lamina coarse {root}" in log and f"lamina bricks {root} --keep-free-gb 100" in log, log[-1500:]
+    row = got["after"]["rows"][0]
+    assert "2/2 steps OK" in row["text"] and "lamina coarse" in row["detail"], row
+    made = (d / "bricks" / "ps_output.a_den").is_file()
+    assert made or "no fast-read copies" in log, log[-1500:]
+    return f"{row['text']}; fast-read copy {'written' if made else 'refused by the disk floor (a note)'}"
+
+
 def app_part():
     if not APP.is_file():
         raise Skip("./lamina-app is not built (make lamina-app)")
@@ -455,6 +481,8 @@ def app_part():
           "failed, cannot be written, stopped mid-run)", lambda: t_app(qa, w, tmp), required=True)
     check("the demo as a queued Custom job: generated and run, its settings sidecar beside the outputs and the files "
           "it wrote (the Qt app == the launcher)", lambda: t_custom_sidecar(qa, w, tmp), required=True)
+    check("the Runs tab's 'Make fast-read copies' as a queued job: lamina coarse, then lamina bricks with the 100 GB "
+          "floor", lambda: t_copies_job(tmp), required=True)
     w.close()
 
 

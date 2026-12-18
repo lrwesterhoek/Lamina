@@ -170,11 +170,15 @@ def draw_flow(ax, f, um, size: float, width: float = 1.0) -> None:
         a = float(g["alpha"])
         col = tuple(g["colour"]) + (a,)
         white = all(float(v) > 0.99 for v in g["colour"])
-        ax.add_collection(LineCollection(segs, colors=[(0, 0, 0, 0.55 * a)],
-                                         linewidths=(1.6 if white else 2.0) * w * k,
-                                         capstyle="round", zorder=4))
-        ax.add_collection(LineCollection(segs, colors=[col], linewidths=(0.7 if white else 1.1) * w * k, capstyle="round",
-                                         zorder=5))
+        # the same pixels, faster: the limits are the map's, set by the caller (no data limits from tens of thousands
+        # of pieces), and the line takes the edge's paths instead of making them again (a Path per piece is most of
+        # the time of a figure with flow lines)
+        edge = LineCollection(segs, colors=[(0, 0, 0, 0.55 * a)], linewidths=(1.6 if white else 2.0) * w * k,
+                              capstyle="round", zorder=4)
+        line = LineCollection((), colors=[col], linewidths=(0.7 if white else 1.1) * w * k, capstyle="round", zorder=5)
+        line._paths = edge.get_paths()
+        ax.add_collection(edge, autolim=False)
+        ax.add_collection(line, autolim=False)
     if f.get("heads"):
         h = np.asarray(f["heads"], float)
         k0, k1 = um.k

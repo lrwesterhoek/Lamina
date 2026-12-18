@@ -13,7 +13,7 @@ namespace lamina::jobqueue {
 namespace jb = jobs;
 
 bool known_kind(const std::string& kind) {
-    if (kind == "voids" || kind == "columns" || kind == "meanfield") return true;
+    if (kind == "voids" || kind == "columns" || kind == "meanfield" || kind == "copies") return true;
     for (const char* k : kKinds)
         if (kind == k) return true;
     return false;
@@ -32,6 +32,7 @@ Built Built::of(const std::string& kind, const json::object& spec) {
     else if (kind == "voids") b.voids_ = VoidsJob::from_dict(spec);
     else if (kind == "columns") b.columns_ = ColumnsJob::from_dict(spec);
     else if (kind == "meanfield") b.meanfield_ = MeanFieldJob::from_dict(spec);
+    else if (kind == "copies") b.copies_ = CopiesJob::from_dict(spec);
     else throw std::invalid_argument("unknown job kind '" + kind + "'");
     return b;
 }
@@ -44,6 +45,7 @@ std::vector<jb::Step> Built::steps() const {
     if (voids_) return voids_->steps();
     if (columns_) return columns_->steps();
     if (meanfield_) return meanfield_->steps();
+    if (copies_) return copies_->steps();
     return plots_->steps();
 }
 
@@ -55,6 +57,7 @@ jb::Problems Built::problems() const {
     if (voids_) return voids_->problems();
     if (columns_) return columns_->problems();
     if (meanfield_) return meanfield_->problems();
+    if (copies_) return copies_->problems();
     return plots_->problems();
 }
 
@@ -66,6 +69,7 @@ std::string Built::summary() const {
     if (voids_) return voids_->summary();
     if (columns_) return columns_->summary();
     if (meanfield_) return meanfield_->summary();
+    if (copies_) return copies_->summary();
     return plots_->summary();
 }
 
@@ -75,6 +79,7 @@ json::object Built::to_dict() const {
     if (voids_) return voids_->to_dict();
     if (columns_) return columns_->to_dict();
     if (meanfield_) return meanfield_->to_dict();
+    if (copies_) return copies_->to_dict();
     return plots_->to_dict();
 }
 
@@ -228,6 +233,51 @@ std::string MeanFieldJob::summary() const {
     return "Mean-field grids: " + (title.empty() ? root : title) + (extra.empty() ? "" : " (+ " + extra + ")");
 }
 
+CopiesJob CopiesJob::from_dict(const json::object& d) {
+    CopiesJob j;
+    for (auto [k, out] : {std::pair<const char*, std::string*>{"root", &j.root}, {"title", &j.title}})
+        if (const json::value* v = d.if_contains(k)) {
+            if (!v->is_string()) throw std::invalid_argument(std::string("'") + k + "' is not text");
+            *out = std::string(v->as_string());
+        }
+    for (auto [k, out] : {std::pair<const char*, bool*>{"coarse", &j.coarse}, {"bricks", &j.bricks}})
+        if (const json::value* v = d.if_contains(k)) {
+            if (!v->is_bool()) throw std::invalid_argument(std::string("'") + k + "' is not true or false");
+            *out = v->as_bool();
+        }
+    return j;
+}
+
+json::object CopiesJob::to_dict() const {
+    return json::object{{"root", root}, {"title", title}, {"coarse", coarse}, {"bricks", bricks}};
+}
+
+std::vector<jb::Step> CopiesJob::steps() const {
+    const std::string lam = jb::places().repo + "/lamina", name = title.empty() ? root : title;
+    std::vector<jb::Step> out;
+    if (coarse) out.push_back(jb::Step{"Coarse copies " + name, {lam, "coarse", root}, jb::Env{}, "", ""});
+    if (bricks) {
+        char gb[32];
+        std::snprintf(gb, sizeof gb, "%g", kCopiesKeepFreeGb);
+        out.push_back(jb::Step{"Fast-read copies " + name, {lam, "bricks", root, "--keep-free-gb", gb}, jb::Env{}, "", ""});
+    }
+    return out;
+}
+
+jb::Problems CopiesJob::problems() const {
+    jb::Problems out;
+    if (!jb::detail::is_file(jb::places().repo + "/lamina")) out.emplace_back("error", "lamina is not built (make lamina)");
+    if (root.empty() || !(jb::detail::is_file(root + ".a_den") || jb::detail::is_file(root + ".den")))
+        out.emplace_back("error", "the run's density grid is gone" + (root.empty() ? std::string() : ": " + root));
+    if (!coarse && !bricks) out.emplace_back("error", "neither coarse nor fast-read copies chosen");
+    return out;
+}
+
+std::string CopiesJob::summary() const {
+    const std::string what = coarse && bricks ? "Coarse and fast-read copies" : coarse ? "Coarse copies" : "Fast-read copies";
+    return what + ": " + (title.empty() ? root : title);
+}
+
 std::string Built::advanced_text() const { return run_ ? jb::advanced_text(*run_) : ""; }
 
 QueuedJob QueuedJob::of(const Built& b) {
@@ -245,7 +295,7 @@ std::vector<std::string> fields_of(const std::string& kind) {
     for (const auto& kv : Built::of(kind, json::object{}).to_dict()) out.emplace_back(kv.key());
     if (heavy_kind(kind)) out.emplace_back("advanced");
     // the keys a dict holds only when set (left out at their defaults, so the default's dict is as before)
-    if (kind == "grids" || kind == "pipeline") out.insert(out.end(), {"keep_tess", "brick_grids", "mean_field_extra", "stream_twins",
+    if (kind == "grids" || kind == "pipeline") out.insert(out.end(), {"keep_tess", "brick_grids", "mean_field_grids", "mean_field_extra", "stream_twins",
                                                                      "density_weighted"});
     if (kind == "meanfield") out.insert(out.end(), {"extra", "defaults"});
     return out;

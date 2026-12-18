@@ -129,8 +129,13 @@ def t_cost():
             me = tess({"op": "cost", "snapshot": str(snap), "phase_space": ps, "ram": ram})[0]
             py = G.server_cost(snap, ps, int(ram))
             assert me["particles"] == py["particles"] and me["split"] == py["split"], (me, py)
-            for k in ("single_gb", "budget_gb", "cache_gb"):
+            for k in ("single_gb", "budget_gb"):
                 assert abs(me[k] - py[k]) <= 1e-12 * abs(py[k]), (k, me[k], py[k])
+            # the size on disk: measured bytes per vertex and padded copies (tess_cache.h), not the launcher's 4.1 x 150 B
+            copies = 1.5 if py["split"] else 1.73
+            for k, per in (("cache_gb", 145.0), ("flat_gb", 170.0)):
+                want = py["particles"] * copies * per / 1e9
+                assert abs(me[k] - want) <= 1e-12 * want, (k, me[k], want)
             n += 1
     assert tess({"op": "cost", "snapshot": str(TMP / "none.hdf5")})[0] is None
     return f"{n} cases"

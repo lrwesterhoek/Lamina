@@ -304,6 +304,7 @@ void ZoomPanel::dragged(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRe
     po.repo = repo_;
     po.ic_roots = ex::ic_search_roots(data_root_ ? data_root_() : std::string());
     if (server_ && server_->running_for(o.get())) po.server_partitions = server_->n_partitions();   // its cache
+    if (server_) po.cache_dir = server_->cache_dir_for(*o);   // the Tessellation folder chosen there
     po.make_dir = false;                          // first the plan alone: its region is the memory's key
     ex::ExactPlan plan;
     try {
@@ -534,6 +535,7 @@ bool ZoomPanel::carry(std::shared_ptr<const ex::OutputSet> o, const ex::ZoomRegi
                 po.repo = repo_;
                 po.ic_roots = ex::ic_search_roots(data_root_ ? data_root_() : std::string());
                 if (server_ && server_->running_for(o.get())) po.server_partitions = server_->n_partitions();
+                if (server_) po.cache_dir = server_->cache_dir_for(*o);   // the Tessellation folder chosen there
                 po.make_dir = false;
                 const ex::ExactPlan plan = ex::exact_zoom_plan(*o, z, po);
                 if (plan.cmd.empty()) continue;

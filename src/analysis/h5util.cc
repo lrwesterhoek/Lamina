@@ -189,6 +189,27 @@ static void rows_io(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, void* rbuf
 void read_rows(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, void* buf) {
     rows_io(dset, lo, n, memtype, buf, nullptr);
 }
+
+void read_row_list(hid_t dset, const std::vector<hsize_t>& rows, hid_t memtype, void* buf) {
+    if (rows.empty()) return;
+    const Shape s = shape_of(dset);
+    if (s.scalar() || s.dims.size() > 2) fail("read_row_list: a 1D or 2D dataset only");
+    const hsize_t cols = s.dims.size() == 2 ? s.dims[1] : 1, rank = hsize_t(s.dims.size());
+    std::vector<hsize_t> coords;
+    coords.reserve(size_t(rows.size() * cols * rank));
+    for (const hsize_t r : rows) {
+        if (r >= s.dims[0]) fail("read_row_list: row " + std::to_string(r) + " past the dataset's end");
+        for (hsize_t j = 0; j < cols; j++) {
+            coords.push_back(r);
+            if (rank == 2) coords.push_back(j);
+        }
+    }
+    const hsize_t npts = hsize_t(rows.size()) * cols;
+    Id fsp(check(H5Dget_space(dset), "Unable to get a dataspace"));
+    if (H5Sselect_elements(fsp, H5S_SELECT_SET, size_t(npts), coords.data()) < 0) fail("Unable to select rows");
+    Id msp(check(H5Screate_simple(1, &npts, nullptr), "Unable to make a dataspace"));
+    if (H5Dread(dset, memtype, msp, fsp, H5P_DEFAULT, buf) < 0) fail("Can't read data");
+}
 void write_rows(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, const void* buf) {
     rows_io(dset, lo, n, memtype, nullptr, buf);
 }

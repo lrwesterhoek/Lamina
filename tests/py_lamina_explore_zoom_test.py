@@ -165,6 +165,25 @@ def t_dtfe_and_gone():
     return f"DTFE mean density {den.mean():.3f}; '{out['note']}'"
 
 
+def _measured_size_model(want, part, lag_pad=8.0):
+    """The launcher assumed 4.1 copies of every particle in a split; lamina pads each partition by the Lagrangian
+    padding instead (tess_cache.h split_copies; 1.44 measured on TNG300-3 as 5^3): the built vertices, the GB they add
+    and their build/deposit/save seconds follow."""
+    if not want or not want.get("n_build") or not want.get("split"):
+        return want
+    side = float(want["particles"]) ** (1.0 / 3.0)
+    copies = 1.0
+    for p in part:
+        copies *= 1.0 + 2.0 * lag_pad * p / side
+    vpb = 6.0e6 / 0.884e9                                 # explore_zoom.cc kEstVerticesPerByte
+    bv_py = want["new_gb"] * 1e9 * vpb
+    bv = bv_py * copies / 4.1
+    want = dict(want)
+    want["new_gb"] = bv / vpb / 1e9
+    want["seconds"] += (bv - bv_py) * (2.7e-7 + 3.7e-6 + 1.0 / vpb / 1.5e8) / 3   # kEstDeposit/Build/Save, kEstConcurrency
+    return want
+
+
 def t_estimate():
     """The time estimate and question before a long exact zoom (explore_zoom.exact_zoom_estimate, _confirm_exact): a
     2x2x2 split with nothing cached (every partition built), then after that run (loaded or skipped by occupancy), then
@@ -180,7 +199,7 @@ def t_estimate():
     for step in range(2):
         py = XZ.exact_zoom_plan(o, 2, 12, [0, 1], a, a, 8, None, str(cache), 8)
         shutil.rmtree(Path(py["root"]).parent, ignore_errors=True)
-        want = XZ.ZoomMixin.exact_zoom_estimate(None, py)
+        want = _measured_size_model(XZ.ZoomMixin.exact_zoom_estimate(None, py), py["partition"])
         asked = []
         fake = type("Fake", (), {"confirm_exact": staticmethod(lambda t: asked.append(t) or False)})()
         XZ.ZoomMixin._confirm_exact(fake, want)
@@ -299,6 +318,21 @@ def t_qt_exact():
     np.testing.assert_array_equal(mplane(memo["map"]), mplane(m))
     assert not left["map"]["zoomed"] and "zoom left" in left["zoom"]["state"], left["zoom"]
     return f"{z['zoom']['state'][:60]}…; colours {m['lo']:.3f}..{m['hi']:.3f} kept, stretched {st['map']['lo']:.3f}.."
+
+
+def t_qt_exact_panel_folder():
+    """An exact zoom keeps its tessellation in the folder the Point values panel names (typed, or the roomier disk a
+    load moved it to), not a second copy beside the data."""
+    mine = TMP / "panel tess"
+    shutil.rmtree(mine, ignore_errors=True)
+    beside = build() / ".dtfe-tessellation-cache"
+    before = sorted(p.name for p in beside.glob("tess_*.tess")) if beside.is_dir() else []
+    d = app({"set": {"server_cache": str(mine)}}, {"set": SLICE}, {"drag": DRAG, "dump": True})
+    assert d[-1]["map"]["zoomed"], d[-1]["zoom"]
+    made = sorted(p.name for p in mine.glob("tess_*.tess"))
+    after = sorted(p.name for p in beside.glob("tess_*.tess")) if beside.is_dir() else []
+    assert made and after == before, (made, before, after)
+    return f"{len(made)} tessellation file(s) in the panel's folder, none added beside the data"
 
 
 def t_qt_magnify_back_slab():
@@ -477,6 +511,7 @@ check("the estimate and question before a long exact zoom (nothing cached, then 
       "explore_zoom.py", t_estimate)
 check("the Qt tab: an exact zoom of a dragged square (the same cells as lamina explore zoom), the map's colours kept "
       "(32) or stretched, from memory, Zoom out, the zoom left when the slice changes", t_qt_exact)
+check("the Qt tab: an exact zoom keeps its tessellation in the Point values panel's folder", t_qt_exact_panel_folder)
 check("the Qt tab: Magnify, Back through the view and the zoom level, a 3-cell slab's zoom (33)", t_qt_magnify_back_slab)
 check("the Qt tab: the figure grid's nested zoom evaluated by exact runs (the cells of lamina explore zoom), none "
       "started by a slice step, from the store, Evaluate", t_qt_grid_exact)

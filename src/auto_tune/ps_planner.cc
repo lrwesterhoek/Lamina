@@ -496,7 +496,15 @@ struct AutoTunePSPlanner : AutoTunePSInputs
     // ... the cells it allocates: under --grid-window the WHOLE window, whatever the split (psSubgridBox,
     // ps_interpolation.cc: every partition's sub-grid is the window, merged window-local, DTFE.cpp) -- the crop
     // above is per axis, so a window spanning x and y of a 4096^2 slice would book 723^2 cells at 6^3, not 4096^2
-    double subGridCells(int n) const { return u.psWindowOn ? gridTotal : gpuSubCells( n ); }
+    // -- unless the partitions crop it (windowCrop): then the largest crop measured on the particles (psPartitionSpans'
+    // window mode, n = 2 .. 6 and the user's split), else still the whole window
+    double subGridCells(int n) const { return u.psWindowOn ? windowSubCells( n ) : gpuSubCells( n ); }
+    double windowSubCells(int n) const
+    {
+        if ( not windowCrop or ( n < 2 and not isUserSplit( n ) ) ) return gridTotal;
+        if ( isUserSplit( n ) ) return spanUser > 0. ? std::min( spanUser, gridTotal ) : gridTotal;
+        return ( n <= 6 and spanCells[n] > 0. ) ? std::min( spanCells[n], gridTotal ) : gridTotal;
+    }
 
     // one partition's padding factor in an n^3 split (k spacings, or the Eulerian rule's floor)
     double padFactor(int n) const { return autoTunePadFactor( u, padFrac, n, N, kPartitionPadFloor ); }

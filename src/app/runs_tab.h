@@ -8,6 +8,7 @@
 #include <vector>
 
 #include <QWidget>
+class QShowEvent;
 
 #include "../analysis/runlog.h"
 
@@ -48,21 +49,26 @@ public:
     QTableWidget* table() const { return table_; }
     QPlainTextEdit* detail() const { return detail_; }
     QLineEdit* filter() const { return filter_; }
-    // the buttons by name: refresh, log, load, explore, voids, meanfield, reveal, trash (the Runs menu)
+    // the buttons by name: refresh, log, load, explore, voids, meanfield, copies, reveal, trash (the Runs menu)
     QPushButton* button(const std::string& what) const {
         return what == "refresh" ? b_refresh_ : what == "log" ? b_log_ : what == "load" ? b_load_
              : what == "explore" ? b_explore_ : what == "voids" ? b_voids_ : what == "meanfield" ? b_meanfield_
+             : what == "copies" ? b_copies_
              : what == "reveal" ? b_reveal_ : b_trash_;
     }
     std::function<void(const std::string&)> on_message;   // a line for the status bar
     std::function<void(const runlog::RunRecord&)> on_load_settings;   // Load settings: into the Grids / Custom tab
     std::function<void(const runlog::RunRecord&)> on_build_voids;     // Build void catalogue: a queued job
     std::function<void(const runlog::RunRecord&)> on_build_meanfield; // Write mean-field grids: a queued job
+    std::function<void(const runlog::RunRecord&)> on_build_copies;    // Make fast-read copies: a queued job
     std::function<void(const std::string&)> on_explore;               // Explore: the output root '<dir>/<prefix>'
     std::function<void()> on_rescanned;      // the runs were looked for again (Refresh, Move to Trash, a job's end)
     bool void_status = true;           // ask lamina for each run's catalogue state after a scan (tests: off)
     const std::map<std::string, std::pair<std::string, std::string>>& void_states() const { return void_states_; }
     void void_status_now();            // the states on this thread (tests)
+
+protected:
+    void showEvent(QShowEvent* e) override;  // shown again after a hidden 30 s tick: rescan
 
 private:
     void fill();
@@ -80,9 +86,10 @@ private:
     std::vector<size_t> rows_;                      // table row -> index into records_
     int generation_ = 0;
     QLineEdit* filter_;
-    QPushButton *b_refresh_, *b_log_, *b_load_, *b_explore_, *b_voids_, *b_meanfield_, *b_reveal_, *b_trash_;
+    QPushButton *b_refresh_, *b_log_, *b_load_, *b_explore_, *b_voids_, *b_meanfield_, *b_copies_, *b_reveal_, *b_trash_;
     std::map<std::string, std::pair<std::string, std::string>> void_states_;   // record path -> (state, why)
     int void_gen_ = 0;
+    bool stale_ = false;                            // a 30 s tick came while hidden
     QTableWidget* table_;
     QPlainTextEdit* detail_;
     QLabel* summary_;

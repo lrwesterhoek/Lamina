@@ -275,6 +275,7 @@ PipelineSpec PipelineSpec::from_dict(const json::object& d) {
     str("tess_cache", s.tess_cache);
     boolean("keep_tess", s.keep_tess);
     boolean("brick_grids", s.brick_grids);
+    boolean("mean_field_grids", s.mean_field_grids);
     str("mean_field_extra", s.mean_field_extra);
     str("stream_twins", s.stream_twins);
     str("density_weighted", s.density_weighted);
@@ -326,6 +327,7 @@ json::object PipelineSpec::to_dict() const {
     d["tess_cache"] = tess_cache;
     if (!keep_tess) d["keep_tess"] = false;     // (written only when off)
     if (!brick_grids) d["brick_grids"] = false;
+    if (!mean_field_grids) d["mean_field_grids"] = false;
     if (!mean_field_extra.empty()) d["mean_field_extra"] = mean_field_extra;   // (written only when set)
     if (!stream_twins.empty()) d["stream_twins"] = stream_twins;               // (written only when set)
     if (!density_weighted.empty()) d["density_weighted"] = density_weighted;   // (written only when set)
@@ -353,7 +355,7 @@ json::object PipelineSpec::to_dict() const {
 std::string PipelineSpec::memory_key() const {
     std::vector<std::string> ignore = {"sims",         "nu",     "force",  "plan_only", "adaptive",  "plan",
                                        "plan_key",     "figures_root", "center", "thickness",
-                                       "start_over",   "keep_tess", "brick_grids", "mean_field_extra"};
+                                       "start_over",   "keep_tess", "brick_grids", "mean_field_grids", "mean_field_extra"};
     for (const char* k : kPipelineRenderKeys) ignore.push_back(k);
     return memory_key_of(*this, ignore);
 }

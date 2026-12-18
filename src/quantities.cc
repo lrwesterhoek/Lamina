@@ -555,6 +555,14 @@ void Quantities::reserveMemory(size_t *gridSize, Field &field, User_options cons
 #endif
         default:               break;   // SIZE_AT_MERGE: the merge grows it
         }
+#ifdef PHASE_SPACE
+        // '--ps-no-diagnostics': no hidden-stream flags; the tet-touch count only where User_options::psTetTouchOut
+        // (pass_close.cc psExportStreams)
+        if ( want and psRun and psRun->psNoDiagnostics and std::strcmp( fi.name, "hidden_streams" ) == 0 )
+            want = false;
+        if ( want and psRun and not psRun->psTetTouchOut() and std::strcmp( fi.name, "tet_touch" ) == 0 )
+            want = false;
+#endif
         if ( want )
         {
             auto &v = this->*member;

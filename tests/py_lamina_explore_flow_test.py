@@ -10,7 +10,9 @@ uniform flow; each line's per-point flow across the slice and speed.
 Usage:  python3 tests/py_lamina_explore_flow_test.py      (exit 0 = pass; needs ./lamina)"""
 import json
 import os
+import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import numpy as np
@@ -200,6 +202,40 @@ def t_grid():
     own_files = sorted(p.name for p in own.glob("*.npy") if not p.name.endswith(".rho.npy"))
     assert own_files == py_files, ("not in lamina's cache", own_files, py_files)
     return f"{len(reqs)} outputs: values, samples, units, sources equal; {kept} cached flow grids identical files"
+
+
+def t_cache_cap():
+    """The flow grids kept on disk stay within their size cap (cache_cap_bytes; LAMINA_FLOW_CACHE_GB, 5 GB by
+    default): once one is written, the least recently used go first -- never one used in the last 10 minutes -- and a
+    grid read from the cache counts as used then."""
+    cap_dir = TMP / "cap_cache"
+    shutil.rmtree(cap_dir, ignore_errors=True)
+    o = next(o for o in OUTS if o.n == 32 and not F.flow_why(o))
+    base = dict(SETTINGS, op="grid", output=str(o.root), cache_dir=str(cap_dir))
+    lamina(ARGS, [base])
+    mine = sorted(p.name for p in cap_dir.glob("*.npy"))
+    assert mine, "nothing kept"
+    size = sum((cap_dir / p).stat().st_size for p in mine)
+    # four older files (an hour and more ago) and one from 5 minutes ago
+    now = time.time()
+    for i, age in enumerate((7200, 5400, 3600, 3700, 300)):
+        f = cap_dir / f"old{i}.npy"
+        f.write_bytes(b"x" * size)
+        os.utime(f, (now - age, now - age))
+    # a grid written anew (its file removed): the cap applies, the oldest go first, the recent one stays
+    for p in mine:
+        (cap_dir / p).unlink()
+    lamina(ARGS, [dict(base, cache_cap_bytes=3 * size)])
+    left = sorted(p.name for p in cap_dir.glob("*.npy"))
+    assert set(mine) <= set(left) and "old4.npy" in left, left
+    assert "old0.npy" not in left and "old1.npy" not in left, left
+    assert sum((cap_dir / p).stat().st_size for p in left) <= 3 * size, left
+    # read from the cache: its time is now (used), so it outlives older ones
+    for p in mine:
+        os.utime(cap_dir / p, (now - 9000, now - 9000))
+    lamina(ARGS, [base])
+    assert all((cap_dir / p).stat().st_mtime > now - 60 for p in mine)
+    return f"cap {3 * size} B: kept {left}"
 
 
 def t_series():
@@ -606,6 +642,7 @@ def t_particles():
 def main():
     check("seeds: numpy's default_rng jitter (lamina explore flow seeds == flow.seed_points)", t_seeds)
     check("the flow grid: block averages, units, samples, the cached .npy shared with Python", t_grid)
+    check("the flow grids kept on disk within their size cap, the least recently used let go first", t_cache_cap)
     check("the snapshots a line runs through, and why there are none (series, series_gap, flow_why)", t_series)
     check("the time steps and the rate dx/da between snapshots (Flow.steps, Flow.rate)", t_steps)
     check("path lines and streaklines, opacity bands and arrowheads (flow.compute == C++)", t_paths)

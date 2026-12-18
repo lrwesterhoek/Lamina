@@ -5,8 +5,10 @@
 #include "ps_point_eval_detail.h"
 
 #include "tessellation_cache.h"
+#include "cell_chunks.h"
 #include "../auto_tune.h"
 
+#include <mutex>
 #include <unordered_map>
 #include "../env_knobs.h"
 #include "../run_mode.h"
@@ -650,10 +652,38 @@ static void markOccupancy(std::vector<uint64_t> &occ, PosReal const eulerPos[NO_
     forEachBucketIn( lo, hi, nOcc, true, [&](size_t b) { occ[b >> 6] |= uint64_t(1) << (b & 63); } );
 }
 
-// The partition's occupancy map from its OWNED tetrahedra (the workers' own filters).
+// The partition's occupancy map from its OWNED tetrahedra (the workers' own filters). In 3D the cells go in chunks on
+// the free cores (cell_chunks.h), each thread marking a map of its own; the maps are OR-ed, so the map is the same at any split.
 static void computeOccupancy(DT &dt, ServePart &P, OccFrame const &F)
 {
     P.occ.assign( OCC_WORDS, 0 );
+#if NO_DIM == 3
+    std::mutex merge;
+    forFiniteCellChunks( dt, [&](Cell_handle const *cells, size_t const n)
+    {
+        chunkRanges( n, [&](size_t const lo, size_t const hi)
+        {
+            std::vector<uint64_t> occ( OCC_WORDS, 0 );
+            for (size_t i = lo; i < hi; ++i)
+            {
+                Cell_handle cell = cells[i];
+#ifdef PHASE_SPACE
+                PSCellGeometry geo;
+                Box boxCoordinates = P.opts.region;
+                if ( not psFilterCell( cell, P.opts, boxCoordinates, true, NULL, geo ) ) continue;
+                markOccupancy( occ, geo.eulerPos, F );
+#else
+                double rho[NO_DIM+1], vel[NO_DIM+1][noVelComp];
+                PosReal eulerPos[NO_DIM+1][NO_DIM], rawPos[NO_DIM+1][NO_DIM];
+                if ( not standardCell( cell, P.own, rho, vel, eulerPos, rawPos ) ) continue;
+                markOccupancy( occ, eulerPos, F );
+#endif
+            }
+            std::lock_guard<std::mutex> const lock( merge );
+            for (size_t w = 0; w < OCC_WORDS; ++w) P.occ[w] |= occ[w];
+        } );
+    } );
+#else
     for (PSFiniteCellIterator it = PS_PE_FINITE_BEGIN(dt); it != PS_PE_FINITE_END(dt); ++it)
     {
         Cell_handle cell = it;
@@ -669,6 +699,7 @@ static void computeOccupancy(DT &dt, ServePart &P, OccFrame const &F)
         markOccupancy( P.occ, eulerPos, F );
 #endif
     }
+#endif
 }
 
 #ifdef PHASE_SPACE
@@ -1538,13 +1569,29 @@ int psOccupancyTouchesWindow(User_options const &partOpts, User_options const &m
 // axis the window spans whole, the complement of the largest gap (a box that may wrap, as psSubgridBox's). Every tet that
 // reaches the window then reaches it inside the crop only, so the pass takes the same tets, units and cells: the grids
 // are the same bytes. Sets partOpts.psWindowCrop*; false (no crop) without a usable map or when the crop is the window.
+static bool windowCropFromMap(User_options &partOpts, User_options const &mainOpts, std::vector<uint64_t> const &occ,
+                              bool noReachCell = false);
+
 bool psOccupancyWindowCrop(User_options &partOpts, User_options const &mainOpts)
+{
+    partOpts.psWindowCropOn = false;
+    partOpts.psWindowCropLate = false;
+    if ( not mainOpts.psWindowOn ) return false;
+    std::vector<uint64_t> occ;
+    int const r = psReadOccupancyMap( partOpts, occ );
+    if ( r < 0 ) { partOpts.psWindowCropLate = true; return false; }   // no map yet: its tessellation makes one
+    if ( r == 0 ) return false;
+    return windowCropFromMap( partOpts, mainOpts, occ );
+}
+
+// ... the crop from a map (the file's, or the one a partition's tessellation just made: psOccupancyAfterBuild). A partition
+// whose map reaches no window cell: false (a run that planned by a map skipped it), or with noReachCell (the late crop: the
+// partition is planned and runs) the window's first cell alone, which no tet of it reaches
+static bool windowCropFromMap(User_options &partOpts, User_options const &mainOpts, std::vector<uint64_t> const &occ,
+                              bool const noReachCell)
 {
     using namespace psPointEvalDetail;
     partOpts.psWindowCropOn = false;
-    if ( not mainOpts.psWindowOn ) return false;
-    std::vector<uint64_t> occ;
-    if ( psReadOccupancyMap( partOpts, occ ) <= 0 ) return false;
     OccFrame const F = occFrameFrom( partOpts );
     Box const &b = mainOpts.regionOn ? mainOpts.region : mainOpts.boxCoordinates;
     double lo[NO_DIM], dx[NO_DIM];
@@ -1588,6 +1635,15 @@ bool psOccupancyWindowCrop(User_options &partOpts, User_options const &mainOpts)
         int d = NO_DIM - 1;
         while ( d >= 0 and ++idx[d] == bk[d].size() ) { idx[d] = 0; --d; }
         if ( d < 0 ) break;
+    }
+    if ( not any and noReachCell )
+    {
+        bool smaller = false;
+        for (int d = 0; d < NO_DIM; ++d) smaller = smaller or wD[d] > 1;
+        if ( not smaller ) return false;
+        partOpts.psWindowCropOn = true;
+        for (int d = 0; d < NO_DIM; ++d) { partOpts.psWindowCropLo[d] = size_t( wLo[d] ); partOpts.psWindowCropDims[d] = 1; }
+        return true;
     }
     if ( not any ) return false;   // (a partition the skip test would have dropped: leave it alone)
     size_t cropLo[NO_DIM], cropDims[NO_DIM];
@@ -1652,23 +1708,44 @@ bool psOccupancyMapPresent(User_options const &opts)
     return psReadOccupancyMap( opts, occ ) >= 0;
 }
 
-// A batch partition run with '--tessellation-cache' leaves the partition's occupancy map beside its cached tessellation when
-// none is there yet, so a later --grid-window run skips the partitions that never reach its window and a composite server
-// registers the partition without loading it. One pass of the cell filter, paid once.
-void psWriteOccupancyIfMissing(DT &dt, User_options &partOpts)
+// A batch partition's occupancy map, made once its tessellation is built or loaded (one pass of the cell filter on the free
+// cores), for two uses:
+//  - a partition run with '--tessellation-cache' leaves it beside its cached tessellation when none is there yet, so a later
+//    --grid-window run skips the partitions that never reach its window and a composite server registers the partition
+//    without loading it;
+//  - a --grid-window run that found no map when it planned the partition (psWindowCropLate: the run that builds the cache, or
+//    one without '--tessellation-cache') crops the partition's window from it as psOccupancyWindowCrop does from the file:
+//    the map is the one written, so the crop is the one a later run reads, and every tet that reaches the window reaches it
+//    inside the crop (the same tets, units and cells: the same bytes); one that reaches no window cell gets the window's first
+//    cell alone (nothing to deposit, as a planned run skips it). With a cache folder always (the tuner booked the
+//    crop); without one only for a window of at least 4M cells (the pass then costs less than the grids it saves);
+//    LAMINA_TEST_LATE_CROP_ALL=1 for any window.
+// Returns true when it cropped.
+bool psOccupancyAfterBuild(DT &dt, User_options &partOpts)
 {
 #ifdef PHASE_SPACE
     using namespace psPointEvalDetail;
-    if ( partOpts.tessellationCacheDir.empty() or not partOpts.psUseSubgrid ) return;
-    if ( TessellationCache::windowLoaded( dt ) ) return;                // only the window's cells: no map from them
-    if ( not TessellationCache::headerMatches( partOpts ) ) return;    // not cached: no map either
+    bool const late = partOpts.psWindowCropLate and partOpts.psWindowOn and not partOpts.psWindowCropOn;
+    partOpts.psWindowCropLate = false;
+    if ( not partOpts.psUseSubgrid ) return false;
+    if ( TessellationCache::windowLoaded( dt ) ) return false;          // only the window's cells: no map from them
     ServePart P;
     P.opts = partOpts;
-    if ( readOccupancy( P ) ) return;                                    // already there
+    bool const write = not partOpts.tessellationCacheDir.empty() and TessellationCache::headerMatches( partOpts )
+                       and not readOccupancy( P );                       // (cached, and no map there yet)
+    double windowCells = 1.;
+    for (int d = 0; d < NO_DIM; ++d) windowCells *= double( partOpts.psWindowDims[d] );
+    // (with a cache folder the tuner booked the crop whatever the window: so it crops even when nothing is written --
+    // the save refused for lack of disk, or a map there that failed the alpha check -- auto_tune.cc in.windowCrop)
+    bool const crop = late and ( write or not partOpts.tessellationCacheDir.empty() or windowCells >= double( 1 << 22 )
+                                 or Env::flag( "LAMINA_TEST_LATE_CROP_ALL" ) );
+    if ( not write and not crop ) return false;
     P.nVertices = uint64_t( dt.number_of_vertices() );
     computeOccupancy( dt, P, occFrameFrom( partOpts ) );
-    writeOccupancy( P );
+    if ( write ) writeOccupancy( P );
+    return crop and windowCropFromMap( partOpts, partOpts, P.occ, true );   // (a partition's options hold the run's window)
 #else
     (void)dt; (void)partOpts;
+    return false;
 #endif
 }

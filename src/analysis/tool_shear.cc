@@ -100,10 +100,14 @@ struct Shear {
     float factor = 1.0f;                // u-units -> km/s, applied as FieldSet.load does
 
     // every component's slabs; with 'cubes' (five n^3 grids), also the traceless components S_xx, S_xy, S_xz, S_yy,
-    // S_yz of every cell (from the 9-component gradient: sym(G) - tr/3, unsmoothed)
+    // S_yz of every cell (from the 9-component gradient: sym(G) - tr/3, unsmoothed). Where the cubes hold the very
+    // components the slabs would (the 5-component shear), no slabs: smoothed() cuts each from its cube in turn.
+    bool slabs_from_cubes(bool cube) const { return cube && ncomp == 5; }
     std::vector<std::unique_ptr<Slabs<T>>> slabs(int64_t n, int64_t r, std::vector<Grid<T>>* cubes = nullptr) {
         std::vector<std::unique_ptr<Slabs<T>>> out;
-        for (int c = 0; c < ncomp; c++) out.push_back(std::make_unique<Slabs<T>>(n, r));
+        const bool keep = !slabs_from_cubes(cubes != nullptr);
+        if (keep)
+            for (int c = 0; c < ncomp; c++) out.push_back(std::make_unique<Slabs<T>>(n, r));
         const size_t plane = size_t(n * n);
         auto scale = [&](T* a, size_t count) {
             if (factor == 1.0f) return;
@@ -117,7 +121,7 @@ struct Shear {
                                       for (int64_t i = 0; i < n; i++) {
                                           std::copy(x + size_t(i) * plane, x + size_t(i + 1) * plane, pl.data());
                                           scale(pl.data(), plane);
-                                          out[size_t(c)]->take_plane(i, pl.data());
+                                          if (keep) out[size_t(c)]->take_plane(i, pl.data());
                                           if (cubes)
                                               std::copy(pl.begin(), pl.end(), (*cubes)[size_t(c)].v.begin() +
                                                                                   long(size_t(i) * plane));
@@ -139,7 +143,7 @@ struct Shear {
                 T* a = pl[size_t(c)].data();
                 for (size_t q = 0; q < plane; q++) a[q] = buf[q * size_t(ncomp) + size_t(c)];
                 scale(a, plane);
-                out[size_t(c)]->take_plane(i, a);
+                if (keep) out[size_t(c)]->take_plane(i, a);
             }
             if (!cubes) continue;
             const size_t at = size_t(i) * plane;
@@ -164,12 +168,34 @@ struct Shear {
         return out;
     }
 
-    // magnitude and triaxiality of the three slices at sigma
-    void planes(const std::vector<std::unique_ptr<Slabs<T>>>& sl, double sigma, int64_t n,
+    // the three middle slices of every component smoothed at each sigma: out[k][c]. From the slabs, else (no slabs)
+    // from the unsmoothed cubes, one component's slabs at a time (the same values as the slabs held)
+    std::vector<std::vector<std::array<std::vector<T>, 3>>> smoothed(const std::vector<std::unique_ptr<Slabs<T>>>& sl,
+                                                                     const std::vector<Grid<T>>* cubes, int64_t n,
+                                                                     int64_t r, const std::vector<double>& sigmas) {
+        std::vector<std::vector<std::array<std::vector<T>, 3>>> out(sigmas.size());
+        for (int c = 0; c < ncomp; c++) {
+            std::unique_ptr<Slabs<T>> own;
+            const Slabs<T>* s = nullptr;
+            if (!sl.empty()) {
+                s = sl[size_t(c)].get();
+            } else {
+                own = std::make_unique<Slabs<T>>(n, r);
+                const T* x = (*cubes)[size_t(c)].v.data();
+                const size_t plane = size_t(n * n);
+#pragma omp parallel for schedule(static)
+                for (int64_t i = 0; i < n; i++) own->take_plane(i, x + size_t(i) * plane);   // each i its own slots
+                s = own.get();
+            }
+            for (size_t k = 0; k < sigmas.size(); k++) out[k].push_back(smoothed_slices(*s, sigmas[k]));
+        }
+        return out;
+    }
+
+    // magnitude and triaxiality of the three slices from the components' smoothed slices (one sigma's)
+    void planes(const std::vector<std::array<std::vector<T>, 3>>& comp, int64_t n,
                 std::array<std::vector<float>, 3>& mag, std::array<std::vector<float>, 3>& tri,
                 std::array<std::vector<double>, 3>& mag64, std::array<std::vector<double>, 3>& tri64) {
-        std::vector<std::array<std::vector<T>, 3>> comp;
-        for (int c = 0; c < ncomp; c++) comp.push_back(smoothed_slices(*sl[size_t(c)], sigma));
         for (int d = 0; d < 3; d++) {
             const size_t cells = size_t(n * n);
             std::vector<T> M(cells), Tr(cells);
@@ -288,13 +314,15 @@ void write_table(const std::string& out, const FieldSet& fs, Shear<T>& sh, int64
     std::vector<Grid<T>> cubes;
     if (cube)
         for (int k = 0; k < 5; k++) cubes.emplace_back(3, n, n, n);
-    const auto sl = sh.slabs(n, r, cube ? &cubes : nullptr);
+    auto sl = sh.slabs(n, r, cube ? &cubes : nullptr);
+    const auto comp = sh.smoothed(sl, cube ? &cubes : nullptr, n, r, sigmas);
+    sl.clear();
     TableWriter t(out);
     const char* names[2] = {"stats", "maps"};
     for (size_t k = 0; k < sigmas.size(); k++) {
         std::array<std::vector<float>, 3> mag, tri;
         std::array<std::vector<double>, 3> mag64, tri64;
-        sh.planes(sl, sigmas[k], n, mag, tri, mag64, tri64);
+        sh.planes(comp[k], n, mag, tri, mag64, tri64);
         if (k == 0) {
             // the three middle slices alone (what the Python reported before the whole-cube numbers), in doubles
             std::vector<double> m, w;
@@ -459,7 +487,11 @@ int run_shear(int argc, char** argv) {
         }
         const bool cube = stats == "cube";
         if (cube) {
-            const double need = 5.0 * double(n) * double(n) * double(n) * double(bytes);
+            // the five cubes and the slabs held beside them (one component's for the 5-component shear, nine of the
+            // 9-component gradient)
+            const double slab = 3.0 * double(2 * radius_of(std::max(sigma_stats, sigma_maps)) + 1) * double(n) *
+                                double(n) * double(bytes);
+            const double need = 5.0 * double(n) * double(n) * double(n) * double(bytes) + (ncomp == 5 ? 1 : 9) * slab;
             const double avail = available_memory_bytes();
             if (avail > 0 && need > 0.9 * avail)
                 throw std::runtime_error("the whole-cube statistics need " + fmt_g(need / 1e9, 3) + " GB for the five "

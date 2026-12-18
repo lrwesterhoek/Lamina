@@ -236,8 +236,7 @@ std::string read_text(const std::string& path, bool& ok) {
     return ss.str();
 }
 
-// Header attributes of an HDF5 file (nullopt: unreadable or absent)
-std::optional<double> header_attr(const std::string& file, const std::string& attr) {
+std::optional<double> header_attr_read(const std::string& file, const std::string& attr) {
     try {
         h5::quiet();
         h5::Id f = h5::open_file(file);
@@ -249,6 +248,11 @@ std::optional<double> header_attr(const std::string& file, const std::string& at
     } catch (...) {
         return std::nullopt;
     }
+}
+
+// Header attributes of an HDF5 file (nullopt: unreadable or absent), remembered between scans and launches
+std::optional<double> header_attr(const std::string& file, const std::string& attr) {
+    return remembered_value(file, "header-first:" + attr, [&] { return header_attr_read(file, attr); });
 }
 
 std::vector<std::string> combined_files(const std::string& dir) {

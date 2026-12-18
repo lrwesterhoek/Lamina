@@ -13,6 +13,7 @@
 #include "ndfilter.h"
 #include "numpy_ops.h"
 #include "shells.h"
+#include "spectral.h"
 #include "util.h"
 
 namespace lamina {
@@ -207,12 +208,13 @@ VoidSettings python_settings() {
     s.underdense_only = false;
     s.ridge_rule = "global";
     s.hessian = "float";
+    s.smoothing = "real";
     return s;
 }
 
 bool python_rules(const VoidSettings& s) {
     return s.size_rule == "curvature" && s.gate_rule == "curvature" && !s.underdense_only && s.ridge_rule == "global" &&
-           s.hessian == "float";
+           s.hessian == "float" && s.smoothing == "real";
 }
 
 int footprint_for(double sigma_cells) {
@@ -445,6 +447,12 @@ std::vector<uint8_t> distinct_voids(const std::vector<Cell>& coords, const std::
     return keep;
 }
 
+void smooth_catalogue_field(Grid<float>& g, double sigma, const Frame& fr, const std::string& smoothing) {
+    if (smoothing != "fourier" && smoothing != "real") throw std::invalid_argument("unknown smoothing " + smoothing);
+    if (smoothing == "fourier" && fr.periodic && g.dim == 3) gaussian_filter_fourier(g, sigma);
+    else gaussian_filter(g, sigma, fr.periodic ? Edge::wrap : Edge::reflect);
+}
+
 VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const VoidSettings& s,
                                    const std::function<Grid<float>()>& reload, Extrema* potential_maxima) {
     VoidCatalogue cat;
@@ -455,7 +463,7 @@ VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const Void
     // the smoothed density contrast, in place
     cat.density_mean = density_contrast_inplace(rho);
     clock.mark("contrast");
-    gaussian_filter(rho, s.sigma_cells, fr.periodic ? Edge::wrap : Edge::reflect);
+    smooth_catalogue_field(rho, s.sigma_cells, fr, s.smoothing);
     clock.mark("smooth");
     const Grid<float>& delta_s = rho;
     // its minima and the Hessian there

@@ -81,7 +81,7 @@ void interpolatePoints_phaseSpace(DT &dt, User_options &userOptions);   // ps_po
 void interpolatePoints_standard(DT &dt, User_options &userOptions);    // ps_point_eval.cc
 #endif
 [[noreturn]] void psServe(DT &dt, User_options &userOptions);          // ps_serve.cc (--serve)
-void psWriteOccupancyIfMissing(DT &dt, User_options &partOpts);       // ps_serve.cc (partition maps)
+bool psOccupancyAfterBuild(DT &dt, User_options &partOpts);           // ps_serve.cc (partition maps, late window crop)
 
 
 void delaunayTriangulation(DT *dt,
@@ -214,13 +214,15 @@ void DTFE_interpolation(vector<Particle_data> *p,
 #endif
     buildTessellation( p, userOptions, dt );
 #ifdef PHASE_SPACE
-    // a partition of a batch run with '--tessellation-cache': leave its occupancy map beside the
-    // cached tessellation (once), so a later --grid-window run can skip it (ps_serve.cc)
-    if ( userOptions.psUseSubgrid and not userOptions.tessellationCacheDir.empty() and not userOptions.psServe )
+    // a partition of a batch run: its occupancy map, once, left beside a cached tessellation that has none (a later
+    // --grid-window run can skip it), and the --grid-window crop of a partition that had no map to plan it by
+    // (ps_serve.cc psOccupancyAfterBuild)
+    if ( userOptions.psUseSubgrid and not userOptions.psServe
+         and ( not userOptions.tessellationCacheDir.empty() or userOptions.psWindowCropLate ) )
     {
         t.start();
-        psWriteOccupancyIfMissing( dt, userOptions );
-        printComputationTime( &t, &userOptions, "occupancy map (--tessellation-cache)" );
+        psOccupancyAfterBuild( dt, userOptions );
+        printComputationTime( &t, &userOptions, "occupancy map" );
     }
 #endif
 
@@ -423,6 +425,11 @@ std::shared_ptr<void> psPrebuildTessellation(vector<Particle_data> *p, User_opti
 {
     std::shared_ptr<DT> dt = std::make_shared<DT>();
     buildTessellation( p, userOptions, *dt );
+    // its occupancy map here too, beside the deposit of the partition before it (DTFE_interpolation's call then finds the
+    // map written and the crop set: nothing left to do)
+    if ( userOptions.psUseSubgrid and not userOptions.psServe
+         and ( not userOptions.tessellationCacheDir.empty() or userOptions.psWindowCropLate ) )
+        psOccupancyAfterBuild( *dt, userOptions );
     return dt;
 }
 

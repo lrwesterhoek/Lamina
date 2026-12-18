@@ -41,7 +41,7 @@ int run_voids(int argc, char** argv) {
     std::vector<double> region;
     bool json = false, force = false, python = false, no_raw = false, no_extrema = false, periodic = false, open = false;
     bool status = false;
-    std::string gate = "ellipsoid";
+    std::string gate = "ellipsoid", smoothing;
     po::options_description opts("lamina voids <output> [options]\n\n"
                                  "The void catalogue of one output: the minima of its smoothed density contrast, their "
                                  "Hessian, radii and ellipsoids, and the extrema of its other fields. <output> is a grid "
@@ -72,6 +72,7 @@ int run_voids(int argc, char** argv) {
                                              "minima kept, ridge = largest shell mean, Hessian in float32 (rebuilds its "
                                              "catalogues)")
         ("gate", po::value(&gate), "the resolution gate: ellipsoid (default) or none, without its largest-semi-axis clause (the ungated voids; file tag _gatenone)")
+        ("smoothing", po::value(&smoothing), "how a periodic grid is smoothed: real (default: three float32 passes as scipy's) or fourier (one product in Fourier space, the same kernel, the result rounded once; file tag _fourier)")
         ("no-raw", po::bool_switch(&no_raw), "skip the raw-density delta08 radii (the slowest part)")
         ("no-extrema", po::bool_switch(&no_extrema), "skip the other fields' extrema")
         ("threads", po::value(&threads), "threads (default: all cores)");
@@ -130,6 +131,7 @@ int run_voids(int argc, char** argv) {
         o.out = out;
         o.cache_dir = cache_dir;
         o.gate = gate;
+        o.smoothing = smoothing;
         o.status_only = status;
         CatalogueResult r;
         try {
@@ -179,6 +181,7 @@ int main(int argc, char** argv) {
         "  compare    compare two grid sets of one snapshot (an A/B of two deposits)\n"
         "  merge      combine a TNG snapshot's chunks into one file (and the group catalogues)\n"
         "  ics        h-free initial conditions (positions in Mpc) from a TNG IC file\n"
+        "  demo-snapshot  a small synthetic snapshot (a Zel'dovich pancake) for a first run\n"
         "  profiles   void-centred stacked profiles (density, radial velocity, single-stream fraction) and their fits\n"
         "  environment  void-in-void versus void-in-cloud, by every criterion the grids allow\n"
         "  population   void counts, shapes and abundance, and the size function against linear theory\n"
@@ -217,6 +220,7 @@ int main(int argc, char** argv) {
     if (cmd == "plane") return run_plane(argc - 1, argv + 1);
     if (cmd == "merge") return run_merge(argc - 1, argv + 1);
     if (cmd == "ics") return run_ics(argc - 1, argv + 1);
+    if (cmd == "demo-snapshot") return run_demo_snapshot(argc - 1, argv + 1);
     if (cmd == "meanfield") return run_meanfield(argc - 1, argv + 1);
     if (cmd == "diskplan") return run_diskplan(argc - 1, argv + 1);
     if (cmd == "field-table") return run_field_table(argc - 1, argv + 1);

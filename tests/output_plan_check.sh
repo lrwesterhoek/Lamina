@@ -3,8 +3,10 @@
 # For each configuration below, the binary's plan is compared with the files a real run of the same command leaves:
 #   every 'sure' file exists at exactly the planned size, a 'maybe' file may be missing, and the run writes no file the
 #   plan does not name. Both binaries, grid and point outputs, both '_a' deposits, the face gradient's twins, caustics,
-#   dispersion, a scalar, the header and text formats and a partitioned run. Then 'lamina diskplan' (the drivers' disk
-#   check) against a run followed by 'lamina meanfield' and 'lamina coarse', file by file, and its refusal text.
+#   dispersion, a scalar, the header and text formats, a partitioned run, the stack windows' --ps-no-diagnostics and
+#   a whole-box run's '.tetTouch' (only with --ps-tet-touch).
+#   Then 'lamina diskplan' (the drivers' disk check) against a run followed by 'lamina meanfield' and 'lamina coarse',
+#   file by file, and its refusal text.
 # Usage: tests/output_plan_check.sh [--no-build]   (needs numpy and h5py)
 
 set -euo pipefail
@@ -122,6 +124,8 @@ case_ ps_per_tet "${PS_BIN}" --field density_a velocity_a gradient_a vorticity_a
 case_ ps_sampled "${PS_BIN}" --field density_a velocity_a gradient_a --sampled --subsamples 2
 case_ ps_unaveraged "${PS_BIN}" --field density velocity divergence density_a
 case_ ps_caustics "${PS_BIN}" --field density_a velocity_a --ps-caustics
+case_ ps_no_diagnostics "${PS_BIN}" --field density_a velocity_a --ps-caustics --exact --ps-no-diagnostics
+case_ ps_tet_touch "${PS_BIN}" --field density_a velocity_a --exact --ps-tet-touch
 case_ ps_dispersion "${PS_BIN}" --field density_a dispersion_a dispersion
 case_ ps_scalar "${PS_BIN}" --field density_a scalar_a scalarGradient_a --scalar-dataset Potential
 case_ ps_points "${PS_BIN}" --field density_a --sample-points "${PTS}" --pts-den-grad --pts-vel-grad --ps-caustics \

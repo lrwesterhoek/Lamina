@@ -201,7 +201,8 @@ std::string tessellation_text(const ServerPlan& p, double ram_bytes) {
                gb + "); Build tessellation finishes it.";
     const auto cost = server_cost(p.kw->snapshot, p.kw->phase_space, ram_bytes);
     if (cost && cost->split)
-        return "Tessellation: not built (" + commas(cost->particles) + " particles: ~" + fixed(cost->cache_gb, 0) +
+        return "Tessellation: not built (" + commas(cost->particles) + " particles: ~" +
+               fixed(cost->cache_gb + (p.opts.flat_mesh ? cost->flat_gb : 0.0), 0) +
                " GB on disk, about as long as a grid run, once).";
     if (cost) return "Tessellation: made in memory when needed (" + commas(cost->particles) + " particles).";
     return "Tessellation: not built.";

@@ -145,8 +145,14 @@ public:
     // The whole field as load(name) gives it, widened to double: a float32 grid scaled by scale_factor32 in float32, a
     // float64 one by that factor in double.
     std::vector<double> load(const std::string& name, bool scaled = true) const;
+    // The same values in T (float or double): load_as<float> holds a float32 grid in half the memory, each value the
+    // one load gives; a float64 grid is refused there (it would round).
+    template <class T>
+    std::vector<T> load_as(const std::string& name, bool scaled = true) const;
     // The density in rho/rho_bar as FieldSet.density(units='mean') (a physical grid divided by rho_bar).
     std::vector<double> density_mean() const;
+    template <class T>
+    std::vector<T> density_mean_as() const;                  // in T, as load_as
     std::string describe() const;                             // FieldSet.__repr__
 
 private:

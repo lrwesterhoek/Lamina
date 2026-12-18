@@ -1355,6 +1355,13 @@ bool meanfield_candidate(const RunRecord& rec) {
     return false;
 }
 
+bool copies_candidate(const RunRecord& rec) {
+    if (!rec.ok || rec.dim() != 3) return false;
+    for (const auto& p : rec.outputs)
+        if (ends_with(p, ".a_den") || ends_with(p, ".den")) return true;
+    return false;
+}
+
 std::string output_root(const RunRecord& rec) { return join(parent_of(rec.path), rec.prefix); }
 
 // ===================================================================================================== scanning

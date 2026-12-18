@@ -12,6 +12,8 @@ namespace lamina {
 // 'lamina meanfield' writes it (FFTW in the grid's precision, numpy's wave numbers with the Nyquist mode zeroed). One
 // velocity component at a time: two transform arrays of the grid's precision. The values widened to double.
 std::vector<double> mean_field_divergence(const std::string& vel_path, int64_t n, double box_mpc, int bytes);
+// The same of a float32 velocity grid, kept in float32 (the values above, half the memory).
+std::vector<float> mean_field_divergence_f32(const std::string& vel_path, int64_t n, double box_mpc);
 
 // The mean-field components of 'name' ("divergence", "shear", "vorticity" or "gradient": dtfelib.fields._velgrad_terms, the binary's order) of
 // the same velocity grid, raw u-units per Mpc, one at a time: sink(c, cube) gets component c as n^3 values of the

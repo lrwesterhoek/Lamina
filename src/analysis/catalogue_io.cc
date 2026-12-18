@@ -239,6 +239,7 @@ void write_catalogue(const std::string& path, const VoidCatalogue& cat, const Ca
         write_attr_str(r, "ridge_rule", cat.settings.ridge_rule);
         write_attr_str(r, "gate_rule", cat.settings.gate_rule);
         write_attr_str(r, "hessian", cat.settings.hessian);
+        write_attr_str(r, "smoothing", cat.settings.smoothing);
         write_attr(r, "reach_cells", cat.reach_cells);
         char when[32];
         const std::time_t now = std::time(nullptr);
@@ -336,7 +337,9 @@ bool read_catalogue(const std::string& path, const VoidSettings& want, const Cat
             return false;
         }
         const std::vector<double> rec = read_attr_vec<double>(r, "settings");
-        if (rec != settings_record(want) || read_attr_str(r, "criterion") != want.criterion ||
+        std::string smoothing = read_attr_str(r, "smoothing");
+        if (smoothing.empty()) smoothing = "real";   // (a catalogue from before the Fourier smoothing)
+        if (rec != settings_record(want) || smoothing != want.smoothing || read_attr_str(r, "criterion") != want.criterion ||
             read_attr_str(r, "size_rule") != want.size_rule || read_attr_str(r, "ridge_rule") != want.ridge_rule ||
             read_attr_str(r, "gate_rule") != want.gate_rule || read_attr_str(r, "hessian") != want.hessian) {
             why = "built with other settings";
@@ -518,6 +521,10 @@ std::string outlines_json(const VoidCatalogue& cat, const CatalogueSource& src, 
     str(o, s.gate_rule);
     key(o, "hessian");
     str(o, s.hessian);
+    if (s.smoothing != "real") {
+        key(o, "smoothing");
+        str(o, s.smoothing);
+    }
     key(o, "centres_mpc");
     o += '[';
     for (size_t i = 0; i < nv; i++) {

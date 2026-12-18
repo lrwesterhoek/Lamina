@@ -69,11 +69,12 @@ std::optional<BrickedGrid> bricked_grid(const std::string& root, const std::stri
 // Write the copy of each grid 'suffixes' names that the record does not vouch for (all with 'force'), then its record.
 // Returns the line 'lamina bricks' prints. A grid that is missing, not whole n^3 cubes of the density's n, or changed
 // while it was copied is left out. Throws when its disk has no room for the copies (with 1 GB to spare). 'keep_free':
-// write nothing, with a note, when the copies would leave less than this fraction of their disk free (0: no rule).
+// write nothing, with a note, when the copies would leave less than this fraction of their disk free (0: no rule);
+// 'keep_free_bytes' the same for a fixed amount (0: no rule; with both, the larger).
 std::string write_bricks(const std::string& root, const std::vector<std::string>& suffixes, bool force,
-                         double keep_free = 0.0);
+                         double keep_free = 0.0, double keep_free_bytes = 0.0);
 
-// 'lamina bricks <output>... [--all | --suffixes LIST] [--force] [--keep-free PCT]'
+// 'lamina bricks <output>... [--all | --suffixes LIST] [--force] [--keep-free PCT] [--keep-free-gb GB]'
 int run_bricks(int argc, char** argv);
 
 }  // namespace lamina

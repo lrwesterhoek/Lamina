@@ -48,6 +48,7 @@ std::string fmt(const char* f, A... a) {
 constexpr double kSigmaMinCells = 2.0;      // the smallest smoothing offered: two cells of the shown grid
 constexpr double kProductionCells = 10.0;   // the analysis scripts' production smoothing, before a catalogue says it
 constexpr double kSearchAskS = 120.0;       // a search estimated longer than this asks first
+constexpr double kRestartAheadS = 10;   // a search ahead asked for in its first half: again at the normal priority
 constexpr int kSigmaPauseMs = 700;          // the arrows of the smoothing box: a search starts this long after
 
 const char* kVoidTip =
@@ -374,7 +375,10 @@ void VoidsPanel::request_for(std::shared_ptr<const ex::OutputSet> op, bool queue
     const ex::OutputSet& o = *op;
     const std::string key = key_of(o, sigma_now_);
     if (proc_ && ahead_) {              // a search ahead running: now asked for, or in the way of the one asked
-        if (proc_key_ == key) {
+        // early in a long one, started again at the normal priority: a search ahead runs niced at the utility QoS,
+        // which the app cannot raise back, so the one now waited for would stay throttled (on a busy machine 1.5-3x)
+        const bool early = est_ >= kRestartAheadS && now_s() - t0_ < 0.5 * est_;
+        if (proc_key_ == key && !early) {
             ahead_ = false;
             proc_queued_ = queued;
             tick_timer_->start();
@@ -525,6 +529,14 @@ std::shared_ptr<const ex::VoidSet> VoidsPanel::panel_set(std::shared_ptr<const e
     const ex::VoidCatalogue& c = *it->second.cat;
     return std::make_shared<const ex::VoidSet>(
         ex::void_set(c, rows(c), ss(shape_->currentData().toString()), dashed_->isChecked()));
+}
+
+void VoidsPanel::stop_search() {
+    const bool mine = proc_ && out_ && proc_key_ == key_of(*out_, sigma_now_);
+    queue_.clear();
+    stop();
+    if (mine) refused_ = "stopped when a job started: tick Voids again to find them";
+    note();
 }
 
 void VoidsPanel::stop() {

@@ -10,10 +10,15 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <vector>
 
 #include "explore_data.h"
+
+namespace lamina::explore {
+class CubeBytes;
+}
 
 namespace lamina::explore::flow {
 
@@ -28,8 +33,16 @@ struct Settings {
     bool mass_weighted = true;
     int64_t particle_chunk = 4'000'000;   // particle paths: the particles read at a time
     int64_t hold_bytes = 0;               // path lines hold every snapshot up to this much, else two at a time (0: RAM/3)
+    int64_t cache_cap_bytes = -1;         // the cache's size cap (-1: LAMINA_FLOW_CACHE_GB, else kFlowCacheCap; 0: none)
 };
 Settings& settings();
+// the flow grids kept on disk (cache_dir) stay within this: one simulation's 17-snapshot ladder at the default 256^3
+// with its density (17 x 268 MB) fits; the least recently used go first once a new one is written
+constexpr int64_t kFlowCacheCap = int64_t(5e9);
+int64_t flow_cache_cap();
+// the cache's grids (*.npy) beyond the cap let go of, the least recently used first, never 'keep' nor one used in the
+// last 10 minutes; the bytes freed
+int64_t prune_flow_cache(const std::set<std::string>& keep = {});
 
 constexpr double kCFL = 0.5;
 constexpr int kMaxSteps = 6000;
@@ -59,8 +72,22 @@ class FlowGrid {
 public:
     FlowGrid(std::vector<float> v, int d, int64_t m, const std::vector<double>& lo, const std::vector<double>& length,
              double a, bool periodic, std::optional<double> z, std::string source, std::vector<float> rho = {});
-    std::vector<float> v;                 // (m,)*d + (d,) peculiar km/s at cell centres lo + (i + 0.5) h
-    std::vector<float> rho;               // (m,)*d block-mean density (the grid's units), empty without a density grid
+    // a grid at its own cells used where its float32 files lie (mapped, or the cube cache's whole file): no copy. The
+    // raw velocity times 'scale' (a float product, as the copy's) is the peculiar km/s; 'rho' null without a density
+    FlowGrid(std::shared_ptr<const CubeBytes> v, float scale, std::shared_ptr<const CubeBytes> rho, int d, int64_t m,
+             const std::vector<double>& lo, const std::vector<double>& length, double a, bool periodic,
+             std::optional<double> z, std::string source);
+    FlowGrid(const FlowGrid&) = delete;
+    FlowGrid& operator=(const FlowGrid&) = delete;
+    std::vector<float> v;                 // (m,)*d + (d,) peculiar km/s at cell centres lo + (i + 0.5) h (empty: mapped)
+    std::vector<float> rho;               // (m,)*d block-mean density (the grid's units), empty without one or mapped
+    const float* vel() const { return vp_; }     // the velocity values: times scale() they are km/s
+    float scale() const { return scale_; }       // (1 for a grid held in v)
+    const float* dens() const { return rp_; }    // the density values, null without a density grid
+    bool has_rho() const { return rp_ != nullptr; }
+    bool mapped() const { return bool(map_v_); }
+    bool lost() const;                    // a mapped file's disk stopped answering (its pages read as zeros since)
+    std::vector<float> values() const;    // the velocity in km/s, (m,)*d + (d,) (tests)
     int d;
     int64_t m;
     std::array<double, 3> lo{}, length{}, h{};
@@ -69,10 +96,19 @@ public:
     bool periodic;
     std::string source;                   // what it was read from, in words
     double vmax = 0;
-    int64_t nbytes() const { return int64_t(v.size() + rho.size()) * 4; }
+    int64_t nbytes() const { return cells_ * (d + (rp_ ? 1 : 0)) * 4; }
+    int64_t owned_bytes() const { return int64_t(v.size() + rho.size()) * 4; }   // (a mapped grid's pages are the file's)
     // the velocity at k positions (k*d Mpc): trilinear between cell centres; a periodic box wraps, else edge cells
     std::vector<double> sample(const std::vector<double>& x) const;
     std::vector<double> sample_rho(const std::vector<double>& x) const;     // the density there (empty: none)
+
+private:
+    void finish(const std::vector<double>& lo, const std::vector<double>& length);
+    std::shared_ptr<const CubeBytes> map_v_, map_rho_;
+    const float* vp_ = nullptr;
+    const float* rp_ = nullptr;
+    float scale_ = 1.0f;
+    int64_t cells_ = 0;
 };
 
 // the flow grid's cells a side for an n-cell grid: at most 'at_most' (0: settings().flow_n), a divisor of n
@@ -90,7 +126,7 @@ int64_t flow_grid_bytes(const std::shared_ptr<const OutputSet>& o, int64_t at_mo
 // the grid's fastest speed (FlowGrid::vmax), kept in the user cache once known (a large grid's path lines read their
 // snapshots one pair at a time, and their steps need every snapshot's speed first)
 double flow_vmax(const std::shared_ptr<const OutputSet>& o, Progress* prog = nullptr, int64_t at_most = 0);
-void drop_flow_grids();
+int64_t drop_flow_grids();                       // the flow grids held: let go; the bytes they held (not mapped files')
 int64_t flow_memo_bytes();
 std::string cache_dir();
 

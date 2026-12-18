@@ -29,14 +29,18 @@ units, which run writes it, and how its coarse copy is made. A run's own list co
 | --- | --- |
 | `.streams`, `.a_streams` | The stream count |
 | `.hidden_streams` | A bitmask of streams the count misses |
-| `.tetTouch` | With the exact deposit: the tetrahedra touching each cell |
+| `.tetTouch` | With the exact deposit, in a `--grid-window` run or with `--ps-tet-touch`: the tetrahedra touching each cell |
 | `.a_velDivStreams`, ... | With the face gradient, only those PS_STREAM_TWINS names (none by default): the stream average's derivatives |
 | `.a_massFluxDiv` | With the face gradient: the mass flux divergence |
 | `.a_velRho`, `.a_velDivRho`, `.a_velShearRho`, `.a_velVortRho` | When asked for (`PS_DENSITY_WEIGHTED`, `--field velocityRho_a` ...; the exact CPU deposit): the density-weighted velocity Σρ_s v_s / Σρ_s and its divergence, shear and vorticity (3, 1, 5, 3 components) |
 | `.caustic`, `.causticClass` | With `--ps-caustics`: the caustics |
 
 `--ps-no-stream-average` and `--ps-no-mass-flux` leave the face gradient's extra grids out and lower the run's
-memory peak (in a periodic box the mean-flow grids stay the same to the byte).
+memory peak (in a periodic box the mean-flow grids stay the same to the byte). `--ps-no-diagnostics` leaves out
+`.hidden_streams`, `.tetTouch` and `.caustic` (4 B per cell less at the peak, 8 B in a window run, which writes
+`.tetTouch` too; the slice stacks' runs pass it); every other file stays the same to the byte. A whole-box run writes
+`.tetTouch` only with `--ps-tet-touch` (4 B per cell at the peak, 4.3 GB on disk per 1024³ output; ignored, with a
+warning, with `--ps-no-diagnostics` or `--sampled`).
 
 ## Mean-field grids
 
@@ -88,7 +92,9 @@ shell-mean contrast first rises through 0, `r_v_delta08_cells` where the enclose
 (`raw08_r_cells` on the raw density), `well_resolved`, `distinct`), and under `extrema/` the other fields' own: the
 velocity divergence's and the potential's maxima and the single-stream regions. The settings it was built with are
 attributes of the file; a run that changes the grids makes `./lamina voids` build it again, and `--python` writes the
-Python pipeline's catalogue. Explore draws both, and the figure scripts take their voids from it (the void
+Python pipeline's catalogue. `--smoothing fourier` applies the same truncated Gaussian kernel in Fourier space (periodic
+boxes; the double-precision result rounded once, where the default float32 passes round at every pass; `_fourier` in
+the name, `smoothing` among the attributes); the default, `real`, is the Python pipeline's. Explore draws both, and the figure scripts take their voids from it (the void
 statistics through the `lamina` tables, the shape and field scripts through `dtfelib.lamina.voids_of`).
 
 Where the grids' folder is not writable, and for every catalogue the app builds (Explore's outlines, the Runs tab's

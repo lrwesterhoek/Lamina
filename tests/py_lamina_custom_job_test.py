@@ -15,6 +15,7 @@ import os
 import random
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 from _harness import REPO, Skip, check, setup, summary
@@ -240,6 +241,43 @@ def t_demo():
     compare(specs)
 
 
+def t_demo_snapshot():
+    """lamina demo-snapshot (the app's demo step) writes generate_ps_test_data.py's particles: every dataset and header
+    attribute equal, bit for bit, in 2D and 3D, crossed or not, at other seeds and amplitudes."""
+    try:
+        import h5py
+        import numpy as np
+    except ImportError as e:
+        raise Skip(f"no h5py: {e}")
+    if not LAMINA.is_file():
+        raise Skip("lamina is not built")
+    d = TMP / "demo_snap"
+    d.mkdir(exist_ok=True)
+    cases = [["--n", "32", "--amplitude-factor", "1.5", "--crossed-waves"],
+             ["--n", "24", "--amplitude-factor", "1.5", "--crossed-waves", "--dim", "2"],
+             ["--n", "20", "--seed", "7", "--amplitude-factor", "2.5", "--jitter-frac", "0.2", "--box", "37.5"],
+             ["--n", "9", "--seed", "123456789", "--crossed-waves", "--mass", "2.5"]]
+    for i, args in enumerate(cases):
+        py, cc = d / f"py{i}.hdf5", d / f"cc{i}.hdf5"
+        r = subprocess.run([sys.executable, str(REPO / "tests" / "generate_ps_test_data.py"), "--out", str(py)] + args,
+                           capture_output=True, text=True, check=True)
+        c = subprocess.run([str(LAMINA), "demo-snapshot", "--out", str(cc)] + args, capture_output=True, text=True)
+        assert c.returncode == 0 and not (d / f"cc{i}.hdf5.partial").exists(), (args, c.stderr)
+        # the same box, amplitude and mass lines (the count line says n^2 in 2D, where the script says n^3)
+        assert c.stdout.splitlines()[2:5] == r.stdout.splitlines()[2:5], (c.stdout, r.stdout)
+        with h5py.File(py, "r") as fa, h5py.File(cc, "r") as fb:
+            for g in ("Header", "PartType1"):
+                assert sorted(fa[g].attrs) == sorted(fb[g].attrs), (g, list(fa[g].attrs), list(fb[g].attrs))
+                for k, v in fa[g].attrs.items():
+                    w = fb[g].attrs[k]
+                    assert np.asarray(v).dtype == np.asarray(w).dtype and np.array_equal(v, w), (args, g, k, v, w)
+            assert sorted(fa["PartType1"]) == sorted(fb["PartType1"]), (list(fa["PartType1"]), list(fb["PartType1"]))
+            for k, v in fa["PartType1"].items():
+                w = fb["PartType1"][k]
+                assert v.dtype == w.dtype and v.shape == w.shape, (args, k, v.dtype, v.shape, w.dtype, w.shape)
+                assert v[...].tobytes() == w[...].tobytes(), (args, k)
+
+
 if __name__ == "__main__":
     try:
         make_files()
@@ -247,5 +285,7 @@ if __name__ == "__main__":
         print(f"  SKIP  no h5py: {e}")
     check("snapshot probes (dimension, BoxSize, Redshift, datasets) through the jobs that use them", t_probes)
     check("the demo snapshot's steps (2D and 3D, the first-run demo)", t_demo)
+    check("lamina demo-snapshot writes the test script's particles bit for bit (2D, 3D, seeds, amplitudes)",
+          t_demo_snapshot)
     check("400 random Custom jobs: settings, checks, program call, env, steps, script, sidecar, Advanced rows", t_random)
     raise SystemExit(summary())

@@ -68,7 +68,8 @@ has none. They are made by the exact deposit on the CPU only (a run on the GPU l
 for them runs a snapshot made without them again.
 A phase-space run without the face gradient stores the stream average of each derivative; the mean field (the
 derivatives of the mean velocity) is a pipeline product of its own. After each PS-DTFE run the driver writes it
-(`MEAN_FIELD_GRIDS=1`, the default; docs/tng.md): `./lamina meanfield` writes the divergence, shear, vorticity and
+(`MEAN_FIELD_GRIDS=1`, the default; the Grids and Pipeline tabs' *Write the mean-field grids* tick; docs/tng.md):
+`./lamina meanfield` writes the divergence, shear, vorticity and
 full gradient, each its own grid in the velocity grid's precision, beside the velocity (`<prefix>.a_velDivMean`,
 `.a_velShearMean`, `.a_velVortMean`, `.a_velGradMean`, then their record in `<prefix>.manifest.json`). Explore, its 3D
 view and the analysis tools read them as grids, until the velocity grid is written again; only an output without
@@ -117,7 +118,7 @@ tessellation once, as partitions on disk with a flat copy of each that loads in 
 click on the map (the streams at that point) and point values then load it by themselves, as they do a small
 snapshot's, which is made in memory. *Unload* gives its memory back. A run builds it there already after each snapshot
 (the Grids tab's *Keep each snapshot's tessellation for Explore's zoom*, on by default; `KEEP_TESSELLATION=0`: not),
-unless it would leave less than 15% of that disk free: the run's log then says so and Explore builds it on its first
+unless it would leave less than 100 GB of that disk free: the run's log then says so and Explore builds it on its first
 zoom. `./lamina explore keep-tessellation <output root>` does the same for an older output.
 A drag on a *Hi-res slice* (a point-evaluated plane or a stack's) zooms the same way, on the grid slice holding
 the plane: the menu goes back to that slice and the region is evaluated at the zoom's cells per side, at least the
@@ -160,7 +161,28 @@ percentiles take one pass over the values. A z-plane of a large grid (over 2 GB)
 is all in the file cache (a grid read a moment ago) is gathered from a mapping of the file, without waiting for the grid's load
 (`LAMINA_NO_PLANE_GATHER=1` waits); a file not cached is still read in one pass, which a disk serves faster. A grid
 with a fast-read copy (the Grids and Pipeline tabs' *Keep fast-read copies* tick, `BRICK_GRIDS`; `./lamina bricks`
-for an older run) has its z-planes read off the copy instead, a few MB each (`LAMINA_NO_BRICKS=1`: never).
+for an older run) has its z-planes read off the copy instead, a few MB each (`LAMINA_NO_BRICKS=1`: never); such a
+grid is then never loaded whole for its planes, except the velocity grid while fields are computed from it. A field
+computed from the velocity (divergence, shear, vorticity, gradient where the run wrote no mean-field grid) loads the
+velocity grid whole as its map's own load, with its progress shown ('velocity grid loading… n%'): its derivative along
+the plane's normal takes every plane of the grid, and every later plane and field computed from it is then quick
+(`LAMINA_NO_DERIVED_LOAD=1`: the map reads it itself, as before). On a disk measured slower than 1.5 GB/s (a USB disk;
+`LAMINA_SLOW_DISK=1` or `0` decides instead) only that velocity grid is loaded ahead; the other grids are read when a
+map asks for them. After a job the output's grids are loaded ahead again. What a whole-file read learnt of its disk
+(how many reads side by side it serves best, 1, 2 or 4, and how fast it read) is kept between sessions in
+`$LAMINA_CACHE_DIR/explore/disks-v2.tsv` (`LAMINA_NO_DISK_MEMORY=1`: neither kept nor read).
+
+The whole-cube colour ranges found are kept between sessions as well, in `$LAMINA_CACHE_DIR/explore/ranges-v1.tsv`
+with the identity (path, time, size) of the files each was read from and of the app: the next session draws a map
+in its colours at once, without its 16 planes (a velocity derivative's are a pass over the velocity grid); a grid
+written again has its range found afresh (`LAMINA_NO_KEPT_RANGES=1`: neither kept nor read).
+
+When a job starts in the run panel (anything but a download), Explore lets go of its memory for it: the grids and
+planes it keeps, the 3D view's volumes, the flow grids and the planes made ahead, so the run's auto-tuner budgets
+from that memory; while the job runs the grid cache keeps at most 1 GB and the 3D view none, and a void-catalogue
+search stops (a grids, own-snapshot, pipeline or void job; tick *Voids* again to find them). When macOS warns that
+memory is short, Explore lets go of the flow grids and 3D volumes and trims its grid cache to 1 GB; at the critical
+level it lets go of all of it. The map on screen stays; the status bar says how much went.
 
 Two seconds after the view settles, with no grid loading, Explore also finds the voids (at the committed smoothing)
 and then the critical points of the field shown while their ticks are off, one search at a time on a lower priority,
@@ -219,11 +241,15 @@ output) in `<snapdir>/bricks/`: the same bytes regrouped as 32^3 bricks, so an x
 short reads instead of a pass over the file (a z-plane of a 1024^3 grid reads ~128 MB of the copy, where the grid file
 itself takes all of its 4.3 GB). The output's manifest vouches for each copy only while its grid is unchanged. Both
 drivers run it after each run of 512^3 or more (`BRICK_GRIDS=0`: not), unless the copies (~16 GB at 1024^3) would
-leave less than 15% of the disk free; for older outputs (`--all` every grid, `--read` times a read):
+leave less than 100 GB of the disk free (`--keep-free-gb`); for older outputs (`--all` every grid, `--read` times a read):
 
 ```bash
 ./lamina bricks /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
 ```
+
+In the app, the Runs tab's *Make fast-read copies* queues both for the selected run (only the copies still missing;
+the fast-read copies keep 100 GB of the disk free). Given several outputs, either command goes on past one that fails
+and names it (exit 1).
 
 ## Flow lines
 
@@ -236,12 +262,17 @@ positions move with dx/da = v / (a² H(a)), that rate interpolated linearly in a
 in space (`src/analysis/explore_flow.cc`; on a Zel'dovich flow the path lines follow the exact trajectories from z = 3 to 0 to
 about 6% of the distance moved). The velocity is read block-averaged to at most 256³ cells, from the 256³ coarse copy
 where there is one; a larger grid without one is a pass over its velocity file once, then kept in
-lamina's cache, `$LAMINA_CACHE_DIR/flow` (else `~/Library/Caches/lamina/flow`, `~/.cache/lamina/flow` on Linux). *Save image* draws the lines with the arrows, at half their screen thickness by default (the save options' *Flow line
+lamina's cache, `$LAMINA_CACHE_DIR/flow` (else `~/Library/Caches/lamina/flow`, `~/.cache/lamina/flow` on Linux). That
+folder stays within 5 GB (one simulation's 17-snapshot ladder at 256³ with its density): once a new grid is written,
+the least recently used go first, never one used in the last 10 minutes (`LAMINA_FLOW_CACHE_GB` sets the cap, 0 none). *Save image* draws the lines with the arrows, at half their screen thickness by default (the save options' *Flow line
 width*, 10-200 %), so the field stays visible, at the same share of the map in a full-resolution file as in the figure; *Name the overlays in the title* adds what is drawn over the field
 ('· streamlines', '· path lines z = 1.00–0.00 · void outlines').
 
 *Flow resolution* (the row below) reads the velocity finer: 512³, 1024³ and so on up to the grid's own cells. Each
-choice shows a snapshot's size (a 1024³ velocity grid is 12.9 GB; one Explore already holds is copied from memory).
+choice shows a snapshot's size (a 1024³ velocity grid is 12.9 GB). At the grid's own cells the lines read the float32
+files where they lie, with no copy: the grid Explore already holds, else the file memory-mapped and read through once,
+its pages the system's file cache, which macOS gives back under memory pressure (`LAMINA_NO_MMAP=1` reads a private
+copy instead; the lines are the same bit for bit).
 While every snapshot of a path line fits in a third of the RAM they are all held; past that, path lines and streaklines
 hold only the two snapshots around the time being stepped and read the others as the lines get there (the same lines
 bit for bit; every snapshot's fastest speed, which sets the steps, is read first and kept in `flow/vmax`), so each new
@@ -260,6 +291,8 @@ IDs are read once per draw, in chunks of 4 million.
 | variable | meaning | default |
 |---|---|---|
 | `LAMINA_FIGURES_ROOT` | where every figure goes | `python/figures` |
+| `LAMINA_NATIVE_FIGURES` | `0` has `python/plot/plot_explore_figure.py` draw every Explore *Save image* (maps and the figure grid); otherwise the app draws it in matplotlib's layout (the script only an SVG when the app was built without Qt SVG, or a TIFF without Qt's TIFF writer) | on |
+| `LAMINA_FIGURE_FONTS` | a folder with DejaVu Sans and Serif for the app's own figures, when neither the system nor the analysis Python's matplotlib has them | |
 | `LAMINA_ANALYSIS_CACHE` | the analysis cache's folder | the recorded folder, else `python/cache` |
 | `LAMINA_SMOOTH_MPC` | the void smoothing in Mpc | 10 cells |
 | `LAMINA_VOID_GATE` | `none` drops the cut's largest-axis clause from the void samples | `ellipsoid` |
@@ -267,3 +300,10 @@ IDs are read once per draw, in chunks of 4 million.
 | `LAMINA_FATE_CHUNK` | the particles per read of `lamina fate --chunk` in `plot_void_fate.py` and `plot_void_tracking.py --link particles` | 8000000 |
 | `LAMINA_BIN_DIR` | the folder holding the programs, for `Estimator` | the repository root, then `PATH` |
 | `LAMINA_GUI_CUBE_GB` | the memory in GB Explore keeps whole grids in | half the memory, at least 1.5 GB |
+| `LAMINA_FLOW_CACHE_GB` | the size cap in GB of the flow grids kept on disk (0: none) | 5 |
+| `LAMINA_NO_KEPT_RANGES` | `1`: whole-cube colour ranges are neither kept between sessions nor read back | unset |
+| `LAMINA_SLOW_DISK` | `1`: every disk counts as slow (only the velocity grid loaded ahead), `0`: none does | measured |
+| `LAMINA_NO_PROGRAM_BUILD` | `1`: `scripts/gui.sh` does not rebuild `./PS-DTFE` and `./DTFE` when they are older than `./lamina` | unset |
+| `LAMINA_NO_DISK_MEMORY` | `1`: what Explore learnt of each disk (readers side by side, read rate) is neither kept between sessions nor read | unset |
+| `LAMINA_NO_VALUE_MEMORY` | `1`: snapshot header values (box size, redshift) are read from each HDF5 file on every scan instead of kept in `$LAMINA_CACHE_DIR/explore/values-v1.tsv` (keyed by the file's size and time) | unset |
+| `LAMINA_NO_DERIVED_LOAD` | `1`: a field computed from the velocity does not load the velocity grid whole as its own load | unset |

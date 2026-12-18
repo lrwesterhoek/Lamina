@@ -207,6 +207,7 @@ void JobTabs::load_into_widgets() {
     g.tess->setText(qs(s.tess_cache));
     if (g.keep_tess) g.keep_tess->setChecked(s.keep_tess);
     if (g.brick_grids) g.brick_grids->setChecked(s.brick_grids);
+    if (g.mean_field_grids) g.mean_field_grids->setChecked(s.mean_field_grids);
     set_mf_extra(g, s.mean_field_extra);
     set_twins(g, s.stream_twins);
     set_rho(g, s.density_weighted);
@@ -239,6 +240,7 @@ void JobTabs::load_into_widgets() {
     pw.tess->setText(qs(p.tess_cache));
     if (pw.keep_tess) pw.keep_tess->setChecked(p.keep_tess);
     if (pw.brick_grids) pw.brick_grids->setChecked(p.brick_grids);
+    if (pw.mean_field_grids) pw.mean_field_grids->setChecked(p.mean_field_grids);
     set_mf_extra(pw, p.mean_field_extra);
     set_twins(pw, p.stream_twins);
     set_rho(pw, p.density_weighted);
@@ -345,6 +347,7 @@ void JobTabs::read_widgets() {
     s.tess_cache = text_of(g.tess);
     s.keep_tess = !g.keep_tess || g.keep_tess->isChecked();
     s.brick_grids = !g.brick_grids || g.brick_grids->isChecked();
+    s.mean_field_grids = !g.mean_field_grids || g.mean_field_grids->isChecked();
     s.mean_field_extra = mf_extra_of(g);
     s.stream_twins = twins_of(g);
     s.density_weighted = rho_of(g);
@@ -382,6 +385,7 @@ void JobTabs::read_widgets() {
     p.tess_cache = text_of(pw.tess);
     p.keep_tess = !pw.keep_tess || pw.keep_tess->isChecked();
     p.brick_grids = !pw.brick_grids || pw.brick_grids->isChecked();
+    p.mean_field_grids = !pw.mean_field_grids || pw.mean_field_grids->isChecked();
     p.mean_field_extra = mf_extra_of(pw);
     p.stream_twins = twins_of(pw);
     p.density_weighted = rho_of(pw);

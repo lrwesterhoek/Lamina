@@ -3,7 +3,7 @@
 // folder ('lamina meanfield', fieldset.h mean_field_work) and the coarse copies ('lamina coarse'). lamina run's
 // preflight checks each file system against it ('lamina diskplan --check' does it for any caller). Not
 // counted: the void catalogue (small), the tessellation kept for Explore and the fast-read copies ('lamina bricks')
-// (each checked by its own step, which leaves 15% of its disk free), a partition
+// (each checked by its own step, which leaves 100 GB of its disk free), a partition
 // checkpoint (skipped without room) and '--scratch-dir' files (freed as the run ends).
 #pragma once
 #include <cstdint>

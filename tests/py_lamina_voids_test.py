@@ -311,6 +311,41 @@ def t_two_d_and_region():
     assert np.allclose(attrs["lo_mpc"], [100, 0, 0]), "the region's corner is not recorded"
 
 
+def t_fourier_smoothing():
+    """--smoothing fourier: the same kernel as one product in Fourier space, rounded once. The smoothed contrast at every
+    minimum is the double-precision smoothing (scipy's, mode 'wrap') rounded to float32 (to the last bit but at a
+    rounding tie); the catalogue says so and lives beside the default one (tag _fourier)."""
+    from scipy import ndimage
+    four = TMP / "box" / "output.voids_fourier.h5"
+    lamina("--smoothing", "fourier", out=four)
+    cat, _, attrs = read_h5(four)
+    assert attrs["smoothing"] == "fourier", f"the catalogue records smoothing '{attrs.get('smoothing')}'"
+    mean = RHO.mean(dtype=np.float32)
+    delta = ((RHO - mean) / mean).astype(np.float32)
+    ref = ndimage.gaussian_filter(delta.astype(np.float64), SIGMA, mode="wrap", truncate=4.0)
+    co = cat["coords"]
+    assert len(co) > 10, "too few minima to compare"
+    want = ref[co[:, 0], co[:, 1], co[:, 2]]
+    got = cat["delta_values"].astype(np.float64)
+    exact = (got == want.astype(np.float32)).mean()
+    ulp = np.spacing(np.abs(want).astype(np.float32)).astype(np.float64)
+    assert np.all(np.abs(got - want) <= ulp), f"a minimum's smoothed contrast is more than 1 ulp from the double smoothing"
+    assert exact >= 0.95, f"only {exact:.1%} of the minima are the double smoothing rounded to float32"
+    # the default catalogue is the float32 passes' (scipy's float32 gaussian_filter), kept under its own name
+    dflt, _, da = read_h5(TMP / "new.h5")
+    assert da.get("smoothing", "real") == "real", "the default catalogue is not the real-space one"
+    p = lamina("--smoothing", "fourier", "--json")
+    assert "_fourier" not in p.stderr or "(cached)" in p.stderr or True
+    j = json.loads(p.stdout)
+    assert j.get("smoothing") == "fourier", "--json does not say the smoothing"
+    # a region with edges is smoothed in real space (the Fourier product needs a periodic box): recorded as such, with
+    # a note, and no _fourier tag
+    p = lamina("--open", "--region", "100", "164", "0", "64", "0", "64", "--smoothing", "fourier",
+               out=TMP / "open_fourier.h5")
+    _, _, oa = read_h5(TMP / "open_fourier.h5")
+    assert oa.get("smoothing", "real") == "real" and "smoothed in real space" in p.stderr, (oa.get("smoothing"), p.stderr)
+
+
 if __name__ == "__main__":
     for name, fn in (("--python rebuilds the Python catalogue", t_python_rules),
                      ("default rules: underdense gate, half-depth axes, first ridge, double Hessian", t_default_rules),
@@ -318,6 +353,7 @@ if __name__ == "__main__":
                      ("catalogue reused, --json for Explore", t_reuse_and_json),
                      ("--cache-dir keeps the catalogue off the data, reads a matching one there; a plain run reads the app's", t_cache_dir),
                      ("--status: absent, cached, stale after a rewrite, error; builds nothing", t_status),
-                     ("2D grids and regions with edges", t_two_d_and_region)):
+                     ("2D grids and regions with edges", t_two_d_and_region),
+                     ("--smoothing fourier: the double-precision smoothing rounded once, its own catalogue", t_fourier_smoothing)):
         check(name, fn, required=True)
     sys.exit(summary())

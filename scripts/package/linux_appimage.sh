@@ -126,12 +126,13 @@ for b in usr/bin/lamina-app usr/share/lamina/lamina usr/share/lamina/DTFE usr/sh
     fi
 done
 
-# a real run, not only --help: the demo's snapshot by the bundled Python, PS-DTFE on it, lamina voids on the grids
+# a real run, not only --help: the bundled Python's packages, the demo's snapshot (lamina demo-snapshot, as the app
+# makes it), PS-DTFE on it, lamina voids on the grids
 if [ -n "$PYRT" ]; then
     R="$WORK/smoke"; mkdir -p "$R"
     PYB="$TREE/python-runtime/bin/python3"
     env -i HOME="$R" PATH=/usr/bin:/bin PYTHONNOUSERSITE=1 "$PYB" -c "import numpy, scipy, h5py, matplotlib.pyplot" \
-        && env -i HOME="$R" PATH=/usr/bin:/bin PYTHONNOUSERSITE=1 "$PYB" "$TREE/tests/generate_ps_test_data.py" \
+        && env -i HOME="$R" PATH=/usr/bin:/bin "$TREE/lamina" demo-snapshot \
             --out "$R/cw16.hdf5" --n 16 --box 100 --amplitude-factor 1.5 --crossed-waves >/dev/null \
         && env -i HOME="$R" PATH=/usr/bin:/bin "$TREE/PS-DTFE" "$R/cw16.hdf5" "$R/demo" --grid 16 --input-format 105 \
             --mpc-unit 1 --periodic --field density_a velocity_a --exact > "$R/ps.log" 2>&1 \

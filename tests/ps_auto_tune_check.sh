@@ -1049,7 +1049,7 @@ def q8():   # one partition in flight on the GPU alone: its own sub-grids beside
                       r"(\d+) cells = ([0-9.]+) GB", t)
         return (int(m.group(1)), int(m.group(2)), float(m.group(3))) if m else None
     n1, n2, m1 = lone("n1"), lone("n2"), lone("m1")
-    ok = (n1 is not None and n1[0] == 34 and n1[2] > 0.05 and abs(n1[0]*n1[1]/1e9 - n1[2]) < 0.001
+    ok = (n1 is not None and n1[0] == 30 and n1[2] > 0.05 and abs(n1[0]*n1[1]/1e9 - n1[2]) < 0.001
           and n2 is None and m1 is None)
     return ok, ("one partition in flight on the GPU alone, its own sub-grids beside the hold: "
                 + (f"{n1[0]} B/cell x {n1[1]} cells = {n1[2]:.3f} GB" if n1 else "no line")

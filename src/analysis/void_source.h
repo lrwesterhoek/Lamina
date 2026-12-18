@@ -23,6 +23,7 @@ struct CatalogueOptions {
     bool status_only = false;         // find the file and test it, never build (lamina voids --status)
     std::string out, cache_dir;
     std::string gate = "ellipsoid";   // "none": no max-axis clause in the resolution gate (LAMINA_VOID_GATE=none)
+    std::string smoothing;            // "real" | "fourier" ('': real)
 };
 
 struct CatalogueResult {

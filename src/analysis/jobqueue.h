@@ -55,6 +55,20 @@ struct MeanFieldJob {
     std::string summary() const;
 };
 
+// The Runs tab's 'Make fast-read copies': for an output written before the pipeline made them (or with COARSE_GRIDS /
+// BRICK_GRIDS off), lamina coarse (the 512^3 / 256^3 copies Explore previews and the 3D view read) and lamina bricks
+// (the density and velocity as 32^3 bricks: z-planes without a whole-file read), keeping 100 GB of the disk free
+struct CopiesJob {
+    std::string root, title;           // the output '<dir>/<prefix>'; the run's name for the queue
+    bool coarse = true, bricks = true;
+    static CopiesJob from_dict(const json::object& d);
+    json::object to_dict() const;
+    std::vector<jobs::Step> steps() const;
+    jobs::Problems problems() const;
+    std::string summary() const;
+};
+inline constexpr double kCopiesKeepFreeGb = 100;     // the drivers' floor (lamina bricks --keep-free-gb)
+
 // One job of any kind built from its settings.
 class Built {
 public:
@@ -71,6 +85,7 @@ public:
     const VoidsJob* voids() const { return voids_ ? &*voids_ : nullptr; }
     const ColumnsJob* columns() const { return columns_ ? &*columns_ : nullptr; }
     const MeanFieldJob* meanfield() const { return meanfield_ ? &*meanfield_ : nullptr; }
+    const CopiesJob* copies() const { return copies_ ? &*copies_ : nullptr; }
 
 private:
     std::string kind_;
@@ -80,6 +95,7 @@ private:
     std::optional<VoidsJob> voids_;
     std::optional<ColumnsJob> columns_;
     std::optional<MeanFieldJob> meanfield_;
+    std::optional<CopiesJob> copies_;
 };
 
 struct QueuedJob {

@@ -164,6 +164,7 @@ private:
     std::shared_ptr<struct Request3D> inflight_;
     std::string list_key_;
     bool busy_ = false;
+    std::string style_note_, style_note_field_;   // why the view went to the Planes style by itself, and for which field
 };
 
 }  // namespace lamina::app

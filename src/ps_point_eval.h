@@ -100,10 +100,11 @@ void psPointEvalSetOwnership(double const *ownLo, double const *ownHi);
 // --grid-window in a batch partition run: 1 when partition 'partOpts' can reach the window of
 // 'mainOpts' by its occupancy map (beside its cached tessellation), 0 when it cannot (skip it),
 // -1 when no usable map exists (process it). The map writer, which needs the tessellation type,
-// psWriteOccupancyIfMissing(DT&, User_options&), is declared with the workers (triangulation.cpp).
+// psOccupancyAfterBuild(DT&, User_options&), is declared with the workers (triangulation.cpp).
 int psOccupancyTouchesWindow(User_options const &partOpts, User_options const &mainOpts);
 // ... and the part of the window that map can reach: sets partOpts.psWindowCrop* (the partition's sub-grid box, ps_serve.cc
-// says how it is safe); false, with the crop off, without a usable map or when it would be the whole window.
+// says how it is safe); false, with the crop off, without a usable map (then psWindowCropLate: the map the partition's
+// tessellation makes once built gives the crop, psOccupancyAfterBuild) or when it would be the whole window.
 bool psOccupancyWindowCrop(User_options &partOpts, User_options const &mainOpts);
 
 // Is this run's / partition's tessellation in '--tessellation-cache' (its header matches the full
@@ -121,6 +122,9 @@ int psGpuFallbacksTaken(bool reset = false);
 // partition's count is the same on either device -- a cost measure that does not depend on the timing (the partition
 // loop's 'partition deposit seconds' line, which a stack tool plans a GPU split from). reset = true zeroes it.
 size_t psWindowTetsTaken(bool reset = false);
+// --grid-window: the deposit passes since the last reset that no tetrahedron of their partition reached, which returned
+// before making any grid (ps_interpolation.cc); reset = true zeroes it.
+int psEmptyWindowPassesTaken(bool reset = false);
 
 // The deposit passes since the last reset whose face walk (--face-gradient) ran beside the GPU deposit
 // (ps_interpolation.cc PSEarlyFaceWalk): walks kept, walks thrown away after a failed device call, the kept walks'

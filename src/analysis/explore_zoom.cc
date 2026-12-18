@@ -549,11 +549,11 @@ std::optional<ZoomEstimate> exact_zoom_estimate(const ExactPlan& plan, double ra
             dep_vert += nv;
         }
         e.n_build = std::max<int64_t>(0, e.n_total - int64_t(entries.size()));
-        build_vert = double(e.n_build) * n_part / double(e.n_total) * 4.1;      // a padded partition: ~4x its share
+        build_vert = double(e.n_build) * n_part / double(e.n_total) * split_copies(cost->particles, t);   // padded
         e.split = true;
     } else {
         e.n_total = e.n_build = 1;
-        build_vert = n_part * (cost->split ? 4.1 : 1.73);
+        build_vert = n_part * (cost->split ? kSplitCopies : kWholeCopies);
     }
     e.read_skipped = plan.partition && recorded && e.n_build == 0;
     if (e.read_skipped) read_s = 0;                    // the binary never reads the snapshot

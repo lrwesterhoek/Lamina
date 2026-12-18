@@ -503,6 +503,19 @@ void View3DPanel::request() {
     for (int a = 0; a < 3; a++) q->shown[size_t(a)] = axes_[size_t(a)]->isChecked();
     if (q->style == "volume") {
         if (const std::string why = vol::computed_why_not(*c->out, c->field); !why.empty()) {   // choice 48's limits
+            // the Planes style shows it: switched to by itself, the reason said beside the planes (a 1024³ divergence
+            // showed nothing but a message before)
+            if (const int j = style_->findData("planes"); j >= 0) {
+                style_->blockSignals(true);
+                style_->setCurrentIndex(j);
+                style_->blockSignals(false);
+                style_changed();
+                std::string w = why;                // (the Planes style is on now: not "the Planes style shows it")
+                if (const auto at = w.find(" (the Planes style shows it)"); at != std::string::npos) w.erase(at);
+                style_note_ = "no volume of " + c->label + ": " + w;
+                style_note_field_ = c->field;
+                return;
+            }
             if (progress_) progress_->cancel = true;
             res_.reset();
             v3_->set_volume(nullptr, q->lo, q->hi);
@@ -528,7 +541,7 @@ void View3DPanel::request() {
             return;
         }
         if (busy_ && inflight_ && inflight_->vkey == q->vkey) return;
-        if (vol::computed_field(*c->out, c->field)) {
+        if (vol::computed_field(*c->out, c->field) && !vol::computed_kept(*c->out, c->field, c->component)) {
             const double gb = vol::computed_bytes(*c->out, c->field) / 1e9;
             if (!heavy_ok(owner_, "3D volume", "Computing " + c->label + " over the whole grid for the 3D view", gb, nullptr, status))
                 return;
@@ -635,7 +648,8 @@ void View3DPanel::planes_shown() {
     view_->title->setText(qs("<b>" + q.c.label + ex::component_suffix(q.c.component) + "</b> — " + o.title + " — 3D, " +
                              where + (planes.empty() ? ": no plane shown" : ": planes " + planes + " " + unit)));
     state_->setText(qs((planes.empty() ? std::string("no plane ticked") : "planes " + planes + " " + unit) +
-                       (stride > 1 ? " · every " + std::to_string(stride) + "th cell shown" : "")));
+                       (stride > 1 ? " · every " + std::to_string(stride) + "th cell shown" : "") +
+                       (!style_note_.empty() && style_note_field_ == q.c.field ? " · " + style_note_ : "")));
     build_voids();
 }
 
@@ -875,6 +889,7 @@ void View3DPanel::state_line() {
 }
 
 void View3DPanel::style_changed() {
+    style_note_.clear();                    // (a style picked: no note of a switch made by itself)
     const bool volume = volume_style();
     planes_box_->setVisible(!volume);
     volume_box_->setVisible(volume);

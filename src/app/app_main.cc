@@ -75,6 +75,7 @@
 #include <QTimer>
 #include <QVBoxLayout>
 
+#include "figure_draw.h"
 #include "gpu_sums.h"
 #include "volume_rhi.h"
 #include "app_icon.h"
@@ -97,7 +98,11 @@
 #include "explore_zoom_ui.h"
 #include "explore_server_ui.h"
 #include "explore_voids_ui.h"
+#include "../analysis/explore_slice.h"
 #include "../posix_compat.h"
+#ifdef __APPLE__
+#include <dispatch/dispatch.h>
+#endif
 
 namespace {
 
@@ -118,6 +123,7 @@ struct Options {
     std::string screenshot;
     std::string run_steps, run_queue, dump_tabs, dump_setup, explore_steps, volume_check, gpu_check;
     std::string make_icon, iconset;
+    std::string draw_figure, draw_figure_out;
     bool setup = false;
 };
 
@@ -141,7 +147,9 @@ const char* kUsage =
     "with the CPU's reference ray-march and prints how far apart they are (tests). --gpu-check FILE.json makes the\n"
     "mean-field gradient planes it lists ({output, planes: [[axis, index]], kept_gb}) on the CPU and the GPU and prints\n"
     "how far apart they are and their times (tests). --make-icon OUT.png [--iconset DIR]\n"
-    "draws the app's icon (1024 px; DIR: the sizes of a macOS .iconset) and quits (scripts/install_gui_app.sh).";
+    "draws the app's icon (1024 px; DIR: the sizes of a macOS .iconset) and quits (scripts/install_gui_app.sh).\n"
+    "--draw-figure FOLDER OUT draws a saved figure's folder (kept with LAMINA_KEEP_FIGURE_DATA=1) into OUT with the\n"
+    "app's own drawer and prints {status, text, note, seconds} (tests, timing).";
 
 bool parse(int argc, char** argv, Options& o) {
     for (int i = 1; i < argc; i++) {
@@ -186,6 +194,8 @@ bool parse(int argc, char** argv, Options& o) {
             if (!value(o.make_icon)) return false;
         } else if (a == "--iconset") {
             if (!value(o.iconset)) return false;
+        } else if (a == "--draw-figure") {
+            if (!value(o.draw_figure) || !value(o.draw_figure_out)) return false;
         } else if (a == "-h" || a == "--help") {
             std::cout << kUsage << std::endl;
             std::exit(0);
@@ -285,6 +295,7 @@ public:
         runs_->on_load_settings = [this](const lamina::runlog::RunRecord& r) { tabs_->load_run_settings(r); };
         runs_->on_build_voids = [this](const lamina::runlog::RunRecord& r) { queue_void_build(r); };
         runs_->on_build_meanfield = [this](const lamina::runlog::RunRecord& r) { queue_meanfield_build(r); };
+        runs_->on_build_copies = [this](const lamina::runlog::RunRecord& r) { queue_copies_build(r); };
         tabs_->custom_output_dirs = [this] { return dirs(); };
         tabs_->on_save = [this] { save_jobs(); };
         panel_->on_run = [this] { run_current(false); };
@@ -294,6 +305,9 @@ public:
             if (panel_->running() && !was_running_) {
                 job_start_ = double(QDateTime::currentMSecsSinceEpoch()) / 1000.0;
                 if (panel_->last_job().kind == "custom") register_custom_output(false);
+                job_memory(true);
+            } else if (!panel_->running() && was_running_) {
+                job_memory(false);
             }
             was_running_ = panel_->running();
             tabs_->refresh();
@@ -336,13 +350,75 @@ public:
             };
         }
         resize(1400, 900);
+#ifdef __APPLE__
+        pressure_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
+                                           DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
+                                           dispatch_get_main_queue());
+        if (pressure_) {
+            dispatch_set_context(pressure_, this);
+            dispatch_source_set_event_handler_f(pressure_, [](void* ctx) {
+                auto* self = static_cast<MainWindow*>(ctx);
+                const unsigned long level = dispatch_source_get_data(self->pressure_);
+                self->memory_short((level & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0);
+            });
+            dispatch_resume(pressure_);
+        }
+#endif
     }
     static constexpr int kExploreLeft = 480;
     static constexpr int kJobsLeft = 690;         // the job tabs' forms at first, where the window has room
     bool split_explore_ = false;
     QList<int> split_sizes_[2];
     // (the focus moves while the children go: the Explore keys must not follow it then)
-    ~MainWindow() override { disconnect(focus_conn_); }
+    ~MainWindow() override {
+        disconnect(focus_conn_);
+#ifdef __APPLE__
+        if (pressure_) {
+            dispatch_source_cancel(pressure_);
+            dispatch_release(pressure_);
+        }
+#endif
+    }
+
+    // a job starts: Explore lets go of its caches and keeps them small while the job runs (grids.cap_cubes; the run's
+    // auto-tuner budgets from the memory free at its start). A download (data) needs no memory: nothing goes then. A
+    // grids, own-snapshot, pipeline or void-catalogue job is heavy: Explore's catalogue search stops too
+    void job_memory(bool start) { job_memory(start, panel_->last_job().kind); }
+    int64_t job_memory(bool start, const std::string& kind) {      // the bytes let go
+        if (!explore_) return 0;
+        if (!start) {
+            if (capped_) explore_->job_ended();
+            capped_ = false;
+            return 0;
+        }
+        if (kind == "data") return 0;
+        capped_ = true;
+        const bool heavy = kind == "grids" || kind == "custom" || kind == "pipeline" || kind == "voids" ||
+                           kind == "meanfield";          // (~17 GB at 1024^3: no void or critical-point search beside it)
+        const int64_t freed = explore_->job_started(heavy), mapped = lamina::explore::last_closed_mapped();
+        if (freed >= (int64_t(1) << 28) || mapped >= (int64_t(1) << 30))
+            statusBar()->showMessage(let_go_text("Explore let go of %1 GB of cached grids for the job", freed, mapped), 8000);
+        return freed;
+    }
+    // the machine runs short of memory (macOS's memory-pressure event): Explore lets go of what the map shown does not
+    // need (all its caches when critical); said in the status bar
+    int64_t memory_short(bool critical) {
+        if (!explore_) return 0;
+        const int64_t freed = explore_->memory_pressure(critical);
+        const int64_t mapped = critical ? lamina::explore::last_closed_mapped() : 0;
+        if (freed >= (int64_t(1) << 28) || mapped >= (int64_t(1) << 30))
+            statusBar()->showMessage(let_go_text("Memory is short: Explore let go of %1 GB of cached grids", freed, mapped),
+                                     8000);
+        return freed;
+    }
+    // the status line: the app's own bytes let go, and the grid files it had mapped (their pages the file cache's)
+    static QString let_go_text(const char* own, int64_t freed, int64_t mapped) {
+        QString t = QString(own).arg(double(freed) / 1e9, 0, 'f', 1);
+        if (mapped >= (int64_t(1) << 30))
+            t += QString(" and closed %1 GB of grid files it read from (file cache, which macOS takes back as needed)")
+                     .arg(double(mapped) / 1e9, 0, 'f', 1);
+        return t;
+    }
     RunsTab* runs() const { return runs_; }
     RunPanel* panel() const { return panel_; }
     RunningTab* running() const { return running_; }
@@ -571,7 +647,7 @@ private:
         std::vector<std::pair<QAction*, std::string>> r_items;
         for (const auto& [text, what] : std::vector<std::pair<const char*, const char*>>{
                  {"Refresh Runs", "refresh"}, {"", ""}, {"Open Log", "log"}, {"Load Settings", "load"},
-                 {"Open in Explore", "explore"}, {"Build Void Catalogue", "voids"}, {"Write Mean-Field Grids", "meanfield"}, {reveal, "reveal"}, {"", ""}, {"Move to Trash\u2026", "trash"}}) {
+                 {"Open in Explore", "explore"}, {"Build Void Catalogue", "voids"}, {"Write Mean-Field Grids", "meanfield"}, {"Make Fast-Read Copies", "copies"}, {reveal, "reveal"}, {"", ""}, {"Move to Trash\u2026", "trash"}}) {
             if (!*text) {
                 runs->addSeparator();
                 continue;
@@ -1004,6 +1080,22 @@ private:
         panel_->status()->setText(QString::fromStdString("Queued: " + b.summary() +
                                                          (panel_->queue_running() ? "" : " (Start queue runs it)")));
     }
+    // the Runs tab's 'Make fast-read copies': lamina coarse and lamina bricks on the run's output
+    void queue_copies_build(const lamina::runlog::RunRecord& r) {
+        if (!lamina::runlog::copies_candidate(r)) return;
+        std::string title = r.sim.empty() ? r.prefix : r.sim;
+        if (r.snap) {
+            char b[24];
+            std::snprintf(b, sizeof b, " snap %03lld", static_cast<long long>(*r.snap));
+            title += b;
+        }
+        if (!r.sim.empty()) title += " (" + r.prefix + ")";
+        const auto b = lamina::jobqueue::Built::of("copies", json::object{{"root", lamina::runlog::output_root(r)},
+                                                                           {"title", title}});
+        panel_->enqueue(b);
+        panel_->status()->setText(QString::fromStdString("Queued: " + b.summary() +
+                                                         (panel_->queue_running() ? "" : " (Start queue runs it)")));
+    }
     // the Runs tab's 'Write mean-field grids': lamina meanfield on the run's output
     void queue_meanfield_build(const lamina::runlog::RunRecord& r) {
         if (!lamina::runlog::meanfield_candidate(r)) return;
@@ -1110,6 +1202,10 @@ private:
     FiguresTab* figures_ = nullptr;
     double job_start_ = 0;
     bool was_running_ = false;
+    bool capped_ = false;                 // Explore's caches capped for the job running (job_memory)
+#ifdef __APPLE__
+    dispatch_source_t pressure_ = nullptr;   // macOS's memory-pressure events (memory_short), on the main queue
+#endif
 };
 
 int dump_runs(MainWindow& w, bool voids) {
@@ -1676,6 +1772,18 @@ int explore_steps(MainWindow& w, const std::string& path) {
             }
             note["hold"] = json::object{{"asked", count}, {"drawn", during}, {"lines", lines_during},
                                           {"ms", ms}, {"settle_ms", double(settle.elapsed())}};
+        } else if (const json::value* v = st.if_contains("memory")) {
+            // {"memory": "job:<kind>" | "job_end" | "warn" | "critical"}: a job's start or end as the run panel says
+            // it, or macOS's memory-pressure event; the bytes let go and the cube cache's budget then
+            const std::string m(v->as_string());
+            int64_t freed = 0;
+            if (m.rfind("job:", 0) == 0) freed = w.job_memory(true, m.substr(4));
+            else if (m == "job_end") w.job_memory(false, "");
+            else freed = w.memory_short(m == "critical");
+            note["freed"] = freed;
+            note["closed_mapped"] = lamina::explore::last_closed_mapped();
+            note["cube_budget"] = lamina::explore::cube_budget();
+            note["cube_room"] = lamina::explore::cube_room();
         } else if (const json::value* v = st.if_contains("sleep")) {
             // {"sleep": ms}: the app left alone that long (its background loads go on), events served
             QElapsedTimer t;
@@ -2053,6 +2161,20 @@ void apply_package_env(const std::string& repo) {
     }
 }
 
+// --draw-figure: a kept figure folder drawn with the app's own drawer (figure_draw.h), the answer as one JSON line
+static int draw_figure(const std::string& folder, const std::string& out) {
+    namespace sv = lamina::app::save;
+    QElapsedTimer t;
+    t.start();
+    sv::prepare_native_fonts();
+    const sv::NativeResult r = sv::draw_native(folder, out);
+    static const char* names[] = {"written", "failed", "too_large", "unsupported"};
+    const json::object o{{"status", names[int(r.status)]}, {"text", r.text}, {"note", r.note},
+                         {"seconds", double(t.nsecsElapsed()) * 1e-9}};
+    std::cout << json::serialize(o) << std::endl;
+    return r.status == sv::NativeResult::Status::written ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     Options o;
     if (!parse(argc, argv, o)) {
@@ -2061,7 +2183,8 @@ int main(int argc, char** argv) {
     }
     // spin boxes read and show '2.00', as every label does (not the system's '2,00'): before any widget exists
     QLocale::setDefault(QLocale::c());
-    if (!o.make_icon.empty() && !std::getenv("QT_QPA_PLATFORM")) setenv("QT_QPA_PLATFORM", "offscreen", 1);
+    if ((!o.make_icon.empty() || !o.draw_figure.empty()) && !std::getenv("QT_QPA_PLATFORM"))
+        setenv("QT_QPA_PLATFORM", "offscreen", 1);
     QApplication app(argc, argv);
     QCoreApplication::setOrganizationName("Lamina");
     QCoreApplication::setOrganizationDomain("lamina.local");
@@ -2088,6 +2211,7 @@ int main(int argc, char** argv) {
         places.python = lamina::jobs::find_analysis_python();
         lamina::jobs::set_places(places);
     }
+    if (!o.draw_figure.empty()) return draw_figure(o.draw_figure, o.draw_figure_out);
     const bool test = !o.run_steps.empty() || !o.run_queue.empty() || !o.dump_tabs.empty() || o.dump_runs ||
                       o.dump_running || !o.screenshot.empty() || !o.dump_setup.empty() || !o.explore_steps.empty();
     MainWindow w(o, test);

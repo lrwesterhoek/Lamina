@@ -84,8 +84,10 @@ struct Average {
 inline constexpr int64_t kComputedMax = 512;
 bool computed_field(const OutputSet& o, const std::string& name);
 double computed_bytes(const OutputSet& o, const std::string& name);
+// the computed field's whole grid kept from the last 3D view of it (its memory is not asked for again)
+bool computed_kept(const OutputSet& o, const std::string& name, const std::string& component);
 std::string computed_why_not(const OutputSet& o, const std::string& name);   // '' when it can be shown
-void drop_computed();                        // forget the last computed grid
+int64_t drop_computed();                     // forget the last computed grid; the bytes freed (drop_volumes does too)
 std::string volume_key(const OutputSet& o, const std::string& name, const std::string& component,
                        const view3d::CellWindow& w, int detail);
 Average average_window(const std::shared_ptr<const OutputSet>& o, const std::string& name, const std::string& component,

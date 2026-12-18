@@ -615,9 +615,13 @@ void writeOutputData(Quantities &uQuantities,
                 output.write( src->caustic_bits, userOptions.outputFilename + ".causticClass", "caustic stratification mask", userOptions );
 
             // now collapse the mask to the fold flag: bits 0 AND 1 both set = a fold crosses the cell
-            for (size_t i = 0; i < src->caustic_bits.size(); ++i)
-                src->caustic_bits[i] = ( (int(src->caustic_bits[i]) & 3) == 3 ) ? Real(1.) : Real(0.);
-            output.write( src->caustic_bits, userOptions.outputFilename + ".caustic", "fold-caustic cell flag", userOptions );
+            // ('--ps-no-diagnostics': not written; '.causticClass' holds it)
+            if ( not userOptions.psNoDiagnostics )
+            {
+                for (size_t i = 0; i < src->caustic_bits.size(); ++i)
+                    src->caustic_bits[i] = ( (int(src->caustic_bits[i]) & 3) == 3 ) ? Real(1.) : Real(0.);
+                output.write( src->caustic_bits, userOptions.outputFilename + ".caustic", "fold-caustic cell flag", userOptions );
+            }
         }
     }
 
@@ -801,7 +805,7 @@ std::vector<OutputPlanFile> outputPlan(User_options const &userOptions)
         // each grid pass exports its stream count and hidden-stream flags (pass_close.cc psExportStreams)
         bool const uPass = u.selected(), aPass = a.selected();
         both( "streams", uPass, aPass );
-        both( "hidden_streams", uPass, aPass );
+        if ( not userOptions.psNoDiagnostics ) both( "hidden_streams", uPass, aPass );
 
         // the '_a' pass's face sums and what the normalization makes of them (Quantities::psFaceGradientBegin; the
         // twins: DTFE_setup's mask)
@@ -818,11 +822,11 @@ std::vector<OutputPlanFile> outputPlan(User_options const &userOptions)
         if ( face and not userOptions.psNoMassFlux ) grid( "mass_flux_divergence", true );
 
         // one of each for the run, named without 'a_'
-        if ( userOptions.psExactDeposit and ( uPass or aPass ) ) grid( "tet_touch", false );
+        if ( userOptions.psExactDeposit and ( uPass or aPass ) and userOptions.psTetTouchOut() ) grid( "tet_touch", false );
         if ( userOptions.psCaustics and ( uPass or aPass ) )
         {
             grid( "caustic_class", false, false, "written only where the deposit finds caustic strata" );
-            grid( "caustic", false );
+            if ( not userOptions.psNoDiagnostics ) grid( "caustic", false );
         }
     }
 #else

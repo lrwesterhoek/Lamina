@@ -67,6 +67,7 @@ struct RunTabWidgets {
     QLabel* grid_cells = nullptr;
     QCheckBox *caustics = nullptr, *cusps = nullptr, *start_over = nullptr, *keep_tess = nullptr;
     QCheckBox* brick_grids = nullptr;
+    QCheckBox* mean_field_grids = nullptr;
     QGroupBox* ps_group = nullptr;
     FieldsBox fields;
     QLineEdit *prefix = nullptr, *scratch = nullptr, *tess = nullptr;

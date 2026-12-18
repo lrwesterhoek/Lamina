@@ -101,7 +101,7 @@ bool has_path(hid_t loc, const std::string& path) {
 }
 
 // float(attrs[name]) of /Header: one value, else nullopt (as Python's float() of a longer array raises)
-std::optional<double> header_attr(const std::string& path, const char* name) {
+std::optional<double> header_attr_read(const std::string& path, const char* name) {
     try {
         const h5::Id f = open_quiet(path);
         if (!f.ok() || !has_path(f, "Header")) return std::nullopt;
@@ -113,6 +113,9 @@ std::optional<double> header_attr(const std::string& path, const char* name) {
     } catch (const std::exception&) {
         return std::nullopt;
     }
+}
+std::optional<double> header_attr(const std::string& path, const char* name) {
+    return remembered_value(path, std::string("header-one:") + name, [&] { return header_attr_read(path, name); });
 }
 
 }  // namespace
@@ -486,9 +489,16 @@ std::vector<Step> CustomSpec::steps() const {
     if (demo_pending()) {
         const std::string demo = expanded(input_file);
         out.push_back(Step{"create the demo folder", {"mkdir", "-p", parent_of(demo)}, Env{}, "", ""});
-        std::vector<std::string> g = {analysis_python(), places().repo + "/tests/generate_ps_test_data.py", "--out", demo,
-                                      "--n", std::to_string(demo_n), "--box", "100", "--amplitude-factor", "1.5",
-                                      "--crossed-waves"};
+        // lamina demo-snapshot writes tests/generate_ps_test_data.py's particles without Python; the script stays for a
+        // checkout whose setup built no lamina (2D or double precision only)
+        const std::string lamina = places().repo + "/lamina";
+        std::vector<std::string> g;
+        if (is_file(lamina))
+            g = {lamina, "demo-snapshot"};
+        else
+            g = {analysis_python(), places().repo + "/tests/generate_ps_test_data.py"};
+        g.insert(g.end(), {"--out", demo, "--n", std::to_string(demo_n), "--box", "100", "--amplitude-factor", "1.5",
+                           "--crossed-waves"});
         if (dim_ == 2) g.insert(g.end(), {"--dim", "2"});
         out.push_back(Step{"generate the demo snapshot (" + std::to_string(demo_n) + (dim_ == 2 ? kSquare : kCube) +
                                " particles, crossed waves)",

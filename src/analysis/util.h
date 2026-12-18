@@ -4,6 +4,7 @@
 #pragma once
 #include <cstdint>
 #include <cstdio>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -34,6 +35,14 @@ std::string cache_root();
 // or ~/.cache/DTFE elsewhere) when it exists, else empty: a cache already built there keeps being used.
 std::string legacy_cache_dir();
 
+// A number read from a file (an HDF5 header attribute, say), remembered between calls and app launches: keyed by the
+// file's path, size and modification time and 'what' (the reader's own tag, no tabs), so a file read again only once
+// it changed. Explore's output list and the Grids tab's redshifts otherwise open every snapshot's HDF5 file once per
+// attribute per scan (on a USB disk that may have to wake). $LAMINA_CACHE_DIR/explore/values-v1.tsv, appended to;
+// LAMINA_NO_VALUE_MEMORY=1: neither. A file that is not there: nullopt, read() not called.
+std::optional<double> remembered_value(const std::string& file, const std::string& what,
+                                       const std::function<std::optional<double>()>& read);
+
 // (size, mtime in ns) of a file; size -1 when it cannot be read.
 struct FileStamp {
     int64_t size = -1, mtime_ns = 0;
@@ -52,6 +61,7 @@ int64_t file_atime_ns(const std::string& path);
 // JSON as Python's json.dumps writes it (ensure_ascii, repr floats, 'indent' spaces; indent < 0: one line with
 // ', ' and ': ' separators), and a reader that gives nullopt for a file that is missing or not JSON.
 std::string py_float_repr(double v);
+void append_py_float(std::string& out, double v);   // py_float_repr, appended to out
 std::string py_json_dumps(const json::value& v, int indent = -1);
 std::optional<json::value> read_json_file(const std::string& path);
 // boost::json::parse as Python's json.loads reads: every number to the nearest double (boost's default parser may

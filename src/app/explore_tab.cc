@@ -31,6 +31,7 @@
 #include <QVBoxLayout>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cmath>
 #include <deque>
@@ -57,6 +58,7 @@
 #include "explore_critical_ui.h"
 #include "explore_flow_ui.h"
 #include "explore_grid_ui.h"
+#include "figure_draw.h"
 #include "explore_voids_ui.h"
 #include "explore_zoom_ui.h"
 #include "explore_server_ui.h"
@@ -77,6 +79,7 @@
 namespace lamina::app {
 
 namespace ex = lamina::explore;
+namespace fs = std::filesystem;
 namespace ct = lamina::explore::contours;
 namespace json = boost::json;
 
@@ -190,6 +193,134 @@ private:
 };
 RangeCache& g_ranges = *new RangeCache;
 
+std::string range_key(const MapRequest& q, double sigma);
+
+// The whole-cube ranges kept between sessions (Luuk's choice of 17 Dec): each range found is appended to
+// '<lamina cache>/explore/ranges-v1.tsv' with the identity of the files it was read from and of this program, and a
+// later session takes it from there while those are unchanged instead of reading its 16 planes again (a 1024^3
+// mean-field derivative's are a pass over the 12.9 GB velocity grid). The values are kept to the last bit (the same
+// colours). LAMINA_NO_KEPT_RANGES: neither read nor written.
+class KeptRanges {
+public:
+    // the ranges kept for this map's field (at every smoothing) into g_ranges: once per field and session
+    void load(const MapRequest& q) {
+        if (off()) return;
+        const std::string prefix = prefix_of(q);
+        {
+            std::lock_guard<std::mutex> l(m_);
+            if (loaded_.count(prefix)) return;
+            if (!read_) read_locked();
+        }
+        const std::string ident = identity(q);
+        std::lock_guard<std::mutex> l(m_);
+        if (!loaded_.insert(prefix).second) return;
+        if (ident.empty()) return;
+        auto [a, b] = disk_.equal_range(prefix);
+        for (auto it = a; it != b; ++it)
+            if (it->second.ident == ident && !g_ranges.get(prefix + it->second.sigma))
+                g_ranges.put(prefix + it->second.sigma, {it->second.lo, it->second.hi});
+    }
+    // a range just found, kept for the next sessions
+    void keep(const MapRequest& q, double sigma, std::pair<double, double> r) {
+        if (off()) return;
+        const std::string key = range_key(q, sigma), prefix = prefix_of(q), ident = identity(q);
+        if (ident.empty() || key.size() <= prefix.size()) return;
+        const std::string line = prefix + '\t' + key.substr(prefix.size()) + '\t' + ident + '\t' + num(r.first) +
+                                 '\t' + num(r.second);
+        if (std::count(line.begin(), line.end(), '\t') != 4 || line.find('\n') != std::string::npos) return;
+        const std::string text = line + "\n";
+        std::lock_guard<std::mutex> l(m_);
+        std::error_code ec;
+        fs::create_directories(fs::path(path()).parent_path(), ec);
+        const int fd = ::open(path().c_str(), O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
+        if (fd < 0) return;
+        const ssize_t w = ::write(fd, text.data(), text.size());      // (one write: whole lines beside other sessions)
+        (void)w;
+        ::close(fd);
+    }
+
+private:
+    static bool off() {
+        static const bool v = std::getenv("LAMINA_NO_KEPT_RANGES") != nullptr;
+        return v;
+    }
+    static std::string path() {
+        static const std::string p = lamina::cache_root() + "/explore/ranges-v1.tsv";
+        return p;
+    }
+    static std::string num(double v) {
+        char b[40];
+        std::snprintf(b, sizeof b, "%.17g", v);
+        return b;
+    }
+    static std::string prefix_of(const MapRequest& q) {
+        std::string k = range_key(q, 0.0);
+        k.resize(k.rfind('|') + 1);
+        return k;
+    }
+    // the files the range is read from and the range code's version, as they are now ('' when one cannot be read).
+    // The version, not the app's binary: an app update that leaves the ranges alone keeps them (Mac round 4: every
+    // update made every output a first visit again, ~1.9 GB and seconds of planes each). BUMP kRangeCode when
+    // whole_cube_range, its planes, smoothing or clipping change what a range comes out as (tests/py_lamina_explore_tab_test.py
+    // t_kept_ranges holds the fixture's density range and fails until the new one is recorded there).
+    static constexpr const char* kRangeCode = "range-code-1";
+    static std::string identity(const MapRequest& q) {
+        std::string s = kRangeCode;
+        if (std::getenv("LAMINA_NO_RANGE_FFT")) s += ";nofft";
+        for (const std::string& f : ex::source_files(*q.out, q.field, q.gradient)) {
+            const auto id = ex::file_identity(f);
+            if (!id) return "";
+            s += ";" + *id;
+        }
+        return s;
+    }
+    // the kept ranges, once a session; a file grown past 4 MB keeps its last 20000 lines
+    void read_locked() {
+        read_ = true;
+        std::ifstream in(path());
+        if (!in) return;
+        std::vector<std::string> lines;
+        for (std::string line; std::getline(in, line);) lines.push_back(std::move(line));
+        in.close();
+        for (const std::string& line : lines) {
+            std::array<std::string, 5> f;
+            size_t at = 0, k = 0;
+            for (; k < 5; k++) {
+                const size_t tab = line.find('\t', at);
+                f[k] = line.substr(at, tab == std::string::npos ? std::string::npos : tab - at);
+                if (tab == std::string::npos) break;
+                at = tab + 1;
+            }
+            if (k != 4) continue;
+            char* end = nullptr;
+            const double lo = std::strtod(f[3].c_str(), &end);
+            if (end == f[3].c_str()) continue;
+            const double hi = std::strtod(f[4].c_str(), &end);
+            if (end == f[4].c_str()) continue;
+            disk_.emplace(f[0], Entry{f[1], f[2], lo, hi});
+        }
+        std::error_code ec;
+        if (fs::file_size(path(), ec) > (4u << 20) && !ec && lines.size() > 20000) {
+            const std::string tmp = path() + "." + std::to_string(::getpid()) + ".tmp";
+            {
+                std::ofstream out(tmp, std::ios::trunc);
+                for (size_t i = lines.size() - 20000; i < lines.size(); i++) out << lines[i] << "\n";
+            }
+            fs::rename(tmp, path(), ec);
+            if (ec) fs::remove(tmp, ec);
+        }
+    }
+    struct Entry {
+        std::string sigma, ident;
+        double lo, hi;
+    };
+    std::mutex m_;
+    bool read_ = false;
+    std::set<std::string> loaded_;                     // the fields (range-key prefixes) taken from the file
+    std::multimap<std::string, Entry> disk_;
+};
+KeptRanges& g_kept_ranges = *new KeptRanges;
+
 // the whole-cube range's planes of a field as read (unsmoothed), the last few (at most kRangePlaneBytes)
 class RangePlanes {
 public:
@@ -205,6 +336,8 @@ public:
     }
     void put(const std::string& key, Planes p) {
         static constexpr int64_t kRangePlaneBytes = int64_t(2e9);
+        static constexpr int64_t kRangePlaneBytesCapped = int64_t(300e6);     // a job runs: about two fields' planes
+        const int64_t limit = capped_ ? kRangePlaneBytesCapped : kRangePlaneBytes;
         auto bytes = [](const Planes& q) {
             int64_t b = 0;
             for (const auto& x : *q) b += int64_t(x.v.size() * sizeof(double));
@@ -212,17 +345,29 @@ public:
         };
         std::lock_guard<std::mutex> l(m_);
         int64_t used = bytes(p);
-        if (used > kRangePlaneBytes) return;
+        if (used > limit) return;
         for (const auto& e : kept_) used += bytes(e.second);
-        while (!kept_.empty() && used > kRangePlaneBytes) {
+        while (!kept_.empty() && used > limit) {
             used -= bytes(kept_.front().second);
             kept_.pop_front();
         }
         kept_.emplace_back(key, std::move(p));
     }
+    // a job's start, memory pressure: let go of them all; the bytes held (what a range pass still using one keeps
+    // stays until it is done)
+    void cap(bool on) { capped_ = on; }      // a job runs (job_started .. job_ended): the smaller limit
+    int64_t clear() {
+        std::lock_guard<std::mutex> l(m_);
+        int64_t b = 0;
+        for (const auto& e : kept_)
+            for (const auto& x : *e.second) b += int64_t(x.v.size() * sizeof(double));
+        kept_.clear();
+        return b;
+    }
 
 private:
     std::mutex m_;
+    std::atomic<bool> capped_{false};
     std::list<std::pair<std::string, Planes>> kept_;
 };
 RangePlanes& g_range_planes = *new RangePlanes;
@@ -238,6 +383,7 @@ std::string range_key(const MapRequest& q, double sigma) {
 // while its own range is found)
 std::optional<std::pair<double, double>> nearest_cube_range(const MapRequest& q) {
     if (!q.out || q.range_mode != "cube" || q.smooth3d || q.fixed) return std::nullopt;
+    g_kept_ranges.load(q);
     std::string key = range_key(q, 0.0);
     key.resize(key.rfind('|') + 1);
     return g_ranges.nearest(key, q.smooth_mpc > 0 ? q.smooth_mpc / cell_of(*q.out, q.out->n) : 0.0);
@@ -246,6 +392,7 @@ std::optional<std::pair<double, double>> nearest_cube_range(const MapRequest& q)
 // the whole cube's range of a map's field when it was found already (a coarse preview takes the full map's colours)
 std::optional<std::pair<double, double>> kept_cube_range(const MapRequest& q) {
     if (!q.out || q.range_mode != "cube" || q.smooth3d || q.fixed) return std::nullopt;
+    g_kept_ranges.load(q);
     return g_ranges.get(range_key(q, q.smooth_mpc > 0 ? q.smooth_mpc / cell_of(*q.out, q.out->n) : 0.0));
 }
 
@@ -255,6 +402,7 @@ std::pair<double, double> whole_cube_range(const MapRequest& q, double sigma,
                                            std::optional<std::pair<int, int64_t>> also = std::nullopt) {
     const ex::OutputSet& o = *q.out;
     const std::string key = range_key(q, sigma);
+    g_kept_ranges.load(q);
     if (auto v = g_ranges.get(key)) return *v;
     static const bool times = std::getenv("LAMINA_RANGE_TIMES") != nullptr;     // (timing checks)
     QElapsedTimer clk;
@@ -302,6 +450,7 @@ std::pair<double, double> whole_cube_range(const MapRequest& q, double sigma,
         std::fprintf(stderr, "range %s: planes %lld ms, smoothed %lld ms, range %lld ms\n", q.field.c_str(),
                      (long long)t_read, (long long)(t_smooth - t_read), (long long)(clk.elapsed() - t_smooth));
     g_ranges.put(key, r);
+    g_kept_ranges.keep(q, sigma, r);
     return r;
 }
 
@@ -1576,7 +1725,14 @@ public:
             next_.reset();
         }
         if (!plan) {
-            if (job_ && !job_->preload) job_->progress->cancel = true;     // (a preload goes on)
+            if (job_ && !job_->preload) {
+                if (job_->plan.feeds_derived) {   // (the velocity the derived fields read whole: on, as a preload)
+                    job_->preload = true;
+                    job_->progress->background = true;
+                } else {
+                    job_->progress->cancel = true;     // (a preload goes on)
+                }
+            }
             return;
         }
         Job j{std::move(*plan), std::make_shared<ex::LoadProgress>()};
@@ -1596,6 +1752,12 @@ public:
         j.progress->background = true;            // (it pauses while a map waits for another load)
         ex::begin_loading(j.plan, j.progress);
         start(std::move(j));
+    }
+    // a job starts (its memory caps drop the cubes): a running preload stops, and every grid may be preloaded again
+    // once the job ends (they were marked done for good, and Explore never preloaded the output again after a job)
+    void forget_preloads() {
+        if (job_ && job_->preload) job_->progress->cancel = true;
+        preloaded_.clear();
     }
     // a preload of another output stops (the output shown changed)
     void stop_preload(const std::string& root) {
@@ -1752,6 +1914,9 @@ void ExploreControls::preload_next() {
             plan.reset();
         }
         if (!plan || loader_->preloaded(plan->key)) continue;
+        // a slow disk (a USB disk such as the T7): only the velocity grid the derived fields read whole; the others are
+        // read when a map asks (the Mac's T7: ~34 GB, ~40 s of reads ahead otherwise, in the way of the maps' own)
+        if (plan->slow_disk && !plan->feeds_derived) continue;
         const int64_t keeps = plan->kind == "cube" ? plan->bytes : n * n * n * 4;
         if (keeps > ex::cube_room()) continue;
         loader_->preload(std::move(*plan));
@@ -1788,12 +1953,17 @@ void ExploreControls::load_note() {
     char b[160];
     const int pct = int(std::min<int64_t>(100, 100 * done / all));
     if (job->preload) std::snprintf(b, sizeof b, "%s loading ahead… %d%%", job->plan.label.c_str(), pct);
+    else if (job->plan.for_derived) std::snprintf(b, sizeof b, "velocity grid loading… %d%%", pct);
     else std::snprintf(b, sizeof b, "%s planes loading… %d%%", other.c_str(), pct);
     load_note_->setText(b);
     char t[320];
     if (job->preload)
         std::snprintf(t, sizeof t, "%s: read in the background while nothing else loads (%.1f GB), so that it shows at "
                       "once when picked; a map's own read goes first", job->plan.label.c_str(),
+                      double(job->plan.bytes) / 1e9);
+    else if (job->plan.for_derived)
+        std::snprintf(t, sizeof t, "%s is computed from the whole velocity grid: it is read once (%.1f GB), then every "
+                      "plane and every other field computed from it is quick", job->plan.label.c_str(),
                       double(job->plan.bytes) / 1e9);
     else
         std::snprintf(t, sizeof t, "%s: the whole grid is read in the background (%.1f GB), so that every plane along "
@@ -1803,6 +1973,52 @@ void ExploreControls::load_note() {
 }
 
 json::object ExploreControls::ahead_stats() const { return ahead_->stats(); }
+
+namespace {
+void give_back() {
+#ifdef __APPLE__
+    malloc_zone_pressure_relief(nullptr, 0);    // (macOS keeps freed large blocks as the app's until the system asks)
+#endif
+}
+}  // namespace
+
+int64_t ExploreControls::job_started(bool heavy) {
+    // the caps first: a reader or 3D worker that finishes in between stores nothing uncapped
+    ex::vol::cap_volumes(true);
+    g_range_planes.cap(true);
+    int64_t freed = ex::cap_cubes(true);            // (drops every cube, the GPU's kept grids too)
+    freed += ex::vol::drop_volumes();
+    freed += ex::flow::drop_flow_grids();
+    freed += g_range_planes.clear();
+    if (ahead_) ahead_->clear();
+    if (heavy && voids_) voids_->stop_search();
+    if (heavy && crit_) crit_->stop_ahead();
+    if (loader_) loader_->forget_preloads();
+    give_back();
+    return freed;
+}
+
+void ExploreControls::job_ended() {
+    ex::cap_cubes(false);
+    ex::vol::cap_volumes(false);
+    g_range_planes.cap(false);
+    // the output's grids loaded ahead again, now that they fit (nothing else would start it before the next map)
+    QTimer::singleShot(0, this, [this] {
+        if (loader_ && loader_->idle()) preload_next();
+    });
+}
+
+int64_t ExploreControls::memory_pressure(bool critical) {
+    int64_t freed = ex::flow::drop_flow_grids() + ex::vol::drop_volumes() + g_range_planes.clear();
+    if (critical) {
+        freed += ex::drop_cubes();
+        if (ahead_) ahead_->clear();
+    } else {
+        freed += ex::trim_cubes();
+    }
+    give_back();
+    return freed;
+}
 
 std::shared_ptr<ex::OutputSet> ExploreControls::current_output() const { return current_; }
 
@@ -3194,6 +3410,12 @@ void ExploreControls::drawn(std::shared_ptr<MapResult> r, uint64_t serial) {
     }
     ranges_ahead(r->req, r->provisional);
     if (!r->provisional) overlays_ahead_->start(2000);
+    // a z-slice that had to read a whole grid file: once per output, how to spare it (the Runs tab's copies)
+    for (const auto& root : ex::take_whole_reads())
+        if (r->req.out && root == r->req.out->root && copies_tipped_.insert(root).second && status)
+            status("This z-slice read the whole grid file (" + fs::path(root).filename().generic_string() +
+                   " has no fast-read copy): the Runs tab's Make fast-read copies makes later z-slices a few short "
+                   "reads.");
     const std::string pk = pic_key(*r);
     const bool keep_view = (shown_ || was_preview) && pk == pic_key_ && ((pic_w_ == r->w && pic_h_ == r->h) || was_preview);
     pic_key_ = pk, pic_w_ = r->w, pic_h_ = r->h;
@@ -4167,12 +4389,12 @@ std::string ExploreControls::save_stem() const {
     }
 }
 
-void ExploreControls::write_bundle(const std::string& folder, const json::object& opts) const {
-    if (grid_->shown()) write_grid_bundle(folder, opts);
-    else write_map_bundle(folder, opts);
+void ExploreControls::write_bundle(const std::string& folder, const json::object& opts, json::object* figure) const {
+    if (grid_->shown()) write_grid_bundle(folder, opts, figure);
+    else write_map_bundle(folder, opts, figure);
 }
 
-void ExploreControls::write_map_bundle(const std::string& folder, const json::object& opts_in) const {
+void ExploreControls::write_map_bundle(const std::string& folder, const json::object& opts_in, json::object* figure) const {
     if (!shown_) throw std::runtime_error("no map on screen");
     const json::object opts = save::options(opts_in);
     const MapResult& r = *shown_;
@@ -4261,7 +4483,8 @@ void ExploreControls::write_map_bundle(const std::string& folder, const json::ob
                                   {"lo", o.box ? o.lo()[size_t(a)] : 0.0},
                                   {"length", o.box ? o.length()[size_t(a)] : double(o.n)}};
     }
-    write_json(folder + "/figure.json", b);
+    if (figure) *figure = std::move(b);
+    else write_json(folder + "/figure.json", b);
 }
 
 namespace {
@@ -4279,7 +4502,8 @@ json::object grid_voids_json(const ex::Overlay& ov, const std::array<double, 4>&
 }
 }  // namespace
 
-void ExploreControls::write_grid_bundle(const std::string& folder, const json::object& opts_in) const {
+void ExploreControls::write_grid_bundle(const std::string& folder, const json::object& opts_in,
+                                        json::object* figure) const {
     const auto last = grid_->last();
     if (!last) throw std::runtime_error("no figure grid on screen");
     const json::object opts = save::options(opts_in);
@@ -4390,7 +4614,8 @@ void ExploreControls::write_grid_bundle(const std::string& folder, const json::o
                                             {"lw", std::max(1.0, double(full.tile) / 512.0)}};
         }
     }
-    write_json(folder + "/figure.json", b);
+    if (figure) *figure = std::move(b);
+    else write_json(folder + "/figure.json", b);
 }
 
 void ExploreControls::save_to(const std::string& path, const std::string& how,
@@ -4436,14 +4661,16 @@ void ExploreControls::save_to(const std::string& path, const std::string& how,
         const std::string fmt_ = save::format_of(path, std::string(opts.at("format").as_string()));
         const std::string folder = save::bundle_folder();
         finish_lines();                 // (the lines on the screen once the worker has traced them: the figure's now)
+        const bool grid = grid_->shown();
+        // the app's own drawer takes the figure's description as it is (no figure.json written and read back)
+        auto figure = save::native_figures_on() ? std::make_shared<json::object>() : nullptr;
         try {
-            write_bundle(folder, opts);
+            write_bundle(folder, opts, figure.get());
         } catch (...) {
             std::error_code ec;
             std::filesystem::remove_all(folder, ec);
             throw;
         }
-        const bool grid = grid_->shown();
         const bool csv = !grid && opts.at("voids").as_bool() && voids_->outlines_shown();
         drawer_->start(folder, path, [this, path, fmt_, opts, csv, screen, say](bool ok, const std::string& written,
                                                                                  const std::string& note) {
@@ -4468,7 +4695,7 @@ void ExploreControls::save_to(const std::string& path, const std::string& how,
             } else {
                 say(false, "could not save " + path + ": " + written);
             }
-        });
+        }, figure);
     } catch (const std::exception& e) {
         say(false, "could not save " + path + ": " + e.what());
     }

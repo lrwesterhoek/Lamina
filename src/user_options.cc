@@ -641,6 +641,15 @@ void User_options::addOptions(po::options_description &allOptions,
             ("ps-no-mass-flux", po::bool_switch(&(this->psNoMassFlux)), "PS-DTFE with the face gradient: skip the momentum face sums, which only make the mass-flux divergence "
                     "'.a_massFluxDiv', to save memory (12 B per cell, 24 B in a non-periodic box, and more per partition in "
                     "flight). Every other output is unchanged.")
+            ("ps-no-diagnostics", po::bool_switch(&(this->psNoDiagnostics)), "PS-DTFE: leave out the diagnostic grids "
+                    "'.hidden_streams' / '.a_hidden_streams' (4 B per cell less at the run's peak, and less per partition in "
+                    "flight), the tetrahedron-touch count '.tetTouch' that a '--grid-window' run writes (4 B per cell more) "
+                    "and the fold-caustic flag file '.caustic' ('.causticClass' holds it). Every other output is unchanged. "
+                    "The slice stacks' windowed runs ('lamina stack --method exact') pass it.")
+            ("ps-tet-touch", po::bool_switch(&(this->psTetTouch)), "PS-DTFE with the exact deposit: also write the "
+                    "tetrahedron-touch count '.tetTouch' in a whole-box run (4 B per cell at the run's peak). A '--grid-window' "
+                    "run writes it without this; every other output is the same either way. Ignored, with a "
+                    "warning, with '--ps-no-diagnostics' or the sampled deposit.")
             ("ps-no-stream-average", po::bool_switch(&(this->psNoStreamAverage)), "PS-DTFE with the face gradient: skip the stream average of each stream's own gradient, so "
                     "'.a_velDivStreams' and the '.a_vel*Streams' grids are not written; saves memory at the run's peak and "
                     "deposit time. The mean-flow gradient is unchanged wherever the tessellation covers both faces of a cell "
@@ -2069,6 +2078,16 @@ void User_options::checkPsDepositOptions(po::variables_map &vm)
         // 2D (PS-DTFE-2d) clips triangles against the cells itself (ps_clip2d.h); 3D uses r3d
         if ( vm.count("ngp") or vm.count("cic") or vm.count("tsc") or vm.count("pcs") or vm.count("sph") or vm.count("voronoi") )
             throwError( "'--exact' (the exact deposit) needs the PS-DTFE interpolation method; it is not available with NGP/CIC/TSC/PCS/SPH/Voronoi." );
+    }
+    // '--ps-tet-touch' asks for a file that only the exact deposit counts and that '--ps-no-diagnostics' leaves out:
+    // said, not silently ignored (psTetTouchOut; the run goes on without the file)
+    if ( this->psTetTouch and ( this->psNoDiagnostics or not this->psExactDeposit ) )
+    {
+        MESSAGE::Warning warning( this->verboseLevel );
+        warning << ( this->psNoDiagnostics
+                     ? "'--ps-tet-touch' is ignored: '--ps-no-diagnostics' leaves out '.tetTouch'."
+                     : "'--ps-tet-touch' is ignored: only the exact deposit counts the tetrahedra ('--exact' and an '_a' field)." )
+                << MESSAGE::EndWarning;
     }
 
     // the mean-flow gradient from face integrals (--face-gradient): the exact deposit (on the

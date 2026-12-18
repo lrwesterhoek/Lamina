@@ -278,6 +278,8 @@ bool computed_field(const OutputSet& o, const std::string& name) {
 
 double computed_bytes(const OutputSet& o, const std::string& name) {
     const double cells = double(o.n) * double(o.n) * double(o.n);
+    // the pipeline's grid read a plane at a time: the map's values only (float32)
+    if (!o.mean_field_file(name).empty()) return cells * 4.0;
     // every component in float32, the map's values, and meanfield's transform arrays (about four of the grid's precision)
     return cells * (4.0 * o.ncomp(name) + 4.0 + 4.0 * o.bytes);
 }
@@ -356,6 +358,8 @@ std::shared_ptr<const std::vector<char>> computed_cube(const OutputSet& o, const
         }
         ::close(fd);
         std::lock_guard<std::mutex> l(g_computed_lock);
+        // (kept while a job runs too: each window or detail change of the view read the whole file again otherwise;
+        // the job's start and memory pressure let go of it, drop_computed)
         g_computed = {key, out};
         return out;
     }
@@ -382,14 +386,25 @@ std::shared_ptr<const std::vector<char>> computed_cube(const OutputSet& o, const
     }, progress);
     if (progress) progress->done = nc + 1;
     std::lock_guard<std::mutex> l(g_computed_lock);
-    g_computed = {key, out};
+    g_computed = {key, out};                        // (kept while a job runs too, as above)
     return out;
 }
 }  // namespace
 
-void drop_computed() {
+bool computed_kept(const OutputSet& o, const std::string& name, const std::string& component) {
+    const FieldFile* v = o.file("velocity");
+    const auto id = v ? file_identity(v->path) : std::nullopt;
+    if (!id) return false;
     std::lock_guard<std::mutex> l(g_computed_lock);
+    return g_computed.second && g_computed.first == *id + "|" + name + "|" + component;
+}
+
+int64_t drop_computed() {
+    std::lock_guard<std::mutex> l(g_computed_lock);
+    // (the bytes go back only where nothing else holds the cube: a 3D view averaging from it keeps it until it is done)
+    const int64_t n = g_computed.second && g_computed.second.use_count() == 1 ? int64_t(g_computed.second->size()) : 0;
     g_computed = {};
+    return n;
 }
 
 std::string volume_key(const OutputSet& o, const std::string& name, const std::string& component,
@@ -417,12 +432,15 @@ std::string volume_key(const OutputSet& o, const std::string& name, const std::s
 void cap_volumes(bool on) { g_capped = on; }
 
 int64_t drop_volumes() {
-    std::lock_guard<std::mutex> l(g_cache);
-    int64_t n = volumes_bytes_locked();
-    for (const auto& e : g_prepared) n += e.second->bytes();
-    g_volumes.clear();
-    g_prepared.clear();
-    return n;
+    int64_t n = 0;
+    {
+        std::lock_guard<std::mutex> l(g_cache);
+        n = volumes_bytes_locked();
+        for (const auto& e : g_prepared) n += e.second->bytes();
+        g_volumes.clear();
+        g_prepared.clear();
+    }
+    return n + drop_computed();   // ... and the computed field's whole grid (4 B a cell: 4.3 GB at 1024^3)
 }
 
 Average average_window(const std::shared_ptr<const OutputSet>& op, const std::string& name, const std::string& component,

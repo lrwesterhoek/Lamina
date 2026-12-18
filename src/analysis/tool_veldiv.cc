@@ -15,6 +15,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include <omp.h>
@@ -260,37 +261,19 @@ int run_veldiv(int argc, char** argv) {
         const int64_t n = fs.grid_n();
         const bool mean_field = gradient == "mean-field";
         const bool face = fs.face_gradient();
-        // the divergence (FieldSet.load('divergence', mean_field=...)) and what it is, for the log and the summary
-        std::vector<double> div;
+        // the divergence (FieldSet.load('divergence', mean_field=...)): what it is, for the log and the summary, and its
+        // precision; read in run() in the grids' own type (a float32 pair: two float cubes, never a double copy)
         std::string source;
         int div_bytes = 4;
-        if (fs.method == "ps" && mean_field && !face) {
-            const std::string vel = fs.field_path("velocity");
+        std::string div_file;                             // the grid 'lamina meanfield' wrote ('' to make it here)
+        const bool from_velocity = fs.method == "ps" && mean_field && !face;
+        if (from_velocity) {
             div_bytes = fs.dtype_bytes("velocity");
-            const auto written = mean_field_files(vel, fs.meta.box_mpc);
-            if (written.count("divergence")) {
-                // the grid 'lamina meanfield' wrote, in the velocity grid's precision
-                const int64_t count = n * n * n;
-                div.resize(size_t(count));
-                FILE* f = std::fopen(written.at("divergence").c_str(), "rb");
-                if (!f) throw std::runtime_error("cannot read " + written.at("divergence"));
-                std::vector<unsigned char> buf(size_t(count) * size_t(div_bytes));
-                const bool ok = std::fread(buf.data(), 1, buf.size(), f) == buf.size();
-                std::fclose(f);
-                if (!ok) throw std::runtime_error(written.at("divergence") + ": not a " + std::to_string(n) + "^3 grid");
-                for (int64_t i = 0; i < count; i++)
-                    div[size_t(i)] = div_bytes == 4 ? double(reinterpret_cast<const float*>(buf.data())[i])
-                                                    : reinterpret_cast<const double*>(buf.data())[i];
-            } else {
-                div = mean_field_divergence(vel, n, fs.meta.box_mpc, div_bytes);
-            }
-            // FieldSet._mean_field_scaled: the u-units factor (float32) in the grid's precision
-            const float fac = fs.scale_factor32("divergence");
-            for (auto& x : div) x = div_bytes == 4 ? double(float(x) * fac) : x * double(fac);
+            const auto written = mean_field_files(fs.field_path("velocity"), fs.meta.box_mpc);
+            if (written.count("divergence")) div_file = written.at("divergence");
             source = "mean field div<v> (FFT divergence of the velocity grid; --ps-gradient mean-field)";
         } else {
             div_bytes = fs.dtype_bytes("divergence");
-            div = fs.load("divergence");
             if (fs.method == "ps")
                 source = face ? "mean field div<v> (the binary's grid, from exact face sums: a face-gradient run; "
                                 "--ps-gradient " + gradient + ")"
@@ -298,6 +281,32 @@ int run_veldiv(int argc, char** argv) {
         }
         const int den_bytes = fs.dtype_bytes("density");
         if (den_bytes != div_bytes) throw std::runtime_error("the density and divergence grids differ in precision");
+        // the divergence in T (the grids' type): each value as the double path gave it, rounded to T
+        auto load_divergence = [&](auto tag) {
+            using T = decltype(tag);
+            if (!from_velocity) return fs.load_as<T>("divergence");
+            std::vector<T> div;
+            const std::string vel = fs.field_path("velocity");
+            if (!div_file.empty()) {
+                // the grid 'lamina meanfield' wrote, in the velocity grid's precision
+                const int64_t count = n * n * n;
+                div.resize(size_t(count));
+                FILE* f = std::fopen(div_file.c_str(), "rb");
+                if (!f) throw std::runtime_error("cannot read " + div_file);
+                const bool ok = std::fread(div.data(), sizeof(T), size_t(count), f) == size_t(count);
+                std::fclose(f);
+                if (!ok) throw std::runtime_error(div_file + ": not a " + std::to_string(n) + "^3 grid");
+            } else if constexpr (std::is_same_v<T, float>) {
+                div = mean_field_divergence_f32(vel, n, fs.meta.box_mpc);
+            } else {
+                div = mean_field_divergence(vel, n, fs.meta.box_mpc, div_bytes);
+            }
+            // FieldSet._mean_field_scaled: the u-units factor (float32) in the grid's precision
+            const float fac = fs.scale_factor32("divergence");
+#pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < int64_t(div.size()); i++) div[size_t(i)] = div[size_t(i)] * T(fac);
+            return div;
+        };
         if (!source.empty()) say("lamina veldiv: PS divergence: " + source);
         // linear theory (fields.get_cosmology_params) at the given redshift, in the snapshot header's cosmology where
         // no option names one (Planck 2015 where the header has none)
@@ -323,19 +332,12 @@ int run_veldiv(int argc, char** argv) {
         TableWriter t(out);
         auto run = [&](auto tag) {
             using T = decltype(tag);
+            std::vector<T> v = load_divergence(tag);
             // the contrast: (rho - mean) / mean with numpy's mean of the grid, in T
-            std::vector<T> d;
-            {
-                std::vector<double> rho = fs.density_mean();
-                d.resize(rho.size());
-                for (size_t i = 0; i < rho.size(); i++) d[i] = T(rho[i]);
-            }
+            std::vector<T> d = fs.density_mean_as<T>();
             const T mean = T(pairwise_sum<T, T>(d.data(), int64_t(d.size())) / T(d.size()));
 #pragma omp parallel for schedule(static)
             for (int64_t i = 0; i < int64_t(d.size()); i++) d[size_t(i)] = T(T(d[size_t(i)] - mean) / mean);
-            std::vector<T> v(div.size());
-            for (size_t i = 0; i < div.size(); i++) v[i] = T(div[i]);
-            std::vector<double>().swap(div);
             smooth(d, n, sigma);
             smooth(v, n, sigma);
             say("lamina veldiv: " + fs.root() + ": " + std::to_string(n) + "^3 cells" +

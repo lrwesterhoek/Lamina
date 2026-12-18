@@ -55,6 +55,10 @@ public:
     // up, and any later call throws std::logic_error).
     template <class Factor>
     Grid<float> filtered(Factor factor, bool last = false);
+    // The same with the multiplier of each mode given by its indices: factor_at(i, j, l) for mode (i, j, l) of the
+    // transform (axis 0, the middle axis (0 in 2D), the last axis's 0 .. n/2).
+    template <class FactorAt>
+    Grid<float> filtered_at(FactorAt factor_at, bool last = false);
 
     // Measure the wave numbers in units of 'd' from now on (the spectrum itself is unchanged).
     void set_spacing(double d);
@@ -86,6 +90,16 @@ private:
 using Spectrum = SpectrumT<float>;
 using SpectrumD = SpectrumT<double>;
 
+// scipy's gaussian_filter of a periodic 3D grid (truncate 4, mode 'wrap') at sigma cells, as one product in Fourier space:
+// the grid's transform (double) times, per axis, the DFT of the very kernel scipy samples (gaussian_weights, wrapped on
+// the axis), the inverse rounded once to float32. The same cyclic convolution; only the rounding differs (scipy stores
+// each axis's pass in float32, ~1e-7 of the values): it is the double-precision smoothing rounded to float32 in nearly
+// every cell. Two double transforms against 3 (8 sigma + 1) products a cell: faster only for wide kernels (4 cloud cores,
+// 512^3: 3.3 s against the passes' 4.1 s at sigma 20 cells, 2.7 against 1.9 at 10). Memory: the spectrum, ~8 bytes a
+// cell, beside the grid while it is transformed, then beside the smoothed grid (the grid's own memory goes in between).
+// sigma <= 0: unchanged.
+void gaussian_filter_fourier(Grid<float>& g, double sigma);
+
 // The potential of the density contrast 'delta' of a periodic box of side box_mpc: nabla^2 phi = 4 pi G rho_bar delta
 // with G = 1 and the k = 0 mode zero (pipeline.potential_from_delta).
 Grid<float> potential_from_delta(const Grid<float>& delta, double box_mpc, double rho_bar);
@@ -97,6 +111,15 @@ Grid<float> potential(SpectrumT<R>& s, double cell_mpc, double rho_bar, bool las
 template <class R>
 template <class Factor>
 Grid<float> SpectrumT<R>::filtered(Factor factor, bool last) {
+    return filtered_at([&](int64_t i, int64_t j, int64_t l) {
+        return dim_ == 3 ? factor(kv_[0][size_t(i)], kv_[1][size_t(j)], kv_[2][size_t(l)])
+                         : factor(kv_[0][size_t(i)], kv_[2][size_t(l)], R(0));
+    }, last);
+}
+
+template <class R>
+template <class FactorAt>
+Grid<float> SpectrumT<R>::filtered_at(FactorAt factor_at, bool last) {
     need_spectrum();
     if (!last) need_work();
     std::vector<R>& dst = last ? spec_ : work_;
@@ -104,8 +127,7 @@ Grid<float> SpectrumT<R>::filtered(Factor factor, bool last) {
     for (int64_t i = 0; i < n0_; i++)
         for (int64_t j = 0; j < nmid_; j++)
             for (int64_t l = 0; l < h_; l++) {
-                const R f = dim_ == 3 ? factor(kv_[0][size_t(i)], kv_[1][size_t(j)], kv_[2][size_t(l)])
-                                      : factor(kv_[0][size_t(i)], kv_[2][size_t(l)], R(0));
+                const R f = factor_at(i, j, l);
                 const size_t m = size_t(mode(i, j, l));
                 dst[2 * m] = spec_[2 * m] * f;
                 dst[2 * m + 1] = spec_[2 * m + 1] * f;

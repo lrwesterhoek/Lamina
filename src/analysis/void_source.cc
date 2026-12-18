@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <iostream>
 #include <limits>
 #include "../posix_compat.h"
 
@@ -87,6 +88,17 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
     fr.n = in.n / k;
     fr.cell_mpc = cell * k;
     VoidSettings s = o.python ? python_settings() : VoidSettings{};
+    if (!o.smoothing.empty()) {
+        if (o.smoothing != "fourier" && o.smoothing != "real")
+            throw CatalogueRefused("--smoothing must be fourier or real, got " + o.smoothing);
+        s.smoothing = o.smoothing;
+        if (s.smoothing == "fourier" && !(fr.periodic && in.dim == 3)) {
+            // smooth_catalogue_field smooths such a grid in real space: record (and tag) what is done
+            std::cerr << "note: --smoothing fourier needs a periodic 3D grid; " << in.root
+                      << " is smoothed in real space (no _fourier tag)\n";
+            s.smoothing = "real";
+        }
+    }
     s.sigma_cells = sigma_at(k);
     s.footprint = o.footprint > 0 ? o.footprint : (o.smooth_cells > 0 ? 11 : footprint_for(s.sigma_cells));
     s.raw = !o.no_raw;
@@ -98,6 +110,7 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
     if (k > 1) tag += "_avg" + std::to_string(k);
     if (o.gate == "none") tag += "_gatenone";
     if (o.python) tag += "_py";
+    if (s.smoothing == "fourier") tag += "_fourier";
     // given --cache-dir (the app's), it is written there and one next to the grids is only read: nothing is
     // written beside the data. Without it, beside the grids when that folder is writable (one in the cache, the
     // app's, is read first if it matches), else in the cache. The app's cache is this one (jobs::void_cache_dir).
@@ -162,7 +175,8 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
     if (!pm.coords.empty()) res.extrema.push_back(std::move(pm));
     if (!o.no_extrema) {
         Grid<float> div = read_field(in, "divergence", k);
-        if (div.size()) res.extrema.push_back(smoothed_maxima(div, fr, s.sigma_cells, s.footprint, "velocity_divergence", 0.0f));
+        if (div.size())
+            res.extrema.push_back(smoothed_maxima(div, fr, s.sigma_cells, s.footprint, "velocity_divergence", 0.0f, s.smoothing));
         div.release();
         Grid<float> st = read_field(in, "streams", k);
         if (st.size()) res.extrema.push_back(single_stream_regions(st, nullptr, fr, s.footprint, 2.0));
@@ -208,6 +222,7 @@ void add_catalogue_options(po::options_description& opts, CatalogueOptions& o, I
         ("box-mpc", po::value(&box_mpc), "the box side in Mpc, when the output does not say it")
         ("cache-dir", po::value(&o.cache_dir), "where catalogues go when the grids' folder is not writable")
         ("python", po::bool_switch(&o.python), "the void catalogue under the Python pipeline's rules (lamina voids --python)")
+        ("smoothing", po::value(&o.smoothing), "the catalogue's smoothing of a periodic grid: real (default: three float32 passes as scipy's) or fourier (one product in Fourier space, the same kernel, rounded once; file tag _fourier)")
         ("gate", po::value(&o.gate), "the resolution gate: ellipsoid (default) or none, without its largest-semi-axis clause (the ungated voids; LAMINA_VOID_GATE=none)");
 }
 

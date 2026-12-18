@@ -3,7 +3,7 @@
 #   A miss then hit   A2 body deflated, header plaintext   B hit outputs bit-identical   C another grid still hits
 #   D touched input or --mean-density misses   E partitions cached separately   E2 partition padding is part of the identity
 #   F partitioned hit bit-identical   G standard binary caches thread sub-domains   G2 ... and per partition
-#   H chunked format=4, format 2 misses (and a float format 3)   I block-wise reader/writer match CGAL   J symlinked or relative input name hits
+#   H chunked format=4, format 2 misses (and a float format 3)   I block-wise reader/writer (runs or maps) match CGAL   J symlinked or relative input name hits
 #   K libdeflate and zlib read each other's files   L concurrent writers   M dead writers' temp files removed   N canonical vertex order
 # Usage: tests/ps_tessellation_cache_check.sh [--no-build]
 
@@ -357,21 +357,32 @@ if [ -x "${DTFE_BIN}" ]; then
 fi
 unset LAMINA_TESSELLATION_CACHE_FINGERPRINT
 # ... and the block-wise WRITER writes CGAL's bytes: the same run cached by each writer gives
-# byte-identical files (the chunks deflate independently, so equal content means equal files)
+# byte-identical files (the chunks deflate independently, so equal content means equal files). The block writer numbers
+# the cells from their containers' runs of slots (OrdinalRuns), else from hash maps: LAMINA_TESSELLATION_CACHE_SAVE_MAPS=1
+# forces the maps, the same bytes again.
 for which in single part; do
     if [ "${which}" = "single" ]; then extra=(); else extra=(--partition 2 2 2); fi
-    WA="${CACHE}-wcgal"; WB="${CACHE}-wblock"; rm -rf "${WA}" "${WB}"; mkdir -p "${WA}" "${WB}"
+    WA="${CACHE}-wcgal"; WB="${CACHE}-wblock"; WC="${CACHE}-wmaps"; rm -rf "${WA}" "${WB}" "${WC}"; mkdir -p "${WA}" "${WB}" "${WC}"
     export LAMINA_TESSELLATION_CACHE_CGAL_IO=1
     run "${TMP}/ptc_wr_cgal" "${GRID}" --tessellation-cache "${WA}" ${extra[@]+"${extra[@]}"}
     unset LAMINA_TESSELLATION_CACHE_CGAL_IO
+    export LAMINA_TESSELLATION_CACHE_FINGERPRINT=1
     run "${TMP}/ptc_wr_block" "${GRID}" --tessellation-cache "${WB}" ${extra[@]+"${extra[@]}"}
-    same=1; nw=0
+    unset LAMINA_TESSELLATION_CACHE_FINGERPRINT
+    nruns=$(echo "${RUN_OUT}" | grep -c "^TESS_SAVE_NUMBERING runs" || true)
+    export LAMINA_TESSELLATION_CACHE_SAVE_MAPS=1
+    run "${TMP}/ptc_wr_maps" "${GRID}" --tessellation-cache "${WC}" ${extra[@]+"${extra[@]}"}
+    unset LAMINA_TESSELLATION_CACHE_SAVE_MAPS
+    same=1; same_maps=1; nw=0
     for f in "${WA}"/*.tess; do
         nw=$((nw+1))
         cmp -s "${f}" "${WB}/$(basename "${f}")" || same=0
+        cmp -s "${f}" "${WC}/$(basename "${f}")" || same_maps=0
     done
     check_yes "$([ "${nw}" -ge 1 ] && [ "${same}" = 1 ] && echo 1 || echo 0)" "${which}: the block writer's ${nw} cache file(s) are byte-identical to CGAL's"
-    rm -rf "${WA}" "${WB}"
+    check_yes "$([ "${nw}" -ge 1 ] && [ "${same_maps}" = 1 ] && echo 1 || echo 0)" "${which}: ... and so are the hash-map writer's"
+    check_yes "$([ "${nruns}" = "${nw}" ] && echo 1 || echo 0)" "${which}: the block writer numbered every file's cells from the runs (${nruns} of ${nw})"
+    rm -rf "${WA}" "${WB}" "${WC}"
 done
 
 echo ""

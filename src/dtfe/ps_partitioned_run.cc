@@ -353,6 +353,8 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     // the tests' reference
     bool const windowCrop = windowRun and Env::integer( "LAMINA_TEST_NO_WINDOW_CROP", 0 ) == 0;
     std::vector<double> partCropShare( size_t( totalPartitions ), -1. );   // its sub-grid's cells / the window's (-1 no deposit)
+    std::vector<char> partCropLate( size_t( totalPartitions ), 0 );        // ... cropped by the map its tessellation made
+                                                                           // (2: to one cell, reaching none of the window)
     bool splitReport = false;   // a GPU exact run whose partitions may deposit on both
 #if defined(PS_GPU) && NO_DIM==3   // (a build without the GPU deposit has no partition on the GPU to report)
     if ( state.options.psUseMetal and state.options.psExactDeposit )
@@ -455,6 +457,16 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
             else   // PS-DTFE: DTFE_parallel calls serial interpolation directly (no nested OpenMP region)
                 DTFE_parallel( &P.part, samples, P.opt, &temp_uQuantities, &temp_aQuantities );
             partSec[size_t(pi)] = std::chrono::duration<double>( std::chrono::steady_clock::now() - tDeposit0 ).count();
+            if ( windowCrop and P.opt.psWindowCropOn and partCropShare[size_t(pi)] >= 1. )   // (cropped once built)
+            {
+                double share = 1.;
+                for (int d = 0; d < NO_DIM; ++d)
+                    share *= double( P.opt.psWindowCropDims[d] ) / double( state.options.psWindowDims[d] );
+                partCropShare[size_t(pi)] = share;
+                bool oneCell = true;   // (psOccupancyAfterBuild's crop of a partition that reaches no window cell)
+                for (int d = 0; d < NO_DIM; ++d) oneCell = oneCell and P.opt.psWindowCropDims[d] == 1;
+                partCropLate[size_t(pi)] = oneCell ? 2 : 1;
+            }
             partDevice[size_t(pi)] = P.opt.psUseMetal ? 1 : 0;
             partTets[size_t(pi)] = psWindowTetsTaken( true );
             // the partition's tessellation is gone (cleared after its last deposit, ps_interpolation.cc, or with
@@ -498,16 +510,31 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
                 << "PS-DTFE: partition deposit seconds" << ( windowRun ? " (index:device seconds:window tets)" : " (index:device seconds)" )
                 << ": " << secs.str() << "\n" << MESSAGE::Flush;
     }
+    if ( windowRun )
+    {
+        int const nEmpty = psEmptyWindowPassesTaken( true );
+        if ( nEmpty > 0 )
+            message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " --grid-window: " << nEmpty
+                    << " deposit pass(es) reached by none of their partition's tetrahedra made no grids.\n" << MESSAGE::Flush;
+    }
     if ( windowCrop )
     {
-        int nPart = 0, nCrop = 0;
+        int nPart = 0, nCrop = 0, nLate = 0, nNone = 0;
         double sum = 0.;
-        for (double const c : partCropShare)
+        for (size_t pi = 0; pi < partCropShare.size(); ++pi)
+        {
+            double const c = partCropShare[pi];
             if ( c >= 0. ) { ++nPart; sum += c; if ( c < 1. ) ++nCrop; }
+            nLate += partCropLate[pi] ? 1 : 0;
+            nNone += partCropLate[pi] == 2 ? 1 : 0;
+        }
         if ( nPart > 0 )
             message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " --grid-window: " << nCrop << " of " << nPart
-                    << " partitions cropped their grids to the part of the window their occupancy maps reach; "
-                    << std::round( 1000. * sum / nPart ) / 10. << "% of the window's cells per partition on average.\n"
+                    << " partitions cropped their grids to the part of the window their occupancy maps reach"
+                    << ( nLate > 0 ? " (" + std::to_string( nLate ) + " by the map their tessellation made in this run"
+                                     + ( nNone > 0 ? ", " + std::to_string( nNone ) + " of them reaching no window cell" : "" )
+                                     + ")" : "" )
+                    << "; " << std::round( 1000. * sum / nPart ) / 10. << "% of the window's cells per partition on average.\n"
                     << MESSAGE::Flush;
     }
     if ( dynamicConc )

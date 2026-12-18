@@ -1,0 +1,745 @@
+#include "voids.h"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+
+#include <gsl/gsl_eigen.h>
+#include <gsl/gsl_matrix.h>
+#include <gsl/gsl_vector.h>
+
+#include "ndfilter.h"
+#include "numpy_ops.h"
+#include "shells.h"
+#include "util.h"
+
+namespace lamina {
+
+namespace {
+
+constexpr double kNaN = std::numeric_limits<double>::quiet_NaN();
+
+// The distance in cells from cell c's centre to the nearest face of a region of n cells, less half a cell: the
+// largest radius whose samples stay between the outermost cell centres.
+double inner_reach(const Cell& c, const Frame& f) {
+    double r = std::numeric_limits<double>::infinity();
+    for (int a = 0; a < f.dim; a++) r = std::min(r, double(std::min(c[size_t(a)], f.n - 1 - c[size_t(a)])));
+    return r;
+}
+
+std::array<double, 3> centre_frac(const Cell& c, const Frame& f) {
+    std::array<double, 3> out{0, 0, 0};
+    for (int a = 0; a < f.dim; a++) out[size_t(a)] = (double(c[size_t(a)]) + 0.5) / double(f.n);
+    return out;
+}
+
+// The first column j >= 1 with prof[j] >= level when prof[0] is below it, interpolated from column j - 1
+// (void_radius.first_up); NaN when there is none.
+double first_up(const std::vector<double>& prof, const std::vector<double>& r_all, double level) {
+    if (!(prof[0] < level)) return kNaN;
+    for (size_t j = 1; j < prof.size(); j++) {
+        if (prof[j] >= level) {
+            const double pr = r_all[j - 1], pv = prof[j - 1], v = prof[j];
+            return pr + (r_all[j] - pr) * (level - pv) / (v - pv);
+        }
+    }
+    return kNaN;
+}
+
+// pipeline._enclosed_contrast for one row: Delta(<r) at every radius of r_all (r_all[0] first) from the shell values
+// 'prof', delta linear in r between the shells and r^2 dr integrated exactly over each piece.
+void enclosed_contrast(const std::vector<double>& r_all, const std::vector<double>& prof, std::vector<double>& out) {
+    const size_t k = r_all.size();
+    out.assign(k, 0.0);
+    out[0] = prof[0];
+    double cum = 0.0;
+    for (size_t j = 0; j + 1 < k; j++) {
+        const double a = r_all[j], b = r_all[j + 1];
+        const double va = prof[j], vb = prof[j + 1];
+        const double d3 = (std::pow(b, 3.0) - std::pow(a, 3.0)) / 3.0;
+        const double slope = (vb - va) / (b - a);
+        const double piece = va * d3 + slope * ((std::pow(b, 4.0) - std::pow(a, 4.0)) / 4.0 - a * d3);
+        cum = j == 0 ? piece : cum + piece;
+        out[j + 1] = 3.0 * cum / std::pow(b, 3.0);
+    }
+}
+
+// The 2D analogue: Delta(<r) = 2 / r^2 int delta r dr.
+void enclosed_contrast_2d(const std::vector<double>& r_all, const std::vector<double>& prof, std::vector<double>& out) {
+    const size_t k = r_all.size();
+    out.assign(k, 0.0);
+    out[0] = prof[0];
+    double cum = 0.0;
+    for (size_t j = 0; j + 1 < k; j++) {
+        const double a = r_all[j], b = r_all[j + 1];
+        const double va = prof[j], vb = prof[j + 1];
+        const double d2 = (b * b - a * a) / 2.0;
+        const double slope = (vb - va) / (b - a);
+        const double piece = va * d2 + slope * ((std::pow(b, 3.0) - std::pow(a, 3.0)) / 3.0 - a * d2);
+        cum = j == 0 ? piece : cum + piece;
+        out[j + 1] = 2.0 * cum / (b * b);
+    }
+}
+
+// Symmetric eigen-decomposition (ascending values; vectors as columns, each signed so that its largest component
+// is positive: LAPACK's signs are arbitrary, so a fixed rule makes the files comparable).
+struct Eigen {
+    gsl_eigen_symmv_workspace* ws;
+    gsl_matrix* m;
+    gsl_vector* val;
+    gsl_matrix* vec;
+    int dim;
+    explicit Eigen(int d) : dim(d) {
+        ws = gsl_eigen_symmv_alloc(static_cast<size_t>(d));
+        m = gsl_matrix_alloc(size_t(d), size_t(d));
+        val = gsl_vector_alloc(static_cast<size_t>(d));
+        vec = gsl_matrix_alloc(size_t(d), size_t(d));
+    }
+    ~Eigen() {
+        gsl_eigen_symmv_free(ws);
+        gsl_matrix_free(m);
+        gsl_vector_free(val);
+        gsl_matrix_free(vec);
+    }
+    void solve(const double* h, std::array<double, 3>& ev, std::array<double, 9>& evec) {
+        for (int r = 0; r < dim; r++)
+            for (int c = 0; c < dim; c++) gsl_matrix_set(m, size_t(r), size_t(c), h[r * 3 + c]);
+        gsl_eigen_symmv(m, val, vec, ws);
+        gsl_eigen_symmv_sort(val, vec, GSL_EIGEN_SORT_VAL_ASC);
+        ev = {kNaN, kNaN, kNaN};
+        evec.fill(0.0);
+        for (int c = 0; c < dim; c++) {
+            ev[size_t(c)] = gsl_vector_get(val, size_t(c));
+            int big = 0;
+            for (int r = 1; r < dim; r++)
+                if (std::fabs(gsl_matrix_get(vec, size_t(r), size_t(c))) > std::fabs(gsl_matrix_get(vec, size_t(big), size_t(c)))) big = r;
+            const double sgn = gsl_matrix_get(vec, size_t(big), size_t(c)) < 0 ? -1.0 : 1.0;
+            for (int r = 0; r < dim; r++) evec[size_t(r * 3 + c)] = sgn * gsl_matrix_get(vec, size_t(r), size_t(c));
+        }
+    }
+};
+
+// The Hessian (row-major 3x3) of a region's smoothed field at a cell by central differences, the edge reflected
+// (scipy's 'reflect': the cell beyond the face is the face cell).
+void hessian_fd(const Grid<float>& f, const Cell& c, double* h) {
+    const int dim = f.dim;
+    auto at = [&](int64_t i, int64_t j, int64_t k) {
+        int64_t idx[3] = {i, j, k};
+        for (int a = 0; a < dim; a++) idx[a] = extend_index(idx[a], f.extent(a), Edge::reflect);
+        return double(f(idx[0], idx[1], dim == 3 ? idx[2] : 0));
+    };
+    for (int a = 0; a < 9; a++) h[a] = 0.0;
+    for (int a = 0; a < dim; a++)
+        for (int b = a; b < dim; b++) {
+            Cell p = c, q = c, r = c, s = c;
+            double v;
+            if (a == b) {
+                p[size_t(a)] += 1;
+                q[size_t(a)] -= 1;
+                v = at(p[0], p[1], p[2]) - 2.0 * at(c[0], c[1], c[2]) + at(q[0], q[1], q[2]);
+            } else {
+                p[size_t(a)] += 1, p[size_t(b)] += 1;
+                q[size_t(a)] += 1, q[size_t(b)] -= 1;
+                r[size_t(a)] -= 1, r[size_t(b)] += 1;
+                s[size_t(a)] -= 1, s[size_t(b)] -= 1;
+                v = (at(p[0], p[1], p[2]) - at(q[0], q[1], q[2]) - at(r[0], r[1], r[2]) + at(s[0], s[1], s[2])) / 4.0;
+            }
+            h[a * 3 + b] = h[b * 3 + a] = v;
+        }
+}
+
+// raw_radius.recentre_cells: each cell moves to the minimum of 'field' within its search ball (periodic; a region
+// keeps the ball inside itself). Search radii below a cell (or NaN) keep the cell. Python scans the ball's offsets
+// nearest first (stable among equal distances, which are in lexicographic order), and argmin keeps the first of equal
+// minima; one pass over the ball's cube keeping the least (value, distance, offset) gives the same cell without
+// holding every radius's offset list (Python's cache, some 4 MB per large void).
+std::vector<Cell> recentre_cells(const Grid<float>& field, const std::vector<Cell>& cells,
+                                 const std::vector<double>& search, const Frame& fr) {
+    std::vector<Cell> out = cells;
+    const int64_t n = fr.n;
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t i = 0; i < cells.size(); i++) {
+        const double r = std::isfinite(search[i]) ? std::min(search[i], 0.25 * double(n)) : 0.0;
+        if (!(r >= 1.0)) continue;
+        const double rad = py_round(r, 1);
+        const int64_t m = int64_t(std::floor(rad + 1e-9));
+        const int64_t mk = fr.dim == 3 ? m : 0;
+        const Cell& c0 = cells[i];
+        auto at = [&](const Cell& c) { return field(c[0], c[1], fr.dim == 3 ? c[2] : 0); };
+        float best = at(c0);                    // the offset (0, 0, 0) comes first
+        int64_t best_s = 0;
+        Cell bestc = c0;
+        for (int64_t di = -m; di <= m; di++)
+            for (int64_t dj = -m; dj <= m; dj++)
+                for (int64_t dk = -mk; dk <= mk; dk++) {
+                    const int64_t sq = di * di + dj * dj + dk * dk;
+                    if (sq == 0 || double(sq) > rad * rad + 1e-9) continue;
+                    const int64_t o[3] = {di, dj, dk};
+                    Cell c{0, 0, 0};
+                    bool inside = true;
+                    for (int a = 0; a < fr.dim; a++) {
+                        const int64_t v = c0[size_t(a)] + o[a];
+                        if (fr.periodic) c[size_t(a)] = py_mod(v, n);
+                        else if (v < 0 || v >= n) inside = false;
+                        else c[size_t(a)] = v;
+                    }
+                    if (!inside) continue;
+                    const float v = at(c);
+                    // nearer wins a tie; at the same distance the earlier offset (this loop's order) already holds it
+                    if (v < best || (v == best && sq < best_s)) {
+                        best = v;
+                        best_s = sq;
+                        bestc = c;
+                    }
+                }
+        out[i] = bestc;
+    }
+    return out;
+}
+
+}  // namespace
+
+VoidSettings python_settings() {
+    VoidSettings s;
+    s.size_rule = "curvature";
+    s.underdense_only = false;
+    s.ridge_rule = "global";
+    s.hessian = "float";
+    return s;
+}
+
+bool python_rules(const VoidSettings& s) {
+    return s.size_rule == "curvature" && s.gate_rule == "curvature" && !s.underdense_only && s.ridge_rule == "global" &&
+           s.hessian == "float";
+}
+
+int footprint_for(double sigma_cells) {
+    return std::max(3, int(2 * py_round_int((1.1 * sigma_cells - 1.0) / 2.0) + 1));
+}
+
+SymmetricEigen::SymmetricEigen(int dim) : impl_(new Eigen(dim)) {}
+SymmetricEigen::~SymmetricEigen() { delete static_cast<Eigen*>(impl_); }
+void SymmetricEigen::solve(const double* h, std::array<double, 3>& ev, std::array<double, 9>& evec) {
+    static_cast<Eigen*>(impl_)->solve(h, ev, evec);
+}
+
+float density_contrast_inplace(Grid<float>& rho) {
+    const int64_t n = rho.size();
+    const float mean = pairwise_sum<float, float>(rho.v.data(), n) / float(n);
+    if (mean == 0.0f) return mean;
+#pragma omp parallel for schedule(static)
+    for (int64_t i = 0; i < n; i++) rho.v[size_t(i)] = (rho.v[size_t(i)] - mean) / mean;
+    return mean;
+}
+
+std::vector<Cell> local_extrema(const Grid<float>& field, int footprint, bool periodic, bool maxima) {
+    Grid<float> box = field;
+    box_extremum_filter(box, footprint, periodic ? Edge::wrap : Edge::reflect, maxima);
+    // the cells in C order: each plane's own list, joined in plane order
+    std::vector<std::vector<Cell>> planes(size_t(field.n0));
+#pragma omp parallel for schedule(dynamic, 4)
+    for (int64_t i = 0; i < field.n0; i++)
+        for (int64_t j = 0; j < field.n1; j++)
+            for (int64_t k = 0; k < field.n2; k++)
+                if (field(i, j, k) == box(i, j, k)) planes[size_t(i)].push_back({i, j, field.dim == 3 ? k : 0});
+    std::vector<Cell> out;
+    size_t total = 0;
+    for (const auto& p : planes) total += p.size();
+    out.reserve(total);
+    for (const auto& p : planes) out.insert(out.end(), p.begin(), p.end());
+    if (field.dim == 2)                      // a 2D grid's cells are (i, j)
+        for (auto& c : out) c[2] = 0;
+    return out;
+}
+
+double r_v_reach_cells(const VoidSettings& s, int64_t n) {
+    const double sg = std::max(s.sigma_cells, 1.0);
+    return std::max(std::min(s.rv_max_sigma * sg, 0.5 * double(n) - sg), 0.0);
+}
+
+void void_radii(const Grid<float>& delta_s, const Frame& fr, const VoidSettings& s, VoidCatalogue& cat) {
+    const size_t nv = cat.size();
+    cat.r_v_cells.assign(nv, kNaN);
+    cat.r_v_delta08_cells.assign(nv, kNaN);
+    cat.r_v_ridge_cells.assign(nv, kNaN);
+    const double step = s.rv_step_sigma * std::max(s.sigma_cells, 1.0);
+    const double reach = r_v_reach_cells(s, fr.n);
+    cat.reach_cells = reach;
+    const int64_t nr = int64_t(reach / step);
+    if (nr < 1) return;
+    std::vector<double> r_all(size_t(nr + 1), 0.0);
+    for (int64_t j = 1; j <= nr; j++) r_all[size_t(j)] = double(j) * step;
+    const std::vector<double> dirs = shell_directions(s.rv_dirs, fr.dim);
+    const bool global_ridge = s.ridge_rule == "global";
+    if (!global_ridge && s.ridge_rule != "first_after_crossing") throw std::invalid_argument("unknown ridge rule " + s.ridge_rule);
+#pragma omp parallel
+    {
+        std::vector<double> buf, prof, enc, rr;
+#pragma omp for schedule(dynamic, 4)
+        for (size_t v = 0; v < nv; v++) {
+            const Cell& c = cat.coords[v];
+            const double v0 = double(delta_s(c[0], c[1], fr.dim == 3 ? c[2] : 0));
+            if (!(v0 < 0)) continue;                    // an overdense minimum has no underdense region
+            int64_t k = nr;
+            if (!fr.periodic) {                         // a region: only the shells inside it
+                const double lim = inner_reach(c, fr);
+                while (k > 0 && r_all[size_t(k)] > lim) k--;
+                if (k < 1) continue;
+            }
+            const auto cen = centre_frac(c, fr);
+            prof.assign(size_t(k + 1), 0.0);
+            prof[0] = v0;
+            for (int64_t j = 1; j <= k; j++) prof[size_t(j)] = shell_mean(delta_s, cen.data(), r_all[size_t(j)], dirs, buf);
+            rr.assign(r_all.begin(), r_all.begin() + k + 1);
+            cat.r_v_cells[v] = first_up(prof, rr, 0.0);
+            if (fr.dim == 3) enclosed_contrast(rr, prof, enc);
+            else enclosed_contrast_2d(rr, prof, enc);
+            cat.r_v_delta08_cells[v] = first_up(enc, rr, s.rv_delta08);
+            int64_t jm = 0;
+            if (global_ridge) {                         // the largest shell mean (its first shell on ties)
+                jm = 1;
+                for (int64_t j = 2; j <= k; j++)
+                    if (prof[size_t(j)] > prof[size_t(jm)]) jm = j;
+            } else {                                    // the first maximum at or beyond the crossing shell
+                int64_t j0 = 1;
+                while (j0 <= k && !(prof[size_t(j0)] >= 0.0)) j0++;
+                for (int64_t j = j0; j < k; j++)
+                    if (prof[size_t(j)] >= prof[size_t(j - 1)] && prof[size_t(j)] > prof[size_t(j + 1)]) {
+                        jm = j;
+                        break;
+                    }
+            }
+            if (jm >= 1 && jm < k) {                    // the outermost shell is no ridge (truncated)
+                const double f0 = prof[size_t(jm - 1)], f1 = prof[size_t(jm)], f2 = prof[size_t(jm + 1)];
+                const double curv = f0 - 2.0 * f1 + f2;
+                const double off = curv < 0 ? 0.5 * (f0 - f2) / curv : 0.0;
+                cat.r_v_ridge_cells[v] = rr[size_t(jm)] + std::min(std::max(off, -0.5), 0.5) * step;
+            }
+        }
+    }
+}
+
+RawRadii raw_radii(const Grid<float>& rho, const std::vector<Cell>& cells, const Frame& fr, const VoidSettings& s) {
+    const size_t nv = cells.size();
+    RawRadii out;
+    out.r_cells.assign(nv, kNaN);
+    out.min_enclosed.assign(nv, kNaN);
+    out.never_below.assign(nv, 0);
+    out.capped.assign(nv, 0);
+    if (!nv) return out;
+    const double step = s.raw_step_cells, level = s.raw_level;
+    const double reach = s.raw_reach_frac * double(fr.n);
+    const int64_t nr = int64_t(std::floor(reach / step + 1e-9));
+    std::vector<double> radii(size_t(std::max<int64_t>(nr, 0)));
+    for (int64_t j = 0; j < nr; j++) radii[size_t(j)] = double(j + 1) * step;
+    const std::vector<double> dirs = shell_directions(s.raw_dirs, fr.dim);
+    const int64_t block = s.raw_block;
+#pragma omp parallel
+    {
+        std::vector<double> buf, sh, rr, prof, enc, D;
+#pragma omp for schedule(dynamic, 1)
+        for (size_t v = 0; v < nv; v++) {
+            const Cell& c = cells[v];
+            const auto cen = centre_frac(c, fr);
+            const int64_t lim_n = fr.periodic ? nr : [&] {
+                const double lim = inner_reach(c, fr);
+                int64_t k = nr;
+                while (k > 0 && radii[size_t(k - 1)] > lim) k--;
+                return k;
+            }();
+            double last_r = 0.0;
+            double last_v = sample_periodic(rho, cen.data()) - 1.0;
+            double last_D = last_v, integ = 0.0, mind = last_D;
+            double found = kNaN;
+            for (int64_t a = 0; a < lim_n && !std::isfinite(found); a += block) {
+                const int64_t k = std::min(block, lim_n - a);
+                sh.resize(static_cast<size_t>(k));
+                for (int64_t j = 0; j < k; j++) sh[size_t(j)] = shell_mean(rho, cen.data(), radii[size_t(a + j)], dirs, buf) - 1.0;
+                rr.assign(size_t(k + 1), 0.0);
+                prof.assign(size_t(k + 1), 0.0);
+                rr[0] = last_r;
+                prof[0] = last_v;
+                for (int64_t j = 0; j < k; j++) {
+                    rr[size_t(j + 1)] = radii[size_t(a + j)];
+                    prof[size_t(j + 1)] = sh[size_t(j)];
+                }
+                if (fr.dim == 3) enclosed_contrast(rr, prof, enc);
+                else enclosed_contrast_2d(rr, prof, enc);
+                D.assign(size_t(k + 1), 0.0);
+                D[0] = last_D;
+                double tot = integ;
+                double dmin = std::numeric_limits<double>::infinity();
+                for (int64_t j = 1; j <= k; j++) {
+                    const double r = rr[size_t(j)];
+                    double part, Dj;
+                    if (fr.dim == 3) {
+                        part = enc[size_t(j)] * std::pow(r, 3.0) / 3.0;
+                        tot = integ + part;
+                        Dj = 3.0 * tot / std::pow(r, 3.0);
+                    } else {
+                        part = enc[size_t(j)] * (r * r) / 2.0;
+                        tot = integ + part;
+                        Dj = 2.0 * tot / (r * r);
+                    }
+                    D[size_t(j)] = Dj;
+                    dmin = j == 1 ? Dj : std::min(dmin, Dj);
+                }
+                mind = std::min(mind, dmin);
+                for (int64_t j = 1; j <= k; j++)
+                    if (D[size_t(j - 1)] < level && D[size_t(j)] >= level) {
+                        const double rlo = rr[size_t(j - 1)], dlo = D[size_t(j - 1)], dhi = D[size_t(j)];
+                        found = rlo + (rr[size_t(j)] - rlo) * (level - dlo) / (dhi - dlo);
+                        break;
+                    }
+                last_r = rr[size_t(k)];
+                last_v = sh[size_t(k - 1)];
+                last_D = D[size_t(k)];
+                integ = tot;
+            }
+            out.r_cells[v] = found;
+            out.min_enclosed[v] = mind;
+            const bool rest = !std::isfinite(found);
+            out.never_below[v] = rest && !(mind < level);
+            out.capped[v] = rest && (mind < level);
+        }
+    }
+    return out;
+}
+
+std::vector<uint8_t> distinct_voids(const std::vector<Cell>& coords, const std::vector<float>& delta,
+                                    const std::vector<double>& r_v_cells, const std::vector<double>& r_eff_cells,
+                                    const Frame& fr) {
+    const size_t nv = coords.size();
+    std::vector<double> r(nv);
+    for (size_t i = 0; i < nv; i++) {
+        const double a = r_v_cells[i], b = r_eff_cells.empty() ? kNaN : r_eff_cells[i];
+        r[i] = r_eff_cells.empty() ? a : std::fmin(a, b);
+    }
+    std::vector<size_t> order(nv);
+    std::iota(order.begin(), order.end(), size_t(0));
+    std::stable_sort(order.begin(), order.end(), [&](size_t a, size_t b) { return double(delta[a]) < double(delta[b]); });
+    std::vector<uint8_t> keep(nv, 0);
+    std::vector<size_t> kept;
+    const double n = double(fr.n);
+    for (size_t i : order) {
+        if (!std::isfinite(r[i])) continue;
+        bool inside = false;
+        for (size_t k : kept) {
+            double ss = 0.0;
+            for (int a = 0; a < 3; a++) {
+                double d = double(coords[i][size_t(a)]) - double(coords[k][size_t(a)]);
+                if (fr.periodic) d -= n * std::nearbyint(d / n);
+                ss = a == 0 ? d * d : ss + d * d;
+            }
+            if (std::sqrt(ss) < r[k]) {
+                inside = true;
+                break;
+            }
+        }
+        if (inside) continue;
+        keep[i] = 1;
+        kept.push_back(i);
+    }
+    return keep;
+}
+
+VoidCatalogue build_void_catalogue(Grid<float>& rho, const Frame& fr, const VoidSettings& s,
+                                   const std::function<Grid<float>()>& reload, Extrema* potential_maxima) {
+    VoidCatalogue cat;
+    cat.frame = fr;
+    cat.settings = s;
+    const int dim = fr.dim;
+    StageClock clock;
+    // the smoothed density contrast, in place
+    cat.density_mean = density_contrast_inplace(rho);
+    clock.mark("contrast");
+    gaussian_filter(rho, s.sigma_cells, fr.periodic ? Edge::wrap : Edge::reflect);
+    clock.mark("smooth");
+    const Grid<float>& delta_s = rho;
+    // its minima and the Hessian there
+    std::vector<Cell> cand = local_extrema(delta_s, s.footprint, fr.periodic, false);
+    clock.mark("minima");
+    const size_t nc = cand.size();
+    std::vector<double> H(nc * 9, 0.0);
+    if (s.hessian != "double" && s.hessian != "float") throw std::invalid_argument("unknown Hessian precision " + s.hessian);
+    if (fr.periodic) {
+        Grid<float> phi;
+        auto spectral = [&](auto& spec) {
+            for (int a = 0; a < dim; a++)
+                for (int b = a; b < dim; b++) {
+                    const std::vector<double> d2 = spec.second_derivative_at(a, b, cand);
+                    for (size_t i = 0; i < nc; i++) H[i * 9 + size_t(a * 3 + b)] = H[i * 9 + size_t(b * 3 + a)] = d2[i];
+                }
+            if (potential_maxima && dim == 3) phi = potential(spec, fr.cell_mpc, double(cat.density_mean));
+        };
+        if (s.hessian == "double" && dim == 3) {
+            // the six second derivatives at the minima only (SpectrumT::hessian_at): about one inverse transform's
+            // work instead of six; the potential then transforms the spectrum itself: no work copy of it at all
+            SpectrumD spec(delta_s);
+            const std::vector<double> h6 = spec.hessian_at(cand);
+            static constexpr int kAb[6][2] = {{0, 0}, {0, 1}, {0, 2}, {1, 1}, {1, 2}, {2, 2}};
+            for (size_t i = 0; i < nc; i++)
+                for (int c = 0; c < 6; c++)
+                    H[i * 9 + size_t(kAb[c][0] * 3 + kAb[c][1])] = H[i * 9 + size_t(kAb[c][1] * 3 + kAb[c][0])] =
+                        h6[i * 6 + size_t(c)];
+            if (potential_maxima) phi = potential(spec, fr.cell_mpc, double(cat.density_mean), true);
+        } else if (s.hessian == "double") {
+            SpectrumD spec(delta_s);
+            spectral(spec);
+        } else {
+            Spectrum spec(delta_s);
+            spectral(spec);
+        }   // the transform's memory is freed before the potential's maxima are searched
+        clock.mark("hessian");
+        if (phi.size()) {
+            potential_maxima->field = "potential";
+            potential_maxima->kind = "maxima";
+            potential_maxima->coords = local_extrema(phi, s.footprint, true, true);
+            potential_maxima->values.clear();
+            for (const Cell& c : potential_maxima->coords) potential_maxima->values.push_back(phi(c[0], c[1], c[2]));
+            clock.mark("potential_maxima");
+        }
+    } else {
+#pragma omp parallel for schedule(static)
+        for (size_t i = 0; i < nc; i++) hessian_fd(delta_s, cand[i], &H[i * 9]);
+    }
+    std::vector<std::array<double, 3>> ev(nc);
+    std::vector<std::array<double, 9>> evec(nc);
+#pragma omp parallel
+    {
+        Eigen eig(dim);
+#pragma omp for schedule(static)
+        for (size_t i = 0; i < nc; i++) eig.solve(&H[i * 9], ev[i], evec[i]);
+    }
+    // the eigenvalue criterion
+    for (size_t i = 0; i < nc; i++) {
+        bool keep = true;
+        double sum = 0.0;
+        for (int a = 0; a < dim; a++) {
+            if (std::isnan(ev[i][size_t(a)])) keep = false;
+            sum = a == 0 ? ev[i][size_t(a)] : sum + ev[i][size_t(a)];
+        }
+        if (s.criterion == "positive") {
+            for (int a = 0; a < dim; a++) keep = keep && ev[i][size_t(a)] > 0;
+        } else if (s.criterion == "trace") {
+            keep = keep && sum > 0;
+        }
+        if (!keep) continue;
+        cat.coords.push_back(cand[i]);
+        cat.eigenvalues.push_back(ev[i]);
+        cat.eigenvectors.push_back(evec[i]);
+    }
+    const size_t nv = cat.size();
+    // shapes (fields.calculate_shape_parameters)
+    cat.axis_ratios.assign(nv, {kNaN, kNaN});
+    cat.bbks.assign(nv, {kNaN, kNaN});
+    for (size_t i = 0; i < nv; i++) {
+        const auto& e = cat.eigenvalues[i];
+        if (dim == 3) {
+            const double l1 = e[0], l2 = e[1], l3 = e[2];
+            const double trace = l1 + l2 + l3;
+            if (trace > 1e-12) {
+                cat.bbks[i][0] = (l3 - l1) / (2 * trace);
+                cat.bbks[i][1] = (l1 - 2 * l2 + l3) / (2 * trace);
+            }
+            if (l1 > 1e-12) {
+                const double a = 1.0 / std::sqrt(l1), b = 1.0 / std::sqrt(l2), c = 1.0 / std::sqrt(l3);
+                const double b_a = b / a, c_a = c / a;
+                if (c_a >= 0 && c_a <= b_a && b_a <= 1.0) cat.axis_ratios[i] = {b_a, c_a};
+            }
+        } else if (e[0] > 1e-12) {
+            const double b_a = (1.0 / std::sqrt(e[1])) / (1.0 / std::sqrt(e[0]));
+            if (b_a >= 0 && b_a <= 1.0) cat.axis_ratios[i] = {b_a, kNaN};
+        }
+    }
+    // values, deep, ellipsoid fits (pipeline._ellipsoid_fits)
+    const double cell = fr.cell_mpc;
+    const double sigma_mpc = std::max(s.sigma_cells, 1.0) * cell;
+    const double min_axis = s.min_axis_cells * cell;
+    const double max_axis = std::min(s.max_axis_sigma * sigma_mpc, s.max_axis_box_frac * fr.box_mpc());
+    // the semi-axes cell sqrt(depth_factor |delta| / lambda): half_depth 1, zero_crossing 2; curvature 2 cell / sqrt(lambda)
+    const double depth_factor = s.size_rule == "half_depth" ? 1.0 : s.size_rule == "zero_crossing" ? 2.0 : 0.0;
+    if (depth_factor == 0.0 && s.size_rule != "curvature") throw std::invalid_argument("unknown size rule " + s.size_rule);
+    const bool gate_on_size = s.gate_rule == "size";
+    if (!gate_on_size && s.gate_rule != "curvature") throw std::invalid_argument("unknown gate rule " + s.gate_rule);
+    cat.delta_values.resize(nv);
+    cat.deep.resize(nv);
+    cat.edge.assign(nv, 0);
+    cat.well_resolved.assign(nv, 0);
+    cat.semi_axes.assign(nv, {0, 0, 0});
+    cat.orientations.assign(nv, {});
+    cat.ellipticity.assign(nv, 0.0f);
+    cat.prolateness.assign(nv, 0.0f);
+    cat.positions_mpc.resize(nv);
+    for (size_t i = 0; i < nv; i++) {
+        const Cell& c = cat.coords[i];
+        cat.delta_values[i] = delta_s(c[0], c[1], dim == 3 ? c[2] : 0);
+        cat.deep[i] = cat.delta_values[i] < float(s.deep_threshold);
+        if (!fr.periodic) cat.edge[i] = inner_reach(c, fr) + 0.5 < 2.0 * s.sigma_cells;
+        const float fcell = float(cell);
+        cat.positions_mpc[i] = {float(c[0]) * fcell, float(c[1]) * fcell, dim == 3 ? float(c[2]) * fcell : 0.0f};
+        const auto& e = cat.eigenvalues[i];
+        double eabs[3];
+        int order[3] = {0, 1, 2};
+        bool tiny = false;
+        for (int a = 0; a < dim; a++) {
+            tiny = tiny || std::fabs(e[size_t(a)]) < 1e-10;
+            eabs[a] = std::fabs(e[size_t(a)]) + 1e-12;
+        }
+        std::stable_sort(order, order + dim, [&](int x, int y) { return eabs[x] < eabs[y]; });
+        double axes[3] = {0, 0, 0}, curv[3] = {0, 0, 0};
+        double amin = std::numeric_limits<double>::infinity(), amax = -amin;
+        const double depth = depth_factor * std::fabs(double(cat.delta_values[i]));
+        for (int a = 0; a < dim; a++) {
+            curv[a] = 2.0 * cell / std::sqrt(eabs[order[a]]);
+            axes[a] = depth_factor > 0 ? cell * std::sqrt(depth / eabs[order[a]]) : curv[a];
+            const double g = gate_on_size ? axes[a] : curv[a];
+            amin = std::min(amin, g);
+            amax = std::max(amax, g);
+        }
+        const double ratio = gate_on_size ? axes[0] / axes[dim - 1] : curv[0] / curv[dim - 1];
+        const bool ok = !tiny && !(s.underdense_only && !(cat.delta_values[i] < 0.0f)) && !(amin < min_axis) &&
+                        !(amax > max_axis) && !(ratio > s.max_axis_ratio);
+        if (!ok) continue;
+        cat.well_resolved[i] = 1;
+        for (int a = 0; a < dim; a++) {
+            cat.semi_axes[i][size_t(a)] = float(axes[a]);
+            for (int r = 0; r < 3; r++)
+                cat.orientations[i][size_t(r * 3 + a)] = float(cat.eigenvectors[i][size_t(r * 3 + order[a])]);
+        }
+        const double a = axes[0], b = axes[1], cc = axes[dim - 1];
+        cat.ellipticity[i] = float(1 - cc / a);
+        if (dim == 3) {
+            const double d2 = a * a - cc * cc;
+            cat.prolateness[i] = float(d2 > 1e-12 ? (a * a - b * b) / d2 : 0.0);
+        }
+    }
+    clock.mark("eigen_shapes");
+    // the radii on the smoothed contrast
+    void_radii(delta_s, fr, s, cat);
+    clock.mark("radii");
+    // R_eff = (a b c)^(1/3) of the resolved ellipsoid (sqrt(a b) in 2D), float32 as catalog.r_eff_mpc
+    cat.r_eff_mpc.assign(nv, std::numeric_limits<float>::quiet_NaN());
+    for (size_t i = 0; i < nv; i++) {
+        if (!cat.well_resolved[i]) continue;
+        const auto& ax = cat.semi_axes[i];
+        cat.r_eff_mpc[i] = dim == 3 ? std::pow(ax[0] * ax[1] * ax[2], float(1.0 / 3.0)) : std::pow(ax[0] * ax[1], 0.5f);
+    }
+    // the distinct voids (catalog.distinct_mask over the resolved voids with an R_eff; sample: those with an R_v)
+    {
+        std::vector<size_t> rows;
+        for (size_t i = 0; i < nv; i++)
+            if (cat.well_resolved[i] && std::isfinite(cat.r_eff_mpc[i])) rows.push_back(i);
+        std::vector<Cell> rc;
+        std::vector<float> rd;
+        std::vector<double> rv, re;
+        const float fcell = float(cell);
+        for (size_t i : rows) {
+            rc.push_back(cat.coords[i]);
+            rd.push_back(cat.delta_values[i]);
+            rv.push_back(cat.r_v_cells[i]);
+            re.push_back(double(cat.r_eff_mpc[i] / fcell));
+        }
+        const std::vector<uint8_t> keep = distinct_voids(rc, rd, rv, re, fr);
+        cat.distinct.assign(nv, 0);
+        for (size_t t = 0; t < rows.size(); t++)
+            if (keep[t] && std::isfinite(cat.r_v_cells[rows[t]] * cell)) cat.distinct[rows[t]] = 1;
+    }
+    // the raw-density delta08 radius of the well-resolved voids, about the minimum and about the re-centred centre
+    cat.raw_measured.assign(nv, 0);
+    cat.raw_r_cells.assign(nv, kNaN);
+    cat.raw_min_enclosed.assign(nv, kNaN);
+    cat.raw_never_below.assign(nv, 0);
+    cat.raw_capped.assign(nv, 0);
+    cat.rc_r_cells.assign(nv, kNaN);
+    cat.rc_min_enclosed.assign(nv, kNaN);
+    cat.rc_offset_cells.assign(nv, kNaN);
+    cat.rc_never_below.assign(nv, 0);
+    cat.rc_capped.assign(nv, 0);
+    cat.rc_rule.assign(nv, 0);
+    cat.rc_coords = cat.coords;
+    if (s.raw && reload) {
+        std::vector<size_t> rows;
+        for (size_t i = 0; i < nv; i++)
+            if (cat.well_resolved[i]) rows.push_back(i);
+        if (!rows.empty()) {
+            Grid<float> raw = reload();
+            clock.mark("reload");
+            std::vector<Cell> cells;
+            for (size_t i : rows) cells.push_back(cat.coords[i]);
+            const RawRadii base = raw_radii(raw, cells, fr, s);
+            clock.mark("raw_radii");
+            for (size_t t = 0; t < rows.size(); t++) {
+                const size_t i = rows[t];
+                cat.raw_measured[i] = 1;
+                cat.raw_r_cells[i] = base.r_cells[t];
+                cat.raw_min_enclosed[i] = base.min_enclosed[t];
+                cat.raw_never_below[i] = base.never_below[t];
+                cat.raw_capped[i] = base.capped[t];
+            }
+            if (s.recentre) {
+                // raw_radius.recentred_radii_cells: search half the uncentred radius (else half the crossing R_v)
+                Grid<float> smoothed = raw;
+                gaussian_filter(smoothed, s.rc_smooth_cells, fr.periodic ? Edge::wrap : Edge::reflect);
+                clock.mark("recentre_smooth");
+                const size_t m = rows.size();
+                std::vector<int8_t> rule(m, 0);
+                std::vector<double> search(m, kNaN);
+                for (size_t t = 0; t < m; t++) {
+                    const double r0 = base.r_cells[t], fb = cat.r_v_cells[rows[t]];
+                    rule[t] = std::isfinite(r0) ? 1 : (std::isfinite(fb) ? 2 : 0);
+                    search[t] = s.rc_search_frac * (rule[t] == 1 ? r0 : rule[t] == 2 ? fb : kNaN);
+                }
+                std::vector<Cell> cur = cells;
+                std::vector<size_t> active;
+                for (size_t t = 0; t < m; t++)
+                    if (rule[t] > 0) active.push_back(t);
+                for (int it = 0; it < std::max(s.rc_iter, 1) && !active.empty(); it++) {
+                    std::vector<Cell> ac;
+                    std::vector<double> as;
+                    for (size_t t : active) {
+                        ac.push_back(cur[t]);
+                        as.push_back(search[t]);
+                    }
+                    const std::vector<Cell> nw = recentre_cells(smoothed, ac, as, fr);
+                    std::vector<size_t> moved;
+                    std::vector<Cell> mc;
+                    for (size_t u = 0; u < active.size(); u++)
+                        if (nw[u] != cur[active[u]]) {
+                            moved.push_back(active[u]);
+                            mc.push_back(nw[u]);
+                        }
+                    active = moved;
+                    if (active.empty()) break;
+                    for (size_t u = 0; u < active.size(); u++) cur[active[u]] = mc[u];
+                    const RawRadii again = raw_radii(raw, mc, fr, s);
+                    for (size_t u = 0; u < active.size(); u++)
+                        if (std::isfinite(again.r_cells[u])) search[active[u]] = s.rc_search_frac * again.r_cells[u];
+                }
+                const RawRadii got = raw_radii(raw, cur, fr, s);
+                for (size_t t = 0; t < m; t++) {
+                    const size_t i = rows[t];
+                    cat.rc_r_cells[i] = got.r_cells[t];
+                    cat.rc_min_enclosed[i] = got.min_enclosed[t];
+                    cat.rc_never_below[i] = got.never_below[t];
+                    cat.rc_capped[i] = got.capped[t];
+                    cat.rc_rule[i] = rule[t];
+                    cat.rc_coords[i] = cur[t];
+                    double ss = 0.0;
+                    for (int a = 0; a < 3; a++) {
+                        double d = double(cur[t][size_t(a)] - cells[t][size_t(a)]);
+                        if (fr.periodic) d -= double(fr.n) * std::nearbyint(d / double(fr.n));
+                        ss = a == 0 ? d * d : ss + d * d;
+                    }
+                    cat.rc_offset_cells[i] = std::sqrt(ss);
+                }
+                clock.mark("recentre");
+            }
+        }
+    }
+    return cat;
+}
+
+}  // namespace lamina

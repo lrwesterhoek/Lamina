@@ -5,6 +5,8 @@
 #include <algorithm>
 #include <cstdio>
 #include <filesystem>
+#include <map>
+#include <mutex>
 #include <thread>
 
 #include <iterator>
@@ -23,6 +25,7 @@
 #include <QPointer>
 #include <QProcess>
 #include <QPushButton>
+#include <QShowEvent>
 #include <QSplitter>
 #include <QTableWidget>
 #include <QTimer>
@@ -37,6 +40,7 @@ namespace lamina::app {
 
 namespace rl = lamina::runlog;
 namespace jobs = lamina::jobs;
+namespace fs = std::filesystem;
 
 namespace {
 
@@ -173,6 +177,36 @@ std::pair<std::string, std::string> void_state_of(const std::string& density, co
     return {"error", "the status helper failed"};
 }
 
+// the state again only when the grid, the folder beside it or the catalogue cache changed: the rescan otherwise starts
+// one 'lamina voids --status' process per run every time (DJ-6)
+std::mutex g_void_memo_lock;
+std::map<std::string, std::pair<std::string, std::pair<std::string, std::string>>> g_void_memo;   // key -> (stamp, state)
+
+std::string void_stamp(const std::string& density, const std::string& cache_dir) {
+    auto one = [](const fs::path& p) {
+        std::error_code ec;
+        const auto t = fs::last_write_time(p, ec);
+        if (ec) return std::string("-");
+        const auto size = fs::is_regular_file(p, ec) ? fs::file_size(p, ec) : 0;
+        return std::to_string(static_cast<long long>(t.time_since_epoch().count())) + ":" + std::to_string(size);
+    };
+    return one(density) + "|" + one(fs::path(density).parent_path()) + "|" + one(cache_dir);
+}
+
+std::pair<std::string, std::string> void_state_memo(const std::string& density, const std::string& cache_dir) {
+    const std::string key = density + "|" + cache_dir, stamp = void_stamp(density, cache_dir);
+    {
+        std::lock_guard<std::mutex> l(g_void_memo_lock);
+        if (auto it = g_void_memo.find(key); it != g_void_memo.end() && it->second.first == stamp) return it->second.second;
+    }
+    auto st = void_state_of(density, cache_dir);
+    if (st.first != "error") {
+        std::lock_guard<std::mutex> l(g_void_memo_lock);
+        g_void_memo[key] = {stamp, st};
+    }
+    return st;
+}
+
 bool runs_match(const rl::RunRecord& r, const std::string& filter, const std::string& void_state) {
     const auto stale = rl::stale_reasons(r);
     const std::string hay = lower(r.sim + " " + snap3(r.snap) + " " + r.prefix + " " + r.path + " " +
@@ -253,19 +287,40 @@ RunsTab::RunsTab(std::function<std::string()> data_root, Folders extra_dirs, QWi
     connect(b_meanfield_, &QPushButton::clicked, this, [this] {
         if (const auto* r = selected(); r && on_build_meanfield) on_build_meanfield(*r);
     });
-    for (auto* b : {b_log_, b_load_, b_explore_, b_voids_, b_meanfield_, b_reveal_, b_trash_}) btns->addWidget(b);
+    b_copies_ = new QPushButton("Make fast-read copies");
+    b_copies_->setToolTip("Queue a job that writes this run's coarse copies (512³ and 256³: Explore's quick preview, the 3D "
+                          "view and flow lines) and fast-read copies of its density and velocity (32³ bricks: a z-slice "
+                          "without reading the whole file), only those missing (lamina coarse, lamina bricks; a run "
+                          "makes them itself: COARSE_GRIDS, BRICK_GRIDS). The fast-read copies keep 100 GB of the disk "
+                          "free; about 17 GB at 1024³");
+    connect(b_copies_, &QPushButton::clicked, this, [this] {
+        if (const auto* r = selected(); r && on_build_copies) on_build_copies(*r);
+    });
+    for (auto* b : {b_log_, b_load_, b_explore_, b_voids_, b_meanfield_, b_copies_, b_reveal_, b_trash_}) btns->addWidget(b);
     btns->addStretch(1);
     summary_ = new QLabel;
     summary_->setStyleSheet("color: gray");
     btns->addWidget(summary_);
     v->addLayout(btns);
 
-    // the launcher rescans every 30 s; the scan runs off this thread
+    // the launcher rescans every 30 s; the scan runs off this thread. Not while the tab is hidden: it rescans when it
+    // is shown again (a job's end and Refresh still rescan at once)
     timer_ = new QTimer(this);
     timer_->setInterval(30000);
-    connect(timer_, &QTimer::timeout, this, [this] { reload(); });
+    connect(timer_, &QTimer::timeout, this, [this] {
+        if (isVisible()) reload();
+        else stale_ = true;
+    });
     timer_->start();
     show_detail();
+}
+
+void RunsTab::showEvent(QShowEvent* e) {
+    QWidget::showEvent(e);
+    if (stale_) {
+        stale_ = false;
+        reload();
+    }
 }
 
 void RunsTab::reload_now() {
@@ -287,7 +342,7 @@ void RunsTab::start_void_status() {
     QPointer<RunsTab> self(this);
     std::thread([self, gen, todo, cache] {
         std::map<std::string, std::pair<std::string, std::string>> res;
-        for (const auto& [path, density] : todo) res[path] = void_state_of(density, cache);
+        for (const auto& [path, density] : todo) res[path] = void_state_memo(density, cache);
         QMetaObject::invokeMethod(
             qApp,
             [self, gen, res = std::move(res)]() mutable {
@@ -400,6 +455,7 @@ void RunsTab::show_detail() {
     }
     b_voids_->setEnabled(r != nullptr && rl::void_candidate(*r));
     b_meanfield_->setEnabled(r != nullptr && rl::meanfield_candidate(*r));
+    b_copies_->setEnabled(r != nullptr && rl::copies_candidate(*r));
     if (!r) {
         detail_->setPlainText("Every run with a log on disk: TNG runs under the data root and custom-snapshot runs in "
                               "their output folders. Select one for its details.");

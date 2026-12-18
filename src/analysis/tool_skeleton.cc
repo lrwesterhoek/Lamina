@@ -49,6 +49,25 @@ constexpr int kShellDirs = 200;                            // skeleton.void_shel
 constexpr int kTop = 10;
 const double kNan = std::numeric_limits<double>::quiet_NaN();
 
+// The density (rho/rho_bar) in the grid's own precision: a float32 grid held as float32 (half the memory), each value
+// read widened to double, the numbers a double copy gives.
+struct Density {
+    std::vector<float> f;
+    std::vector<double> d;
+    double operator[](size_t i) const { return f.empty() ? d[i] : double(f[i]); }
+    double total() const {                                 // numpy's pairwise sum, in double
+        return f.empty() ? pairwise_sum<double>(d.data(), int64_t(d.size()))
+                         : pairwise_sum<float, double>(f.data(), int64_t(f.size()));
+    }
+};
+
+// A field read in its grid's precision (float32 as float32): body(values) with the values widened as load() gives them.
+template <class F>
+void with_field(const FieldSet& fs, const std::string& name, F&& body) {
+    if (fs.dtype_bytes(name) == 4) body(fs.load_as<float>(name));
+    else body(fs.load_as<double>(name));
+}
+
 // np.rint(x).astype(np.int32) of a caustic-class value (0 where the cast has no value)
 int64_t class_bits(double x) {
     const double r = std::nearbyint(x);
@@ -73,7 +92,7 @@ uint32_t find_root(std::vector<uint32_t>& p, uint32_t x) {
     return x;
 }
 
-Components components(const std::vector<uint8_t>& mask, int64_t n, int connectivity, const std::vector<double>* den,
+Components components(const std::vector<uint8_t>& mask, int64_t n, int connectivity, const Density* den,
                       bool want_labels) {
     const size_t cells = mask.size();
     if (cells >= size_t(std::numeric_limits<uint32_t>::max()))
@@ -350,11 +369,10 @@ int run_skeleton(int argc, char** argv) {
         // the masks: per cell kmax + 1 (0..4) and the indicator bits
         std::vector<int8_t> kmax(cells);
         std::vector<uint8_t> fold(cells), cusp(cells), swallow(cells), umbilic(cells);
-        {
-            const std::vector<double> cc = fs.load("caustic_class");
+        with_field(fs, "caustic_class", [&](const auto& cc) {
 #pragma omp parallel for schedule(static)
             for (int64_t i = 0; i < int64_t(cells); i++) {
-                const int64_t m = class_bits(cc[size_t(i)]);
+                const int64_t m = class_bits(double(cc[size_t(i)]));
                 int k = -1;
                 for (int j = 0; j < 4; j++)
                     if (m & kCollapse[j]) k = j;
@@ -364,35 +382,38 @@ int run_skeleton(int argc, char** argv) {
                 swallow[size_t(i)] = (m & kSwallowtail) != 0;
                 umbilic[size_t(i)] = (m & kDegenerate) != 0;
             }
-        }
+        });
         // FieldSet.fold_mask: streams > 1 + tol (float32), hidden_streams bit 1, or both parity bits
         std::vector<std::string> fold_from;
         if (fs.has("streams")) {
             fold_from.push_back("streams > 1");
-            const std::vector<double> s = fs.load("streams");
             const float tolf = float(kStreamTol);
+            with_field(fs, "streams", [&](const auto& s) {
 #pragma omp parallel for schedule(static)
-            for (int64_t i = 0; i < int64_t(cells); i++)
-                if ((float(s[size_t(i)]) - 1.0f) > tolf) fold[size_t(i)] = 1;
+                for (int64_t i = 0; i < int64_t(cells); i++)
+                    if ((float(s[size_t(i)]) - 1.0f) > tolf) fold[size_t(i)] = 1;
+            });
             if (fs.has("hidden_streams")) {
                 fold_from.push_back("hidden_streams bit 1");
-                const std::vector<double> h = fs.load("hidden_streams");
+                with_field(fs, "hidden_streams", [&](const auto& h) {
 #pragma omp parallel for schedule(static)
-                for (int64_t i = 0; i < int64_t(cells); i++) {
-                    const float r = std::nearbyint(float(h[size_t(i)]));
-                    if (std::isfinite(r) && std::fabs(r) < 2147483648.0f && (int64_t(r) & 1)) fold[size_t(i)] = 1;
-                }
+                    for (int64_t i = 0; i < int64_t(cells); i++) {
+                        const float r = std::nearbyint(float(h[size_t(i)]));
+                        if (std::isfinite(r) && std::fabs(r) < 2147483648.0f && (int64_t(r) & 1)) fold[size_t(i)] = 1;
+                    }
+                });
             }
         }
         fold_from.push_back("caustic_class parity");
         std::string fold_source;
         for (size_t q = 0; q < fold_from.size(); q++) fold_source += (q ? " | " : "") + fold_from[q];
         const bool have_den = fs.has("density");
-        std::vector<double> den;
+        Density den;
         double tot = kNan;
         if (have_den) {
-            den = fs.density_mean();
-            tot = pairwise_sum<double>(den.data(), int64_t(den.size()));
+            if (fs.dtype_bytes("density") == 4) den.f = fs.density_mean_as<float>();
+            else den.d = fs.density_mean();
+            tot = den.total();
         }
         TableWriter t(out);
         // the fractions (skeleton.fractions): volume = cells / N, mass = the masked density's sum / the box's
@@ -432,7 +453,7 @@ int run_skeleton(int argc, char** argv) {
         std::vector<uint8_t>().swap(swallow);
         std::vector<uint8_t>().swap(umbilic);
         // the components of the cumulative masks
-        const std::vector<double>* dp = have_den ? &den : nullptr;
+        const Density* dp = have_den ? &den : nullptr;
         for (const char* name : {"sheet", "line", "node"}) {
             const int lo = std::string(name) == "sheet" ? 1 : std::string(name) == "line" ? 2 : 3;
             std::vector<uint8_t> m(cells);

@@ -47,6 +47,7 @@
 #include "../env_knobs.h"
 #include "../message.h"
 #include "../run_mode.h"
+#include "../thread_count.h"
 #include "../user_options.h"
 
 
@@ -634,14 +635,71 @@ inline bool useCgalIO()
     return v;
 }
 
+/* Pointer -> ordinal in a CGAL container's iteration order, for the save's index arrays (a CGAL::Unique_hash_map costs most
+   of the walk's time and some 24 bytes per cell). The iteration visits each block of a compact container in rising address
+   order, so the elements come in runs of consecutive slots: a run is (first address, first ordinal), and a pointer's run is
+   the last one starting at or below it. That holds while no two runs interleave in memory: build() answers false when they
+   do (the caller then uses the maps), or when the count differs from 'expect'. Read-only once built: any thread may ask. */
+template <class T>
+class OrdinalRuns
+{
+public:
+    template <class It>
+    bool build(It it, It const end, std::size_t const expect)
+    {
+        struct Run { uintptr_t lo, hi; std::size_t base; };
+        std::vector<Run> runs;
+        std::size_t i = 0;
+        uintptr_t prev = 0;
+        for (; it != end; ++it, ++i)
+        {
+            uintptr_t const a = reinterpret_cast<uintptr_t>( &*it );
+            if ( i == 0 or a != prev + sizeof(T) ) runs.push_back( Run{ a, a, i } );
+            runs.back().hi = a + sizeof(T);
+            prev = a;
+        }
+        if ( i != expect or runs.empty() ) return false;
+        std::sort( runs.begin(), runs.end(), [](Run const &x, Run const &y) { return x.lo < y.lo; } );
+        for (std::size_t k = 1; k < runs.size(); ++k)
+            if ( runs[k-1].hi > runs[k].lo ) return false;
+        lo_.resize( runs.size() );
+        base_.resize( runs.size() );
+        for (std::size_t k = 0; k < runs.size(); ++k) { lo_[k] = runs[k].lo; base_[k] = runs[k].base; }
+        return true;
+    }
+    // the last run starting at or below p: a branchless search (the halving below compiles to a conditional move, so a
+    // lookup costs no mispredicted branches; std::upper_bound's took about twice as long per cell), the same run
+    std::size_t operator()(void const *p) const
+    {
+        uintptr_t const a = reinterpret_cast<uintptr_t>( p );
+        uintptr_t const *b = lo_.data();
+        std::size_t n = lo_.size();
+        while ( n > 1 )
+        {
+            std::size_t const half = n / 2;
+            b = ( b[half] <= a ) ? b + half : b;
+            n -= half;
+        }
+        std::size_t const k = std::size_t( b - lo_.data() );
+        return base_[k] + std::size_t( a - lo_[k] ) / sizeof(T);
+    }
+    std::size_t runs() const { return lo_.size(); }
+private:
+    std::vector<uintptr_t>   lo_;
+    std::vector<std::size_t> base_;
+};
+
 // What CGAL's binary operator<< writes for a 3D triangulation (see above), byte for byte, through
 // an 8 MB buffer instead of one ostream::write per number. 1 = written, 0 = not a 3D triangulation
-// (nothing written: the caller uses CGAL's writer), -1 = the stream refused bytes.
+// (nothing written: the caller uses CGAL's writer), -1 = the stream refused bytes. The cells' index arrays are formed a
+// chunk of cells at a time on the free cores (thread_count.h poolRanges) from OrdinalRuns; the same bytes at any split.
 template <class Tr>
 inline int writeTriangulationBlocks(std::streambuf &sb, Tr const &dt)
 {
     typedef typename Tr::Vertex_handle Vertex_handle;
     typedef typename Tr::Cell_handle   Cell_handle;
+    typedef typename Tds_of<Tr>::Vertex VertexT;
+    typedef typename Tds_of<Tr>::Cell   CellT;
     static_assert( sizeof(std::size_t) == 8, "the cache format stores size_t as 8 bytes" );
     if ( dt.dimension() != 3 ) return 0;
 
@@ -663,35 +721,80 @@ inline int writeTriangulationBlocks(std::streambuf &sb, Tr const &dt)
     Tds_of<Tr> const &tds = dt.tds();
     int const d = dt.dimension();
     std::size_t const n = dt.number_of_vertices();
+    std::size_t const m = tds.number_of_cells();
     put( &d, sizeof d );
     put( &n, sizeof n );
-    CGAL::Unique_hash_map<Vertex_handle, std::size_t> V;
     std::size_t i = 0;
     for (auto it = tds.vertices_begin(); it != tds.vertices_end(); ++it, ++i)
     {
-        V[it] = i;
         if ( i == 0 ) continue;                           // the infinite vertex: index 0, no point
         double const xyz[3] = { double( it->point().x() ), double( it->point().y() ), double( it->point().z() ) };
         put( xyz, sizeof xyz );
     }
     if ( i != n + 1 or not dt.is_infinite( tds.vertices_begin() ) ) return -1;
-
-    std::size_t const m = tds.number_of_cells();
     put( &m, sizeof m );
-    CGAL::Unique_hash_map<Cell_handle, std::size_t> C( 0, m );
-    std::size_t j = 0;
-    for (auto it = tds.cells_begin(); it != tds.cells_end(); ++it, ++j)
-    {
-        C[it] = j;
-        std::size_t const v4[4] = { V[it->vertex(0)], V[it->vertex(1)], V[it->vertex(2)], V[it->vertex(3)] };
-        put( v4, sizeof v4 );
+
+    // LAMINA_TESSELLATION_CACHE_SAVE_MAPS=1: the maps always (a test aid: tests/ps_tessellation_cache_check.sh (I))
+    static bool const forceMaps = Env::flag( "LAMINA_TESSELLATION_CACHE_SAVE_MAPS" );
+    OrdinalRuns<VertexT> vRuns;
+    OrdinalRuns<CellT>   cRuns;
+    bool const runs = not forceMaps
+                      and vRuns.build( tds.vertices_begin(), tds.vertices_end(), n + 1 )
+                      and cRuns.build( tds.cells_begin(), tds.cells_end(), m );
+    if ( Env::flag( "LAMINA_TESSELLATION_CACHE_FINGERPRINT" ) )     // (which numbering a test's save used)
+        std::fprintf( stderr, "\nTESS_SAVE_NUMBERING %s %zu %zu\n", runs ? "runs" : "maps", runs ? vRuns.runs() : size_t(0),
+                      runs ? cRuns.runs() : size_t(0) );
+    if ( not runs )
+    {   // the maps (a container whose runs interleave)
+        CGAL::Unique_hash_map<Vertex_handle, std::size_t> V;
+        i = 0;
+        for (auto it = tds.vertices_begin(); it != tds.vertices_end(); ++it, ++i) V[it] = i;
+        CGAL::Unique_hash_map<Cell_handle, std::size_t> C( 0, m );
+        std::size_t j = 0;
+        for (auto it = tds.cells_begin(); it != tds.cells_end(); ++it, ++j)
+        {
+            C[it] = j;
+            std::size_t const v4[4] = { V[it->vertex(0)], V[it->vertex(1)], V[it->vertex(2)], V[it->vertex(3)] };
+            put( v4, sizeof v4 );
+        }
+        for (auto it = tds.cells_begin(); it != tds.cells_end(); ++it)
+        {
+            std::size_t const n4[4] = { C[it->neighbor(0)], C[it->neighbor(1)], C[it->neighbor(2)], C[it->neighbor(3)] };
+            put( n4, sizeof n4 );
+        }
+        flush();
+        return good ? 1 : -1;
     }
-    for (auto it = tds.cells_begin(); it != tds.cells_end(); ++it)
-    {
-        std::size_t const n4[4] = { C[it->neighbor(0)], C[it->neighbor(1)], C[it->neighbor(2)], C[it->neighbor(3)] };
-        put( n4, sizeof n4 );
-    }
+
+    // the cells' vertex indices, then their neighbour indices
     flush();
+    std::size_t const chunkCells = std::size_t(1) << 18;
+    std::vector<CellT const*> chunk;
+    chunk.reserve( chunkCells );
+    std::vector<std::size_t> out;
+    for (int pass = 0; pass < 2 and good; ++pass)
+    {
+        bool const neighbours = pass == 1;
+        auto emit = [&]()
+        {
+            out.resize( 4 * chunk.size() );
+            poolRanges( chunk.size(), std::size_t(1) << 14, 16, [&](std::size_t const lo, std::size_t const hi)
+            {
+                for (std::size_t c = lo; c < hi; ++c)
+                    for (int k = 0; k < 4; ++k)
+                        out[4*c + std::size_t(k)] = neighbours ? cRuns( &*chunk[c]->neighbor( k ) ) : vRuns( &*chunk[c]->vertex( k ) );
+            } );
+            std::streamsize const bytes = std::streamsize( out.size() * sizeof(std::size_t) );
+            if ( sb.sputn( reinterpret_cast<char const*>( out.data() ), bytes ) != bytes ) good = false;
+            chunk.clear();
+        };
+        for (auto it = tds.cells_begin(); it != tds.cells_end() and good; ++it)
+        {
+            chunk.push_back( &*it );
+            if ( chunk.size() == chunkCells ) emit();
+        }
+        if ( not chunk.empty() and good ) emit();
+    }
     return good ? 1 : -1;
 }
 

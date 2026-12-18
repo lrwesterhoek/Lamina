@@ -44,6 +44,13 @@ int psGpuFallbacksTaken(bool reset)
     return reset ? psGpuFallbacks.exchange( 0 ) : psGpuFallbacks.load();
 }
 
+// The --grid-window passes that no tetrahedron reached, so they made no grids (ps_point_eval.h psEmptyWindowPassesTaken)
+static std::atomic<int> psEmptyWindowPasses{ 0 };
+int psEmptyWindowPassesTaken(bool reset)
+{
+    return reset ? psEmptyWindowPasses.exchange( 0 ) : psEmptyWindowPasses.load();
+}
+
 // The window tetrahedra of this thread's passes since its last reset (ps_point_eval.h psWindowTetsTaken): the GPU extraction
 // walk and the CPU bound walk each report their pass's count, the largest kept.
 static thread_local size_t psWindowTets = 0;
@@ -565,8 +572,50 @@ void interpolateGrid_phaseSpace(DT &dt,
     }
 #endif // PS_GPU
 
+    // An EMPTY window pass: no tetrahedron of this partition passes the window's cull (psEarlyWindowOut), so the pass
+    // deposits nothing and its grids would stay zero. The bound walk that the units below take anyway (the CPU exact
+    // deposit, single build: the multiplicity grid always asks for it) runs here first; when its kept list is empty the
+    // pass returns before the fixed-point words, the deposit, the normalization and the export, with no grid, and the
+    // partition's merge adds nothing. Bytes unchanged: a merged cell only ever holds +0.0 or a non-zero sum, and adding
+    // +0.0 (or OR-ing 0) changes neither. Only where the merge sums un-normalized moments (deferNorm) in a periodic box,
+    // whose window every partition's tets tile, so some other partition sizes the grids (LAMINA_TEST_NO_EMPTY_SKIP=1: off)
+    PSFixedBounds preBounds;
+    bool preWalked = false;
+    if ( !metalDeposited && keptList.want && fxMomWanted && psExact && deferNorm && userOptions.periodic
+         && !Env::flag( "LAMINA_TEST_NO_EMPTY_SKIP" ) )
+    {
+        fx.kept = &keptList;
+        preBounds = psFxBoundWalk( passCtx, fx, psVertexMass );
+        fx.kept = nullptr;
+        preWalked = true;
+        if ( keptList.valid && keptList.cells.empty() && keptList.nDegenerate == 0 )
+        {
+            if ( mayClearDT )
+            {
+#if NO_DIM==3
+                TessellationCache::forgetWindowLoad( dt );
+#endif
+                dt.clear();
+                dtfeReleaseTessellationMemory();
+            }
+            if ( psFaceOnly ) field.velocity_gradient = true;
+            for (int d = 0; d < NO_DIM; ++d)
+            {
+                quantities->ps_subOrigin[d] = subOrigin[d];
+                quantities->ps_subDims[d]   = subDims[d];
+            }
+            if ( not userOptions.psSuppressGridStats )
+                message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset()
+                        << " none of this pass's tetrahedra reach the window: nothing to deposit, no grids made.\n"
+                        << MESSAGE::Flush;
+            psEmptyWindowPasses.fetch_add( 1, std::memory_order_relaxed );
+            lap( PS_PH_SETUP );
+            psPhaseReport( passCtx, phaseSec, metalDeposited, deferredOrd );
+            return;
+        }
+    }
     if ( !metalDeposited ) fx.kept = &keptList;   // (the bound walk below builds it)
-    psCpuFixedUnits( passCtx, gridsCtx, metalDeposited, fx, psVertexMass );
+    psCpuFixedUnits( passCtx, gridsCtx, metalDeposited, fx, psVertexMass, preWalked ? &preBounds : nullptr );
     fx.kept = nullptr;
     psDebugFxBoundsCheck( passCtx, fx, metalDeposited, psVertexMass );
     if ( degreesLazy && !metalDeposited )

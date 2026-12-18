@@ -22,6 +22,9 @@ MAX_SIDE_PX = 16384
 # back) and read by every TIFF reader (the 'TIFF with LZW' journals ask for); Pillow's libtiff writes it, for the
 # full-resolution file directly and for a matplotlib figure through savefig's pil_kwargs
 TIFF_COMPRESSION = "tiff_lzw"
+# a PNG's zlib level: 3 writes a large figure 2-3 times faster than Pillow's default 6 (a 6000 x 5000 figure 6.3 ->
+# 2.8 s), the file a few percent larger, the pixels the same
+PNG_COMPRESS_LEVEL = 3
 
 DEFAULTS = {
     "kind": "figure",           # "figure": title, axes and colour bar at a dpi; "full": the map alone at its own pixels
@@ -282,6 +285,8 @@ def save_kwargs(opts: dict, dpi: float, fmt: str = "png") -> dict:
         kw["transparent"] = True
     if fmt == "tiff":
         kw["pil_kwargs"] = {"compression": TIFF_COMPRESSION}
+    if fmt == "png":
+        kw["pil_kwargs"] = {"compress_level": PNG_COMPRESS_LEVEL}
     return kw
 
 
@@ -316,10 +321,25 @@ def savefig(fig, path, opts: dict, dpi: float, fmt: str = "png") -> None:
     settle_wraps(fig, dpi)
     kw = save_kwargs(opts, dpi, fmt)
     box = crop_box(fig, opts, dpi)
+    if box is None and kw.get("bbox_inches") == "tight" and fmt in ("png", "tiff"):
+        box = tight_box(fig, float(kw.get("pad_inches", 0.1)), dpi)
     if box is not None:
         kw.pop("pad_inches", None)
         kw["bbox_inches"] = box
     fig.savefig(path, **kw)
+
+
+def tight_box(fig, pad: float, dpi: float):
+    """A PNG's or TIFF's tight crop with its padding, in inches, as savefig's bbox_inches='tight' finds it (the same
+    pixels), without the extra draw of the whole figure savefig makes for it (the map's colouring and resampling: 1.8
+    s of a 4096-cell map at 1000 dpi): measured with Agg at the dpi it is saved at (the text's extent; hinting
+    differs). Not for PDF or SVG: there savefig measures the text with the vector backend's own metrics."""
+    own = fig.dpi
+    fig.set_dpi(dpi)
+    try:
+        return fig.get_tightbbox(fig.canvas.get_renderer()).padded(pad)
+    finally:
+        fig.set_dpi(own)
 
 
 def crop_box(fig, opts: dict, dpi: float):
@@ -473,7 +493,7 @@ def write_pixels(path, rgb: np.ndarray, fmt: str, overlay=None, transparent: boo
     rgb = np.ascontiguousarray(rgb)
     if overlay is None and fmt in ("png", "tiff"):
         from PIL import Image                       # matplotlib's own dependency: the RGB as it is
-        extra = {"compression": TIFF_COMPRESSION} if fmt == "tiff" else {}
+        extra = {"compression": TIFF_COMPRESSION} if fmt == "tiff" else {"compress_level": PNG_COMPRESS_LEVEL}
         Image.fromarray(rgb).save(str(path), format=fmt.upper(), dpi=(FULL_DPI, FULL_DPI), **extra)
         return
     if overlay is None:
@@ -491,7 +511,8 @@ def write_pixels(path, rgb: np.ndarray, fmt: str, overlay=None, transparent: boo
     ax.set_axis_off()
     ax.set_zorder(1)                                # over the figure image
     overlay(ax)
-    extra = {"pil_kwargs": {"compression": TIFF_COMPRESSION}} if fmt == "tiff" else {}
+    extra = {"pil_kwargs": {"compression": TIFF_COMPRESSION}} if fmt == "tiff" else \
+        {"pil_kwargs": {"compress_level": PNG_COMPRESS_LEVEL}} if fmt == "png" else {}
     fig.savefig(str(path), dpi=FULL_DPI, format=fmt, transparent=transparent, **extra)
 
 

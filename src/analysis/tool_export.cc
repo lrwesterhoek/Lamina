@@ -219,6 +219,7 @@ std::vector<Prov> provenance(const OutputInput& in, const CatalogueResult& cr, c
     str("gate_rule", s.gate_rule);
     str("ridge_rule", s.ridge_rule);
     str("hessian", s.hessian);
+    if (s.smoothing != "real") str("smoothing", s.smoothing);
     ent("underdense_only", s.underdense_only ? 1 : 0);
     num("deep_void_threshold", s.deep_threshold);
     num("cut_min_axis_mpc", s.min_axis_cells * cell);

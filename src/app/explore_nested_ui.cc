@@ -561,6 +561,7 @@ bool GridPanel::gz_start_exact(const GzJob& j) {
     po.repo = repo;
     po.ic_roots = ex::ic_search_roots(data_root ? data_root() : std::string());
     if (server && server->running_for(o.get())) po.server_partitions = server->n_partitions();   // its cache
+    if (server) po.cache_dir = server->cache_dir_for(*o);   // the Tessellation folder chosen there
     po.make_dir = false;                         // first the plan alone (the question before a long one)
     ex::ExactPlan plan;
     try {

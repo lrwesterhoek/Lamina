@@ -80,6 +80,10 @@ public:
     bool ahead();
     std::function<void()> ahead_done;
     bool running() const { return proc_ != nullptr; }          // a search, asked for or ahead
+    // a heavy job starts (explore_voids.stop_void_search: a catalogue search costs ~80 B per cell): the search stops and
+    // the grid panels' queue is forgotten; the map's own search stopped is said under the rows (the next tick or output
+    // change asks again)
+    void stop_search();
 
     std::function<void()> changed;                             // the overlay changed: redraw
     std::function<void(const std::string&)> status;

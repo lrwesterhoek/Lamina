@@ -699,6 +699,7 @@ Env run_option_env(const JobSpec& s) {
     if (!s.tess_cache.empty()) env.set("TESSELLATION_CACHE", expanded(s.tess_cache));
     if (!s.keep_tess && !s.is_custom()) env.set("KEEP_TESSELLATION", "0");     // (on: the drivers' default)
     if (!s.brick_grids && !s.is_custom()) env.set("BRICK_GRIDS", "0");         // (on: the drivers' default)
+    if (!s.mean_field_grids && !s.is_custom()) env.set("MEAN_FIELD_GRIDS", "0"); // (on: the drivers' default)
     if (!s.mean_field_extra.empty() && !s.is_custom()) env.set("MEAN_FIELD_EXTRA", s.mean_field_extra);
     if (!s.stream_twins.empty() && !s.is_custom() && s.estimator() == "ps") env.set("PS_STREAM_TWINS", s.stream_twins);
     if (!s.density_weighted.empty() && !s.is_custom() && s.estimator() == "ps")
@@ -1375,6 +1376,7 @@ RunSpec RunSpec::from_dict(const json::object& d) {
     str("tess_cache", s.tess_cache);
     boolean("keep_tess", s.keep_tess);
     boolean("brick_grids", s.brick_grids);
+    boolean("mean_field_grids", s.mean_field_grids);
     str("mean_field_extra", s.mean_field_extra);
     str("stream_twins", s.stream_twins);
     str("density_weighted", s.density_weighted);
@@ -1411,6 +1413,7 @@ json::object RunSpec::to_dict() const {
     d["tess_cache"] = tess_cache;
     if (!keep_tess) d["keep_tess"] = false;     // (written only when off: the default's dict as before)
     if (!brick_grids) d["brick_grids"] = false;   // (the same)
+    if (!mean_field_grids) d["mean_field_grids"] = false;
     if (!mean_field_extra.empty()) d["mean_field_extra"] = mean_field_extra;   // (written only when set)
     if (!stream_twins.empty()) d["stream_twins"] = stream_twins;               // (written only when set)
     if (!density_weighted.empty()) d["density_weighted"] = density_weighted;   // (written only when set)
@@ -1442,7 +1445,7 @@ std::string memory_key_of(const JobSpec& s, const std::vector<std::string>& igno
 }
 
 std::string RunSpec::memory_key() const {
-    return memory_key_of(*this, {"snapshots", "tess_cache", "keep_tess", "brick_grids", "mean_field_extra", "start_over"});
+    return memory_key_of(*this, {"snapshots", "tess_cache", "keep_tess", "brick_grids", "mean_field_grids", "mean_field_extra", "start_over"});
 }
 
 double RunSpec::grid_gb() const {
@@ -1607,8 +1610,8 @@ int stack_bytes_of(const std::string& n) {
     return 0;
 }
 int stack_cell_bytes(const std::string& n) {
-    static const std::map<std::string, int> m = {{"density", 86},    {"streams", 0},   {"caustic", 27},
-                                                 {"velocity", 108},  {"dispTrace", 282}, {"velDiv", 710}};
+    static const std::map<std::string, int> m = {{"density", 24},    {"streams", 0},   {"caustic", 6},
+                                                 {"velocity", 46},   {"dispTrace", 115}, {"velDiv", 262}};
     return m.count(n) ? m.at(n) : 0;
 }
 std::string stack_file(const std::string& n) {
@@ -1634,24 +1637,25 @@ int64_t RunSpec::stack_slices_per_run() const {
     double cell = stack_cell_bytes("density");
     for (const auto& n : stack_fields)
         if (n != "density") cell += stack_cell_bytes(n);
-    const double per_slice = double(grid * grid) * cell * 1.25;
+    // (the stack tool's own slices while the next run computes: the velocity's 12 bytes a cell, else 4)
+    const double per_slice = double(grid * grid) * (cell * 1.25 + (contains(stack_fields, "velocity") ? 12 : 4));
     double ram = machine_ram_gb() * 1e9;
     if (ram == 0) ram = 16e9;
     // Python's float floor division (CPython float_floor_div)
-    const double a = 0.30 * ram, b = per_slice;
+    const double a = 0.45 * ram, b = per_slice;
     double mod = std::fmod(a, b), div = (a - mod) / b;
     if (mod != 0 && ((b < 0) != (mod < 0))) div -= 1.0;
     double fl = std::floor(div);
     if (div - fl > 0.5) fl += 1.0;
     const int64_t fit = int64_t(fl);
-    return std::max<int64_t>(1, std::min<int64_t>(std::min<int64_t>(64, grid), fit));
+    return std::max<int64_t>(1, std::min<int64_t>(std::min<int64_t>(128, grid), fit));
 }
 
 int64_t RunSpec::stack_run_bytes() const {
     if (stack_method != "exact") return 0;
-    const int64_t words = 6 + 3 * contains(stack_fields, "velocity") + 7 * contains(stack_fields, "dispTrace") +
-                          9 * contains(stack_fields, "velDiv");
-    return stack_slices_per_run() * grid * grid * 4 * words;
+    const int64_t words = 2 + contains(stack_fields, "caustic") + 3 * contains(stack_fields, "velocity") +
+                          7 * contains(stack_fields, "dispTrace") + 9 * contains(stack_fields, "velDiv");
+    return 2 * stack_slices_per_run() * grid * grid * 4 * words;   // (two runs' grids at once: one stored, one written)
 }
 
 std::vector<RunSpec::StackRow> RunSpec::stack_plan() const {

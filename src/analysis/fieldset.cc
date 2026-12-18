@@ -723,42 +723,62 @@ float FieldSet::scale_factor32(const std::string& name) const {
     return float(std::pow(1.0 / (1.0 + meta.redshift), *e));
 }
 
-std::vector<double> FieldSet::load(const std::string& name, bool scaled) const {
+template <class T>
+std::vector<T> FieldSet::load_as(const std::string& name, bool scaled) const {
     const std::string p = field_path(name);
     if (!fs::exists(p)) fail(p + " (field '" + name + "', method '" + method + "')");
     const int item = dtype_bytes(name);
+    if (sizeof(T) < size_t(item)) fail(p + ": a float64 grid, not read as float32");
     const int64_t n = grid_n(), count = n * n * n * field_info(name)->ncomp;
-    std::vector<double> out;
+    std::vector<T> out;
     out.resize(size_t(count));
     FILE* f = std::fopen(p.c_str(), "rb");
     if (!f) fail("cannot open " + p);
     const float fac = scaled ? scale_factor32(name) : 1.0f;
+    if (sizeof(T) == size_t(item)) {
+        // the file's own type: straight into the result, then the factor in that type (float32: v * fac in float32)
+        const int64_t chunk = int64_t(1) << 24;
+        for (int64_t at = 0; at < count; at += chunk) {
+            const int64_t m = std::min(chunk, count - at);
+            if (std::fread(out.data() + at, sizeof(T), size_t(m), f) != size_t(m)) {
+                std::fclose(f);
+                fail(p + ": shorter than " + std::to_string(count) + " values");
+            }
+        }
+        std::fclose(f);
+        if (fac != 1.0f) {
+            const T tf = T(fac);
+#pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < count; i++) out[size_t(i)] = out[size_t(i)] * tf;
+        }
+        return out;
+    }
+    // a float32 file widened to double
     const int64_t chunk = 1 << 22;
-    std::vector<unsigned char> buf(size_t(chunk) * size_t(item));
+    std::vector<float> buf(static_cast<size_t>(chunk));
     for (int64_t at = 0; at < count; at += chunk) {
         const int64_t m = std::min(chunk, count - at);
-        if (std::fread(buf.data(), size_t(item), size_t(m), f) != size_t(m)) {
+        if (std::fread(buf.data(), sizeof(float), size_t(m), f) != size_t(m)) {
             std::fclose(f);
             fail(p + ": shorter than " + std::to_string(count) + " values");
         }
-        if (item == 4) {
-            const float* v = reinterpret_cast<const float*>(buf.data());
-            for (int64_t i = 0; i < m; i++) out[size_t(at + i)] = double(fac != 1.0f ? v[i] * fac : v[i]);
-        } else {
-            const double* v = reinterpret_cast<const double*>(buf.data());
-            for (int64_t i = 0; i < m; i++) out[size_t(at + i)] = fac != 1.0f ? v[i] * double(fac) : v[i];
-        }
+        for (int64_t i = 0; i < m; i++) out[size_t(at + i)] = T(fac != 1.0f ? buf[size_t(i)] * fac : buf[size_t(i)]);
     }
     std::fclose(f);
     return out;
 }
+template std::vector<float> FieldSet::load_as<float>(const std::string&, bool) const;
+template std::vector<double> FieldSet::load_as<double>(const std::string&, bool) const;
 
-std::vector<double> FieldSet::density_mean() const {
-    std::vector<double> raw = load("density");
+std::vector<double> FieldSet::load(const std::string& name, bool scaled) const { return load_as<double>(name, scaled); }
+
+template <class T>
+std::vector<T> FieldSet::density_mean_as() const {
+    std::vector<T> raw = load_as<T>("density");
     // the convention from every 997th value (FieldSet._density_convention)
     double s = 0;
     int64_t c = 0;
-    for (size_t i = 0; i < raw.size(); i += 997, c++) s += raw[i];
+    for (size_t i = 0; i < raw.size(); i += 997, c++) s += double(raw[i]);
     const double m = c ? s / double(c) : 1.0;
     std::string conv;
     if (m > 0.2 && m < 5.0) {
@@ -775,13 +795,17 @@ std::vector<double> FieldSet::density_mean() const {
     if (conv == "physical") {
         if (dtype_bytes("density") == 4) {
             const float rb = float(meta.rho_bar);
-            for (auto& x : raw) x = double(float(x) / rb);
+            for (auto& x : raw) x = T(float(x) / rb);
         } else {
-            for (auto& x : raw) x = x / meta.rho_bar;
+            for (auto& x : raw) x = T(double(x) / meta.rho_bar);
         }
     }
     return raw;
 }
+template std::vector<float> FieldSet::density_mean_as<float>() const;
+template std::vector<double> FieldSet::density_mean_as<double>() const;
+
+std::vector<double> FieldSet::density_mean() const { return density_mean_as<double>(); }
 
 std::string FieldSet::describe() const {
     char b[512];

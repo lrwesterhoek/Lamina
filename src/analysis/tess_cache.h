@@ -28,12 +28,22 @@ std::optional<std::array<int, 3>> cached_split(const std::string& cache, const s
 // What a query server on this snapshot would take (grids.server_cost): its particles, one whole tessellation's memory,
 // the budget (0.6 of the RAM), whether it must be split into partitions on disk, and that cache's size. nullopt when
 // the snapshot's header cannot be read. ram_bytes 0: this machine's.
+// cache_gb is the .tess files alone (what an exact zoom writes); flat_gb what the .flat compact copies add (Point values).
 struct ServerCost {
     int64_t particles = 0;
-    double single_gb = 0, budget_gb = 0, cache_gb = 0;
+    double single_gb = 0, budget_gb = 0, cache_gb = 0, flat_gb = 0;
     bool split = false;
 };
 std::optional<ServerCost> server_cost(const std::string& snapshot, bool phase_space = true, double ram_bytes = 0);
+
+// A tessellation's size on disk: bytes per vertex of a .tess file and of its .flat copy (TNG300-3 z=0 as a 5^3 split,
+// 16 Dec build: 49.7 GB of .tess and 59.6 GB of .flat for about 350 M vertices). The vertices per particle a split
+// holds: each partition is padded by lag_pad mean particle spacings on every side (PS-DTFE --ps-lagrangian-padding,
+// default 8), so 1 + 2 lag_pad p / n^(1/3) per axis (1.44 for that split); kSplitCopies when the split is not known yet
+// (the binary picks it from the memory, keeping each partition's share about the same, so the factor stays near 1.4-1.5).
+inline constexpr double kTessBytesPerVertex = 145.0, kFlatBytesPerVertex = 170.0, kSplitCopies = 1.5,
+                        kWholeCopies = 1.73;
+double split_copies(int64_t particles, const std::array<int, 3>& part, double lag_pad = 8.0);
 double machine_ram_bytes();
 
 // One cached partition of a split (grids.cached_partition_sets): its tessellation, its occupancy map ('' = none), size,

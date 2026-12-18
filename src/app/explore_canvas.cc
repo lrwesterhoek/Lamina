@@ -333,7 +333,23 @@ void MapCanvas::set_critical(std::optional<CritLayer> crit) {
 }
 
 // a marker per kind in its colour over a dark edge, large and thick on the slice's own layer (explore_critical.draw_crit)
+namespace {
+bool same_layer(const FlowLayer& a, const FlowLayer& b) {
+    if (a.groups.size() != b.groups.size() || a.heads != b.heads || a.dots != b.dots || a.key_label != b.key_label ||
+        a.key_lo != b.key_lo || a.key_hi != b.key_hi || a.key_lut != b.key_lut)
+        return false;
+    for (size_t i = 0; i < a.groups.size(); i++) {
+        const auto &x = a.groups[i], &y = b.groups[i];
+        if (x.alpha != y.alpha || x.colour != y.colour || x.segs != y.segs) return false;
+    }
+    return true;
+}
+}  // namespace
+
 void MapCanvas::set_flow(std::optional<FlowLayer> flow, bool own) {
+    // the same lines again (the slice moved: the last lines stay on screen while their own are made): the picture
+    // already stroked is kept (65,536 particle paths take seconds to stroke)
+    if (flow && flow_ && own == flow_own_ && same_layer(*flow, *flow_)) return;
     flow_ = std::move(flow);
     flow_own_ = own;
     flow_gen_++;

@@ -245,6 +245,8 @@ AutoTuneReport autoTunePartitioning(User_options &u,
 #ifdef PHASE_SPACE
     ps.faceCompact      = u.periodic and not u.psWindowOn;   // (ps_interpolation.cc fx.faceCompact)
     ps.noMassFlux       = u.psNoMassFlux;
+    ps.noDiagnostics    = u.psNoDiagnostics;
+    ps.tetTouch         = u.psTetTouchOut();
     ps.noStreamAverage  = u.psNoStreamAverage;
     ps.streamTwins      = u.psStreamTwinsAllowed;
 #endif
@@ -418,11 +420,18 @@ AutoTuneReport autoTunePartitioning(User_options &u,
         for (int d=0; d<NO_DIM; ++d) in.userK[d] = int( u.partition[ size_t(d) < u.partition.size() ? size_t(d) : 0 ] );
         for (int d=1; d<NO_DIM; ++d) in.userNonCubic = in.userNonCubic or in.userK[d] != in.userK[0];
     }
-    if ( particles != nullptr and not u.psWindowOn )
+    /* --grid-window: a split's partitions crop their grids to the part of the window they reach (ps_partitioned_run.cc,
+       psOccupancyWindowCrop from the cached maps, psOccupancyAfterBuild from the map a tessellation makes: with
+       '--tessellation-cache', or for a window of 4M cells or more), so each books its crop (psPartitionSpans' window
+       mode), not the whole window: ~1.2 instead of 17.7 GB a partition for a 44-slice 4096^2 window in 4^3 */
+    in.windowCrop = u.psWindowOn and Env::integer( "LAMINA_TEST_NO_WINDOW_CROP", 0 ) == 0
+                    and ( not u.tessellationCacheDir.empty() or gridTotal >= double( 1 << 22 )
+                          or Env::flag( "LAMINA_TEST_LATE_CROP_ALL" ) );
+    if ( particles != nullptr and ( not u.psWindowOn or in.windowCrop ) )
     {
         auto const t0 = std::chrono::steady_clock::now();
         psPartitionSpans( *particles, u, padFrac, in.userNonCubic ? in.userK : nullptr, in.spanCells, in.spanUser,
-                          in.spanMean, in.spanMeanUser );
+                          in.spanMean, in.spanMeanUser, in.windowCrop );
         if ( Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )
         {
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS sub-grid spans (%.3f s), largest partition's cells per n^3 split "

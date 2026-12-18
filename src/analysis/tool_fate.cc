@@ -23,6 +23,7 @@
 
 #include <omp.h>
 
+#include "spectral.h"
 #include "cli.h"
 #include "grid_input.h"
 #include "h5util.h"
@@ -875,6 +876,7 @@ int run_fate(int argc, char** argv) {
     if (chunk < 1) return say("lamina fate: --chunk must be positive"), 2;
     if (o.smooth_mpc > 0 && o.smooth_cells > 0) return say("lamina fate: give --smooth-mpc or --smooth-cells, not both"), 2;
     if (threads > 0) omp_set_num_threads(threads);
+    fftw_threads(omp_get_max_threads());          // the catalogues it builds: their smoothing and Hessian FFTs threaded
     if (box_mpc > 0) ov.box_mpc = box_mpc;
     ov.estimator = estimator;
     h5::quiet();

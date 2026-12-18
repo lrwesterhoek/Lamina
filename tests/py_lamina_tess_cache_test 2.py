@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""The tessellation cache read without the binary in C++ ('lamina explore tess', src/analysis/tess_cache.*) against
+tests/reference/gui/grids.py: server_cost, cached_partition_sets, tessellation_state, globals_recorded, read_occupancy and
+occupancy_touches, on made-up cache folders (descriptors as tessellation_cache.h / ps_flat_mesh.h / ps_point_eval.cc
+write them: splits complete and partial, flat meshes, other snapshots, other Lagrangian inputs, non-periodic runs,
+broken files) and random occupancy maps and windows.
+Usage:  python3 tests/py_lamina_tess_cache_test.py   (needs make lamina; exit 0 = pass)"""
+
+import json
+import os
+import struct
+import subprocess
+from pathlib import Path
+
+import numpy as np
+
+from _harness import REPO, Skip, check, setup, summary
+
+TMP = Path(setup("lamina_tess_cache_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
+
+
+def tess(*reqs):
+    if not LAMINA.is_file():
+        raise Skip(f"{LAMINA} is not built")
+    p = subprocess.run([str(LAMINA), "explore", "tess"], input=json.dumps(list(reqs)), capture_output=True, text=True,
+                       timeout=300)
+    assert p.returncode == 0, p.stderr[-2000:]
+    return json.loads(p.stdout)
+
+
+def snapshot(path, n):
+    import h5py
+    with h5py.File(path, "w") as h:
+        g = h.create_group("Header")
+        g.attrs["NumPart_Total"] = np.array([0, n, 0, 0, 0, 0], np.uint32)
+    return path
+
+
+def stamp(p):
+    st = os.stat(p)
+    return f"{st.st_size}:{int(st.st_mtime)}"
+
+
+def desc(snap, lag=None, part=None, periodic=True, region=(0, 40, 0, 40, 0, 40), fmt="3", extra=""):
+    lines = [f"format={fmt}", f"input={os.path.realpath(snap)} {stamp(snap)}"]
+    if lag:
+        lines.append(f"lagrange={os.path.realpath(lag)} {stamp(lag)}")
+    lines.append(f"periodic={1 if periodic else 0}")
+    lines.append("partition=" + (f"1 {','.join(map(str, part[0]))} {part[1]}" if part else "0 "))
+    lines.append("region=box " + ",".join(f"{v:g}" for v in region) + ",")
+    return ("\n".join(lines) + extra).encode()
+
+
+def write_tess(path, d, body=b"DTFECHK1" + b"\0" * 64):
+    Path(path).write_bytes(b"DTFETESS" + struct.pack("<I", len(d)) + d + body)
+
+
+def write_flat(path, d, fmt=1):
+    Path(path).write_bytes(b"DTFEFLAT" + struct.pack("<II", fmt, len(d)) + d + b"\0" * 32)
+
+
+def write_occ(path, d, bits, nvert):
+    words = np.packbits(bits.reshape(-1).astype(np.uint8), bitorder="little").view("<u8") if bits.any() else \
+        np.zeros(0, "<u8")
+    Path(path).write_bytes(b"DTFEOCC1" + struct.pack("<I", len(d)) + d + struct.pack("<IQQ", 64, nvert, len(words))
+                           + words.tobytes())
+
+
+def build_cache(rng):
+    """A folder with a complete 2x2x2 split (flat meshes for all but one partition, occupancy maps), a partial 3x3x3
+    split, one whole tessellation, another snapshot's, another Lagrangian input's, a non-periodic run's, broken files."""
+    d = TMP / f"cache{rng.integers(1 << 30)}"
+    d.mkdir()
+    snap = snapshot(TMP / f"snap_{d.name}.hdf5", 1000)
+    other = snapshot(TMP / f"other_{d.name}.hdf5", 2000)
+    lag = TMP / f"ics_{d.name}.hdf5"
+    lag.write_bytes(b"ics")
+    lag2 = TMP / f"ics2_{d.name}.hdf5"
+    lag2.write_bytes(b"other ics")
+    occs = []
+    for k in range(8):
+        reg = (rng.uniform(-5, 20), rng.uniform(20, 45), rng.uniform(-5, 20), rng.uniform(20, 45), rng.uniform(-5, 20),
+               rng.uniform(20, 45))
+        dd = desc(snap, lag, ((2, 2, 2), k), region=reg)
+        t = d / f"tess_a{k:02d}_p{k}.tess"
+        write_tess(t, dd)
+        if k != 3:
+            write_flat(str(t) + ".flat", dd)
+        bits = rng.random((64, 64, 64)) < rng.choice([0.0, 0.001, 0.02])
+        write_occ(str(t) + ".occ", dd, bits, int(rng.integers(1000, 10 ** 6)))
+        occs.append(str(t) + ".occ")
+    for k in range(5):
+        write_tess(d / f"tess_b{k:02d}_p{k}.tess", desc(snap, lag, ((3, 3, 3), k)))
+    write_tess(d / "tess_c00.tess", desc(snap, lag))                                   # one whole tessellation
+    write_tess(d / "tess_d00_p0.tess", desc(other, lag, ((2, 2, 2), 0)))              # another snapshot's
+    write_tess(d / "tess_e00_p0.tess", desc(snap, lag2, ((4, 4, 4), 0)))              # another Lagrangian input's
+    write_tess(d / "tess_f00_p0.tess", desc(snap, lag, ((2, 2, 1), 0), periodic=False))   # non-periodic
+    write_tess(d / "tess_g00_p0.tess", desc(snap, lag, ((2, 2, 2), 0), fmt="2"))      # an old format
+    write_tess(d / "tess_h00_p0.tess", desc(snap, lag, ((2, 2, 2), 1)), body=b"BROKEN!!")
+    (d / "tess_i00_p0.tess").write_bytes(b"garbage")
+    write_flat(d / "tess_j00_p0.tess.flat", desc(snap, lag, ((5, 1, 1), 0)), fmt=3)  # a flat mesh of another format
+    write_tess(d / "tess_k00_p0.tess", desc(snap, None, ((2, 2), 0), region=(0, 40, 0, 40)))   # a 2D split
+    # a 4x4x4 split of Lagrangian-padded partitions (a 'lagPadding=' line) written by two runs of another Eulerian
+    # '--padding' (the binary loads either twin: cache_key_lines.h cacheMatchKey), and a double build's partitions
+    for k in range(6):
+        reg = (k, 40 + k, 0, 40, 0, 40)
+        for pad, tag in (("29.3", "m"), ("2.93", "n")):
+            if tag == "n" and k >= 4:
+                continue
+            write_tess(d / f"tess_{tag}{k:02d}_p-1.tess", desc(snap, lag, ((4, 4, 4), -1), region=reg,
+                                                              extra=f"\ndim=3 real=4 velComp=3\npadding={pad},\nlagPadding=8"))
+    for k in range(3):
+        write_tess(d / f"tess_o{k:02d}_p-1.tess", desc(snap, lag, ((4, 4, 4), -1), region=(k, 40 + k, 0, 40, 0, 40),
+                                                       extra="\ndim=3 real=8 velComp=3\npadding=29.3,\nlagPadding=8"))
+    (d / "globals_1.txt").write_text(f"input={os.path.realpath(snap)} {stamp(snap)}\n"
+                                     f"lagrange={os.path.realpath(lag)} {stamp(lag)}\nend\n")
+    (d / "globals_2.txt").write_text(f"input={os.path.realpath(other)} {stamp(other)}\n")   # no 'end'
+    return d, snap, other, lag, lag2, occs
+
+
+def t_cost():
+    """server_cost: particles, memory, budget, split, cache size (phase-space and standard, several RAMs)."""
+    import grids as G
+    snap = snapshot(TMP / "big.hdf5", 455 ** 3)
+    n = 0
+    for ps in (True, False):
+        for ram in (8e9, 64e9, 512e9):
+            me = tess({"op": "cost", "snapshot": str(snap), "phase_space": ps, "ram": ram})[0]
+            py = G.server_cost(snap, ps, int(ram))
+            assert me["particles"] == py["particles"] and me["split"] == py["split"], (me, py)
+            for k in ("single_gb", "budget_gb", "cache_gb"):
+                assert abs(me[k] - py[k]) <= 1e-12 * abs(py[k]), (k, me[k], py[k])
+            n += 1
+    assert tess({"op": "cost", "snapshot": str(TMP / "none.hdf5")})[0] is None
+    return f"{n} cases"
+
+
+def t_sets_state_globals():
+    """cached_partition_sets, tessellation_state, globals_recorded over made-up folders."""
+    import grids as G
+    rng = np.random.default_rng(7)
+    n = 0
+    for trial in range(3):
+        d, snap, other, lag, lag2, occs = build_cache(rng)
+        for s in (snap, other):
+            for lg in (None, lag, lag2):
+                for per in (None, True, False):
+                    q = {"cache": str(d), "snapshot": str(s), "lagrangian": str(lg) if lg else ""}
+                    if per is not None:
+                        q["periodic"] = per
+                    for real in (0, 4, 8):
+                        me = tess(dict(q, op="sets", real=real))[0]
+                        py = G.cached_partition_sets(d, s, lg, per, real)
+                        want = {",".join(map(str, k)): [{"tess": str(e["tess"]), "occ": str(e["occ"]) if e["occ"] else
+                                                         None, "bytes": e["bytes"], "region": e["region"],
+                                                         "periodic": e["periodic"]} for e in v] for k, v in py.items()}
+                        assert me == want, (me, want)
+                        if s == snap and lg == lag and per is not False:
+                            # twins once (6 partitions, 4 of them cached twice), the double build's only when asked
+                            m = [Path(e["tess"]).name[5] for e in py.get((4, 4, 4), [])]
+                            assert m == {0: ["m"] * 6 + ["o"] * 3, 4: ["m"] * 6, 8: ["o"] * 3}[real], (real, m)
+                    for ps in (True, False):
+                        me = tess(dict(q, op="state", phase_space=ps))[0]
+                        py = G.tessellation_state(d, s, lg, per, ps)
+                        py = dict(py, split=list(py["split"]) if py["split"] else None)
+                        assert me == py, (me, py)
+                    assert tess(dict(q, op="globals"))[0] == G.globals_recorded(d, s, lg), (s, lg)
+                    n += 1
+        for o in occs:
+            me = tess({"op": "occupancy", "path": o})[0]
+            nv, bits = G.read_occupancy(o)
+            assert me["vertices"] == nv and me["on"] == np.flatnonzero(bits.reshape(-1)).tolist()
+    st = tess({"op": "state", "cache": str(d), "snapshot": str(snap), "lagrangian": str(lag)})[0]
+    assert st["split"] is None and st["ready"], st          # the whole tessellation loads without building
+    (d / "tess_c00.tess").unlink()
+    st = tess({"op": "state", "cache": str(d), "snapshot": str(snap), "lagrangian": str(lag)})[0]
+    assert st["split"] == [2, 2, 2] and st["complete"] and not st["ready"] and st["flat"] == 7, st
+    assert tess({"op": "state", "cache": str(TMP / "nowhere"), "snapshot": str(snap)})[0]["parts"] == 0
+    return f"{n} queries x 3 ops, {3 * 8} occupancy maps"
+
+
+def t_touches():
+    """occupancy_touches: random maps, regions and windows, periodic or not, against the binary's rule as grids.py has it."""
+    import grids as G
+    rng = np.random.default_rng(11)
+    hits = n = 0
+    for _ in range(300):
+        bits = rng.random((64, 64, 64)) < rng.choice([0.0002, 0.002, 0.05])
+        lo = rng.uniform(-10, 10, 3)
+        region = [v for d in range(3) for v in (lo[d], lo[d] + rng.uniform(5, 60))]
+        c = rng.uniform(-20, 70, 3)
+        h = rng.uniform(0.01, 30, 3)
+        window = [[float(c[d] - h[d]), float(c[d] + h[d])] for d in range(3)]
+        per = bool(rng.integers(2))
+        me = tess({"op": "touches", "on": np.flatnonzero(bits.reshape(-1)).tolist(), "region": region,
+                   "window": window, "periodic": per})[0]
+        py = G.occupancy_touches(bits, region, per, window)
+        assert me == py, (region, window, per)
+        hits += py
+        n += 1
+    return f"{n} windows, {hits} touch"
+
+
+check("server_cost: a query server's particles, memory, budget, split and cache size, as grids.py", t_cost)
+check("cached_partition_sets (twins of another padding once, a precision filter), tessellation_state, globals_recorded and "
+      "read_occupancy on made-up cache folders, as grids.py", t_sets_state_globals,
+      windows="grids.py (the launcher's Python reference) records and compares the snapshot's path as Windows' Python spells it")
+check("occupancy_touches on random maps and windows (periodic or not), as grids.py", t_touches)
+raise SystemExit(summary())

@@ -6,7 +6,7 @@
 #   scripts/gui.sh --help     this text (lamina-app --help: the app's own options)
 #
 # Builds ./lamina and ./lamina-app first when either is missing (make lamina lamina-app; Qt 6 from pkg-config:
-# brew install qt / apt-get install qt6-base-dev). On macOS, when scripts/install_gui_app.sh has made the app, it runs
+# brew install qt / apt-get install qt6-base-dev), and ./PS-DTFE and ./DTFE when older than ./lamina. On macOS, when scripts/install_gui_app.sh has made the app, it runs
 # inside that app's bundle (~/Library/Application Support/Lamina/Lamina.app) so the Dock and Cmd-Tab say "Lamina",
 # copying a rebuilt ./lamina-app into the bundle first.
 
@@ -25,6 +25,27 @@ if [ ! -x ./lamina-app ] || [ ! -x ./lamina ]; then
         echo "the build failed (see above). The app needs Qt 6: brew install qt / apt-get install qt6-base-dev" >&2
         exit 1
     fi
+fi
+
+# the grid programs (Explore's zoom and Point values run PS-DTFE / DTFE as their server) rebuilt, in their own build
+# mode (o_ps/.build_mode, o/.build_mode: METAL=1 ...), when older than ./lamina from the same checkout: a newer lamina
+# passes them options an older build does not know (the Mac, 18 Dec: a 14 Dec PS-DTFE beside an 18 Dec lamina, whose
+# Point values passed --flat-mesh, and whose exact zoom would rebuild tessellation caches of the old format). make only
+# rebuilds what changed; LAMINA_NO_PROGRAM_BUILD=1 leaves them as they are
+if [ -x ./lamina ] && [ -z "${LAMINA_NO_PROGRAM_BUILD:-}" ]; then
+    for prog in PS-DTFE DTFE; do
+        objdir=o; [ "${prog}" = PS-DTFE ] && objdir=o_ps
+        if [ ! -x "./${prog}" ] || [ "./${prog}" -ot ./lamina ]; then
+            echo "make ${prog} (older than ./lamina; only what changed is rebuilt) ..." >&2
+            # shellcheck disable=SC2046  # (the build mode's words, e.g. 'METAL=1 TBB=1', split on purpose)
+            if make "${prog}" $(cat "${objdir}/.build_mode" 2>/dev/null || true) \
+                -j"$(sysctl -n hw.ncpu 2>/dev/null || nproc 2>/dev/null || echo 4)" >&2; then
+                touch "./${prog}"     # (up to date with its sources: not looked at again until lamina is rebuilt)
+            else
+                echo "WARNING: ${prog} did not build (see above): Explore's zoom and Point values may fail" >&2
+            fi
+        fi
+    done
 fi
 
 HOST_APP="${LAMINA_APP_BUNDLE:-${HOME}/Library/Application Support/Lamina/Lamina.app}"

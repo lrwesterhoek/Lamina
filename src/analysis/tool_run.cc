@@ -1449,7 +1449,7 @@ struct Driver {
     }
     // keep_tessellation (both drivers; Luuk's choice 16 Dec): after a run, the tessellation Explore's zoom
     // and point values load, built where the app looks for it ('./lamina explore keep-tessellation': not when it is
-    // there already or would leave less than 15% of its disk free), so the app never waits for it
+    // there already or would leave less than 100 GB of its disk free), so the app never waits for it
     void keep_tessellation(const std::string& root) const {
         if (KEEP_TESSELLATION != "1") return;
         const std::string lam = repo + "/lamina";
@@ -1470,8 +1470,9 @@ struct Driver {
     }
     // fast_read_copies (both drivers; Luuk 17 Dec): after a run of 512^3 or more, './lamina bricks <root>': the density
     // and velocity grids as 32^3 bricks, from which Explore reads any x, y or z plane in a fraction of a second
-    // (BRICK_GRIDS=all: every grid; 0: none). Not where they would leave less than 15% of their disk free (the
-    // tessellation's rule: the step says so and the run goes on), so the disk preflight does not count them.
+    // (BRICK_GRIDS=all: every grid; 0: none). Not where they would leave less than 100 GB of their disk free (a fixed
+    // floor: a share of a 4 TB disk would refuse long before it is full; the step says so and the run goes on), so the
+    // disk preflight does not count them.
     void fast_read_copies(const std::string& root) const {
         if (BRICK_GRIDS == "0" || !integer_ge(GRID_SIZE, 512)) return;
         const std::string lam = repo + "/lamina";
@@ -1479,7 +1480,7 @@ struct Driver {
             out("  Note: no fast-read copies: ./lamina is not built (make lamina; BRICK_GRIDS=0 leaves this out)");
             return;
         }
-        std::vector<std::string> cmd{lam, "bricks", root, "--keep-free", "15"};
+        std::vector<std::string> cmd{lam, "bricks", root, "--keep-free-gb", "100"};
         if (BRICK_GRIDS == "all") cmd.push_back("--all");
         if (wait_rc(spawn(cmd, -1)) != 0)
             out("  WARNING: the fast-read copies were not written ('./lamina bricks " + root + "' retries)");

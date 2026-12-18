@@ -56,7 +56,6 @@ done
 ( cd "$REPO/python" && tar cf - --exclude='__pycache__' --exclude='*.pyc' --exclude='./figures' --exclude='./cache' \
     --exclude='*.egg-info' . ) | ( cd "$DEST/python" && tar xf - )
 cp "$REPO/src/analysis/figure_sets.json" "$DEST/src/analysis/"
-cp "$REPO/tests/generate_ps_test_data.py" "$DEST/tests/"          # the Custom job's demo snapshot
 for f in README.md LICENSE COPYRIGHT AUTHORS CITATION.cff; do [ -f "$REPO/$f" ] && cp "$REPO/$f" "$DEST/"; done
 cp -R "$REPO/docs" "$DEST/docs"
 

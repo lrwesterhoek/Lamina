@@ -104,6 +104,16 @@ public:
     void step_slice(int delta);
     void step_field(int delta);
     bool has_outputs() const { return !outputs_.empty(); }
+    // a job starts (the run panel; grids.cap_cubes): Explore's memory goes to it -- the cube cache, mean-field planes,
+    // smoothed and 3D volumes, flow grids and the planes made ahead are let go (the run's auto-tuner budgets from the
+    // memory free at its start), and while it runs the cube cache keeps at most 1 GB and the 3D view none. 'heavy' (a
+    // grids, own-snapshot or pipeline job): the void-catalogue search stops too, and the searches ahead. Bytes freed
+    int64_t job_started(bool heavy);
+    void job_ended();                             // the caps lift
+    // the machine runs short of memory (macOS's memory-pressure event; the window's handler): a warning lets go of what
+    // the map on screen does not need (flow grids, 3D volumes, the cube cache down to its run-time cap); critical: all
+    // a job start lets go. The map shown stays drawn. Bytes freed
+    int64_t memory_pressure(bool critical);
     bool grid_on() const;                         // the figure grid is on screen in place of the map
     std::function<void(const std::string&)> status;
 
@@ -144,8 +154,10 @@ public:
     // write the picture on screen to 'path': 'how' = '' (by the suffix: a figure, or .npy / .csv values), 'screen' (a
     // PNG as on screen), 'voids' (the voids' CSV). A figure is drawn by the helper process: done(ok, message) then
     void save_to(const std::string& path, const std::string& how, std::function<void(bool, const std::string&)> done);
-    // the figure's data for plot_explore_figure.py in 'folder' (tests): throws on nothing to save
-    void write_bundle(const std::string& folder, const boost::json::object& opts) const;
+    // the figure's data for plot_explore_figure.py in 'folder' (tests): throws on nothing to save. figure.json is
+    // written there unless 'figure' is given: the description is then left in it (the app's own drawer reads it so)
+    void write_bundle(const std::string& folder, const boost::json::object& opts,
+                      boost::json::object* figure = nullptr) const;
     std::function<int(save::OptionsDialog&)> on_options_dialog;   // tests: drive the dialog in place of exec()
 
     // ---- Zoom (explore_zoom_ui.h)
@@ -274,6 +286,7 @@ private:
     // the map shown in its own colours until the whole cube's range is found (provisional_first); when it was drawn
     bool provisional_ = false;
     std::optional<std::chrono::steady_clock::time_point> first_look_;
+    std::set<std::string> copies_tipped_;    // the outputs told once that fast-read copies would spare whole-file reads
     std::unique_ptr<RangeAhead> range_now_;       // the range of the map shown in colours for now (provisional)
         std::unique_ptr<StackAhead> ahead_;           // a stack's neighbouring planes made in the background (choice 42)
 
@@ -282,8 +295,8 @@ private:
     save::Drawer* drawer_ = nullptr;
     QPushButton *save_btn_ = nullptr, *save_opts_btn_ = nullptr;
     void save_tips();
-    void write_map_bundle(const std::string& folder, const boost::json::object& opts) const;
-    void write_grid_bundle(const std::string& folder, const boost::json::object& opts) const;
+    void write_map_bundle(const std::string& folder, const boost::json::object& opts, boost::json::object* figure) const;
+    void write_grid_bundle(const std::string& folder, const boost::json::object& opts, boost::json::object* figure) const;
     std::string plain_title() const;              // the map's own title (no markup)
 
     std::unique_ptr<MapWorker> worker_;

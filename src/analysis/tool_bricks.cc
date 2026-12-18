@@ -81,7 +81,7 @@ int run_bricks(int argc, char** argv) {
     std::vector<std::string> outputs;
     std::string suffixes, read_spec, read_out;
     bool all = false, force = false;
-    double keep_free_pct = 0;
+    double keep_free_pct = 0, keep_free_gb = 0;
     po::options_description opts(
         "lamina bricks <output>... [options]\n\n"
         "Fast-read copies of 3D outputs' grids for the launcher's Explore: '<dir>/bricks/<prefix>.<suffix>' holds the grid "
@@ -95,7 +95,10 @@ int run_bricks(int argc, char** argv) {
         ("suffixes", po::value(&suffixes), "these grid files, space- or comma-separated suffixes ('a_den,a_velDivMean')")
         ("force", po::bool_switch(&force), "write copies that are up to date again")
         ("keep-free", po::value(&keep_free_pct), "write nothing (a note) where the copies would leave less than this % of "
-                                                 "their disk free (the drivers: 15; default 0, no rule)")
+                                                 "their disk free (default 0, no rule)")
+        ("keep-free-gb", po::value(&keep_free_gb), "write nothing (a note) where the copies would leave less than this many "
+                                                   "GB of their disk free (the drivers: 100; default 0, no rule; with "
+                                                   "--keep-free, the larger)")
         ("read", po::value(&read_spec), "read from the copy instead of writing: SUFFIX:AXIS:FIRST[:LAST] (planes FIRST..LAST-1 "
                                         "across axis x, y or z) or SUFFIX:x0,x1,y0,y1,z0,z1 (a box), its bytes to --out "
                                         "(the grid's C order), the time to stdout (tests, benchmarks)")
@@ -117,8 +120,11 @@ int run_bricks(int argc, char** argv) {
         std::cerr << "lamina bricks: --all and --suffixes exclude each other" << std::endl;
         return 2;
     }
-    try {
-        for (const auto& o : outputs) {
+    // each output on its own: one that fails (a missing grid, a read error after a disk hiccup) is reported and the
+    // rest are still copied; the exit code says some failed
+    int failed = 0;
+    for (const auto& o : outputs) {
+        try {
             std::string root = o;
             while (root.size() > 1 && root.back() == '/') root.pop_back();
             std::vector<std::string> sfx;
@@ -134,13 +140,15 @@ int run_bricks(int argc, char** argv) {
                     }
                 }
             } else sfx = brick_default_suffixes();
-            std::cout << write_bricks(root, sfx, force, keep_free_pct / 100.0) << std::endl;
+            std::cout << write_bricks(root, sfx, force, keep_free_pct / 100.0, keep_free_gb * 1e9) << std::endl;
+        } catch (const std::exception& e) {
+            std::cerr << o << ": " << e.what() << std::endl;
+            failed++;
         }
-    } catch (const std::exception& e) {
-        std::cerr << e.what() << std::endl;
-        return 1;
     }
-    return 0;
+    if (failed && outputs.size() > 1)
+        std::cerr << "lamina bricks: " << failed << " of " << outputs.size() << " outputs failed (above)" << std::endl;
+    return failed ? 1 : 0;
 }
 
 }  // namespace lamina

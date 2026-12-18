@@ -497,7 +497,7 @@ static inline double psVertexMassBound(DT &dt, User_options const &userOptions)
 
 // The CPU deposit's fixed-point units: the mass accumulator and the moment grids' units.
 static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &gridsCtx, bool const metalDeposited,
-                                   PSFxState &fx, bool const psVertexMass)
+                                   PSFxState &fx, bool const psVertexMass, PSFixedBounds const *const preBounds = nullptr)
 {
     PSFxWords (&fxg)[PS_FX_CPU_N] = fx.fxg;
     auto fxBoundWalk = [&]() { return psFxBoundWalk( passCtx, fx, psVertexMass ); };
@@ -511,8 +511,9 @@ static inline void psCpuFixedUnits(PSPassCtx const &passCtx, PSGridsCtx const &g
     bool &massFxOn = gridsCtx.massFxOn;
     bool const (&fxSel)[PS_FX_CPU_N] = gridsCtx.fxSel;
     bool const massFxWanted = gridsCtx.massFxWanted, fxMomWanted = gridsCtx.fxMomWanted;
-    PSFixedBounds walkBounds;
-    bool walked = false;
+    // preBounds: the bound walk already ran for this pass (the empty-pass test in ps_interpolation.cc), with fx.kept as here
+    PSFixedBounds walkBounds = preBounds ? *preBounds : PSFixedBounds();
+    bool walked = preBounds != nullptr;
     // the pass's bounds, once per pass whoever asks first (moment grids, face sums): the bound
     // walk, or after a GPU deposit the sums its extraction made over the same tets (fx.gpuBounds; only the face sums ask then)
     bool const boundsFromGpu = psFxBoundsFromGpu( metalDeposited, fx );

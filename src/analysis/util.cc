@@ -13,6 +13,8 @@
 #include "../posix_compat.h"
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <mutex>
 #include <sstream>
 #include <stdexcept>
 #ifdef __APPLE__
@@ -103,7 +105,7 @@ void dump(std::string& out, const json::value& v, int indent, int level) {
         case json::kind::bool_: out += v.get_bool() ? "true" : "false"; break;
         case json::kind::int64: out += std::to_string(v.get_int64()); break;
         case json::kind::uint64: out += std::to_string(v.get_uint64()); break;
-        case json::kind::double_: out += py_float_repr(v.get_double()); break;
+        case json::kind::double_: append_py_float(out, v.get_double()); break;
         case json::kind::string: put_json_string(out, std::string(v.get_string())); break;
         case json::kind::array: {
             const auto& a = v.get_array();
@@ -191,6 +193,66 @@ std::string cache_root() {
     return (fs::temp_directory_path() / "lamina").generic_string();
 }
 
+namespace {
+std::mutex g_value_lock;
+std::map<std::string, std::optional<double>> g_values;      // "path|size|mtime|what" -> value
+bool g_values_loaded = false;
+
+std::string value_memo_path() {
+    if (const char* e = std::getenv("LAMINA_NO_VALUE_MEMORY"); e && *e && std::string(e) != "0") return "";
+    return cache_root() + "/explore/values-v1.tsv";
+}
+
+void load_values_locked(const std::string& memo) {
+    g_values_loaded = true;
+    std::ifstream in(memo);
+    std::string line;
+    while (std::getline(in, line)) {
+        std::vector<std::string> f;
+        size_t a = 0;
+        for (size_t b; (b = line.find('\t', a)) != std::string::npos; a = b + 1) f.push_back(line.substr(a, b - a));
+        f.push_back(line.substr(a));
+        if (f.size() != 5) continue;
+        std::optional<double> v;
+        if (f[4] != "-") {
+            char* end = nullptr;
+            const double d = std::strtod(f[4].c_str(), &end);
+            if (!end || *end) continue;
+            v = d;
+        }
+        g_values[f[0] + "|" + f[1] + "|" + f[2] + "|" + f[3]] = v;
+    }
+}
+}  // namespace
+
+std::optional<double> remembered_value(const std::string& file, const std::string& what,
+                                       const std::function<std::optional<double>()>& read) {
+    const FileStamp st = file_stamp(file);
+    if (!st.ok()) return std::nullopt;
+    const std::string memo = value_memo_path();
+    if (memo.empty() || file.find_first_of("\t\n") != std::string::npos || what.find_first_of("\t\n") != std::string::npos)
+        return read();
+    const std::string size = std::to_string(st.size), mtime = std::to_string(st.mtime_ns);
+    const std::string key = file + "|" + size + "|" + mtime + "|" + what;
+    {
+        std::lock_guard<std::mutex> l(g_value_lock);
+        if (!g_values_loaded) load_values_locked(memo);
+        if (auto it = g_values.find(key); it != g_values.end()) return it->second;
+    }
+    const std::optional<double> v = read();
+    std::lock_guard<std::mutex> l(g_value_lock);
+    g_values[key] = v;
+    std::error_code ec;
+    fs::create_directories(fs::path(memo).parent_path(), ec);
+    if (FILE* out = std::fopen(memo.c_str(), "a")) {
+        char val[40] = "-";
+        if (v) std::snprintf(val, sizeof val, "%.17g", *v);
+        std::fprintf(out, "%s\t%s\t%s\t%s\t%s\n", file.c_str(), size.c_str(), mtime.c_str(), what.c_str(), val);
+        std::fclose(out);
+    }
+    return v;
+}
+
 std::string legacy_cache_dir() {
     const char* h = std::getenv("HOME");
     if (!h || !*h) return "";
@@ -246,43 +308,74 @@ std::string canonical_path(const std::string& path) {
     return path;
 }
 
-std::string py_float_repr(double v) {
-    if (std::isnan(v)) return "NaN";
-    if (std::isinf(v)) return v > 0 ? "Infinity" : "-Infinity";
-    if (v == 0.0) return std::signbit(v) ? "-0.0" : "0.0";
+// (no string built per number: a figure's data holds a million of them)
+void append_py_float(std::string& out, double v) {
+    if (std::isnan(v)) {
+        out += "NaN";
+        return;
+    }
+    if (std::isinf(v)) {
+        out += v > 0 ? "Infinity" : "-Infinity";
+        return;
+    }
+    if (v == 0.0) {
+        out += std::signbit(v) ? "-0.0" : "0.0";
+        return;
+    }
     char buf[64];
-    auto r = std::to_chars(buf, buf + sizeof buf, v, std::chars_format::scientific);   // shortest round trip
-    std::string s(buf, r.ptr);
-    std::string sign;
-    if (s[0] == '-') {
-        sign = "-";
-        s = s.substr(1);
-    }
-    const size_t e = s.find('e');
-    std::string mant = s.substr(0, e);
-    const int exp10 = std::stoi(s.substr(e + 1));
-    std::string digits;
-    for (char c : mant)
-        if (c != '.') digits += c;
-    while (digits.size() > 1 && digits.back() == '0') digits.pop_back();
+    const auto r = std::to_chars(buf, buf + sizeof buf, v, std::chars_format::scientific);   // shortest round trip
+    const char* p = buf;
+    char o[64];
+    int n = 0;
+    if (*p == '-') o[n++] = '-', p++;
+    const char* e = std::find(p, static_cast<const char*>(r.ptr), 'e');
+    char digits[32];
+    int nd = 0;
+    for (const char* c = p; c < e; c++)
+        if (*c != '.') digits[nd++] = *c;
+    while (nd > 1 && digits[nd - 1] == '0') nd--;
+    int exp10 = 0;
+    const char* x = e + 1;
+    const bool neg = x < r.ptr && *x == '-';
+    if (x < r.ptr && (*x == '-' || *x == '+')) x++;
+    for (; x < r.ptr; x++) exp10 = exp10 * 10 + (*x - '0');
+    if (neg) exp10 = -exp10;
     const int decpt = exp10 + 1;                     // value = 0.<digits> x 10^decpt
-    const int nd = int(digits.size());
-    std::string out;
     if (decpt <= -4 || decpt > 16) {                 // Python's repr: exponent form
-        out = digits.substr(0, 1);
-        if (nd > 1) out += "." + digits.substr(1);
-        const int ex = decpt - 1;
-        char b[16];
-        std::snprintf(b, sizeof b, "e%c%02d", ex < 0 ? '-' : '+', std::abs(ex));
-        out += b;
+        o[n++] = digits[0];
+        if (nd > 1) {
+            o[n++] = '.';
+            for (int i = 1; i < nd; i++) o[n++] = digits[i];
+        }
+        int ex = decpt - 1;
+        o[n++] = 'e';
+        o[n++] = ex < 0 ? '-' : '+';
+        ex = std::abs(ex);
+        if (ex >= 100) o[n++] = char('0' + ex / 100);
+        o[n++] = char('0' + ex / 10 % 10);
+        o[n++] = char('0' + ex % 10);
     } else if (decpt <= 0) {
-        out = "0." + std::string(size_t(-decpt), '0') + digits;
+        o[n++] = '0';
+        o[n++] = '.';
+        for (int i = 0; i < -decpt; i++) o[n++] = '0';
+        for (int i = 0; i < nd; i++) o[n++] = digits[i];
     } else if (decpt >= nd) {
-        out = digits + std::string(size_t(decpt - nd), '0') + ".0";
+        for (int i = 0; i < nd; i++) o[n++] = digits[i];
+        for (int i = 0; i < decpt - nd; i++) o[n++] = '0';
+        o[n++] = '.';
+        o[n++] = '0';
     } else {
-        out = digits.substr(0, size_t(decpt)) + "." + digits.substr(size_t(decpt));
+        for (int i = 0; i < decpt; i++) o[n++] = digits[i];
+        o[n++] = '.';
+        for (int i = decpt; i < nd; i++) o[n++] = digits[i];
     }
-    return sign + out;
+    out.append(o, size_t(n));
+}
+
+std::string py_float_repr(double v) {
+    std::string s;
+    append_py_float(s, v);
+    return s;
 }
 
 std::string py_json_dumps(const json::value& v, int indent) {

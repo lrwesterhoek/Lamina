@@ -288,18 +288,24 @@ static inline void psExportStreams(PSPassCtx const &passCtx, PSGridsCtx const &g
     // clears it where '.streams' already reads multi-stream), bit 2 = the mass flag (a never-sampled tet deposited here).
     // The degree-1 argument behind bit 1 needs the periodic box's complete sheet; a non-periodic sheet has an edge whose image
     // can overlap without folding, so there bit 1 keeps the conservative mass flag as well.
-    quantities->hidden_streams.resize(totalGrid);
-    bool const massIsMulti = !userOptions.periodic;
-    psCellRanges( totalGrid, [&](size_t const lo, size_t const hi)
+    // ('--ps-no-diagnostics': not written; the tet-touch count below: User_options::psTetTouchOut)
+    bool const diagnostics = not userOptions.psNoDiagnostics;
+    if ( diagnostics )
     {
-        for (size_t i = lo; i < hi; ++i)
-            quantities->hidden_streams[i] = Real( ((flippedFlag[i] || (massIsMulti && subSampleMassFlag[i])) ? 1 : 0)
-                                            | (subSampleMassFlag[i] ? 2 : 0) );
-    } );
+        quantities->hidden_streams.resize(totalGrid);
+        bool const massIsMulti = !userOptions.periodic;
+        psCellRanges( totalGrid, [&](size_t const lo, size_t const hi)
+        {
+            for (size_t i = lo; i < hi; ++i)
+                quantities->hidden_streams[i] = Real( ((flippedFlag[i] || (massIsMulti && subSampleMassFlag[i])) ? 1 : 0)
+                                                | (subSampleMassFlag[i] ? 2 : 0) );
+        } );
+    }
 
     // --exact: also export the raw integer tet-touch count ('.tetTouch'): tetrahedra with a nonzero intersection with the cell.
-    // A geometric diagnostic, NOT a stream count and not comparable to the sampled deposit's '.streams'.
-    if ( psExact )
+    // A geometric diagnostic, NOT a stream count and not comparable to the sampled deposit's '.streams'. A --grid-window run's,
+    // or a whole-box run's with --ps-tet-touch (User_options::psTetTouchOut).
+    if ( psExact and userOptions.psTetTouchOut() )
     {
         quantities->tet_touch.resize(totalGrid);
         psCellRanges( totalGrid, [&](size_t const lo, size_t const hi)

@@ -202,6 +202,9 @@ struct User_options
     bool   psWindowCropOn;
     size_t psWindowCropLo[NO_DIM];
     size_t psWindowCropDims[NO_DIM];
+    // ... and when the partition had no occupancy map to crop by (the run that builds its cache, or one without
+    // '--tessellation-cache'): the map its tessellation makes once built gives the crop (psOccupancyAfterBuild)
+    bool   psWindowCropLate = false;
     // (both binaries compile the setup that reads them; only PS-DTFE sets them)
     // ps_globals_record.h: a --grid-window run that started WITHOUT reading its particles (their globals come
     // from the record in the tessellation cache); they are read late if a needed partition is not cached
@@ -313,6 +316,12 @@ struct User_options
                           // what keeps the default off (faceGradientBlocker) -- the reason the run log's 'velocity
                           // gradient' line gives
     bool   psNoMassFlux = false;      // --ps-no-mass-flux (PS-DTFE face gradient): no momentum face sums, no '.a_massFluxDiv'
+    bool   psNoDiagnostics = false;   // --ps-no-diagnostics: no '.hidden_streams' / '.tetTouch' grids, no '.caustic' file
+    bool   psTetTouch = false;        // --ps-tet-touch: '.tetTouch' in a whole-box run too (psTetTouchOut)
+    // '.tetTouch', the exact deposit's count of the tetrahedra touching each cell (a geometric diagnostic): a --grid-window
+    // run writes it unless --ps-no-diagnostics, a whole-box run only with --ps-tet-touch (4 B per cell less at a whole-box
+    // run's peak, and 4.3 GB less on disk per 1024^3 output). The exact deposit's own switch is the caller's to check.
+    bool   psTetTouchOut() const { return not psNoDiagnostics and ( psTetTouch or psWindowOn ); }
     bool   psNoStreamAverage = false; // --ps-no-stream-average (PS-DTFE face gradient): no per-tetrahedron gradient deposit,
                           // so no '.a_velDivStreams' and no '.a_vel*Streams' twins; an axis whose faces are not both covered
                           // keeps a zero gradient (in a periodic box every face is covered)

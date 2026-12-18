@@ -9,6 +9,7 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <set>
 #include <string>
 #include <utility>
 #include <vector>
@@ -88,12 +89,22 @@ struct BackgroundWork {
 int64_t cube_budget();                    // LAMINA_GUI_CUBE_GB, else half the RAM (at least 1.5 GB)
 int64_t cube_room();                      // the budget not taken by the grids, components and smoothed cubes kept
 int64_t cube_eager_bytes();               // a z-plane of a file up to this size reads it whole (2 GB, at most the budget)
-void cap_cubes(bool on);                  // a job runs: at most 1 GB kept
-int64_t drop_cubes();                     // empties the cache; the bytes freed
+// the mapped grid files the last drop_cubes closed (bytes): their pages are the file cache's, which the system takes
+// back as it needs (not counted in what a drop frees)
+int64_t last_closed_mapped();
+int64_t cap_cubes(bool on);               // a job runs: at most 1 GB kept (on: the cubes dropped, their bytes)
+int64_t drop_cubes();                     // empties the cache; the app's own bytes freed (not mapped files' pages)
+int64_t trim_cubes();                     // memory pressure: down to the run-time cap (1 GB), oldest first; own bytes freed
 // the cube cache's copy of a grid file (raw bytes as stored), without reading it; null when not kept
 std::shared_ptr<const CubeBytes> kept_cube(const std::string& path);
 // tests: the cube cache's grid of a file read whole now (null: larger than the budget)
 std::shared_ptr<const CubeBytes> read_cube(const std::string& path, int64_t nbytes);
+// a whole grid file for a reader outside the cube cache (flow lines at the grid's own cells), without a private copy:
+// the cube cache's when it holds the file, else the file mapped and read through (its pages are the system's file
+// cache, which gives them back under memory pressure). Null when it cannot be mapped (LAMINA_NO_MMAP, too many
+// mapped): the caller reads it into memory. 'progress' cancels (LoadCancelled); the read never pauses for maps.
+struct LoadProgress;
+std::shared_ptr<const CubeBytes> mapped_grid(const std::string& path, int64_t nbytes, LoadProgress* progress = nullptr);
 
 // ---- a faster maker of the mean-field passes' sums (the app's GPU, src/app/gpu_sums.cc), set once at start. A pass
 // over a float32 velocity grid (n^3 x 3) for the planes 'axis'/'index' with the line kernels 'w' (n values each) asks
@@ -145,12 +156,21 @@ struct FullLoadPlan {
     std::string label;                    // the field's label
     std::shared_ptr<const OutputSet> output;
     std::string field, component;
+    bool for_derived = false;             // the velocity grid, loaded for 'field', which is computed from it
+    bool feeds_derived = false;           // the velocity grid, which the fields computed from it read whole
+    bool slow_disk = false;               // on a disk measured slow (slow_disk): preloaded only when feeds_derived
 };
+// the disk this file is on read under 1.5 GB/s in its last measured whole-file read (LAMINA_SLOW_DISK=1/0: always/never)
+bool slow_disk(const std::string& path);
+// the outputs whose z-planes had to read a whole grid file of 1 GiB or more (no fast-read copy, the grid not kept)
+// since the last call: Explore's tip to make the copies (once per output)
+std::set<std::string> take_whole_reads();
 struct LoadProgress {
     std::atomic<bool> cancel{false};
     std::atomic<bool> background{false};     // a load ahead of the user: it also pauses while a map waits for another
     std::atomic<int64_t> done{0}, total{0};
     std::atomic<int> awaited{0};             // maps waiting for this very load (await_loading): it never pauses for them
+    const std::atomic<bool>* cancel_too = nullptr;   // another job's stop flag (flow lines'), read beside 'cancel'
 };
 struct LoadCancelled : std::runtime_error {
     using std::runtime_error::runtime_error;

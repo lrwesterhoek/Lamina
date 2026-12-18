@@ -58,7 +58,7 @@ PYEOF
 C0=(--grid 48 --periodic --input-format 105 --mpc-unit 1 --verbose 2)
 F1=(--field density velocity gradient dispersion scalar scalarGradient density_a velocity_a --scalar-dataset Potential
     --sampled --subsamples 3)
-F2=(--field density velocity dispersion --exact --ps-caustics)
+F2=(--field density velocity dispersion --exact --ps-caustics --ps-tet-touch)   # (a whole-box run's '.tetTouch' is opt-in)
 # pair <tag> <set> [extra options]: the set in one domain and split 3 x 3 x 3
 pair() {
     local tag="$1" s="$2"; shift 2

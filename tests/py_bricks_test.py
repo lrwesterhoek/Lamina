@@ -6,7 +6,7 @@
   * every plane across x, y and z, slabs and boxes across brick edges read back as the grid's own bytes (float32 and
     float64 grids, 1 to 5 components, n a multiple of 32 or not);
   * the record: up to date on a second run, not vouched for once the grid changes (rewritten by the next run), the
-    default grids (the density and the velocity), --all, --suffixes, --force, --keep-free.
+    default grids (the density and the velocity), --all, --suffixes, --force, --keep-free, --keep-free-gb.
 Usage:  python3 tests/py_bricks_test.py      (exit 0 = pass; needs ./lamina)"""
 
 import json
@@ -158,7 +158,10 @@ def t_keep_free():
     pr = lam(root, "--keep-free", "100")
     assert "no fast-read copies" in pr.stdout and "makes them anyway" in pr.stdout, pr.stdout
     assert not (root.parent / "bricks" / "ps_output.a_den").exists()
-    assert "1 fast-read copies" in lam(root, "--keep-free", "0").stdout
+    pr = lam(root, "--keep-free-gb", "1e9")              # (the drivers' rule: a fixed floor, more than any disk holds)
+    assert "no fast-read copies" in pr.stdout and " GB of " in pr.stdout, pr.stdout
+    assert not (root.parent / "bricks" / "ps_output.a_den").exists()
+    assert "1 fast-read copies" in lam(root, "--keep-free", "0", "--keep-free-gb", "0.001").stdout
     # no density: nothing to do; --all with --suffixes refused
     empty = TMP / "empty" / "ps_output"
     empty.parent.mkdir(exist_ok=True)
@@ -166,9 +169,21 @@ def t_keep_free():
     assert lam(root, "--all", "--suffixes", "a_den", ok=False).returncode == 2
 
 
+def t_batch():
+    """One output that fails (here its bricks folder is a file) is reported; the outputs after it are still copied."""
+    need()
+    bad, _ = make_output("batch_bad", 32, np.float32, {"a_den": 1})
+    good, _ = make_output("batch_good", 32, np.float32, {"a_den": 1})
+    (bad.parent / "bricks").write_text("not a folder")
+    pr = lam(bad, good, ok=False)
+    assert pr.returncode == 1 and str(bad) in pr.stderr and "1 of 2 outputs failed" in pr.stderr, pr.stderr
+    assert (good.parent / "bricks" / "ps_output.a_den").is_file() and "1 fast-read copies" in pr.stdout, pr.stdout
+
+
 check("the copy is the format's bytes (float32 n=40 padded, float64 n=64; 1, 3 and 5 components)", t_format)
 check("planes across x, y, z, slabs and boxes across brick edges read back as the grid's bytes", t_planes)
 check("the record: up to date, a changed grid rewritten, --suffixes, --force, a damaged copy, other sections kept",
       t_record)
-check("--keep-free writes nothing (a note); no density: nothing to do", t_keep_free)
+check("--keep-free and --keep-free-gb write nothing (a note); no density: nothing to do", t_keep_free)
+check("a batch: one output failing leaves the others copied (exit 1, the failure named)", t_batch)
 summary()

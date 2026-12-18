@@ -25,7 +25,7 @@ WA=(--grid-window 12.5 37.5 62.5 81.25 46.875 48.4375)
 WB=(--grid-window 87.5 112.5 62.5 81.25 46.875 48.4375)
 run() { local out="$1"; shift; local t0=$SECONDS; "$@" > "$out.log" 2>&1 || { echo "FAIL: $* (see $out.log)"; exit 1; }; echo "   $(basename "$out"): $((SECONDS - t0)) s"; }
 for mode in sampled exact; do
-    EXTRA=(--subsamples 2); [ $mode = exact ] && EXTRA=(--exact)
+    EXTRA=(--subsamples 2); [ $mode = exact ] && EXTRA=(--exact --ps-tet-touch)   # (a whole-box run's .tetTouch is opt-in)
     echo ">> $mode deposit: full run, window, seam window, --partition 2 2 2 (full and window), vertex mass + volume weighted"
     run "$TMP/${mode}_full"     "$PS_BIN" "$SNAP" "$TMP/${mode}_full"     --grid $G "${BASE[@]}" "${EXTRA[@]}"
     run "$TMP/${mode}_win"      "$PS_BIN" "$SNAP" "$TMP/${mode}_win"      --grid $G "${BASE[@]}" "${EXTRA[@]}" "${WA[@]}"
@@ -77,7 +77,7 @@ grep -q -- "--resume: 2 of " "$TMP/winres.log" && [ ! -e "$TMP/winres.runlog.che
     && echo "  PASS '--resume' read the 2 partitions back: every output the uninterrupted window run's bytes, the checkpoint removed" \
     || { echo "  FAIL the resumed window run differs from the uninterrupted one (see $TMP/winres.log)"; exit 1; }
 echo ">> the launcher's zoom shape: grid 256x256x16, exact deposit, window = cells [64,192)x[64,192)x[8,9) (one coarse slice)"
-run "$TMP/zoom_full" "$PS_BIN" "$SNAP" "$TMP/zoom_full" --grid 256 256 16 "${BASE[@]}" --exact
+run "$TMP/zoom_full" "$PS_BIN" "$SNAP" "$TMP/zoom_full" --grid 256 256 16 "${BASE[@]}" --exact --ps-tet-touch   # (as above: the window writes .tetTouch)
 run "$TMP/zoom_win"  "$PS_BIN" "$SNAP" "$TMP/zoom_win"  --grid 256 256 16 "${BASE[@]}" --exact --grid-window 25 75 25 75 50 56.25
 if [ $GPU = 1 ]; then
     run "$TMP/zoom_wingpu" "$PS_BIN" "$SNAP" "$TMP/zoom_wingpu" --grid 256 256 16 "${BASE[@]}" --exact --grid-window 25 75 25 75 50 56.25 --gpu
@@ -89,8 +89,9 @@ if [ $GPU = 1 ]; then
         tag="${v%%:*}"; read -r -a O <<< "${v#*:}"
         for dev in cpu gpu; do
             D=(); [ $dev = gpu ] && D=(--gpu)
-            run "$TMP/units_${tag}_$dev" "$PS_BIN" "$SNAP" "$TMP/units_${tag}_$dev" --grid $G "${BASE[@]}" "${O[@]}" \
-                --partition 2 2 2 --verbose 3 "${WA[@]}" ${D[@]+"${D[@]}"}
+            # (the CPU skips a pass no tetrahedron reaches before its units; the GPU makes them: every pass on both here)
+            run "$TMP/units_${tag}_$dev" env LAMINA_TEST_NO_EMPTY_SKIP=1 "$PS_BIN" "$SNAP" "$TMP/units_${tag}_$dev" --grid $G \
+                "${BASE[@]}" "${O[@]}" --partition 2 2 2 --verbose 3 "${WA[@]}" ${D[@]+"${D[@]}"}
             sed -n 's/^PS-DTFE fixed-point units ([CG]PU): //p' "$TMP/units_${tag}_$dev.log" > "$TMP/units_${tag}_$dev.txt"
         done
         grep -q "using the CPU deposit\|deposit unavailable" "$TMP/units_${tag}_gpu.log" && { echo "FAIL: the GPU units run fell back to the CPU"; exit 1; }
@@ -125,7 +126,7 @@ PART=(--partition 2 2 2)
 # (the log line names the option by its canonical name, '--grid-window:', whichever spelling the run used)
 skipped() { sed -n 's/.*--grid-window: \([0-9]*\) of \([0-9]*\) partitions never reach.*/\1/p' "$1" | head -1; }
 for mode in sampled exact; do
-    EXTRA=(--subsamples 2); [ $mode = exact ] && EXTRA=(--exact)
+    EXTRA=(--subsamples 2); [ $mode = exact ] && EXTRA=(--exact --ps-tet-touch)   # (a whole-box run's .tetTouch is opt-in)
     for w in A B; do
         WIN=("${WA[@]}"); [ $w = B ] && WIN=("${WB[@]}")
         run "$TMP/${mode}_${w}_nocache" "$PS_BIN" "$SNAP" "$TMP/${mode}_${w}_nocache" --grid $G "${BASE[@]}" "${EXTRA[@]}" "${PART[@]}" "${WIN[@]}"
@@ -296,6 +297,39 @@ for dev in "${CROPDEV[@]}"; do
             cmp -s "$TMP/${t}_off.$f" "$TMP/${t}_on.$f" || { echo "  FAIL $tag ($dev): .$f differs between the cropped and the whole-window run"; exit 1; }
         done
         echo "  PASS $tag ($dev): $c of the window's cells, $nchk self-checks clean, $nf grids identical bytes to the whole window"
+    done
+done
+# ... and without a map to plan by (the run that builds the cache, or one without --tessellation-cache): the map each
+# partition's tessellation makes once built crops it (psOccupancyAfterBuild; LAMINA_TEST_LATE_CROP_ALL=1: also a window this
+# small without a cache), the same bytes as the whole window
+echo ">> no occupancy map yet: the map a partition's tessellation makes crops its grid, the same bytes"
+lateCropped() { sed $'s/\x1b\[[0-9;]*m//g' "$1" | sed -n 's/.*partitions cropped.*(\([0-9]*\) by the map their tessellation made in this run.*/\1/p' | head -1; }
+lateNone() { sed $'s/\x1b\[[0-9;]*m//g' "$1" | sed -n 's/.*made in this run, \([0-9]*\) of them reaching no window cell.*/\1/p' | head -1; }
+for dev in "${CROPDEV[@]}"; do
+    D=(); [ $dev = gpu ] && D=(--gpu)
+    # the stack window reaches every partition; the seam window leaves some partitions with no window cell (cropped to one)
+    for v in "stack:--exact:0 100 0 100 46.875 51.5625" "seam:--exact --ps-vertex-mass:87.5 112.5 62.5 81.25 46.875 48.4375"; do
+        IFS=: read -r tag opts box <<< "$v"; read -r -a O <<< "$opts"; read -r -a WC <<< "$box"
+        ref="$TMP/crop_exact_${tag}_${dev}_off"
+        CACHEL="$CACHE_ROOT/p444_late_${tag}_$dev"; rm -rf "$CACHEL"; mkdir -p "$CACHEL"
+        for how in build nocache; do
+            t="late_${tag}_${how}_$dev"; C=(--tessellation-cache "$CACHEL"); [ $how = nocache ] && C=()
+            run "$TMP/$t" env LAMINA_TEST_CHECK_WINDOW_CROP=1 LAMINA_TEST_LATE_CROP_ALL=1 "$PS_BIN" "$SNAP" "$TMP/$t" --grid $G \
+                "${BASE[@]}" "${O[@]}" "${P4[@]}" ${C[@]+"${C[@]}"} --grid-window "${WC[@]}" ${D[@]+"${D[@]}"}
+            nl=$(lateCropped "$TMP/$t.log"); nn=$(lateNone "$TMP/$t.log"); nn=${nn:-0}
+            nchk=$(grep -ac "LAMINA_TEST_CHECK_WINDOW_CROP: crop" "$TMP/$t.log"); nbad=$(grep -a "LAMINA_TEST_CHECK_WINDOW_CROP: crop" "$TMP/$t.log" | grep -vc " 0 of them outside")
+            [ -n "$nl" ] && [ "$nl" -gt 0 ] && [ "$nchk" -gt 0 ] && [ "$nbad" = 0 ] \
+                || { echo "  FAIL $tag $how ($dev): '$nl' partitions cropped by their own map, $nchk self-checks, $nbad with tets outside (see $TMP/$t.log)"; exit 1; }
+            [ $tag = seam ] && [ "$nn" = 0 ] && { echo "  FAIL $tag $how ($dev): no partition was cropped to one cell for reaching no window cell (see $TMP/$t.log)"; exit 1; }
+            nf=0
+            for f in den vel velDisp velDispTensor velGrad streams hidden_streams caustic causticClass tetTouch; do
+                [ -e "$ref.$f" ] || continue
+                nf=$((nf + 1))
+                cmp -s "$ref.$f" "$TMP/$t.$f" || { echo "  FAIL $tag $how ($dev): .$f differs from the whole-window run"; exit 1; }
+            done
+            echo "  PASS $tag $how ($dev): $nl partitions cropped by the map their tessellation made ($nn of them reaching no window cell), $nchk self-checks clean, $nf grids identical"
+        done
+        [ "$(ls "$CACHEL" | grep -c '\.occ$')" -gt 0 ] || { echo "  FAIL the cache-building run left no occupancy maps in $CACHEL"; exit 1; }
     done
 done
 echo ">> the auto-tuner sizes a window run by its window: a 65536x65536x64 virtual grid, one 128^2 window"

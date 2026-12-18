@@ -238,13 +238,17 @@ int run_spectrum(int argc, char** argv) {
         const theory::Cosmo c = theory::snapshot_cosmology(snapdir, &cosmo_source);
         const bool window = !raw && !no_window;          // a cell average carries the cell's window; a point value none
         // delta = density(units='mean') - 1 in the grid's precision, then float32 (power_spectrum's astype)
+        // (a float32 grid read as float32 and shifted in place: no double copy beside it)
         std::vector<float> g;
-        {
+        if (bytes == 4) {
+            g = fs.density_mean_as<float>();
+#pragma omp parallel for schedule(static)
+            for (int64_t i = 0; i < int64_t(g.size()); i++) g[size_t(i)] = g[size_t(i)] - 1.0f;
+        } else {
             const std::vector<double> rho = fs.density_mean();
             g.resize(rho.size());
 #pragma omp parallel for schedule(static)
-            for (int64_t i = 0; i < int64_t(rho.size()); i++)
-                g[size_t(i)] = bytes == 4 ? float(rho[size_t(i)]) - 1.0f : float(rho[size_t(i)] - 1.0);
+            for (int64_t i = 0; i < int64_t(rho.size()); i++) g[size_t(i)] = float(rho[size_t(i)] - 1.0);
         }
         const std::function<void(const std::vector<double>&, std::vector<double>&, std::vector<double>&)> th =
             [&](const std::vector<double>& k, std::vector<double>& lin, std::vector<double>& nl) {

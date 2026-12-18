@@ -9,13 +9,14 @@
 
 namespace lamina {
 
-// The local maxima of 'g' smoothed over sigma_cells (in place) within a box of 'footprint' cells, kept where the
-// smoothed value is above 'floor'.
+// The local maxima of 'g' smoothed over sigma_cells (in place, as the catalogue smooths: smooth_catalogue_field) within
+// a box of 'footprint' cells, kept where the smoothed value is above 'floor'.
 Extrema smoothed_maxima(Grid<float>& g, const Frame& fr, double sigma_cells, int footprint, const std::string& field,
-                        float floor);
+                        float floor, const std::string& smoothing = "real");
 
 // The exact Euclidean distance (cells, between cell centres) from every cell to the nearest cell where 'source' is
-// set, periodic or not; cells with no source anywhere get +inf.
+// set, periodic or not; cells with no source anywhere get +inf. Up to 32768 cells a side (squared distances are
+// whole numbers in 32 bits).
 Grid<float> distance_to(const Grid<uint8_t>& source, bool periodic);
 
 // The single-stream regions of a stream-count grid: single-stream cells are |streams - 1| <= 1e-3 with bit 1 of

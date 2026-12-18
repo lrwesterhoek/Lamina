@@ -208,13 +208,14 @@ STACK_DEFAULT_FIELDS = ["density", "streams", "caustic"]     # 'lamina stack''s 
 STACK_AXIS = "z"                     # the stack tool's default axis: x-y slices, as the pipeline's image plane
 # 'lamina stack''s own numbers (src/analysis/tool_stack.cc) that the launcher's disk check repeats
 # (tests/py_gui_runspec_test.py holds them equal): the free disk it keeps beyond a new stack, the window's memory per
-# cell for each stored field and the share of the memory a run's window takes (its slices per run, at most
-# STACK_MAX_SLICES_PER_RUN), and the grids each run writes into the stack folder before they are copied in (4-byte
-# words per cell: 6, + 3 velocity, 7 dispersion, 9 gradient)
+# cell for each stored field (with 25% to spare, and the stack tool's own 4 bytes, 12 with the velocity) and the share
+# of the memory a run's window takes (its slices per run, at most STACK_MAX_SLICES_PER_RUN), and the grids each run
+# writes into the stack folder before they are copied in (4-byte words per cell: 2, + 1 caustic, 3 velocity,
+# 7 dispersion, 9 gradient; two runs' at once)
 STACK_MARGIN_GB = 2.0
-STACK_CELL_BYTES = {"density": 86, "streams": 0, "caustic": 27, "velocity": 108, "dispTrace": 282, "velDiv": 710}
-STACK_MEMORY_SHARE = 0.30
-STACK_MAX_SLICES_PER_RUN = 64
+STACK_CELL_BYTES = {"density": 24, "streams": 0, "caustic": 6, "velocity": 46, "dispTrace": 115, "velDiv": 262}
+STACK_MEMORY_SHARE = 0.45
+STACK_MAX_SLICES_PER_RUN = 128
 STACK_COLUMNS_MARGIN_GB = 5.0        # 'lamina columns' keeps this much free
 # the Advanced overrides a slice stack does not take (_refusal: the checks list says so); its partitions, concurrent
 # partitions, memory budget and device it does (stack_command)
@@ -934,8 +935,9 @@ class RunSpec:
 
     def stack_slices_per_run(self) -> int:
         """The slices each PS-DTFE run of the stack takes ('lamina stack' exact_slices_per_run, from the memory)."""
-        per_slice = self.grid ** 2 * (STACK_CELL_BYTES["density"]
-                                      + sum(STACK_CELL_BYTES[n] for n in self.stack_fields if n != "density")) * 1.25
+        per_slice = self.grid ** 2 * ((STACK_CELL_BYTES["density"]
+                                       + sum(STACK_CELL_BYTES[n] for n in self.stack_fields if n != "density")) * 1.25
+                                      + (12 if "velocity" in self.stack_fields else 4))
         ram = machine_ram_gb() * 1e9 or 16e9
         return max(1, min(STACK_MAX_SLICES_PER_RUN, self.grid, int(STACK_MEMORY_SHARE * ram // per_slice)))
 
@@ -944,9 +946,9 @@ class RunSpec:
         are written straight into the stack."""
         if self.stack_method != "exact":
             return 0
-        words = (6 + 3 * ("velocity" in self.stack_fields) + 7 * ("dispTrace" in self.stack_fields)
-                 + 9 * ("velDiv" in self.stack_fields))
-        return self.stack_slices_per_run() * self.grid ** 2 * 4 * words
+        words = (2 + ("caustic" in self.stack_fields) + 3 * ("velocity" in self.stack_fields)
+                 + 7 * ("dispTrace" in self.stack_fields) + 9 * ("velDiv" in self.stack_fields))
+        return 2 * self.stack_slices_per_run() * self.grid ** 2 * 4 * words
 
     def stack_plan(self) -> list[dict]:
         """Each snapshot's stack as the job finds it: {'snap', 'dir', 'state' (stack_state), 'status': new | continue |

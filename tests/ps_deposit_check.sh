@@ -43,7 +43,7 @@ run() {  # $1 = output root, $2 = input snapshot, rest = extra flags
     local log="${out}.log"
     set +e
     "${BIN}" "${snap}" "${out}" --grid "${GRID}" --field density velocity density_a \
-        --input-format 105 --mpc-unit 1 --verbose 1 "$@" > "$log" 2>&1
+        --input-format 105 --mpc-unit 1 --verbose 1 --ps-tet-touch "$@" > "$log" 2>&1   # ('.tetTouch' is opt-in)
     local rc=$?
     set -e
     die_on_failed_run "$rc" "$log"

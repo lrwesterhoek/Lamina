@@ -258,7 +258,7 @@ std::optional<ServerCost> server_cost(const std::string& snapshot, bool phase_sp
     const double budget = 0.6 * ram;
     const double per_vertex = (phase_space ? 658.0 : 640.0) + 160.0;
     constexpr double kStandardPadding = 15.0;            // dtfelib.estimator.STANDARD_PADDING
-    const double copies = phase_space ? 1.73
+    const double copies = phase_space ? kWholeCopies
                                       : std::pow(1.0 + 2.0 * kStandardPadding / std::cbrt(double(std::max<int64_t>(n, 1))), 3.0);
     const double single = double(n) * copies * per_vertex + double(n) * 64.0;
     ServerCost c;
@@ -266,7 +266,16 @@ std::optional<ServerCost> server_cost(const std::string& snapshot, bool phase_sp
     c.split = single > budget;
     c.single_gb = single / 1e9;
     c.budget_gb = budget / 1e9;
-    c.cache_gb = (c.split ? double(n) * 4.1 * 150.0 : double(n) * 1.73 * 150.0) / 1e9;
+    const double on_disk = double(n) * (c.split ? kSplitCopies : kWholeCopies);
+    c.cache_gb = on_disk * kTessBytesPerVertex / 1e9;
+    c.flat_gb = on_disk * kFlatBytesPerVertex / 1e9;
+    return c;
+}
+
+double split_copies(int64_t particles, const std::array<int, 3>& part, double lag_pad) {
+    const double side = std::cbrt(double(std::max<int64_t>(particles, 1)));
+    double c = 1;
+    for (int p : part) c *= 1.0 + 2.0 * lag_pad * double(std::max(p, 1)) / side;
     return c;
 }
 

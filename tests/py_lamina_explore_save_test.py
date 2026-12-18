@@ -9,6 +9,7 @@ import csv
 import io
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -79,7 +80,7 @@ def void_run():
     return d / "ps_output"
 
 
-def steps(*st, dirs=()):
+def steps(*st, dirs=(), env=None):
     if not APP.exists():
         raise Skip("./lamina-app is not built (make lamina-app)")
     if not LAMINA.exists():
@@ -91,7 +92,7 @@ def steps(*st, dirs=()):
         args += ["--dir", str(d)]
     p = subprocess.run(args + ["--explore-steps", str(f)], capture_output=True, text=True, timeout=900,
                        env={**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen",
-                            "LAMINA_ANALYSIS_CACHE": str(TMP / "cache")})
+                            "LAMINA_ANALYSIS_CACHE": str(TMP / "cache"), **(env or {})})
     assert p.returncode == 0, p.stderr[-2000:]
     return json.loads(p.stdout)
 
@@ -225,8 +226,8 @@ def t_bundle():
     return f"{lines} contour lines, {len(ar['x'])} arrows"
 
 
-def t_figures():
-    out = TMP / "figs"
+def t_figures(env=None, sub="figs"):
+    out = TMP / sub
     out.mkdir(exist_ok=True)
     d = steps({"tab": 5},
               {"save": {"path": str(out / "a.png")}},
@@ -238,7 +239,7 @@ def t_figures():
               {"save": {"path": str(out / "bare.png"), "options": {"margins": "none", "match_data": True}}},
               {"save": {"path": str(out / "screen.png"), "how": "screen"}},
               {"save": {"path": str(out / "big.png"), "options": {"width": 90000, "width_unit": "px"}}},
-              {"dump": True})
+              {"dump": True}, env=env)
     from PIL import Image
     for k in range(8):
         assert d[k]["saved"], d[k]["message"]
@@ -256,6 +257,149 @@ def t_figures():
     assert not (out / "big.png").exists(), "a picture too large was replaced by the screen's"
     return Image.open(out / "a.png").size
 
+
+def full_vector(pdf, svg, w, h):
+    """A full-resolution PDF and SVG drawn by the app: a page of the picture at 100 dpi (exactly its size, as
+    matplotlib's page is, though Qt writes whole points), the picture in it, the PDF still readable."""
+    import re
+    b = pdf.read_bytes()
+    assert b[:4] == b"%PDF" and b"/Image" in b, "no picture in the PDF"
+    box = [float(v) for v in re.search(rb"/MediaBox\s*\[\s*([\d. ]+)\]", b).group(1).split()]
+    assert abs(box[2] - w * 0.72) < 1e-3 and abs(box[3] - h * 0.72) < 1e-3, (box, w, h)
+    xref = int(re.search(rb"startxref\s+(\d+)", b).group(1))
+    assert b[xref:xref + 4] == b"xref", "the PDF's cross-reference table moved"
+    t = svg.read_text()
+    m = re.search(r'<svg width="([\d.]+)pt" height="([\d.]+)pt"', t)
+    assert m and abs(float(m.group(1)) - w * 0.72) < 1e-3 and abs(float(m.group(2)) - h * 0.72) < 1e-3, t[:200]
+    assert "<image" in t, "no picture in the SVG"
+
+
+def map_pixels(pdf):
+    """The widest picture in a PDF figure, in pixels (the map, resampled at the save's dpi as matplotlib does, not
+    at the PDF's own 72 dpi); a TrimBox, if any, is the page."""
+    import re
+    b = pdf.read_bytes()
+    page = [float(v) for v in re.search(rb"/MediaBox\s*\[\s*([\d. ]+)\]", b).group(1).split()]
+    trim = re.search(rb"/TrimBox\s*\[\s*([\d. ]+)\]", b)
+    assert not trim or [float(v) for v in trim.group(1).split()] == page, (trim.group(0), page)
+    widths = [int(w) for w in re.findall(rb"/Subtype\s*/Image[^>]*?/Width\s+(\d+)", b)]
+    widths += [int(w) for w in re.findall(rb"/Width\s+(\d+)[^>]*?/Subtype\s*/Image", b)]
+    assert widths, "no picture in the PDF"
+    return max(widths)
+
+
+def t_native():
+    """The app's own drawer (src/app/figure_draw.cc, the default) with no Python at all: PNG and PDF, a
+    width in pixels, full resolution and no margins = the screen's pixels (and as a PDF and an SVG), a picture too large refused, the figure as
+    large as the script's; what it cannot draw goes to the script with the figure's data written for it."""
+    out = TMP / "native"
+    out.mkdir(exist_ok=True)
+    alone = {"LAMINA_NATIVE_FIGURES": "1", "PYTHON": "/nonexistent/python3"}
+    d = steps({"tab": 5},
+              {"save": {"path": str(out / "a.png")}},
+              {"save": {"path": str(out / "a.pdf")}},
+              {"save": {"path": str(out / "w.png"), "options": {"width": 900, "width_unit": "px"}}},
+              {"save": {"path": str(out / "full.png"), "options": {"kind": "full"}}},
+              {"save": {"path": str(out / "bare.png"), "options": {"margins": "none", "match_data": True}}},
+              {"save": {"path": str(out / "big.png"), "options": {"width": 90000, "width_unit": "px"}}},
+              {"dump": True},
+              {"save": {"path": str(out / "full.pdf"), "options": {"kind": "full"}}},
+              {"save": {"path": str(out / "full.svg"), "options": {"kind": "full"}}}, env=alone)
+    from PIL import Image
+    for k in list(range(5)) + [7, 8]:
+        assert d[k]["saved"] and "as the screen shows it" not in d[k]["message"], d[k]["message"]
+    full_vector(out / "full.pdf", out / "full.svg", N, N)
+    assert (out / "a.pdf").read_bytes()[:4] == b"%PDF"
+    assert Image.open(out / "w.png").size[0] == 900, Image.open(out / "w.png").size
+    rgb = np.asarray(d[6]["map"]["rgb"], np.uint8).reshape(N, N, 3)
+    for name in ("full.png", "bare.png"):
+        np.testing.assert_array_equal(np.asarray(Image.open(out / name).convert("RGB")), rgb)
+    big = d[5]
+    assert not big["saved"] and "the figure would be" in big["message"], big["message"]
+    assert not (out / "big.png").exists()
+    # the script's figure of the same map: the same size within a few pixels (matplotlib 3.11's layout, its own
+    # fonts: no site matplotlibrc)
+    rc = TMP / "mplrc"
+    rc.mkdir(exist_ok=True)
+    (rc / "matplotlibrc").write_text("")
+    s = steps({"tab": 5}, {"save": {"path": str(out / "py.png")}}, {"save": {"path": str(out / "py.pdf")}},
+              env={"LAMINA_NATIVE_FIGURES": "1", "LAMINA_TEST_NATIVE_UNSUPPORTED": "1", "MATPLOTLIBRC": str(rc)})
+    assert s[0]["saved"] and s[1]["saved"], (s[0]["message"], s[1]["message"])
+    # the map in a PDF at the save's dpi, as the script's
+    mn, mp = map_pixels(out / "a.pdf"), map_pixels(out / "py.pdf")
+    assert abs(mn - mp) <= max(2, 0.1 * mp), (mn, mp)
+    wn, hn = Image.open(out / "a.png").size
+    wp, hp = Image.open(out / "py.png").size
+    assert abs(wn - wp) <= 8 and abs(hn - hp) <= 8, ((wn, hn), (wp, hp))
+    # matplotlib's DejaVu fonts found in Python's user site (pip install --user, or a venv that sees it), the only copy
+    # there is: the same figure (no system fonts on Linux through an empty fontconfig; a Mac has no DejaVu of its own)
+    import matplotlib
+    home = TMP / "home"
+    ttf = home / "Library/Python/3.99/lib/python/site-packages/matplotlib/mpl-data/fonts/ttf"
+    ttf.mkdir(parents=True, exist_ok=True)
+    for f in ("DejaVuSans.ttf", "DejaVuSerif.ttf"):
+        shutil.copy(Path(matplotlib.get_data_path()) / "fonts/ttf" / f, ttf / f)
+    (TMP / "fonts.conf").write_text(f'<?xml version="1.0"?><fontconfig><cachedir>{TMP / "fc"}</cachedir></fontconfig>')
+    u = steps({"tab": 5}, {"save": {"path": str(out / "u.png")}},
+              env=dict(alone, HOME=str(home), FONTCONFIG_FILE=str(TMP / "fonts.conf")))
+    assert u[0]["saved"], u[0]["message"]
+    assert Image.open(out / "u.png").size == (wn, hn), (Image.open(out / "u.png").size, (wn, hn))
+    return f"native {wn}x{hn}, script {wp}x{hp}"
+
+
+
+def t_native_grid():
+    """The figure grid drawn by the app with no Python: separate panels (tight layout), a width in pixels, PDF, full
+    resolution and no margins (the screen's pixels), merged panels and a nested zoom; as large as the script's."""
+    out = TMP / "native_grid"
+    out.mkdir(exist_ok=True)
+    alone = {"PYTHON": "/nonexistent/python3"}
+    rc = TMP / "mplrc"
+    rc.mkdir(exist_ok=True)
+    (rc / "matplotlibrc").write_text("")
+    script = {"LAMINA_NATIVE_FIGURES": "0", "MATPLOTLIBRC": str(rc)}
+    two = ({"tab": 5}, {"set": {"contours": True}}, {"press": "grid_fill_z"}, {"set": {"grid_toggle": True}})
+    saves = [{"save": {"path": str(out / "g.png")}},
+             {"save": {"path": str(out / "w.png"), "options": {"width": 800, "width_unit": "px"}}}]
+    d = steps(*two, *saves, {"save": {"path": str(out / "g.pdf")}},
+              {"save": {"path": str(out / "full.png"), "options": {"kind": "full"}}},
+              {"save": {"path": str(out / "bare.png"), "options": {"margins": "none", "match_data": True}}},
+              {"save": {"path": str(out / "full.pdf"), "options": {"kind": "full"}}},
+              {"save": {"path": str(out / "full.svg"), "options": {"kind": "full"}}},
+              env=alone)
+    from PIL import Image
+    d = [x for x in d if "saved" in x]
+    assert len(d) == 7 and all(x["saved"] for x in d), [x["message"] for x in d]
+    full_vector(out / "full.pdf", out / "full.svg", 2 * N + 6, N)
+    assert (out / "g.pdf").read_bytes()[:4] == b"%PDF"
+    assert Image.open(out / "full.png").size == (2 * N + 6, N) and Image.open(out / "bare.png").size == (2 * N, N)
+    assert Image.open(out / "w.png").size[0] == 800, Image.open(out / "w.png").size
+    py = out / "py"
+    py.mkdir(exist_ok=True)
+    s = steps(*two, *[{"save": {**x["save"], "path": str(py / Path(x["save"]["path"]).name)}} for x in saves],
+              {"save": {"path": str(py / "g.pdf")}}, env=script)
+    s = [x for x in s if "saved" in x]
+    assert len(s) == 3 and all(x["saved"] for x in s), [x["message"] for x in s]
+    # the panels' maps at the save's dpi (not the PDF's 72: a third as many pixels); within 10%, as matplotlib 3.10
+    # gives a small grid's panels more room than 3.11, whose layout the app follows (152 against 161 pixels here)
+    mn, mp = map_pixels(out / "g.pdf"), map_pixels(py / "g.pdf")
+    assert abs(mn - mp) <= max(2, 0.1 * mp), (mn, mp)
+    sizes = []
+    for name in ("g.png", "w.png"):
+        a, b = Image.open(out / name).size, Image.open(py / name).size
+        assert abs(a[0] - b[0]) <= 8 and abs(a[1] - b[1]) <= 8, (name, a, b)
+        sizes.append(f"{name} {a[0]}x{a[1]} (script {b[0]}x{b[1]})")
+    # merged panels and a nested zoom (the squares and the lines between the panels)
+    for kind, st in (("merged", ({"tab": 5}, {"set": {"grid_layout": "1x2"}}, {"press": "grid_fill_t"},
+                                 {"set": {"grid_merge": True}}, {"set": {"grid_toggle": True}})),
+                     ("nested", ({"tab": 5}, {"set": {"grid_layout": "2x2"}}, {"set": {"grid_zoom": True}}))):
+        n = [x for x in steps(*st, {"save": {"path": str(out / f"{kind}.png")}}, env=alone) if "saved" in x][0]
+        p = [x for x in steps(*st, {"save": {"path": str(py / f"{kind}.png")}}, env=script) if "saved" in x][0]
+        assert n["saved"] and p["saved"], (n["message"], p["message"])
+        a, b = Image.open(out / f"{kind}.png").size, Image.open(py / f"{kind}.png").size
+        assert abs(a[0] - b[0]) <= 8 and abs(a[1] - b[1]) <= 8, (kind, a, b)
+        sizes.append(f"{kind} {a[0]}x{a[1]} (script {b[0]}x{b[1]})")
+    return ", ".join(sizes)
 
 def t_grid():
     out = TMP / "grid"
@@ -390,7 +534,13 @@ check("the file name offered and the values as .npy and .csv (explore_save.save_
 check("the figure's data: the plane, range, contour lines and labels, arrows; the screen's pixels", t_bundle)
 check("figures: PNG, PDF, SVG, TIFF, a width in pixels, full resolution = the screen's pixels, PNG as on screen, a "
       "picture too large refused", t_figures)
+check("the same figures by the Python script (LAMINA_NATIVE_FIGURES=0, and what the app cannot draw itself)",
+      lambda: t_figures({"LAMINA_NATIVE_FIGURES": "0"}, "figs_py"))
+check("the app's own drawer: PNG, PDF, a width in pixels, full resolution (PNG, PDF, SVG), too large refused, no "
+      "Python needed; the script draws what it cannot", t_native)
 check("the figure grid saved: figure, full resolution, no margins; its data", t_grid)
+check("the figure grid drawn by the app itself: separate panels, a width, PDF, full resolution (PNG, PDF, SVG), no "
+      "margins, merged, a nested zoom; as large as the script's", t_native_grid)
 check("the voids' CSV beside a saved map and on its own", t_voids_csv)
 check("flow lines the same share of the map in a full-resolution file as in the figure", t_flow_scale)
 raise SystemExit(summary())
