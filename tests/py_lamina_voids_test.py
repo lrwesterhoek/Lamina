@@ -329,7 +329,7 @@ def t_fourier_smoothing():
     got = cat["delta_values"].astype(np.float64)
     exact = (got == want.astype(np.float32)).mean()
     ulp = np.spacing(np.abs(want).astype(np.float32)).astype(np.float64)
-    assert np.all(np.abs(got - want) <= ulp), f"a minimum's smoothed contrast is more than 1 ulp from the double smoothing"
+    assert np.all(np.abs(got - want) <= ulp), "a minimum's smoothed contrast is more than 1 ulp from the double smoothing"
     assert exact >= 0.95, f"only {exact:.1%} of the minima are the double smoothing rounded to float32"
     # the default catalogue is the float32 passes' (scipy's float32 gaussian_filter), kept under its own name
     dflt, _, da = read_h5(TMP / "new.h5")

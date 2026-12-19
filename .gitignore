@@ -51,6 +51,12 @@ python/cache/
 .DS_Store
 .idea/
 .vscode/
+# iCloud Drive's conflict copies ("tool_stack 2.cc", "index 3"); no tracked file has a space in its name, and
+# make splits such names into two words ("No rule to make target 'src/dtfe/ps_partitioned_run'")
+* [0-9]
+* [0-9].*
+* [0-9][0-9]
+* [0-9][0-9].*
 
 #  Test scratch outputs (regenerable; the tracked baselines live in tests/reference/)
 tests/tmp/

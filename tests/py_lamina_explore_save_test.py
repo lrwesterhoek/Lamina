@@ -24,6 +24,13 @@ os.environ.pop("LAMINA_DATA_ROOT", None)
 N = 16
 BOX = 35.0
 
+
+def native_svg():
+    """Whether the app writes .svg itself: built with Qt SVG (the Makefile's LAMINA_HAVE_QTSVG; Homebrew's qt has it,
+    Debian/Ubuntu need qt6-svg-dev). Without it an .svg save goes to the Python drawer, so the tests that run with no
+    Python leave the SVG out."""
+    return b"QSvgGenerator" in APP.read_bytes()
+
 import figsave as FS  # noqa: E402
 
 
@@ -260,7 +267,8 @@ def t_figures(env=None, sub="figs"):
 
 def full_vector(pdf, svg, w, h):
     """A full-resolution PDF and SVG drawn by the app: a page of the picture at 100 dpi (exactly its size, as
-    matplotlib's page is, though Qt writes whole points), the picture in it, the PDF still readable."""
+    matplotlib's page is, though Qt writes whole points), the picture in it, the PDF still readable (svg None: an
+    app without Qt SVG, the PDF only)."""
     import re
     b = pdf.read_bytes()
     assert b[:4] == b"%PDF" and b"/Image" in b, "no picture in the PDF"
@@ -268,6 +276,8 @@ def full_vector(pdf, svg, w, h):
     assert abs(box[2] - w * 0.72) < 1e-3 and abs(box[3] - h * 0.72) < 1e-3, (box, w, h)
     xref = int(re.search(rb"startxref\s+(\d+)", b).group(1))
     assert b[xref:xref + 4] == b"xref", "the PDF's cross-reference table moved"
+    if svg is None:
+        return
     t = svg.read_text()
     m = re.search(r'<svg width="([\d.]+)pt" height="([\d.]+)pt"', t)
     assert m and abs(float(m.group(1)) - w * 0.72) < 1e-3 and abs(float(m.group(2)) - h * 0.72) < 1e-3, t[:200]
@@ -295,6 +305,7 @@ def t_native():
     out = TMP / "native"
     out.mkdir(exist_ok=True)
     alone = {"LAMINA_NATIVE_FIGURES": "1", "PYTHON": "/nonexistent/python3"}
+    svg = native_svg()
     d = steps({"tab": 5},
               {"save": {"path": str(out / "a.png")}},
               {"save": {"path": str(out / "a.pdf")}},
@@ -304,11 +315,11 @@ def t_native():
               {"save": {"path": str(out / "big.png"), "options": {"width": 90000, "width_unit": "px"}}},
               {"dump": True},
               {"save": {"path": str(out / "full.pdf"), "options": {"kind": "full"}}},
-              {"save": {"path": str(out / "full.svg"), "options": {"kind": "full"}}}, env=alone)
+              *([{"save": {"path": str(out / "full.svg"), "options": {"kind": "full"}}}] if svg else []), env=alone)
     from PIL import Image
-    for k in list(range(5)) + [7, 8]:
+    for k in list(range(5)) + [7] + ([8] if svg else []):
         assert d[k]["saved"] and "as the screen shows it" not in d[k]["message"], d[k]["message"]
-    full_vector(out / "full.pdf", out / "full.svg", N, N)
+    full_vector(out / "full.pdf", out / "full.svg" if svg else None, N, N)
     assert (out / "a.pdf").read_bytes()[:4] == b"%PDF"
     assert Image.open(out / "w.png").size[0] == 900, Image.open(out / "w.png").size
     rgb = np.asarray(d[6]["map"]["rgb"], np.uint8).reshape(N, N, 3)
@@ -354,6 +365,7 @@ def t_native_grid():
     out = TMP / "native_grid"
     out.mkdir(exist_ok=True)
     alone = {"PYTHON": "/nonexistent/python3"}
+    svg = native_svg()
     rc = TMP / "mplrc"
     rc.mkdir(exist_ok=True)
     (rc / "matplotlibrc").write_text("")
@@ -365,12 +377,12 @@ def t_native_grid():
               {"save": {"path": str(out / "full.png"), "options": {"kind": "full"}}},
               {"save": {"path": str(out / "bare.png"), "options": {"margins": "none", "match_data": True}}},
               {"save": {"path": str(out / "full.pdf"), "options": {"kind": "full"}}},
-              {"save": {"path": str(out / "full.svg"), "options": {"kind": "full"}}},
+              *([{"save": {"path": str(out / "full.svg"), "options": {"kind": "full"}}}] if svg else []),
               env=alone)
     from PIL import Image
     d = [x for x in d if "saved" in x]
-    assert len(d) == 7 and all(x["saved"] for x in d), [x["message"] for x in d]
-    full_vector(out / "full.pdf", out / "full.svg", 2 * N + 6, N)
+    assert len(d) == 6 + svg and all(x["saved"] for x in d), [x["message"] for x in d]
+    full_vector(out / "full.pdf", out / "full.svg" if svg else None, 2 * N + 6, N)
     assert (out / "g.pdf").read_bytes()[:4] == b"%PDF"
     assert Image.open(out / "full.png").size == (2 * N + 6, N) and Image.open(out / "bare.png").size == (2 * N, N)
     assert Image.open(out / "w.png").size[0] == 800, Image.open(out / "w.png").size

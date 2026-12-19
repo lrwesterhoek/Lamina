@@ -930,7 +930,7 @@ def t_kept_ranges():
     assert (lo, hi) == (m1["lo"], m1["hi"]), (lo, hi, m1["lo"], m1["hi"])
     # kept ranges are keyed on the range code's version (explore_tab.cc kRangeCode), not on the app's binary: when the
     # fixture's range changes, the range code changed -- bump kRangeCode there and record the new range here
-    assert any(f"\trange-code-" in ln for ln in mine), mine
+    assert any("\trange-code-" in ln for ln in mine), mine
     assert all(abs(a - b) <= 1e-9 * abs(b) for a, b in zip((m1["lo"], m1["hi"]), KEPT_RANGE_GOLD)), (f"the range code gives ({m1['lo']!r}, {m1['hi']!r}), not "
                                                      f"{KEPT_RANGE_GOLD}: bump kRangeCode in src/app/explore_tab.cc")
     # the kept values are the ones drawn next time: put others there, the same files' identity

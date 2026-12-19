@@ -143,7 +143,7 @@ install_ubuntu_debian() {
         libgmp-dev \
         libfftw3-dev \
         libdeflate-dev \
-        qt6-base-dev qt6-base-private-dev qt6-shadertools-dev libvulkan-dev
+        qt6-base-dev qt6-base-private-dev qt6-shadertools-dev qt6-svg-dev libvulkan-dev
     
     print_success "All dependencies installed successfully!"
 }
@@ -175,7 +175,7 @@ install_fedora_rhel() {
         hdf5-devel \
         gmp-devel \
         fftw-devel \
-        qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtshadertools-devel
+        qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtshadertools-devel qt6-qtsvg-devel
     
     print_success "All dependencies installed successfully!"
 }
@@ -198,7 +198,7 @@ install_arch() {
         gmp \
         fftw \
         libdeflate \
-        qt6-base qt6-shadertools
+        qt6-base qt6-shadertools qt6-svg
     
     print_success "All dependencies installed successfully!"
 }
@@ -218,7 +218,7 @@ install_opensuse() {
         gmp-devel \
         fftw3-devel \
         libdeflate-devel \
-        qt6-base-devel qt6-base-private-devel qt6-shadertools-devel
+        qt6-base-devel qt6-base-private-devel qt6-shadertools-devel qt6-svg-devel
     
     print_success "All dependencies installed successfully!"
 }

@@ -34,6 +34,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         python3-matplotlib \
         python3-pip \
         qt6-base-dev \
+        qt6-svg-dev \
         libgl-dev \
         libxkbcommon0 libfontconfig1 libdbus-1-3 libegl1 \
         ca-certificates \

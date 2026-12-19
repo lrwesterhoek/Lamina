@@ -50,7 +50,8 @@ sudo pacman -S base-devel gsl boost cgal mpfr hdf5 gmp fftw
 The Makefile also uses `tbb` (the parallel Delaunay insert) and `libdeflate` (faster tessellation-cache compression)
 when it finds them. `dtfelib`, the plot scripts and the tests need Python 3.10 or newer with numpy, h5py, scipy and
 matplotlib; the app (`./lamina-app`) needs Qt 6 (`brew install qt`; Debian/Ubuntu `qt6-base-dev`, with
-`qt6-base-private-dev qt6-shadertools-dev` for the 3D view on the GPU), which `scripts/install_dependencies.sh` installs.
+`qt6-base-private-dev qt6-shadertools-dev` for the 3D view on the GPU and `qt6-svg-dev` for saving .svg figures
+without Python), which `scripts/install_dependencies.sh` installs.
 
 ## Building by hand
 

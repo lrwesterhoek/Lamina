@@ -1919,16 +1919,16 @@ for pair in "run_dtfe.sh output" "run_ps_dtfe.sh ps_output"; do
     rc=$(vdrive "${scr}" "${lg}_nokeep.log" FAKE_MODE=write KEEP_TESSELLATION=0)
     check_rc "$([ "${rc}" = "0" ] && [ "$(lacks "${lg}_nokeep.log" 'keep-tessellation')" = 0 ] && echo 0 || echo 1)" \
           "... KEEP_TESSELLATION=0: not asked (exit ${rc})"
-    # BRICK_GRIDS (on by default, a grid of 512 and up): './lamina bricks <root> --keep-free 15' after a good run, with
+    # BRICK_GRIDS (on by default, a grid of 512 and up): './lamina bricks <root> --keep-free-gb 100' after a good run, with
     # '--all' for BRICK_GRIDS=all; never for a smaller grid or with BRICK_GRIDS=0. (SPACE_CHECK=0: the stand-in writes a
     # few bytes, while the free-space check would ask for a real 512^3 run's grids, 26 GB in double precision)
     check_rc "$([ "$(lacks "${lg}_on.log" 'lamina: bricks')" = 0 ] && echo 0 || echo 1)" \
           "... a 16^3 run: no fast-read copies asked (BRICK_GRIDS is for grids of 512 and up)"
     rc=$(VGRID=512 vdrive "${scr}" "${lg}_bricks.log" FAKE_MODE=write SPACE_CHECK=0)
-    check_rc "$([ "${rc}" = "0" ] && [ "$(has01s "${lg}_bricks.log" "^fake lamina: bricks ${nroot} --keep-free 15\$")" = 0 ] && echo 0 || echo 1)" \
-          "... a 512^3 run: './lamina bricks <snapdir>/${pfx} --keep-free 15' makes its fast-read copies (BRICK_GRIDS, exit ${rc})"
+    check_rc "$([ "${rc}" = "0" ] && [ "$(has01s "${lg}_bricks.log" "^fake lamina: bricks ${nroot} --keep-free-gb 100\$")" = 0 ] && echo 0 || echo 1)" \
+          "... a 512^3 run: './lamina bricks <snapdir>/${pfx} --keep-free-gb 100' makes its fast-read copies (BRICK_GRIDS, exit ${rc})"
     rc=$(VGRID=512 vdrive "${scr}" "${lg}_bricks_all.log" FAKE_MODE=write SPACE_CHECK=0 BRICK_GRIDS=all)
-    check_rc "$([ "${rc}" = "0" ] && [ "$(has01s "${lg}_bricks_all.log" "^fake lamina: bricks ${nroot} --keep-free 15 --all\$")" = 0 ] && echo 0 || echo 1)" \
+    check_rc "$([ "${rc}" = "0" ] && [ "$(has01s "${lg}_bricks_all.log" "^fake lamina: bricks ${nroot} --keep-free-gb 100 --all\$")" = 0 ] && echo 0 || echo 1)" \
           "... BRICK_GRIDS=all: '--all' (exit ${rc})"
     rc=$(VGRID=512 vdrive "${scr}" "${lg}_bricks_off.log" FAKE_MODE=write SPACE_CHECK=0 BRICK_GRIDS=0)
     check_rc "$([ "${rc}" = "0" ] && [ "$(lacks "${lg}_bricks_off.log" 'lamina: bricks')" = 0 ] && echo 0 || echo 1)" \
