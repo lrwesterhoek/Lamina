@@ -272,7 +272,7 @@ void write_png(const QImage& in, const std::string& path, double dpi) {
     uLong ad = adlers[0];
     for (int t = 0; t < T; t++) {
         idat += parts[size_t(t)];
-        if (t > 0) ad = adler32_combine(ad, adlers[size_t(t)], z_off_t(rawlen[size_t(t)]));
+        if (t > 0) ad = adler32_combine(ad, adlers[size_t(t)], static_cast<z_off_t>(rawlen[size_t(t)]));
     }
     put32(idat, uint32_t(ad));
     std::string png = "\x89PNG\r\n\x1a\n";
