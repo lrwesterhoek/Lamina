@@ -14,6 +14,7 @@
 #include <boost/json.hpp>
 #include <hdf5.h>
 
+#include "fieldset.h"
 #include "numpy_ops.h"
 
 namespace fs = std::filesystem;
@@ -237,6 +238,8 @@ std::string OutputInput::field_path(const std::string& field) const {
     if (field == "dispersion") return existing(root, {"a_velDisp", "velDisp"});
     if (field == "mass_flux_divergence") return existing(root, {"a_massFluxDiv", "massFluxDiv"});
     if (field == "scalar") return existing(root, {"a_scalar", "scalar"});
+    if (field == "caustic_class") return existing(root, {"causticClass", "a_causticClass"});
+    if (field == "cell_streams") return existing(root, {"a_cellStreams", "cellStreams"});
     return "";
 }
 
@@ -310,12 +313,24 @@ OutputInput find_output(const std::string& path_in, const InputOverrides& ov) {
     // ---- a grid set: '<dir>/<prefix>' ----
     std::string root;
     if (fs::is_directory(p)) {                    // a snapshot folder: its PS-DTFE (else DTFE) grids
-        const fs::path ps = p / "ps_output", dt = p / "output";
-        const bool has_ps = !existing(ps.generic_string(), {"a_den", "den"}).empty();
-        const bool has_dt = !existing(dt.generic_string(), {"a_den", "den"}).empty();
+        fs::path ps = p / "ps_output", dt = p / "output";
+        bool has_ps = !existing(ps.generic_string(), {"a_den", "den"}).empty();
+        bool has_dt = !existing(dt.generic_string(), {"a_den", "den"}).empty();
+        // no plain set: a sized one (ps_output1024.*, written with OUTPUT_PREFIX), the finest grid
+        if (!has_ps)
+            if (const std::string s = sized_grid_prefix(p.generic_string(), "ps_output"); !s.empty()) {
+                ps = p / s;
+                has_ps = true;
+            }
+        if (!has_dt)
+            if (const std::string s = sized_grid_prefix(p.generic_string(), "output"); !s.empty()) {
+                dt = p / s;
+                has_dt = true;
+            }
         if (ov.estimator == "ps" || (ov.estimator.empty() && has_ps)) root = ps.generic_string();
         else if (ov.estimator == "dtfe" || has_dt) root = dt.generic_string();
-        else fail("no density grid (ps_output.a_den / output.a_den) in " + p.generic_string());
+        else fail("no density grid (ps_output.a_den / output.a_den, or a sized set such as ps_output1024.a_den) in " +
+                  p.generic_string());
     } else if (fs::is_regular_file(p)) {          // a grid file: its set
         const std::string s = p.generic_string();
         for (const char* suf : {".a_den", ".den"}) {

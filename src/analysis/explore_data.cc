@@ -35,7 +35,8 @@ const fieldtable::Row* table_row(const std::string& name) {
 }
 // the field menu's order (tests/reference/gui/grids.py FIELD_LABELS), each label the table's
 constexpr const char* kMenu[] = {
-    "density", "streams", "hidden_streams", "velocity", "divergence", "vorticity", "shear", "gradient",
+    "density", "streams", "hidden_streams", "cell_streams", "cell_streams_major", "stream1_density", "stream2_density",
+    "stream1_share", "velocity", "divergence", "vorticity", "shear", "gradient",
     "divergence_streams", "vorticity_streams", "shear_streams", "gradient_streams", "mass_flux_divergence",
     "velocity_rho", "divergence_rho", "vorticity_rho", "shear_rho",
     "dispersion", "dispersion_tensor", "caustic", "caustic_class", "tet_touch", "scalar", "scalar_gradient",
@@ -58,6 +59,11 @@ const std::vector<std::pair<std::string, std::string>> kLabels = [] {
 const std::map<std::string, std::string> kHelp = {
     {"streams", "How many streams overlap the cell: 1 = single-stream, 3, 5, … in folds."},
     {"hidden_streams", "1 = the cell holds multi-stream volume its stream count misses (a fold thinner than the sampling).\n2 = a tetrahedron too small to be sampled left its mass here (usually of the same stream).\n3 = both."},
+    {"cell_streams", "The streams a run with per-stream values (--ps-cell-streams) found in the cell: the sheet's pieces there that join without crossing a fold. Small fragments count too (most in the densest cells), so 'streams covering ≥5% of the cell' is the steadier count."},
+    {"cell_streams_major", "The streams a run with per-stream values (--ps-cell-streams) found in the cell that cover at least 5% of its volume: the fragments a join leaves in dense cells drop out."},
+    {"stream1_density", "The density of the stream holding most of the cell's mass (per-stream values, --ps-cell-streams): its mass in the cell over the volume it covers, / ρ̄. In a single-stream cell this is the density."},
+    {"stream2_density", "The density of the stream holding the second-most mass in the cell (per-stream values, --ps-cell-streams): its mass in the cell over the volume it covers, / ρ̄; 0 where the cell holds one stream."},
+    {"stream1_share", "The share of the cell's mass in its heaviest stream (per-stream values, --ps-cell-streams): 1 in a single-stream cell, lower where other streams overlap it."},
     {"caustic", "1 = a fold caustic crosses the cell: a folded tetrahedron overlaps it (stream count above 1, or hidden-streams bit 1). Exact for every periodic phase-space run."},
     {"scalar", "The particles' own value of the run's scalar dataset (SCALAR_DATASET, e.g. the potential): in standard DTFE the cell average of the linear interpolant of the particles' values, in PS-DTFE the streams' mean weighted by their volume in the cell. A TNG field is shown in physical units: the stored value times a^a_scaling, its own attribute in the snapshot (the potential in (km/s)², the Subfind densities in 10¹⁰ M☉/kpc³, the smoothing length in kpc)."},
     {"divergence_streams", "The stream average of each stream's own divergence (from ⟨∇v⟩), written beside an Exact run's divergence of the mean flow (from ∇⟨v⟩, exact face sums): the grid a Fast run stores as its divergence. The two agree in single-stream cells."},
@@ -240,6 +246,7 @@ std::optional<double> header_attr_read(const std::string& file, const std::strin
     try {
         h5::quiet();
         h5::Id f = h5::open_file(file);
+        if (const auto s = h5::swift_header_value(f, attr)) return s;
         h5::Id g = h5::open_group(f, "Header");
         if (!h5::has_attr(g, attr)) return std::nullopt;
         const auto v = h5::attr_doubles(g, attr);
@@ -757,7 +764,8 @@ std::pair<double, std::string> OutputSet::scalar_units() const {
             double a = 0.0;
             if (h5::is_group(f, "Header")) {
                 h5::Id h = h5::open_group(f, "Header");
-                if (h5::has_attr(h, "Time")) a = h5::attr_doubles(h, "Time").at(0);
+                if (const auto sa = h5::swift_header_value(f, "Time")) a = *sa;
+                else if (h5::has_attr(h, "Time")) a = h5::attr_doubles(h, "Time").at(0);
             }
             if (ds && h5::has_attr(*ds, "a_scaling") && h5::has_attr(*ds, "h_power_applied") && a > 0) {
                 const auto it = kScalarUnits.find(name);

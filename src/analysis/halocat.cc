@@ -141,8 +141,10 @@ HaloSet read_halos(const fs::path& root, int64_t snap, const HaloRequest& r) {
         throw std::runtime_error("no group catalogue of snapshot " + nnn(snap) + " in " +
                                  (root / ("groups_" + nnn(snap))).generic_string() + " (the trees have the halos: --halo-source trees)");
     const std::string mcol = mass_column(r.kind, hs.mass);
+    const std::string rcol = hs.mass == "m200m" ? "Group_R_Mean200" : "Group_R_Crit200";
     // raw TNG units -> h-free Mpc and Msun
     const double to_mpc = 1.0 / h / 1000.0, to_msun = 1e10 / h;
+    auto radius_of = [&](double ckpc_h) { return ckpc_h > 0 ? ckpc_h * to_mpc : std::nan(""); };
     std::vector<double> total_mass;          // FoF or subhalo mass of each row, for the particle mass
     if (use_catalogue) {
         hs.source = "catalogue";
@@ -151,32 +153,42 @@ HaloSet read_halos(const fs::path& root, int64_t snap, const HaloRequest& r) {
             const CatValues pos = read_column(files, "Group/GroupPos"), len = read_column(files, "Group/GroupLen"),
                             fof = read_column(files, "Group/GroupMass");
             const CatValues m = mcol == "GroupMass" ? fof : read_column(files, "Group/" + mcol);
+            CatValues first, rad;
+            if (r.want_subfind) first = read_column(files, "Group/GroupFirstSub");
+            if (r.want_radius) rad = read_column(files, "Group/" + rcol);
             for (int64_t g = 0; g < len.rows; g++) {
                 hs.id.push_back(g);
                 hs.pos_mpc.push_back({pos.v[size_t(3 * g)], pos.v[size_t(3 * g + 1)], pos.v[size_t(3 * g + 2)]});
                 hs.mass_msun.push_back(m.v[size_t(g)] * to_msun);
                 hs.n_particles.push_back(int64_t(len.v[size_t(g)]));
                 total_mass.push_back(fof.v[size_t(g)]);
+                if (r.want_subfind) hs.subfind.push_back(int64_t(first.v[size_t(g)]));
+                if (r.want_radius) hs.r_mpc.push_back(radius_of(rad.v[size_t(g)]));
             }
         } else {
             const CatValues pos = read_column(files, "Subhalo/SubhaloPos"), len = read_column(files, "Subhalo/SubhaloLen"),
                             sm = read_column(files, "Subhalo/SubhaloMass"), grnr = read_column(files, "Subhalo/SubhaloGrNr");
-            CatValues first, gm;
-            if (r.kind == "centrals") first = read_column(files, "Group/GroupFirstSub");
+            CatValues first, gm, rad;
+            if (r.kind == "centrals" || r.want_radius) first = read_column(files, "Group/GroupFirstSub");
             const bool group_mass = mcol != "SubhaloMass";
             if (group_mass) gm = read_column(files, "Group/" + mcol);
+            if (r.want_radius) rad = read_column(files, "Group/" + rcol);
             for (int64_t s = 0; s < len.rows; s++) {
                 const int64_t g = int64_t(grnr.v[size_t(s)]);
-                if (r.kind == "centrals") {
+                bool central = false;
+                if (r.kind == "centrals" || r.want_radius) {
                     if (g < 0 || g >= first.rows) throw std::runtime_error("subhalo " + std::to_string(s) + "'s group " +
                                                                            std::to_string(g) + " is not in the catalogue");
-                    if (int64_t(first.v[size_t(g)]) != s) continue;
+                    central = int64_t(first.v[size_t(g)]) == s;
+                    if (r.kind == "centrals" && !central) continue;
                 }
                 hs.id.push_back(s);
                 hs.pos_mpc.push_back({pos.v[size_t(3 * s)], pos.v[size_t(3 * s + 1)], pos.v[size_t(3 * s + 2)]});
                 hs.mass_msun.push_back((group_mass ? gm.v[size_t(g)] : sm.v[size_t(s)]) * to_msun);
                 hs.n_particles.push_back(int64_t(len.v[size_t(s)]));
                 total_mass.push_back(sm.v[size_t(s)]);
+                if (r.want_subfind) hs.subfind.push_back(s);
+                if (r.want_radius) hs.r_mpc.push_back(central ? radius_of(rad.v[size_t(g)]) : std::nan(""));
             }
         }
     } else {
@@ -192,6 +204,7 @@ HaloSet read_halos(const fs::path& root, int64_t snap, const HaloRequest& r) {
             for (const char* c : {"SubhaloPos", "SubhaloLen", "SubhaloMass"}) names.push_back(c);
             if (mcol != "SubhaloMass") names.push_back(mcol);
         }
+        if (r.want_radius) names.push_back(rcol);
         const SubLinkTrees::SnapColumns t = trees.columns_at(snap, names);
         const auto& sid = t.v.at("SubhaloID");
         const auto& first = t.v.at("FirstSubhaloInFOFGroupID");
@@ -207,12 +220,15 @@ HaloSet read_halos(const fs::path& root, int64_t snap, const HaloRequest& r) {
             order.emplace_back(groups ? int64_t(id[size_t(i)]) : int64_t(t.v.at("SubfindID")[size_t(i)]), size_t(i));
         }
         std::sort(order.begin(), order.end());
+        const std::vector<double>* rad = r.want_radius ? &t.v.at(rcol) : nullptr;
         for (const auto& [key, i] : order) {
             hs.id.push_back(key);
             hs.pos_mpc.push_back({pos[3 * i], pos[3 * i + 1], pos[3 * i + 2]});
             hs.mass_msun.push_back(m[i] * to_msun);
             hs.n_particles.push_back(int64_t(len[i]));
             total_mass.push_back(tot[i]);
+            if (r.want_subfind) hs.subfind.push_back(int64_t(t.v.at("SubfindID")[i]));
+            if (rad) hs.r_mpc.push_back(sid[i] == first[i] ? radius_of((*rad)[i]) : std::nan(""));
         }
         if (groups && !files.empty()) {
             const int64_t n_cat = catalogue_rows(files, "Group", "GroupLen");

@@ -620,7 +620,9 @@ json::value zoom_one(const std::vector<std::pair<std::string, std::shared_ptr<ex
         out["estimate"] = json::object{{"seconds", e->seconds}, {"n_total", e->n_total}, {"n_skip", e->n_skip},
                                        {"n_load", e->n_load}, {"n_build", e->n_build}, {"new_gb", e->new_gb},
                                        {"particles", e->particles}, {"cache_dir", e->cache_dir}, {"split", e->split},
-                                       {"read_skipped", e->read_skipped}, {"text", ex::exact_confirm_text(*e)}};
+                                       {"read_skipped", e->read_skipped}, {"lattice", e->lattice},
+                                       {"lattice_cached", e->lattice_cached},
+                                       {"text", ex::exact_confirm_text(*e)}};
     if (!go || plan.cmd.empty()) return out;
     json::array planes;
     try {

@@ -28,6 +28,24 @@ count and caustics by default), after a check of the free disk. A stopped stack 
 column copy, and the bar shows the slices written and the ETA. Explore lists a snapshot's stacks under *Hi-res slice*
 and shows them like a grid, along any axis ([tng.md](tng.md#slice-stacks)).
 
+On a snapshot file of your own, the Grids tab's PS-DTFE options hold the newer methods ([running.md](running.md)):
+*Cells* (Delaunay, the default; *curved cells on the particle lattice*, `--ps-elements quadratic`; or straight lattice
+cells, `lattice-linear`) with its sub-cubes per spacing (`--ps-subdivide`), *Lattice sites* (from the initial
+positions, from the particle IDs, `--ps-lattice-ids`, or from the IDs with the tiling found, `--ps-lattice-tiles
+auto`), *Per-stream values* with the most streams a cell keeps (`--ps-cell-streams K`) and *Thicken flat tetrahedra*
+(`--ps-flat-tets`). The checks say before a run what the binary would refuse (curved cells need a periodic n^3
+lattice and Exact, and write the density, velocity, its gradient (divergence, shear, vorticity), dispersion and
+caustics, in a window too, but no sample points; per-stream values need Exact, the density and velocity,
+and a window on a large grid), and these runs stay on the CPU. Explore then lists the per-stream maps as fields
+(streams in the cell, those covering ≥5% of it, the two heaviest streams' densities, the heaviest one's share).
+*Lattice twin of a TNG box...* beside the Cells row opens `./lamina twin` as a form
+([tng.md](tng.md#a-lattice-twin-for-curved-cells)): the simulation (its seed and even particle count), the output
+redshifts, the folder, TNG's own initial conditions to check against (found under the data folder when there),
+the monofonIC and Gadget-4 programs (it says whether it finds them). *Write the settings* writes the files only,
+*Run in the run panel* runs it there (its log, Stop and the queue), and *Use its last snapshot on the Grids tab* sets
+the tab for curved cells on the twin's newest snapshot, with the lattice sites from the IDs and its initial
+conditions beside it.
+
 ## The analysis
 
 `python/analyze.py` runs the core analysis of one simulation on its grids: `check` (which snapshots have grids),

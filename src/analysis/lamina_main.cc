@@ -62,7 +62,7 @@ int run_voids(int argc, char** argv) {
         ("open", po::bool_switch(&open), "treat the grid as a region with edges (not periodic)")
         ("dim", po::value(&dim), "2 or 3, when the file size leaves it open")
         ("out,o", po::value(&out), "the catalogue file (default: next to the grids)")
-        ("cache-dir", po::value(&cache_dir), "where catalogues go when the grids' folder is not writable")
+        ("cache-dir", po::value(&cache_dir), "write catalogues here, never beside the data (a matching one beside the grids is still read); default: beside the grids when that folder is writable, else the cache")
         ("json", po::bool_switch(&json), "print the catalogue as one line of JSON for the launcher's Explore map")
         ("force", po::bool_switch(&force), "build again even when the file matches")
         ("status", po::bool_switch(&status), "build nothing: print one line of JSON, the catalogue's state ('cached', "
@@ -203,10 +203,16 @@ int main(int argc, char** argv) {
         "  track      the deepest voids followed back in time: size, shape and alignment at every output\n"
         "  halos      subhalos followed back along their merger-tree branch: size, shape, spin, mergers, environment\n"
         "  void-halos halos in and around the voids: number profiles, bias, census, mass function\n"
+        "  halo-assembly  halo formation, accretion and mergers against r / R_v and the web class, also at fixed mass\n"
+        "  phase-halos    halos in the phase-space fields: mass by stream count and caustic class, single-stream vs non-FoF mass\n"
+        "  tidal-torque   tidal-torque theory per halo: the spin predicted from the initial conditions against the actual one\n"
+        "  satellites     the satellites' orbits from the merger trees: infall, pericentres, backsplash, mass loss, merging times\n"
         "  run        the batch drivers (run_ps_dtfe.sh, run_dtfe.sh, run_ps_pipeline.sh): runs or plans a batch as they do\n"
         "  runs       earlier runs read back from their run logs: settings, outputs, failed or killed attempts\n"
         "  job        a launcher job worked out from its settings: checks, commands, steps (so far: grids)\n"
-        "  explore    the Explore tab's data side: the runs with grids and what their grids are\n\n"
+        "  explore    the Explore tab's data side: the runs with grids and what their grids are\n"
+        "  streams    the per-stream maps of a --ps-cell-streams output (stream counts, the heaviest streams' densities)\n"
+        "  twin       a lattice-start twin of a TNG box (monofonIC + Gadget-4), for PS-DTFE's curved cells\n\n"
         "'lamina <command> --help' describes one.";
     if (argc < 2) {
         std::cerr << usage << std::endl;
@@ -248,11 +254,17 @@ int main(int argc, char** argv) {
     if (cmd == "track") return run_track(argc - 1, argv + 1);
     if (cmd == "halos") return run_halos(argc - 1, argv + 1);
     if (cmd == "void-halos") return run_void_halos(argc - 1, argv + 1);
+    if (cmd == "halo-assembly") return run_halo_assembly(argc - 1, argv + 1);
+    if (cmd == "phase-halos") return run_phase_halos(argc - 1, argv + 1);
+    if (cmd == "tidal-torque") return run_tidal_torque(argc - 1, argv + 1);
+    if (cmd == "satellites") return run_satellites(argc - 1, argv + 1);
     if (cmd == "export") return run_export(argc - 1, argv + 1);
     if (cmd == "run") return run_run(argc - 1, argv + 1);
     if (cmd == "runs") return run_runs(argc - 1, argv + 1);
     if (cmd == "job") return run_job(argc - 1, argv + 1);
     if (cmd == "explore") return run_explore(argc - 1, argv + 1);
+    if (cmd == "streams") return run_streams(argc - 1, argv + 1);
+    if (cmd == "twin") return run_twin(argc - 1, argv + 1);
     if (cmd == "-h" || cmd == "--help" || cmd == "help") {
         std::cout << usage << std::endl;
         return 0;

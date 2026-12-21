@@ -193,7 +193,8 @@ QueryServer::QueryServer(const QueryServerOptions& o) {
                 h5::quiet();
                 h5::Id f = h5::open_file(o.snapshot);
                 h5::Id hd = h5::open_group(f, "Header");
-                scale_factor = h5::attr_doubles(hd, "Time").at(0);
+                const auto swift_a = h5::swift_header_value(f, "Time");      // (SWIFT's Time is cosmic time)
+                scale_factor = swift_a ? *swift_a : h5::attr_doubles(hd, "Time").at(0);
             } catch (...) {
                 scale_factor = 1.0;
             }

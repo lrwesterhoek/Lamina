@@ -655,7 +655,7 @@
    "title": "Halo tracking",
    "script": "plot/plot_halo_tracking.py",
    "per": "sim",
-   "about": "Mass, shape, orientation, mergers and field environment of subhalos along their main progenitor branch. Needs the merger trees (shapes also the group catalogues).",
+   "about": "Mass, shape, orientation, mergers and field environment of subhalos along their main progenitor branch, and their evolution: a filmstrip of the particles with the ellipsoids and tidal axes, the shape against radius, the merger tree coloured by environment, an animation. Needs the merger trees (shapes and images also the group catalogues and snapshots).",
    "output": "halo_tracking/<sim>",
    "common": true,
    "opts": [
@@ -728,6 +728,147 @@
      "help": "The raw fields instead of the volume-averaged ones",
      "limits": [],
      "row": ""
+    },
+    {
+     "key": "env_smooth",
+     "label": "smoothed density (Mpc)",
+     "kind": "text",
+     "default": "2 5",
+     "choices": [],
+     "help": "the density smoothed on these radii at the halo along the branch; empty: none",
+     "limits": [],
+     "row": "Additions"
+    },
+    {
+     "key": "tidal_smooth",
+     "label": "tidal frame (Mpc)",
+     "kind": "float",
+     "default": 3.0,
+     "choices": [],
+     "help": "the tidal tensor on this smoothing at the halo: eigenvalues, web class, the spin and shape axes against its axes; 0: none",
+     "limits": [
+      0.0,
+      50.0,
+      2
+     ],
+     "row": "Additions"
+    },
+    {
+     "key": "voids",
+     "label": "nearest void",
+     "kind": "bool",
+     "default": true,
+     "choices": [],
+     "help": "the nearest void of each snapshot in its radius (builds a catalogue where none is cached: about a minute and 10 GB at 512 cubed)",
+     "limits": [],
+     "row": "Additions"
+    },
+    {
+     "key": "shape_iterative",
+     "label": "iterative shape",
+     "kind": "bool",
+     "default": true,
+     "choices": [],
+     "help": "the shape by the iterative shape tensor within the R200c ellipsoid beside the mass tensor's",
+     "limits": [],
+     "row": "Additions"
+    },
+    {
+     "key": "shape_weight",
+     "label": "shape tensor",
+     "kind": "choice",
+     "default": "unweighted",
+     "choices": [
+      "unweighted",
+      "reduced"
+     ],
+     "help": "unweighted (Zemp et al. 2011); reduced: weighted by 1 / r^2 (Allgood et al. 2006), which makes shapes rounder",
+     "limits": [],
+     "row": "Additions"
+    },
+    {
+     "key": "shape_radii",
+     "label": "shape radii (R200c)",
+     "kind": "text",
+     "default": "0.1 0.25 0.5 1",
+     "choices": [],
+     "help": "the iterative shape within these fractions of R200c at every snapshot: shape against radius, the twist from inside out, the ellipsoids on the filmstrip; empty: none",
+     "limits": [],
+     "row": "Evolution"
+    },
+    {
+     "key": "shape_region",
+     "label": "shape at radius",
+     "kind": "choice",
+     "default": "shell",
+     "choices": [
+      "shell",
+      "enclosed"
+     ],
+     "help": "shell: the local shape in an ellipsoidal shell about each radius (Zemp et al. 2011); enclosed: within the whole ellipsoid (mixes in every smaller radius)",
+     "limits": [],
+     "row": "Evolution"
+    },
+    {
+     "key": "images",
+     "label": "filmstrip pixels",
+     "kind": "int",
+     "default": 128,
+     "choices": [],
+     "help": "the particles in a frame fixed at the latest shape's axes, three projections of this many pixels a side, at every snapshot with particles; 0: none",
+     "limits": [],
+     "row": "Evolution"
+    },
+    {
+     "key": "image_scale",
+     "label": "filmstrip scale",
+     "kind": "choice",
+     "default": "r200c",
+     "choices": [
+      "r200c",
+      "fixed"
+     ],
+     "help": "r200c: each snapshot in its own R200c (the shape fills every panel); fixed: all at the latest R200c (the growth shows)",
+     "limits": [],
+     "row": "Evolution"
+    },
+    {
+     "key": "tree",
+     "label": "merger tree",
+     "kind": "bool",
+     "default": true,
+     "choices": [],
+     "help": "the whole merger tree as a diagram, its nodes coloured by the environment additions",
+     "limits": [],
+     "row": "Evolution"
+    },
+    {
+     "key": "tree_min_ratio",
+     "label": "tree mass cut",
+     "kind": "float",
+     "default": 0.001,
+     "choices": [],
+     "help": "progenitors below this fraction of the halo's mass are left out with theirs",
+     "limits": [
+      0.0,
+      1.0,
+      4
+     ],
+     "row": "Evolution"
+    },
+    {
+     "key": "animate",
+     "label": "animation",
+     "kind": "choice",
+     "default": "gif",
+     "choices": [
+      "none",
+      "gif",
+      "mp4"
+     ],
+     "help": "the filmstrip as an animation, cross-faded between snapshots (mp4 needs ffmpeg, else gif)",
+     "limits": [],
+     "row": "Evolution"
     }
    ]
   },
@@ -893,14 +1034,29 @@
      "key": "hmf_x",
      "label": "mass function within R",
      "kind": "float",
-     "default": 1.0,
+     "default": 0.5,
      "choices": [],
-     "help": "the void mass function counts the halos within this many void radii",
+     "help": "the void mass function counts the halos within this many void radii (of the radius picked beside)",
      "limits": [
       0.1,
       10.0,
       2
      ],
+     "row": "Shells"
+    },
+    {
+     "key": "hmf_radius",
+     "label": "R",
+     "kind": "choice",
+     "default": "crossing",
+     "choices": [
+      "crossing",
+      "delta08",
+      "ridge",
+      "r_eff"
+     ],
+     "help": "crossing: R_v, where the mean density inside reaches the cosmic mean (half of it holds about half the mean halo density); delta08: where it reaches 0.2 of the mean (the deep interior: few voids, few halos)",
+     "limits": [],
      "row": "Shells"
     },
     {
@@ -1038,6 +1194,971 @@
      "default": 0,
      "choices": [],
      "help": "seed of the bootstrap and the random spheres",
+     "limits": [],
+     "row": "Statistics"
+    }
+   ]
+  },
+  {
+   "key": "haloassembly",
+   "title": "Halo assembly and environment",
+   "script": "plot/plot_halo_assembly.py",
+   "per": "series",
+   "about": "Formation redshift, accretion rate and major-merger rate of the halos per mass bin against the distance to the nearest void and the cosmic-web class, also ranked at fixed mass (assembly bias), and the median mass histories. Needs the merger trees and the group catalogue (or the trees) of each snapshot.",
+   "output": "halo_assembly/<sim>",
+   "common": true,
+   "opts": [
+    {
+     "key": "halos",
+     "label": "kind",
+     "kind": "choice",
+     "default": "centrals",
+     "choices": [
+      "centrals",
+      "groups",
+      "subhalos"
+     ],
+     "help": "groups: FoF groups; centrals: each group's central subhalo; subhalos: every subhalo",
+     "limits": [],
+     "row": "Halos"
+    },
+    {
+     "key": "mass",
+     "label": "mass",
+     "kind": "choice",
+     "default": "default",
+     "choices": [
+      "default",
+      "m200c",
+      "m200m",
+      "fof",
+      "subhalo"
+     ],
+     "help": "default: M200c for groups, the subhalo mass otherwise; subhalos have only their own mass",
+     "limits": [],
+     "row": "Halos"
+    },
+    {
+     "key": "halo_source",
+     "label": "from",
+     "kind": "choice",
+     "default": "auto",
+     "choices": [
+      "auto",
+      "catalogue",
+      "trees"
+     ],
+     "help": "auto: the snapshot's group catalogue when it has one, else the merger trees",
+     "limits": [],
+     "row": "Halos"
+    },
+    {
+     "key": "min_particles",
+     "label": "min particles",
+     "kind": "int",
+     "default": 100,
+     "choices": [],
+     "help": "halos with fewer particles are left out",
+     "limits": [],
+     "row": "Halo cut"
+    },
+    {
+     "key": "mass_edges",
+     "label": "mass bins (Msun)",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "lower edges, space-separated, the last bin open; empty: 1, 10 and 100 times the smallest halo",
+     "limits": [],
+     "row": "Halo cut"
+    },
+    {
+     "key": "formation_fraction",
+     "label": "formation at M/M0",
+     "kind": "float",
+     "default": 0.5,
+     "choices": [],
+     "help": "z_f: where the main branch first falls below this fraction of today's mass",
+     "limits": [
+      0.05,
+      0.95,
+      2
+     ],
+     "row": "Assembly"
+    },
+    {
+     "key": "accretion_dlna",
+     "label": "accretion over dln a",
+     "kind": "float",
+     "default": 0.405465,
+     "choices": [],
+     "help": "Gamma = dlnM/dlna over this step back in ln a (default ln 1.5)",
+     "limits": [
+      0.01,
+      3.0,
+      6
+     ],
+     "row": "Assembly"
+    },
+    {
+     "key": "major_ratio",
+     "label": "major merger",
+     "kind": "float",
+     "default": 0.25,
+     "choices": [],
+     "help": "the smallest maxpast mass ratio of a major merger",
+     "limits": [
+      0.01,
+      1.0,
+      3
+     ],
+     "row": "Assembly"
+    },
+    {
+     "key": "minor_ratio",
+     "label": "minor merger",
+     "kind": "float",
+     "default": 0.1,
+     "choices": [],
+     "help": "the smallest of a minor one",
+     "limits": [
+      0.001,
+      1.0,
+      3
+     ],
+     "row": "Assembly"
+    },
+    {
+     "key": "merger_z",
+     "label": "mergers since z",
+     "kind": "float",
+     "default": 2.0,
+     "choices": [],
+     "help": "mergers are counted since this redshift",
+     "limits": [
+      0.0,
+      20.0,
+      2
+     ],
+     "row": "Assembly"
+    },
+    {
+     "key": "web",
+     "label": "web class",
+     "kind": "choice",
+     "default": "tidal",
+     "choices": [
+      "tidal",
+      "caustic",
+      "none"
+     ],
+     "help": "tidal: the eigenvalues of the tidal tensor at the halo (Hahn et al. 2007); caustic: the collapse class of a run with caustics; none",
+     "limits": [],
+     "row": "Environment"
+    },
+    {
+     "key": "web_smooth_mpc",
+     "label": "tidal smoothing (Mpc)",
+     "kind": "float",
+     "default": 3.0,
+     "choices": [],
+     "help": "",
+     "limits": [
+      0.0,
+      50.0,
+      2
+     ],
+     "row": "Environment"
+    },
+    {
+     "key": "lambda_th",
+     "label": "lambda_th",
+     "kind": "float",
+     "default": 0.0,
+     "choices": [],
+     "help": "the web class's eigenvalue threshold",
+     "limits": [
+      -5.0,
+      5.0,
+      3
+     ],
+     "row": "Environment"
+    },
+    {
+     "key": "x_edges",
+     "label": "r / R_v bins",
+     "kind": "text",
+     "default": "0 0.5 1 1.5 2 3 5",
+     "choices": [],
+     "help": "edges of the nearest-void distance bins, in void radii, the last bin open",
+     "limits": [],
+     "row": "Environment"
+    },
+    {
+     "key": "sample",
+     "label": "Voids",
+     "kind": "choice",
+     "default": "resolved",
+     "choices": [
+      "resolved",
+      "deep"
+     ],
+     "help": "deep: only the voids whose centre is below the deep-void threshold",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "radius",
+     "label": "radius",
+     "kind": "choice",
+     "default": "r_v",
+     "choices": [
+      "r_v",
+      "r_eff"
+     ],
+     "help": "r_v: the measured radius, where the smoothed density around the void rises back to the mean; r_eff: the ellipsoid fit's curvature length, about 1.75 r_v",
+     "limits": [],
+     "row": "Void options"
+    },
+    {
+     "key": "keep_overlaps",
+     "label": "keep overlapping voids",
+     "kind": "bool",
+     "default": false,
+     "choices": [],
+     "help": "also the voids whose centre lies inside the region of a deeper void",
+     "limits": [],
+     "row": "Void options"
+    },
+    {
+     "key": "smooth_mpc",
+     "label": "smoothing (Mpc)",
+     "kind": "float",
+     "default": 0.0,
+     "choices": [],
+     "help": "0 = the default, 10 cells. E.g. 2.1625, TNG100's 10 cells: TNG50, TNG100 and TNG300 then find the same voids; the outputs get their own names",
+     "limits": [
+      0.0,
+      100.0,
+      4
+     ],
+     "row": "Void options"
+    },
+    {
+     "key": "rank_dex",
+     "label": "rank at fixed mass (dex)",
+     "kind": "float",
+     "default": 0.2,
+     "choices": [],
+     "help": "z_f and Gamma ranked among the halos within mass bins this wide",
+     "limits": [
+      0.01,
+      2.0,
+      3
+     ],
+     "row": "Statistics"
+    },
+    {
+     "key": "n_boot",
+     "label": "bootstrap",
+     "kind": "int",
+     "default": 200,
+     "choices": [],
+     "help": "bootstrap resamples over the halos",
+     "limits": [],
+     "row": "Statistics"
+    },
+    {
+     "key": "min_count",
+     "label": "min halos",
+     "kind": "int",
+     "default": 10,
+     "choices": [],
+     "help": "halos a bin needs to be stacked",
+     "limits": [],
+     "row": "Statistics"
+    },
+    {
+     "key": "seed",
+     "label": "seed",
+     "kind": "int",
+     "default": 0,
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": "Statistics"
+    }
+   ]
+  },
+  {
+   "key": "phasehalos",
+   "title": "Halos in phase space",
+   "script": "plot/plot_phase_halos.py",
+   "per": "series",
+   "about": "Volume and mass by stream count and collapse class, where the halos sit in them, the stream count around halos in r / R200 with their phase-space boundary, and the single-stream mass against the mass outside FoF groups. Needs PS-DTFE grids and the group catalogue (the particles for the split).",
+   "output": "phase_halos/<sim>",
+   "common": true,
+   "opts": [
+    {
+     "key": "halos",
+     "label": "kind",
+     "kind": "choice",
+     "default": "groups",
+     "choices": [
+      "groups",
+      "centrals",
+      "subhalos"
+     ],
+     "help": "groups: FoF groups; centrals: each group's central subhalo; subhalos: every subhalo",
+     "limits": [],
+     "row": "Halos"
+    },
+    {
+     "key": "mass",
+     "label": "mass",
+     "kind": "choice",
+     "default": "default",
+     "choices": [
+      "default",
+      "m200c",
+      "m200m",
+      "fof",
+      "subhalo"
+     ],
+     "help": "default: M200c for groups, the subhalo mass otherwise; subhalos have only their own mass",
+     "limits": [],
+     "row": "Halos"
+    },
+    {
+     "key": "halo_source",
+     "label": "from",
+     "kind": "choice",
+     "default": "auto",
+     "choices": [
+      "auto",
+      "catalogue",
+      "trees"
+     ],
+     "help": "auto: the snapshot's group catalogue when it has one, else the merger trees",
+     "limits": [],
+     "row": "Halos"
+    },
+    {
+     "key": "min_particles",
+     "label": "min particles",
+     "kind": "int",
+     "default": 100,
+     "choices": [],
+     "help": "halos with fewer particles are left out",
+     "limits": [],
+     "row": "Halo cut"
+    },
+    {
+     "key": "mass_edges",
+     "label": "mass bins (Msun)",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "lower edges, space-separated, the last bin open; empty: 1, 10 and 100 times the smallest halo",
+     "limits": [],
+     "row": "Halo cut"
+    },
+    {
+     "key": "streams",
+     "label": "stream count",
+     "kind": "choice",
+     "default": "streams",
+     "choices": [
+      "streams",
+      "cell_streams"
+     ],
+     "help": "streams: the run's volume-averaged stream count; cell_streams: the streams found per cell (--ps-cell-streams or lamina streams)",
+     "limits": [],
+     "row": "Phase space"
+    },
+    {
+     "key": "stream_edges",
+     "label": "stream bins",
+     "kind": "text",
+     "default": "3 10 30 100",
+     "choices": [],
+     "help": "edges of the multi-stream bins after the single-stream one, the last open",
+     "limits": [],
+     "row": "Phase space"
+    },
+    {
+     "key": "particles",
+     "label": "particles",
+     "kind": "choice",
+     "default": "auto",
+     "choices": [
+      "auto",
+      "yes",
+      "no"
+     ],
+     "help": "every particle in its cell for the FoF / non-FoF split (auto: when the chunks are on disk)",
+     "limits": [],
+     "row": "Phase space"
+    },
+    {
+     "key": "x_max",
+     "label": "out to R200",
+     "kind": "float",
+     "default": 3.0,
+     "choices": [],
+     "help": "the outermost profile shell",
+     "limits": [
+      0.5,
+      20.0,
+      2
+     ],
+     "row": "Profiles"
+    },
+    {
+     "key": "x_bins",
+     "label": "shells",
+     "kind": "int",
+     "default": 15,
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": "Profiles"
+    },
+    {
+     "key": "profile_min_cells",
+     "label": "min R200 (cells)",
+     "kind": "float",
+     "default": 2.0,
+     "choices": [],
+     "help": "profiles only for halos whose R200 spans at least this many grid cells",
+     "limits": [
+      0.0,
+      50.0,
+      2
+     ],
+     "row": "Profiles"
+    },
+    {
+     "key": "n_boot",
+     "label": "bootstrap",
+     "kind": "int",
+     "default": 200,
+     "choices": [],
+     "help": "bootstrap resamples over the halos",
+     "limits": [],
+     "row": "Statistics"
+    },
+    {
+     "key": "min_count",
+     "label": "min halos",
+     "kind": "int",
+     "default": 5,
+     "choices": [],
+     "help": "halos a mass bin needs for its stacked profile",
+     "limits": [],
+     "row": "Statistics"
+    },
+    {
+     "key": "seed",
+     "label": "seed",
+     "kind": "int",
+     "default": 0,
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": "Statistics"
+    },
+    {
+     "key": "boundary",
+     "label": "boundary",
+     "kind": "choice",
+     "default": "steepest",
+     "choices": [
+      "steepest",
+      "fraction"
+     ],
+     "help": "the phase-space boundary: steepest (where the stream count falls most steeply, the outermost caustic, found as the density's splashback radius is) or fraction (where the multi-stream fraction falls below the level)",
+     "limits": [],
+     "row": "Splashback"
+    },
+    {
+     "key": "boundary_level",
+     "label": "fraction level",
+     "kind": "float",
+     "default": 0.5,
+     "choices": [],
+     "help": "the multi-stream fraction of the fraction boundary",
+     "limits": [
+      0.05,
+      0.95,
+      2
+     ],
+     "row": "Splashback"
+    },
+    {
+     "key": "log_x_max",
+     "label": "log profiles to R200",
+     "kind": "float",
+     "default": 6.0,
+     "choices": [],
+     "help": "the log-spaced profiles (stream count, grid and particle density) from 0.1 R200 out to this",
+     "limits": [
+      1.5,
+      20.0,
+      1
+     ],
+     "row": "Splashback"
+    },
+    {
+     "key": "log_bins",
+     "label": "log bins",
+     "kind": "int",
+     "default": 60,
+     "choices": [],
+     "help": "log-spaced bins of those profiles (60: about Diemer & Kravtsov 2014's spacing)",
+     "limits": [],
+     "row": "Splashback"
+    },
+    {
+     "key": "sg_window",
+     "label": "slope window",
+     "kind": "int",
+     "default": 15,
+     "choices": [],
+     "help": "the Savitzky-Golay window of the log slopes, in bins (odd; 15 as More et al. 2015)",
+     "limits": [],
+     "row": "Splashback"
+    },
+    {
+     "key": "rho_min_particles",
+     "label": "min particles (density)",
+     "kind": "int",
+     "default": 1000,
+     "choices": [],
+     "help": "the particles' density profile only for halos with this many particles",
+     "limits": [],
+     "row": "Splashback"
+    },
+    {
+     "key": "dk14",
+     "label": "DK14 fit",
+     "kind": "choice",
+     "default": "fixed",
+     "choices": [
+      "fixed",
+      "free",
+      "none"
+     ],
+     "help": "fit Diemer & Kravtsov's (2014) profile to the stacked densities and take R_sp where it is steepest (O'Neil et al. 2021): fixed (beta and gamma as Diemer & Kravtsov, alpha from the peak height), free (all eight parameters) or none",
+     "limits": [],
+     "row": "Splashback"
+    },
+    {
+     "key": "rho_satellites",
+     "label": "satellites (density)",
+     "kind": "choice",
+     "default": "keep",
+     "choices": [
+      "keep",
+      "remove"
+     ],
+     "help": "the particles' density profiles with the satellite subhalos' particles (keep, as the stacked profiles of Diemer & Kravtsov and More et al.) or without them (the smooth matter, as Mansfield et al. 2017)",
+     "limits": [],
+     "row": "Splashback"
+    },
+    {
+     "key": "accretion",
+     "label": "splashback test",
+     "kind": "bool",
+     "default": false,
+     "choices": [],
+     "help": "each halo's accretion rate Gamma from the merger trees; the slopes, the splashback radius and the phase-space boundary per Gamma bin beside the fits of More, Diemer & Kravtsov (2015) and Diemer (2020)",
+     "limits": [],
+     "row": "Splashback"
+    },
+    {
+     "key": "gamma",
+     "label": "Gamma",
+     "kind": "choice",
+     "default": "dyn",
+     "choices": [
+      "dyn",
+      "dlna"
+     ],
+     "help": "dyn: over one crossing time (Diemer 2017's Gamma_dyn, what the Diemer 2020 fit takes); dlna: over ln a = ln 1.5 (More et al. 2015)",
+     "limits": [],
+     "row": "Splashback"
+    },
+    {
+     "key": "gamma_mass",
+     "label": "Gamma from",
+     "kind": "choice",
+     "default": "m200m",
+     "choices": [
+      "m200m",
+      "subhalo"
+     ],
+     "help": "the mass along the main branch: the group's M200m where the subhalo is its central, or SubhaloMass",
+     "limits": [],
+     "row": "Splashback"
+    },
+    {
+     "key": "gamma_edges",
+     "label": "Gamma bins",
+     "kind": "text",
+     "default": "0.5 1.5 3",
+     "choices": [],
+     "help": "edges of the accretion-rate bins, the first and last open",
+     "limits": [],
+     "row": "Splashback"
+    }
+   ]
+  },
+  {
+   "key": "tidaltorque",
+   "title": "Spin from tidal torques",
+   "script": "plot/plot_tidal_torque.py",
+   "per": "series",
+   "about": "Tidal-torque theory halo by halo (Porciani, Dekel & Hoffman 2002): each halo's spin predicted from its Lagrangian patch in the initial conditions (the inertia tensor and the tidal tensor at the Lagrangian radius) against the patch's initial spin and the halo's spin at the snapshot, the time linear growth must run, the scan over smoothing radii and the inertia axes against the tidal axes. Needs the group catalogue, the snapshot's particle IDs and velocities and the initial conditions.",
+   "output": "tidal_torque/<sim>",
+   "common": false,
+   "opts": [
+    {
+     "key": "halos",
+     "label": "kind",
+     "kind": "choice",
+     "default": "groups",
+     "choices": [
+      "groups",
+      "centrals"
+     ],
+     "help": "groups: every dark matter particle of each FoF group (as Porciani et al. 2002); centrals: each group's central subhalo, its bound particles",
+     "limits": [],
+     "row": "Halos"
+    },
+    {
+     "key": "mass",
+     "label": "mass",
+     "kind": "choice",
+     "default": "default",
+     "choices": [
+      "default",
+      "fof",
+      "m200c",
+      "m200m",
+      "subhalo"
+     ],
+     "help": "the mass of the mass bins; default: the FoF mass for groups, the subhalo mass for centrals (the Lagrangian radius always takes the particles' own mass)",
+     "limits": [],
+     "row": "Halos"
+    },
+    {
+     "key": "min_particles",
+     "label": "min particles",
+     "kind": "int",
+     "default": 300,
+     "choices": [],
+     "help": "halos with fewer particles are left out (below about 300 the spin's direction is mostly noise)",
+     "limits": [],
+     "row": "Halo cut"
+    },
+    {
+     "key": "mass_edges",
+     "label": "mass bins (Msun)",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "lower edges, space-separated, the last bin open; empty: 1, 10 and 100 times the smallest halo",
+     "limits": [],
+     "row": "Halo cut"
+    },
+    {
+     "key": "tidal_from",
+     "label": "contrast from",
+     "kind": "choice",
+     "default": "velocity",
+     "choices": [
+      "velocity",
+      "density"
+     ],
+     "help": "the initial contrast the tidal tensor comes from: velocity (-div v / (a H f), free of the glass's sampling noise) or density (the particles' own, cloud in cell)",
+     "limits": [],
+     "row": "Initial conditions"
+    },
+    {
+     "key": "grid",
+     "label": "grid cells",
+     "kind": "int",
+     "default": 0,
+     "choices": [],
+     "help": "cells per side of the initial fields; 0: the largest fast FFT size up to the particles' cube root, at most 512",
+     "limits": [],
+     "row": "Initial conditions"
+    },
+    {
+     "key": "smooth_factor",
+     "label": "top-hat / R_L",
+     "kind": "float",
+     "default": 1.0,
+     "choices": [],
+     "help": "the tidal tensor's top-hat radius in Lagrangian radii (1: Porciani et al.)",
+     "limits": [
+      0.05,
+      10.0,
+      2
+     ],
+     "row": "Tidal torques"
+    },
+    {
+     "key": "scale_scan",
+     "label": "scan (R_L)",
+     "kind": "text",
+     "default": "0.5 0.71 1 1.41 2",
+     "choices": [],
+     "help": "the comparisons also at these top-hat radii, in Lagrangian radii",
+     "limits": [],
+     "row": "Tidal torques"
+    },
+    {
+     "key": "cos_bins",
+     "label": "cosine bins",
+     "kind": "int",
+     "default": 20,
+     "choices": [],
+     "help": "bins of the cosine distributions",
+     "limits": [],
+     "row": "Statistics"
+    },
+    {
+     "key": "n_boot",
+     "label": "bootstrap",
+     "kind": "int",
+     "default": 200,
+     "choices": [],
+     "help": "bootstrap resamples over the halos",
+     "limits": [],
+     "row": "Statistics"
+    },
+    {
+     "key": "min_count",
+     "label": "min halos",
+     "kind": "int",
+     "default": 10,
+     "choices": [],
+     "help": "halos a mass bin needs for its statistics",
+     "limits": [],
+     "row": "Statistics"
+    },
+    {
+     "key": "seed",
+     "label": "seed",
+     "kind": "int",
+     "default": 0,
+     "choices": [],
+     "help": "",
+     "limits": [],
+     "row": "Statistics"
+    }
+   ]
+  },
+  {
+   "key": "satellites",
+   "title": "Satellite orbits",
+   "script": "plot/plot_satellites.py",
+   "per": "series",
+   "about": "The satellites' orbits about their hosts from the merger trees: first infall through R200, pericentres and apocentres, the class today (infalling, first approach, orbiting, backsplash) in the phase-space diagram with the time since infall, mass loss, pre-processing in other groups, the first apocentres (the splashback radius from orbits), the merging times against Boylan-Kolchin et al. (2008) and the infall directions against the tidal axes. Needs the merger trees (a density grid for the tidal axes).",
+   "output": "satellites/<sim>",
+   "common": false,
+   "opts": [
+    {
+     "key": "radius",
+     "label": "host radius",
+     "kind": "choice",
+     "default": "m200m",
+     "choices": [
+      "m200m",
+      "m200c"
+     ],
+     "help": "the hosts' R200 and M200: mean density (R200m, where the splashback radius is measured) or critical",
+     "limits": [],
+     "row": "Halos"
+    },
+    {
+     "key": "host_min_particles",
+     "label": "min particles (host)",
+     "kind": "int",
+     "default": 1000,
+     "choices": [],
+     "help": "hosts: FoF centrals whose M200 is at least this many particles",
+     "limits": [],
+     "row": "Halo cut"
+    },
+    {
+     "key": "min_particles",
+     "label": "min particles (satellite)",
+     "kind": "int",
+     "default": 100,
+     "choices": [],
+     "help": "satellites: at least this many particles, at their peak or now",
+     "limits": [],
+     "row": "Halo cut"
+    },
+    {
+     "key": "select",
+     "label": "cut on",
+     "kind": "choice",
+     "default": "peak",
+     "choices": [
+      "peak",
+      "now"
+     ],
+     "help": "the satellites' particle cut on their peak mass (the stripped ones stay in) or their mass now",
+     "limits": [],
+     "row": "Halo cut"
+    },
+    {
+     "key": "mass_edges",
+     "label": "host-mass bins (Msun)",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "lower edges, space-separated, the last bin open; empty: 1, 10 and 100 times the smallest host",
+     "limits": [],
+     "row": "Halo cut"
+    },
+    {
+     "key": "x_max",
+     "label": "reach (R200)",
+     "kind": "float",
+     "default": 3.0,
+     "choices": [],
+     "help": "distinct halos within this many R200 of a more massive host are its satellites too (FoF members always are): the backsplash halos",
+     "limits": [
+      1.0,
+      10.0,
+      1
+     ],
+     "row": "Satellites"
+    },
+    {
+     "key": "no_merged",
+     "label": "leave out merged",
+     "kind": "bool",
+     "default": false,
+     "choices": [],
+     "help": "leave out the satellites that merged into the hosts (their measured merging times against Boylan-Kolchin et al. 2008)",
+     "limits": [],
+     "row": "Satellites"
+    },
+    {
+     "key": "web",
+     "label": "tidal axes",
+     "kind": "choice",
+     "default": "auto",
+     "choices": [
+      "auto",
+      "tidal",
+      "none"
+     ],
+     "help": "the infall directions against the tidal axes at the host (Libeskind et al. 2014); auto: when the snapshot has a density grid",
+     "limits": [],
+     "row": "Satellites"
+    },
+    {
+     "key": "web_smooth_mpc",
+     "label": "tidal smoothing (Mpc)",
+     "kind": "float",
+     "default": 3.0,
+     "choices": [],
+     "help": "the tidal tensor's Gaussian smoothing",
+     "limits": [
+      0.0,
+      50.0,
+      1
+     ],
+     "row": "Satellites"
+    },
+    {
+     "key": "x_edges",
+     "label": "r / R200 bins",
+     "kind": "text",
+     "default": "0 0.25 0.5 0.75 1 1.25 1.5 2 2.5 3",
+     "choices": [],
+     "help": "edges of the r / R200 bins of the fractions today",
+     "limits": [],
+     "row": "Orbits"
+    },
+    {
+     "key": "t_edges",
+     "label": "infall-time bins (Gyr)",
+     "kind": "text",
+     "default": "0 1 2 3 4 6 8 10 14",
+     "choices": [],
+     "help": "edges of the time-since-infall bins of the mass loss",
+     "limits": [],
+     "row": "Orbits"
+    },
+    {
+     "key": "mu_edges",
+     "label": "mass-ratio bins",
+     "kind": "text",
+     "default": "0.003 0.01 0.03 0.1 0.3 1",
+     "choices": [],
+     "help": "edges of the infall mass-ratio bins of the merging times",
+     "limits": [],
+     "row": "Orbits"
+    },
+    {
+     "key": "splash_mu_max",
+     "label": "apocentres below ratio",
+     "kind": "float",
+     "default": 0.03,
+     "choices": [],
+     "help": "the first apocentres' percentiles take satellites below this infall mass ratio (little dynamical friction)",
+     "limits": [
+      0.0001,
+      1.0,
+      4
+     ],
+     "row": "Orbits"
+    },
+    {
+     "key": "n_examples",
+     "label": "example orbits",
+     "kind": "int",
+     "default": 8,
+     "choices": [],
+     "help": "example orbits about the most massive host",
+     "limits": [],
+     "row": "Orbits"
+    },
+    {
+     "key": "n_boot",
+     "label": "bootstrap",
+     "kind": "int",
+     "default": 200,
+     "choices": [],
+     "help": "bootstrap resamples over the hosts",
+     "limits": [],
+     "row": "Statistics"
+    },
+    {
+     "key": "min_count",
+     "label": "min satellites",
+     "kind": "int",
+     "default": 10,
+     "choices": [],
+     "help": "satellites a statistic needs",
+     "limits": [],
+     "row": "Statistics"
+    },
+    {
+     "key": "seed",
+     "label": "seed",
+     "kind": "int",
+     "default": 0,
+     "choices": [],
+     "help": "",
      "limits": [],
      "row": "Statistics"
     }
@@ -1334,14 +2455,29 @@
    "key": "hmf_x",
    "label": "mass function within R",
    "kind": "float",
-   "default": 1.0,
+   "default": 0.5,
    "choices": [],
-   "help": "the void mass function counts the halos within this many void radii",
+   "help": "the void mass function counts the halos within this many void radii (of the radius picked beside)",
    "limits": [
     0.1,
     10.0,
     2
    ],
+   "row": "Shells"
+  },
+  {
+   "key": "hmf_radius",
+   "label": "R",
+   "kind": "choice",
+   "default": "crossing",
+   "choices": [
+    "crossing",
+    "delta08",
+    "ridge",
+    "r_eff"
+   ],
+   "help": "crossing: R_v, where the mean density inside reaches the cosmic mean (half of it holds about half the mean halo density); delta08: where it reaches 0.2 of the mean (the deep interior: few voids, few halos)",
+   "limits": [],
    "row": "Shells"
   },
   {

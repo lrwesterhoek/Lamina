@@ -29,6 +29,11 @@ FIELDS = {**_IO_FIELDS, "scalar": ("scalar", 1, False), "scalar_gradient": ("sca
           "velocity_std": ("velStd", 1, False),
           # the optional mean-field grids 'lamina meanfield --extra' writes (MEAN_FIELD_EXTRA), listed when written
           **{nm: (sfx, k, False) for nm, (sfx, k, _den) in EXTRA_FIELDS.items()}}
+# (the Qt app, 20 Dec: the per-stream maps a '--ps-cell-streams' run writes from its records, or 'lamina streams' for
+# an older output: src/cell_stream_maps.h, the field table's 'aux' rows)
+FIELDS.update({"cell_streams": ("cellStreams", 1, True), "cell_streams_major": ("cellStreamsMajor", 1, True),
+               "stream1_density": ("stream1Den", 1, True), "stream2_density": ("stream2Den", 1, True),
+               "stream1_share": ("stream1Share", 1, True)})
 SCALE_EXP = {**_VELOCITY_SCALE_EXP, "velocity_std": 0.5}     # u-units -> peculiar km/s, as the velocity
 
 # the two families of a phase-space output's velocity derivatives, as a map's name says them (field_label)
@@ -65,6 +70,15 @@ FIELD_LABELS = {**{k: v for k, v in FIELD_LABELS.items() if list(FIELD_LABELS).i
                 "vorticity_rho": "vorticity (density-weighted)", "shear_rho": "shear (density-weighted)",
                 **{k: v for k, v in FIELD_LABELS.items() if list(FIELD_LABELS).index(k)
                    > list(FIELD_LABELS).index("mass_flux_divergence")}}
+# (the Qt app, 20 Dec: the per-stream maps, after the hidden streams in the menu)
+FIELD_LABELS = {**{k: v for k, v in FIELD_LABELS.items() if list(FIELD_LABELS).index(k)
+                   <= list(FIELD_LABELS).index("hidden_streams")},
+                "cell_streams": "streams in the cell (per-stream)",
+                "cell_streams_major": "streams covering ≥5% of the cell",
+                "stream1_density": "heaviest stream's density ρ₁/ρ̄", "stream2_density": "second stream's density ρ₂/ρ̄",
+                "stream1_share": "heaviest stream's share of the cell's mass",
+                **{k: v for k, v in FIELD_LABELS.items() if list(FIELD_LABELS).index(k)
+                   > list(FIELD_LABELS).index("hidden_streams")}}
 # what a map's values mean, where the label cannot say it (the field list's tooltips)
 _WRITTEN = " Written by the pipeline when asked for (MEAN_FIELD_EXTRA)."
 FIELD_HELP = {
@@ -72,6 +86,19 @@ FIELD_HELP = {
     "hidden_streams": "1 = the cell holds multi-stream volume its stream count misses (a fold "
                       "thinner than the sampling).\n2 = a tetrahedron too small to be sampled "
                       "left its mass here (usually of the same stream).\n3 = both.",
+    "cell_streams": "The streams a run with per-stream values (--ps-cell-streams) found in the cell: the sheet's "
+                    "pieces there that join without crossing a fold. Small fragments count too (most in the densest "
+                    "cells), so 'streams covering ≥5% of the cell' is the steadier count.",
+    "cell_streams_major": "The streams a run with per-stream values (--ps-cell-streams) found in the cell that cover at "
+                          "least 5% of its volume: the fragments a join leaves in dense cells drop out.",
+    "stream1_density": "The density of the stream holding most of the cell's mass (per-stream values, "
+                       "--ps-cell-streams): its mass in the cell over the volume it covers, / ρ̄. In a single-stream "
+                       "cell this is the density.",
+    "stream2_density": "The density of the stream holding the second-most mass in the cell (per-stream values, "
+                       "--ps-cell-streams): its mass in the cell over the volume it covers, / ρ̄; 0 where the cell "
+                       "holds one stream.",
+    "stream1_share": "The share of the cell's mass in its heaviest stream (per-stream values, --ps-cell-streams): 1 in "
+                     "a single-stream cell, lower where other streams overlap it.",
     "caustic": "1 = a fold caustic crosses the cell: a folded tetrahedron overlaps it (stream count above 1, or "
                "hidden-streams bit 1). Exact for every periodic phase-space run.",
     "scalar": "The particles' own value of the run's scalar dataset (SCALAR_DATASET, e.g. the potential): in standard "
@@ -262,7 +289,7 @@ def _ambiguous_dim(root: Path, plane: tuple[int, np.dtype], cube: tuple[int, np.
     d_plane = float(np.nanmedian(across_plane)) if np.isfinite(across_plane).any() else 0.0
     return 2 if d_plane < 0.8 * d_cube else 3
 # maps that are best on a log scale by default / diverging maps
-LOG_DEFAULT = {"density", "dispersion", "tet_touch"}
+LOG_DEFAULT = {"density", "dispersion", "tet_touch", "stream1_density", "stream2_density"}
 DIVERGING = {"divergence", "vorticity", "gradient", "shear", "divergence_streams", "vorticity_streams", "gradient_streams", "shear_streams", "mass_flux_divergence",
              "divergence_rho", "vorticity_rho", "shear_rho"} \
     | set(EXTRA_FIELDS)

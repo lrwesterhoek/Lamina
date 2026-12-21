@@ -220,7 +220,7 @@ void add_catalogue_options(po::options_description& opts, CatalogueOptions& o, I
         ("memory-gb", po::value(&o.memory_gb), "the memory the build may use (default: 60% of the RAM, the same every run)")
         ("estimator", po::value(&estimator), "a snapshot folder's grids: ps or dtfe (default: PS-DTFE when present)")
         ("box-mpc", po::value(&box_mpc), "the box side in Mpc, when the output does not say it")
-        ("cache-dir", po::value(&o.cache_dir), "where catalogues go when the grids' folder is not writable")
+        ("cache-dir", po::value(&o.cache_dir), "write catalogues here, never beside the data (a matching one beside the grids is still read); default: beside the grids when that folder is writable, else the cache")
         ("python", po::bool_switch(&o.python), "the void catalogue under the Python pipeline's rules (lamina voids --python)")
         ("smoothing", po::value(&o.smoothing), "the catalogue's smoothing of a periodic grid: real (default: three float32 passes as scipy's) or fourier (one product in Fourier space, the same kernel, rounded once; file tag _fourier)")
         ("gate", po::value(&o.gate), "the resolution gate: ellipsoid (default) or none, without its largest-semi-axis clause (the ungated voids; LAMINA_VOID_GATE=none)");

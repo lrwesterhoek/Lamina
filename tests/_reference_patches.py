@@ -143,6 +143,11 @@ def apply_app(app_module):
         refresh(self)
         self.o_lag_box.setEnabled(True)
         self.o_snap_form.setRowVisible(self.o_lag_box, self.custom.estimator == "ps")
+        # (the lattice's own rows while lattice cells are chosen; the cap while per-stream values are ticked)
+        lattice = self.custom.estimator == "ps" and self.o_cells.currentData() != "delaunay"
+        self.o_subdiv.setEnabled(lattice)
+        self.o_sites.setEnabled(lattice)
+        self.o_cstreams_cap.setEnabled(self.o_cstreams.isChecked())
 
     mw._build_left_pane, mw._tab_view, mw.refresh = _build_left_pane, _tab_view, _refresh
     more = mw._more_group
@@ -249,6 +254,103 @@ def apply_app(app_module):
         return g
 
     mw._more_group = _more_group
+    ps_group = mw._ps_options_group
+
+    def _ps_options_group(self, tab, *rows):
+        # the file page's PS-DTFE cells and per-stream values under its halo release (the Qt app, 20 Dec:
+        # src/app/job_tabs_build.cc new_method_rows, its words src/app/new_methods_ui.h = NEW_METHODS below)
+        g = ps_group(self, tab, *rows)
+        if tab == "custom":
+            _new_method_rows(self, g.layout())
+        return g
+
+    mw._ps_options_group = _ps_options_group
+
+
+# the file page's cells and per-stream values (src/app/new_methods_ui.h: the same words)
+NEW_METHODS = {
+    "cells": [
+        ("Delaunay tetrahedra (any start)", "delaunay",
+         "The particles' Delaunay tetrahedra in Lagrangian space: any start, a glass such as TNG's too (the default)"),
+        ("Curved cells on the particle lattice", "quadratic",
+         "Tri-quadratic cells through 27 particles of a cubic-lattice start, cut into straight tetrahedra: as accurate as straight cells on 2 to 3 times the particles. The start must be a lattice, which TNG's is not (see Lattice twin)"),
+        ("Straight cells on the particle lattice", "lattice-linear",
+         "The lattice cut into straight tetrahedra: the lattice path's check against the Delaunay cells"),
+    ],
+    "cells_tip": "Which cells the particles' sheet is cut into (--ps-elements)",
+    "cells_more": "Curved cells need a periodic box of n³ particles that started on a cubic lattice, the Exact deposit and only the density and velocity; they do not take a grid window, sample points, caustics or the halo release. On test boxes they were as accurate as straight cells on 2 to 3 times the particles; on CAMELS (8 times fewer particles) they halved the smoothed density error of straight cells.",
+    "subdivide_suffix": " sub-cubes per spacing",
+    "subdivide_tip": "Lattice cells are cut this many times per particle spacing into straight tetrahedra (--ps-subdivide; 2 by default, 4 checks convergence)",
+    "twin_text": "Lattice twin of a TNG box…",
+    "twin_tip": "A TNG box rebuilt from its own seed on a cubic lattice (monofonIC) and evolved with Gadget-4 (lamina twin): its snapshots take curved cells",
+    "sites": [
+        ("from the initial positions", "positions",
+         "Each particle's site is the lattice site nearest its initial position, which must lie within 0.45 spacings of it: an initial-conditions snapshot at high redshift"),
+        ("from the ParticleIDs", "ids",
+         "ID − min ID = (i n + j) n + k, as N-GenIC and monofonIC number a lattice (a lattice twin's snapshots): no initial positions needed"),
+        ("from the ParticleIDs, tiled (found from the initial positions)", "ids_auto",
+         "IDs that run tile by tile, as 2LPTic numbers a tiled grid (CAMELS: 8 tiles per axis): the tiling whose sites lie closest to the initial positions"),
+    ],
+    "sites_tip": "Where each particle's lattice site comes from (--ps-lattice-ids, --ps-lattice-tiles auto)",
+    "streams_text": "Each cell's streams: their count, densities and velocities",
+    "streams_tip": "Writes each cell's streams (--ps-cell-streams) and the maps Explore shows: the streams in each cell, those\ncovering at least 5% of it, the two heaviest streams' densities and the heaviest one's share of the mass",
+    "streams_more": "A stream is the part of the sheet in the cell that stays connected without crossing a fold. The records go to '.a_stream_n' and '.a_stream_rec'; './lamina streams' makes the maps again. On the Delaunay cells the run keeps about 40 bytes for every tetrahedron's piece of every cell (spilled to disk past a quarter of the memory) and takes about 2 to 3 times as long: on TNG50-3 at 512³ the middle 1/27 of the box held about 40 GB. Use a grid window or a modest grid.",
+    "cap_suffix": " streams a cell at most",
+    "cap_tip": "Past this many streams in a cell the last record holds the rest (the cap of --ps-cell-streams)",
+    "flat_text": "Thicken flat tetrahedra instead of dropping them",
+    "flat_tip": "A tetrahedron flatter than the degeneracy tolerance is stretched along its normal to twice the tolerance, so its mass stays in the grid (--ps-flat-tets; off: the grids stay as before)",
+}
+
+
+def _new_method_rows(w, f):
+    from PySide6.QtCore import Qt
+    from PySide6.QtWidgets import QCheckBox, QComboBox, QHBoxLayout, QPushButton, QSpinBox
+    import app_tabs
+    N = NEW_METHODS
+
+    def combo(choices, short, more=""):
+        c = QComboBox()
+        for text, data, tp in choices:
+            c.addItem(text, data)
+            c.setItemData(c.count() - 1, tp, Qt.ToolTipRole)
+        app_tabs.tip(c, short, more)
+        c.currentIndexChanged.connect(w._changed)
+        return c
+
+    def spin(lo, hi, value, suffix, short):
+        sb = QSpinBox()
+        sb.setMinimum(lo)
+        sb.setMaximum(hi)
+        sb.setValue(value)
+        sb.setSuffix(suffix)
+        app_tabs.tip(sb, short)
+        sb.valueChanged.connect(w._changed)
+        return sb
+
+    w.o_cells = combo(N["cells"], N["cells_tip"], N["cells_more"])
+    w.o_subdiv = spin(1, 16, 2, N["subdivide_suffix"], N["subdivide_tip"])
+    w.o_twin = QPushButton(N["twin_text"])
+    app_tabs.tip(w.o_twin, N["twin_tip"])
+    cr = QHBoxLayout()
+    for x in (w.o_cells, w.o_subdiv, w.o_twin):
+        cr.addWidget(x)
+    cr.addStretch(1)
+    f.addRow("Cells", cr)
+    w.o_sites = combo(N["sites"], N["sites_tip"])
+    f.addRow("Lattice sites", w.o_sites)
+    w.o_cstreams = QCheckBox(N["streams_text"])
+    app_tabs.tip(w.o_cstreams, N["streams_tip"], N["streams_more"])
+    w.o_cstreams.toggled.connect(w._changed)
+    w.o_cstreams_cap = spin(2, 1000, 16, N["cap_suffix"], N["cap_tip"])
+    sr = QHBoxLayout()
+    sr.addWidget(w.o_cstreams)
+    sr.addWidget(w.o_cstreams_cap)
+    sr.addStretch(1)
+    f.addRow("Per-stream values", sr)
+    w.o_flat = QCheckBox(N["flat_text"])
+    app_tabs.tip(w.o_flat, N["flat_tip"])
+    w.o_flat.toggled.connect(w._changed)
+    f.addRow("", w.o_flat)
 
 
 # the Grids and Pipeline tabs' optional mean-field ticks (src/app/job_tabs_build.cc): option, label, tooltip

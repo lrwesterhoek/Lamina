@@ -76,6 +76,12 @@ TessState tessellation_state(const std::string& cache, const std::string& snapsh
 // are all cached then never reads the snapshot)
 bool globals_recorded(const std::string& cache, const std::string& snapshot, const std::string& lagrangian = "");
 
+// the placed lattice of a '--ps-elements' run of this snapshot kept there (ps_lattice_cache.h): its size in bytes; a
+// lattice run with the same inputs reads it instead of the snapshot (the binary checks the whole key, this is a guess
+// for the estimate: the snapshot, the initial conditions when given, and the sites from the IDs or not)
+std::optional<uint64_t> lattice_cached(const std::string& cache, const std::string& snapshot, const std::string& lagrangian,
+                                       bool ids);
+
 // a partition's 64^3 occupancy map (grids.read_occupancy): its vertices and the buckets its streams reach ([i][j][k])
 inline constexpr int kOccN = 64;
 struct Occupancy {

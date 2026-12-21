@@ -18,7 +18,72 @@ struct PSCellGeometry
     double cellAbsDet;                 // |cellDet|
     Real   posMatInv[NO_DIM][NO_DIM];  // matrixInverse(Ax); filled only when checkSingularInverse is true
     bool   useVolumeRatioDensity;      // zero/negative-density hull vertex found (kept: non-periodic cloud surface)
+    // --ps-flat-tets: the tetrahedron was flatter than DEGENERATE_DET_TOL and is kept THICKENED (psThickenFlat): 'flat';
+    // or it fell below the tolerance and was dropped (the option off, or exactly coplanar): 'flatDropped'
+    bool   flat = false;
+    bool   flatDropped = false;
 };
+
+// --ps-flat-tets: a tetrahedron flatter than the degeneracy tolerance is a piece of the sheet at a fold, squashed to (nearly)
+// zero thickness: dropping it moves its mass (to its neighbours through the vertex degrees under --ps-vertex-mass, else out
+// of the grid). Kept instead, it is stretched along its own normal about its centroid until |det| = target: the edge
+// matrix's component along the normal scales by s, so the determinant scales by exactly s, the shape in the plane
+// (and so where its mass lies, up to the new thickness) stays, and a kept flat tet passes every later test as a tet at
+// the tolerance does (the inverse's relative test, the GPU kernels' float re-check). Its mass is the tet's own, whatever
+// its volume, so the deposit shares it out by the volume pieces of the thickened tet: in the limit, by the area its thin
+// slab covers in each cell. False (nothing changed) for an exactly coplanar tetrahedron, which has no normal profile.
+inline bool psThickenFlat(PSCellGeometry &g, double const target)
+{
+    if ( !( g.cellAbsDet > 0. ) || !( target > g.cellAbsDet ) ) return false;
+#if NO_DIM==3
+    // the normal: the largest of the edge pairs' cross products (any well-conditioned pair gives the same plane)
+    double n[3] = { 0., 0., 0. }, best = -1.;
+    for (int a = 0; a < 3; ++a)
+    {
+        int const b = (a + 1) % 3;
+        double const c[3] = { g.Ax[a][1]*g.Ax[b][2] - g.Ax[a][2]*g.Ax[b][1],
+                              g.Ax[a][2]*g.Ax[b][0] - g.Ax[a][0]*g.Ax[b][2],
+                              g.Ax[a][0]*g.Ax[b][1] - g.Ax[a][1]*g.Ax[b][0] };
+        double const c2 = c[0]*c[0] + c[1]*c[1] + c[2]*c[2];
+        if ( c2 > best ) { best = c2; n[0] = c[0]; n[1] = c[1]; n[2] = c[2]; }
+    }
+    if ( !( best > 0. ) ) return false;
+    double const inv = 1. / std::sqrt( best );
+    for (int d = 0; d < 3; ++d) n[d] *= inv;
+#else
+    // 2D: the line's normal from its longest edge
+    int lo = 0;
+    double l0 = g.Ax[0][0]*g.Ax[0][0] + g.Ax[0][1]*g.Ax[0][1], l1 = g.Ax[1][0]*g.Ax[1][0] + g.Ax[1][1]*g.Ax[1][1];
+    if ( l1 > l0 ) { lo = 1; l0 = l1; }
+    if ( !( l0 > 0. ) ) return false;
+    double n[2] = { -g.Ax[lo][1] / std::sqrt( l0 ), g.Ax[lo][0] / std::sqrt( l0 ) };
+#endif
+    double const s = target / g.cellAbsDet;
+    // heights above the plane through the centroid (in the vertex-0 frame: vertex 0 at the origin)
+    double c[NO_DIM] = {};
+    for (int v = 0; v < NO_DIM; ++v)
+        for (int d = 0; d < NO_DIM; ++d) c[d] += g.Ax[v][d] / double(NO_DIM + 1);
+    double h[NO_DIM+1];
+    h[0] = 0.;
+    for (int d = 0; d < NO_DIM; ++d) h[0] -= c[d] * n[d];
+    for (int v = 0; v < NO_DIM; ++v)
+    {
+        h[v+1] = 0.;
+        for (int d = 0; d < NO_DIM; ++d) h[v+1] += ( g.Ax[v][d] - c[d] ) * n[d];
+    }
+    PosReal p[NO_DIM+1][NO_DIM];
+    for (int v = 0; v <= NO_DIM; ++v)
+        for (int d = 0; d < NO_DIM; ++d)
+            p[v][d] = g.eulerPos[v][d] + PosReal( ( s - 1. ) * h[v] * n[d] );
+    for (int v = 0; v <= NO_DIM; ++v)
+        for (int d = 0; d < NO_DIM; ++d) g.eulerPos[v][d] = p[v][d];
+    for (int v = 0; v < NO_DIM; ++v)
+        for (int i = 0; i < NO_DIM; ++i)
+            g.Ax[v][i] = double(g.eulerPos[v+1][i]) - double(g.eulerPos[0][i]);
+    g.cellDet = determinant(g.Ax);
+    g.cellAbsDet = std::fabs(g.cellDet);
+    return g.cellAbsDet >= target * 0.5;
+}
 
 // Runs the filter chain on one cell; false = skip it, else 'g' holds the wrapped geometry. checkSingularInverse also
 // drops a zero matrixInverse() (it reads as "inside" for the whole bbox; the Metal kernel mirrors it, keep the two in step).
@@ -192,7 +257,16 @@ inline bool psFilterCell(CellT &cell,
             maxAvgEdge2 = std::max(maxAvgEdge2, avgEdge2);
         }
         double edgeScale = maxAvgEdge2 * std::sqrt(maxAvgEdge2); // (max over vertices of the mean edge)^3
-        if (g.cellAbsDet < DEGENERATE_DET_TOL * edgeScale) { return false; }
+        if (g.cellAbsDet < DEGENERATE_DET_TOL * edgeScale)
+        {
+            // --ps-flat-tets: keep it, thickened to twice the tolerance (a margin against the edge scale's own change)
+            if ( !userOptions.psFlatTets || !psThickenFlat( g, 2. * DEGENERATE_DET_TOL * edgeScale ) )
+            {
+                g.flatDropped = true;
+                return false;
+            }
+            g.flat = true;
+        }
     }
 
     if ( checkSingularInverse )

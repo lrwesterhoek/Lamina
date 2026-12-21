@@ -42,8 +42,16 @@ GroupcatHeader groupcat_header(const std::filesystem::path& sim_root, int64_t sn
 // groupcat.subhalo_particle_range for several subhalos of one snapshot: (global offset, length) of each one's dark
 // matter particles in the group-ordered snapshot. Throws DataMissing without a catalogue (or an unreadable one),
 // std::runtime_error when a subhalo is not in it or lies outside its group's contiguous range (a damaged catalogue).
+// With 'groups', also each subhalo's FoF group's (offset, length): its members, satellites and fuzz with it.
 std::vector<std::pair<int64_t, int64_t>> subhalo_particle_ranges(const std::filesystem::path& sim_root, int64_t snap,
-                                                                 const std::vector<int64_t>& subfind_ids);
+                                                                 const std::vector<int64_t>& subfind_ids,
+                                                                 std::vector<std::pair<int64_t, int64_t>>* groups = nullptr);
+
+// The dark matter particles of every group's satellite subhalos in the group-ordered snapshot: for each group with more
+// than one subhalo, [offset + its central's length, offset + all its subhalos' lengths) (a group's particles come by
+// subhalo, the central first, then the fuzz). Sorted and disjoint, (begin, end). Throws DataMissing without a
+// catalogue (or an unreadable one), std::runtime_error when its columns disagree (a damaged catalogue).
+std::vector<std::pair<int64_t, int64_t>> satellite_particle_ranges(const std::filesystem::path& sim_root, int64_t snap);
 
 // The dark matter coordinates of one snapshot, as groupcat.read_subhalo_coordinates reads them: the raw chunks
 // snap_NNN.K.hdf5 by K, else the merged combined_NNN.hdf5 (h-free: times its HubbleParam, back to ckpc/h). A chunk's
@@ -56,8 +64,17 @@ public:
     // (step = length / max_particles + 1) above max_particles; empty for length 0. Throws DataMissing when the chunks
     // end early or one cannot be opened.
     std::vector<double> coordinates(int64_t offset, int64_t length, int64_t max_particles);
+    // The dark matter particles of all the files (each header read once). Throws DataMissing when one cannot be opened.
+    int64_t total();
+    // The velocities of the same particles as the snapshot stores them (km/s over sqrt(a): times sqrt(a) the peculiar
+    // velocity), (length, 3) row-major, every one; and their ParticleIDs. Throw as coordinates() does.
+    std::vector<float> velocities(int64_t offset, int64_t length);
+    std::vector<uint64_t> ids(int64_t offset, int64_t length);
 
 private:
+    // rows [offset, offset + length) of PartType1/<field> across the files into dst (what: 0 double x 3, 1 float x 3,
+    // 2 uint64)
+    void read_field(const std::string& field, int what, int64_t offset, int64_t length, void* dst);
     std::vector<std::string> files_;
     std::vector<int64_t> count_;      // particles per file, -1 until its header is read
     double h_rescale_ = 1.0;

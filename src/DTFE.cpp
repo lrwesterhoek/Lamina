@@ -243,6 +243,9 @@ struct DTFE_State {
 #include "dtfe/ps_partition_setup.cc"
 #include "dtfe/ps_partition_loop.cc"
 #include "dtfe/ps_partitioned_run.cc"
+#include "dtfe/ps_cell_stream_maps.cc"
+#include "dtfe/ps_lattice_run.cc"
+#include "dtfe/ps_cell_streams_finish.cc"
 #endif // PHASE_SPACE
 
 #include "dtfe/std_partitioned_run.cc"
@@ -329,6 +332,17 @@ void DTFE(vector<Particle_data> *allParticles,
     lagBoxGlobal.assign(Real(0.));
     bool hasLagrangianPeriodicCopies = false;
     psCloudNormalization( state, userOptions );
+#if NO_DIM==3
+    // lattice elements (--ps-elements quadratic / lattice-linear): no tessellation, the lattice's own cells
+    if ( userOptions.psElements != "delaunay" )
+    {
+        psResolveWindow( state, userOptions );   // --grid-window's cell range (the header's box is final here)
+        psLatticeRun( state, userOptions, aQuantities );
+        dtfeFinishFields( state, userOptions, uQuantities, aQuantities );
+        return;
+    }
+    psCellStreamsBegin( state, userOptions );   // --ps-cell-streams on the Delaunay path (before the periodic copies)
+#endif
     psLagrangianPeriodicSetup( state, userOptions, lagBoxGlobal, hasLagrangianPeriodicCopies );
 #endif
 
@@ -368,6 +382,9 @@ void DTFE(vector<Particle_data> *allParticles,
     }
 
     dtfeFinishFields( state, userOptions, uQuantities, aQuantities );
+#if defined(PHASE_SPACE) && NO_DIM==3
+    psCellStreamsFinish( userOptions, aQuantities );
+#endif
 }
 
 

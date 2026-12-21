@@ -314,4 +314,26 @@ void copy_attrs(hid_t src, hid_t dst) {
     for (const auto& n : attr_names(src)) copy_attr(src, n, dst);
 }
 
+std::optional<double> swift_header_value(hid_t file, const std::string& name) {
+    static const std::pair<const char*, const char*> kCosmology[] = {
+        {"HubbleParam", "h"}, {"Omega0", "Omega_m"}, {"OmegaLambda", "Omega_lambda"}};
+    try {
+        if (!is_group(file, "Header") || !is_group(file, "Cosmology")) return std::nullopt;
+        const Id hdr = open_group(file, "Header");
+        if (!has_attr(hdr, "Scale-factor")) return std::nullopt;
+        auto first = [](hid_t obj, const std::string& n) -> std::optional<double> {
+            if (!has_attr(obj, n)) return std::nullopt;
+            const auto v = attr_doubles(obj, n);
+            return v.empty() ? std::nullopt : std::optional<double>(v[0]);
+        };
+        if (name == "Time") return first(hdr, "Scale-factor");
+        if (name == "BoxSize") return first(hdr, "BoxSize");
+        for (const auto& [gadget, swift] : kCosmology)
+            if (name == gadget) return first(open_group(file, "Cosmology"), swift);
+    } catch (const std::exception&) {
+        H5Eclear2(H5E_DEFAULT);
+    }
+    return std::nullopt;
+}
+
 }  // namespace lamina::h5

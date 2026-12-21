@@ -99,6 +99,32 @@ class PlotSpec:
                 a += [flag, str(v)]
         return a
 
+    def _set_args(self, key) -> list[str]:
+        """A halo analysis set's own options (its opts less the void ones of _void_args): a flag only for a value
+        other than its default, the flag the option's name."""
+        a = []
+        for o in _rs.FIGURE_SET[key].opts:
+            if o.key in ("radius", "keep_overlaps", "smooth_mpc"):          # _void_args
+                continue
+            v = self.opt(key, o.key)
+            flag = "--" + o.key.replace("_", "-")
+            if o.kind == "text":
+                words = _rs.words(v)
+                if words != _rs.words(o.default):
+                    a += [flag, *words]
+            elif o.kind == "float":
+                if float(v) != float(o.default):
+                    a += [flag, f"{float(v):g}"]
+            elif o.kind == "int":
+                if int(v) != int(o.default):
+                    a += [flag, str(int(v))]
+            elif o.kind == "bool":
+                if bool(v) != bool(o.default):
+                    a.append(flag)
+            elif str(v) != str(o.default):
+                a += [flag, str(v)]
+        return a
+
     @staticmethod
     def _numbers(text, kind=float) -> list | None:
         """'2, 4 8' -> [2, 4, 8]; None when a word is no number of that kind."""
@@ -306,11 +332,44 @@ class PlotSpec:
                     a += ["--max-particles", str(int(self.opt(key, "max_particles")))]
                 if self.opt(key, "environment") and self.opt(key, "raw"):
                     a.append("--raw")
+                radii = _rs.words(self.opt(key, "env_smooth"))         # the additions
+                if radii:
+                    a += ["--env-smooth", *radii]
+                if float(self.opt(key, "tidal_smooth")) > 0:
+                    a += ["--tidal-smooth", f"{float(self.opt(key, 'tidal_smooth')):g}"]
+                if self.opt(key, "voids"):
+                    a.append("--voids")
+                if self.opt(key, "shape_iterative"):
+                    a.append("--shape-iterative")
+                fr = _rs.words(self.opt(key, "shape_radii"))           # the evolution
+                if fr:
+                    a += ["--shape-radii", *fr]
+                    if self.opt(key, "shape_region") != "shell":
+                        a += ["--shape-region", str(self.opt(key, "shape_region"))]
+                if (self.opt(key, "shape_iterative") or fr) and self.opt(key, "shape_weight") != "unweighted":
+                    a += ["--shape-weight", str(self.opt(key, "shape_weight"))]
+                if int(self.opt(key, "images")) > 0:
+                    a += ["--images", str(int(self.opt(key, "images")))]
+                    if self.opt(key, "image_scale") != "r200c":
+                        a += ["--image-scale", str(self.opt(key, "image_scale"))]
+                    if self.opt(key, "animate") != "none":
+                        a += ["--animate", str(self.opt(key, "animate"))]
+                if self.opt(key, "tree"):
+                    a.append("--tree")
+                    if float(self.opt(key, "tree_min_ratio")) != 0.001:
+                        a += ["--tree-min-ratio", f"{float(self.opt(key, 'tree_min_ratio')):g}"]
                 out.append(_rs.Step(name, a, env))
             elif key == "voidhalos":
                 a = base + ["--sim", self.sim, "--snaps", *map(str, snaps)] + self._common()
                 out.append(_rs.Step(f"{name} {len(snaps)} snapshots", a + self._void_args(key) + self._halo_args(key),
                                     env))
+            elif key in ("haloassembly", "phasehalos"):
+                a = base + ["--sim", self.sim, "--snaps", *map(str, snaps)] + self._common()
+                out.append(_rs.Step(f"{name} {len(snaps)} snapshots", a + self._void_args(key) + self._set_args(key),
+                                    env))
+            elif key in ("tidaltorque", "satellites"):
+                a = base + ["--sim", self.sim, "--snaps", *map(str, snaps)]
+                out.append(_rs.Step(f"{name} {len(snaps)} snapshots", a + self._set_args(key), env))
             elif key == "core":
                 mode = str(self.opt(key, "mode"))
                 a = base + [mode]
@@ -383,6 +442,14 @@ class PlotSpec:
             if not (sp / "Merger Trees").is_dir() and not any(sp.glob("trees*")):
                 out.append(("warning", f"no merger trees under {sp}; the tracking figures need them "
                                        "(Data tab: merger trees)"))
+        if "satellites" in self.sets and not (sp / "Merger Trees").is_dir() and \
+                not (sp / "postprocessing" / "trees" / "SubLink").is_dir():
+            out.append(("warning", f"no merger trees under {sp}; the satellite figures need them "
+                                   "(Data tab: merger trees)"))
+        if "tidaltorque" in self.sets and not any((sp / f).is_file() for f in (
+                "combined_ics.hdf5", "ics/combined_ics.hdf5", "ics.hdf5", "snap_ics.hdf5", "ics/ics.hdf5")):
+            out.append(("warning", f"no initial conditions under {sp}; the tidal-torque figures need them "
+                                   "(Data tab: initial conditions)"))
         if "core" in self.sets and self.opt("core", "mode") in ("all", "compute", "export"):
             missing = [n for n in snaps if not _rs.has_grids(sp / f"snapdir_{n:03d}", "dtfe", "")]
             if missing:

@@ -37,11 +37,17 @@ int run_shear(int argc, char** argv);       // the shear's magnitude and triaxia
 int run_track(int argc, char** argv);       // voids followed back in time (merger-tree tracers or member particles)
 int run_halos(int argc, char** argv);       // subhalos followed back along their merger-tree branch
 int run_void_halos(int argc, char** argv);  // halos in and around the voids: profiles, bias, census, mass function
+int run_halo_assembly(int argc, char** argv);   // halo formation, accretion, mergers against r / R_v and web class
+int run_phase_halos(int argc, char** argv);     // halos in the phase-space fields (stream count, caustic class, FoF)
+int run_tidal_torque(int argc, char** argv);    // tidal-torque theory per halo: spin predicted from the ICs vs final
+int run_satellites(int argc, char** argv);       // satellite orbits: infall, pericentres, backsplash, merging times
 int run_slices(int argc, char** argv);      // the density, velocity, divergence and shear maps of the middle slices
 int run_export(int argc, char** argv);      // the void catalogue as CSV + HDF5 with units and settings
 int run_run(int argc, char** argv);         // the batch drivers (run_ps_dtfe.sh, run_dtfe.sh): their dry run
 int run_runs(int argc, char** argv);        // earlier runs read back from their run logs (the Runs browser)
 int run_job(int argc, char** argv);
+int run_streams(int argc, char** argv);     // the per-stream maps of a --ps-cell-streams output (src/cell_stream_maps.h)
+int run_twin(int argc, char** argv);        // a lattice-start twin of a TNG box (monofonIC + Gadget-4 settings, runs, seed check)
 int run_explore(int argc, char** argv);     // the Explore tab's data side: runs with grids, what their grids are         // the launcher's run jobs worked out (settings, checks, commands, steps)
 
 }  // namespace lamina

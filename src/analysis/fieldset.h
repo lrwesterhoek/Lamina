@@ -116,6 +116,10 @@ struct SnapshotMeta {
 // The header of a combined_*.hdf5 (FieldSet._read_meta): h-free Mpc and 1e10 Msun.
 SnapshotMeta read_snapshot_meta(const std::string& combined);
 std::string first_combined_in(const std::string& dir);       // sorted combined_*.hdf5, '' when none
+// A snapshot folder's grid set named '<base><size>' (ps_output1024.*, output512.*) when it has no plain '<base>.*' set:
+// the prefix whose density grid (.a_den, else .den) is the largest file (the finest grid; equal sizes: the first name),
+// '' when there is none.
+std::string sized_grid_prefix(const std::string& dir, const std::string& base);
 
 // The data root and simulation folders (dtfelib.cli): LAMINA_DATA_ROOT (~ expanded; throws without one), a simulation's
 // folder flat <root>/<sim> or per family <root>/<family>/<sim> (an existing one wins), its snapdir_NNN.

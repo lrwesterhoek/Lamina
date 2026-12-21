@@ -1641,8 +1641,12 @@ VOID_HALO_OPTS = (
     Opt("x_max", "out to R", "float", 3.0, help="the outermost shell, in void radii", limits=(0.5, 20.0, 2),
         row=SHELL_ROW),
     Opt("x_bins", "shells", "int", 30, row=SHELL_ROW),
-    Opt("hmf_x", "mass function within R", "float", 1.0,
-        help="the void mass function counts the halos within this many void radii", limits=(0.1, 10.0, 2),
+    Opt("hmf_x", "mass function within R", "float", 0.5,
+        help="the void mass function counts the halos within this many void radii (of the radius picked beside)",
+        limits=(0.1, 10.0, 2), row=SHELL_ROW),
+    Opt("hmf_radius", "R", "choice", "crossing", ("crossing", "delta08", "ridge", "r_eff"),
+        help="crossing: R_v, where the mean density inside reaches the cosmic mean (half of it holds about half the "
+             "mean halo density); delta08: where it reaches 0.2 of the mean (the deep interior: few voids, few halos)",
         row=SHELL_ROW),
     Opt("fit_x", "fit to R", "float", 0.0, help="the linear bias fit uses the shells out to here; 0: all",
         limits=(0.0, 20.0, 2), row=BIAS_ROW),
@@ -1661,6 +1665,177 @@ VOID_HALO_OPTS = (
     Opt("min_count", "min voids", "int", 5, help="voids a size bin needs to be stacked", row=STATS_ROW),
     Opt("seed", "seed", "int", 0, help="seed of the bootstrap and the random spheres", row=STATS_ROW),
 )
+
+# the halo analyses' options (plot_halo_assembly.py, plot_phase_halos.py: their DEFAULTS; only a changed value reaches
+# the command, each option its script's flag of the same name)
+_HALO_KIND = lambda dflt: (                                                          # noqa: E731
+    Opt("halos", "kind", "choice", dflt, (dflt,) + tuple(k for k in ("groups", "centrals", "subhalos") if k != dflt),
+        help="groups: FoF groups; centrals: each group's central subhalo; subhalos: every subhalo", row=HALO_ROW),
+    Opt("mass", "mass", "choice", "default", ("default", "m200c", "m200m", "fof", "subhalo"),
+        help="default: M200c for groups, the subhalo mass otherwise; subhalos have only their own mass",
+        row=HALO_ROW),
+    Opt("halo_source", "from", "choice", "auto", ("auto", "catalogue", "trees"),
+        help="auto: the snapshot's group catalogue when it has one, else the merger trees", row=HALO_ROW),
+    Opt("min_particles", "min particles", "int", 100, help="halos with fewer particles are left out", row=CUT_ROW),
+    Opt("mass_edges", "mass bins (Msun)", "text", "",
+        help="lower edges, space-separated, the last bin open; empty: 1, 10 and 100 times the smallest halo",
+        row=CUT_ROW))
+ASSEMBLY_ROW, WEB_ROW = "Assembly", "Environment"
+HALO_ASSEMBLY_OPTS = _HALO_KIND("centrals") + (
+    Opt("formation_fraction", "formation at M/M0", "float", 0.5,
+        help="z_f: where the main branch first falls below this fraction of today's mass", limits=(0.05, 0.95, 2),
+        row=ASSEMBLY_ROW),
+    Opt("accretion_dlna", "accretion over dln a", "float", 0.405465,
+        help="Gamma = dlnM/dlna over this step back in ln a (default ln 1.5)", limits=(0.01, 3.0, 6), row=ASSEMBLY_ROW),
+    Opt("major_ratio", "major merger", "float", 0.25, help="the smallest maxpast mass ratio of a major merger",
+        limits=(0.01, 1.0, 3), row=ASSEMBLY_ROW),
+    Opt("minor_ratio", "minor merger", "float", 0.1, help="the smallest of a minor one", limits=(0.001, 1.0, 3),
+        row=ASSEMBLY_ROW),
+    Opt("merger_z", "mergers since z", "float", 2.0, help="mergers are counted since this redshift",
+        limits=(0.0, 20.0, 2), row=ASSEMBLY_ROW),
+    Opt("web", "web class", "choice", "tidal", ("tidal", "caustic", "none"),
+        help="tidal: the eigenvalues of the tidal tensor at the halo (Hahn et al. 2007); caustic: the collapse "
+             "class of a run with caustics; none", row=WEB_ROW),
+    Opt("web_smooth_mpc", "tidal smoothing (Mpc)", "float", 3.0, limits=(0.0, 50.0, 2), row=WEB_ROW),
+    Opt("lambda_th", "lambda_th", "float", 0.0, help="the web class's eigenvalue threshold", limits=(-5.0, 5.0, 3),
+        row=WEB_ROW),
+    Opt("x_edges", "r / R_v bins", "text", "0 0.5 1 1.5 2 3 5",
+        help="edges of the nearest-void distance bins, in void radii, the last bin open", row=WEB_ROW),
+    Opt("sample", "Voids", "choice", "resolved", ("resolved", "deep"),
+        help="deep: only the voids whose centre is below the deep-void threshold"),
+    _RADIUS, _OVERLAPS, _SMOOTH_MPC,
+    Opt("rank_dex", "rank at fixed mass (dex)", "float", 0.2,
+        help="z_f and Gamma ranked among the halos within mass bins this wide", limits=(0.01, 2.0, 3), row=STATS_ROW),
+    Opt("n_boot", "bootstrap", "int", 200, help="bootstrap resamples over the halos", row=STATS_ROW),
+    Opt("min_count", "min halos", "int", 10, help="halos a bin needs to be stacked", row=STATS_ROW),
+    Opt("seed", "seed", "int", 0, row=STATS_ROW),
+)
+PHASE_ROW, PROFILE_ROW, SPLASH_ROW = "Phase space", "Profiles", "Splashback"
+PHASE_HALO_OPTS = _HALO_KIND("groups") + (
+    Opt("streams", "stream count", "choice", "streams", ("streams", "cell_streams"),
+        help="streams: the run's volume-averaged stream count; cell_streams: the streams found per cell "
+             "(--ps-cell-streams or lamina streams)", row=PHASE_ROW),
+    Opt("stream_edges", "stream bins", "text", "3 10 30 100",
+        help="edges of the multi-stream bins after the single-stream one, the last open", row=PHASE_ROW),
+    Opt("particles", "particles", "choice", "auto", ("auto", "yes", "no"),
+        help="every particle in its cell for the FoF / non-FoF split (auto: when the chunks are on disk)",
+        row=PHASE_ROW),
+    Opt("x_max", "out to R200", "float", 3.0, help="the outermost profile shell", limits=(0.5, 20.0, 2),
+        row=PROFILE_ROW),
+    Opt("x_bins", "shells", "int", 15, row=PROFILE_ROW),
+    Opt("profile_min_cells", "min R200 (cells)", "float", 2.0,
+        help="profiles only for halos whose R200 spans at least this many grid cells", limits=(0.0, 50.0, 2),
+        row=PROFILE_ROW),
+    Opt("n_boot", "bootstrap", "int", 200, help="bootstrap resamples over the halos", row=STATS_ROW),
+    Opt("min_count", "min halos", "int", 5, help="halos a mass bin needs for its stacked profile", row=STATS_ROW),
+    Opt("seed", "seed", "int", 0, row=STATS_ROW),
+    Opt("boundary", "boundary", "choice", "steepest", ("steepest", "fraction"),
+        help="the phase-space boundary: steepest (where the stream count falls most steeply, the outermost caustic, "
+             "found as the density's splashback radius is) or fraction (where the multi-stream fraction falls below "
+             "the level)", row=SPLASH_ROW),
+    Opt("boundary_level", "fraction level", "float", 0.5, help="the multi-stream fraction of the fraction boundary",
+        limits=(0.05, 0.95, 2), row=SPLASH_ROW),
+    Opt("log_x_max", "log profiles to R200", "float", 6.0,
+        help="the log-spaced profiles (stream count, grid and particle density) from 0.1 R200 out to this",
+        limits=(1.5, 20.0, 1), row=SPLASH_ROW),
+    Opt("log_bins", "log bins", "int", 60,
+        help="log-spaced bins of those profiles (60: about Diemer & Kravtsov 2014's spacing)", row=SPLASH_ROW),
+    Opt("sg_window", "slope window", "int", 15,
+        help="the Savitzky-Golay window of the log slopes, in bins (odd; 15 as More et al. 2015)", row=SPLASH_ROW),
+    Opt("rho_min_particles", "min particles (density)", "int", 1000,
+        help="the particles' density profile only for halos with this many particles", row=SPLASH_ROW),
+    Opt("dk14", "DK14 fit", "choice", "fixed", ("fixed", "free", "none"),
+        help="fit Diemer & Kravtsov's (2014) profile to the stacked densities and take R_sp where it is steepest "
+             "(O'Neil et al. 2021): fixed (beta and gamma as Diemer & Kravtsov, alpha from the peak height), free (all "
+             "eight parameters) or none", row=SPLASH_ROW),
+    Opt("rho_satellites", "satellites (density)", "choice", "keep", ("keep", "remove"),
+        help="the particles' density profiles with the satellite subhalos' particles (keep, as the stacked profiles "
+             "of Diemer & Kravtsov and More et al.) or without them (the smooth matter, as Mansfield et al. 2017)",
+        row=SPLASH_ROW),
+    Opt("accretion", "splashback test", "bool", False,
+        help="each halo's accretion rate Gamma from the merger trees; the slopes, the splashback radius and the "
+             "phase-space boundary per Gamma bin beside the fits of More, Diemer & Kravtsov (2015) and Diemer (2020)",
+        row=SPLASH_ROW),
+    Opt("gamma", "Gamma", "choice", "dyn", ("dyn", "dlna"),
+        help="dyn: over one crossing time (Diemer 2017's Gamma_dyn, what the Diemer 2020 fit takes); dlna: over "
+             "ln a = ln 1.5 (More et al. 2015)", row=SPLASH_ROW),
+    Opt("gamma_mass", "Gamma from", "choice", "m200m", ("m200m", "subhalo"),
+        help="the mass along the main branch: the group's M200m where the subhalo is its central, or SubhaloMass",
+        row=SPLASH_ROW),
+    Opt("gamma_edges", "Gamma bins", "text", "0.5 1.5 3",
+        help="edges of the accretion-rate bins, the first and last open", row=SPLASH_ROW),
+)
+TORQUE_ROW, IC_ROW = "Tidal torques", "Initial conditions"
+TIDAL_TORQUE_OPTS = (
+    Opt("halos", "kind", "choice", "groups", ("groups", "centrals"),
+        help="groups: every dark matter particle of each FoF group (as Porciani et al. 2002); centrals: each group's "
+             "central subhalo, its bound particles", row=HALO_ROW),
+    Opt("mass", "mass", "choice", "default", ("default", "fof", "m200c", "m200m", "subhalo"),
+        help="the mass of the mass bins; default: the FoF mass for groups, the subhalo mass for centrals (the "
+             "Lagrangian radius always takes the particles' own mass)", row=HALO_ROW),
+    Opt("min_particles", "min particles", "int", 300,
+        help="halos with fewer particles are left out (below about 300 the spin's direction is mostly noise)",
+        row=CUT_ROW),
+    Opt("mass_edges", "mass bins (Msun)", "text", "",
+        help="lower edges, space-separated, the last bin open; empty: 1, 10 and 100 times the smallest halo",
+        row=CUT_ROW),
+    Opt("tidal_from", "contrast from", "choice", "velocity", ("velocity", "density"),
+        help="the initial contrast the tidal tensor comes from: velocity (-div v / (a H f), free of the glass's "
+             "sampling noise) or density (the particles' own, cloud in cell)", row=IC_ROW),
+    Opt("grid", "grid cells", "int", 0,
+        help="cells per side of the initial fields; 0: the largest fast FFT size up to the particles' cube root, at "
+             "most 512", row=IC_ROW),
+    Opt("smooth_factor", "top-hat / R_L", "float", 1.0,
+        help="the tidal tensor's top-hat radius in Lagrangian radii (1: Porciani et al.)", limits=(0.05, 10.0, 2),
+        row=TORQUE_ROW),
+    Opt("scale_scan", "scan (R_L)", "text", "0.5 0.71 1 1.41 2",
+        help="the comparisons also at these top-hat radii, in Lagrangian radii", row=TORQUE_ROW),
+    Opt("cos_bins", "cosine bins", "int", 20, help="bins of the cosine distributions", row=STATS_ROW),
+    Opt("n_boot", "bootstrap", "int", 200, help="bootstrap resamples over the halos", row=STATS_ROW),
+    Opt("min_count", "min halos", "int", 10, help="halos a mass bin needs for its statistics", row=STATS_ROW),
+    Opt("seed", "seed", "int", 0, row=STATS_ROW),
+)
+SAT_ROW, ORBIT_ROW = "Satellites", "Orbits"
+SATELLITE_OPTS = (
+    Opt("radius", "host radius", "choice", "m200m", ("m200m", "m200c"),
+        help="the hosts' R200 and M200: mean density (R200m, where the splashback radius is measured) or critical",
+        row=HALO_ROW),
+    Opt("host_min_particles", "min particles (host)", "int", 1000,
+        help="hosts: FoF centrals whose M200 is at least this many particles", row=CUT_ROW),
+    Opt("min_particles", "min particles (satellite)", "int", 100,
+        help="satellites: at least this many particles, at their peak or now", row=CUT_ROW),
+    Opt("select", "cut on", "choice", "peak", ("peak", "now"),
+        help="the satellites' particle cut on their peak mass (the stripped ones stay in) or their mass now",
+        row=CUT_ROW),
+    Opt("mass_edges", "host-mass bins (Msun)", "text", "",
+        help="lower edges, space-separated, the last bin open; empty: 1, 10 and 100 times the smallest host",
+        row=CUT_ROW),
+    Opt("x_max", "reach (R200)", "float", 3.0,
+        help="distinct halos within this many R200 of a more massive host are its satellites too (FoF members always "
+             "are): the backsplash halos", limits=(1.0, 10.0, 1), row=SAT_ROW),
+    Opt("no_merged", "leave out merged", "bool", False,
+        help="leave out the satellites that merged into the hosts (their measured merging times against Boylan-Kolchin "
+             "et al. 2008)", row=SAT_ROW),
+    Opt("web", "tidal axes", "choice", "auto", ("auto", "tidal", "none"),
+        help="the infall directions against the tidal axes at the host (Libeskind et al. 2014); auto: when the "
+             "snapshot has a density grid", row=SAT_ROW),
+    Opt("web_smooth_mpc", "tidal smoothing (Mpc)", "float", 3.0, help="the tidal tensor's Gaussian smoothing",
+        limits=(0.0, 50.0, 1), row=SAT_ROW),
+    Opt("x_edges", "r / R200 bins", "text", "0 0.25 0.5 0.75 1 1.25 1.5 2 2.5 3",
+        help="edges of the r / R200 bins of the fractions today", row=ORBIT_ROW),
+    Opt("t_edges", "infall-time bins (Gyr)", "text", "0 1 2 3 4 6 8 10 14",
+        help="edges of the time-since-infall bins of the mass loss", row=ORBIT_ROW),
+    Opt("mu_edges", "mass-ratio bins", "text", "0.003 0.01 0.03 0.1 0.3 1",
+        help="edges of the infall mass-ratio bins of the merging times", row=ORBIT_ROW),
+    Opt("splash_mu_max", "apocentres below ratio", "float", 0.03,
+        help="the first apocentres' percentiles take satellites below this infall mass ratio (little dynamical "
+             "friction)", limits=(0.0001, 1.0, 4), row=ORBIT_ROW),
+    Opt("n_examples", "example orbits", "int", 8, help="example orbits about the most massive host", row=ORBIT_ROW),
+    Opt("n_boot", "bootstrap", "int", 200, help="bootstrap resamples over the hosts", row=STATS_ROW),
+    Opt("min_count", "min satellites", "int", 10, help="satellites a statistic needs", row=STATS_ROW),
+    Opt("seed", "seed", "int", 0, row=STATS_ROW),
+)
+TRACK_ROW, EVO_ROW = "Additions", "Evolution"
 
 # the void scripts' own options, their defaults the scripts' (the runspec test compares them): only a
 # changed value adds its flag, so the exported command shows exactly what runs
@@ -1853,7 +2028,9 @@ FIGURE_SETS: tuple[FigureSet, ...] = (
               "outlines need not. The estimator and grid prefix are this tab's.", "(no figures)", common=False),
     FigureSet("halotrack", "Halo tracking", "plot/plot_halo_tracking.py", "sim",
               "Mass, shape, orientation, mergers and field environment of subhalos along their "
-              "main progenitor branch. Needs the merger trees (shapes also the group catalogues).",
+              "main progenitor branch, and their evolution: a filmstrip of the particles with the ellipsoids and "
+              "tidal axes, the shape against radius, the merger tree coloured by environment, an animation. Needs "
+              "the merger trees (shapes and images also the group catalogues and snapshots).",
               "halo_tracking/<sim>",
               opts=(_REF, Opt("top", "Most massive centrals", "int", 5),
                     Opt("subhalos", "Subhalo IDs", "text", "",
@@ -1862,7 +2039,44 @@ FIGURE_SETS: tuple[FigureSet, ...] = (
                     Opt("min_ratio", "Merger ratio to mark", "float", 0.1),
                     Opt("max_particles", "Shape particles (at most)", "int", 2_000_000,
                         help="a halo with more particles is measured from every k-th one"),
-                    _RAW)),
+                    _RAW,
+                    Opt("env_smooth", "smoothed density (Mpc)", "text", "2 5",
+                        help="the density smoothed on these radii at the halo along the branch; empty: none",
+                        row=TRACK_ROW),
+                    Opt("tidal_smooth", "tidal frame (Mpc)", "float", 3.0,
+                        help="the tidal tensor on this smoothing at the halo: eigenvalues, web class, the spin and "
+                             "shape axes against its axes; 0: none", limits=(0.0, 50.0, 2), row=TRACK_ROW),
+                    Opt("voids", "nearest void", "bool", True,
+                        help="the nearest void of each snapshot in its radius (builds a catalogue where none is "
+                             "cached: about a minute and 10 GB at 512 cubed)", row=TRACK_ROW),
+                    Opt("shape_iterative", "iterative shape", "bool", True,
+                        help="the shape by the iterative shape tensor within the R200c ellipsoid beside the mass "
+                             "tensor's", row=TRACK_ROW),
+                    Opt("shape_weight", "shape tensor", "choice", "unweighted", ("unweighted", "reduced"),
+                        help="unweighted (Zemp et al. 2011); reduced: weighted by 1 / r^2 (Allgood et al. 2006), "
+                             "which makes shapes rounder", row=TRACK_ROW),
+                    Opt("shape_radii", "shape radii (R200c)", "text", "0.1 0.25 0.5 1",
+                        help="the iterative shape within these fractions of R200c at every snapshot: shape against "
+                             "radius, the twist from inside out, the ellipsoids on the filmstrip; empty: none",
+                        row=EVO_ROW),
+                    Opt("shape_region", "shape at radius", "choice", "shell", ("shell", "enclosed"),
+                        help="shell: the local shape in an ellipsoidal shell about each radius (Zemp et al. 2011); "
+                             "enclosed: within the whole ellipsoid (mixes in every smaller radius)", row=EVO_ROW),
+                    Opt("images", "filmstrip pixels", "int", 128,
+                        help="the particles in a frame fixed at the latest shape's axes, three projections of this "
+                             "many pixels a side, at every snapshot with particles; 0: none", row=EVO_ROW),
+                    Opt("image_scale", "filmstrip scale", "choice", "r200c", ("r200c", "fixed"),
+                        help="r200c: each snapshot in its own R200c (the shape fills every panel); fixed: all at the "
+                             "latest R200c (the growth shows)", row=EVO_ROW),
+                    Opt("tree", "merger tree", "bool", True,
+                        help="the whole merger tree as a diagram, its nodes coloured by the environment additions",
+                        row=EVO_ROW),
+                    Opt("tree_min_ratio", "tree mass cut", "float", 0.001,
+                        help="progenitors below this fraction of the halo's mass are left out with theirs",
+                        limits=(0.0, 1.0, 4), row=EVO_ROW),
+                    Opt("animate", "animation", "choice", "gif", ("none", "gif", "mp4"),
+                        help="the filmstrip as an animation, cross-faded between snapshots (mp4 needs ffmpeg, else "
+                             "gif)", row=EVO_ROW))),
     FigureSet("voidprof", "Void profiles", "plot/plot_void_profiles.py", "series",
               "Stacked density, radial velocity and single-stream fraction around the voids, in units of each "
               "void's radius, per size bin, at the selected snapshots.", "void_profiles/<sim>",
@@ -1874,6 +2088,30 @@ FIGURE_SETS: tuple[FigureSet, ...] = (
               "halo mass function inside the voids against the box, and a census of the halos near each void "
               "against random spheres. Needs the group catalogue of each snapshot, or the merger trees.",
               "void_halos/<sim>", opts=VOID_HALO_OPTS),
+    FigureSet("haloassembly", "Halo assembly and environment", "plot/plot_halo_assembly.py", "series",
+              "Formation redshift, accretion rate and major-merger rate of the halos per mass bin against the "
+              "distance to the nearest void and the cosmic-web class, also ranked at fixed mass (assembly bias), and "
+              "the median mass histories. Needs the merger trees and the group catalogue (or the trees) of each "
+              "snapshot.", "halo_assembly/<sim>", opts=HALO_ASSEMBLY_OPTS),
+    FigureSet("phasehalos", "Halos in phase space", "plot/plot_phase_halos.py", "series",
+              "Volume and mass by stream count and collapse class, where the halos sit in them, the stream count "
+              "around halos in r / R200 with their phase-space boundary, and the single-stream mass against the "
+              "mass outside FoF groups. Needs PS-DTFE grids and the group catalogue (the particles for the split).",
+              "phase_halos/<sim>", opts=PHASE_HALO_OPTS),
+    FigureSet("tidaltorque", "Spin from tidal torques", "plot/plot_tidal_torque.py", "series",
+              "Tidal-torque theory halo by halo (Porciani, Dekel & Hoffman 2002): each halo's spin predicted from "
+              "its Lagrangian patch in the initial conditions (the inertia tensor and the tidal tensor at the "
+              "Lagrangian radius) against the patch's initial spin and the halo's spin at the snapshot, the time "
+              "linear growth must run, the scan over smoothing radii and the inertia axes against the tidal axes. "
+              "Needs the group catalogue, the snapshot's particle IDs and velocities and the initial conditions.",
+              "tidal_torque/<sim>", common=False, opts=TIDAL_TORQUE_OPTS),
+    FigureSet("satellites", "Satellite orbits", "plot/plot_satellites.py", "series",
+              "The satellites' orbits about their hosts from the merger trees: first infall through R200, pericentres "
+              "and apocentres, the class today (infalling, first approach, orbiting, backsplash) in the phase-space "
+              "diagram with the time since infall, mass loss, pre-processing in other groups, the first apocentres "
+              "(the splashback radius from orbits), the merging times against Boylan-Kolchin et al. (2008) and the "
+              "infall directions against the tidal axes. Needs the merger trees (a density grid for the tidal axes).",
+              "satellites/<sim>", common=False, opts=SATELLITE_OPTS),
     FigureSet("pk", "Power spectrum", "plot/plot_pk_compare.py", "series",
               "P(k) of the density grids against linear theory, with the cosmic-variance band, and divided by "
               "the same box's early spectrum grown linearly (its random fluctuations cancel there).",

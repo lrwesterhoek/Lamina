@@ -25,6 +25,7 @@
 #include "../analysis/launcher_text.h"
 #include "job_tabs.h"
 #include "mean_field_extras.h"
+#include "new_methods_ui.h"
 #include "widgets.h"
 
 namespace lamina::app {
@@ -637,7 +638,9 @@ QWidget* JobTabs::build_own_tab() {
     connect(o_halo_, &QDoubleSpinBox::valueChanged, this, [this](double) { changed(); });
     hr->addWidget(o_halo_);
     hr->addStretch(1);
-    col->addWidget(ps_options_group("custom", QString::fromUtf8("Halo release (ρ/ρ̄)"), hr));
+    QGroupBox* psg = ps_options_group("custom", QString::fromUtf8("Halo release (ρ/ρ̄)"), hr);
+    new_method_rows(qobject_cast<QFormLayout*>(psg->layout()));
+    col->addWidget(psg);
     g = new QGroupBox("Points and window");
     f = new QFormLayout(g);
     o_points_ = new QLineEdit;
@@ -690,6 +693,61 @@ QWidget* JobTabs::build_own_tab() {
     auto* w = new QWidget;
     w->setLayout(col);
     return w;
+}
+
+// The cells and per-stream values (new_methods_ui.h), under the halo release in the file page's phase-space group:
+// the Cells row (with the subdivision and the Lattice twin button), the lattice sites, the per-stream values with
+// their cap, the flat tetrahedra
+void JobTabs::new_method_rows(QFormLayout* f) {
+    namespace nm = newmethods;
+    auto combo = [this](const auto& choices, const char* tip, const char* more) {
+        auto* c = new QComboBox;
+        for (const auto& ch : choices) {
+            c->addItem(qs(ch.text), QString(ch.data));
+            c->setItemData(c->count() - 1, qs(ch.tip), Qt::ToolTipRole);
+        }
+        set_tip(c, tip, more ? more : "");
+        connect(c, &QComboBox::currentIndexChanged, this, [this](int) { changed(); });
+        return c;
+    };
+    auto spin = [this](int lo, int hi, int value, const char* suffix, const char* tip) {
+        auto* s = new QSpinBox;
+        s->setMinimum(lo);
+        s->setMaximum(hi);
+        s->setValue(value);
+        s->setSuffix(suffix);
+        set_tip(s, tip);
+        connect(s, &QSpinBox::valueChanged, this, [this](int) { changed(); });
+        return s;
+    };
+    o_cells_ = combo(nm::kCells, nm::kCellsTip, nm::kCellsMore);
+    o_subdiv_ = spin(1, 16, 2, nm::kSubdivideSuffix, nm::kSubdivideTip);
+    o_twin_ = new QPushButton(qs(nm::kTwinText));
+    set_tip(o_twin_, nm::kTwinTip);
+    connect(o_twin_, &QPushButton::clicked, this, [this](bool) {
+        if (run_twin) run_twin();
+    });
+    auto* cr = new QHBoxLayout;
+    cr->addWidget(o_cells_);
+    cr->addWidget(o_subdiv_);
+    cr->addWidget(o_twin_);
+    cr->addStretch(1);
+    f->addRow("Cells", cr);
+    o_sites_ = combo(nm::kSites, nm::kSitesTip, nullptr);
+    f->addRow("Lattice sites", o_sites_);
+    o_cstreams_ = new QCheckBox(qs(nm::kStreamsText));
+    set_tip(o_cstreams_, nm::kStreamsTip, nm::kStreamsMore);
+    connect(o_cstreams_, &QCheckBox::toggled, this, [this](bool) { changed(); });
+    o_cstreams_cap_ = spin(2, 1000, int(jobs::kCellStreamsDefault), nm::kCapSuffix, nm::kCapTip);
+    auto* sr = new QHBoxLayout;
+    sr->addWidget(o_cstreams_);
+    sr->addWidget(o_cstreams_cap_);
+    sr->addStretch(1);
+    f->addRow("Per-stream values", sr);
+    o_flat_ = new QCheckBox(qs(nm::kFlatText));
+    set_tip(o_flat_, nm::kFlatTip);
+    connect(o_flat_, &QCheckBox::toggled, this, [this](bool) { changed(); });
+    f->addRow("", o_flat_);
 }
 
 // ================================================================ Pipeline tab

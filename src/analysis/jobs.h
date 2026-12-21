@@ -412,10 +412,23 @@ public:
     std::vector<double> window;
     double halo_release_ = 0.0;
     bool per_stream = false, per_stream_ids = false;
+    // PS-DTFE's cells and per-stream values (the Qt app, 20 Dec; written in the settings only when set, so a job without
+    // them reads and saves as the launcher's): 'elements' delaunay (the default), quadratic (curved cells on the
+    // particle lattice) or lattice-linear (straight ones), cut 'subdivide' times per spacing; 'lattice_sites' where
+    // each particle's site comes from: positions (its initial position), ids (its ParticleID, N-GenIC's order) or
+    // ids_auto (its ParticleID, the tiling found from the initial positions); 'cell_streams' K > 0: each cell's
+    // streams, at most K, and their maps; 'flat_tets': thicken the flattest tetrahedra instead of dropping them
+    std::string elements = "delaunay", lattice_sites = "positions";
+    int64_t subdivide = 2, cell_streams = 0;
+    bool flat_tets = false;
+    bool lattice() const { return estimator_ == "ps" && elements != "delaunay"; }
     std::string extra_args;
     int64_t demo_n = 0;
     std::string demo_file;
 };
+inline constexpr const char* kElements[] = {"delaunay", "quadratic", "lattice-linear"};
+inline constexpr const char* kLatticeSites[] = {"positions", "ids", "ids_auto"};
+inline constexpr int64_t kCellStreamsDefault = 16;      // the run panel's cap when per-stream values are ticked
 // the first-run demo: a synthetic 32^3 crossed-wave snapshot (streams 1/3/9/27) and a quick PS-DTFE run on it at the
 // default quality, Exact, with no download (output_dir '' = ~/DTFE-output/demo)
 CustomSpec demo_spec(const std::string& output_dir = "");
@@ -571,6 +584,7 @@ private:
     std::string pts_prefix(int64_t n) const;
     std::vector<std::string> void_args(const std::string& key) const;
     std::vector<std::string> halo_args(const std::string& key) const;
+    std::vector<std::string> set_args(const std::string& key) const;     // a halo analysis set's own options
     std::vector<std::string> script_args(const std::string& key) const;
     std::pair<std::optional<std::vector<double>>, std::optional<std::vector<double>>> fixed_r_smoothings() const;
     Step fixed_r_step(const std::vector<std::string>& base, const Env& env) const;

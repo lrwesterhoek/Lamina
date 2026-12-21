@@ -75,6 +75,20 @@ void psFaceWalksEarlyTaken(long long &kept, long long &discarded, double &walkSe
     waitSec = double( reset ? psFaceEarlyWaitUs.exchange( 0 ) : psFaceEarlyWaitUs.load() ) * 1e-6;
 }
 
+// --ps-flat-tets: the CPU deposit's tetrahedra flatter than the degeneracy tolerance, kept (thickened) or dropped, and the
+// kept ones' mass, over the run (each tet once); printed after each pass (psFlatTetsMessage)
+static std::atomic<long long> psFlatKept{ 0 }, psFlatDropped{ 0 };
+static std::mutex psFlatMassMutex;
+static double psFlatMass = 0.;
+void psFlatTetsTaken(long long &kept, long long &dropped, double &mass, bool reset)
+{
+    kept = reset ? psFlatKept.exchange( 0 ) : psFlatKept.load();
+    dropped = reset ? psFlatDropped.exchange( 0 ) : psFlatDropped.load();
+    std::lock_guard<std::mutex> lk( psFlatMassMutex );
+    mass = psFlatMass;
+    if ( reset ) psFlatMass = 0.;
+}
+
 // the TBB allocator's kept tessellation blocks back to the system (triangulation.cpp)
 void dtfeReleaseTessellationMemory();
 
@@ -178,6 +192,7 @@ static size_t const PS_NOT_IN_WINDOW = size_t(-1);
 #include "ps_exact_inside.h"
 #include "../auto_tune.h"
 #include "ps_mass_audit.h"
+#include "ps_cell_streams.h"
 
 #include "../env_knobs.h"
 
@@ -744,6 +759,7 @@ void interpolateGrid_phaseSpace(DT &dt,
         bool const dispNeedsOwnWeightL = dispNeedsOwnWeight;
         bool const haveVelL = haveVel;
         bool const needVelValuesL = needVelValues;
+        bool const cellStreamsL = NO_DIM == 3 && psExact && psCellStreams::on();
         bool const needWeightL = needWeight;
         bool const psCausticsL = psCaustics;
         bool const psExactL = psExact;
@@ -900,6 +916,7 @@ void interpolateGrid_phaseSpace(DT &dt,
                 : psFilterCell(cell, userOptions, boxCoordinates, true, &degenerateHere, geo);
             if ( !keptTet )
             {
+                if ( geo.flatDropped && ( !slabList || int(slabFirst[curOrd]) == slab ) ) ++psFlatDropped;
                 if ( profL && earlyOut ) ++profL->n[PSCpuProfile::EARLY_OUT];
                 if ( !slabList || int(slabFirst[curOrd]) == slab ) nDegenerateInverse += degenerateHere;   // once per tet
                 continue;
@@ -923,6 +940,7 @@ void interpolateGrid_phaseSpace(DT &dt,
             Real tetMass;
             double tetMassD;   // the same in double: the exact deposit's shares (a float mass rounds all equal-mass tets alike)
             double absDetLag;
+            double lagDetSigned = 0.;   // (--ps-cell-streams: the orientation against the Eulerian one)
             // --ps-caustics: the tetrahedron's caustic bits (collapse multiplicity, umbilic indicator), computed HERE where both
             // edge matrices exist (J = Ax * Lag^-1 is constant inside the tet) and OR-ed into every cell it deposits into.
             PSCausticClass::CausticMask tetCausticClass = 0;
@@ -933,7 +951,8 @@ void interpolateGrid_phaseSpace(DT &dt,
                         Lag[v][i] = double(cell->vertex(v+1)->point()[i]) - double(cell->vertex(0)->point()[i]);
                 // absDetLag always computed: the --ps-halo-release classification stays geometric
                 // (V_lag/V_eul) so kept/released sets are identical under either mass convention
-                absDetLag = std::fabs(determinant(Lag));
+                lagDetSigned = determinant(Lag);
+                absDetLag = std::fabs(lagDetSigned);
                 tetMassD = psVertexMassL ? psVertexShareMass(cell)
                                          : avgDensityL * absDetLag / factorial(NO_DIM);  // = rho_bar * V_lag
                 if (tetMassD < 0.) tetMassD = 0.;
@@ -946,6 +965,12 @@ void interpolateGrid_phaseSpace(DT &dt,
                 }
                 if ( auditL && ( !slabList || int(slabFirst[curOrd]) == slab ) )   // once per tet
                 { TH.auditTets += tetMassD; ++TH.auditNTets; }
+                if ( geo.flat && ( !slabList || int(slabFirst[curOrd]) == slab ) )   // --ps-flat-tets, once per tet
+                {
+                    ++psFlatKept;
+                    std::lock_guard<std::mutex> lk( psFlatMassMutex );
+                    psFlatMass += tetMassD;
+                }
                 if ( psCausticsL )
                 {
                     PSCausticClass::TetDeformation const self = PSCausticClass::analyzeTet( geo.Ax, Lag );
@@ -1399,10 +1424,44 @@ void interpolateGrid_phaseSpace(DT &dt,
                         norm = std::max( sumW, wFull );
                     }
                     double const shareFac = tetMassD / norm;
+                    // --ps-cell-streams (ps_cell_streams.h): this tetrahedron's key (its face labels from the particle
+                    // IDs, or its Lagrangian centroid's cube) and orientation
+                    uint32_t streamKey[4] = { 0, 0, 0, 0 };
+                    if ( cellStreamsL )
+                    {
+                        double cen[3] = { 0., 0., 0. };
+                        uint64_t ids[4];
+                        for (int v = 0; v <= NO_DIM; ++v)
+                        {
+                            ids[v] = cell->vertex(v)->info().particleID();
+                            for (int d = 0; d < NO_DIM; ++d) cen[d] += 0.25 * double( cell->vertex(v)->point()[d] );
+                        }
+                        psCellStreams::key( ids, cen, lagDetSigned * geo.cellDet > 0., streamKey );
+                    }
                     for (size_t c = 0; c < insideFlat.size(); ++c)
                     {
                         size_t const flatIdx = insideFlat[c];
                         if ( slabList ) { long const xl = long(flatIdx / planeL); if ( xl < slabLoL || xl >= slabHiL ) continue; }
+                        if ( cellStreamsL )
+                        {
+                            double const *mc = &exMom[c*size_t(nMomL)];
+                            if ( mc[0] > 0. )
+                            {
+                                size_t rem = flatIdx;
+                                size_t loc[NO_DIM];
+                                for (int d = NO_DIM - 1; d >= 0; --d) { loc[d] = rem % subDimsL[d]; rem /= subDimsL[d]; }
+                                uint64_t g = 0;
+                                for (int d = 0; d < NO_DIM; ++d) g = g * nGridL[d] + ( subOriginL[d] + loc[d] ) % nGridL[d];
+                                double vb[3] = { 0., 0., 0. };
+                                double const invV = 1. / mc[0];
+                                for (size_t j = 0; needVelValuesL && nMomL >= 4 && j < noVelComp && j < 3; ++j)
+                                {
+                                    vb[j] = double( cell->vertex(0)->info().velocity(j) );
+                                    for (int i = 0; i < NO_DIM; ++i) vb[j] += double(velGrad[i][j]) * mc[1+i] * invV;
+                                }
+                                psCellStreams::add( g, streamKey, exW[c] * shareFac, mc[0], vb );
+                            }
+                        }
                         double const *m = &exMom[c*size_t(nMomL)];
                         // (into the fixed-point grid unrounded: every run of a partition, a --grid-window one too, sums it
                         // in the same unit, psVertexMassBound, so a window's cells equal the full grid's bit for bit)
@@ -2054,6 +2113,17 @@ void interpolateGrid_phaseSpace(DT &dt,
     psFixedToReal( passCtx, gridsCtx, fx );
 
     psPassMessages( passCtx, nDegenerateInverse, nReleased );
+    if ( !userOptions.psSuppressGridStats )
+    {   // (an unpartitioned run: the partition loop says it once for its passes)
+        long long kept = 0, dropped = 0;
+        double mass = 0.;
+        psFlatTetsTaken( kept, dropped, mass, false );
+        if ( kept + dropped > 0 )
+            message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " flat tetrahedra (|det| < 1e-6 edge^3, at folds): "
+                    << kept << " kept thickened (mass " << mass << " in the input's unit), " << dropped << " dropped"
+                    << ( userOptions.psFlatTets ? " (exactly coplanar)" : " (--ps-flat-tets keeps them)" ) << ".\n"
+                    << MESSAGE::Flush;
+    }
 
     // turn the summed moments into means: the velocity family's sum(V_s f_s)/sum(V_s) by the Eulerian-volume
     // shares, the dispersion's against its own mass normalizer. Serial: here, BEFORE the density grid is

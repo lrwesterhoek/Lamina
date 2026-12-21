@@ -283,6 +283,12 @@ void JobTabs::load_into_widgets() {
     o_pstream_->setChecked(c.per_stream);
     o_pids_->setChecked(c.per_stream_ids);
     o_halo_->setValue(c.halo_release());
+    o_cells_->setCurrentIndex(std::max(o_cells_->findData(qs(c.elements)), 0));
+    o_subdiv_->setValue(int(std::clamp<int64_t>(c.subdivide, 1, 16)));
+    o_sites_->setCurrentIndex(std::max(o_sites_->findData(qs(c.lattice_sites)), 0));
+    o_cstreams_->setChecked(c.cell_streams > 0);
+    o_cstreams_cap_->setValue(int(c.cell_streams > 0 ? std::clamp<int64_t>(c.cell_streams, 2, 1000) : jobs::kCellStreamsDefault));
+    o_flat_->setChecked(c.flat_tets);
     set_checks(ow.fields.checks, c.fields);
     o_extra_->setText(qs(c.extra_args));
     o_outdir_->setText(qs(c.output_dir));
@@ -427,6 +433,11 @@ void JobTabs::read_widgets() {
     c.per_stream = o_pstream_->isChecked();
     c.per_stream_ids = o_pids_->isChecked();
     c.halo_release_ = o_halo_->value();
+    c.elements = o_cells_->currentData().toString().isEmpty() ? "delaunay" : ss(o_cells_->currentData().toString());
+    c.subdivide = o_subdiv_->value();
+    c.lattice_sites = o_sites_->currentData().toString().isEmpty() ? "positions" : ss(o_sites_->currentData().toString());
+    c.cell_streams = o_cstreams_->isChecked() ? o_cstreams_cap_->value() : 0;
+    c.flat_tets = o_flat_->isChecked();
     c.window = floats(o_window_->text());
     c.fields = checked_names(ow.fields.checks);
     c.extra_args = text_of(o_extra_);

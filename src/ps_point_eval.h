@@ -117,6 +117,10 @@ bool psOccupancyMapPresent(User_options const &opts);
 // reset = true also zeroes the count. DTFE() reports it after the loop (the partition loop's threads run at verbose 0).
 int psGpuFallbacksTaken(bool reset = false);
 
+// The CPU deposit's tetrahedra flatter than the degeneracy tolerance since the last reset (ps_interpolation.cc, each tet
+// once): kept thickened (--ps-flat-tets; 'mass' their summed mass) and dropped. reset = true zeroes them.
+void psFlatTetsTaken(long long &kept, long long &dropped, double &mass, bool reset = false);
+
 // --grid-window: the tetrahedra that reach the window in the deposit passes this thread ran since its last reset (the largest
 // count of a pass: every pass filters the same set), counted alike by the GPU extraction walk and the CPU bound walk, so a
 // partition's count is the same on either device -- a cost measure that does not depend on the timing (the partition

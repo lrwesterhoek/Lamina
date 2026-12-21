@@ -424,6 +424,35 @@ bool globals_recorded(const std::string& cache, const std::string& snapshot, con
     return false;
 }
 
+std::optional<uint64_t> lattice_cached(const std::string& cache, const std::string& snapshot, const std::string& lagrangian,
+                                       bool ids) {
+    if (cache.empty()) return std::nullopt;
+    const std::string d = expand_home(cache);
+    std::error_code ec;
+    if (!fs::is_directory(d, ec)) return std::nullopt;
+    const std::string want_input = "input=" + canonical_path(snapshot) + " " + cache_file_stamp(snapshot);
+    const std::string want_lag = "lagrange=" + (lagrangian.empty() ? std::string(" absent")
+                                                                   : canonical_path(lagrangian) + " " + cache_file_stamp(lagrangian));
+    const std::string want_ids = ids ? "ids=1 " : "ids=0 ";
+    for (const auto& e : fs::directory_iterator(d, ec)) {
+        const std::string n = e.path().filename().generic_string();
+        if (!starts_with(n, "lattice_") || !ends_with(n, ".bin")) continue;
+        std::ifstream in(e.path(), std::ios::binary);
+        bool input = false, lag = false, id = false;
+        std::string line;
+        for (int i = 0; i < 64 && std::getline(in, line) && line != "end"; i++) {   // the text header
+            input = input || line == want_input;
+            lag = lag || line == want_lag;
+            id = id || starts_with(line, want_ids);
+        }
+        if (input && lag && id && line == "end") {
+            const auto bytes = fs::file_size(e.path(), ec);
+            if (!ec) return uint64_t(bytes);
+        }
+    }
+    return std::nullopt;
+}
+
 std::optional<Occupancy> read_occupancy(const std::string& path) {
     std::ifstream in(path, std::ios::binary);
     if (!in || !read_descriptor(in, "DTFEOCC1")) return std::nullopt;

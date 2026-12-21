@@ -19,7 +19,7 @@ OUTPUT_DIR = Path(config.figures_path("void_halos"))
 
 # lamina void-halos' defaults (the GUI's figure set repeats them; only a changed value is passed on)
 DEFAULTS = dict(halo_source="auto", halos="groups", mass="", min_particles=100, x_max=3.0, x_bins=30, census=(0.5, 1.0, 2.0),
-                randoms=10, massive=(1e13, 1e14), hmf_x=1.0, hmf_per_dex=5, fit_x=0.0, bias_min_delta=0.1,
+                randoms=10, massive=(1e13, 1e14), hmf_x=0.5, hmf_radius="crossing", hmf_per_dex=5, fit_x=0.0, bias_min_delta=0.1,
                 n_boot=200, seed=0, min_count=5)
 
 
@@ -42,6 +42,7 @@ def lamina_args(args) -> list:
     put("--randoms", args.randoms, DEFAULTS["randoms"])
     put("--massive", tuple(map(float, args.massive)), DEFAULTS["massive"])
     put("--hmf-x", float(args.hmf_x), DEFAULTS["hmf_x"])
+    put("--hmf-radius", args.hmf_radius, DEFAULTS["hmf_radius"])
     put("--hmf-per-dex", args.hmf_per_dex, DEFAULTS["hmf_per_dex"])
     put("--fit-x", float(args.fit_x), DEFAULTS["fit_x"])
     put("--bias-min-delta", float(args.bias_min_delta), DEFAULTS["bias_min_delta"])
@@ -176,6 +177,23 @@ def plot_bias(t, title, path):
     return True
 
 
+def _hmf_radius_label(t):
+    """The mass function's void radius (older tables: the shells' R)."""
+    kind = str(t.get("@hmf_radius", ""))
+    return {"delta08": r"$R_{\Delta=-0.8}$", "crossing": r"$R_{\Delta=0}$", "ridge": r"$R_\mathrm{ridge}$",
+            "r_eff": r"$R_\mathrm{eff}$"}.get(kind, "$R$")
+
+
+def _poisson_1sigma(n):
+    """Gehrels (1986) eqs. 9 and 14: the 1-sigma lower and upper limits of a Poisson count n (fine for small counts;
+    a single halo's lower bar stops at 0.17 instead of zero)."""
+    n = np.asarray(n, float)
+    m = np.maximum(n, 1.0)
+    lo = np.where(n > 0, m * (1.0 - 1.0 / (9.0 * m) - 1.0 / (3.0 * np.sqrt(m))) ** 3, 0.0)
+    hi = (n + 1.0) * (1.0 - 1.0 / (9.0 * (n + 1.0)) + 1.0 / (3.0 * np.sqrt(n + 1.0))) ** 3
+    return lo, hi
+
+
 def plot_hmf(t, title, path):
     """dn/dlog10 M of the halos within --hmf-x R of a void (the union of those spheres) against the whole box."""
     e = np.asarray(t["hmf_log10_edges"], float)
@@ -187,13 +205,19 @@ def plot_hmf(t, title, path):
     vb, vv = float(t["@box_volume_mpc3"]), float(t["@union_volume_mpc3"])
     fig, (a1, a2) = plt.subplots(2, 1, figsize=(7, 7), sharex=True, gridspec_kw=dict(height_ratios=(2.2, 1)))
     for n, vol, c, lab in ((nb, vb, "black", "whole box"),
-                           (nv, vv, "tab:blue", f"within {float(t['@hmf_x']):g} $R$ of a void "
+                           (nv, vv, "tab:blue", f"within {float(t['@hmf_x']):g} {_hmf_radius_label(t)} of a void "
                                                 f"({100 * vv / vb:.1f}% of the volume)")):
         ok = n > 0
         if vol > 0 and ok.any():
-            a1.errorbar(10 ** mid[ok], n[ok] / vol / dlog[ok], yerr=np.sqrt(n[ok]) / vol / dlog[ok], fmt="o-", ms=3,
-                        color=c, lw=1.2, capsize=2, label=lab)
+            y = np.where(ok, n / vol / dlog, np.nan)              # an empty bin breaks the line
+            lo, hi = _poisson_1sigma(n)
+            a1.errorbar(10 ** mid, y, yerr=[np.where(ok, (n - lo) / vol / dlog, np.nan),
+                                            np.where(ok, (hi - n) / vol / dlog, np.nan)],
+                        fmt="o-", ms=3, color=c, lw=1.2, capsize=2, label=lab)
     a1.set_xscale("log"); a1.set_yscale("log")
+    has = np.flatnonzero(nb > 0)
+    if has.size:
+        a1.set_xlim(10 ** (e[has[0]] - 0.5 * dlog[has[0]]), 10 ** (e[has[-1] + 1] + 0.5 * dlog[has[-1]]))
     a1.set_ylabel(r"$dn / d\log_{10} M$  [Mpc$^{-3}$]")
     a1.legend(fontsize=9)
     ok = (nb > 0) & (nv > 0) & (vv > 0)
@@ -325,7 +349,9 @@ def main(argv=None):
     add_list_arg(g, "--massive", kind=float, default=list(DEFAULTS["massive"]), metavar="MSUN",
                  help="masses whose nearest halo each void records (default 1e13 1e14)")
     g.add_argument("--hmf-x", type=float, default=DEFAULTS["hmf_x"],
-                   help="the void mass function counts halos within this many R of a void (default 1)")
+                   help="the void mass function counts halos within this many R of a void (default 0.5)")
+    g.add_argument("--hmf-radius", default=DEFAULTS["hmf_radius"], choices=("crossing", "delta08", "ridge", "r_eff"),
+                   help="the void radius of the mass function's spheres (default crossing: R_v)")
     g.add_argument("--hmf-per-dex", type=int, default=DEFAULTS["hmf_per_dex"], help="mass-function bins per decade")
     g = parser.add_argument_group("voids")
     g.add_argument("--sample", choices=("resolved", "deep"), default="resolved",

@@ -160,6 +160,18 @@ double omega_m_of_z(double z, const Cosmo& c) { return c.omega_m * std::pow(1.0 
 
 double omega_l_of_z(double z, const Cosmo& c) { return c.omega_l / e2_of_z(z, c); }
 
+double hubble_of_a(double a, const Cosmo& c) { return 100.0 * c.h * std::sqrt(e2_of_z(1.0 / a - 1.0, c)); }
+
+double age_gyr(double a, const Cosmo& c) {
+    const int n = 4000;
+    double sum = 0;
+    for (int i = 1; i <= n; i++) {
+        const double s = double(i) / n;
+        sum += 2.0 / (s * hubble_of_a(a * s * s, c)) * (i == n ? 1.0 : (i % 2 ? 4.0 : 2.0));
+    }
+    return sum / (3.0 * n) * 977.792221;     // Mpc / (km/s) in Gyr
+}
+
 std::vector<double> geomspace(double lo, double hi, int num) {
     std::vector<double> y = np_linspace(std::log10(lo), std::log10(hi), num);
     // numpy's 10 ** v is libm's pow; a constant base lets clang (Apple's) call __exp10 instead, an ulp off at times

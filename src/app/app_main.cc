@@ -8,10 +8,12 @@
 //   lamina-app --run-queue FILE.json                 run a saved queue in the run panel, then print its texts (tests)
 //   lamina-app --dump-tabs FILE.json                 load jobs into the job tabs, then print every tab's widgets (tests)
 //   lamina-app --explore-steps FILE.json             drive the Explore tab step by step, print its state (tests)
+//   lamina-app --dump-twin FILE.json                 fill the Lattice twin dialog, print its widgets and job (tests)
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
 #include <string>
+#include <optional>
 #include <tuple>
 #include <vector>
 
@@ -90,6 +92,7 @@
 #include "widget_dump.h"
 #include "running_tab.h"
 #include "setup_dialog.h"
+#include "twin_dialog.h"
 #include "runs_tab.h"
 #include "explore_canvas.h"
 #include "explore_tab.h"
@@ -113,6 +116,9 @@ using lamina::app::RunningTab;
 namespace json = boost::json;
 using lamina::app::RunsTab;
 using lamina::app::SetupDialog;
+using lamina::app::TwinDialog;
+using lamina::app::JobToRun;
+using lamina::app::twin_job;
 
 struct Options {
     std::string root;
@@ -121,7 +127,7 @@ struct Options {
     bool dump_runs = false, dump_voids = false;
     bool dump_running = false;
     std::string screenshot;
-    std::string run_steps, run_queue, dump_tabs, dump_setup, explore_steps, volume_check, gpu_check;
+    std::string run_steps, run_queue, dump_tabs, dump_setup, dump_twin, explore_steps, volume_check, gpu_check;
     std::string make_icon, iconset;
     std::string draw_figure, draw_figure_out;
     bool setup = false;
@@ -146,7 +152,10 @@ const char* kUsage =
     "for each map, and prints the dumps as JSON. --volume-check draws the level cubes a JSON file lists on the GPU and\n"
     "with the CPU's reference ray-march and prints how far apart they are (tests). --gpu-check FILE.json makes the\n"
     "mean-field gradient planes it lists ({output, planes: [[axis, index]], kept_gb}) on the CPU and the GPU and prints\n"
-    "how far apart they are and their times (tests). --make-icon OUT.png [--iconset DIR]\n"
+    "how far apart they are and their times (tests). --dump-twin FILE.json fills the Lattice twin dialog ({data_root,\n"
+    "sim, particles, redshifts, folder, check, monofonic, gadget, ics_only, run, use}) and prints its widgets, the job\n"
+    "its Run button hands the run panel and, with use, the Grids tab's own-file job after its Use button (tests).\n"
+    "--make-icon OUT.png [--iconset DIR]\n"
     "draws the app's icon (1024 px; DIR: the sizes of a macOS .iconset) and quits (scripts/install_gui_app.sh).\n"
     "--draw-figure FOLDER OUT draws a saved figure's folder (kept with LAMINA_KEEP_FIGURE_DATA=1) into OUT with the\n"
     "app's own drawer and prints {status, text, note, seconds} (tests, timing).";
@@ -182,6 +191,8 @@ bool parse(int argc, char** argv, Options& o) {
             o.setup = true;
         } else if (a == "--dump-setup") {
             if (!value(o.dump_setup)) return false;
+        } else if (a == "--dump-twin") {
+            if (!value(o.dump_twin)) return false;
         } else if (a == "--explore-steps") {
             if (!value(o.explore_steps)) return false;
         } else if (a == "--run-queue") {
@@ -339,6 +350,7 @@ public:
         };
         tabs_->run_setup = [this] { run_setup(); };
         tabs_->run_setup_page = [this](int page) { run_setup(page); };
+        tabs_->run_twin = [this] { run_twin(); };
         build_menus();
         if (settings_) tabs_->set_advanced_start(settings_->value("advanced_settings").toString() == "true");
         tabs_->start();
@@ -394,7 +406,7 @@ public:
         if (kind == "data") return 0;
         capped_ = true;
         const bool heavy = kind == "grids" || kind == "custom" || kind == "pipeline" || kind == "voids" ||
-                           kind == "meanfield";          // (~17 GB at 1024^3: no void or critical-point search beside it)
+                           kind == "meanfield" || kind == "twin";          // (~17 GB at 1024^3: no void or critical-point search beside it)
         const int64_t freed = explore_->job_started(heavy), mapped = lamina::explore::last_closed_mapped();
         if (freed >= (int64_t(1) << 28) || mapped >= (int64_t(1) << 30))
             statusBar()->showMessage(let_go_text("Explore let go of %1 GB of cached grids for the job", freed, mapped), 8000);
@@ -688,6 +700,13 @@ public:
         if (root != tabs_->data_root_text()) tabs_->set_data_root(root);
         if (dlg.run_demo) start_demo();
         return true;
+    }
+    // the Grids tab's Lattice twin of a TNG box... (twin_dialog.cc): its run goes to the run panel
+    void run_twin() {
+        lamina::app::TwinDialog dlg(this, tabs_->data_root_text());
+        dlg.start_job = [this](lamina::app::JobToRun job) { return !panel_->running() && panel_->start(std::move(job)); };
+        dlg.use_snapshot = [this](const std::string& snap, const std::string& out) { tabs_->use_twin_snapshot(snap, out); };
+        dlg.exec();
     }
     // the first launch: the setup, unless this is a working installation (jobs remembered, data folder there, the
     // programs built), which it would only interrupt
@@ -1419,6 +1438,82 @@ int dump_setup(const std::string& path) {
                      {"python", jb::analysis_python()},
                      {"offer", offer ? json::value(*offer) : json::value(nullptr)},
                      {"data_root", dlg.data_root()}};
+    std::cout << lamina::py_json_dumps(out) << std::endl;
+    return 0;
+}
+
+// --dump-twin: the Lattice twin dialog filled from a JSON file, its widgets, the job its Run button hands the run panel
+// (not run) and, with "use", the Grids tab's own-file job after its Use button (tests/py_lamina_new_methods_app_test.py)
+int dump_twin(MainWindow& w, const std::string& path) {
+    std::ifstream in(path);
+    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    json::object req;
+    try {
+        req = lamina::parse_json(text).as_object();
+    } catch (const std::exception& e) {
+        std::cerr << "lamina-app: " << path << ": " << e.what() << std::endl;
+        return 2;
+    }
+    auto str = [&](const char* k, std::string& out) {
+        const json::value* v = req.if_contains(k);
+        if (v && v->is_string()) out = std::string(v->as_string());
+        return v && v->is_string();
+    };
+    auto flag = [&](const char* k) {
+        const json::value* v = req.if_contains(k);
+        return v && v->is_bool() && v->as_bool();
+    };
+    std::string data_root, s;
+    str("data_root", data_root);
+    TwinDialog dlg(&w, data_root);
+    std::optional<JobToRun> handed;
+    dlg.start_job = [&](JobToRun job) {
+        handed = std::move(job);
+        return true;
+    };
+    dlg.use_snapshot = [&](const std::string& snap, const std::string& out) { w.job_tabs()->use_twin_snapshot(snap, out); };
+    if (str("sim", s)) {
+        auto* c = dlg.findChild<QComboBox*>("sim");
+        c->setCurrentIndex(c->findData(QString::fromStdString(s)));
+    }
+    if (const json::value* v = req.if_contains("particles"); v && v->is_number())
+        dlg.findChild<QSpinBox*>("particles")->setValue(int(v->to_number<int64_t>()));
+    for (const char* k : {"redshifts", "folder", "check", "monofonic", "gadget"})
+        if (str(k, s)) {
+            auto* e = dlg.findChild<QLineEdit*>(k);
+            e->setText(QString::fromStdString(s));
+            if (std::string(k) == "folder") emit e->textEdited(e->text());   // as typed: kept on later changes
+        }
+    if (const json::value* v = req.if_contains("ics_only"); v && v->is_bool())
+        dlg.findChild<QCheckBox*>("ics_only")->setChecked(v->as_bool());
+    QApplication::processEvents();
+    json::array buttons;
+    QPushButton *run = nullptr, *use = nullptr;
+    for (QPushButton* b : dlg.findChildren<QPushButton*>()) {
+        buttons.push_back(json::object{{"text", b->text().toStdString()}, {"enabled", b->isEnabled()}});
+        if (b->text() == "Run in the run panel") run = b;
+        if (b->text().startsWith("Use its last snapshot")) use = b;
+    }
+    json::object out{{"dialog", lamina::app::dump_widget(&dlg)}, {"buttons", buttons}};
+    json::array argv;
+    for (const auto& a : dlg.settings().argv("lamina")) argv.emplace_back(a);
+    out["argv"] = argv;
+    // the job the Run button hands the run panel: clicked when it is enabled (the programs found), else made the
+    // same way (twin_job) so a machine without monofonIC still checks it
+    if (flag("run") && run && run->isEnabled()) run->click();
+    const JobToRun job = handed ? *handed : twin_job(dlg.settings(), lamina::jobs::places().repo + "/lamina");
+    json::array steps;
+    for (const auto& st : job.steps) steps.push_back(st.to_json());
+    out["job"] = json::object{{"kind", job.kind}, {"steps", steps}, {"spec", job.spec}, {"clicked", handed.has_value()}};
+    if (flag("use") && use && use->isEnabled()) {
+        use->click();
+        JobTabs* t = w.job_tabs();
+        t->read_widgets();
+        json::array cmd;
+        for (const auto& a : t->custom.command()) cmd.emplace_back(a);
+        out["use"] = json::object{{"custom", t->custom.to_dict()}, {"tab", t->tabs()->currentIndex()},
+                                  {"command", cmd}, {"page", lamina::app::dump_widget(t->tabs()->currentWidget())}};
+    }
     std::cout << lamina::py_json_dumps(out) << std::endl;
     return 0;
 }
@@ -2213,11 +2308,13 @@ int main(int argc, char** argv) {
     }
     if (!o.draw_figure.empty()) return draw_figure(o.draw_figure, o.draw_figure_out);
     const bool test = !o.run_steps.empty() || !o.run_queue.empty() || !o.dump_tabs.empty() || o.dump_runs ||
-                      o.dump_running || !o.screenshot.empty() || !o.dump_setup.empty() || !o.explore_steps.empty();
+                      o.dump_running || !o.screenshot.empty() || !o.dump_setup.empty() || !o.dump_twin.empty() ||
+                      !o.explore_steps.empty();
     MainWindow w(o, test);
     if (!o.explore_steps.empty()) return explore_steps(w, o.explore_steps);
     if (!o.dump_tabs.empty()) return dump_tabs(w, o.dump_tabs);
     if (!o.dump_setup.empty()) return dump_setup(o.dump_setup);
+    if (!o.dump_twin.empty()) return dump_twin(w, o.dump_twin);
     if (!o.run_steps.empty()) return run_steps(w, o.run_steps);
     if (!o.run_queue.empty()) return run_queue(w, o.run_queue);
     if (o.dump_runs) return dump_runs(w, o.dump_voids);

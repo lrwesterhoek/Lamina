@@ -18,7 +18,7 @@ def mass_bins(mass, edges):
 
 
 def reference(t, halos, density, *, x_max=3.0, x_bins=30, census=(0.5, 1.0, 2.0), randoms=10, massive=(1e13, 1e14),
-              hmf_x=1.0, hmf_per_dex=5, fit_x=None, bias_min_delta=0.1, n_boot=200, seed=0, min_count=5, edges=None,
+              hmf_x=0.5, hmf_per_dex=5, fit_x=None, bias_min_delta=0.1, n_boot=200, seed=0, min_count=5, edges=None,
               mass_edges=None, min_particles=100):
     box = float(t["@box_mpc"])
     fit_x = x_max if fit_x is None else fit_x
@@ -108,15 +108,21 @@ def reference(t, halos, density, *, x_max=3.0, x_bins=30, census=(0.5, 1.0, 2.0)
                 d = mi(pos[big] - centre[v], box)
                 near_m[v, k] = np.min(np.sqrt(d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2])) / R[v]
     out["nearest_massive_x"] = near_m
-    # each kept halo's nearest void in units of R
+    # each kept halo's nearest void in units of R, and in units of the mass function's radius (the voids with one)
+    RH = np.asarray(t["r_hmf_mpc"], float)
+    has_h = np.isfinite(RH)
     hv = np.full(len(keep), -1, np.int64)
     hx = np.full(len(keep), np.nan)
+    hxh = np.full(len(keep), np.nan)
     for q, i in enumerate(keep):
         d = mi(pos[i] - centre, box)
-        x = np.sqrt(d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2]) / R
+        dist = np.sqrt(d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2])
+        x = dist / R
         a = int(np.argmin(x))
         hv[q], hx[q] = t["index"][a], x[a]
-    out.update(halo_void=hv, halo_x=hx, halo_id=halos["id"][keep], halo_n_particles=npart[keep],
+        if has_h.any():
+            hxh[q] = np.min(dist[has_h] / RH[has_h])
+    out.update(halo_void=hv, halo_x=hx, halo_x_hmf=hxh, halo_id=halos["id"][keep], halo_n_particles=npart[keep],
                halo_mass_msun=mass[keep], halo_pos_mpc=pos[keep].astype(np.float32))
     # the matter shells, as the command visits the cells of each void's bounding cube
     ng = density.shape[0]
@@ -126,7 +132,8 @@ def reference(t, halos, density, *, x_max=3.0, x_bins=30, census=(0.5, 1.0, 2.0)
     mcells = np.zeros((nv, x_bins), np.int64)
     inside = np.zeros(density.shape, bool)
     for v in range(nv):
-        rcl = x_out * R[v] / cell
+        reach_h = hmf_x * RH[v] if has_h[v] else 0.0
+        rcl = max(x_out * R[v], reach_h) / cell
         cg = centre[v] / cell
         lo = np.floor(cg - rcl - 0.5).astype(np.int64)
         hi = np.ceil(cg + rcl).astype(np.int64)
@@ -134,21 +141,23 @@ def reference(t, halos, density, *, x_max=3.0, x_bins=30, census=(0.5, 1.0, 2.0)
         di = [(ax[a] + 0.5 - cg[a]) * cell for a in range(3)]
         I, J, K = np.meshgrid(*ax, indexing="ij")
         DI, DJ, DK = np.meshgrid(*di, indexing="ij")
-        x = np.sqrt(DI * DI + DJ * DJ + DK * DK) / R[v]
-        sel = x < x_out
-        I, J, K, x = I[sel] % ng, J[sel] % ng, K[sel] % ng, x[sel]
+        dist = np.sqrt(DI * DI + DJ * DJ + DK * DK)
+        x = dist / R[v]
+        in_h = dist < hmf_x * RH[v] if has_h[v] else np.zeros(dist.shape, bool)
+        sel = (x < x_out) | in_h
+        I, J, K, x, in_h = I[sel] % ng, J[sel] % ng, K[sel] % ng, x[sel], in_h[sel]
         sh = x < x_max
         j = np.minimum(x_bins - 1, (x[sh] / x_max * x_bins).astype(np.int64))
         np.add.at(msum[v], j, density[I[sh], J[sh], K[sh]].astype(np.float64))
         np.add.at(mcells[v], j, 1)
-        h = x < hmf_x
-        inside[I[h], J[h], K[h]] = True
+        inside[I[in_h], J[in_h], K[in_h]] = True
     out.update(shell_matter_sum=msum, shell_matter_cells=mcells)
     union = float(inside.sum()) * cell ** 3
     out["union_volume_mpc3"] = union
     # the mass function
     mk = mass[keep]
-    pos_m = mk > 0
+    mp_t = float(t.get("@particle_mass_msun", 0.0))
+    pos_m = (mk > 0) & (mk >= (mp_t if mp_t > 0 else 0.0))
     if pos_m.any():
         dd = 1.0 / hmf_per_dex
         a = np.floor(np.log10(mk[pos_m].min()) / dd) * dd
@@ -159,11 +168,11 @@ def reference(t, halos, density, *, x_max=3.0, x_bins=30, census=(0.5, 1.0, 2.0)
         hvd = np.zeros(nb, np.int64)
         for q in range(len(keep)):
             m = mk[q]
-            if not m > 0:
+            if not pos_m[q]:
                 continue
             k = int(np.clip(np.floor((np.log10(m) - a) / dd), 0, nb - 1))
             hb[k] += 1
-            if hx[q] < hmf_x:
+            if hxh[q] < hmf_x:
                 hvd[k] += 1
         out.update(hmf_log10_edges=e, hmf_box_count=hb, hmf_void_count=hvd)
     # the stacks

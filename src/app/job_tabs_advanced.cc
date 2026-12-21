@@ -4,6 +4,7 @@
 // tests/reference/gui/app_advanced.py (AdvancedMixin).
 #include <algorithm>
 #include <cstdio>
+#include <filesystem>
 
 #include <QComboBox>
 #include <QFormLayout>
@@ -15,6 +16,7 @@
 #include <QTabWidget>
 
 #include "job_tabs.h"
+#include "../analysis/launcher_text.h"
 #include "widgets.h"
 
 namespace lamina::app {
@@ -351,6 +353,48 @@ void JobTabs::load_run_settings(const runlog::RunRecord& rec) {
     say((rec.snap ? "loaded the settings of " + rec.sim + " " + n3 + " (" + rec.prefix + ")"
                   : "loaded the settings of " + rec.prefix) +
         advanced_words(had, now));
+}
+
+// A lattice twin's snapshot (twin_dialog.cc's Use): the file page set for curved cells on it. The twin's snapshots
+// hold Gadget-4's positions in Mpc/h and IDs in N-GenIC's lattice order, so the sites come from the IDs; the
+// initial conditions monofonIC wrote are given too, so the run checks the IDs against them. The rest of the page
+// stays as it was but what curved cells refuse (fields other than the density, velocity, its gradient and
+// dispersion; sample points, cusps, halo release).
+void JobTabs::use_twin_snapshot(const std::string& snapshot, const std::string& output_dir) {
+    jobs::CustomSpec& c = custom;
+    c.input_file = snapshot;
+    c.input_type = 105;
+    c.dim_ = 3;
+    c.mpc_unit = 1.0;
+    c.periodic = true;
+    c.box.clear();
+    c.estimator_ = "ps";
+    c.quality = "exact";
+    c.elements = "quadratic";
+    c.lattice_sites = "ids";
+    const std::filesystem::path ics = std::filesystem::path(snapshot).parent_path().parent_path() / "ics" / "ics.hdf5";
+    std::error_code ec;
+    if (std::filesystem::is_regular_file(ics, ec)) {
+        c.lagrangian = "separate";
+        c.lagrangian_file = ics.string();
+    }
+    std::vector<std::string> kept;
+    for (const auto& f : c.fields)
+        for (const auto& [name, text] : texts::ps_fields())
+            if (name == f) kept.push_back(f);
+    for (const char* f : {"density_a", "velocity_a"})
+        if (std::find(kept.begin(), kept.end(), f) == kept.end()) kept.push_back(f);
+    c.fields = kept;
+    c.sample_points.clear();
+    c.caustic_cusps = false;
+    c.halo_release_ = 0.0;
+    if (!output_dir.empty()) c.output_dir = output_dir;
+    c.output_name.clear();
+    c.normalise();
+    load_into_widgets();
+    set_current_tab(OWN);
+    changed();
+    if (status_message) status_message("the Grids tab is set for curved cells on " + snapshot);
 }
 
 }  // namespace lamina::app

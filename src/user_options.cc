@@ -151,6 +151,13 @@ User_options::User_options()
     psLagPadding = Real(8.);          // --ps-lagrangian-padding: partitions padded by 8 mean spacings; 0 = the Eulerian --padding fraction
     psExactDeposit = false;           // resolved by readOptions (resolveAverageMode: the exact deposit by default for a run with an '_a' field); the nSub^3 sub-sampled deposit without it
     psVertexMass = false;             // rho_bar * V_lag tet masses unless --ps-vertex-mass
+    psFlatTets = false;               // tets flatter than the degeneracy tolerance are dropped unless --ps-flat-tets
+    psElements = "delaunay";          // the Delaunay tessellation unless --ps-elements names a lattice element
+    psSubdivide = 2;                  // --ps-subdivide
+    psFoldLevels = 0;                 // --ps-fold-levels
+    psCellStreams = 0;                // --ps-cell-streams
+    psLatticeIds = false;             // --ps-lattice-ids
+    psLatticeTiles = 1;               // --ps-lattice-tiles
 #endif
     averageDensity = Real(-1.);
 
@@ -270,6 +277,49 @@ void User_options::addOptions(po::options_description &allOptions,
                     "several files with '%i' for the file number. Particles are matched by 'ParticleIDs', so their order "
                     "does not matter; both files must hold the same particles, and the main input must be Gadget HDF5 (type "
                     "105). Without either source the run stops with an error.")
+            ("ps-flat-tets", po::bool_switch(&(this->psFlatTets)), "PS-DTFE only: keep the tetrahedra flatter than the degeneracy "
+                    "tolerance (|det| < 1e-6 edge^3: pieces of the sheet squashed flat at a fold) instead of dropping them. "
+                    "Each is thickened along its own normal to twice the tolerance, so it keeps its whole mass where it lies; "
+                    "dropped, its mass goes to its neighbours (with '--ps-vertex-mass') or out of the grid. Every deposit, "
+                    "'--sample-points' and '--serve' follow it; an exactly flat tetrahedron is still dropped.")
+            ("ps-elements", po::value<std::string>(&(this->psElements))->default_value("delaunay"), "PS-DTFE only, 3D, "
+                    "'--exact': the phase-space cells. 'delaunay' (default): the Delaunay tessellation of the initial "
+                    "positions. 'quadratic': the particles' initial LATTICE cut into elements of 2 x 2 x 2 spacings, "
+                    "each a curved tri-quadratic cell through its 27 particles (Hahn & Angulo 2016), cut into straight "
+                    "sub-tetrahedra ('--ps-subdivide') for the exact clip, folds inside a cell refined "
+                    "('--ps-fold-levels'). About as accurate as linear cells on 2-3x the particles. 'cubic': tri-cubic cells "
+                    "of 3 x 3 x 3 spacings through 64 particles, closer on smooth (high-redshift) fields, worse per cell "
+                    "in collapsed regions. 'lattice-linear': the lattice cut into straight tetrahedra (a check of this path). Needs a periodic box of n^3 "
+                    "particles whose initial positions lie near a cubic lattice (simulation ICs do); writes "
+                    "'density_a' (with '.a_streams'), 'velocity_a', 'gradient_a' (each sub-tetrahedron's own; with the "
+                    "divergence, shear and vorticity), 'dispersion_a' and '--ps-caustics'; '--grid-window' works as on the "
+                    "Delaunay path; no '--partition' (it works in x slabs of its own), '--sample-points' or '--serve'.")
+            ("ps-subdivide", po::value<int>(&(this->psSubdivide))->default_value(2), "with '--ps-elements quadratic', 'cubic' or "
+                    "'lattice-linear': straight sub-cubes per lattice spacing along each axis (6 tetrahedra each). "
+                    "2 (default) is within a few per cent of the curved cell's own result; time grows as m^3.")
+            ("ps-fold-levels", po::value<int>(&(this->psFoldLevels))->default_value(0), "with '--ps-elements quadratic' or 'cubic': "
+                    "how many times a sub-cube that a fold crosses (its sub-tetrahedra disagree on orientation) is halved "
+                    "again along each axis, its new points from the curved cell (default 0: a higher '--ps-subdivide' "
+                    "gains more for the same time).")
+            ("ps-lattice-ids", po::bool_switch(&(this->psLatticeIds)), "with '--ps-elements': take each particle's lattice "
+                    "site from its ParticleID, ID - min(ID) = (i n + j) n + k with i along x (the order N-GenIC gives for "
+                    "lattice starts; TNG's starts are a glass, which this cannot use), so no '--ps-lagrangian-input' is needed and the initial "
+                    "conditions' own displacement is kept in the field (the sites are the true Lagrangian coordinates). "
+                    "Initial positions in the input are checked against the sites; HDF5 Gadget input only.")
+            ("ps-lattice-tiles", po::value<std::string>(&(this->psLatticeTilesArg))->default_value("1"), "with "
+                    "'--ps-lattice-ids': the IDs run tile by tile, as N-GenIC and 2LPTic number a lattice made by tiling a "
+                    "small grid 'glass' T times per axis ('GlassTileFac'; CAMELS: 8): ID - min(ID) = ((ti T + tj) T + tk) m^3 "
+                    "+ (a m + b) m + c, with m = n/T and i = ti m + a. Default 1: the plain order. 'auto': the tiling whose "
+                    "sites lie closest to the initial positions (needs them: '--ps-lagrangian-input').")
+            ("ps-cell-streams", po::value<int>(&(this->psCellStreams))->default_value(0), "PS-DTFE, 3D, '--exact': write "
+                    "each cell's streams, at most K of them (heaviest first, the K-th holding the rest): '<root>.a_stream_n' "
+                    "(uint32 per cell, x slowest: the cell's number of streams) and '<root>.a_stream_rec' (per kept stream, "
+                    "cell by cell: float32 rho_s/rho_bar, the cell volume fraction it covers, and its mass-weighted vx vy "
+                    "vz). A stream is the sheet's pieces in the cell that join across neighbouring Lagrangian cubes (the "
+                    "lattice's sub-cubes with '--ps-elements'; cubes of about one particle spacing on the Delaunay path) "
+                    "without crossing a fold. On the Delaunay path the deposit runs on the CPU and the records stay in "
+                    "memory to the end (the log gives their count): use it with '--grid-window' or a modest grid. "
+                    "0 (default): off.")
             ("ps-vertex-mass", po::bool_switch(&(this->psVertexMass)), "PS-DTFE only: give each tetrahedron the sum over its 4 vertices of (particle mass)/(number of "
                     "tetrahedra at that vertex), instead of the default rho_bar * V_lag. Use it when '--ps-lagrangian-input' "
                     "holds evolved initial conditions (e.g. TNG's z = 127 snapshot): the default then damps every density "
@@ -1676,7 +1726,9 @@ std::string User_options::faceGradientBlocker(po::variables_map const &vm) const
 #ifdef PHASE_SPACE
     if ( why.empty() )
     {
-        if ( not kPsFaceGradientDefault )
+        if ( this->psElements != "delaunay" )
+            why = "lattice elements ('--ps-elements') take each sub-tetrahedron's own gradient";
+        else if ( not kPsFaceGradientDefault )
             why = "the face gradient is not PS-DTFE's default: '--face-gradient' asks for it";
         else if ( not this->psExactDeposit )
             why = "the face gradient needs the exact deposit; this run deposits sampled ("
@@ -1821,6 +1873,14 @@ void User_options::checkGpuOptions(po::variables_map &vm)
                     << " deposited on the CPU only: this run deposits on the CPU.\n" << MESSAGE::EndWarning;
         }
 #ifdef PHASE_SPACE
+        // '--ps-cell-streams' on the Delaunay path: its records come from the CPU deposit's pieces
+        if ( gpu and this->psCellStreams > 0 and this->psElements == "delaunay" )
+        {
+            gpu = false;
+            MESSAGE::Warning warning( this->verboseLevel );
+            warning << this->deviceSource << " asks for the GPU, but '--ps-cell-streams' takes the CPU deposit's pieces: "
+                    << "this run deposits on the CPU.\n" << MESSAGE::EndWarning;
+        }
         this->psUseMetal = gpu;
 #else
         this->useMetal = gpu;
@@ -2070,6 +2130,66 @@ void User_options::checkPsDepositOptions(po::variables_map &vm)
     // halo-interior release (--ps-halo-release) options
     if ( vm.count("ps-halo-release") and this->psHaloRelease <= Real(0.) )
         throwError( "'--ps-halo-release' needs a positive threshold D (geometric stream density in rho/rho_bar units, e.g. '--ps-halo-release 300')." );
+
+    // lattice elements (--ps-elements, dtfe/ps_lattice_run.cc)
+    if ( this->psElements != "delaunay" )
+    {
+        if ( this->psElements != "quadratic" and this->psElements != "cubic" and this->psElements != "lattice-linear" )
+            throwError( "'--ps-elements' takes 'delaunay', 'quadratic', 'cubic' or 'lattice-linear', not '", this->psElements, "'." );
+        if ( NO_DIM != 3 )
+            throwError( "'--ps-elements ", this->psElements, "' is 3D only." );
+        if ( not this->periodic )
+            throwError( "'--ps-elements ", this->psElements, "' needs a periodic box ('--periodic'): the lattice wraps around it." );
+        if ( not this->psExactDeposit )
+            throwError( "'--ps-elements ", this->psElements, "' deposits exactly: it needs '--exact' and '_a' fields." );
+        if ( this->uField.selected() or this->aField.triangulation or this->aField.velocity_std or this->aField.scalar
+             or this->aField.scalar_gradient or this->aField.momentum or this->aField.density_gradient
+             or this->aField.velocity_rho or this->aField.divergence_rho or this->aField.shear_rho
+             or this->aField.vorticity_rho )
+            throwError( "'--ps-elements ", this->psElements, "' writes 'density_a', 'velocity_a', 'gradient_a' (and the "
+                        "divergence, shear and vorticity) and 'dispersion_a' only." );
+        if ( this->faceGradient )
+            throwError( "'--ps-elements ", this->psElements, "' takes each sub-tetrahedron's own velocity gradient: drop '",
+                        this->faceGradientSource, "'." );
+        if ( vm.count("partition") or vm.count("partition-index") or this->psServe
+             or not this->psSamplePointsFile.empty() or this->psCausticCusps or vm.count("ps-halo-release") )
+            throwError( "'--ps-elements ", this->psElements, "' cannot be combined with '--partition' (it works in x slabs "
+                        "of its own), '--partition-index', '--serve', '--sample-points', '--ps-caustic-cusps' or "
+                        "'--ps-halo-release'." );
+        if ( this->psSubdivide < 1 or this->psSubdivide > 16 )
+            throwError( "'--ps-subdivide' takes 1 to 16 sub-cubes per spacing." );
+        if ( this->psFoldLevels < 0 or this->psFoldLevels > 6 )
+            throwError( "'--ps-fold-levels' takes 0 to 6." );
+        if ( this->psCellStreams < 0 or this->psCellStreams > 1000000 )
+            throwError( "'--ps-cell-streams' takes a cap of 1 or more streams a cell (0 = off)." );
+        if ( this->psLatticeTilesArg == "auto" ) this->psLatticeTiles = 0;
+        else
+        {
+            try { size_t used = 0; this->psLatticeTiles = std::stoi( this->psLatticeTilesArg, &used );
+                  if ( used != this->psLatticeTilesArg.size() ) this->psLatticeTiles = -1; }
+            catch ( std::exception const & ) { this->psLatticeTiles = -1; }
+            if ( this->psLatticeTiles < 1 )
+                throwError( "'--ps-lattice-tiles' takes 1 or more tiles per axis, or 'auto'." );
+        }
+        if ( not vm["ps-lattice-tiles"].defaulted() and not this->psLatticeIds )
+            throwError( "'--ps-lattice-tiles' goes with '--ps-lattice-ids'." );
+    }
+    else
+    {
+        if ( not vm["ps-subdivide"].defaulted() or not vm["ps-fold-levels"].defaulted() or this->psLatticeIds
+             or not vm["ps-lattice-tiles"].defaulted() )
+            throwError( "'--ps-subdivide', '--ps-fold-levels', '--ps-lattice-ids' and '--ps-lattice-tiles' go with '--ps-elements quadratic', 'cubic' or 'lattice-linear'." );
+        // '--ps-cell-streams' on the Delaunay tessellation (ps_cell_streams.h): the exact deposit's pieces, 3D
+        if ( this->psCellStreams != 0 )
+        {
+            if ( this->psCellStreams < 0 or this->psCellStreams > 1000000 )
+                throwError( "'--ps-cell-streams' takes a cap of 1 or more streams a cell (0 = off)." );
+            if ( NO_DIM != 3 or not this->psExactDeposit or not this->aField.density or not this->aField.velocity )
+                throwError( "'--ps-cell-streams' needs the 3D exact deposit ('--exact') with 'density_a' and 'velocity_a'." );
+            if ( this->psServe or not this->psSamplePointsFile.empty() )
+                throwError( "'--ps-cell-streams' writes grid files: it does not go with '--serve' or '--sample-points'." );
+        }
+    }
 
     // exact conservative deposit (--exact) options: resolved already, the default only with the PS-DTFE method, so
     // only an explicit '--exact' or LAMINA_EXACT_AVERAGE=1 reaches the refusal

@@ -513,6 +513,28 @@ std::string first_combined_in(const std::string& dir) {
     return found.empty() ? "" : found.front();
 }
 
+std::string sized_grid_prefix(const std::string& dir, const std::string& base) {
+    std::string best;
+    uintmax_t best_size = 0;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(dir, ec)) {
+        const std::string nm = e.path().filename().generic_string();
+        for (const char* suf : {".a_den", ".den"}) {
+            if (!starts_with(nm, base) || !ends_with(nm, suf)) continue;
+            const std::string pre = nm.substr(0, nm.size() - std::string(suf).size());
+            if (pre.size() <= base.size() || pre.find('.') != std::string::npos) continue;   // the plain set, or other
+            std::error_code se;
+            const uintmax_t size = fs::file_size(e.path(), se);
+            if (se) continue;
+            if (best.empty() || size > best_size || (size == best_size && pre < best)) {
+                best = pre;
+                best_size = size;
+            }
+        }
+    }
+    return best;
+}
+
 static std::string expand_user(const std::string& p) {
     if (p == "~" || starts_with(p, "~/")) {
         const char* home = std::getenv("HOME");
@@ -640,14 +662,20 @@ FieldSet::FieldSet(const std::string& dir, const std::string& meth, bool avg, co
                 method = "ps";
             } else if (ps) method = "ps";
             else if (dt) method = "dtfe";
-            else fail("no DTFE output fields (ps_output.*/output.*) in " + snapdir);
+            else if (!sized_grid_prefix(snapdir, "ps_output").empty()) method = "ps";
+            else if (!sized_grid_prefix(snapdir, "output").empty()) method = "dtfe";
+            else fail("no DTFE output fields (ps_output.*/output.*, or a sized set such as ps_output1024.*) in " + snapdir);
         } else {
             method = meth;
         }
     }
     if (method != "ps" && method != "dtfe") fail("method must be 'ps', 'dtfe' or 'auto', got '" + meth + "'");
-    if (pfx.empty()) prefix = method == "ps" ? "ps_output." : "output.";
-    else if (!has_fields(prefix))
+    if (pfx.empty()) {
+        const std::string base = method == "ps" ? "ps_output" : "output";
+        prefix = base + ".";
+        if (!has_fields(prefix))                  // a sized set (ps_output1024.*, as written with OUTPUT_PREFIX)
+            if (const std::string sized = sized_grid_prefix(snapdir, base); !sized.empty()) prefix = sized + ".";
+    } else if (!has_fields(prefix))
         fail("no field grids with prefix '" + prefix + "' in " + snapdir + " (written with run_ps_dtfe.sh OUTPUT_PREFIX=" +
              prefix.substr(0, prefix.size() - 1) + "?)");
     const std::string combined = first_combined_in(snapdir);

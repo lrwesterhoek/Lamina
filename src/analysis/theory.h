@@ -36,6 +36,10 @@ Cosmo read_cosmology(const TableReader& t, std::string* source = nullptr);
 double e2_of_z(double z, const Cosmo& c);
 double omega_m_of_z(double z, const Cosmo& c);
 double omega_l_of_z(double z, const Cosmo& c);
+// H(a) in km/s/Mpc and the age of the universe at a in Gyr (int_0^a da' / (a' H), Simpson on 4000 intervals in
+// a' = a s^2, where the integrand is smooth; radiation left out).
+double hubble_of_a(double a, const Cosmo& c);
+double age_gyr(double a, const Cosmo& c);
 
 constexpr double kDeltaVLinear = -2.71;      // SvdW's linear shell-crossing threshold
 constexpr double kDeltaVNonlinear = -0.8;    // the nonlinear contrast of a void at shell crossing

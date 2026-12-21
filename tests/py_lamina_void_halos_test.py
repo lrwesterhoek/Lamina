@@ -76,6 +76,7 @@ def make_sim():
     gmass = (glen * MP_RAW).astype(np.float32)
     m200c = (0.8 * gmass).astype(np.float32)
     m200c[rng.random(ng) < 0.05] = 0.0                                    # a few groups without an M200c
+    m200c[np.flatnonzero((glen >= 100) & (m200c > 0))[:3]] = np.float32(1e-10)   # and some with one below a particle's
     m200m = (1.1 * m200c).astype(np.float32)
     # subhalos: the central at the group's position with 80%, up to two satellites nearby
     sub_pos, sub_len, sub_grnr, first = [], [], [], []
@@ -238,7 +239,7 @@ def close(name, a, b, rel=1e-11):
 
 
 EXACT = ("x_edges", "x_mid", "box_count", "shell_counts", "census_counts", "random_counts", "max_mass_msun",
-         "max_mass_x", "max_mass_id", "nearest_massive_x", "halo_void", "halo_x", "halo_id", "halo_n_particles",
+         "max_mass_x", "max_mass_id", "nearest_massive_x", "halo_void", "halo_x", "halo_x_hmf", "halo_id", "halo_n_particles",
          "halo_mass_msun", "halo_pos_mpc", "shell_matter_cells", "hmf_log10_edges", "hmf_box_count", "hmf_void_count",
          "size_bin", "size_count", "mass_edges")
 NEAR = ("nbar_mpc3", "shell_expected", "census_expected", "shell_matter_sum", "stack_halo", "stack_matter",
@@ -262,7 +263,7 @@ def compare(t, r):
     same("nearest_massive_within2", t["nearest_massive_within2"], (t["nearest_massive_x"] <= 2).mean(axis=0))
 
 
-def void_sample_ok(t, sample="resolved", radius="r_v", distinct=True):
+def void_sample_ok(t, sample="resolved", radius="r_v", distinct=True, hmf_radius="crossing", hmf_x=0.5):
     """The table's voids are the catalogue's well-resolved (deep) rows with a radius, distinct, inside the wrap cap."""
     import h5py
     with h5py.File(t["@catalogue"], "r") as f:
@@ -277,6 +278,12 @@ def void_sample_ok(t, sample="resolved", radius="r_v", distinct=True):
     close("void radii", t["r_mpc"], r, 1e-12 if radius == "r_v" else 1e-7)
     if distinct and radius == "r_v":
         assert np.all(v["distinct"][idx].astype(bool)), "a void that is not distinct"
+    # the mass function's radius: the catalogue's of the definition asked, NaN where none or past half the box
+    rh = v["r_eff_mpc"][idx].astype(np.float64) if hmf_radius == "r_eff" else \
+        v[{"crossing": "r_v_cells", "delta08": "r_v_delta08_cells", "ridge": "r_v_ridge_cells"}[hmf_radius]][idx] * cell
+    rh = np.where(np.isfinite(rh) & (rh > 0) & (hmf_x * rh <= 0.5 * BOX), rh, np.nan)
+    close("mass function radii", t["r_hmf_mpc"], rh, 1e-12 if hmf_radius != "r_eff" else 1e-7)
+    assert t["@hmf_radius"] == hmf_radius and int(t["@n_hmf_radius"]) == int(np.isfinite(rh).sum())
     n = v["coords"].shape[0]
     close("void centres", t["centre_mpc"], (v["coords"][idx] + 0.5) / N * BOX)
     assert n >= len(idx)
@@ -293,6 +300,13 @@ def t_default():
     close("particle mass", t["@particle_mass_msun"], h["mp"], 1e-12)
     r = ref.reference(t, h, RHO)
     compare(t, r)
+    # the mass function within half R_v: fewer halos there than within R_v
+    assert int(t["@n_hmf_radius"]) > 3 and t["hmf_void_count"].sum() < (t["halo_x"] < 1).sum(), \
+        (int(t["@n_hmf_radius"]), t["hmf_void_count"].sum(), (t["halo_x"] < 1).sum())
+    hm = np.asarray(t["halo_mass_msun"], float)            # the mass function leaves out masses below one particle's
+    assert ((hm > 0) & (hm < float(t["@particle_mass_msun"]))).sum() == 3 and \
+        t["hmf_box_count"].sum() == (hm >= float(t["@particle_mass_msun"])).sum() and t["hmf_log10_edges"][0] > 8, \
+        (t["hmf_box_count"].sum(), t["hmf_log10_edges"][:2])
     # the halo cores are emptier than the walls: the stacked ratio rises outward over all voids
     st = t["stack_halo"][-1, -1, :, 0]
     assert np.nanmean(st[:5]) < np.nanmean(st[-10:]), st
@@ -336,7 +350,16 @@ def t_options():
           "--census", "0.5", "1.5", "--randoms", "3", "--massive", "5e12", "--hmf-x", "0.5", "--hmf-per-dex", "4",
           "--n-boot", "30", "--seed", "7", "--min-count", "2", "--bias-min-delta", "0.2", "--fit-x", "1.5"],
          dict(min_particles=50, x_max=2.0, x_bins=10, census=(0.5, 1.5), randoms=3, massive=(5e12,), hmf_x=0.5,
-              hmf_per_dex=4, n_boot=30, seed=7, min_count=2, bias_min_delta=0.2, fit_x=1.5), ("centrals", "m200c"), {}),
+              hmf_per_dex=4, n_boot=30, seed=7, min_count=2, bias_min_delta=0.2, fit_x=1.5), ("centrals", "m200c"),
+         dict(hmf_x=0.5)),
+        (["--hmf-radius", "crossing", "--hmf-x", "1.5", "--n-boot", "10", "--randoms", "1"],
+         dict(hmf_x=1.5, n_boot=10, randoms=1), ("groups", "m200c"), dict(hmf_radius="crossing", hmf_x=1.5)),
+        (["--hmf-radius", "r_eff", "--n-boot", "10", "--randoms", "1"],
+         dict(n_boot=10, randoms=1), ("groups", "m200c"), dict(hmf_radius="r_eff")),
+        (["--hmf-radius", "ridge", "--n-boot", "10", "--randoms", "1"],
+         dict(n_boot=10, randoms=1), ("groups", "m200c"), dict(hmf_radius="ridge")),
+        (["--hmf-radius", "delta08", "--hmf-x", "1", "--n-boot", "10", "--randoms", "1"],
+         dict(hmf_x=1.0, n_boot=10, randoms=1), ("groups", "m200c"), dict(hmf_radius="delta08", hmf_x=1.0)),
         (["--mass-edges", "3e11", "2e12", "--radius", "r_eff", "--keep-overlaps", "--randoms", "0", "--n-boot", "25",
           "--edges", "0", "3", "6", "20"],
          dict(mass_edges=[3e11, 2e12], randoms=0, n_boot=25, edges=[0, 3, 6, 20]), ("groups", "m200c"),
@@ -351,6 +374,8 @@ def t_options():
         void_sample_ok(t, **sample_kw)
         r = ref.reference(t, halos_of(kind, mass), RHO, **kw)
         compare(t, r)
+        if sample_kw.get("hmf_radius") == "crossing":         # 1.5 crossing radii: halos in the spheres
+            assert t["hmf_void_count"].sum() > 0, t["hmf_void_count"]
         if kw.get("randoms", 10) == 0:
             assert "random_counts" not in t
 
@@ -364,7 +389,8 @@ def t_refusals():
                        (["--census", "1", "0.5"], "--census"),
                        (["--mass-edges", "1e12", "1e11"], "--mass-edges"),
                        (["--x-bins", "0"], "--x-bins"),
-                       (["--edges", "5"], "--edges")):
+                       (["--edges", "5"], "--edges"),
+                       (["--hmf-radius", "r_v"], "--hmf-radius")):
         p = lamina("-o", TMP / "x.h5", *args, check_rc=False)
         assert p.returncode == 2 and word in p.stderr, (args, p.returncode, p.stderr)
     # snapshot 67: no catalogue and no tree rows there

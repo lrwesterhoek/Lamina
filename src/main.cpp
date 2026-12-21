@@ -37,7 +37,9 @@
 #include "io/io.h"
 #include "interlacing.h"
 #include "ps_point_eval.h"
+#include "CGAL_triangulation/ps_cell_streams.h"
 #include "ps_globals_record.h"
+#include "ps_lattice_cache.h"
 #include "run_progress.h"
 #include "output_staging.h"
 #include "output_plan.h"
@@ -200,6 +202,31 @@ try
                     << "initial-position bounding box) are recorded in '" << PSGlobals::path( userOptions )
                     << "'; they are read only if a partition the window needs is not in the tessellation cache.\n"
                     << MESSAGE::Flush;
+        }
+    }
+    // a lattice run ('--ps-elements') whose placed lattice an earlier run kept in the tessellation cache: no particles
+    // to read at all (ps_lattice_cache.h; the lattice run reads the sites from the file)
+    if ( not particlesDeferred and PSLatticeCache::eligible( userOptions ) )
+    {
+        PSLatticeCache::Header h;
+        std::string const file = PSLatticeCache::path( userOptions );
+        if ( PSLatticeCache::readHeader( userOptions, file, h ) )
+        {
+            for (int i = 0; i < 2*NO_DIM; ++i) userOptions.boxCoordinates.coords[i] = Real( h.box[i] );
+            if ( userOptions.hubbleParam < Real(0.) ) userOptions.hubbleParam = Real( h.hubble );
+            if ( userOptions.scaleFactor < Real(0.) ) userOptions.scaleFactor = Real( h.scaleFactor );
+            if ( not ( userOptions.averageDensity > Real(0.) ) )
+            {
+                userOptions.averageDensity = Real( h.averageDensity );
+                if ( h.averageDensityExact > 0. ) userOptions.averageDensityExact = h.averageDensityExact;
+            }
+            userOptions.psPresetN = h.N;
+            userOptions.psParticlesDeferred = true;
+            userOptions.psLatticeCacheFile = file;
+            particlesDeferred = true;
+            MESSAGE::Message message( userOptions.verboseLevel );
+            message << "Lattice cached: the " << h.N << " particles' sites, displacements and velocities are read from '"
+                    << file << "'; the snapshot is not read.\n" << MESSAGE::Flush;
         }
     }
 #endif
@@ -395,6 +422,8 @@ try
                   << MESSAGE::cGreen() << MESSAGE::formatDuration(wallSec) << MESSAGE::cReset() << "\n"
                   << MESSAGE::cCyan() << MESSAGE::hrule() << MESSAGE::cReset() << "\n" << std::flush;
     }
+    // '--ps-cell-streams' could not write a spill file: the grids are written, the per-stream files are not
+    if ( exitStatus == 0 and psCellStreams::state().failed ) return EXIT_FAILURE;
     return exitStatus;
 }
 #ifdef HDF5

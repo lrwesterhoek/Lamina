@@ -13,6 +13,10 @@
 #include <fstream>
 #include <regex>
 #include <stdexcept>
+#include <thread>
+#ifdef __APPLE__
+#include <sys/sysctl.h>
+#endif
 
 #include "explore_slice.h"
 #include "h5util.h"
@@ -78,6 +82,44 @@ std::string gfmt(double v) {                    // f"{v:g}"
     char b[64];
     std::snprintf(b, sizeof b, "%g", v);
     return b;
+}
+// a run's lattice cells: its sidecar's 'elements', 'subdivide', 'lattice_sites' (a Grids-tab run), else the program
+// call at the top of its run log ('RUNNING: ... --ps-elements X ...', a run started elsewhere); elements '' = Delaunay
+struct LatticeCells {
+    std::string elements, sites = "positions";
+    std::string tiles;              // '--ps-lattice-tiles' as given ('' = plain ID order, 'auto' = sites 'ids_auto')
+    int subdivide = 2;
+};
+LatticeCells lattice_cells(const json::object& side, const std::string& root) {
+    LatticeCells c;
+    if (get(side, "elements")) {
+        c.elements = str_of(side, "elements");
+        if (const std::string s = str_of(side, "lattice_sites"); !s.empty()) c.sites = s;
+        if (const double t = num_or(side, "lattice_tiles", 0); t > 1) c.tiles = std::to_string(int64_t(t));
+        if (c.sites == "ids_auto") c.tiles = "auto";
+        c.subdivide = int(num_or(side, "subdivide", 2));
+    } else {
+        std::ifstream in(root + ".runlog");
+        std::string line;
+        for (int k = 0; k < 400 && std::getline(in, line); k++) {
+            const size_t at = line.find("RUNNING:");
+            if (at == std::string::npos) continue;
+            std::smatch m;
+            static const std::regex el(R"(\s--ps-elements\s+(\S+))"), sub(R"(\s--ps-subdivide\s+(\d+))"),
+                ids(R"(\s--ps-lattice-ids(\s|$))"), tiles(R"(\s--ps-lattice-tiles\s+(\S+))");
+            if (std::regex_search(line, m, el)) c.elements = m[1].str();
+            if (std::regex_search(line, m, sub)) c.subdivide = std::stoi(m[1].str());
+            if (std::regex_search(line, ids)) {
+                c.sites = "ids";
+                // the ID order: tile by tile (a number: the sites need no initial positions) or found ('auto': it does)
+                if (std::regex_search(line, m, tiles) && m[1].str() != "1") c.tiles = m[1].str();
+                if (c.tiles == "auto") c.sites = "ids_auto";
+            }
+            break;
+        }
+    }
+    if (c.elements == "delaunay") c.elements.clear();
+    return c;
 }
 }  // namespace
 
@@ -234,7 +276,12 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         plan.note = "no snapshot known for this output (its input file is not beside it)";
         return plan;
     }
-    if (const std::string why = ics_problem(kw, run.sim); !why.empty()) {
+    const auto side = run.sidecar().value_or(json::object{});
+    // a run on lattice cells: the zoom cuts the same cells again (sites from the IDs need no initial positions)
+    const LatticeCells cells0 = lattice_cells(side, run.root);
+    const std::string &elements = cells0.elements, &sites = cells0.sites, &tiles = cells0.tiles;
+    const bool lattice = kw->phase_space && !elements.empty();
+    if (const std::string why = lattice && sites == "ids" ? "" : ics_problem(kw, run.sim); !why.empty()) {
         plan.note = why;
         return plan;
     }
@@ -243,7 +290,6 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         return plan;
     }
     const bool ps = kw->phase_space, periodic = kw->periodic;
-    const auto side = run.sidecar().value_or(json::object{});
     const std::string prec0 = str_of(side, "precision");
     const std::string precision = prec0 == "single" || prec0 == "double" ? prec0 : "single";
     const bool flat = o.dim == 2;
@@ -316,15 +362,39 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         }
         cmd.insert(cmd.end(), {"--field", "density_a", "velocity_a", "dispersion_a", "gradient_a", "--exact", "--ps-caustics"});
         plan.mass_weighted_map = !truthy_of(side, "volume_weighted", true);
-        cmd.push_back(zoom_mean_field(run) ? "--face-gradient" : "--per-tet-gradient");
-        if (!side.empty() ? truthy_of(side, "vertex_mass", false) : !kw->lagrangian_input.empty()) cmd.push_back("--ps-vertex-mass");
-        if (!kw->lagrangian_input.empty()) cmd.insert(cmd.end(), {"--ps-lagrangian-input", kw->lagrangian_input});
+        if (lattice) {
+            // the run's own cells and cut; each sub-tetrahedron's own gradient (as the run's), no tessellation
+            cmd.insert(cmd.end(), {"--ps-elements", elements});
+            const int sub = cells0.subdivide;
+            if (sub != 2) cmd.insert(cmd.end(), {"--ps-subdivide", std::to_string(sub)});
+            if (sites == "ids" || sites == "ids_auto") cmd.push_back("--ps-lattice-ids");
+            if ((sites == "ids" || sites == "ids_auto") && !tiles.empty()) cmd.insert(cmd.end(), {"--ps-lattice-tiles", tiles});
+            plan.elements = elements;
+            plan.subdivide = sub;
+            for (int a = 0; a < 3; a++) plan.box_length[size_t(a)] = length[size_t(a)];
+        } else {
+            cmd.push_back(zoom_mean_field(run) ? "--face-gradient" : "--per-tet-gradient");
+            if (!side.empty() ? truthy_of(side, "vertex_mass", false) : !kw->lagrangian_input.empty()) cmd.push_back("--ps-vertex-mass");
+        }
+        // (sites from the IDs alone: the initial conditions are not read, the run checked the IDs against them)
+        const bool read_ics = !kw->lagrangian_input.empty() && !(lattice && sites == "ids");
+        if (read_ics) cmd.insert(cmd.end(), {"--ps-lagrangian-input", kw->lagrangian_input});
         const double alpha = num_or(side, "alpha_shape", 3.0);
         if (!periodic && alpha != 3.0 && std::find(cmd.begin(), cmd.end(), "--ps-alpha-shape") == cmd.end())
             cmd.insert(cmd.end(), {"--ps-alpha-shape", gfmt(alpha)});
         cmd.insert(cmd.end(), {"--run-mode", "balanced"});
         const std::string cache = expand(p.cache_dir.find_first_not_of(" \t") != std::string::npos ? p.cache_dir
                                                                                                   : default_cache_dir(run.dir, p.scratch));
+        if (lattice) {
+            // the placed lattice is kept in the cache folder: the next zoom reads it instead of the snapshot
+            cmd.insert(cmd.end(), {"--tessellation-cache", cache, "--verbose", "2"});
+            plan.cache_dir = cache;
+            plan.lattice_ids = sites == "ids" || sites == "ids_auto";
+            plan.window = window;
+            plan.periodic = periodic;
+            plan.lagrangian = read_ics ? kw->lagrangian_input : "";
+            plan.real_bytes = precision == "double" ? 8 : 4;
+        } else {
         std::optional<std::array<int, 3>> part;
         if (p.server_partitions > 1 && !flat) {
             const int m = int(std::lround(std::cbrt(double(p.server_partitions))));
@@ -353,6 +423,7 @@ ExactPlan exact_zoom_plan(const OutputSet& o, const ZoomRegion& z, const PlanOpt
         plan.periodic = periodic;
         plan.lagrangian = kw->lagrangian_input;
         plan.real_bytes = precision == "double" ? 8 : 4;
+        }
     } else {
         // the region: the dragged one, its shorter side made a whole number of the square cells, about its centre
         for (int t = 0; t < 2; t++) {
@@ -429,8 +500,14 @@ std::string exact_phase(const std::string& line, std::string& skipped) {
             return s;
         }
     }
+    if (starts_with(line, "Lattice cached")) return "reading the placed lattice from the cache";
     if (line.find("the snapshot is not read") != std::string::npos)
         return "every partition it needs is cached: the snapshot is not read" + skipped;
+    if (starts_with(line, "PS-DTFE lattice run:")) return "cutting the curved cells that reach the region";
+    if (line.find("lattice run: ") != std::string::npos && line.find("% (slab") != std::string::npos) {
+        const size_t b = line.find("lattice run: ") + 13, e = line.find(" (slab");
+        return "cutting the curved cells: " + line.substr(b, e - b);
+    }
     if (line.find("reading the particles after all") != std::string::npos)
         return "reading the snapshot (a partition it needs is not cached)";
     if (starts_with(line, "Particles deferred")) return "checking the tessellation cache";
@@ -486,6 +563,26 @@ namespace {
 constexpr double kEstReadBps = 3.8e8, kEstSelectSPerParticle = 3.2e-8, kEstLoadBps = 1.05e8 * 1.68,
                  kEstDepositSPerVertex = 2.7e-7, kEstBuildSPerVertex = 3.7e-6, kEstSaveBps = 1.5e8,
                  kEstVerticesPerByte = 6.0e6 / 0.884e9;
+// lattice cells (ps_lattice_run.cc), core-seconds a particle: placing it on its site and the elements' spans; the
+// spans alone (the lattice read from the cache); cutting an element's particle share at 2 sub-cubes per spacing with
+// the zoom's fields (time grows as the cube of the cut). The snapshot (with IDs, maybe initial conditions) read, the
+// kept lattice read and written, at these rates. Measured on CAMELS 512^3 on a Mac (20-21 Dec): 7.5 GB read in about
+// 7-10 s, placing 1.4 s on 6 threads, 0.3 s to cut a 5 x 5 Mpc/h slice and 35-46 s a 12.5 Mpc/h cube, the 4.8 GB
+// lattice written in about 4 s and read back in 1 s (just written: from memory); the spans 2e-8 core-s on the cloud.
+constexpr double kEstLatticeSPerParticle = 6e-8, kEstLatticeSpanSPerParticle = 2e-8, kEstLatticeCutSPerParticle = 9e-5,
+                 kEstLatticeReadBps = 7e8, kEstLatticeCacheBps = 3e9, kEstLatticeWriteBps = 1.2e9;
+
+// the threads a '--run-mode balanced' run takes (run_mode.h runModeCoreBudget): the performance cores less a quarter
+int balanced_threads() {
+    int n0 = std::max(1, int(std::thread::hardware_concurrency()));
+    int base = n0;
+#ifdef __APPLE__
+    int perf = 0;
+    size_t sz = sizeof(perf);
+    if (sysctlbyname("hw.perflevel0.logicalcpu", &perf, &sz, nullptr, 0) == 0 && perf > 0) base = std::min(n0, perf);
+#endif
+    return std::max(1, base - std::clamp(int(std::lround(base / 4.0)), 1, 4));
+}
 
 std::string commas(int64_t v) {
     std::string d = std::to_string(v < 0 ? -v : v), out;
@@ -520,6 +617,35 @@ std::optional<ZoomEstimate> exact_zoom_estimate(const ExactPlan& plan, double ra
         }
     }
     double read_s = size / kEstReadBps;
+    if (!plan.elements.empty()) {
+        // lattice cells: every particle onto its site, then the elements that reach the window cut (measured on a
+        // toy N-body box: ~1.6e-4 core-s a particle at 2 sub-cubes per spacing, with the dispersion's moments);
+        // an element reaches about 3 spacings beyond the window on each side
+        ZoomEstimate e;
+        e.particles = cost->particles;
+        e.lattice = true;
+        const double spacing = std::cbrt(plan.box_length[0] * plan.box_length[1] * plan.box_length[2] / std::max(1.0, n_part));
+        double share = 1;
+        for (size_t a = 0; a < 3; a++) {
+            const double len = plan.box_length[a];
+            if (len > 0) share *= std::min(1.0, (std::fabs(plan.window[a][1] - plan.window[a][0]) + 6 * spacing) / len);
+        }
+        const double m = double(std::max(1, plan.subdivide)) / 2.0;
+        const double threads = balanced_threads();
+        const double cut = n_part * share * kEstLatticeCutSPerParticle * m * m * m / threads;
+        e.cache_dir = plan.cache_dir;
+        if (const auto kept = lattice_cached(plan.cache_dir, plan.snapshot, plan.lagrangian, plan.lattice_ids)) {
+            e.lattice_cached = e.read_skipped = true;
+            e.lattice_gb = double(*kept) / 1e9;
+            e.seconds = double(*kept) / kEstLatticeCacheBps + n_part * kEstLatticeSpanSPerParticle / threads + cut;
+        } else {
+            e.lattice_gb = n_part * 36 / 1e9;       // 3 doubles of displacement, 3 floats of velocity a site
+            e.new_gb = plan.cache_dir.empty() ? 0 : e.lattice_gb;
+            e.seconds = size / kEstLatticeReadBps + n_part * kEstLatticeSPerParticle / threads + cut +
+                        (plan.cache_dir.empty() ? 0 : e.lattice_gb * 1e9 / kEstLatticeWriteBps);
+        }
+        return e;
+    }
     const bool recorded = globals_recorded(plan.cache_dir, plan.snapshot, plan.lagrangian);
     ZoomEstimate e;
     e.particles = cost->particles;
@@ -567,6 +693,32 @@ std::optional<ZoomEstimate> exact_zoom_estimate(const ExactPlan& plan, double ra
 
 std::string exact_confirm_text(const ZoomEstimate& e, int count) {
     const std::string each = count > 1 ? " each" : "";
+    if (e.lattice) {
+        char gb[32];
+        std::snprintf(gb, sizeof gb, "%.1f GB", e.lattice_gb);
+        std::string head;
+        if (e.lattice_cached)
+            head = count > 1
+                ? "This nested zoom evaluates " + std::to_string(count) + " squares exactly: PS-DTFE reads the placed "
+                  "lattice of the snapshot's " + commas(e.particles) + " particles from the cache once per square and "
+                  "cuts only the curved cells that reach it."
+                : "This exact zoom reads the placed lattice of the snapshot's " + commas(e.particles) + " particles "
+                  "from the cache and cuts only the curved cells that reach the region.";
+        else
+            head = (count > 1
+                ? "This nested zoom evaluates " + std::to_string(count) + " squares exactly: PS-DTFE places the whole "
+                  "snapshot's particles (" + commas(e.particles) + ") on their lattice and cuts only the curved cells "
+                  "that reach each square."
+                : "This exact zoom places the whole snapshot's particles (" + commas(e.particles) + ") on their lattice "
+                  "again and cuts only the curved cells that reach the region.") +
+                (e.new_gb > 0 ? " The placed lattice is kept in the cache (" + std::string(gb) + "), so later zooms "
+                                "of this snapshot skip reading it." : std::string());
+        std::string lines = head + "\n\nEstimated time: about " + fmt_duration(e.seconds) + each +
+                            (count > 1 && !e.lattice_cached && e.new_gb > 0 ? " (the squares after the first: less)" : "") +
+                            ". No tessellation is needed.";
+        if (!e.cache_dir.empty()) lines += "\n\nCache folder: " + e.cache_dir;
+        return lines + "\n\nContinue?";
+    }
     char b[512];
     std::string head;
     if (count > 1)

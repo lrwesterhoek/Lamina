@@ -45,6 +45,7 @@ namespace bfs=boost::filesystem;
 #include "ps_point_eval.h"
 #include "output_plan.h"
 #include "field_table.h"
+#include "cell_stream_maps.h"
 
 // the field table (src/field_table.h) holds every grid's file and values a cell for lamina, Python and the app; the
 // output plan below reads it, and these hold it to the writer's own counts in every build (2D, NO_SCALARS)
@@ -69,6 +70,13 @@ static_assert( fieldtable::comps( "density_gradient", fieldtable::kExtra, NO_DIM
 static_assert( fieldtable::comps( "velocity_rho", fieldtable::kGrid, NO_DIM ) == int(noVelComp), "field table: velocity_rho" );
 static_assert( fieldtable::comps( "shear_rho", fieldtable::kGrid, NO_DIM ) == int(noShearComp), "field table: shear_rho" );
 static_assert( fieldtable::comps( "vorticity_rho", fieldtable::kGrid, NO_DIM ) == int(noVortComp), "field table: vorticity_rho" );
+// the per-stream maps' files (cell_stream_maps.h writes them; the output plan lists them through the table's rows)
+static_assert( fieldtable::same( fieldtable::find( "cell_streams", fieldtable::kAux )->suffix, cellstreammaps::kSuffixes[0] )
+               and fieldtable::same( fieldtable::find( "cell_streams_major", fieldtable::kAux )->suffix, cellstreammaps::kSuffixes[1] )
+               and fieldtable::same( fieldtable::find( "stream1_density", fieldtable::kAux )->suffix, cellstreammaps::kSuffixes[2] )
+               and fieldtable::same( fieldtable::find( "stream2_density", fieldtable::kAux )->suffix, cellstreammaps::kSuffixes[3] )
+               and fieldtable::same( fieldtable::find( "stream1_share", fieldtable::kAux )->suffix, cellstreammaps::kSuffixes[4] ),
+               "field table: the per-stream maps (src/cell_stream_maps.h)" );
 
 
 #include "io/input_output.h"
@@ -249,7 +257,7 @@ void readInputData(std::vector<Particle_data> *p,
     }
 
     // otherwise read from a separate IC file, matching by particle ID
-    if ( not readData._lagrangianPositionPopulated )
+    if ( not readData._lagrangianPositionPopulated and not ( userOptions->psLatticeIds and userOptions->lagrangianInputFilename.empty() ) )
     {
         if ( userOptions->lagrangianInputFilename.empty() )
             throwError( "PS-DTFE requires Lagrangian (initial condition) positions. The main input file does not contain an 'InitialCoordinates' dataset. Specify an IC snapshot using '--ps-lagrangian-input'." );
@@ -401,6 +409,103 @@ void readInputData(std::vector<Particle_data> *p,
 #else
         throwError( "The '--ps-lagrangian-input' option requires HDF5 support. Please compile with -DHDF5." );
 #endif
+    }
+
+    // '--ps-lattice-ids' (with '--ps-elements'): each particle's Lagrangian position is its lattice site from its ID,
+    // ID - min(ID) = (i n + j) n + k (N-GenIC's order), or tile by tile with '--ps-lattice-tiles T' (N-GenIC/2LPTic
+    // tiling a small grid 'glass' T times per axis: ((ti T + tj) T + tk) m^3 + (a m + b) m + c, m = n/T, i = ti m + a);
+    // no IC file needed. Initial positions already read are only
+    // (the snapshot's own or '--ps-lagrangian-input') compared against the sites: their largest offset checks the ID order.
+    if ( userOptions->psLatticeIds )
+    {
+        MESSAGE::Message message( userOptions->verboseLevel );
+        size_t const N = readData.noParticles();
+        if ( readData._particleIDs.size() != N or N == 0 )
+            throwError( "'--ps-lattice-ids' needs the particles' 'ParticleIDs' (an HDF5 Gadget snapshot, '--input-format 105')." );
+        size_t const n = size_t( std::llround( std::cbrt( double( N ) ) ) );
+        if ( n * n * n != N )
+            throwError( "'--ps-lattice-ids': ", N, " particles is no cube of an integer." );
+        uint64_t const minID = *std::min_element( readData._particleIDs.begin(), readData._particleIDs.end() );
+        uint64_t const maxID = *std::max_element( readData._particleIDs.begin(), readData._particleIDs.end() );
+        if ( maxID - minID + 1 != N )
+            throwError( "'--ps-lattice-ids': the IDs run from ", minID, " to ", maxID, ", not over N consecutive values." );
+        bool const hadIC = readData._lagrangianPositionPopulated;
+        Real *lag = readData._lagrangianPosition._assigned ? readData.lagrangianPosition() : readData.lagrangianPosition( N );
+        // the site (in spacings) of an ID offset s with T^3 tiles of m^3
+        auto siteOf = []( uint64_t s, uint64_t T, uint64_t m, uint64_t idx[3] ) {
+            uint64_t const m3 = m * m * m, tile = s / m3, g = s % m3;
+            idx[0] = tile / ( T * T ) * m + g / ( m * m ); idx[1] = ( tile / T ) % T * m + ( g / m ) % m; idx[2] = tile % T * m + g % m;
+        };
+        // '--ps-lattice-tiles auto': the tiling (a divisor of n) whose sites lie closest to the initial positions, on
+        // about 100,000 particles
+        uint64_t T = uint64_t( userOptions->psLatticeTiles );
+        if ( T == 0 )
+        {
+            if ( not hadIC )
+                throwError( "'--ps-lattice-tiles auto' needs the initial positions ('--ps-lagrangian-input' or the snapshot's "
+                            "'InitialCoordinates') to choose the tiling." );
+            size_t const step = std::max<size_t>( 1, N / 100000 );
+            double best = -1.;
+            for (uint64_t t = 1; t <= n; ++t)
+            {
+                if ( n % t ) continue;
+                // spread about the mean offset per axis (a lattice shifted by a constant, e.g. cell-centred, is fine)
+                double sum[NO_DIM] = {}, sum2[NO_DIM] = {}; size_t cnt = 0;
+                for (size_t p = 0; p < N; p += step, ++cnt)
+                {
+                    uint64_t idx[3]; siteOf( readData._particleIDs[p] - minID, t, n / t, idx );
+                    for (int d = 0; d < NO_DIM; ++d)
+                    {
+                        double const lo = double( userOptions->boxCoordinates[2*d] ), L = double( userOptions->boxCoordinates[2*d+1] ) - lo;
+                        double dd = double( lag[NO_DIM*p + d] ) - ( lo + double( idx[d] ) * L / double( n ) );
+                        dd -= L * std::round( dd / L );
+                        dd *= double( n ) / L;
+                        sum[d] += dd; sum2[d] += dd * dd;
+                    }
+                }
+                double var = 0.;
+                for (int d = 0; d < NO_DIM; ++d) var += sum2[d] / double( cnt ) - ( sum[d] / double( cnt ) ) * ( sum[d] / double( cnt ) );
+                double const rms = std::sqrt( std::max( 0., var ) / 3. );
+                if ( best < 0. or rms < best ) best = rms, T = t;
+            }
+            message << "\t '--ps-lattice-tiles auto': " << T << "^3 tile" << ( T > 1 ? "s" : "" ) << " (initial positions "
+                    << best << " spacings rms from those sites)\n" << MESSAGE::Flush;
+        }
+        uint64_t const m = n / T;
+        if ( m * T != n )
+            throwError( "'--ps-lattice-tiles ", T, "' does not divide the ", n, "^3 lattice." );
+        double worst = 0., sum2 = 0.;
+        for (size_t p = 0; p < N; ++p)
+        {
+            uint64_t idx[3]; siteOf( readData._particleIDs[p] - minID, T, m, idx );
+            for (int d = 0; d < NO_DIM; ++d)
+            {
+                double const lo = double( userOptions->boxCoordinates[2*d] ), L = double( userOptions->boxCoordinates[2*d+1] ) - lo;
+                double const q = lo + double( idx[d] ) * L / double( n );
+                if ( hadIC )
+                {
+                    double dd = double( lag[NO_DIM*p + d] ) - q;
+                    dd -= L * std::round( dd / L );
+                    double const sp = std::fabs( dd ) * double( n ) / L;
+                    worst = std::max( worst, sp );
+                    sum2 += sp * sp;
+                }
+                lag[NO_DIM*p + d] = Real( q );
+            }
+        }
+        readData._lagrangianPositionPopulated = true;
+        message << "\t Lagrangian positions: lattice sites from the ParticleIDs (" << n << "^3, IDs " << minID << ".." << maxID;
+        if ( T > 1 ) message << ", " << T << "^3 tiles of " << m << "^3";
+        message << ")";
+        double const rms = std::sqrt( sum2 / ( 3. * double( N ) ) );
+        if ( hadIC ) message << "; the initial positions lie " << rms << " spacings (rms per axis) and at most " << worst
+                             << " from them";
+        message << "\n" << MESSAGE::Flush;
+        // IDs in another order put the sites at random: rms ~0.29 n spacings, where a start redshift's displacement is
+        // a few spacings at most
+        if ( hadIC and rms > 0.05 * double( n ) )
+            throwError( "'--ps-lattice-ids': the initial positions are not ordered by ID on the lattice (IDs numbered tile by "
+                        "tile need '--ps-lattice-tiles', or 'auto' to find it)." );
     }
 
     if ( not readData._lagrangianPositionPopulated )
@@ -827,6 +932,30 @@ std::vector<OutputPlanFile> outputPlan(User_options const &userOptions)
         {
             grid( "caustic_class", false, false, "written only where the deposit finds caustic strata" );
             if ( not userOptions.psNoDiagnostics ) grid( "caustic", false );
+        }
+
+        // '--ps-cell-streams' (3D, the exact deposit; dtfe/ps_cell_streams_finish.cc, ps_lattice_run.cc): each cell's
+        // stream count (uint32) and its streams' records (float32 x 5, as many as the run finds: 3 a cell counted),
+        // then the five per-stream maps made from them (dtfe/ps_cell_stream_maps.cc)
+        if ( userOptions.psCellStreams > 0 and NO_DIM == 3 )
+        {
+            OutputPlanFile f;
+            f.suffix = ".a_stream_n";
+            f.values = 1;
+            f.cells = cells;
+            f.bytes = cells * sizeof(uint32_t);
+            f.sure = cellsSure;
+            f.why = cellsWhy;
+            plan.push_back( f );
+            f.suffix = ".a_stream_rec";
+            f.values = 5;
+            f.cells = 3u * cells;
+            f.bytes = 3u * cells * 5u * sizeof(float);
+            f.sure = false;
+            f.why = "the per-stream records: 3 streams per cell counted";
+            plan.push_back( f );
+            for (char const *m : {"cell_streams", "cell_streams_major", "stream1_density", "stream2_density", "stream1_share"})
+                grid( m, true );
         }
     }
 #else

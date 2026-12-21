@@ -120,62 +120,137 @@ static void HDF5_checkParticleDataset(DataSet const &dataset, char const *group,
 
 
 
+// An attribute read whole, whatever its length. SWIFT writes 7 particle types where Gadget writes 6, and BoxSize as a
+// 3-vector where Gadget writes one number: read straight into the 6-entry or scalar Gadget_header field, the extra
+// values would land on the fields after it (a 3-vector BoxSize overwrote Omega0 and OmegaLambda).
+template <typename T>
+static std::vector<T> HDF5_readAttributeWhole(Group &group, char const *name, PredType const &type)
+{
+    Attribute attr = group.openAttribute( name );
+    hssize_t const n = attr.getSpace().getSimpleExtentNpoints();
+    std::vector<T> v( size_t(n > 0 ? n : 1) );
+    attr.read( type, v.data() );
+    return v;
+}
+
+static double HDF5_readAttributeScalar(Group &group, char const *name)
+{
+    return HDF5_readAttributeWhole<double>( group, name, PredType::NATIVE_DOUBLE ).at( 0 );
+}
+
+// True for a SWIFT snapshot (Header/Code = "SWIFT"). SWIFT differs from Gadget in: Header/Time is the cosmic time (the
+// scale factor is Header/Scale-factor), the cosmology sits in /Cosmology (Omega_m, Omega_lambda, h), the velocities
+// are peculiar (a dx/dt; Gadget's are a^(-1/2) times that) and the lengths are in the snapshot's own unit (/Units).
+static bool HDF5_isSwift(H5File *file)
+{
+    if ( H5Lexists( file->getId(), "Header", H5P_DEFAULT ) <= 0 ) return false;
+    Group group = file->openGroup( "/Header" );
+    if ( not doesAttributeExist( group.getId(), "Code" ) ) return false;
+    Attribute attr = group.openAttribute( "Code" );
+    if ( attr.getTypeClass() != H5T_STRING ) return false;
+    std::string code;
+    attr.read( attr.getStrType(), code );
+    return code.rfind( "SWIFT", 0 ) == 0;
+}
+
+
 // Reads selected entries of the Gadget header from an HDF5 file (particle number, mass array,
-// box length, number of files per snapshot, cosmology), not the full header.
+// box length, number of files per snapshot, cosmology), not the full header. SWIFT snapshots are read into the
+// same fields (see HDF5_isSwift): their 7th particle type (neutrinos) is not read.
 void HDF5_readGadgetHeader(std::string filename,
                            Gadget_header *gadgetHeader)
 {
     H5File *file = HDF5_openReadOnly( filename, "snapshot file" );
+    bool const swift = HDF5_isSwift( file );
     Group *group = new Group( file->openGroup("/Header") );
 
+    // one entry per particle type: Gadget 6, SWIFT 7 (the 7th only counted, to say it is left out)
+    auto perType = [&](char const *name, bool required, auto setOne) {
+        if ( not doesAttributeExist( group->getId(), name ) )
+        {
+            if ( required ) throwError( "No '" + std::string(name) + "' attribute found in the HDF5 file '" + filename + "'. Cannot continue with the program!" );
+            return;
+        }
+        std::vector<double> v = HDF5_readAttributeWhole<double>( *group, name, PredType::NATIVE_DOUBLE );
+        if ( v.size() < 6 )
+            throwError( "The '" + std::string(name) + "' attribute in the HDF5 file '" + filename + "' holds " + std::to_string(v.size()) + " values, not one per particle type (6, or 7 for SWIFT)." );
+        for (int t = 0; t < 6; ++t) setOne( t, v[t] );
+        return;
+    };
+    perType( "NumPart_ThisFile", true, [&](int t, double x) { gadgetHeader->npart[t] = int(x); } );
+    perType( "MassTable", true, [&](int t, double x) { gadgetHeader->mass[t] = x; } );
+    perType( "NumPart_Total", false, [&](int t, double x) { gadgetHeader->npartTotal[t] = int((unsigned long long)(x) & 0xffffffffULL); } );
+    if ( doesAttributeExist( group->getId(), "NumPart_ThisFile" ) )
+    {
+        std::vector<double> n = HDF5_readAttributeWhole<double>( *group, "NumPart_ThisFile", PredType::NATIVE_DOUBLE );
+        for (size_t t = 6; t < n.size(); ++t)
+            if ( n[t] > 0 )
+            {
+                MESSAGE::Warning warning( 1 );
+                warning << "'" << filename << "' holds " << (long long)n[t] << " particles of type " << t << " (SWIFT's neutrinos), which are not read." << MESSAGE::EndWarning;
+            }
+    }
 
-    // read the header attributes one at a time
-    std::string name( "NumPart_ThisFile" );
+    std::string name = "NumFilesPerSnapshot";
     if ( doesAttributeExist( group->getId(), name.c_str() ) )
-        group->openAttribute( name.c_str() ).read( PredType::NATIVE_INT, gadgetHeader->npart );
+        gadgetHeader->num_files = HDF5_readAttributeWhole<int>( *group, name.c_str(), PredType::NATIVE_INT ).at( 0 );
     else throwError( "No '" + name + "' attribute found in the HDF5 file '" + filename + "'. Cannot continue with the program!" );
-    
-    name = "MassTable";
-    if ( doesAttributeExist( group->getId(), name.c_str() ) )
-        group->openAttribute( name.c_str() ).read( PredType::NATIVE_DOUBLE, gadgetHeader->mass );
-    else throwError( "No '" + name + "' attribute found in the HDF5 file '" + filename + "'. Cannot continue with the program!" );
-    
-    name = "NumFilesPerSnapshot";
-    if ( doesAttributeExist( group->getId(), name.c_str() ) )
-        group->openAttribute( name.c_str() ).read( PredType::NATIVE_INT, &(gadgetHeader->num_files) );
-    else throwError( "No '" + name + "' attribute found in the HDF5 file '" + filename + "'. Cannot continue with the program!" );
-    
-    name = "BoxSize";
-    if ( doesAttributeExist( group->getId(), name.c_str() ) )
-        group->openAttribute( name.c_str() ).read( PredType::NATIVE_DOUBLE, &(gadgetHeader->BoxSize) );
-    
-    name = "NumPart_Total";
-    if ( doesAttributeExist( group->getId(), name.c_str() ) )
-        group->openAttribute( name.c_str() ).read( PredType::NATIVE_UINT, gadgetHeader->npartTotal );
-    
-    name = "Redshift";
-    if ( doesAttributeExist( group->getId(), name.c_str() ) )
-        group->openAttribute( name.c_str() ).read( PredType::NATIVE_DOUBLE, &(gadgetHeader->redshift) );
-    
-    name = "Time";
-    if ( doesAttributeExist( group->getId(), name.c_str() ) )
-        group->openAttribute( name.c_str() ).read( PredType::NATIVE_DOUBLE, &(gadgetHeader->time) );
-    name = "Time_GYR";
-    if ( doesAttributeExist( group->getId(), name.c_str() ) )
-        group->openAttribute( name.c_str() ).read( PredType::NATIVE_DOUBLE, &(gadgetHeader->time) );
-    
-    name = "Omega0";
-    if ( doesAttributeExist( group->getId(), name.c_str() ) )
-        group->openAttribute( name.c_str() ).read( PredType::NATIVE_DOUBLE, &(gadgetHeader->Omega0) );
-    
-    name = "OmegaLambda";
-    if ( doesAttributeExist( group->getId(), name.c_str() ) )
-        group->openAttribute( name.c_str() ).read( PredType::NATIVE_DOUBLE, &(gadgetHeader->OmegaLambda) );
-    
-    name = "HubbleParam";
-    if ( doesAttributeExist( group->getId(), name.c_str() ) )
-        group->openAttribute( name.c_str() ).read( PredType::NATIVE_DOUBLE, &(gadgetHeader->HubbleParam) );
 
+    // a number, or SWIFT's 3-vector: only a cubic box is supported
+    if ( doesAttributeExist( group->getId(), "BoxSize" ) )
+    {
+        std::vector<double> box = HDF5_readAttributeWhole<double>( *group, "BoxSize", PredType::NATIVE_DOUBLE );
+        for (double b : box)
+            if ( std::fabs( b - box[0] ) > 1e-10 * std::fabs( box[0] ) )
+                throwError( "The box in '" + filename + "' is not a cube (Header/BoxSize = " + std::to_string(box[0]) + ", " + std::to_string(box.size() > 1 ? box[1] : 0.) + ", " + std::to_string(box.size() > 2 ? box[2] : 0.) + "): only cubic boxes are supported." );
+        gadgetHeader->BoxSize = box[0];
+    }
+
+    if ( doesAttributeExist( group->getId(), "Redshift" ) )
+        gadgetHeader->redshift = HDF5_readAttributeScalar( *group, "Redshift" );
+
+    if ( swift )
+    {
+        // SWIFT: Time is the cosmic time; the scale factor and the cosmology are elsewhere
+        if ( doesAttributeExist( group->getId(), "Scale-factor" ) )
+            gadgetHeader->time = HDF5_readAttributeScalar( *group, "Scale-factor" );
+        if ( H5Lexists( file->getId(), "Cosmology", H5P_DEFAULT ) > 0 )
+        {
+            Group cosmo = file->openGroup( "/Cosmology" );
+            auto get = [&](char const *n, double &dst) { if ( doesAttributeExist( cosmo.getId(), n ) ) dst = HDF5_readAttributeScalar( cosmo, n ); };
+            get( "Omega_m", gadgetHeader->Omega0 );
+            get( "Omega_lambda", gadgetHeader->OmegaLambda );
+            get( "h", gadgetHeader->HubbleParam );
+        }
+        // lengths are in the snapshot's unit: say which --mpc-unit reads them as Mpc/h when it is not Mpc/h or kpc/h
+        if ( H5Lexists( file->getId(), "Units", H5P_DEFAULT ) > 0 and gadgetHeader->HubbleParam > 0 )
+        {
+            Group units = file->openGroup( "/Units" );
+            char const *ul = "Unit length in cgs (U_L)";
+            if ( doesAttributeExist( units.getId(), ul ) )
+            {
+                double const mpcPerUnit = HDF5_readAttributeScalar( units, ul ) / (3.08567758e24 / gadgetHeader->HubbleParam);
+                if ( std::fabs( mpcPerUnit - 1. ) > 1e-4 and std::fabs( mpcPerUnit - 1e-3 ) > 1e-7 )
+                {
+                    MESSAGE::Warning warning( 1 );
+                    warning << "The SWIFT snapshot '" << filename << "' gives lengths in units of " << mpcPerUnit << " Mpc/h (not h-scaled). Pass '--mpc-unit " << 1. / mpcPerUnit << "' for Mpc/h scales, or write the snapshots in Mpc/h (Snapshots: UnitLength_in_cgs = 3.08567758e24/h, as lamina twin does)." << MESSAGE::EndWarning;
+                }
+            }
+        }
+    }
+    else
+    {
+        name = "Time";
+        if ( doesAttributeExist( group->getId(), name.c_str() ) )
+            gadgetHeader->time = HDF5_readAttributeScalar( *group, name.c_str() );
+        name = "Time_GYR";
+        if ( doesAttributeExist( group->getId(), name.c_str() ) )
+            gadgetHeader->time = HDF5_readAttributeScalar( *group, name.c_str() );
+        auto get = [&](char const *n, double &dst) { if ( doesAttributeExist( group->getId(), n ) ) dst = HDF5_readAttributeScalar( *group, n ); };
+        get( "Omega0", gadgetHeader->Omega0 );
+        get( "OmegaLambda", gadgetHeader->OmegaLambda );
+        get( "HubbleParam", gadgetHeader->HubbleParam );
+    }
 
     delete group;
     delete file;
@@ -269,7 +344,8 @@ static void HDF5_readVelocitiesBlock(H5File *file,
     if ( not userOptions.readParticleData[2] ) return;
     Real *velocities = readData->velocity();
     size_t dataOffset = numberParticlesRead * NO_DIM;
-    message << "\t reading the particles velocities ... " << MESSAGE::Flush;
+    bool const swift = HDF5_isSwift( file );
+    message << "\t reading the particles velocities" << (swift ? " (SWIFT's peculiar velocities, times a^(-1/2))" : "") << " ... " << MESSAGE::Flush;
     for(int type=0; type<6; type++)
     {
         if ( gadgetHeader.npart[type]<=0 ) continue;
@@ -282,6 +358,15 @@ static void HDF5_readVelocitiesBlock(H5File *file,
 
         dataset.read( &(velocities[dataOffset]), REAL_H5_TYPE );
         delete group;
+
+        // SWIFT's velocities are peculiar (a dx/dt): stored in Gadget's convention (a^(-1/2) times that), which the
+        // grids and their readers assume
+        if ( swift and gadgetHeader.time > 0. )
+        {
+            Real const f = Real( 1. / std::sqrt( gadgetHeader.time ) );
+            for (size_t j = dataOffset; j < dataOffset + size_t(gadgetHeader.npart[type]) * NO_DIM; ++j)
+                velocities[j] *= f;
+        }
 
         dataOffset += gadgetHeader.npart[type] * NO_DIM;
     }

@@ -239,8 +239,49 @@ GroupcatHeader groupcat_header(const fs::path& root, int64_t snap) {
     return g;
 }
 
+std::vector<std::pair<int64_t, int64_t>> satellite_particle_ranges(const fs::path& root, int64_t snap) {
+    const std::vector<std::string> files = groupcat_files(root, snap);
+    if (files.empty())
+        throw DataMissing("no fof_subhalo_tab_" + nnn(snap) + ".*.hdf5 in " + (root / ("groups_" + nnn(snap))).generic_string());
+    CatColumn glen(files, "Group/GroupLenType", kDM), first(files, "Group/GroupFirstSub", 0),
+        nsub(files, "Group/GroupNsubs", 0), slen(files, "Subhalo/SubhaloLenType", kDM);
+    for (size_t k = 0; k < files.size(); k++) {
+        const h5::Id f = open_or_missing(files[k]);
+        for (CatColumn* c : {&glen, &first, &nsub, &slen}) c->count(k, f);
+    }
+    const int64_t ng = glen.size(), ns = slen.size();
+    if (first.size() != ng || nsub.size() != ng)
+        throw std::runtime_error("snapshot " + nnn(snap) + ": GroupFirstSub/GroupNsubs (" + std::to_string(first.size()) +
+                                 ", " + std::to_string(nsub.size()) + " rows) do not match GroupLenType (" +
+                                 std::to_string(ng) + ")");
+    std::vector<int64_t> gl(static_cast<size_t>(ng)), f0(static_cast<size_t>(ng)), nn(static_cast<size_t>(ng)),
+        sl(static_cast<size_t>(ns));
+    glen.read(0, ng, [&](int64_t i, int64_t v) { gl[size_t(i)] = v; });
+    first.read(0, ng, [&](int64_t i, int64_t v) { f0[size_t(i)] = v; });
+    nsub.read(0, ng, [&](int64_t i, int64_t v) { nn[size_t(i)] = v; });
+    slen.read(0, ns, [&](int64_t i, int64_t v) { sl[size_t(i)] = v; });
+    std::vector<std::pair<int64_t, int64_t>> out;
+    int64_t off = 0;
+    for (int64_t g = 0; g < ng; off += gl[size_t(g)], g++) {
+        if (nn[size_t(g)] < 2) continue;
+        const int64_t a = f0[size_t(g)], b = a + nn[size_t(g)];
+        if (a < 0 || b > ns)
+            throw std::runtime_error("snapshot " + nnn(snap) + ": group " + std::to_string(g) + "'s subhalos [" +
+                                     std::to_string(a) + ", " + std::to_string(b) + ") are not in the catalogue (" +
+                                     std::to_string(ns) + " subhalos)");
+        int64_t all = 0;
+        for (int64_t q = a; q < b; q++) all += sl[size_t(q)];
+        if (all > gl[size_t(g)])
+            throw std::runtime_error("snapshot " + nnn(snap) + ": group " + std::to_string(g) + "'s subhalos hold " +
+                                     std::to_string(all) + " particles, more than its " + std::to_string(gl[size_t(g)]));
+        if (all > sl[size_t(a)]) out.emplace_back(off + sl[size_t(a)], off + all);
+    }
+    return out;
+}
+
 std::vector<std::pair<int64_t, int64_t>> subhalo_particle_ranges(const fs::path& root, int64_t snap,
-                                                                 const std::vector<int64_t>& sids) {
+                                                                 const std::vector<int64_t>& sids,
+                                                                 std::vector<std::pair<int64_t, int64_t>>* groups) {
     const std::vector<std::string> files = groupcat_files(root, snap);
     if (files.empty())
         throw DataMissing("no fof_subhalo_tab_" + nnn(snap) + ".*.hdf5 in " + (root / ("groups_" + nnn(snap))).generic_string());
@@ -273,14 +314,21 @@ std::vector<std::pair<int64_t, int64_t>> subhalo_particle_ranges(const fs::path&
         want.insert(g[i]);
     }
     // the groups' particle offsets: the running sum of the group lengths before each
-    std::map<int64_t, int64_t> g_off;
+    std::map<int64_t, int64_t> g_off, g_len;
     if (!want.empty()) {
         const int64_t last = *want.rbegin();
         int64_t run = 0;
         glen.read(0, last + 1, [&](int64_t i, int64_t v) {
-            if (want.count(i)) g_off[i] = run;
+            if (want.count(i)) {
+                g_off[i] = run;
+                g_len[i] = v;
+            }
             run += v;
         });
+    }
+    if (groups) {
+        groups->resize(sids.size());
+        for (size_t i = 0; i < sids.size(); i++) (*groups)[i] = {g_off.at(g[i]), g_len.at(g[i])};
     }
     std::vector<std::pair<int64_t, int64_t>> out(sids.size());
     for (size_t i = 0; i < sids.size(); i++) {
@@ -310,12 +358,24 @@ SnapshotParticles::SnapshotParticles(const fs::path& snapdir, int64_t snap) {
     count_.assign(files_.size(), -1);
 }
 
-std::vector<double> SnapshotParticles::coordinates(int64_t offset, int64_t length, int64_t max_particles) {
-    std::vector<double> xyz;
-    if (length <= 0) return xyz;
-    xyz.reserve(size_t(3 * length));
+int64_t SnapshotParticles::total() {
+    int64_t n = 0;
+    for (size_t k = 0; k < files_.size(); k++) {
+        if (count_[k] < 0) {
+            const h5::Id f = open_or_missing(files_[k]);
+            count_[k] = h5::attr_ints(h5::open_group(f, "Header"), "NumPart_ThisFile").at(kDM);
+        }
+        n += count_[k];
+    }
+    return n;
+}
+
+void SnapshotParticles::read_field(const std::string& field, int what, int64_t offset, int64_t length, void* dst) {
     int64_t off = offset, remaining = length;
-    const std::string dset = "PartType" + std::to_string(kDM) + "/Coordinates";
+    const std::string dset = "PartType" + std::to_string(kDM) + "/" + field;
+    const size_t row_bytes = what == 0 ? 3 * sizeof(double) : what == 1 ? 3 * sizeof(float) : sizeof(uint64_t);
+    const hid_t type = what == 0 ? H5T_NATIVE_DOUBLE : what == 1 ? H5T_NATIVE_FLOAT : H5T_NATIVE_UINT64;
+    unsigned char* out = static_cast<unsigned char*>(dst);
     for (size_t k = 0; k < files_.size() && remaining > 0; k++) {
         const h5::Id f = open_or_missing(files_[k]);
         if (count_[k] < 0) count_[k] = h5::attr_ints(h5::open_group(f, "Header"), "NumPart_ThisFile").at(kDM);
@@ -325,15 +385,34 @@ std::vector<double> SnapshotParticles::coordinates(int64_t offset, int64_t lengt
             continue;
         }
         const int64_t take = std::min(n - off, remaining);
+        if (!h5::exists(f, dset)) throw DataMissing(files_[k] + " has no " + dset);
         const h5::Id d = h5::open_dataset(f, dset);
-        const size_t at = xyz.size();
-        xyz.resize(at + size_t(3 * take));
-        h5::read_rows(d, hsize_t(off), hsize_t(take), H5T_NATIVE_DOUBLE, xyz.data() + at);
+        h5::read_rows(d, hsize_t(off), hsize_t(take), type, out);
+        out += size_t(take) * row_bytes;
         remaining -= take;
         off = 0;
     }
     if (remaining)
         throw DataMissing("snapshot chunks ended " + std::to_string(remaining) + " particles early (incomplete download?)");
+}
+
+std::vector<float> SnapshotParticles::velocities(int64_t offset, int64_t length) {
+    std::vector<float> v(size_t(std::max<int64_t>(length, 0)) * 3);
+    if (length > 0) read_field("Velocities", 1, offset, length, v.data());
+    return v;
+}
+
+std::vector<uint64_t> SnapshotParticles::ids(int64_t offset, int64_t length) {
+    std::vector<uint64_t> v(size_t(std::max<int64_t>(length, 0)));
+    if (length > 0) read_field("ParticleIDs", 2, offset, length, v.data());
+    return v;
+}
+
+std::vector<double> SnapshotParticles::coordinates(int64_t offset, int64_t length, int64_t max_particles) {
+    std::vector<double> xyz;
+    if (length <= 0) return xyz;
+    xyz.resize(size_t(3 * length));
+    read_field("Coordinates", 0, offset, length, xyz.data());
     for (double& x : xyz) x *= h_rescale_;
     const int64_t m = length;
     if (m > max_particles) {

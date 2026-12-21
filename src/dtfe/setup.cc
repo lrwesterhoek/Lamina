@@ -167,7 +167,15 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
     }
 #endif
 
-    // auto-select --partition / --max-concurrent from the data and machine when not user-given
+    // auto-select --partition / --max-concurrent from the data and machine when not user-given. Not for a lattice run
+    // ('--ps-elements'): it takes no partitions (x slabs of its own), and the tuner's pass over the particles (the
+    // window crop's spans) cost 2.4 s on 512^3 for nothing; '--auto-tune-report' (the app's memory check) still runs it
+#ifdef PHASE_SPACE
+    bool const latticeRun = userOptions.psElements != "delaunay";
+#else
+    bool const latticeRun = false;
+#endif
+    if ( not latticeRun or userOptions.autoTuneReport )
     {
         bool gpuActive = false;
 #if defined(PS_GPU)

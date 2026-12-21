@@ -75,6 +75,9 @@ run_program_suites() {
     step "exact and sampled deposit";           tests/ps_deposit_check.sh --no-build
     step "halo release";                        tests/ps_halo_release_check.sh --no-build
     step "vertex mass";                         tests/ps_vertex_mass_check.sh --no-build
+    step "flat tets";                           tests/ps_flat_tets_check.sh --no-build
+    step "lattice elements";                    tests/ps_lattice_check.sh --no-build
+    step "cell streams (Delaunay)";             tests/ps_cell_streams_check.sh --no-build
     step "volume weighted";                     tests/ps_volume_weighted_check.sh --no-build
     step "parallel == serial";                  tests/ps_parallel_check.sh --no-build
     step "partition / padding independence";     tests/ps_partition_padding_check.sh --no-build
@@ -193,6 +196,7 @@ stage_core() {
     step "the slice maps from lamina (lamina slices == plot_DTFE's old whole-cube slices, smoothing, mean-flow derivatives, its arrows; plot_PS_DTFE's raw fields, magnitudes and statistics)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_slices_test.py
     step "the Runs browser from lamina (lamina runs == results.py: scan, every record field, one log, failure advice; the app's Runs tab and its Voids column)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_runs_test.py
     step "the Running now panel from lamina (lamina runs now == runspec.py: command lines, DTFE processes, progress sidecars, memory strip)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_machine_test.py
+    step "the lattice twin from lamina (lamina twin: monofonIC and Gadget-4 settings, refusals, the seed check on mock fields)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_twin_test.py
     step "the Grids job from lamina (lamina job grids == runspec.py: settings, checks, commands, steps, exported script, Advanced rows, slice-stack plans)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_jobs_test.py
     step "the Pipeline job from lamina (lamina job pipeline == runspec_pipeline.py: settings, checks, commands, adaptive steps, plane staleness, memory-check step)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_pipeline_job_test.py
     step "the Custom job from lamina (lamina job custom == runspec_custom.py: snapshot probes, checks, program call, steps, demo, settings sidecar)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_custom_job_test.py
@@ -202,6 +206,7 @@ stage_core() {
     step "the run panel from lamina (lamina job progress == runspec.parse_progress; the Qt app's run panel == the launcher's: log, texts, bar, banner, run-log files; the run queue, the demo's settings sidecar == the launcher's)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_jobrun_test.py
     step "the job tabs from lamina-app (lamina job texts == presets.py: wrapping, help tooltips, presets; the Qt app's five job tabs, data panel, Advanced groups, memory check, Load settings, Figures tab and menus == the launcher's, widget by widget)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tabs_test.py
     step "the Setup dialog from lamina-app (every page, build and cache-move commands, the demo job, the analysis Python == setup_wizard.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_setup_test.py
+    step "the newer PS-DTFE methods in the app (curved cells, lattice sites, per-stream values and their maps, flat tetrahedra: job commands and checks, Grids tab rows, a run through the job's call, Explore drawing the maps, the Lattice twin dialog)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_new_methods_app_test.py
     step "the Explore tab's data side from lamina (lamina explore fields|outputs == grids.py: the runs with grids, their files, dimension, box, fields, labels)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_data_test.py
     step "the Explore tab's drawing from lamina (lamina explore view == grids.py: colour tables, log scales, ranges, colours, 2D smoothing, ticks)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_view_test.py
     step "the Explore map's planes from lamina (lamina explore slice == grids.py: every field, component, axis, mean field from the velocity, fold flag, smoothing, arrows)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_slice_test.py
@@ -220,6 +225,11 @@ stage_core() {
     step "the mean-field passes on the GPU (lamina-app --gpu-check: each axis's planes, the grid kept, sent slab by slab, small slabs, many planes a pass == the CPU's to 1e-5)"; "$PY" tests/py_lamina_gpu_sums_test.py
     step "the tessellation cache read without the binary (lamina explore tess == grids.py: server_cost, cached_partition_sets, tessellation_state, globals_recorded, occupancy maps)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tess_cache_test.py
     step "halos around voids (lamina void-halos == a NumPy reference: shells, bias, census, randoms, mass function; plot_void_halos.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_void_halos_test.py
+    step "halo assembly (lamina halo-assembly == a NumPy reference: branches, mergers, nearest voids, tidal web, ranks, stacks; plot_halo_assembly.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_halo_assembly_test.py
+    step "halos in phase space (lamina phase-halos == a NumPy reference: stream and collapse classes, profiles, boundary, FoF split; plot_phase_halos.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_phase_halos_test.py
+    step "tidal torques (lamina tidal-torque == a NumPy reference on a Zel'dovich universe: Lagrangian patches by ID, tidal tensor, predicted vs initial vs final spin, stacks; plot_tidal_torque.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tidal_torque_test.py
+    step "satellites (lamina satellites == a NumPy reference on designed orbits: hosts, members and nearby halos, infall, pericentres, classes, BK08 merging times, merged satellites, tidal axes, stacks; plot_satellites.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_satellites_test.py
+    step "halo tracking additions (lamina halos --env-smooth/--tidal-smooth/--voids/--shape-iterative == a NumPy reference)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_halos_extras_test.py
     step "the batch drivers' plan from lamina (lamina run --dry-run == the bash drivers' recorded DRY_RUN=1 output; the scripts are its wrappers)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_run_test.py
     step "the pipeline from lamina (lamina run pipeline == the bash pipeline's recorded output, dry runs and the resume test)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_pipeline_test.py
     step "the drivers for real (lamina run == the bash drivers' recorded runs: ./DTFE and ./PS-DTFE files, catalogue, driver lines, manifest, supersede, pipeline)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_driver_parity_test.py

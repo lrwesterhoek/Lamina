@@ -177,8 +177,8 @@ bool increasing(const std::vector<double>& v, size_t at_least) {
 }  // namespace
 
 int run_void_halos(int argc, char** argv) {
-    std::string path, out, estimator, sample = "resolved", radius = "r_v", definition = "crossing";
-    double box_mpc = 0, x_max = 3.0, hmf_x = 1.0, fit_x = -1.0, bias_min_delta = 0.1;
+    std::string path, out, estimator, sample = "resolved", radius = "r_v", definition = "crossing", hmf_radius = "crossing";
+    double box_mpc = 0, x_max = 3.0, hmf_x = 0.5, fit_x = -1.0, bias_min_delta = 0.1;
     int x_bins = 30, n_boot = 200, min_count = 5, threads = 0, randoms = 10, hmf_per_dex = 5;
     int64_t min_particles = 100;
     uint64_t seed = 0;
@@ -210,7 +210,8 @@ int run_void_halos(int argc, char** argv) {
         ("census", po::value(&census)->multitoken(), "radii in units of R of the per-void census (default 0.5 1 2)")
         ("randoms", po::value(&randoms), "random spheres per void for the census's null (default 10; 0 = none)")
         ("massive", po::value(&massive)->multitoken(), "halo masses in Msun whose nearest member each void records (default 1e13 1e14)")
-        ("hmf-x", po::value(&hmf_x), "the mass function counts the halos within this many R of a void (default 1)")
+        ("hmf-x", po::value(&hmf_x), "the mass function counts the halos within this many --hmf-radius of a void (default 0.5: in TNG100-3 at z = 0 those spheres hold about half the mean halo density, 1% of the halos in 2% of the volume; within 1 the spheres reach the walls, 14% of the halos in 16% of the volume)")
+        ("hmf-radius", po::value(&hmf_radius), "the void radius the mass function's spheres are in: crossing (default: R_v, where the mean density inside reaches the cosmic mean), delta08 (where it reaches 0.2 of it: the deep interior, a few voids only and few halos in it), ridge or r_eff")
         ("hmf-per-dex", po::value(&hmf_per_dex), "mass-function bins per decade (default 5)")
         ("fit-x", po::value(&fit_x), "the linear bias fit uses the shells up to this many R (default: --x-max)")
         ("bias-min-delta", po::value(&bias_min_delta), "the per-shell bias where |delta_m| is at least this (default 0.1)")
@@ -250,6 +251,8 @@ int run_void_halos(int argc, char** argv) {
     if (!(x_max > 0) || x_bins < 1) return refuse("--x-max must be positive and --x-bins at least 1");
     if (!increasing(census, 1) || !(census[0] > 0)) return refuse("--census takes increasing positive radii");
     if (!(hmf_x > 0) || hmf_per_dex < 1) return refuse("--hmf-x must be positive and --hmf-per-dex at least 1");
+    if (hmf_radius != "delta08" && hmf_radius != "crossing" && hmf_radius != "ridge" && hmf_radius != "r_eff")
+        return refuse("--hmf-radius must be delta08, crossing, ridge or r_eff");
     if (min_particles < 1 || randoms < 0 || n_boot < 1 || min_count < 1)
         return refuse("--min-particles, --n-boot and --min-count must be at least 1, --randoms at least 0");
     if (!mass_edges.empty() && (!increasing(mass_edges, 1) || !(mass_edges[0] > 0)))
@@ -364,11 +367,16 @@ int run_void_halos(int argc, char** argv) {
             return 1;
         }
         std::vector<std::array<double, 3>> centre(nv);
-        std::vector<double> R(nv);
+        std::vector<double> R(nv), RH(nv);              // RH: the mass function's radius (NaN: the void has none)
+        const std::vector<double> rh_all = hmf_radius == "r_eff" ? r_eff_all : r_v_mpc_of(cat, hmf_radius);
+        int64_t n_hmf_radius = 0;
         for (size_t t = 0; t < nv; t++) {
             const Cell& c = cat.coords[rows[t]];
             for (int a = 0; a < 3; a++) centre[t][size_t(a)] = (double(c[size_t(a)]) + 0.5) / double(n_cat) * box;
             R[t] = r_all[rows[t]];
+            const double rh = rh_all[rows[t]];
+            RH[t] = std::isfinite(rh) && rh > 0 && hmf_x * rh <= 0.5 * box ? rh : NAN;
+            n_hmf_radius += std::isfinite(RH[t]);
         }
 
         // the shells
@@ -480,6 +488,19 @@ int run_void_halos(int argc, char** argv) {
                 halo_x[q] = best;
             }
         }
+        // and in units of the mass function's radius (the voids without one left out)
+        std::vector<double> halo_xh(kept.size(), NAN);
+#pragma omp parallel for schedule(static)
+        for (size_t q = 0; q < kept.size(); q++) {
+            const auto& p = hs.pos_mpc[kept[q]];
+            double best = INFINITY;
+            for (size_t v = 0; v < nv; v++) {
+                if (!std::isfinite(RH[v])) continue;
+                const double dx = mi(p[0] - centre[v][0], box), dy = mi(p[1] - centre[v][1], box), dz = mi(p[2] - centre[v][2], box);
+                best = std::min(best, std::sqrt(dx * dx + dy * dy + dz * dz) / RH[v]);
+            }
+            if (std::isfinite(best)) halo_xh[q] = best;
+        }
 
         // the matter in the same shells, and the voids' union within --hmf-x R, from the density grid
         const int kp = blocks_that_fit(in, o, 5.0);
@@ -496,7 +517,7 @@ int run_void_halos(int argc, char** argv) {
             std::vector<uint8_t> inside(size_t(density.size()), 0);
 #pragma omp parallel for schedule(dynamic, 2)
             for (size_t v = 0; v < nv; v++) {
-                const double rc = x_out * R[v] / cell;
+                const double rc = std::max(x_out * R[v], std::isfinite(RH[v]) ? hmf_x * RH[v] : 0.0) / cell;
                 double cg[3];
                 int64_t lo[3], hi[3];
                 for (int a = 0; a < 3; a++) {
@@ -513,15 +534,16 @@ int run_void_halos(int argc, char** argv) {
                         const int64_t wj = wrapi(j);
                         for (int64_t k = lo[2]; k <= hi[2]; k++) {
                             const double dk = (double(k) + 0.5 - cg[2]) * cell;
-                            const double x = std::sqrt(di * di + dj * dj + dk * dk) / R[v];
-                            if (x >= x_out) continue;
+                            const double d = std::sqrt(di * di + dj * dj + dk * dk), x = d / R[v];
+                            const bool in_hmf = d < hmf_x * RH[v];     // false for a NaN radius
+                            if (x >= x_out && !in_hmf) continue;
                             const int64_t idx = density.idx(wi, wj, wrapi(k));
                             if (x < x_max) {
                                 const size_t sh = std::min(s.nx - 1, size_t(x / x_max * double(s.nx)));
                                 s.msum[v * s.nx + sh] += double(density.v[size_t(idx)]);
                                 s.mcells[v * s.nx + sh]++;
                             }
-                            if (x < hmf_x) {
+                            if (in_hmf) {
 #pragma omp atomic write
                                 inside[size_t(idx)] = 1;
                             }
@@ -533,10 +555,13 @@ int run_void_halos(int argc, char** argv) {
         }
         const double union_volume = double(union_cells) * cell * cell * cell;
 
-        // the halo mass function inside the voids' union against the box
+        // the halo mass function inside the voids' union against the box (a mass below one particle's, which some
+        // catalogues give a group's M200c, is no resolved mass: left out with the zeros)
+        const double hmf_m_min = mp > 0 ? mp : 0.0;
+        auto hmf_mass_ok = [&](double m) { return m > 0 && m >= hmf_m_min; };
         double lo_m = INFINITY, hi_m = 0;
         for (size_t i : kept)
-            if (hs.mass_msun[i] > 0) {
+            if (hmf_mass_ok(hs.mass_msun[i])) {
                 lo_m = std::min(lo_m, hs.mass_msun[i]);
                 hi_m = std::max(hi_m, hs.mass_msun[i]);
             }
@@ -551,10 +576,10 @@ int run_void_halos(int argc, char** argv) {
             hmf_void.assign(size_t(nb), 0);
             for (size_t q = 0; q < kept.size(); q++) {
                 const double m = hs.mass_msun[kept[q]];
-                if (!(m > 0)) continue;
+                if (!hmf_mass_ok(m)) continue;
                 const int64_t bin = std::clamp<int64_t>(int64_t(std::floor((std::log10(m) - a) / d)), 0, nb - 1);
                 hmf_box[size_t(bin)]++;
-                if (halo_x[q] < hmf_x) hmf_void[size_t(bin)]++;
+                if (halo_xh[q] < hmf_x) hmf_void[size_t(bin)]++;
             }
         }
 
@@ -645,6 +670,8 @@ int run_void_halos(int argc, char** argv) {
         tw.attr("fit_x", fit_x);
         tw.attr("bias_min_delta", bias_min_delta);
         tw.attr("hmf_x", hmf_x);
+        tw.attr("hmf_radius", hmf_radius);
+        tw.attr("n_hmf_radius", n_hmf_radius);
         tw.attr("union_volume_mpc3", union_volume);
         tw.attr("box_volume_mpc3", v_box);
         tw.attr("density_grid_n", ng);
@@ -674,6 +701,7 @@ int run_void_halos(int argc, char** argv) {
         tw.f64("r_mpc", R);
         tw.f64("r_v_mpc", rv);
         tw.f64("r_eff_mpc", re);
+        tw.f64("r_hmf_mpc", RH);                     // the mass function's radius (NaN: none, or too large)
         tw.f64("delta_c", dc);
         tw.f64("centre_mpc", cen, {hsize_t(nv), 3});
         tw.i64("size_bin", size_bin);
@@ -741,13 +769,14 @@ int run_void_halos(int argc, char** argv) {
         tw.f32("halo_pos_mpc", hp, {hsize_t(kept.size()), 3});
         tw.i64("halo_void", halo_void);
         tw.f64("halo_x", halo_x);
+        tw.f64("halo_x_hmf", halo_xh);
         tw.close();
         int64_t in_hmf = 0;
         for (int64_t c : hmf_void) in_hmf += c;
         say("lamina void-halos: " + std::to_string(nv) + " " + (keep_overlaps ? "" : "distinct ") + sample + " voids (" +
             std::to_string(n_sample - n_with) + " without that radius, " + std::to_string(n_overlapping) +
             " overlapping a deeper one, " + std::to_string(n_wrap) + " too large for the box at " + fmt_g(x_out) +
-            " R); " + std::to_string(in_hmf) + " halos within " + fmt_g(hmf_x) + " R of a void (" +
+            " R); " + std::to_string(in_hmf) + " halos within " + fmt_g(hmf_x) + " R_" + hmf_radius + " of a void (" +
             fmt_g(100.0 * union_volume / v_box, 3) + "% of the volume) -> " + out);
         return 0;
     } catch (const std::exception& e) {

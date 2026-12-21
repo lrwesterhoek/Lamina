@@ -212,6 +212,9 @@ struct User_options
     bool   psParticlesDeferred = false;
     size_t psPresetN = 0;               // the recorded particle count (padding, auto-tune)
     Box    psPresetLagBox;              // the recorded bounding box of the initial positions
+    // ps_lattice_cache.h: a '--ps-elements' run whose placed lattice is in the tessellation cache (main() checked its
+    // header): the lattice run reads the sites' displacements and velocities from this file instead of particles
+    std::string psLatticeCacheFile;
     bool   psAverageDensityFromParticles = false;   // set when the run computed the mean density from its particles
     bool   periodic;      // true if the particle data is in a periodic box
     bool   periodicInput; // the user's '--periodic' as given, never reset by the partition/padding code (which turns 'periodic' off once the copies exist); the tessellation cache keys on it
@@ -359,6 +362,14 @@ struct User_options
     Real   psHaloRelease;              // PS-DTFE --ps-halo-release <D>: in the GRID deposit, a tetrahedron with stream density V_lag/V_eul above D is deposited monolithically at its Eulerian centroid cell, not rasterized over its bbox. 0 (default) = off; mass is conserved, point evaluation unaffected
     bool   psExactDeposit;             // PS-DTFE, the RESOLVED deposit (resolveAverageMode; --exact, the default for a run with an '_a' field, or --sampled). True = EXACT tetrahedron-cell intersection moments (r3d, Powell & Abel 2015; ps_clip2d.h in 2D; CPU, and GPU in 3D) in place of the nSub^3 sub-sampled deposit: the nSub->infinity limit
     bool   psVertexMass;               // PS-DTFE --ps-vertex-mass: per-tetrahedron mass = sum over its vertices of weight/degree (chart-independent) instead of rho_bar * V_lag; needed when --ps-lagrangian-input holds PERTURBED IC positions (e.g. TNG z=127)
+    bool   psFlatTets;                 // PS-DTFE --ps-flat-tets: keep tetrahedra flatter than the degeneracy tolerance (ps_cell_filter.h psThickenFlat) instead of dropping them
+    std::string psElements;            // PS-DTFE --ps-elements: "delaunay" (the tessellation, default), "quadratic" or "lattice-linear" (dtfe/ps_lattice_run.cc)
+    int    psSubdivide;                // --ps-subdivide m: straight sub-cubes per lattice spacing and axis of a lattice element (default 2)
+    int    psFoldLevels;               // --ps-fold-levels L: halvings of a quadratic element's sub-cube that a fold crosses (default 0)
+    bool   psLatticeIds;               // --ps-lattice-ids: with --ps-elements, Lagrangian positions = lattice sites from ParticleIDs (input_output.cc)
+    std::string psLatticeTilesArg;     // --ps-lattice-tiles as given ('auto' or a number)
+    int    psLatticeTiles;             // --ps-lattice-tiles T (0 = auto): with --ps-lattice-ids, IDs run tile by tile over T^3 tiles (N-GenIC/2LPTic with GlassTileFac T); 1 = plain order
+    int    psCellStreams;              // --ps-cell-streams K: with lattice elements, each cell's streams (at most K) to .a_stream_n/.a_stream_rec (0 = off)
 #endif
     Real   averageDensity;// density normalization (computed as the box average if not given)
     // The same mean density in double (total mass / box volume, from the particles or the globals record), -1 when only

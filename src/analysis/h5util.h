@@ -3,6 +3,7 @@
 // read and written as a block.
 #pragma once
 #include <cstdint>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -103,5 +104,10 @@ void set_attr_u32(hid_t obj, const std::string& name, const std::vector<uint32_t
 // Copy attribute 'name' of src to dst with its own type and shape (replacing one of that name there).
 void copy_attr(hid_t src, const std::string& name, hid_t dst);
 void copy_attrs(hid_t src, hid_t dst);
+
+// A Gadget Header value read from a SWIFT snapshot, which keeps some of them elsewhere: Time is SWIFT's cosmic time and
+// its scale factor 'Scale-factor', BoxSize a 3-vector, HubbleParam/Omega0/OmegaLambda in /Cosmology (h, Omega_m,
+// Omega_lambda). nullopt: not a SWIFT snapshot (no Header/Scale-factor and /Cosmology), or another name.
+std::optional<double> swift_header_value(hid_t file, const std::string& name);
 
 }  // namespace lamina::h5

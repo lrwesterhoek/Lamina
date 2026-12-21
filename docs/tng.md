@@ -133,6 +133,86 @@ The pipeline adds its own knobs and hands the others on to `run_ps_dtfe.sh`:
 | `PTS_VEL_GRAD` | `1`: the velocity gradient at every point too | 1 |
 | `FORCE` | `1`: ignore the freshness checks, the pipeline's and the drivers' | 0 |
 
+## A lattice twin for curved cells
+
+TNG starts from a glass, so its snapshots keep PS-DTFE's Delaunay cells. `./lamina twin <folder>` makes a dark-matter
+run of the same box that starts from a cubic lattice, which `--ps-elements quadratic` can read. monofonIC rebuilds TNG's
+initial perturbations from the box's GenIC seed (TNG300 2695896, TNG100 5463, TNG50 8458657; `--sim`), and Gadget-4
+evolves them (or SWIFT, `--code swift`). These are separate programs, found in PATH or given with `--monofonic`,
+`--gadget4` and `--swift`. Without them, the command still writes their settings (`ics/monofonic.conf`,
+`gadget4/param.txt`, `gadget4/outputs.txt` and the `gadget4/Config.sh` to build Gadget-4 with, or `swift/params.yml`),
+`run_twin.sh` and `twin.json`, and prints the run's memory and disk estimate.
+
+```
+./lamina twin /path/to/twin300 --sim TNG300 --redshifts-of /path/to/data/TNG300/TNG300-3-Dark --snaps 33,50,99 \
+    --check /path/to/data/TNG300/TNG300-3-Dark/ics/combined_ics.hdf5
+```
+
+- The app's Grids tab opens the same as a form: *Lattice twin of a TNG box...* beside its Cells row (a snapshot file
+  of your own; [launcher.md](launcher.md#the-app)).
+- The particle count must be even (default 624, 456 or 540 per axis, the -3 runs' rounded up or down to even):
+  monofonIC's NGENIC generator reproduces N-GenIC's field only on an even grid (odd ones had 13 to 28% less
+  power than TNG at 5 to 16 fundamental modes). On TNG300 with 624^3 the field
+  matched TNG300-3's initial conditions to a correlation of 1.000 on large scales and 0.99 up to 32 fundamental modes;
+  seed + 1 gave about 0.
+- `--check` compares the twin's initial density with TNG's own IC file and stops (exit 1) when they do not match on
+  the largest scales. `--ics-only` stops after the initial conditions, `--reuse-ics` keeps them.
+- The output redshifts come from `--redshifts` or from a TNG folder's snapshots (`--redshifts-of`, `--snaps`).
+  Gadget-4 writes each output at the nearest point of its largest-timestep grid, so a snapshot's redshift can be a
+  little off the one asked for (a = 0.5 came out as 0.496): its Header/Time holds the real one. The
+  `#OUTPUT_NON_SYNCHRONIZED_ALLOWED` line in `gadget4/Config.sh` gives the exact times (untested).
+- PS-DTFE then reads each snapshot with `--mpc-unit 1 --ps-elements quadratic --ps-lattice-ids` (written into
+  `twin.json`). monofonIC numbers the lattice in N-GenIC's order, so no `--ps-lattice-tiles` is needed.
+- The twin matches TNG's large-scale structure, not its haloes one by one at small scales: TNG's halo catalogues and
+  merger trees do not carry over, and Gadget-4's own FoF/SUBFIND would have to make them.
+
+### Speed settings
+
+The defaults are the fastest settings that kept the twin about as close to a high-accuracy run as the old ones,
+measured on 64^3 and 128^3 twins at the TNG300 twin's spacing (0.33 Mpc/h) on a Mac's 8 performance cores. Distance
+is the rms relative difference of the PS-DTFE density (curved cells) smoothed over 1 Mpc/h at z = 0; two runs that
+differ only in rounding land 0.0012 to 0.0019 apart.
+
+| Option | Default | Old behaviour |
+| --- | --- | --- |
+| `--timesplit on\|off` | on: the mesh force on the largest step, the tree force on each particle's own step | off |
+| `--pm-factor N\|auto` | auto: a mesh of 2x the particles per axis when even the worst-case memory leaves a quarter of the machine's free, else 1.5x when the likely use leaves 15%, else 1x | 1x |
+| `--rcut` | 4.5 mesh cells (`0`: the code's own, 7.0 in Gadget-4) | 7.0 |
+| `--accuracy fast\|standard\|high` | fast: ErrTolForceAcc 0.01, ErrTolIntAccuracy 0.035, MaxSizeTimestep 0.04 | standard: 0.005, 0.025, 0.025 |
+| `--ranks` | the performance cores on a Mac, else the hardware threads | the hardware threads |
+
+| Twin | Settings | Wall time (8 cores) | Distance from `high` |
+| --- | --- | --- | --- |
+| 128^3 | old (no split, 1x mesh, standard) | about 61 min | |
+| 128^3 | new, 2x mesh | 32 min | 0.0044 |
+| 128^3 | new, 1x mesh | 34 min | 0.0075 |
+| 128^3 | `high` (split, 2x mesh) | 117 min | 0 |
+| 64^3 | old | 8.4 min | 0.0042 |
+| 64^3 | new, 2x / 1.5x / 1x mesh | 2.9 / 3.0 / 3.3 min | 0.0032 / 0.0029 / 0.0069 |
+
+- Each change alone at 64^3: the time split 1.21x faster, the 2x mesh another 1.34x, RCUT 4.5 another 1.33x, the
+  fast tolerances 1.97x on the old settings. Gadget-4's LEAN option changed nothing (same particles, same time);
+  HIERARCHICAL_GRAVITY needs `TREEPM_NOTIMESPLIT`; FMM was slower; 10 ranks on a Mac's 8 + 2 cores ran 29% slower.
+- `--zstart` stays 127, as TNG. Later starts with 3LPT (`--zstart 49` picks it) ran 13% (z = 49) and 22% (z = 24)
+  faster, but raised the multi-stream volume at z = 0 from 42.6% to 43.7% and 44.6% and the 20 to 40 particle FoF
+  haloes by 7%, so the twin would no longer match TNG's own start.
+- Memory: Gadget-4 held 208 bytes a particle with its gravity tree, plus about 0.35 GB a rank; the mesh (about 12
+  bytes a cell) comes while the tree is freed. The 624^3 TNG300 twin needs about 54 GB, so `auto` gives it the 1.5x
+  mesh on a 64 GB Mac. Gadget-4 must be rebuilt with the `gadget4/Config.sh` written for each mesh size.
+- On macOS, Open MPI keeps Gadget-4's memory pool (an MPI shared-memory window) in a file on the disk, so a large run
+  would write its working memory there; `lamina twin` and run_twin.sh set `OMPI_MCA_shmem=posix`, which keeps it in
+  RAM (Gadget-4 runs the same).
+- Disk: about 7.8 GB a 624^3 snapshot, plus Gadget-4's restart files, written every 2 hours with the previous set
+  kept as a backup: two sets of roughly the particles' memory (an estimate: 20 to 25 GB a set at 624^3).
+- SWIFT (`--code swift`, `swift/params.yml`): on the Mac it took 1.6x as long as Gadget-4 with the old settings, and
+  its density differed from Gadget-4's high-accuracy run by 0.039 (0.017 with a 2x mesh), so Gadget-4 stays the
+  default. run_twin.sh adds the per-particle masses SWIFT's reader needs to the ICs (`lamina twin --swift-ics FILE`
+  does it by hand). Lamina reads SWIFT snapshots (box, scale factor and cosmology from SWIFT's header, velocities
+  converted to Gadget's convention), with the same PS-DTFE flags.
+- Cost of the full twin: the 625^3 initial conditions took 19 s and 12 GB. Scaled from 128^3, the 624^3 run to
+  z = 0 should take roughly 3 to 6 days on 8 cores with the defaults (the old settings about twice that); the
+  first day's progress in `gadget4/run.log` (the scale factor reached) firms that up.
+
 ## Slice stacks
 
 `./lamina stack` evaluates the pipeline's image plane at many positions along an axis: `--slices` planes of `--nu` pixels across the box (or a `--range` and `--window` of it), one request per

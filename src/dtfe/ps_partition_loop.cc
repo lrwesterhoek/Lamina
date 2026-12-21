@@ -535,6 +535,19 @@ static void psReportLoopEnd(PSLoopCtx &c)
                 << "the master thread's partitions print the reason (above, when one of them fell back); the "
                 << "grids are complete, the run only took longer.\n" << MESSAGE::EndWarning;
     }
+    // the tetrahedra flatter than the degeneracy tolerance (--ps-flat-tets keeps them, else they are dropped), once for the loop
+    {
+        long long kept = 0, dropped = 0;
+        double mass = 0.;
+        psFlatTetsTaken( kept, dropped, mass, true );
+        if ( kept + dropped > 0 )
+        {
+            MESSAGE::Message msg( userOptions.verboseLevel );
+            msg << "PS-DTFE: flat tetrahedra (|det| < 1e-6 edge^3, at folds): " << kept << " kept thickened (mass "
+                << mass << " in the input's unit), " << dropped << " dropped"
+                << ( userOptions.psFlatTets ? " (exactly coplanar)" : " (--ps-flat-tets keeps them)" ) << ".\n" << MESSAGE::Flush;
+        }
+    }
     // What the face walks beside the GPU deposit (the default, ps_interpolation.cc PSEarlyFaceWalk) came to, once for
     // the loop (a pass says so itself only where it prints its grid lines, which the partition loop suppresses). The
     // seconds are the kept walks'

@@ -13,6 +13,7 @@
 #include "h5util.h"
 #include "jobs.h"
 #include "jobs_detail.h"
+#include "launcher_text.h"
 #include "proc.h"
 #include "util.h"
 
@@ -105,6 +106,7 @@ std::optional<double> header_attr_read(const std::string& path, const char* name
     try {
         const h5::Id f = open_quiet(path);
         if (!f.ok() || !has_path(f, "Header")) return std::nullopt;
+        if (const auto s = h5::swift_header_value(f, name)) return s;     // (SWIFT's BoxSize is a 3-vector)
         const h5::Id g(H5Oopen(f, "Header", H5P_DEFAULT));
         if (!g.ok() || !h5::has_attr(g, name)) return std::nullopt;
         const auto v = h5::attr_doubles(g, name);
@@ -296,6 +298,11 @@ CustomSpec CustomSpec::from_dict(const json::object& d) {
     real("halo_release", s.halo_release_);
     boolean("per_stream", s.per_stream);
     boolean("per_stream_ids", s.per_stream_ids);
+    str("elements", s.elements);
+    str("lattice_sites", s.lattice_sites);
+    integer("subdivide", s.subdivide);
+    integer("cell_streams", s.cell_streams);
+    boolean("flat_tets", s.flat_tets);
     str("extra_args", s.extra_args);
     integer("demo_n", s.demo_n);
     str("demo_file", s.demo_file);
@@ -341,6 +348,12 @@ json::object CustomSpec::to_dict() const {
     d["halo_release"] = halo_release_;
     d["per_stream"] = per_stream;
     d["per_stream_ids"] = per_stream_ids;
+    // (the cells and per-stream values only when set: a job without them saves as the launcher's did)
+    if (elements != "delaunay") d["elements"] = elements;
+    if (lattice_sites != "positions") d["lattice_sites"] = lattice_sites;
+    if (subdivide != 2) d["subdivide"] = subdivide;
+    if (cell_streams != 0) d["cell_streams"] = cell_streams;
+    if (flat_tets) d["flat_tets"] = true;
     d["extra_args"] = extra_args;
     d["demo_n"] = demo_n;
     d["demo_file"] = demo_file;
@@ -391,7 +404,9 @@ std::string CustomSpec::binary() const { return join(places().repo, binary_name(
 std::vector<std::string> CustomSpec::own_command() const {
     const QualityMode m = mode();
     const bool ps = estimator_ == "ps", three = dim_ != 2;
-    const bool gpu = m.gpu.value_or(false) && three && extra_device_flags().empty();
+    // the lattice cells and the per-stream records deposit on the CPU: no GPU options for them
+    const bool cpu_only = ps && (lattice() || cell_streams > 0);
+    const bool gpu = m.gpu.value_or(false) && three && extra_device_flags().empty() && !cpu_only;
     std::vector<std::string> a = {binary(),        expanded(input_file), output_root(),       "--grid",
                                   std::to_string(grid), "--input-format", std::to_string(input_type), "--mpc-unit",
                                   g_text(mpc_unit)};
@@ -412,7 +427,8 @@ std::vector<std::string> CustomSpec::own_command() const {
         else a.insert(a.end(), {"--sampled", "--subsamples", std::to_string(m.nsub)});
         if (lagrangian == "separate" && !lagrangian_file.empty())
             a.insert(a.end(), {"--ps-lagrangian-input", expanded(lagrangian_file)});
-        const std::string route = three && !*extra_names_route() ? face_gradient_env(*this) : "";
+        // (lattice cells take each sub-tetrahedron's own gradient: no route flag, the binary refuses the face route)
+        const std::string route = three && !*extra_names_route() && !lattice() ? face_gradient_env(*this) : "";
         const std::pair<bool, const char*> flags[] = {{gpu, "--gpu"},
                                                       {vertex_mass, "--ps-vertex-mass"},
                                                       {caustics, "--ps-caustics"},
@@ -423,8 +439,16 @@ std::vector<std::string> CustomSpec::own_command() const {
         for (const auto& [on, flag] : flags)
             if (on) a.push_back(flag);
         if (m.deposit == "exact" && m.gpu != std::optional<bool>(false) && extra_device_flags().empty() &&
-            gpu_built("ps", precision, int(dim_)))
+            !cpu_only && gpu_built("ps", precision, int(dim_)))
             a.insert(a.end(), {"--gpu-share", m.gpu_share});
+        if (lattice()) {
+            a.insert(a.end(), {"--ps-elements", elements});
+            if (subdivide != 2) a.insert(a.end(), {"--ps-subdivide", std::to_string(subdivide)});
+            if (lattice_sites != "positions") a.push_back("--ps-lattice-ids");
+            if (lattice_sites == "ids_auto") a.insert(a.end(), {"--ps-lattice-tiles", "auto"});
+        }
+        if (cell_streams > 0) a.insert(a.end(), {"--ps-cell-streams", std::to_string(cell_streams)});
+        if (flat_tets) a.push_back("--ps-flat-tets");
         if (!periodic && alpha_shape != 3.0) a.insert(a.end(), {"--ps-alpha-shape", g_text(alpha_shape)});
         if (!m.ordered_merge) a.insert(a.end(), {"--ps-merge", "completion-order"});
         else if (!*extra_names_merge()) a.insert(a.end(), {"--ps-merge", "index-order"});
@@ -438,7 +462,7 @@ std::vector<std::string> CustomSpec::own_command() const {
         a.push_back(m.deposit == "exact" ? "--exact" : "--sampled");
         a.insert(a.end(), {"--padding", g_text(kStandardPadding)});
     }
-    const int64_t part = job_partition(*this), conc = job_concurrency(*this);
+    const int64_t part = lattice() ? 0 : job_partition(*this), conc = job_concurrency(*this);   // (the lattice: no partitions)
     if (part > 0) {
         a.push_back("--partition");
         for (int64_t k = 0; k < dim_; k++) a.push_back(std::to_string(part));
@@ -535,6 +559,67 @@ json::object CustomSpec::settings_sidecar() const {
     return d;
 }
 
+namespace {
+// the cells and per-stream values: what PS-DTFE refuses at its start (user_options.cc), said on the tab first
+Problems new_method_problems(const CustomSpec& s) {
+    Problems out;
+    const bool ps = s.estimator() == "ps";
+    const bool any = s.elements != "delaunay" || s.cell_streams > 0 || s.flat_tets;
+    if (!ps) {
+        if (any)
+            out.emplace_back("info", "curved cells, per-stream values and flat tetrahedra are PS-DTFE options: this "
+                                     "standard-DTFE run leaves them out");
+        return out;
+    }
+    if (!one_of(kElements, s.elements))
+        out.emplace_back("error", "unknown cells '" + s.elements + "' (delaunay, quadratic or lattice-linear)");
+    if (!one_of(kLatticeSites, s.lattice_sites))
+        out.emplace_back("error", "unknown lattice sites '" + s.lattice_sites + "' (positions, ids or ids_auto)");
+    const bool exact = s.mode().deposit == "exact";
+    if (s.lattice()) {
+        const std::string what = s.elements == "quadratic" ? "curved cells" : "straight lattice cells";
+        if (s.dim() != 3) out.emplace_back("error", what + " are 3D only");
+        if (!s.periodic) out.emplace_back("error", what + " need a periodic box: the particle lattice wraps around it");
+        if (!exact) out.emplace_back("error", what + " deposit exactly: choose Exact");
+        std::vector<std::string> other;          // (named as the Fields group labels them)
+        for (const auto& f : s.fields) {
+            bool known = false;
+            for (const auto& [name, text] : texts::ps_fields()) known = known || name == f;
+            if (!known) other.push_back(f);
+        }
+        if (!other.empty())
+            out.emplace_back("error", what + " write the density, velocity, its gradient (divergence, shear, "
+                                             "vorticity) and dispersion only: untick " + joined(other, ", "));
+        if (!s.sample_points.empty()) out.emplace_back("error", what + " write grids only: clear the sample points");
+        if (s.caustic_cusps) out.emplace_back("error", what + " mark folds only (no cusps): untick the cusps");
+        if (s.halo_release() > 0) out.emplace_back("error", what + " do not take the halo release: set it off");
+        if (!(1 <= s.subdivide && s.subdivide <= 16))
+            out.emplace_back("error", "the subdivision takes 1 to 16 sub-cubes per particle spacing");
+        if (s.lattice_sites == "positions")
+            out.emplace_back("info", what + " find each particle's lattice site from its initial position, which must "
+                                         "lie within 0.45 spacings of a site: an initial-conditions snapshot at high "
+                                         "redshift, or the ParticleIDs");
+    }
+    if (s.cell_streams > 0) {
+        if (s.dim() != 3) out.emplace_back("error", "per-stream values are 3D only");
+        if (!exact) out.emplace_back("error", "per-stream values come from the exact deposit: choose Exact");
+        if (!contains(s.fields, "density_a") || !contains(s.fields, "velocity_a"))
+            out.emplace_back("error", "per-stream values need the density and velocity: tick both");
+        if (!s.sample_points.empty())
+            out.emplace_back("error", "per-stream values are written for the grid: clear the sample points");
+        if (s.cell_streams < 2 || s.cell_streams > 1000000)
+            out.emplace_back("error", "per-stream values keep 2 or more streams a cell");
+        if (!s.lattice() && s.window.empty() && s.grid >= 512)
+            out.emplace_back("warning", "per-stream values on the whole " + std::to_string(s.grid) + kCube +
+                                            " grid keep tens of bytes for every tetrahedron piece of every cell (about 1 TB "
+                                            "for TNG50-3 at 512\xC2\xB3): set a grid window, or a smaller grid");
+    }
+    if (s.flat_tets && s.lattice())
+        out.emplace_back("info", "flat tetrahedra: the lattice cells thicken their flat sub-tetrahedra anyway");
+    return out;
+}
+}  // namespace
+
 Problems CustomSpec::problems() const {
     Problems out;
     const bool ps = estimator_ == "ps";
@@ -581,7 +666,9 @@ Problems CustomSpec::problems() const {
     }
     if (ps && is_file(f) && input_type == 105) {
         const auto has_ic = hdf5_has(f, "InitialCoordinates");
-        if (lagrangian == "file" && has_ic == std::optional<bool>(false))
+        // (lattice sites from the ParticleIDs alone need no initial positions)
+        const bool ids_only = lattice() && lattice_sites == "ids";
+        if (lagrangian == "file" && has_ic == std::optional<bool>(false) && !ids_only)
             out.emplace_back("error", "this snapshot stores no 'InitialCoordinates': choose the initial-"
                                       "conditions file, or use standard DTFE");
         if (lagrangian == "separate" && (lagrangian_file.empty() || !is_file(expanded(lagrangian_file))))
@@ -635,6 +722,7 @@ Problems CustomSpec::problems() const {
     if (!ps && (per_stream || per_stream_ids || halo_release_ > 0))
         out.emplace_back("info", "per-stream outputs and the halo release are PS-DTFE options: this standard-DTFE run "
                                  "leaves them out");
+    for (auto& p : new_method_problems(*this)) out.push_back(p);
     if (ps)
         for (auto& p : quality_problems(*this, !*extra_names_route())) out.push_back(p);
     if (exists(join(parent_of(output_root()), nm + ".a_den")))
@@ -678,8 +766,12 @@ std::string CustomSpec::summary() const {
     if (!fav.empty()) quality_text += " (" + favor_name(fav) + ")";
     const std::string sep = " \xC2\xB7 ";
     const std::string est = estimator_ == "ps" ? "PS-DTFE" : "DTFE";
+    std::string methods;                                  // (the cells and per-stream values, when set)
+    if (lattice()) methods += elements == "quadratic" ? ", curved cells" : ", straight lattice cells";
+    if (estimator_ == "ps" && cell_streams > 0) methods += ", per-stream values";
     return "Custom snapshot" + sep + (input_file.empty() ? "" : name_of(input_file)) + sep + est + " " +
-           std::to_string(grid) + (dim_ == 2 ? kSquare : kCube) + quality_text + mode_text + " -> " + output_root();
+           std::to_string(grid) + (dim_ == 2 ? kSquare : kCube) + quality_text + mode_text + methods + " -> " +
+           output_root();
 }
 
 }  // namespace lamina::jobs

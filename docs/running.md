@@ -24,6 +24,144 @@ values at the cell centre. Both programs compute the cell averages in one of two
   stay exact. PS-DTFE deposits at one point per cell: quick, with noisy values per cell, so smooth the grids before
   use; its velocity derivatives are then each stream's own, averaged over the streams.
 
+PS-DTFE drops a tetrahedron squashed flatter than `|det| < 1e-6 edge^3` (a piece of the sheet at a fold). Its mass
+then goes to its neighbours (with `--ps-vertex-mass`) or out of the grid (without it). `--ps-flat-tets` keeps it
+instead, thickened along its own normal to twice that tolerance, so its whole mass stays where it lies; the run log
+counts them. A few hundred of a few million tetrahedra are this flat; without `--ps-vertex-mass` they held 0.08% of
+the mass on a crossed-waves test box.
+
+## Curved cells on the particle lattice
+
+`--ps-elements quadratic` replaces PS-DTFE's Delaunay tessellation with the particles' own starting lattice, for
+simulations started from a cubic lattice (N-GenIC-style initial conditions). It cannot run on glass starts: TNG's
+z = 127 positions (TNG50-3, TNG100-3, TNG300-3 checked) are a glass, so TNG runs keep the Delaunay tessellation. Every block of 2 x 2 x 2 lattice spacings is one curved
+cell through its 27 particles (Hahn & Angulo 2016's tri-quadratic element), cut into straight tetrahedra
+(`--ps-subdivide m`, default 2, per spacing and axis) that go through the same exact cell clip. The mass stays
+exact. On test boxes it is as accurate as linear cells on 2 to 3 times the particles. The rms per-cell density
+error was 0.36 against 0.50 for the Delaunay run on a strongly multi-stream Zel'dovich box, 0.08 against 0.19 on a
+smoother one, and 0.019 against 0.147 on crossed sine waves.
+`--ps-elements lattice-linear` cuts the lattice into straight tetrahedra instead, as a check of this path against
+the Delaunay one. `--ps-elements cubic` takes tri-cubic cells of 3 x 3 x 3 spacings through 64 particles (the last
+one or two of 2 spacings where n is no multiple of 3). It cuts about 17% more cell pieces than quadratic cells and
+took about 20% longer on 256^3 CAMELS particles.
+
+- It needs a periodic box of n^3 particles and `--exact`. It writes `density_a` (with `.a_streams`), `velocity_a`,
+  `gradient_a` and the divergence, shear and vorticity (each sub-tetrahedron's own gradient, volume-weighted as the
+  velocity; `--face-gradient` is refused), `dispersion_a` (about the mass-weighted mean, as the Delaunay path's) and
+  the `--ps-caustics` fold mask (bit 0 / bit 1: a sub-tetrahedron of either orientation in the cell; no
+  `.causticClass` strata, no `--ps-caustic-cusps`). On straight lattice cells these equal the Delaunay run's
+  (`--per-tet-gradient`) to float rounding. It does not combine with `--partition` (it works in x slabs of its own,
+  so the partition planner does not run), `--sample-points`, `--serve` or `--ps-halo-release`. The grid is summed in
+  x slabs sized to `LAMINA_LATTICE_SLAB_GB` (default a quarter of RAM).
+- `--grid-window` works as on the Delaunay path (wrapping across the box edge): only the elements that reach the
+  window are cut, and the window holds the full run's cells. With no tessellation to build or load this is fast: a
+  4 x 4 Mpc/h window one cell thick of a 96^3-particle box took 0.4 s, against 36 s for the whole 96^3 grid. On
+  CAMELS 512^3 (a Mac, 20 Dec) a 128^3-cell window wrapping across the box edge took 54 s and held the full run's
+  cells; a 5 x 5 Mpc/h patch one cell thick took 11-19 s, nearly all of it reading the snapshot and placing the
+  particles (the cut itself 0.3 s). The zoom's gradient and dispersion add about 40% to the cut.
+- With `--tessellation-cache DIR` the run keeps the placed lattice there (`lattice_<key>.bin`: each site's
+  displacement in double and velocity in float, 36 bytes a particle, 4.8 GB for 512^3), keyed by the snapshot (its
+  size and time), the initial-conditions file, the units, the box and the site options. The next lattice run with
+  the same inputs reads that file instead of the snapshot and only cuts: the same cells. On CAMELS the 5 x 5 Mpc/h
+  patch then took 3.8 s instead of 11.3 s and 5.2 GB instead of 17.7 GB; the run that writes the file takes about 4 s
+  longer. It is skipped when the folder's disk would keep less than 16 GB free (`LAMINA_LATTICE_CACHE_MIN_GB`);
+  `LAMINA_LATTICE_CACHE=0` turns it off. A changed snapshot gets a new file; delete old ones by hand.
+  Explore's exact zoom on a curved-cell run (the run's `.gui.json`, or the program call in its `.runlog`, names its
+  cells and site options, `--ps-lattice-tiles` included) cuts the same cells this way, with no partitions or face
+  gradient. It passes its cache folder, so the first zoom of a snapshot reads it and keeps the lattice, and later ones
+  read only the kept lattice. With sites from the IDs it reads no initial-conditions file.
+- The lattice site of each particle comes from its initial position (it must lie within 0.45 spacings of a site)
+  or, with `--ps-lattice-ids`, from its ParticleID (ID - min ID = (i n + j) n + k, as N-GenIC numbers lattice starts). The
+  ID route needs no initial-conditions file, and it keeps the displacement already present at the start redshift.
+  N-GenIC and 2LPTic number a lattice built by tiling a small grid "glass" tile by tile instead; give the tiles per
+  axis (their `GlassTileFac`) with `--ps-lattice-tiles T`. CAMELS' N-body runs need `--ps-lattice-tiles 8` (a 64^3
+  grid tiled to 512^3, read from their initial-conditions files). `--ps-lattice-tiles auto` finds the tiling itself:
+  it tries each divisor of n on about 100,000 particles and keeps the one whose sites lie closest to the initial
+  positions (the log names it), so it needs those positions (`--ps-lagrangian-input` or the snapshot's own).
+- `./lamina twin` makes such a run for a TNG box: see [tng.md](tng.md#a-lattice-twin-for-curved-cells).
+- `--ps-fold-levels L` (default 0) halves a sub-cube again where a fold crosses it. On the tests this closed only
+  about 20% of the gap to the curved cell's own limit for 1.7 to 4 times the time; a higher `--ps-subdivide` gains
+  more for the same time. On a smooth Zel'dovich box it changed nothing.
+- Quadratic or cubic: measured against a 64 times finer sampling of the same smooth (band-limited) Zel'dovich map,
+  48^3 particles on a 48^3 grid, the rms per-cell density error was 0.12 for straight cells, 0.072 / 0.065 for
+  quadratic ones at 2 / 4 sub-cubes per spacing and 0.058 / 0.057 for cubic ones, at the same time. On a toy N-body
+  box (64^3 particles taken from a 128^3 run, against that run) cubic cells were worse: per-cell error 0.50 straight,
+  0.41 quadratic (m = 2 and 4), 0.43 / 0.47 cubic (m = 2 / 4), equal once smoothed over 1-2 cells, and they made more
+  false multi-stream volume. On CAMELS at z = 0 with every second particle per axis (256^3, against all 512^3 cut 4
+  times per spacing) the per-cell error was 0.85 cubic, 0.72 quadratic and 0.84 straight, and the velocity error
+  0.094, 0.077 and 0.094. So cubic cells suit smooth, high-redshift fields; quadratic stays the choice at low
+  redshift.
+- What was tried and left out, with the numbers: refining only where the cell bends (adaptive subdivision) was no
+  faster for the same error, because the per-cell error is the same share of the density from voids to halos, and
+  mixed sub-cube sizes leave cracks that count as extra streams; sharing the face integrals between neighbouring
+  sub-tetrahedra saved 11% at 2 sub-cubes per spacing but cost 3% at 4. A sub-tetrahedron inside one grid cell skips
+  the clip (13% faster at 4 sub-cubes per spacing, the same grids). A GPU deposit was not built: on the Mac the GPU
+  path for Delaunay cells already ran slower than this CPU clip.
+- `--ps-cell-streams K` writes each cell's streams: `<root>.a_stream_n` (uint32 per cell: how many streams) and
+  `<root>.a_stream_rec` (per stream, cell by cell, heaviest first: float32 rho_s/rho_bar, the fraction of the cell it
+  covers, and its mass-weighted vx vy vz). Past K streams the K-th record holds the rest. A stream is the pieces of
+  the sheet in the cell that join across neighbouring sub-cubes with the same orientation, so a fold narrower than a
+  sub-cube is not split. The streams' densities and volume fractions add up to `.a_den` and `.a_streams`.
+- The sums are doubles added by the threads in any order, so a rerun can differ in the last bits. The Delaunay path
+  is order-free.
+- The run logs its progress every minute (share of the elements done, time left) and puts it in the progress
+  sidecar as phase `lattice`.
+
+## Per-stream values on the Delaunay path
+
+`--ps-cell-streams K` also runs on the Delaunay tessellation, so it works on glass starts such as TNG's. It writes
+the same two files as on the lattice (`<root>.a_stream_n`, `<root>.a_stream_rec`; see above). Each tetrahedron's
+piece of a cell is one record. At the end, a cell's pieces join into one stream where their tetrahedra share a face
+and have the same orientation (folded or not): a stream is a fold-free patch of the sheet that stays connected
+inside the cell. The face labels come from the particle IDs (a reader without IDs gets the particles numbered).
+`LAMINA_CELL_STREAMS_JOIN=cubes` joins by Lagrangian position instead: pieces whose tetrahedra have their centres in
+neighbouring cubes (`LAMINA_CELL_STREAMS_LAG` mean particle spacings, default 0.5; `LAMINA_CELL_STREAMS_ADJ`: 1
+across faces, 2 also across edges (the default), 3 also across corners).
+
+- It needs `--exact`, `density_a` and `velocity_a`, and runs the deposit on the CPU (a GPU request falls back with a
+  warning). It combines with `--grid-window` and `--partition`, but not with `--serve` or `--sample-points`.
+- Memory and time grow with the deposit's pieces (tetrahedra x cells each reaches), so use it with a modest grid
+  or a `--grid-window`. The records (40 B each) are kept per x slab of the output grid. Past
+  `LAMINA_CELL_STREAMS_GB` (default a quarter of RAM) they spill to `<root>.streams-spill.slab<k>` files in
+  `--scratch-dir` (else beside the output), which the run removes at the end, and the end reads them back in groups
+  of cells that fit that budget. On a 128^3-particle test box at grid 256 (4 cores, a 2 GB budget) the run took
+  119 s instead of 49 s, held 343 million records (13.7 GB, spilled) and peaked at 4.4 GB of RAM. On TNG50-3 at
+  grid 512, the middle 1/27 of the box (172^3 cells) took 12 min instead of 4.5 min with the cube join and held 1
+  billion records (33 GB then; about 40 GB with the face join).
+- The grids (`.a_den`, `.a_vel`, `.a_streams`) are byte-identical to a run without the option; the streams'
+  densities and volume fractions add up to them.
+- Accuracy, against a 64x finer reference on Zel'dovich test boxes: the face join found the streams that cover at
+  least 10% of a cell in 63% (smooth box) and 37% (rough box) of the multi-stream cells; the cube join in 58% and
+  32%; straight and curved lattice cells in 46% and 75% (smooth box). On crossed sine waves the face join split
+  0.01% of the single-stream cells, the cube join 0.9%. A fold that the particles do not resolve is one stream.
+- Both joins leave small fragments, the face join more in the densest cells (where the sheet folds between
+  neighbouring particles). Count streams above a volume fraction (0.05 to 0.1) or mass share rather than raw:
+  above a volume fraction of 0.05 the face join's mean counts were 1.6, 3.8 and 7.9 where the reference had 2.0,
+  3.6 and 6.0 (rough box, cells where the reference's `.a_streams` is 1-2, 2-4 and 4-10); the cube join's 1.4,
+  3.0 and 4.1.
+
+## Per-stream maps
+
+At the end of a `--ps-cell-streams` run (lattice or Delaunay) PS-DTFE turns the records into five grids that Explore
+shows as fields, in the run's precision and cell order:
+
+| File | Explore field | Holds |
+| --- | --- | --- |
+| `.a_cellStreams` | streams in the cell (per-stream) | the streams found in the cell (fragments included) |
+| `.a_cellStreamsMajor` | streams covering ≥5% of the cell | the streams that cover at least 5% of the cell's volume |
+| `.a_stream1Den` | heaviest stream's density | the heaviest stream's mass over the volume it covers, / ρ̄ (log scale) |
+| `.a_stream2Den` | second stream's density | the same for the second-heaviest stream; 0 where the cell holds one |
+| `.a_stream1Share` | heaviest stream's share | the heaviest stream's share of the cell's mass |
+
+- `.a_cellStreams` is the count found, also past the cap. The other four read the records kept: past K streams
+  the K-th record holds the lighter rest, so the 5% count can count that rest as one stream (and at K = 2 the
+  second stream's density is the rest's). The 5% floor is the volume fraction the fragments fall under (see the
+  accuracy notes above).
+- `./lamina streams <root>` makes the maps from an output's `.a_stream_n` and `.a_stream_rec`, for an output written
+  before the run made them, or when the run could not (it then warns and keeps the records). It finds the run's cap
+  from the files (`--cap K` checks it instead) and its precision from `.a_den` (`--precision` to choose).
+- The output plan (`--list-outputs`) lists the records and the maps.
+
 ## Device
 
 On a `METAL=1` build standard DTFE puts its Exact average on the GPU, and PS-DTFE its Fast (sampled) deposit;

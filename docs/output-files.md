@@ -34,6 +34,8 @@ units, which run writes it, and how its coarse copy is made. A run's own list co
 | `.a_massFluxDiv` | With the face gradient: the mass flux divergence |
 | `.a_velRho`, `.a_velDivRho`, `.a_velShearRho`, `.a_velVortRho` | When asked for (`PS_DENSITY_WEIGHTED`, `--field velocityRho_a` ...; the exact CPU deposit): the density-weighted velocity Σρ_s v_s / Σρ_s and its divergence, shear and vorticity (3, 1, 5, 3 components) |
 | `.caustic`, `.causticClass` | With `--ps-caustics`: the caustics |
+| `.a_stream_n`, `.a_stream_rec` | With `--ps-cell-streams K`: each cell's stream count (uint32) and its streams' records (float32 x 5: ρ_s/ρ̄, volume fraction, vx vy vz; at most K a cell) |
+| `.a_cellStreams`, `.a_cellStreamsMajor`, `.a_stream1Den`, `.a_stream2Den`, `.a_stream1Share` | With `--ps-cell-streams`: the per-stream maps Explore shows (docs/running.md#per-stream-maps) |
 
 `--ps-no-stream-average` and `--ps-no-mass-flux` leave the face gradient's extra grids out and lower the run's
 memory peak (in a periodic box the mean-flow grids stay the same to the byte). `--ps-no-diagnostics` leaves out

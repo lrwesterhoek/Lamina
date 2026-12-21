@@ -94,6 +94,18 @@ inline constexpr Row kRows[] = {
      "both binaries (--scalar-dataset)", "", "scalar gradient", false, false},
     {"velocity_std", kAux, "velStd", 1, 1, false, 0.5, "mean", false, "velocityStd", "DTFE (--average-method 2)", "km/s",
      "velocity spread in the cell", false, false},
+    // PS-DTFE '--ps-cell-streams': the per-stream maps made from its records at the end of the run, or by 'lamina
+    // streams' for an older output (src/cell_stream_maps.h); 3D only
+    {"cell_streams", kAux, "cellStreams", 1, 1, true, -1, "", false, "", "PS-DTFE --ps-cell-streams (or lamina streams)",
+     "", "streams in the cell (per-stream)", false, false},
+    {"cell_streams_major", kAux, "cellStreamsMajor", 1, 1, true, -1, "", false, "",
+     "PS-DTFE --ps-cell-streams (or lamina streams)", "", "streams covering ≥5% of the cell", false, false},
+    {"stream1_density", kAux, "stream1Den", 1, 1, true, -1, "", false, "", "PS-DTFE --ps-cell-streams (or lamina streams)",
+     "", "heaviest stream's density ρ₁/ρ̄", false, true},
+    {"stream2_density", kAux, "stream2Den", 1, 1, true, -1, "", false, "", "PS-DTFE --ps-cell-streams (or lamina streams)",
+     "", "second stream's density ρ₂/ρ̄", false, true},
+    {"stream1_share", kAux, "stream1Share", 1, 1, true, -1, "", false, "", "PS-DTFE --ps-cell-streams (or lamina streams)",
+     "", "heaviest stream's share of the cell's mass", false, false},
     // 'lamina meanfield': the mean field ∇⟨v⟩ of the '_a' velocity, after a PS-DTFE run (MEAN_FIELD_GRIDS)
     {"divergence", kMean, "velDivMean", 1, 1, false, 0.5, "mean", false, "", "lamina meanfield", "km/s/Mpc",
      "velocity divergence (mean field ∇⟨v⟩)", true, false},

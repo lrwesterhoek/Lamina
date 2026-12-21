@@ -77,6 +77,11 @@ struct ExactPlan {
     std::array<std::array<double, 2>, 3> window{};   // a phase-space run's deposit window (Mpc, per axis)
     bool periodic = true;
     int real_bytes = 4;                      // the binary's float size: the cached tessellations it can load
+    // a run on lattice cells ('--ps-elements', the run's sidecar): cut again in the window, no tessellation
+    std::string elements;                    // '' = the Delaunay tessellation
+    int subdivide = 2;
+    bool lattice_ids = false;                // the sites from the particle IDs ('--ps-lattice-ids')
+    std::array<double, 3> box_length{};      // (its estimate: the share of the lattice that reaches the window)
 };
 struct PlanOptions {
     std::string repo;                        // where the DTFE binaries are
@@ -98,6 +103,9 @@ struct ZoomEstimate {
     int64_t n_total = 1, n_skip = 0, n_load = 0, n_build = 0, particles = 0;
     std::string cache_dir;
     bool split = false, read_skipped = false;
+    bool lattice = false;                    // lattice cells: no tessellation to build or load
+    bool lattice_cached = false;             // ... and the placed lattice is in the cache folder: no snapshot read
+    double lattice_gb = 0;                   // the placed lattice's size (kept there by this run when not cached)
 };
 std::optional<ZoomEstimate> exact_zoom_estimate(const ExactPlan& plan, double ram_bytes = 0);
 // the question before a long one (explore_zoom._confirm_exact); count > 1: a nested zoom's squares

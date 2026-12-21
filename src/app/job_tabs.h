@@ -105,6 +105,8 @@ public:
     std::function<void()> on_save;                     // the jobs changed: keep them
     std::function<void()> run_setup;                   // Setup...
     std::function<void(int)> run_setup_page;           // Setup at a page (a banner's Build the programs: page 1)
+    std::function<void()> run_twin;                    // the file page's Lattice twin of a TNG box... (twin_dialog.cc)
+    void use_twin_snapshot(const std::string& snapshot, const std::string& output_dir);   // ... its snapshots here
     std::function<std::vector<std::string>()> custom_output_dirs;
     std::function<void(bool)> on_advanced_switched;    // the Advanced switch changed (the menu item follows)
     std::function<void()> on_refreshed;                // after each refresh (the Run menu follows the buttons)
@@ -287,6 +289,12 @@ private:
     QRadioButton *o_ps_, *o_dtfe_, *o_lag_file_, *o_lag_sep_;
     QWidget* o_lag_box_;
     QGroupBox* o_points_box_;
+    // ... its cells and per-stream values (new_method_rows; new_methods_ui.h)
+    QComboBox *o_cells_ = nullptr, *o_sites_ = nullptr;
+    QSpinBox *o_subdiv_ = nullptr, *o_cstreams_cap_ = nullptr;
+    QCheckBox *o_cstreams_ = nullptr, *o_flat_ = nullptr;
+    QPushButton* o_twin_ = nullptr;
+    void new_method_rows(QFormLayout* f);
     // Pipeline tab
     QListWidget* p_sims_;
     QComboBox *p_nu_, *p_axis_, *p_rproject_;

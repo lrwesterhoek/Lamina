@@ -285,6 +285,34 @@ std::vector<std::string> PlotSpec::halo_args(const std::string& key) const {
     return a;
 }
 
+std::vector<std::string> PlotSpec::set_args(const std::string& key) const {
+    std::vector<std::string> a;
+    const FigureSet* fs = figure_table().find(key);
+    if (!fs) return a;
+    for (const auto& o : fs->opts) {
+        if (o.key == "radius" || o.key == "keep_overlaps" || o.key == "smooth_mpc") continue;   // void_args
+        const json::value v = opt(key, o.key);
+        std::string flag = "--" + o.key;
+        std::replace(flag.begin() + 2, flag.end(), '_', '-');
+        if (o.kind == "text") {
+            const auto w = words(str(v));
+            if (w != words(str(o.dflt))) {
+                a.push_back(flag);
+                a.insert(a.end(), w.begin(), w.end());
+            }
+        } else if (o.kind == "float") {
+            if (as_float(v) != as_float(o.dflt)) a.insert(a.end(), {flag, g_text(as_float(v))});
+        } else if (o.kind == "int") {
+            if (as_int(v) != as_int(o.dflt)) a.insert(a.end(), {flag, std::to_string(as_int(v))});
+        } else if (o.kind == "bool") {
+            if (truthy(v) != truthy(o.dflt)) a.push_back(flag);
+        } else if (str(v) != str(o.dflt)) {
+            a.insert(a.end(), {flag, str(v)});
+        }
+    }
+    return a;
+}
+
 std::vector<std::string> PlotSpec::script_args(const std::string& key) const {
     const FigureTable& t = figure_table();
     const FigureSet* fs = t.find(key);
@@ -487,10 +515,38 @@ std::vector<Step> PlotSpec::steps() const {
             if (as_int(opt(key, "max_particles")) != 2000000)
                 a.insert(a.end(), {"--max-particles", std::to_string(as_int(opt(key, "max_particles")))});
             if (truthy(opt(key, "environment")) && truthy(opt(key, "raw"))) a.push_back("--raw");
+            const auto radii = words(str(opt(key, "env_smooth")));     // the additions
+            if (!radii.empty()) a = cat(cat(a, {"--env-smooth"}), radii);
+            if (as_float(opt(key, "tidal_smooth")) > 0) a.insert(a.end(), {"--tidal-smooth", g_text(as_float(opt(key, "tidal_smooth")))});
+            if (truthy(opt(key, "voids"))) a.push_back("--voids");
+            if (truthy(opt(key, "shape_iterative"))) a.push_back("--shape-iterative");
+            const auto fr = words(str(opt(key, "shape_radii")));       // the evolution
+            if (!fr.empty()) {
+                a = cat(cat(a, {"--shape-radii"}), fr);
+                if (str(opt(key, "shape_region")) != "shell") a.insert(a.end(), {"--shape-region", str(opt(key, "shape_region"))});
+            }
+            if ((truthy(opt(key, "shape_iterative")) || !fr.empty()) && str(opt(key, "shape_weight")) != "unweighted")
+                a.insert(a.end(), {"--shape-weight", str(opt(key, "shape_weight"))});
+            if (as_int(opt(key, "images")) > 0) {
+                a.insert(a.end(), {"--images", std::to_string(as_int(opt(key, "images")))});
+                if (str(opt(key, "image_scale")) != "r200c") a.insert(a.end(), {"--image-scale", str(opt(key, "image_scale"))});
+                if (str(opt(key, "animate")) != "none") a.insert(a.end(), {"--animate", str(opt(key, "animate"))});
+            }
+            if (truthy(opt(key, "tree"))) {
+                a.push_back("--tree");
+                if (as_float(opt(key, "tree_min_ratio")) != 0.001)
+                    a.insert(a.end(), {"--tree-min-ratio", g_text(as_float(opt(key, "tree_min_ratio")))});
+            }
             out.push_back(Step{name, a, env, "", ""});
         } else if (key == "voidhalos") {
             auto a = cat(cat(cat(base, {"--sim", sim, "--snaps"}), snap_words), common_args());
             out.push_back(Step{name + " " + nsn, cat(cat(a, void_args(key)), halo_args(key)), env, "", ""});
+        } else if (key == "haloassembly" || key == "phasehalos") {
+            auto a = cat(cat(cat(base, {"--sim", sim, "--snaps"}), snap_words), common_args());
+            out.push_back(Step{name + " " + nsn, cat(cat(a, void_args(key)), set_args(key)), env, "", ""});
+        } else if (key == "tidaltorque" || key == "satellites") {
+            auto a = cat(cat(base, {"--sim", sim, "--snaps"}), snap_words);
+            out.push_back(Step{name + " " + nsn, cat(a, set_args(key)), env, "", ""});
         } else if (key == "core") {
             const std::string mode = str(opt(key, "mode"));
             auto a = cat(base, {mode});
@@ -610,6 +666,17 @@ Problems PlotSpec::problems() const {
         if (!trees)
             out.emplace_back("warning", "no merger trees under " + sp +
                                             "; the tracking figures need them (Data tab: merger trees)");
+    }
+    if (has("satellites") && !is_dir(join(sp, "Merger Trees")) && !is_dir(join(join(join(sp, "postprocessing"), "trees"), "SubLink")))
+        out.emplace_back("warning", "no merger trees under " + sp +
+                                        "; the satellite figures need them (Data tab: merger trees)");
+    if (has("tidaltorque")) {
+        bool ics = false;
+        for (const char* f : {"combined_ics.hdf5", "ics/combined_ics.hdf5", "ics.hdf5", "snap_ics.hdf5", "ics/ics.hdf5"})
+            ics = ics || is_file(join(sp, f));
+        if (!ics)
+            out.emplace_back("warning", "no initial conditions under " + sp +
+                                            "; the tidal-torque figures need them (Data tab: initial conditions)");
     }
     if (has("core")) {
         const std::string mode = str(opt("core", "mode"));

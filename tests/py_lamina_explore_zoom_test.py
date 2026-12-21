@@ -8,6 +8,8 @@ tests/reference/gui/explore_zoom.py, with the REAL ./PS-DTFE and ./DTFE on a tin
   * choice 33: a slab of 3 cells is the average of the three one-cell zooms (density by volume, velocity by mass), the
     fold flag the middle cell's;
   * standard DTFE: the region with its padding, square cells about the dragged centre;
+  * a run on curved lattice cells (its sidecar's 'elements'): the zoom cuts the same cells in the window, without a
+    tessellation, and gets the full run's cells; a short time estimate;
   * an output whose snapshot is gone: a note, no command.
 Usage:  python3 tests/py_lamina_explore_zoom_test.py   (needs make DTFE PS-DTFE lamina; exit 0 = pass)"""
 
@@ -145,6 +147,68 @@ def t_slab():
         np.abs(plane(three, 1) - want).max()
     np.testing.assert_array_equal(plane(three, 3), plane(one[1], 3))       # the fold flag: the middle cell's
     return f"{int(plane(three, 3).sum())} fold cells in the middle one"
+
+
+def t_lattice():
+    """A run on curved lattice cells: the zoom's command cuts the same cells (no tessellation, partition or face route),
+    and its cells are the full lattice run's on the zoom's virtual grid."""
+    d = build()
+    snap = d / f"combined_{SNAP}.hdf5"
+    for ext in ("a_den", "a_vel", "a_streams"):
+        shutil.copy(d / f"ps_output.{ext}", d / f"lattice.{ext}")
+    (d / "lattice.gui.json").write_text(json.dumps({"estimator": "ps", "input_file": str(snap), "input_type": 105,
+                                                    "mpc_unit": 1000.0, "periodic": True, "elements": "quadratic",
+                                                    "fields": ["density_a", "velocity_a"]}))
+    o = outputs()["lattice"]
+    x0 = float(o.lo[0])
+    me = zoom(req("lattice", a0=[x0 + 8.0, x0 + 24.0], a1=[x0 + 8.0, x0 + 24.0], fields=[["density", ""],
+                                                                                      ["divergence", ""]]))[0]
+    c = me["cmd"]
+    assert c[c.index("--ps-elements") + 1] == "quadratic", c
+    for gone in ("--partition", "--face-gradient", "--per-tet-gradient", "--ps-vertex-mass"):
+        assert gone not in c, (gone, c)
+    assert me["estimate"]["lattice"] and me["estimate"]["seconds"] < 60, me["estimate"]
+    # the placed lattice kept in the cache folder: the next zoom reads it instead of the snapshot, same cells
+    cache = Path(c[c.index("--tessellation-cache") + 1])
+    assert len(list(cache.glob("lattice_*.bin"))) == 1 and not me["estimate"]["lattice_cached"], (cache, me["estimate"])
+    again = zoom(req("lattice", a0=[x0 + 8.0, x0 + 24.0], a1=[x0 + 8.0, x0 + 24.0], fields=[["density", ""]]))[0]
+    assert again["estimate"]["lattice_cached"] and "from the cache" in again["estimate"]["text"], again["estimate"]
+    np.testing.assert_allclose(plane(again, 0), plane(me, 0), rtol=1e-6)
+    # the full run on the zoom's virtual grid (40 x 40 x 24: 1 Mpc cells in the plane), its window cells
+    full = TMP / "lattice_full"
+    subprocess.run([str(REPO / "PS-DTFE"), str(snap), str(full), "--input-format", "105", "--mpc-unit", "1000",
+                    "--periodic", "--exact", "--grid", "40", "40", str(N), "--field", "density_a",
+                    "--ps-elements", "quadratic"], check=True, capture_output=True, timeout=900)
+    g = np.fromfile(str(full) + ".a_den", np.float32).reshape(40, 40, N)
+    want = g[8:24, 8:24, 12].astype(float)
+    got = plane(me, 0)
+    err = np.abs(got - want).max() / want.max()
+    assert err < 1e-5, err
+    assert np.isfinite(plane(me, 1)).all()
+    # a run started elsewhere (no sidecar): its cells from the program call in its run log
+    for ext in ("a_den", "a_vel", "a_streams"):
+        shutil.copy(d / f"ps_output.{ext}", d / f"latlog.{ext}")
+    (d / "latlog.runlog").write_text(f"RUNNING: {REPO / 'PS-DTFE'} {snap} {d / 'latlog'} --periodic --exact "
+                                     "--ps-elements cubic --ps-subdivide 3 --ps-lattice-ids --ps-lattice-tiles auto\n")
+    lg = zoom(req("latlog", a0=[x0 + 8.0, x0 + 24.0], a1=[x0 + 8.0, x0 + 24.0], run=False))[0]["cmd"]
+    assert lg[lg.index("--ps-elements") + 1] == "cubic" and lg[lg.index("--ps-subdivide") + 1] == "3", lg
+    assert "--ps-lattice-ids" in lg and lg[lg.index("--ps-lattice-tiles") + 1] == "auto" and "--partition" not in lg, lg
+    # ... an explicit tile count (CAMELS' 2LPTic order) is carried, and the sites then need no initial conditions
+    (d / "latlog.runlog").write_text(f"RUNNING: {REPO / 'PS-DTFE'} {snap} {d / 'latlog'} --periodic --exact "
+                                     "--ps-elements quadratic --ps-lattice-ids --ps-lattice-tiles 8 --ps-lagrangian-input "
+                                     f"{snap}\n")
+    lt = zoom(req("latlog", a0=[x0 + 8.0, x0 + 24.0], a1=[x0 + 8.0, x0 + 24.0], run=False))[0]["cmd"]
+    assert lt[lt.index("--ps-lattice-tiles") + 1] == "8" and "--ps-lagrangian-input" not in lt, lt
+    # sites from the IDs: the zoom reads no initial-conditions file
+    for ext in ("a_den", "a_vel", "a_streams"):
+        shutil.copy(d / f"ps_output.{ext}", d / f"latids.{ext}")
+    (d / "latids.gui.json").write_text(json.dumps({"estimator": "ps", "input_file": str(snap), "input_type": 105,
+                                                   "mpc_unit": 1000.0, "periodic": True, "elements": "quadratic",
+                                                   "lattice_sites": "ids", "lagrangian": "separate",
+                                                   "lagrangian_file": str(snap)}))
+    li = zoom(req("latids", a0=[x0 + 8.0, x0 + 24.0], a1=[x0 + 8.0, x0 + 24.0], run=False))[0]["cmd"]
+    assert "--ps-lattice-ids" in li and "--ps-lagrangian-input" not in li, li
+    return f"{got.size} cells as the full run's to {err:.1e}; estimate {me['estimate']['seconds']:.1f} s; a run log's cells read"
 
 
 def t_dtfe_and_gone():
@@ -390,6 +454,8 @@ check("choice 31: square cells (PS-DTFE's virtual grid, standard DTFE's region a
 check("choice 33: a slab of 3 cells averages as the map does (density by volume, velocity by mass, folds from the "
       "middle cell)", t_slab)
 check("standard DTFE's exact zoom runs; an output without its snapshot gets a note", t_dtfe_and_gone)
+check("a run on curved lattice cells: the zoom cuts the same cells in the window (no tessellation) and gets the full "
+      "run's cells", t_lattice)
 def t_qt_carry():
     """A zoom window carried to another output of the same box (explore_zoom._carry_zoom; Luuk's choice of 16 Dec):
     with no zoom of it in memory there and no tessellation loaded, the window is shown magnified from that output's

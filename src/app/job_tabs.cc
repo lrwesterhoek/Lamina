@@ -934,6 +934,9 @@ void JobTabs::refresh() {
     o_window_->setEnabled(cps);
     for (QCheckBox* w : {o_pstream_, o_pids_}) w->setEnabled(cps && !custom.sample_points.empty());
     o.cusps->setEnabled(custom.caustics);
+    o_subdiv_->setEnabled(custom.lattice());      // (the lattice's own rows while lattice cells are chosen)
+    o_sites_->setEnabled(custom.lattice());
+    o_cstreams_cap_->setEnabled(custom.cell_streams > 0);
     o_pvg_->setEnabled(!custom.sample_points.empty());
     for (auto& [name, cb] : o.fields.checks)
         cb->setEnabled(cps || jobs::detail::contains(jobs::kDtfeAllowedFields, name));
