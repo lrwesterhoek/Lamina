@@ -212,23 +212,9 @@ struct Density_header
         std::string filename = gadgetHeader.filename( userOptions.inputFilename, 0, false );
         if ( not bfs::exists(filename) ) return;    // file could not be found
 
-        if ( userOptions.inputFileType==101 )
-        {
-            std::fstream inputFile;
-            openInputBinaryFile( inputFile, filename );
-
-            // read the header
-            int buffer, gadgetFileType;
-            bool swapEndian = false;
-            inputFile.read( reinterpret_cast<char *>(&buffer), sizeof(buffer) );
-            bool validFile = gadgetHeader.detectSnapshotType( buffer, &gadgetFileType, &swapEndian );
-            if ( not validFile )
-                return;
-            int offset = gadgetFileType==2 ? 16+sizeof(buffer) : 0+sizeof(buffer);
-            inputFile.seekg( offset, std::ios::beg );
-            inputFile.read( reinterpret_cast<char *>(&gadgetHeader), sizeof(gadgetHeader) );
-            inputFile.close();
-        }
+        // (a binary file given as the default type, HDF5, is read as what it is: input_output.cc's sniffGadgetBinaryInput)
+        if ( ( userOptions.inputFileType==101 or userOptions.inputFileType==105 ) and gadgetbin::format_of( filename ) != 0 )
+            std::memcpy( static_cast<void *>(&gadgetHeader), &openGadgetBinary( filename ).header(), sizeof(gadgetHeader) );
         else if ( userOptions.inputFileType==105 )
             HDF5_readGadgetHeader( filename, &gadgetHeader );
         else

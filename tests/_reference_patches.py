@@ -27,6 +27,7 @@ def apply(tmp):
     rp.PlotSpec.steps = lambda spec: [_voidcat_step(spec, st) for st in _py_steps(spec)]
     rp.PlotSpec.problems = _problems
     apply_force()
+    apply_binary_ps()
 
 
 def apply_force():
@@ -42,6 +43,44 @@ def apply_force():
         argv, env = py_command(self)
         return argv, _with_force(env, self.start_over)
     rs.RunSpec.command = command
+
+
+def apply_binary_ps():
+    """PS-DTFE also takes a binary Gadget snapshot, whose initial positions come from a file of their own (it reads the
+    particle IDs of either format since Quijote's snapshots; before, only HDF5's)."""
+    import runspec_custom as rc
+    if getattr(rc, "_lamina_binary_ps", False):
+        return
+    rc._lamina_binary_ps = True
+    py = rc.CustomSpec.problems
+    old = ("error", "the phase-space estimator needs a Gadget HDF5 snapshot (particle IDs and initial positions); use "
+                    "standard DTFE for this format")
+
+    def problems(self):
+        out = [tuple(p) for p in py(self)]
+        if old not in out:
+            return out
+        i = out.index(old)
+        if self.input_type != 101:
+            out[i] = (old[0], old[1].replace("Gadget HDF5", "Gadget"))
+            return out
+        out.pop(i)
+        if not Path(self.input_file).expanduser().is_file():
+            return out
+        said = []
+        if self.lagrangian == "file":
+            said.append(("error", "this snapshot stores no 'InitialCoordinates': choose the initial-conditions file, or "
+                                  "use standard DTFE"))
+        if self.lagrangian == "separate":
+            lf = Path(self.lagrangian_file).expanduser() if self.lagrangian_file else None
+            if lf is None or not lf.is_file():
+                said.append(("error", "choose the initial-conditions file (the particles' Lagrangian positions)"))
+        # in the HDF5 checks' place: after the last of the checks made before them
+        precision = [tuple(p) for p in rs._precision_problems(self.estimator, self.precision, self.dim)]
+        first = ("snapshot file ", "this snapshot is ", "the length unit ", "the alpha shape ", "the box needs ", "box corners ")
+        at = max([0] + [k + 1 for k, p in enumerate(out) if p in precision or p[1].startswith(first)])
+        return out[:at] + said + out[at:]
+    rc.CustomSpec.problems = problems
 
 
 def _with_force(env, start_over):
@@ -122,13 +161,26 @@ def apply_app(app_module):
     if getattr(mw, "_lamina_patched", False):
         return
     mw._lamina_patched = True
-    build, tab_view, refresh = mw._build_left_pane, mw._tab_view, mw.refresh
+    build, tab_view, refresh, data_tab = mw._build_left_pane, mw._tab_view, mw.refresh, mw._build_data_tab
     GRIDS, OWN = app_module.GRIDS, app_module.OWN
 
     def _build_left_pane(self):
         left = build(self)
         _merge_own_tab(self, GRIDS, OWN)
+        self.o_lag_path.setPlaceholderText("the initial-conditions snapshot (Gadget HDF5 or binary)")
         return left
+
+    def _build_data_tab(self):
+        # the Quijote box... button under the simulation (src/app/quijote_dialog.h: the same words)
+        w = data_tab(self)
+        from PySide6.QtWidgets import QPushButton
+        from app_widgets import button_row
+        import app_tabs
+        b = QPushButton("Quijote box…")
+        app_tabs.tip(b, "A 1000 Mpc/h box of the Quijote simulations: what to download from Globus, and its set-up as a "
+                        "simulation here")
+        w.layout().itemAt(0).widget().layout().addRow("Not from TNG", button_row(b))
+        return w
 
     def _tab_view(self, tab):
         tab_view(self, tab)
@@ -150,6 +202,7 @@ def apply_app(app_module):
         self.o_cstreams_cap.setEnabled(self.o_cstreams.isChecked())
 
     mw._build_left_pane, mw._tab_view, mw.refresh = _build_left_pane, _tab_view, _refresh
+    mw._build_data_tab = _build_data_tab
     more = mw._more_group
 
     def _more_group(self, tab, *rows):

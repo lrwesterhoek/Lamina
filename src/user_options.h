@@ -28,6 +28,7 @@
 #define USER_OPTIONS_HEADER
 
 #include <algorithm>
+#include <memory>
 #include <string>
 #include <vector>
 #include <cstdlib>
@@ -41,6 +42,7 @@ namespace po = boost::program_options;
 #include "box.h"
 #include "message.h"
 #include "run_mode.h"
+#include "ps_lattice_sites.h"
 // 'list:', sorted and without repeats; false for anything else than non-negative integers (an empty list is valid: no
 // partition on the GPU)
 inline bool psParseGpuList(std::string const &body, std::vector<int> &out)
@@ -211,10 +213,14 @@ struct User_options
     std::string psGlobalsKey;           // its key, computed in main() BEFORE the input is read (the box as given)
     bool   psParticlesDeferred = false;
     size_t psPresetN = 0;               // the recorded particle count (padding, auto-tune)
+    double psSiteBytes = 24.;           // a lattice run's particles straight on their sites: bytes a site (ps_lattice_plan.h)
     Box    psPresetLagBox;              // the recorded bounding box of the initial positions
     // ps_lattice_cache.h: a '--ps-elements' run whose placed lattice is in the tessellation cache (main() checked its
     // header): the lattice run reads the sites' displacements and velocities from this file instead of particles
     std::string psLatticeCacheFile;
+    // ps_lattice_sites.h: the particles of a '--ps-elements --ps-lattice-ids' run, read straight onto their sites by
+    // main(); the lattice run takes them from here (null: the particle list or the cache file holds them)
+    std::shared_ptr<PSLatticeSites> psLatticeSites;
     bool   psAverageDensityFromParticles = false;   // set when the run computed the mean density from its particles
     bool   periodic;      // true if the particle data is in a periodic box
     bool   periodicInput; // the user's '--periodic' as given, never reset by the partition/padding code (which turns 'periodic' off once the copies exist); the tessellation cache keys on it
@@ -505,6 +511,7 @@ private:
     void readPaddingOptions(po::variables_map &vm);      // '--padding', '--padding-mpc', '--no-padding-test'
     void readAveragingOptions(po::variables_map &vm);    // '--average-method', '--subsamples', '--mean-density', '--seed'
     void checkExactExtras(po::variables_map &vm);        // 'momentum_a', 'densityGradient_a': where they can be made
+    void applyZoomInput(po::variables_map &vm);          // a zoom's snapshot ('lamina zoom'): every particle type, volume masses
     void readRedshiftConeOptions(po::variables_map &vm); // '--redshift-cone', '--cone-origin'
     void readAdditionalOptions(po::variables_map &vm);   // the grid methods, '--interlace', units, '--redshiftSpace'
     void applyMethodFieldRules();                        // the field choice the build and the grid method allow

@@ -26,6 +26,7 @@
 #include "job_tabs.h"
 #include "mean_field_extras.h"
 #include "new_methods_ui.h"
+#include "quijote_dialog.h"
 #include "widgets.h"
 
 namespace lamina::app {
@@ -113,6 +114,12 @@ QWidget* JobTabs::build_data_tab() {
     f->addRow("Name", d_sim_);
     d_target_ = note();
     f->addRow("", d_target_);
+    auto* quijote = new QPushButton(qs(kQuijoteText));
+    set_tip(quijote, kQuijoteTip);
+    connect(quijote, &QPushButton::clicked, this, [this](bool) {
+        if (run_quijote) run_quijote();
+    });
+    f->addRow("Not from TNG", button_row({quijote}));
     col->addWidget(g);
 
     g = new QGroupBox("Snapshots");
@@ -609,7 +616,7 @@ QWidget* JobTabs::build_own_tab() {
     lg->addWidget(o_lag_file_);
     lg->addWidget(o_lag_sep_);
     o_lag_path_ = new QLineEdit;
-    o_lag_path_->setPlaceholderText("the initial-conditions snapshot (Gadget HDF5)");
+    o_lag_path_->setPlaceholderText("the initial-conditions snapshot (Gadget HDF5 or binary)");
     connect(o_lag_path_, &QLineEdit::editingFinished, this, [this] { changed(); });
     lg->addLayout(dir_row(o_lag_path_, [this] { browse_file(o_lag_path_, "Initial conditions"); }));
     o_lag_box_ = new QWidget;

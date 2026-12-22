@@ -31,7 +31,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential libgsl-dev libcgal-dev libtbb-dev \
             libboost-dev libboost-thread-dev libboost-filesystem-dev libboost-program-options-dev \
-            libmpfr-dev libhdf5-dev libgmp-dev libfftw3-dev libdeflate-dev \
+            libmpfr-dev libhdf5-dev libgmp-dev libfftw3-dev libdeflate-dev libblosc-dev \
             libvulkan-dev libgl-dev \
             libxkbcommon0 libfontconfig1 libdbus-1-3 libegl1 patchelf file python3-pip
       - name: Qt 6.10 with the GPU's RHI and Shader Tools (conda-forge; Ubuntu's Qt 6.4 has no RHI)
@@ -79,7 +79,7 @@ jobs:
         with:
           fetch-depth: 0
       - name: Install dependencies (Homebrew)
-        run: brew install gsl boost cgal tbb mpfr hdf5 gmp fftw libdeflate llvm libomp qt wget
+        run: brew install gsl boost cgal tbb mpfr hdf5 gmp fftw libdeflate c-blosc llvm libomp qt wget
       - name: A Python for the figures
         run: scripts/package/bundle_python.sh "$RUNNER_TEMP/python"
       - name: Build the installer
@@ -131,7 +131,7 @@ jobs:
           update: true
           install: make git zip wget ca-certificates coreutils sed grep gawk findutils gzip
           pacboy: >-
-            gcc:p pkgconf:p cgal:p boost:p hdf5:p fftw:p gsl:p gmp:p mpfr:p libdeflate:p tbb:p
+            gcc:p pkgconf:p cgal:p boost:p hdf5:p fftw:p gsl:p gmp:p mpfr:p libdeflate:p tbb:p blosc:p
             qt6-base:p qt6-shadertools:p vulkan-headers:p uv:p python:p
       - name: A Python for the figures
         run: scripts/package/bundle_python.sh "$RUNNER_TEMP/pyrt" 3.12

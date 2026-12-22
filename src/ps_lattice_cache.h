@@ -1,10 +1,13 @@
 /* The PLACED LATTICE of a '--ps-elements' run (dtfe/ps_lattice_run.cc): the lattice's offset and every site's
-   displacement (double, as the positions: float ones make needle streaks at caustics) and velocity (float, as read),
+   displacement (double, as the positions: float ones make needle streaks at caustics) -- or, from a run that read the
+   snapshot straight onto the sites (ps_lattice_sites.h), its position as the snapshot stores it (float, nothing
+   rounded: the displacement is taken from it in double) -- and velocity (float, as read),
    kept in the tessellation cache folder ('--tessellation-cache') beside the globals record (ps_globals_record.h), keyed
    by everything that decides which particles are read and how they find their sites. A later lattice run with the same
    inputs -- Explore's zoom -- reads this file instead of the snapshot and the initial conditions, and only cuts the
    cells: the same grids as placing the particles again (the sums' order aside, as any two lattice runs).
-   File: the key, "values", the globals (hex floats), "end\n", then disp double[3N] and vel float[3N], site by site. */
+   File: the key, "values", the globals (hex floats), "end\n", then disp double[3N] or, with "raw=1", pos float[3N], and
+   vel float[3N], site by site. */
 
 #ifndef PS_LATTICE_CACHE_HEADER
 #define PS_LATTICE_CACHE_HEADER
@@ -56,10 +59,13 @@ struct Header
     double box[6] = {};                 // the box after the header and the length unit
     double hubble = -1., scaleFactor = -1.;
     double averageDensity = 0., averageDensityExact = -1.;
+    bool raw = false;                   // positions in the snapshot's float32 and unit, not displacements
+    double unit = 1.;                   // ... that unit per Mpc
     size_t offset = 0;                  // where the data starts
 };
 
-inline size_t dataBytes(size_t const N) { return 3 * N * ( sizeof(double) + sizeof(float) ); }
+inline size_t dataBytes(Header const &h)
+{ return 3 * h.N * ( ( h.raw ? sizeof(float) : sizeof(double) ) + sizeof(float) ); }
 
 // A run that may read its lattice from the cache, or write it there: a lattice run over a periodic box with a
 // tessellation cache folder, reading a Gadget snapshot, with nothing that selects or generates particles differently.
@@ -99,6 +105,7 @@ inline bool readHeader(User_options const &u, std::string const &file, Header &h
         return true;
     };
     int got = 0;
+    h.raw = false; h.unit = 1.;
     while ( std::getline( f, line ) )
     {
         if ( line == "end" ) { got |= 128; break; }
@@ -112,15 +119,17 @@ inline bool readHeader(User_options const &u, std::string const &file, Header &h
         else if ( name == "hubble" )              { h.hubble = std::strtod( val.c_str(), nullptr ); got |= 16; }
         else if ( name == "scaleFactor" )         { h.scaleFactor = std::strtod( val.c_str(), nullptr ); got |= 32; }
         else if ( name == "averageDensity" )      { h.averageDensity = std::strtod( val.c_str(), nullptr ); got |= 64; }
+        else if ( name == "raw" )                 h.raw = val == "1";
+        else if ( name == "unit" )                h.unit = std::strtod( val.c_str(), nullptr );
         else if ( name == "averageDensityExact" ) h.averageDensityExact = std::strtod( val.c_str(), nullptr );
     }
-    if ( got != 255 or h.N == 0 or not ( h.averageDensity > 0. ) ) return false;
+    if ( got != 255 or h.N == 0 or not ( h.averageDensity > 0. ) or not ( h.unit > 0. ) ) return false;
     std::streamoff const at = f.tellg();
     if ( at <= 0 ) return false;
     h.offset = size_t( at );
     struct stat st;
     if ( ::stat( file.c_str(), &st ) != 0 ) return false;
-    return size_t( st.st_size ) == h.offset + dataBytes( h.N );           // complete (written aside, then renamed)
+    return size_t( st.st_size ) == h.offset + dataBytes( h );             // complete (written aside, then renamed)
 }
 
 // big reads and writes in pieces of at most 1 GiB (some platforms take no more in one call)
@@ -148,15 +157,16 @@ inline bool writeAll(std::FILE *f, void const *src, size_t const bytes)
     return true;
 }
 
-// The sites' displacements and velocities of a file whose header readHeader took.
-inline bool load(std::string const &file, Header const &h, std::vector<double> &disp, std::vector<float> &vel)
+// The sites' displacements (or, raw, positions) and velocities of a file whose header readHeader took.
+inline bool load(std::string const &file, Header const &h, std::vector<double> &disp, std::vector<float> &pos,
+                 std::vector<float> &vel)
 {
     std::FILE *f = std::fopen( file.c_str(), "rb" );
     if ( not f ) return false;
-    disp.resize( 3 * h.N );
+    if ( h.raw ) pos.resize( 3 * h.N ); else disp.resize( 3 * h.N );
     vel.resize( 3 * h.N );
     bool const ok = std::fseek( f, long( h.offset ), SEEK_SET ) == 0   // (the header: a few hundred bytes)
-                and readAll( f, disp.data(), disp.size() * sizeof(double) )
+                and ( h.raw ? readAll( f, pos.data(), pos.size() * sizeof(float) ) : readAll( f, disp.data(), disp.size() * sizeof(double) ) )
                 and readAll( f, vel.data(), vel.size() * sizeof(float) );
     std::fclose( f );
     return ok;
@@ -165,8 +175,8 @@ inline bool load(std::string const &file, Header const &h, std::vector<double> &
 // Written once the lattice is placed: aside, then renamed; left alone when the same file is there, and skipped
 // when the folder's volume would keep less than 16 GB free (LAMINA_LATTICE_CACHE_MIN_GB). Returns the bytes written
 // (0: not written; 'why' then says why, empty when the file was there already).
-inline size_t store(User_options const &u, Header const &h, std::vector<double> const &disp, std::vector<float> const &vel,
-                    std::string &why)
+inline size_t store(User_options const &u, Header const &h, std::vector<double> const &disp, std::vector<float> const &pos,
+                    std::vector<float> const &vel, std::string &why)
 {
     why.clear();
     std::string const p = path( u );
@@ -174,7 +184,7 @@ inline size_t store(User_options const &u, Header const &h, std::vector<double> 
         Header old;
         if ( readHeader( u, p, old ) and old.N == h.N ) return 0;
     }
-    size_t const bytes = dataBytes( h.N );
+    size_t const bytes = dataBytes( h );
     double const margin = std::max( 0., Env::real( "LAMINA_LATTICE_CACHE_MIN_GB", 16. ) ) * 1e9;
     struct statvfs vfs;
     if ( ::statvfs( u.tessellationCacheDir.c_str(), &vfs ) == 0
@@ -195,6 +205,7 @@ inline size_t store(User_options const &u, Header const &h, std::vector<double> 
     text << "scaleFactor=" << PSGlobals::hexReal( h.scaleFactor ) << '\n';
     text << "averageDensity=" << PSGlobals::hexReal( h.averageDensity ) << '\n';
     if ( h.averageDensityExact > 0. ) text << "averageDensityExact=" << PSGlobals::hexReal( h.averageDensityExact ) << '\n';
+    if ( h.raw ) text << "raw=1\nunit=" << PSGlobals::hexReal( h.unit ) << '\n';
     text << "end\n";
     // the temp name is this writer's own: two runs sharing the folder would truncate one '.part'
     std::string const tmp = p + ".part." + std::to_string( long( ::getpid() ) );
@@ -202,7 +213,7 @@ inline size_t store(User_options const &u, Header const &h, std::vector<double> 
     if ( not f ) { why = "cannot write '" + tmp + "'"; return 0; }
     std::string const t = text.str();
     bool ok = writeAll( f, t.data(), t.size() )
-          and writeAll( f, disp.data(), disp.size() * sizeof(double) )
+          and ( h.raw ? writeAll( f, pos.data(), pos.size() * sizeof(float) ) : writeAll( f, disp.data(), disp.size() * sizeof(double) ) )
           and writeAll( f, vel.data(), vel.size() * sizeof(float) );
     ok = ( std::fclose( f ) == 0 ) and ok;
     if ( not ok or lamina_rename( tmp.c_str(), p.c_str() ) != 0 )

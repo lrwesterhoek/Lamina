@@ -22,11 +22,11 @@
 #include <unistd.h>
 #endif
 
-#include <fftw3.h>
 #include <omp.h>
 
+#include "../h5_rows.h"
 #include "h5util.h"
-#include "spectral.h"
+#include "pm_force.h"
 #include "util.h"
 
 namespace fs = std::filesystem;
@@ -63,8 +63,33 @@ void sync_file(const fs::path& file) {
 #endif
 }
 
+// everything of an open file handed to the system, or an error: closing it hides a full disk while its groups are open
+void on_disk(const h5::Id& file, const fs::path& name) {
+    if (H5Fflush(file, H5F_SCOPE_GLOBAL) < 0) throw h5::Error("cannot write " + name.string() + " (disk full?)");
+}
+
+constexpr double kBaseGb = 0.15;         // the program and its write buffers, whatever the size (measured 0.06 to 0.08 on Linux)
 constexpr int kRestartVersion = 2;      // 1: a run from its ICs with the cosmological constant
 constexpr double kRestartBytes = 24.;   // a particle: displacement and momentum (the force is worked out again)
+
+// rows of a compressed chunk: enough for the filter to work on, few enough for a lattice's positions to stay close
+constexpr hsize_t kCompactRows = 1 << 15;
+
+// the largest power of two at most x (a rounding step whose multiples are exact in float32)
+double step_below(double x) { return std::exp2(std::floor(std::log2(x))); }
+
+inline float rounded(double x, double step) { return float(step * std::nearbyint(x / step)); }
+
+h5::Id create_compact(hid_t loc, const char* name, hid_t type, hsize_t rows, hsize_t cols, double step) {
+    h5::Id d(h5rows::createCompressed(loc, name, type, rows, cols, kCompactRows));
+    if (!d.ok()) throw h5::Error(std::string("cannot make the dataset ") + name + ": " + h5::error_text());
+    if (step > 0.) h5::set_attr_f64(d, "RoundedTo", step);
+    return d;
+}
+
+void write_compact(hid_t ds, hsize_t lo, hsize_t m, const void* data) {
+    if (!h5rows::writeCompressed(ds, lo, m, data)) throw h5::Error("cannot write the snapshot (disk full?): " + h5::error_text());
+}
 
 bool same(double a, double b) { return std::abs(a - b) <= 1e-9 * std::max(std::abs(a), std::abs(b)); }
 
@@ -76,9 +101,16 @@ int pm_mesh_size(double factor, int particles) {
     return std::max(1, int(std::lround(factor))) * particles;
 }
 
-double pm_memory_gb(double n3, int mesh, int meshes) {
-    const double cells = double(mesh) * mesh * 2. * (mesh / 2 + 1);
-    return (meshes * 4. * cells + 36. * n3) / 1e9;   // the meshes; displacement, momentum and force a particle (float)
+double pm_memory_gb(double n3, int mesh, int threads) {
+    // the force's mesh and buffers; displacement and momentum a particle (float)
+    return (PmForce::bytes(n3, mesh, threads) + 24. * n3) / 1e9 + kBaseGb;
+}
+
+double pm_mesh_factor(int particles, double ram_gb) {
+    const double n3 = double(particles) * particles * particles;
+    for (double f : {3., 2.})
+        if (ram_gb <= 0 || pm_memory_gb(n3, pm_mesh_size(f, particles), 1) <= 0.65 * ram_gb) return f;
+    return 1.;
 }
 
 std::vector<double> pm_steps(double a0, int steps, double a_lin, const std::vector<double>& out_a) {
@@ -141,10 +173,67 @@ PmRestart read_pm_restart(const fs::path& file) {
     return r;
 }
 
+void compact_ics(const fs::path& ics, const std::function<void(const std::string&)>& say) {
+    Clock clock;
+    const fs::path tmp = ics.string() + ".part";
+    std::error_code ec;
+    const double before = double(fs::file_size(ics, ec));
+    try {
+        h5::Id in = h5::open_file(ics.string());
+        // (float64 positions hold more than a compact file keeps: left as they are)
+        if (!h5::exists(in, "PartType1/Coordinates") || h5::type_size(h5::type_of(h5::open_dataset(in, "PartType1/Coordinates"))) > 4) return;
+        h5::Id of = h5::create_file(tmp.string());
+        for (const std::string& name : h5::members(in))
+            if (name != "PartType1") h5::copy_object(in, name, of, name);
+        h5::copy_attrs(in, of);
+        h5::Id g = h5::open_group(in, "PartType1"), grp = h5::create_group(of, "PartType1");
+        h5::copy_attrs(g, grp);
+        h5::Id hdr = h5::open_group(in, "Header");
+        const double box = h5::attr_doubles(hdr, "BoxSize").at(0);
+        for (const std::string& name : h5::members(g)) {
+            h5::Id d = h5::open_dataset(g, name);
+            const h5::Shape sh = h5::shape_of(d);
+            h5::Id type = h5::type_of(d);
+            if (sh.dims.empty() || sh.dims.size() > 2) {
+                h5::copy_object(g, name, grp, name);
+                continue;
+            }
+            const hsize_t np = sh.rows(), cols = sh.dims.size() == 2 ? sh.dims[1] : 0, nc = std::max<hsize_t>(1, cols);
+            const bool real = h5::is_float(type), wide = !real && h5::type_size(type) > 4;
+            const double step = !real ? 0. : name == "Coordinates" ? std::exp2(std::ceil(std::log2(box)) - 24.) : name == "Velocities" ? 1. / 64. : 0.;
+            const hid_t mem = real ? H5T_NATIVE_FLOAT : wide ? H5T_NATIVE_UINT64 : H5T_NATIVE_UINT32;
+            h5::Id o = create_compact(grp, name.c_str(), mem, np, cols, step);
+            const hsize_t chunk = 1 << 22;
+            std::vector<uint64_t> buf(size_t((std::min(chunk, np) * nc * (wide ? 8 : 4) + 7) / 8));
+            for (hsize_t lo = 0; lo < np; lo += chunk) {
+                const hsize_t m = std::min(chunk, np - lo);
+                h5::read_rows(d, lo, m, mem, buf.data());
+                if (step > 0.) {
+                    float* x = reinterpret_cast<float*>(buf.data());
+                    const float top = name == "Coordinates" ? float(box) : INFINITY;   // (rounded up to it: the box's other side)
+#pragma omp parallel for schedule(static)
+                    for (int64_t i = 0; i < int64_t(m * nc); ++i) {
+                        x[i] = rounded(x[i], step);
+                        if (x[i] >= top) x[i] = 0.f;
+                    }
+                }
+                write_compact(o, lo, m, buf.data());
+            }
+        }
+        on_disk(of, tmp);
+    } catch (...) {   // (monofonIC's own file stays)
+        fs::remove(tmp, ec);
+        throw;
+    }
+    sync_file(tmp);
+    fs::rename(tmp, ics);
+    say("  initial conditions compressed: " + fmt("%.3g", before / 1e9) + " to " + fmt("%.3g", double(fs::file_size(ics, ec)) / 1e9) +
+        " GB (" + fmt("%.0f", clock.lap()) + " s)");
+}
+
 bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) {
     const int threads = r.threads > 0 ? r.threads : usable_threads();   // (a batch job's CPUs, not the node's)
     omp_set_num_threads(threads);
-    fftw_threads(threads);
     const double om = r.omega_m, ol = r.omega_l;
     Clock total;
     const auto began = total.t0;
@@ -173,7 +262,7 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
         h5::read_rows(did, lo, m, H5T_NATIVE_UINT64, ids.data());
         for (hsize_t i = 0; i < m; ++i) idmin = std::min(idmin, ids[i]);
     }
-    std::vector<float> s(3 * np), p(3 * np), f(3 * np, 0.f);   // displacement from the lattice site, momentum, force
+    std::vector<float> s(3 * np), p(3 * np);   // displacement from the lattice site, momentum
     std::vector<char> seen(r.resume ? 0 : np, 0);
     const double cell = box / n, pfac = std::pow(a0, 1.5) / 100.;
     if (!r.resume) {
@@ -253,129 +342,34 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
         " threads; " + (r.resume ? "restart file" : from_snapshot ? r.start.filename().string() : "ICs") + " read in " +
         fmt("%.1f", total.lap()) + " s");
 
-    // ---- the mesh: in-place real-to-complex transforms
-    const int nm = r.mesh, nz = nm / 2 + 1;
-    const size_t cells = size_t(nm) * nm * 2 * nz;
-    const bool two = r.meshes >= 2;   // two meshes: one density transform a step; one mesh: one for each component
-    float* g0 = fftwf_alloc_real(cells);              // the density, then its transform
-    float* g1 = two ? fftwf_alloc_real(cells) : g0;   // one force component
-    if (!g0 || !g1) throw std::runtime_error("not enough memory for the " + std::to_string(nm) + "^3 mesh");
-    fftwf_plan fwd = fftwf_plan_dft_r2c_3d(nm, nm, nm, g0, reinterpret_cast<fftwf_complex*>(g0), FFTW_ESTIMATE);
-    fftwf_plan inv = fftwf_plan_dft_c2r_3d(nm, nm, nm, reinterpret_cast<fftwf_complex*>(g1), g1, FFTW_ESTIMATE);
-    const double inv_h = nm / box;
-    const float wmass = float(double(nm) * nm * nm / double(np));   // a particle's mass in mean cell densities
+    // ---- the mesh and the force on it
+    PmForce mesh(n, r.mesh, box);
     const int64_t n2 = int64_t(n) * n;
-    const double kf = 2. * M_PI / box, norm = 1. / (double(nm) * nm * nm);
-    std::vector<double> kv(nm);
-    for (int i = 0; i < nm; ++i) kv[i] = kf * (i <= nm / 2 ? i : i - nm);
-
-    // the mesh's offset from the lattice in cells; r.offset < 0: a new one each force (R3 quasi-random sequence)
-    double off[3] = {r.offset, r.offset, r.offset};
-    // the 8 cloud-in-cell cells and weights of particle q
-    // the lower cloud-in-cell node and the fractions of particle q
-    auto node = [&](int64_t q, int* i0, float* fr) {
-        const int64_t qi[3] = {q / n2, (q / n) % n, q % n};
-        for (int d = 0; d < 3; ++d) {
-            double u = (qi[d] * cell + s[3 * q + d]) * inv_h + off[d];
-            u -= nm * std::floor(u / nm);
-            const double fl = std::floor(u);
-            i0[d] = int(fl) % nm;
-            fr[d] = float(u - fl);
-        }
-    };
-    auto cic = [&](int64_t q, int64_t* idx, float* wt) {
-        int i0[3];
-        float fr[3];
-        node(q, i0, fr);
-        int ip[2][3];
-        for (int d = 0; d < 3; ++d) {
-            ip[0][d] = i0[d];
-            ip[1][d] = i0[d] + 1 == nm ? 0 : i0[d] + 1;
-        }
-        for (int c = 0; c < 8; ++c) {
-            const int bx = c & 1, by = (c >> 1) & 1, bz = (c >> 2) & 1;
-            idx[c] = (int64_t(ip[bx][0]) * nm + ip[by][1]) * (2 * nz) + ip[bz][2];
-            wt[c] = (bx ? fr[0] : 1.f - fr[0]) * (by ? fr[1] : 1.f - fr[1]) * (bz ? fr[2] : 1.f - fr[2]);
-        }
-    };
-
+    // The force at a_now, put on the momenta as it is interpolated: the kick to the end of the step (ka), then the one that
+    // opens the next step (kb), so no force is kept (12 bytes a particle). 'again': the last force once more, on the
+    // same mesh offset: after an output or a restart file, whose momenta are those at its own time (kb = 0 before it).
     double a_now = 0.;
-    double t_dep = 0., t_fft = 0., t_int = 0.;
-    auto deposit = [&](Clock& c) {
-        std::fill(g0, g0 + cells, 0.f);
-#pragma omp parallel for schedule(static)
-        for (int64_t q = 0; q < int64_t(np); ++q) {
-            int64_t idx[8];
-            float wt[8];
-            cic(q, idx, wt);
-            for (int k = 0; k < 8; ++k) {
-#pragma omp atomic
-                g0[idx[k]] += wt[k] * wmass;
-            }
-        }
-        t_dep += c.lap();
-        fftwf_execute(fwd);
-        t_fft += c.lap();
-    };
-    auto force = [&]() {
-        Clock c;
-        // Before r.a_filter only the modes inside the particle lattice's Nyquist cube: on a finer mesh the nearly
-        // regular lattice itself aliases into spurious forces there (the force on a 64^3 lattice with 1e-3 of the
-        // real displacements correlated 0.78 with the true one on a 2x mesh, 0.998 with the cut); later the
-        // small-scale force of the collapsed regions counts more.
-        const double kny = M_PI * n / box * 1.0000001;
-        const bool use_filter = a_now < r.a_filter;
-        auto* d0 = reinterpret_cast<fftwf_complex*>(g0);
-        auto* d1 = reinterpret_cast<fftwf_complex*>(g1);
+    auto kick = [&](float ka, float kb, bool again = false) {
+        // the mesh's offset from the lattice in cells; r.offset < 0: a new one each force (R3 quasi-random sequence)
+        double off[3] = {r.offset, r.offset, r.offset};
+        if (again) --n_force;
         if (r.offset < 0.) {
             static const double alpha[3] = {0.8191725133961645, 0.6710436067037893, 0.5497004779019703};
             for (int d = 0; d < 3; ++d) off[d] = std::fmod(0.5 + n_force * alpha[d], 1.);
         }
         ++n_force;
-        if (two) deposit(c);
-        for (int dim = 0; dim < 3; ++dim) {
-            if (!two) deposit(c);
-            // F_d(k) = i k_d delta(k) / k^2 (in place when d0 and d1 are the same mesh)
-#pragma omp parallel for schedule(static)
-            for (int i = 0; i < nm; ++i)
-                for (int j = 0; j < nm; ++j)
-                    for (int k = 0; k < nz; ++k) {
-                        const size_t id = (size_t(i) * nm + j) * nz + k;
-                        const int kk[3] = {i, j, k};
-                        const double k2 = kv[i] * kv[i] + kv[j] * kv[j] + kv[k] * kv[k];
-                        // no gradient along an axis at its Nyquist plane (the sine there is not a real field's)
-                        if (k2 == 0. || kk[dim] == nm / 2 ||
-                            (use_filter && (std::abs(kv[i]) > kny || std::abs(kv[j]) > kny || std::abs(kv[k]) > kny))) {
-                            d1[id][0] = d1[id][1] = 0.f;
-                            continue;
-                        }
-                        // no window deconvolution: dividing by the cloud-in-cell windows amplified the lattice's
-                        // aliased modes (a 64^3 twin's power came out 4x too high)
-                        const double fac = kv[kk[dim]] / k2 * norm;
-                        // i * fac * (re + i im) = (-fac im, fac re)
-                        const float re = d0[id][0], im = d0[id][1];
-                        d1[id][0] = float(-fac * im);
-                        d1[id][1] = float(fac * re);
-                    }
-            t_dep += c.lap();
-            fftwf_execute(inv);
-            t_fft += c.lap();
-#pragma omp parallel for schedule(static)
-            for (int64_t q = 0; q < int64_t(np); ++q) {
-                int64_t idx[8];
-                float wt[8];
-                cic(q, idx, wt);
-                float v = 0.f;
-                for (int k = 0; k < 8; ++k) v += wt[k] * g1[idx[k]];
-                f[3 * q + dim] = v;
-            }
-            t_int += c.lap();
-        }
+        // Before r.a_filter only the modes inside the particle lattice's Nyquist cube: on a finer mesh the nearly
+        // regular lattice itself aliases into spurious forces there (the force on a 64^3 lattice with 1e-3 of the
+        // real displacements correlated 0.78 with the true one on a 2x mesh, 0.998 with the cut); later the
+        // small-scale force of the collapsed regions counts more.
+        mesh.kick(s.data(), p.data(), off, ka, kb, a_now < r.a_filter);
     };
 
     // ---- outputs
     fs::create_directories(r.outdir);
+    double snapshot_s = pm_snapshot_bytes(r.compact) * double(np) / 1e8;   // the seconds one takes, once one is timed
     auto write_snapshot = [&](double a) {
+        Clock clock;
         char name[64];
         std::snprintf(name, sizeof name, "snapshot_%03d.hdf5", out_no++);
         const fs::path file = r.outdir / name, tmp = r.outdir / (std::string(name) + ".part");
@@ -395,15 +389,22 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
             if (ol == 0.) h5::set_attr_f64(hdr, "OmegaCurvature", 0.);   // E^2 = Omega0 / a^3 alone
             if (h5::has_attr(hdr, "Flag_DoublePrecision")) h5::set_attr_i64(hdr, "Flag_DoublePrecision", 0);   // float32 below
             h5::Id grp = h5::create_group(of, "PartType1");
-            h5::Id cx = h5::create_dataset(grp, "Coordinates", H5T_NATIVE_FLOAT, {np, 3});
-            h5::Id cv = h5::create_dataset(grp, "Velocities", H5T_NATIVE_FLOAT, {np, 3});
-            h5::Id ci = h5::create_dataset(grp, "ParticleIDs", long_ids ? H5T_NATIVE_UINT64 : H5T_NATIVE_UINT32, {np});
+            const hid_t id_type = long_ids ? H5T_NATIVE_UINT64 : H5T_NATIVE_UINT32;
+            const double qx = step_below(cell / 1000.), qv = 1. / 16.;
+            h5::Id cx = r.compact ? create_compact(grp, "Coordinates", H5T_NATIVE_FLOAT, np, 3, qx)
+                                  : h5::create_dataset(grp, "Coordinates", H5T_NATIVE_FLOAT, {np, 3});
+            h5::Id cv = r.compact ? create_compact(grp, "Velocities", H5T_NATIVE_FLOAT, np, 3, qv)
+                                  : h5::create_dataset(grp, "Velocities", H5T_NATIVE_FLOAT, {np, 3});
+            h5::Id ci = r.compact ? create_compact(grp, "ParticleIDs", id_type, np, 0, 0.)
+                                  : h5::create_dataset(grp, "ParticleIDs", id_type, {np});
             const double vfac = 100. / std::pow(a, 1.5);
             const float fbox = float(box);
-            std::vector<float> xb(3 * std::min<hsize_t>(chunk, np)), vb(xb.size());
-            std::vector<uint64_t> ib(std::min<hsize_t>(chunk, np));
-            for (hsize_t lo = 0; lo < np; lo += chunk) {
-                const hsize_t m = std::min(chunk, np - lo);
+            const hsize_t rows = std::max<hsize_t>(1 << 20, 2 * threads * kCompactRows);   // written at a time, beside the mesh
+            std::vector<float> xb(3 * std::min<hsize_t>(rows, np)), vb(xb.size());
+            std::vector<uint64_t> ib(std::min<hsize_t>(rows, np));
+            std::vector<uint32_t> i32(long_ids ? 0 : ib.size());
+            for (hsize_t lo = 0; lo < np; lo += rows) {
+                const hsize_t m = std::min(rows, np - lo);
 #pragma omp parallel for schedule(static)
                 for (int64_t i = 0; i < int64_t(m); ++i) {
                     const int64_t q = int64_t(lo) + i;
@@ -411,19 +412,28 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
                     for (int d = 0; d < 3; ++d) {
                         double x = qi[d] * cell + s[3 * q + d];
                         x -= box * std::floor(x / box);
-                        float xf = float(x);
+                        float xf = r.compact ? rounded(x, qx) : float(x);
                         if (xf >= fbox) xf = 0.f;   // just below the box in double can round up to it in float
                         xb[3 * i + d] = xf;
-                        vb[3 * i + d] = float(p[3 * q + d] * vfac);
+                        vb[3 * i + d] = r.compact ? rounded(p[3 * q + d] * vfac, qv) : float(p[3 * q + d] * vfac);
                     }
                     ib[i] = uint64_t(q) + idmin;
+                    if (!long_ids) i32[i] = uint32_t(ib[i]);
+                }
+                if (r.compact) {
+                    write_compact(cx, lo, m, xb.data());
+                    write_compact(cv, lo, m, vb.data());
+                    write_compact(ci, lo, m, long_ids ? static_cast<const void*>(ib.data()) : i32.data());
+                    continue;
                 }
                 h5::write_rows(cx, lo, m, H5T_NATIVE_FLOAT, xb.data());
                 h5::write_rows(cv, lo, m, H5T_NATIVE_FLOAT, vb.data());
                 h5::write_rows(ci, lo, m, H5T_NATIVE_UINT64, ib.data());
             }
+            on_disk(of, tmp);
         }
         fs::rename(tmp, file);
+        snapshot_s = clock.lap();
         say("  pm: wrote " + file.string() + " (z = " + fmt("%.4g", 1. / a - 1.) + ")");
     };
     auto is_output = [&](double a) {
@@ -432,18 +442,29 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
 
     // ---- the restart file: written beside the old one, then put in its place
     double write_s = kRestartBytes * double(np) / 1e8;   // the seconds one takes (100 MB/s until one has been timed)
-    auto write_restart = [&](int done) {
+    auto write_restart = [&](int done, bool stop) {
         Clock c;
         fs::create_directories(r.restart_file.parent_path());
         const fs::path tmp = r.restart_file.string() + ".part";
         const double need = kRestartBytes * double(np) * 1.01 + 1e6;
         std::error_code ec;
         fs::remove(tmp, ec);
-        const auto room = fs::space(r.restart_file.parent_path(), ec);
-        if (!ec && double(room.available) < need)
-            throw std::runtime_error("no room for the restart file (" + fmt("%.3g", need / 1e9) + " GB, " +
-                                     fmt("%.3g", double(room.available) / 1e9) + " GB free)");
-        {
+        auto room = fs::space(r.restart_file.parent_path(), ec);
+        // no room for two: when the run stops here the old one goes first (nothing else would be left of the steps since
+        // it); on the way the old one stays and this one is left out
+        bool gone = false;
+        if (stop && !ec && double(room.available) < need) {
+            std::error_code e2;
+            const auto old = fs::file_size(r.restart_file, e2);
+            if (!e2 && double(room.available) + double(old) >= need) {
+                gone = fs::remove(r.restart_file, e2);
+                room = fs::space(r.restart_file.parent_path(), ec);
+            }
+        }
+        try {
+            if (!ec && double(room.available) < need)
+                throw std::runtime_error("no room for the restart file (" + fmt("%.3g", need / 1e9) + " GB, " +
+                                         fmt("%.3g", double(room.available) / 1e9) + " GB free)");
             h5::Id of = h5::create_file(tmp.string());
             h5::Id g = h5::create_group(of, "Run");
             const std::pair<const char*, int64_t> ints[] = {{"Version", kRestartVersion}, {"ParticlesPerAxis", n},
@@ -463,6 +484,13 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
                 h5::write_rows(ds, lo, m, H5T_NATIVE_FLOAT, s.data() + 3 * lo);
                 h5::write_rows(dp, lo, m, H5T_NATIVE_FLOAT, p.data() + 3 * lo);
             }
+            on_disk(of, tmp);
+        } catch (const std::exception& e) {
+            fs::remove(tmp, ec);
+            if (gone) throw std::runtime_error(std::string(e.what()) + "; the restart file before it had to make room and is gone, so "
+                                               "the run " + (out_no > 0 ? "can only go on from its last snapshot"
+                                                                        : "starts again from its initial conditions"));
+            throw;
         }
         sync_file(tmp);
         fs::rename(tmp, r.restart_file);
@@ -472,60 +500,78 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
     };
 
     if (!r.resume && !from_snapshot && is_output(a0)) write_snapshot(a0);
+    // step i's factors: the kicks over its first and second half and the drift between them
+    auto open_kick = [&](int i) {
+        return float((growth_gp(0.5 * (b[i] + b[i + 1]), om, ol, r.de) - growth_gp(b[i], om, ol, r.de)) / growth_d(b[i], om, ol, r.de));
+    };
+    auto close_kick = [&](int i) {
+        return float((growth_gp(b[i + 1], om, ol, r.de) - growth_gp(0.5 * (b[i] + b[i + 1]), om, ol, r.de)) /
+                     growth_d(b[i + 1], om, ol, r.de));
+    };
+    // steps [from, to) in later steps, for the time left: before a_filter a force transforms fewer modes and the particles
+    // are not clustered yet (half as long at 910^3 on a 1820^3 mesh)
+    const double early = r.mesh >= 2 * n ? 0.5 : 1.;
+    auto work = [&](int from, int to) {
+        double w = 0.;
+        for (int i = from; i < to; ++i) w += b[i + 1] < r.a_filter ? early : 1.;
+        return w;
+    };
     a_now = b[first];
-    force();
+    Clock opening;
+    kick(open_kick(first), 0.f);
+    double longest = opening.lap(), saved_at = since_start();   // (a step is one force and little else)
     Clock wall;
     bool finished = true;
-    double longest = 0., saved_at = since_start();
     for (int st = first; st < nsteps; ++st) {
         const double t_step = since_start();
-        const double ai = b[st], an = b[st + 1], ah = 0.5 * (ai + an);
-        const double di = growth_d(ai, om, ol, r.de), dn = growth_d(an, om, ol, r.de);
-        const double gi = growth_gp(ai, om, ol, r.de), gh = growth_gp(ah, om, ol, r.de), gn = growth_gp(an, om, ol, r.de);
-        const float k1 = float((gh - gi) / di), dr = float((dn - di) / gh), k2 = float((gn - gh) / dn);
+        const double an = b[st + 1];
+        const float dr = float((growth_d(an, om, ol, r.de) - growth_d(b[st], om, ol, r.de)) /
+                               growth_gp(0.5 * (b[st] + an), om, ol, r.de));
 #pragma omp parallel for schedule(static)
-        for (int64_t i = 0; i < int64_t(3 * np); ++i) {
-            p[i] += f[i] * k1;
-            s[i] += p[i] * dr;
-        }
+        for (int64_t i = 0; i < int64_t(3 * np); ++i) s[i] += p[i] * dr;
         a_now = an;
-        force();
-#pragma omp parallel for schedule(static)
-        for (int64_t i = 0; i < int64_t(3 * np); ++i) p[i] += f[i] * k2;
-        const int done = st + 1, here = done - first;
+        const int done = st + 1;
+        const bool last = done == nsteps, output = is_output(an);
+        // a restart file after this step: when one is due, or the time left holds no other step (this one's own rest
+        // included, with the snapshot or the file due now and the kick made again after them). Decided before the kick,
+        // which stops at this step's end then, as it does at an output.
+        const double now = since_start();
+        const bool due = !last && !r.restart_file.empty() && r.restart_every > 0. && now - saved_at >= r.restart_every;
+        const double rest_s = 2.3 * longest + (output || due ? longest : 0.) + 1.5 * ((output ? snapshot_s : 0.) + (due ? write_s : 0.));
+        const bool stop = !last && !r.restart_file.empty() && r.stop_after > 0. && now + rest_s + 1.5 * write_s > r.stop_after;
+        const bool save = stop || due;
+        const bool halt = last || output || save;
+        kick(close_kick(st), halt ? 0.f : open_kick(done));
         const double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - wall.t0).count();
         say("  pm: step " + std::to_string(done) + " of " + std::to_string(nsteps) + ", a = " + fmt("%.4f", an) + " (z = " +
             fmt("%.3g", 1. / an - 1.) + "), " + fmt("%.0f", el) + " s so far, about " +
-            fmt("%.0f", el / here * (nsteps - done)) + " s left");
-        if (is_output(an)) write_snapshot(an);
-        if (r.restart_file.empty() || done == nsteps) continue;
-        const double now = since_start();
-        longest = std::max(longest, now - t_step);
-        if (r.stop_after > 0. && now + 1.3 * longest + 1.5 * write_s > r.stop_after) {   // no time for another step
-            write_restart(done);
+            fmt("%.0f", el / work(first, done) * work(done, nsteps)) + " s left");
+        if (output) write_snapshot(an);
+        longest = std::max(longest, since_start() - t_step);
+        if (stop) {
+            write_restart(done, true);
             finished = false;
             break;
         }
-        if (r.restart_every > 0. && now - saved_at >= r.restart_every) {
+        if (save) {
             try {
-                write_restart(done);
+                write_restart(done, false);
             } catch (const std::exception& e) {   // (the run itself goes on)
                 say(std::string("  pm: WARNING: ") + e.what() + ": a stop now would lose the steps since the last one");
             }
             saved_at = since_start();
         }
+        if (halt && !last) kick(open_kick(done), 0.f, true);
     }
-    fftwf_destroy_plan(fwd);
-    fftwf_destroy_plan(inv);
-    fftwf_free(g0);
-    if (two) fftwf_free(g1);
     if (finished && !r.restart_file.empty()) {
         std::error_code ec;
         fs::remove(r.restart_file, ec);
+        fs::remove(r.restart_file.string() + ".part", ec);   // (of a write that a crash cut off)
     }
     if (finished)
-        say("  pm: " + std::to_string(nsteps - first) + " steps in " + fmt("%.0f", total.lap()) + " s (deposit and k-space " +
-            fmt("%.0f", t_dep) + " s, FFTs " + fmt("%.0f", t_fft) + " s, interpolation " + fmt("%.0f", t_int) + " s)");
+        say("  pm: " + std::to_string(nsteps - first) + " steps in " + fmt("%.0f", total.lap()) + " s (deposit " +
+            fmt("%.0f", mesh.t_deposit) + " s, transforms " + fmt("%.0f", mesh.t_fft) + " s, interpolation " +
+            fmt("%.0f", mesh.t_interpolate) + " s)");
     return finished;
 }
 

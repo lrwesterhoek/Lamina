@@ -426,6 +426,7 @@ public:
     int64_t demo_n = 0;
     std::string demo_file;
 };
+double window_share(const CustomSpec& s);              // the part of the box a PS-DTFE grid window covers (1: no window)
 inline constexpr const char* kElements[] = {"delaunay", "quadratic", "lattice-linear"};
 inline constexpr const char* kLatticeSites[] = {"positions", "ids", "ids_auto"};
 inline constexpr int64_t kCellStreamsDefault = 16;      // the run panel's cap when per-stream values are ticked

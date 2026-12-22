@@ -36,6 +36,9 @@
 #include "user_options.h"
 #include "env_knobs.h"
 #include "run_mode.h"
+#ifdef HDF5
+#include <hdf5.h>
+#endif
 
 using namespace std;
 
@@ -272,11 +275,11 @@ void User_options::addOptions(po::options_description &allOptions,
             ("periodic,p", "particle data is in a periodic box with box coordinates given by option '--box' or read from input file.")
             ("box", po::value< std::vector<Real> >()->multitoken(), "the coordinates of the box encompassing all the particles. It needs 6 arguments for 3D (4 for 2D) which give 'x_left', 'x_right', 'y_left', 'y_right', etc... (where 'x_left' is the left box coordinates along x-direction). For example '--box 0 1 0.5 1.5 0 10'.")
 #ifdef PHASE_SPACE
-            ("ps-lagrangian-input", po::value<std::string>(&(this->lagrangianInputFilename)), "the HDF5 snapshot that holds the Lagrangian (initial) positions, for a main input without an "
+            ("ps-lagrangian-input", po::value<std::string>(&(this->lagrangianInputFilename)), "the Gadget snapshot (HDF5 or binary) that holds the Lagrangian (initial) positions, for a main input without an "
                     "'InitialCoordinates' dataset (a main input that has one uses its own). Name a snapshot split over "
                     "several files with '%i' for the file number. Particles are matched by 'ParticleIDs', so their order "
-                    "does not matter; both files must hold the same particles, and the main input must be Gadget HDF5 (type "
-                    "105). Without either source the run stops with an error.")
+                    "does not matter; both files must hold the same particles, and the main input must be Gadget HDF5 or "
+                    "binary (type 105 or 101). Without either source the run stops with an error.")
             ("ps-flat-tets", po::bool_switch(&(this->psFlatTets)), "PS-DTFE only: keep the tetrahedra flatter than the degeneracy "
                     "tolerance (|det| < 1e-6 edge^3: pieces of the sheet squashed flat at a fold) instead of dropping them. "
                     "Each is thickened along its own normal to twice the tolerance, so it keeps its whole mass where it lies; "
@@ -836,11 +839,11 @@ void User_options::shortHelp( char *progName )
     po::options_description inputOptions("Input");
     inputOptions.add_options()
 #ifdef PHASE_SPACE
-            ("input-format,i", po::value<std::string>(), "the input's file type: 105 Gadget HDF5 (the default), 101 binary Gadget (one file or several); PS-DTFE needs 105 for the initial positions.")
+            ("input-format,i", po::value<std::string>(), "the input's file type: 105 Gadget HDF5 (the default), 101 binary Gadget (one file or several; the initial positions then come from --ps-lagrangian-input).")
             ("mpc-unit", po::value<std::string>(), "1 Mpc in the input's length unit (the build's default: 1000, kpc).")
             ("periodic,p", "the particles fill a periodic box (from --box or the file's header).")
             ("box", po::value<std::string>(), "the box that holds every particle: x_min x_max y_min y_max, and z_min z_max in 3D (else from the file).")
-            ("ps-lagrangian-input", po::value<std::string>(), "an HDF5 snapshot of the initial positions, matched by 'ParticleIDs'; read only when the snapshot has no 'InitialCoordinates'.")
+            ("ps-lagrangian-input", po::value<std::string>(), "a snapshot (Gadget HDF5 or binary) of the initial positions, matched by particle ID; read only when the snapshot has no 'InitialCoordinates'.")
             ("ps-vertex-mass", "tetrahedron masses from the particles' masses, for perturbed initial positions such as TNG's (off here; the drivers and the launcher's TNG jobs pass it).")
 #else
             ("input-format,i", po::value<std::string>(), "the input's file type: 105 Gadget HDF5 (the default) or 101 binary Gadget, one file or several.")
@@ -2713,6 +2716,91 @@ void User_options::applyRunMode()
 }
 
 
+#ifdef HDF5
+// The particle types a zoom file of 'lamina zoom' holds (bit t: PartTypeT), 0 when the file is no such file, and the
+// spacing of its largest particles in mean spacings. The group 'Zoom' marks both the initial conditions and the tree
+// solver's snapshots.
+static int zoomFileTypes(std::string const &name, double &coarsest)
+{
+    if ( name.empty() ) return 0;
+    int types = 0;
+    H5E_auto2_t report;
+    void *reportData;
+    H5Eget_auto2( H5E_DEFAULT, &report, &reportData );
+    H5Eset_auto2( H5E_DEFAULT, NULL, NULL );    // no HDF5 file (a text or binary input): silence is the answer
+    hid_t const file = H5Fopen( name.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT );
+    if ( file>=0 )
+    {
+        if ( H5Lexists( file, "Zoom", H5P_DEFAULT )>0 )
+            for (int t=0; t<6; ++t)
+                if ( H5Lexists( file, ("PartType"+std::to_string(t)).c_str(), H5P_DEFAULT )>0 )
+                    types |= 1<<t;
+        if ( types!=0 and H5Aexists_by_name( file, "Zoom", "CoarsestSpacing", H5P_DEFAULT )>0 )
+        {
+            hid_t const value = H5Aopen_by_name( file, "Zoom", "CoarsestSpacing", H5P_DEFAULT, H5P_DEFAULT );
+            hid_t const space = H5Aget_space( value );
+            if ( H5Sget_simple_extent_npoints( space )==1 ) H5Aread( value, H5T_NATIVE_DOUBLE, &coarsest );
+            H5Sclose( space );
+            H5Aclose( value );
+        }
+        H5Fclose( file );
+    }
+    H5Eset_auto2( H5E_DEFAULT, report, reportData );
+    return types;
+}
+#endif
+
+
+/* A zoom simulation fills its box with particles of several masses, one type per size. Each type alone leaves holes, so
+unless '--input-format' names the types the run reads all that the file holds. PS-DTFE keeps its volume masses: sharing a
+particle's mass over the tetrahedra around it ('--ps-vertex-mass') spreads the large masses into the small cells. */
+void User_options::applyZoomInput(po::variables_map &vm)
+{
+#ifdef HDF5
+    double coarsest = 0.;
+    int types = zoomFileTypes( this->inputFilename, coarsest );
+#ifdef PHASE_SPACE
+    if ( types==0 ) types = zoomFileTypes( this->lagrangianInputFilename, coarsest );
+#endif
+    if ( types==0 ) return;
+    MESSAGE::Message message( this->verboseLevel );
+    bool const named = vm.count("input-format") and vm["input-format"].as< std::vector<int> >().size()>=3;
+    int left = 0;
+    for (int t=0; t<6; ++t)
+        if ( types>>t & 1 )
+        {
+            if ( not named ) this->readParticleSpecies[t] = 1;
+            else if ( not this->readParticleSpecies[t] ) left |= 1<<t;
+        }
+    if ( not named )
+        message << "\nThe input is a zoom simulation: reading all its particle types (choose with the third value of '--input-format').\n" << MESSAGE::Flush;
+    else if ( left )
+    {
+        MESSAGE::Warning warning( this->verboseLevel );
+        warning << "the input is a zoom simulation and '--input-format' leaves some of its particle types out: the volume they fill comes out empty or wrong. '"
+                << "105 7 " << types << "' reads them all." << MESSAGE::EndWarning;
+    }
+#ifdef PHASE_SPACE
+    if ( this->psVertexMass )
+    {
+        this->psVertexMass = false;
+        message << "'--ps-vertex-mass' is left out: in a zoom simulation the particles' masses differ, and the lattice volumes give each cell's mass.\n" << MESSAGE::Flush;
+    }
+    // a partition padded by less than two of the largest spacings misses tetrahedra, and their mass
+    if ( not vm.count("ps-lagrangian-padding") and this->psLagPadding<Real(2.5*coarsest) )
+        this->psLagPadding = Real( 2.5*coarsest );
+#else
+    // the default padding (15 mean spacings, which the app and the query client pass by name) is a few of the largest ones
+    // when most particles are small: at least 5 of those, or cells at the box's faces come out incomplete
+    if ( not vm.count("padding-mpc") and this->paddingLength.isNullBox() and this->paddingParticles>=Real(15.) )
+        this->paddingParticles = std::max( this->paddingParticles, Real(5.*coarsest) );
+#endif
+#else
+    (void)vm;
+#endif
+}
+
+
 // Read the user-supplied options and check they satisfy the restrictions.
 void User_options::readOptions(int argc, char *argv[], bool getFileNames, bool showOptions)
 {
@@ -2750,6 +2838,7 @@ void User_options::readOptions(int argc, char *argv[], bool getFileNames, bool s
     // the checkpoint's settings key, short letters in their long names: a run with '-g 64' resumes under '--grid 64'
     this->commandTokens = canonicalCommandTokens( argc, argv );
     
+    this->applyZoomInput( vm );
     this->applyMethodFieldRules();
     
     // check to see that there is at least one task selected

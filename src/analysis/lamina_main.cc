@@ -284,6 +284,9 @@ int main(int argc, char** argv) {
         "  explore    the Explore tab's data side: the runs with grids and what their grids are\n"
         "  streams    the per-stream maps of a --ps-cell-streams output (stream counts, the heaviest streams' densities)\n"
         "  twin       a lattice-start twin of a TNG box (monofonIC + Gadget-4), for PS-DTFE's curved cells\n"
+        "  box-set    many boxes with different seeds, made and searched for voids one by one, and their voids combined\n"
+        "  quijote    Quijote's 1 Gpc/h boxes: what to download, and a downloaded box in Lamina's layout\n"
+        "  zoom       a cluster of a twin simulated again with 2, 4 or 8 times its particles per axis, the rest of the box coarser\n"
         "  anti-halos a twin against its mirror universe (twin --invert): the mirror's halos and the voids of the same particles\n"
         "  resources  the CPUs, memory, MPI tasks and time this machine or batch job gives (for job logs)\n\n"
         "'lamina <command> --help' describes one.";
@@ -339,6 +342,9 @@ int main(int argc, char** argv) {
     if (cmd == "explore") return run_explore(argc - 1, argv + 1);
     if (cmd == "streams") return run_streams(argc - 1, argv + 1);
     if (cmd == "twin") return run_twin(argc - 1, argv + 1);
+    if (cmd == "box-set") return run_box_set(argc - 1, argv + 1);
+    if (cmd == "quijote") return run_quijote(argc - 1, argv + 1);
+    if (cmd == "zoom") return run_zoom(argc - 1, argv + 1);
     if (cmd == "anti-halos") return run_anti_halos(argc - 1, argv + 1);
     if (cmd == "resources") return run_resources(argc - 1, argv + 1);
     if (cmd == "-h" || cmd == "--help" || cmd == "help") {

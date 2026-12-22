@@ -39,13 +39,24 @@ caustics, in a window too, but no sample points; per-stream values need Exact, t
 and a window on a large grid), and these runs stay on the CPU. Explore then lists the per-stream maps as fields
 (streams in the cell, those covering ≥5% of it, the two heaviest streams' densities, the heaviest one's share).
 *Lattice twin of a TNG box...* beside the Cells row opens `./lamina twin` as a form
-([tng.md](tng.md#a-lattice-twin-for-curved-cells)): the simulation (its seed and even particle count), the N-body
-code (lamina's particle-mesh code by default, hours; or Gadget-4, days), the output redshifts, the folder, TNG's own
+([tng.md](tng.md#a-lattice-twin-for-curved-cells)): the simulation (a TNG box, or a 1 Gpc box of 624^3 or 910^3
+particles, with its seed and even particle count), how many boxes (more than one makes a set with different seeds,
+[tng.md](tng.md#many-boxes-lamina-box-set), and the row says what stays on the disk of each), the N-body
+code (lamina's particle-mesh code by default, hours; its tree code, slower; or Gadget-4, days), the output redshifts, the folder, TNG's own
 initial conditions to check against (found under the data folder when there), the monofonIC and Gadget-4 programs
 (it says whether it finds them). *Write the settings* writes the files only,
 *Run in the run panel* runs it there (its log, Stop and the queue), and *Use its last snapshot on the Grids tab* sets
 the tab for curved cells on the twin's newest snapshot, with the lattice sites from the IDs and its initial
-conditions beside it.
+conditions beside it. *Zoom in on a cluster...* there opens `./lamina zoom`
+([tng.md](tng.md#zoom-simulations-lamina-zoom)) on a finished twin: *Find clusters* lists its most massive ones, *What it
+takes* says the particles and the memory for the chosen one at 2, 4 or 8 times the particles per axis, *Run in the run
+panel* runs it (and goes on with one that stopped), and *Use its last snapshot on the Grids tab* sets the tab for
+PS-DTFE in a window around the cluster.
+
+*Quijote box...* on the Data tab is `./lamina quijote` as a form ([quijote.md](quijote.md)): the set, the box and the
+snapshots; the folders to transfer, about how large they are and where they go; *Open on Globus*, where you sign in and
+start the transfer (or *Copy as commands* for Globus' own program). It shows what has arrived in the download folder,
+*Set it up in the run panel* turns that into a simulation in the data root, and *Use it on the Grids tab* picks it there.
 
 The *Figures* tab beside the run panel lists what the last run drew, or every figure (`LAMINA_FIGURES_ROOT`), with a
 preview; a figure saved as a PNG and a PDF is one line. *Export…* saves a copy of the selected figure where you like (of

@@ -508,6 +508,17 @@ void JobTabs::run_as_tng() {
     changed();
 }
 
+void JobTabs::use_simulation(const std::string& sim) {
+    fill_sims();
+    const auto snaps = jobs::snapshots(jobs::sim_dir(sim, data_root_text()), {}, "", "ps");
+    if (snaps.empty()) return;
+    sim_combo_->setCurrentText(qs(sim));
+    spec.snapshots = {snaps.back().n};           // (after sim_changed, which drops the other simulation's ticks)
+    fill_snaps();
+    set_current_tab(GRIDS);
+    changed();
+}
+
 void JobTabs::set_data_root(const std::string& root) {
     root_edit_->setText(qs(root));
     root_changed();
@@ -524,13 +535,13 @@ void JobTabs::load_demo(const jobs::CustomSpec& demo) {
 }
 
 void JobTabs::after_job(const std::string& job_kind) {
-    if (job_kind == "data") fill_sims();
+    if (job_kind == "data" || job_kind == "quijote") fill_sims();
     fill_sim_dependent();
 }
 
 void JobTabs::banner_action(const std::string& job_kind, const std::string& action) {
     static const std::map<std::string, int> kTabOfKind = {
-        {"data", DATA}, {"grids", GRIDS}, {"custom", OWN}, {"pipeline", PIPELINE}, {"plots", PLOTS}};
+        {"data", DATA}, {"quijote", DATA}, {"grids", GRIDS}, {"custom", OWN}, {"pipeline", PIPELINE}, {"plots", PLOTS}};
     const auto it = kTabOfKind.find(job_kind);
     const int tab = it == kTabOfKind.end() ? GRIDS : it->second;
     const bool run_tab = tab == GRIDS || tab == PIPELINE || tab == OWN;
@@ -942,7 +953,7 @@ void JobTabs::refresh() {
         cb->setEnabled(cps || jobs::detail::contains(jobs::kDtfeAllowedFields, name));
     o.grid_cells->setText(QString::fromUtf8(flat ? "² cells" : "³ cells"));
     if (auto* v = qobject_cast<const QIntValidator*>(o.grid->validator()))
-        const_cast<QIntValidator*>(v)->setTop(flat ? 65536 : 4096);
+        const_cast<QIntValidator*>(v)->setTop(flat || (cps && !custom.window.empty()) ? 65536 : 4096);
     o_box_->setToolTip(qs(std::string("Optional: xlo xhi ylo yhi") + (flat ? "" : " zlo zhi") +
                           " in the file's units (all >= 0)"));
     o_lag_path_->setEnabled(cps && custom.lagrangian == "separate");
@@ -1101,7 +1112,7 @@ std::string JobTabs::estimate(int tab, const std::vector<jobs::Step>& steps) {
     if (tab == OWN) {
         const double gb = jobs::grids_gb(custom.grid,
                                          custom.estimator() == "ps" ? custom.fields : jobs::dtfe_fields(custom.fields),
-                                         custom.precision, 3, jobs::face_route_on(custom));
+                                         custom.precision, 3, jobs::face_route_on(custom)) * jobs::window_share(custom);
         return "grids ≈ " + f1(gb) + " GB" + (custom.precision == "double" ? "  (float64)" : "") +
                "   ·   outputs: " + custom.output_root() + ".*";
     }

@@ -315,8 +315,9 @@ class CustomSpec:
                 out.append(("error", f"no dataset '{self.scalar_dataset}' in the snapshot's particle groups"))
         if self.scalar_dataset and self.input_type != 105:
             out.append(("error", "a per-particle scalar dataset needs Gadget HDF5 input"))
-        if not 8 <= self.grid <= (65536 if d == 2 else 4096):
-            out.append(("error", f"grid {self.grid}{'²' if d == 2 else '³'} is outside 8..{65536 if d == 2 else 4096}"))
+        hi = 65536 if d == 2 or (ps and self.window) else 4096       # (a window: the cells inside it count)
+        if not 8 <= self.grid <= hi:
+            out.append(("error", f"grid {self.grid}{'²' if d == 2 else '³'} is outside 8..{hi}"))
         if ps and not self.fields:
             out.append(("error", "no fields selected"))
         if not ps and not _rs.dtfe_fields(self.fields):

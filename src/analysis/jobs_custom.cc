@@ -10,6 +10,7 @@
 
 #include <hdf5.h>
 
+#include "../gadget_binary.h"
 #include "h5util.h"
 #include "jobs.h"
 #include "jobs_detail.h"
@@ -640,8 +641,8 @@ Problems CustomSpec::problems() const {
         out.emplace_back("error", "this snapshot is " + n + "D (its coordinates have " + n +
                                       " columns): set the dimensions to " + n + "D");
     }
-    if (ps && input_type != 105)
-        out.emplace_back("error", "the phase-space estimator needs a Gadget HDF5 snapshot (particle IDs and "
+    if (ps && input_type != 105 && input_type != 101)
+        out.emplace_back("error", "the phase-space estimator needs a Gadget snapshot (particle IDs and "
                                   "initial positions); use standard DTFE for this format");
     if (mpc_unit <= 0) out.emplace_back("error", "the length unit must be positive (1 Mpc in the file's units)");
     if (alpha_shape < 0)
@@ -664,8 +665,9 @@ Problems CustomSpec::problems() const {
                                           "number as an option): shift the coordinates, or leave the box to the header");
         }
     }
-    if (ps && is_file(f) && input_type == 105) {
-        const auto has_ic = hdf5_has(f, "InitialCoordinates");
+    if (ps && is_file(f) && (input_type == 105 || input_type == 101)) {
+        // (a binary Gadget file never holds the initial positions)
+        const auto has_ic = input_type == 101 ? std::optional<bool>(false) : hdf5_has(f, "InitialCoordinates");
         // (lattice sites from the ParticleIDs alone need no initial positions)
         const bool ids_only = lattice() && lattice_sites == "ids";
         if (lagrangian == "file" && has_ic == std::optional<bool>(false) && !ids_only)
@@ -673,12 +675,12 @@ Problems CustomSpec::problems() const {
                                       "conditions file, or use standard DTFE");
         if (lagrangian == "separate" && (lagrangian_file.empty() || !is_file(expanded(lagrangian_file))))
             out.emplace_back("error", "choose the initial-conditions file (the particles' Lagrangian positions)");
-        if (!scalar_dataset.empty() && hdf5_has(f, scalar_dataset) == std::optional<bool>(false))
+        if (!scalar_dataset.empty() && input_type == 105 && hdf5_has(f, scalar_dataset) == std::optional<bool>(false))
             out.emplace_back("error", "no dataset '" + scalar_dataset + "' in the snapshot's particle groups");
     }
     if (!scalar_dataset.empty() && input_type != 105)
         out.emplace_back("error", "a per-particle scalar dataset needs Gadget HDF5 input");
-    const int64_t hi = d == 2 ? 65536 : 4096;
+    const int64_t hi = d == 2 || (ps && !window.empty()) ? 65536 : 4096;      // (a window: the cells inside it count)
     if (!(8 <= grid && grid <= hi))
         out.emplace_back("error", "grid " + std::to_string(grid) + (d == 2 ? kSquare : kCube) + " is outside 8.." +
                                       std::to_string(hi));
@@ -757,6 +759,26 @@ Problems CustomSpec::problems() const {
     }
     for (auto& p : busy_problems()) out.push_back(p);
     return out;
+}
+
+double window_share(const CustomSpec& s) {
+    const size_t n = size_t(2 * s.dim_);
+    if (s.estimator_ != "ps" || s.window.size() != n || s.mpc_unit <= 0) return 1.0;
+    std::optional<double> side;
+    if (s.box.size() != n && s.input_type == 105) side = hdf5_boxsize(expanded(s.input_file));
+    if (s.box.size() != n && s.input_type == 101) {
+        try {
+            side = gadgetbin::Reader(expanded(s.input_file)).header().box;
+        } catch (const std::exception&) {   // (PS-DTFE says what is wrong with the file)
+        }
+    }
+    double part = 1.0;
+    for (size_t k = 0; k < n; k += 2) {
+        const double len = (s.box.size() == n ? s.box[k + 1] - s.box[k] : side.value_or(0.0)) / s.mpc_unit;
+        if (!(len > 0)) return 1.0;
+        part *= std::clamp((s.window[k + 1] - s.window[k]) / len, 0.0, 1.0);
+    }
+    return part;
 }
 
 std::string CustomSpec::summary() const {

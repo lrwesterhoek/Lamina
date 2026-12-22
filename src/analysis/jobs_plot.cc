@@ -402,6 +402,13 @@ std::vector<std::string> PlotSpec::clean_args(const std::string& key, const std:
     auto given = [&](const char* k, const char* flag) {
         if (const std::string v = text(key, k); !v.empty()) a.insert(a.end(), {flag, v});
     };
+    if (key == "boxset") {            // (a set's own folder, not a simulation of the data root)
+        a.clear();
+        given("folder", "--set");
+        if (py_path(figures_root_) != figures_root())
+            a.insert(a.end(), {"--out", join(join(figures_root_, "box_set"), name_of(py_path(text(key, "folder"))))});
+        return a;
+    }
     const std::string folder = key == "voidbasins" ? "void_basins" : key == "voidpairs" ? "void_pairs" : "anti_halos";
     if (py_path(figures_root_) != figures_root()) a.insert(a.end(), {"--out", join(join(figures_root_, folder), sim)});
     if (redraws(key)) {
@@ -539,8 +546,8 @@ std::vector<Step> PlotSpec::steps() const {
             out.push_back(Step{name, a, env, "", ""});
         } else if (key == "voidevol" || key == "voidenv" || key == "voidfate" || key == "voidconv") {
             out.push_back(Step{name, cat(cat(cat(base, {"--sim", sim}), common_args()), script_args(key)), env, "", ""});
-        } else if (key == "voidbasins" || key == "voidpairs" || key == "antihalos") {
-            const bool alone = key == "antihalos" || redraws(key);
+        } else if (key == "voidbasins" || key == "voidpairs" || key == "antihalos" || key == "boxset") {
+            const bool alone = key == "antihalos" || key == "boxset" || redraws(key);
             out.push_back(Step{name + (alone ? "" : " " + nsn), cat(base, clean_args(key, snap_words)), env, "", ""});
         } else if (key == "voidcat") {
             // lamina voids into lamina's cache (void_cache_dir), as the Runs tab's Build void catalogue (the launcher's
@@ -769,6 +776,8 @@ Problems PlotSpec::problems() const {
     }
     if (has("antihalos") && !redraws("antihalos") && text("antihalos", "mirror").empty())
         out.emplace_back("error", "Voids as inverted halos: choose the inverted twin's folder");
+    if (has("boxset") && text("boxset", "folder").empty())
+        out.emplace_back("error", "Voids of a box set: choose the set's folder");
     if (has("voidpop") && truthy(opt("voidpop", "size_fixed_r"))) {
         const auto [cells, mpcs] = fixed_r_smoothings();
         bool bad = !cells || !mpcs;

@@ -51,7 +51,8 @@ stage_build() {
     make lamina-app ARCH_FLAGS="$ARCH" -j"$JOBS"
 }
 
-# the suites that run the programs (also the double pass, but for face_sweep_check and interlacing_check: they
+# the suites that run the programs (also the double pass, but for face_sweep_check, interlacing_check and pm_force_check, which
+# read no precision)
 run_program_suites() {
     step "standard DTFE regression (stored reference)"; env -u LAMINA_TEST_REFERENCE_DIR "$PY" tests/run_tests.py
     step "standard DTFE Monte-Carlo average (unbiased, split-invariant)"; tests/dtfe_mc_average_check.sh --no-build
@@ -110,6 +111,7 @@ run_program_suites() {
     step "density-weighted velocity and derivatives"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_density_weighted_test.py
     if [ "${LAMINA_TEST_PRECISION:-single}" != double ]; then   # its unit in both precisions; end to end ./DTFE, ./PS-DTFE
         step "interlacing (unit, 2D + 3D)";         tests/interlacing_check.sh
+        step "the twin's particle-mesh force and its transforms (lamina twin --code pm) against double-precision FFTW"; tests/pm_force_check.sh
     fi
     step "composite server split";              tests/serve_split_check.sh --no-build
     step "flat meshes (--flat-mesh): point values bit-identical without reloads"; tests/ps_flat_mesh_check.sh --no-build
@@ -198,6 +200,10 @@ stage_core() {
     step "the Runs browser from lamina (lamina runs == results.py: scan, every record field, one log, failure advice; the app's Runs tab and its Voids column)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_runs_test.py
     step "the Running now panel from lamina (lamina runs now == runspec.py: command lines, DTFE processes, progress sidecars, memory strip)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_machine_test.py
     step "the lattice twin from lamina (lamina twin: monofonIC and Gadget-4 settings, refusals, the seed check on mock fields)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_twin_test.py
+    step "many boxes as one set (lamina box-set: two and three boxes from a stand-in for monofonIC, the combined tables, --keep, going on, plot_box_set.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_box_set_test.py
+    step "Quijote boxes (lamina quijote: compressed HDF5 and binary boxes in Quijote's format, the initial grid from the IDs, refusals; PS-DTFE and DTFE on the downloads; to voids; the app's window)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_quijote_test.py
+    step "the tree solver's forces against an exact Ewald sum"; tests/treepm_force_check.sh
+    step "a cluster zoomed (lamina zoom: the clusters, initial conditions, run, stop and continue, PS-DTFE and DTFE on it)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_zoom_test.py
     step "dark energy other than Lambda in lamina twin --code pm (growth, plane waves, headers, H(z) in the tools)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_dark_energy_test.py
     step "a twin and its mirror universe (lamina anti-halos == a k-d tree and NumPy reference: groups, regions, ellipsoids, correlation, void matches, history; plot_anti_halos.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_anti_halos_test.py
     step "Lamina in a batch job (cgroup and Slurm limits on CPUs and memory, lamina resources, lamina twin with srun, the time limit and --continue)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_cluster_test.py
@@ -210,7 +216,7 @@ stage_core() {
     step "the run panel from lamina (lamina job progress == runspec.parse_progress; the Qt app's run panel == the launcher's: log, texts, bar, banner, run-log files; the run queue, the demo's settings sidecar == the launcher's)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_jobrun_test.py
     step "the job tabs from lamina-app (lamina job texts == presets.py: wrapping, help tooltips, presets; the Qt app's five job tabs, data panel, Advanced groups, memory check, Load settings, Figures tab and menus == the launcher's, widget by widget; the figures' export)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tabs_test.py
     step "the Setup dialog from lamina-app (every page, build and cache-move commands, the demo job, the analysis Python == setup_wizard.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_setup_test.py
-    step "the newer PS-DTFE methods in the app (curved cells, lattice sites, per-stream values and their maps, flat tetrahedra: job commands and checks, Grids tab rows, a run through the job's call, Explore drawing the maps, the Lattice twin dialog)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_new_methods_app_test.py
+    step "the newer PS-DTFE methods in the app (curved cells, lattice sites, per-stream values and their maps, flat tetrahedra: job commands and checks, Grids tab rows, a run through the job's call, Explore drawing the maps, the Lattice twin and Zoom dialogs)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_new_methods_app_test.py
     step "the Explore tab's data side from lamina (lamina explore fields|outputs == grids.py: the runs with grids, their files, dimension, box, fields, labels)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_data_test.py
     step "the Explore tab's drawing from lamina (lamina explore view == grids.py: colour tables, log scales, ranges, colours, 2D smoothing, ticks)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_view_test.py
     step "the Explore map's planes from lamina (lamina explore slice == grids.py: every field, component, axis, mean field from the velocity, fold flag, smoothing, arrows)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_slice_test.py
@@ -258,8 +264,8 @@ stage_oldpy() {
 # Compile-only checks of the configurations the main job does not build. Run in a fresh checkout:
 # the TBB toggle wipes o_ps/ by its stamp, but nothing else here should reuse the pairs' objects.
 stage_variants() {
-    step "build: PS-DTFE + DTFE without TBB and libdeflate (TBB=0 LIBDEFLATE=0)"
-    make DTFE PS-DTFE TBB=0 LIBDEFLATE=0 ARCH_FLAGS="$ARCH" -j"$JOBS"
+    step "build: PS-DTFE + DTFE without TBB, libdeflate and c-blosc (TBB=0 LIBDEFLATE=0 BLOSC=0)"
+    make DTFE PS-DTFE TBB=0 LIBDEFLATE=0 BLOSC=0 ARCH_FLAGS="$ARCH" -j"$JOBS"
     ./DTFE --version; ./PS-DTFE --version
     step "build: the shared library (make library)"
     make library ARCH_FLAGS="$ARCH" -j"$JOBS"

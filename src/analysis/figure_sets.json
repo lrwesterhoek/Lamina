@@ -787,6 +787,27 @@
    ]
   },
   {
+   "key": "boxset",
+   "title": "Voids of a box set",
+   "script": "plot/plot_box_set.py",
+   "per": "sim",
+   "about": "The voids of many boxes with different seeds together (lamina box-set, or the lattice twin form with more than one box): how many there are of each size, how far one box alone is off, and the density and the outflow around them, with errors from the scatter between the boxes. One figure per question, each as a PNG and a PDF.",
+   "output": "box_set/<set>",
+   "common": false,
+   "opts": [
+    {
+     "key": "folder",
+     "label": "Box set",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "the folder of the set (it holds set.json)",
+     "limits": [],
+     "row": ""
+    }
+   ]
+  },
+  {
    "key": "voidconv",
    "title": "Void convergence",
    "script": "plot/plot_void_convergence.py",

@@ -30,9 +30,11 @@ struct Cosmo {
 // The cosmology of the snapshot at 'path' (a snapshot folder, a grid root '<folder>/<prefix>', or a combined_*.hdf5):
 // Omega_m, Omega_Lambda and h from the merged snapshot's Header (Omega0, OmegaLambda, HubbleParam), each one that is
 // missing or out of range Planck 2015's (an OmegaLambda missing beside a good Omega0: 1 - Omega0, flat). Omega_b,
-// sigma_8 and n_s are in no snapshot header: Planck 2015's always. 'source' says where the three came from: "header",
-// "planck2015" (no header, or none of them in it) or "header+planck2015". A twin with other dark energy also has
-// DarkEnergyW0, DarkEnergyWa, OmegaCurvature = 0 and Sigma8 (its own, from the Lambda twin's initial conditions).
+// sigma_8 and n_s are Planck 2015's unless the header has OmegaBaryon (TNG's own, the same 0.0486; 0 in a dark matter
+// run means nothing), Sigma8 or SpectralIndex, as a Quijote box's does (lamina quijote). 'source' says where the first
+// three came from: "header", "planck2015" (no header, or none of them in it) or "header+planck2015". A twin with other
+// dark energy also has DarkEnergyW0, DarkEnergyWa, OmegaCurvature = 0 and Sigma8 (its own, from the Lambda twin's
+// initial conditions).
 Cosmo snapshot_cosmology(const std::string& path, std::string* source = nullptr);
 // A table's attributes that record the cosmology (omega_m, omega_lambda, hubble_h, omega_b, sigma8, n_s and
 // 'cosmology', the source), and the cosmology read back from them (Planck 2015's for each one missing: a table written

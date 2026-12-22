@@ -11,6 +11,7 @@ seed check, without either program (they are separate installs).
     their refusals; a SWIFT snapshot's header (3-vector BoxSize) read by the Custom job's sidecar.
   * the future: output redshifts below 0 (Gadget-4's TimeMax, SWIFT's a_end); --code pm follows a plane wave past z = 0
     and --continue goes on from the last snapshot as one straight run does.
+  * the 1 Gpc box (--sim Gpc: its own code, seeds, memory and disk at 910^3); compact snapshots against --full-snapshots.
   * --invert (the mirror universe): DoInversion, twin.json, the seed check's sign, a folder of its own, ICs of the other
     sign refused.
   * --code pm: a plane wave against the Zel'dovich solution, the box edge, and a run stopped at a time limit after every
@@ -27,6 +28,7 @@ from pathlib import Path
 import sys
 
 from _harness import REPO, check_ok as check, setup, summary
+from _monofonic import stand_in
 
 TMP = Path(setup("lamina_twin_", paths=("tests",)))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -106,6 +108,20 @@ for sim, n, seed in (("TNG100", "456", "5463"), ("TNG50", "540", "8458657")):
     rc, log = twin(TMP / sim, "--sim", sim, "--write-only")
     mc = conf(TMP / sim / "ics/monofonic.conf")
     check(f"{sim} preset: {n}^3, seed {seed}", rc == 0 and mc.get("GridRes") == n and mc.get("seed") == seed, str(mc))
+rc, log = twin(TMP / "gpc", "--sim", "Gpc", "--particles", "910", "--redshifts", "1,0", "--memory-gb", "68.7", "--threads", "8",
+               "--write-only")
+mc = conf(TMP / "gpc/ics/monofonic.conf")
+js = json.loads((TMP / "gpc/twin.json").read_text()) if rc == 0 else {}
+check("Gpc: a box of 680 Mpc/h with a seed of its own, by --code pm; 910^3 in 64 GiB: 42.7 GB (2x mesh, 24 bytes "
+      "a particle) and 9.4 GB a snapshot", rc == 0 and mc.get("GridRes") == "910" and mc.get("seed") == "680910"
+      and float(mc.get("BoxLength", 0)) == 680 and js.get("code") == "pm" and js.get("pm_mesh") == 1820
+      and "about 42.7 GB" in log and "9.42 GB a snapshot" in log, log[-600:])
+rc, log = twin(TMP / "gpc2", "--sim", "Gpc", "--seed", "7", "--code", "gadget4", "--write-only")
+mc = conf(TMP / "gpc2/ics/monofonic.conf")
+check("Gpc: 624^3 unless given, --seed another realisation, --code another code", rc == 0 and mc.get("GridRes") == "624"
+      and mc.get("seed") == "7" and (TMP / "gpc2/gadget4/param.txt").exists(), log[-300:])
+rc, log = twin(TMP / "gpc3", "--sim", "TNG300", "--seed", "7", "--write-only")
+check("refused: --seed with a TNG box", rc != 0 and "--sim custom" in log, log[-300:])
 rc, log = twin(TMP / "cust", "--sim", "custom", "--box", "50", "--seed", "12345", "--particles", "64", "--write-only")
 mc = conf(TMP / "cust/ics/monofonic.conf")
 check("--sim custom: box, seed, particles", rc == 0 and mc.get("GridRes") == "64" and mc.get("seed") == "12345"
@@ -311,6 +327,64 @@ for tag, extra in (("pmw", ()), ("pmw0", ("--pm-offset", "0"))):
         check(f"--code pm --pm-offset 0: the plane wave grows too slowly, as found (x {gx:.4f}, v {gv:.4f})",
               a1 == 1.0 and 0.94 < gx < 0.99 and 0.90 < gv < 0.98, log[-400:])
 
+# the compact snapshots (the default) against --full-snapshots: the same particles, rounded and compressed
+# (--reuse-ics leaves a file of one's own as it is)
+ics_own = (TMP / "pmw/ics/ics.hdf5").read_bytes()
+(TMP / "pmfull/ics").mkdir(parents=True, exist_ok=True)
+(TMP / "pmfull/ics/ics.hdf5").write_bytes(ics_own)
+wave = ("--sim", "custom", "--box", str(L), "--seed", "1", "--particles", str(n), "--zstart", "49", "--redshifts", "0", "--code",
+        "pm", "--threads", "1")
+one = twin(TMP / "pmw", *wave, "--reuse-ics")
+full = twin(TMP / "pmfull", *wave, "--reuse-ics", "--full-snapshots")
+if one[0] == full[0] == 0:
+    a_file, b_file = (TMP / t / "output/snapshot_000.hdf5" for t in ("pmw", "pmfull"))
+    with h5py.File(a_file) as fa, h5py.File(b_file) as fb:
+        ga, gb = fa["PartType1"], fb["PartType1"]
+        qx, qv = float(ga["Coordinates"].attrs["RoundedTo"]), float(ga["Velocities"].attrs["RoundedTo"])
+        dx = ga["Coordinates"][...].astype(float) - gb["Coordinates"][...]
+        dx -= L * np.round(dx / L)
+        dv = ga["Velocities"][...].astype(float) - gb["Velocities"][...]
+        check(f"--code pm: compact snapshots hold the full ones' particles, positions within half of {qx:.2g} Mpc/h (a "
+              f"thousandth of the spacing or less), velocities of {qv:g} km/s, the same IDs",
+              qx <= L / n / 1000 and qv == 1 / 16 and np.abs(dx).max() <= qx / 2 + 1e-5 and np.abs(dv).max() <= qv / 2 + 1e-4
+              and np.array_equal(ga["ParticleIDs"][...], gb["ParticleIDs"][...])
+              and ga["Coordinates"].dtype == np.float32 and gb["Coordinates"].compression is None,
+              f"{np.abs(dx).max()} {np.abs(dv).max()}")
+    check(f"... in {a_file.stat().st_size / n**3:.1f} bytes a particle, against {b_file.stat().st_size / n**3:.1f}",
+          a_file.stat().st_size < 0.55 * b_file.stat().st_size)
+else:
+    check("--code pm: the compact and the full run", False, one[1][-300:] + full[1][-300:])
+check("--reuse-ics leaves the ICs as they are", (TMP / "pmw/ics/ics.hdf5").read_bytes() == ics_own)
+
+# from the seed, with a stand-in for monofonIC: its ICs made compact in their place, and run_twin.sh by hand
+if sys.platform != "win32":
+    seed = ("--sim", "custom", "--box", "70", "--seed", "3", "--particles", "24", "--redshifts", "0", "--code", "pm", "--pm-steps",
+            "5", "--monofonic", str(stand_in(TMP / "monofonIC")))
+    one = twin(TMP / "icc", *seed, "--ics-only")
+    full = twin(TMP / "icf", *seed, "--ics-only", "--full-snapshots")
+    if one[0] == full[0] == 0:
+        with h5py.File(TMP / "icc/ics/ics.hdf5") as fa, h5py.File(TMP / "icf/ics/ics.hdf5") as fb:
+            ga, gb = fa["PartType1"], fb["PartType1"]
+            qx, qv = float(ga["Coordinates"].attrs["RoundedTo"]), float(ga["Velocities"].attrs["RoundedTo"])
+            xa = ga["Coordinates"][...]
+            dx = xa.astype(float) - gb["Coordinates"][...]
+            dx -= 70 * np.round(dx / 70)
+            dv = np.abs(ga["Velocities"][...].astype(float) - gb["Velocities"][...]).max()
+            check(f"monofonIC's ICs made compact: positions to {qx:.2g} Mpc/h (float32's step at the box's far side) and inside "
+                  f"the box, velocities to {qv:g} km/s, the same IDs and header", qx == 2.0 ** -17 and qv == 1 / 64
+                  and np.abs(dx).max() <= qx / 2 and dv <= qv / 2 and xa.min() >= 0 and xa.max() < 70
+                  and np.array_equal(ga["ParticleIDs"][...], gb["ParticleIDs"][...])
+                  and all(np.array_equal(v, fb["Header"].attrs[k]) for k, v in fa["Header"].attrs.items())
+                  and set(fa["Header"].attrs) == set(fb["Header"].attrs), f"{np.abs(dx).max()} {dv} {xa.max()}")
+        check("... with nothing left beside them", not list((TMP / "icc/ics").glob("*.part")))
+    else:
+        check("the ICs from a stand-in for monofonIC", False, one[1][-300:] + full[1][-300:])
+    rc, log = twin(TMP / "script", *seed, "--write-only")
+    p = subprocess.run(["bash", str(TMP / "script/run_twin.sh")], capture_output=True, text=True,
+                       env={k: v for k, v in os.environ.items() if not k.startswith("SLURM_")})
+    check("run_twin.sh runs a particle-mesh twin through and ends well", rc == 0 and p.returncode == 0
+          and (TMP / "script/output/snapshot_000.hdf5").exists(), p.stdout + p.stderr)
+
 # the future: outputs below z = 0 (a > 1). The same plane wave to a = 2 and 5 in one run, and again with a stop at z = 0
 # and --continue: the steps, the mesh offsets and the snapshot numbers go on as in the straight run
 def snap_of(tag, i):
@@ -322,12 +396,13 @@ def snap_of(tag, i):
                 float(np.atleast_1d(h["Time"])[0]), float(np.atleast_1d(h["Redshift"])[0]))
 
 
+# (in full snapshots: the comparison is of the runs, not of the compact files' rounding)
 pmf = ("--sim", "custom", "--box", str(L), "--seed", "1", "--particles", str(n), "--zstart", "49", "--code", "pm")
 for tag in ("pmf", "pmc"):
     (TMP / tag / "ics").mkdir(parents=True, exist_ok=True)
     (TMP / tag / "ics/ics.hdf5").write_bytes((TMP / "pmw/ics/ics.hdf5").read_bytes())
-rc, log = twin(TMP / "pmf", *pmf, "--redshifts", "0,-0.5,-0.8", "--reuse-ics", "--pm-steps", "40")
-rc1, log1 = twin(TMP / "pmc", *pmf, "--redshifts", "0", "--reuse-ics", "--pm-steps", "40")
+rc, log = twin(TMP / "pmf", *pmf, "--redshifts", "0,-0.5,-0.8", "--reuse-ics", "--pm-steps", "40", "--full-snapshots")
+rc1, log1 = twin(TMP / "pmc", *pmf, "--redshifts", "0", "--reuse-ics", "--pm-steps", "40", "--full-snapshots")
 js0 = json.loads((TMP / "pmc/twin.json").read_text())
 rc2, log2 = twin(TMP / "pmc", *pmf, "--redshifts=0,-0.5,-0.8", "--continue")
 check("--code pm: runs past z = 0, straight and continued from the z = 0 snapshot", rc == 0 and rc1 == 0 and rc2 == 0,
@@ -349,6 +424,9 @@ if rc == rc1 == rc2 == 0:
               f"{np.abs(wc - w).max() / np.abs(w).max():.1e})",
               ac == a1 and np.abs(dx).max() < 5e-5 and np.abs(wc - w).max() < 1e-3 * np.abs(w).max())
     js1 = json.loads((TMP / "pmc/twin.json").read_text())
+    with h5py.File(TMP / "pmc/output/snapshot_001.hdf5") as f:
+        check("--continue: full snapshots after full ones (from twin.json)", f["PartType1/Coordinates"].compression is None
+              and js1.get("compact_snapshots") is False, str(js1))
     check("--continue: the twin's own steps (40, from twin.json), its snapshot_000 kept, twin.json lists every output",
           "of 40" not in log2 and js1["pm_steps"] == 40 and np.allclose(js1["redshifts"], [0, -0.5, -0.8])
           and {k: v for k, v in js1.items() if k != "redshifts"} == {k: v for k, v in js0.items() if k != "redshifts"}

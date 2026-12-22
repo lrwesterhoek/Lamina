@@ -169,13 +169,22 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
 
     // auto-select --partition / --max-concurrent from the data and machine when not user-given. Not for a lattice run
     // ('--ps-elements'): it takes no partitions (x slabs of its own), and the tuner's pass over the particles (the
-    // window crop's spans) cost 2.4 s on 512^3 for nothing; '--auto-tune-report' (the app's memory check) still runs it
+    // window crop's spans) cost 2.4 s on 512^3 for nothing; '--auto-tune-report' (the app's memory check) prints its own
+    // plan (ps_lattice_plan.h)
 #ifdef PHASE_SPACE
     bool const latticeRun = userOptions.psElements != "delaunay";
+#if NO_DIM==3
+    if ( latticeRun and userOptions.autoTuneReport )   // the memory check of a lattice run that reads a particle list
+    {
+        std::printf( "%s\n", psLatticePlan( userOptions, double( nParticles ), 36., true ).line().c_str() );
+        std::fflush( stdout );
+        std::exit( 0 );
+    }
+#endif
 #else
     bool const latticeRun = false;
 #endif
-    if ( not latticeRun or userOptions.autoTuneReport )
+    if ( not latticeRun )
     {
         bool gpuActive = false;
 #if defined(PS_GPU)

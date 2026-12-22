@@ -415,7 +415,7 @@ else:
 import shutil
 if shutil.which("make") and LINUX:
     eb = TMP / "eb"
-    names = ("GSL", "BOOST", "CGAL", "GMP", "MPFR", "HDF5", "FFTW", "TBB", "LIBDEFLATE", "OPENMPI")
+    names = ("GSL", "BOOST", "CGAL", "GMP", "MPFR", "HDF5", "FFTW", "TBB", "LIBDEFLATE", "BLOSC", "OPENMPI")
     for n in names:
         (eb / n / "include").mkdir(parents=True)
         (eb / n / "lib").mkdir()
@@ -423,17 +423,22 @@ if shutil.which("make") and LINUX:
     write(eb / "HDF5/include/H5pubconf.h", "#define H5_HAVE_PARALLEL 1\n")
     write(eb / "TBB/include/tbb/task_arena.h", "")
     write(eb / "LIBDEFLATE/include/libdeflate.h", "")
+    write(eb / "BLOSC/include/blosc.h", "")
     write(eb / "bin/mpicc", "#!/bin/sh\nexit 1\n")   # (no Open MPI wrapper: its module's prefix is used)
     (eb / "bin/mpicc").chmod(0o755)
     menv = {**BASE, "PATH": f"{eb / 'bin'}:{BASE.get('PATH', '')}", **{f"EBROOT{n}": str(eb / n) for n in names}}
-    p = subprocess.run(["make", "-n", "-B", "o_lamina/util.o", "lamina"], cwd=REPO, capture_output=True, text=True,
+    p = subprocess.run(["make", "-n", "-B", "o_lamina/util.o", "o_lamina/h5util.o", "lamina"], cwd=REPO, capture_output=True, text=True,
                        env=menv)
     lines = p.stdout.splitlines()
     comp = next((l for l in lines if "-c src/analysis/util.cc" in l), "")
+    h5util = next((l for l in lines if "-c src/analysis/h5util.cc" in l), "")
     link = next((l for l in lines if l.rstrip().endswith("-o lamina")), "")
     check("make with modules: every library's include folder from EBROOT<NAME>, none from /usr/include/hdf5/serial",
-          all(f"-isystem {eb / n}/include" in comp for n in names if n != "OPENMPI")
+          all(f"-isystem {eb / n}/include" in comp for n in names if n not in ("OPENMPI", "BLOSC"))
           and "hdf5/serial" not in comp, comp[:600] or p.stderr[-400:])
+    check("make with modules: c-blosc for the snapshot readers alone, linked from its module",
+          f"-DLAMINA_HAVE_BLOSC -isystem {eb / 'BLOSC'}/include" in h5util and "BLOSC" not in comp
+          and f"-L{eb / 'BLOSC'}/lib" in link and "-lblosc" in link, h5util[:600] + link[-300:])
     check("make with an MPI HDF5: MPI's headers from its module, its C++ bindings off, -lmpi linked",
           f"-isystem {eb / 'OPENMPI'}/include" in comp and "-DOMPI_SKIP_MPICXX" in comp
           and f"-L{eb / 'OPENMPI'}/lib" in link and " -lhdf5 -lmpi " in link, link[-500:])

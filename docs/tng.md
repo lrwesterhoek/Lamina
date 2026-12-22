@@ -138,8 +138,9 @@ The pipeline adds its own knobs and hands the others on to `run_ps_dtfe.sh`:
 TNG starts from a glass, so its snapshots keep PS-DTFE's Delaunay cells. `./lamina twin <folder>` makes a dark-matter
 run of the same box that starts from a cubic lattice, which `--ps-elements quadratic` can read. monofonIC rebuilds TNG's
 initial perturbations from the box's GenIC seed (TNG300 2695896, TNG100 5463, TNG50 8458657; `--sim`), and Gadget-4
-evolves them (or SWIFT, `--code swift`, or lamina's own particle-mesh code, `--code pm`: hours instead of days, with
-softer halo centres; [below](#fast-twins---code-pm)). These are separate programs, found in PATH or given with `--monofonic`,
+evolves them (or SWIFT, `--code swift`, or lamina's own codes: particle-mesh, `--code pm`, hours instead of days with
+softer halo centres, [below](#fast-twins---code-pm); or tree and mesh, `--code tree`, haloes resolved,
+[below](#haloes-resolved---code-tree)). monofonIC, Gadget-4 and SWIFT are separate programs, found in PATH or given with `--monofonic`,
 `--gadget4` and `--swift`. Without them, the command still writes their settings (`ics/monofonic.conf`,
 `gadget4/param.txt`, `gadget4/outputs.txt` and the `gadget4/Config.sh` to build Gadget-4 with, or `swift/params.yml`),
 `run_twin.sh` and `twin.json`, and prints the run's memory and disk estimate.
@@ -245,8 +246,9 @@ particles and more against `high`'s; the power at the smallest scales against `h
 the linear growth exact however few the steps. There is no tree, so forces below a few mesh cells are softened: haloes
 come out less dense in their centres (the power at the smallest scales 23 to 63% low), while voids, walls, filaments
 and the multi-stream volume follow Gadget-4 closely. It needs no other program: the 624^3 TNG300 twin took 95
-minutes on a 64 GB Mac (83 steps with its 9 outputs, 60 to 69 s a step with the 3x mesh, 34.8 GB; 6.8 GB a snapshot),
-against 6 to 10 days for Gadget-4.
+minutes on a 64 GB Mac (83 steps with its 9 outputs, 60 to 69 s a step with the 3x mesh), against 6 to 10 days for
+Gadget-4. That was the first version, with FFTW, as are the pm times in the table below; the present force is 4 times
+faster, 6 until a = 0.1 (Speed, below), which makes it about half an hour (an estimate).
 
 Measured against Gadget-4's high-accuracy runs of the same 64^3 and 128^3 twins (the TNG300 twin's spacing, z = 0;
 density: PS-DTFE curved cells, rms relative difference smoothed over 1 Mpc/h; FoF haloes of 20 particles and more):
@@ -264,13 +266,14 @@ density: PS-DTFE curved cells, rms relative difference smoothed over 1 Mpc/h; Fo
 - More steps than 160 change nothing (320: 0.0073 / 0.0074), and a 4x mesh raises the multi-stream volume by 3 points:
   what is left is the missing tree force.
 - A long run writes its state every 30 minutes (`--restart-minutes`; `pm/restart.hdf5`, 24 bytes a particle: 5.8 GB at
-  624^3, twice that while one replaces the other) and removes it at the end. After a power cut, a Ctrl-C or a batch
+  624^3, twice that while one replaces the other) and removes it at the end. On a disk without room for two, the old one
+  stays with a warning, and makes room for the new one only when the run stops at a time limit. After a power cut, a Ctrl-C or a batch
   job's time limit, `lamina twin <folder> --code pm --continue` with the same `--sim` goes on from it with the settings
   of the stopped run. A new run in that folder is refused while the file is there.
 - On a Mac `lamina twin` keeps the computer awake while it runs (a closed lid still puts it to sleep), and warns when it
   starts on the battery.
-- The mesh is a whole multiple of the particles per axis (`--pm-factor 1`, `2` or `3`; auto: 3x when it fits in 60%
-  of the memory, with one mesh if two do not fit, else 2x): 1.5x or 2.5x meshes beat against the particle lattice
+- The mesh is a whole multiple of the particles per axis (`--pm-factor 1`, `2` or `3`; auto: 3x when it fits in 65%
+  of the memory, else 2x, or 1x if that is too large as well): 1.5x or 2.5x meshes beat against the particle lattice
   (the multi-stream volume of a 64^3 twin rose 5 to 7 points). The 2x mesh loses a quarter of the small haloes.
 - The mesh moves by a new quasi-random fraction of a cell every step (`--pm-offset -1`; a number fixes it): with the
   lattice sites on mesh nodes, the cloud-in-cell weights of sites that have moved less than a cell weaken the force
@@ -278,14 +281,54 @@ density: PS-DTFE curved cells, rms relative difference smoothed over 1 Mpc/h; Fo
 - Until a = 0.1 the force uses only the modes inside the particle lattice's Nyquist cube: on a finer mesh the nearly
   regular lattice aliases into spurious forces (on a 64^3 lattice with tiny displacements the force correlated 0.78
   with the true one on a 2x mesh, 0.998 with the cut).
-- No window deconvolution: dividing by the cloud-in-cell windows amplified the lattice's aliased modes. Forces from
-  4-point differences of the potential (2 transforms a step instead of 6) ran 2.5x faster but raised the multi-stream
+- No window deconvolution: dividing by the cloud-in-cell windows amplified the lattice's aliased modes. Kept to the
+  modes the particles sample, one window brings the density of a 2x mesh 35 to 40% closer to a 4x mesh's, but it
+  raises the multi-stream volume of a 128^3 box from 38.2% to 45.1%, past the 3x mesh's 40.2% (Gadget-4: 40.6%), and
+  two windows to 53.5%. Forces from
+  4-point differences of the potential (2 transforms a step instead of 4) raised the multi-stream
   volume by 2 points, so the force comes from i k in Fourier space.
-- Memory: 36 bytes a particle plus 4 bytes a mesh cell per mesh (two meshes when they fit: 4 transforms a step
-  instead of 6). The 624^3 twin: 3x mesh (1872^3) with one mesh, 35.6 GB, 61 s a step on a Mac's 10 cores (83% in
-  the transforms); 2x with two meshes, 24.9 GB, 14 s a step.
+- Memory: 24 bytes a particle (its displacement and momentum: the force of each axis goes straight into the momentum),
+  4 bytes a mesh cell, and 0.2 to 0.5 GB of buffers (more with many threads: 2 GB at 128). The 624^3 twin takes 32.5 GB
+  with the 3x mesh (1872^3), 13.9 GB with the 2x mesh.
+- Speed: one force a step, on one mesh, slab by slab (`src/analysis/pm_force.cc`): one deposit and the work of 4
+  transforms of the whole mesh, with transforms of its own (`batch_fft.cc`: many lines at once in the CPU's vector
+  registers). Homebrew's FFTW for Apple Silicon is built without vector instructions; one core of an M1 Max transforms
+  1872 points 4.7 times faster here. Until a = 0.1 only the modes in use are transformed. One force on 312^3 particles
+  with a 936^3 mesh, M1 Max, 10 threads: 1.7 s (0.12 the deposit, 1.34 the transforms, 0.24 the interpolation) and 1.0 s
+  until a = 0.1, against 6.4 s for the first version on one mesh (FFTW, three deposits a step). A whole run of 910^3
+  particles with a 1820^3 mesh there: 80 steps in 28 minutes, 10 to 12 s a step until a = 0.1, 18 to 24 s after it. A
+  128^3 run on 4 cloud cores: 17 s, against 67 with the first version on two meshes. The snapshots have the same bits
+  whatever the number of threads.
+- Snapshots are compact: positions rounded to a thousandth of the particle spacing (the power of two below it; each
+  dataset's `RoundedTo` holds the step), velocities to 1/16 km/s, and both compressed with HDF5's own shuffle and
+  deflate filters, which every HDF5 reader opens. That takes 12 to 12.5 bytes a particle (3 GB at 624^3) instead of 28.
+  The initial conditions are compressed too, with positions to float32's own step at the box's size and velocities to
+  1/64 km/s (not those `run_twin.sh` makes: it keeps monofonIC's file). `--full-snapshots` writes plain float32 as
+  before; a continued run keeps to its twin's choice.
 - Checks: a plane wave on a 32^3 lattice follows the Zel'dovich solution to z = 0 within 0.3% in its growth, and on to
   a = 5.
+
+#### A gigaparsec box: `--sim Gpc`
+
+TNG-Cluster takes its 352 clusters from a box of 680 Mpc/h, 1 Gpc across. `--sim Gpc` is a box of that size with a seed
+of its own (680910; `--seed` gives another), run with `--code pm` unless another code is given. TNG-Cluster's seed is
+not public, so its clusters are not in it.
+
+| `--particles` | A particle | Mesh on a 64 GB Mac | Solver | Disk: initial conditions, each snapshot | PS-DTFE, 1024^3 |
+| --- | --- | --- | --- | --- | --- |
+| 624 (default) | 1.6e11 Msun | 3x | 33 GB, about 25 minutes (estimated) | 3 GB, 3 GB | 45 GB |
+| 910 | 5.3e10 Msun | 2x | 44 GB, 28 minutes | 9.4 GB (30 while they are made), 9.4 GB | 48 GB |
+
+```
+./lamina twin /path/to/gpc910 --sim Gpc --particles 910 --redshifts 1,0
+```
+
+- The 910^3 box fits because no list of particles is ever held: the solver keeps 24 bytes a particle, and PS-DTFE reads
+  the snapshot straight onto the lattice (another 24 bytes; [running.md](running.md#curved-cells-on-the-particle-lattice)).
+- Its mesh is 2x the particles, not 3x (a 2730^3 mesh is 81 GB). On a 128^3 box that lowers the multi-stream volume at
+  z = 0 by 2 points (38.2% against 40.2%), changes the density by 4.4, 1.3 and 0.4% (rms) at 1, 2 and 4 particle
+  spacings, and loses a quarter of the smallest haloes. Voids of 6 Mpc and more do not feel it.
+- Quit the large programs first. The initial conditions need about 37 GB for a minute (monofonIC, 49 bytes a cell).
 
 #### Past today, and continuing a run
 
@@ -329,11 +372,75 @@ was stopped goes on from its restart file instead, see `--restart-minutes`):
   and the same slab of the density at every snapshot. `python3 python/plot/plot_void_basins.py --table basins.h5 --out
   figures` draws them, one figure per question; without `--table` it makes the table too (`--sim`, `--snaps`).
 
+### Haloes resolved: `--code tree`
+
+`--code tree` evolves the twin inside lamina too, with a tree and a mesh: the mesh gives the smooth part of gravity, an
+octree the force between particles closer than 3 spacings, and each particle takes time steps of its own. Haloes come
+out as Gadget-4 makes them, down to the softening, and it needs no program besides monofonIC. It is slower than
+`--code pm`, so it is for boxes up to about 300^3 particles, or a box whose clusters matter; `lamina zoom`
+([below](#zoom-simulations-lamina-zoom)) uses the same solver for one cluster of a large box.
+
+```bash
+./lamina twin /path/to/twin50 --sim TNG50 --particles 270 --redshifts 1,0.5,0 --code tree
+```
+
+Against Gadget-4's high-accuracy run of the same 64^3 twin at z = 0 (as in the table of
+[Fast twins](#fast-twins---code-pm); the power in the lowest quarter,
+the second quarter and the upper half of the wave numbers up to the lattice's Nyquist one):
+
+| Run | Density difference | Multi-stream volume | FoF haloes of 20 / 80 / 320 particles, ratio | Power, difference | Time |
+| --- | --- | --- | --- | --- | --- |
+| Gadget-4 high | 0 | 42.49% | 1 | 0 | 718 s on 8 Mac cores |
+| Gadget-4 fast (its defaults) | 0.0032 | 42.41% | 0.985 / 0.946 / 0.962 | -0.3% / -0.2% / 0.0% | 173 s on 8 Mac cores |
+| tree (defaults) | 0.0024 | 42.68% | 1.010 / 0.968 / 1.038 | -0.1% / +0.1% / +0.7% | 69 s on 4 cloud cores |
+
+With 128^3 particles (42 Mpc/h, the same spacing) the default run took under 13 minutes on 4 cloud cores. Its power is within
+0.2% of the high-accuracy run's in all three ranges (Gadget-4's defaults: 0.3 to 1.0%), it has 1.004, 0.992 and 0.975
+times as many haloes above 20, 80 and 320 particles (0.993, 0.984, 0.962), its density differs by 0.0029 (0.0044) and its
+multi-stream volume is 40.75% (40.46%; the high-accuracy run: 40.56%).
+
+- `--accuracy fast` (the default), `standard` and `high` are Gadget-4's tolerances above (force error, step size, largest
+  step), `--softening` is 1/40 of the particle spacing, and `--pm-factor` takes a mesh of 2x the particles per axis when
+  130 bytes a particle and the mesh (8 bytes a cell) fit in 75% of the memory, else 1.5x or 1x.
+- `--w0`, `--wa`, `--no-dark-energy`, `--invert` and redshifts below 0 are as with `--code pm`; the snapshots are plain, 28
+  bytes a particle.
+- The state goes to `tree/restart.hdf5` every 30 minutes (`--restart-minutes`; 56 bytes a particle) and with every output,
+  and is removed at the end. After a power cut, a Ctrl-C or a batch job's time limit the same command with `--continue`
+  goes on from it, and refuses other settings.
+- The forces of a clustered box differ from the exact ones (an Ewald sum) by 0.05% in the median and 0.4% at the 99th
+  percentile with the `standard` tolerances (`tests/treepm_force_check.sh`).
+
+### Many boxes: `lamina box-set`
+
+One box holds few of the largest voids. `lamina box-set` makes a set of boxes of one size with different seeds, takes
+each through the twin, PS-DTFE (curved cells) and the void finder, one after the other, and combines their voids, with
+errors from the scatter between the boxes:
+
+```
+./lamina box-set /path/to/set --boxes 8 --plan          # the memory and the disk it needs
+./lamina box-set /path/to/set --boxes 8 --redshifts 1,0
+```
+
+- `--sim` (TNG300, TNG100, TNG50 or Gpc: the size and particle count; TNG300 unless given) or `--box` and `--particles`;
+  `--first-seed` (1001, the others count up) or `--seeds`; `--smooth-mpc` the voids' smoothing lengths (5.91 Mpc);
+  `--grid` the density grid (1024).
+- Only one box's grids are on the disk at a time. `--keep` says what stays of each box: `snapshots` (default: the
+  particles, 3 GB a redshift at 624^3, and the tables), `tables` (a few MB), `grids` or `all`. A box's seed makes the
+  rest again. The set keeps to its last `--keep`; a smaller one, given later, also removes the files of the boxes that
+  are done. The set stops before a box that would leave less than `--min-free-gb` (20) free.
+- Every step that is done is skipped: the same command goes on after a stop, and a larger `--boxes` adds boxes. A
+  set's settings are fixed by its first run (`set.json`), and its mesh by the first box; others are refused, with the
+  ones that differ, and so is a `box-<seed>` folder that holds another simulation.
+- `combined/zZ_sS.h5` holds each redshift's and smoothing length's combined tables
+  ([output-files.md](output-files.md#box-sets)); `--combine` makes them again from the boxes that are done. The Plots
+  tab's *Voids of a box set* draws them, or `python/plot/plot_box_set.py --set /path/to/set`.
+- The app's twin dialog makes a set when its *Boxes* row says more than one.
+
 ### Other dark energy: `--w0`, `--wa`, `--no-dark-energy`
 
 A twin can start from the same initial conditions and expand differently: `--w0` and `--wa` set the dark energy's
-equation of state, w(a) = w0 + wa (1 - a) (with `--code pm` or `swift`), and `--no-dark-energy` leaves it out, with no
-curvature in its place (`--code pm`): an Einstein-de Sitter universe with the same matter, whose H today is 37.6
+equation of state, w(a) = w0 + wa (1 - a) (with `--code pm`, `tree` or `swift`), and `--no-dark-energy` leaves it out,
+with no curvature in its place (`--code pm` or `tree`): an Einstein-de Sitter universe with the same matter, whose H today is 37.6
 km/s/Mpc.
 
 ```bash
@@ -394,6 +501,67 @@ python3 python/plot/plot_anti_halos.py --twin /path/to/twin300 --mirror /path/to
   and 1.47 times its Lagrangian radius: the dashed lines in the figures.
 - Memory: both runs' positions, a label a grid point, and two meshes of the particles per axis (`--mesh`) for the
   correlation; history snapshots are read one pair at a time.
+
+### Zoom simulations: `lamina zoom`
+
+A twin of a large box holds massive clusters but few particles in each. `lamina zoom` simulates one of them again with
+2, 4 or 8 times the particles per axis (8, 64 or 512 times the mass resolution) and leaves the rest of the box in
+particles that grow with the distance, so the cluster still feels its surroundings. It needs a finished twin with its
+initial conditions, and nothing else: the region, the initial conditions and the N-body run are built in.
+
+```bash
+./lamina zoom /path/to/twin1gpc --list
+./lamina zoom /path/to/twin1gpc --halo 1 --write-only
+./lamina zoom /path/to/twin1gpc --halo 1 --redshifts 1,0.5,0
+./lamina zoom /path/to/twin1gpc/zoom_halo1_4x --report
+```
+
+- `--list` finds the clusters of the twin's snapshot closest to z = 0 (`--snapshot N` for another): friends-of-friends
+  groups at 0.2 spacings, their centres and M200c. `--halo N` takes one of the list, `--mass M` the one closest to a
+  mass in Msun, and `--at x,y,z --radius R` any other place, a void or a filament.
+- The region is the lattice sites of all particles that end within 5 R200c (`--trace`, or `--radius` in Mpc/h), with two
+  sites around them. Around it come shells of particles 2, 4, ... times larger, each at least 6 of its own sides thick.
+  `--write-only` says how many particles and how much memory that takes.
+- The initial conditions keep the twin's waves exactly (interpolated between its sites with the lattice's own waves) and
+  add the smaller ones the finer particles can hold, with the twin's linear power (`--zoom-seed` picks other ones). They
+  hold the finest particles as `PartType1`, larger ones as types 2 to 5, and each particle's lattice site
+  (`LatticeCoordinates`).
+- The run is a tree and mesh solver: the mesh gives the smooth part of gravity and an octree the rest, with time steps for
+  each particle (`--mesh`, and `--softening`, 1/60 of each particle's own spacing). It writes a restart file every
+  `--restart-minutes` (30), and `--continue` goes on from it. `--code gadget4` writes Gadget-4's settings instead.
+- `--report` (also at the end of a run) sets the cluster beside the twin's: mass, radius, density profile and how close
+  larger particles come, in `cluster.json` too. Results hold inside the nearest larger particle. At another redshift
+  (`--snapshot N`) it follows the cluster's matter back, and compares with the twin's snapshot of that time if it has one.
+  `python3 python/plot/plot_zoom.py <zoom folder>` draws both profiles; `--map` adds a map of the cluster's density, the
+  mean along the line of sight through the window, which PS-DTFE makes on 1024 cells a side (`--cells`), and
+  `--twin-map` the twin's own map of the same place (PS-DTFE on the whole twin).
+- `PS-DTFE` and `DTFE` read all the particle types of such a snapshot by themselves, and PS-DTFE takes the lattice sites
+  in it as its Lagrangian positions. `zoom.json` has the options for a window around the cluster (`ps_dtfe`). Curved
+  cells (`--ps-elements quadratic`) and `--ps-lattice-ids` need one full lattice and refuse a zoom.
+- The tools that read a `snapdir_NNN` folder (`lamina run`, `plane`) take their unit of length and mean density from TNG's
+  one-mass snapshots: give a zoom to `PS-DTFE`, `DTFE` or `lamina stack --combined FILE --mpc-unit 1` instead.
+
+Measured on a 1.8e14 Msun cluster of a 42 Mpc/h box (64^3 particles, refined 2x) against the whole box with 128^3
+particles and the same small waves: M200c is 0.996 and M500c 1.011 times the whole box's, the mass within 0.2 to 5 Mpc/h of
+the centre agrees to 1.4%, and the centre lies 0.012 Mpc/h away. The nearest larger particle is at 5.3 R200c. The zoom
+has 0.44 million particles and took 5.4 minutes on 4 cloud cores, the whole box 2.1 million and about 40. The cluster of
+the 64^3 twin itself has 0.958 times the whole box's M200c.
+
+A massive one: the heaviest cluster of a 200 Mpc/h box (128^3 particles of 4.8e11 Msun, `--code pm`), refined 4x, has 1.21
+million particles of 7.5e9 Msun in the region and 2.2 million larger ones, and took 31 minutes on 4 cloud cores and 0.7 GB:
+
+| Cluster at z = 0 | M200c [Msun] | M500c [Msun] | particles inside R200c |
+| --- | --- | --- | --- |
+| `--code pm` twin | 1.56e15 | 0.82e15 | 3225 |
+| the same twin with `--code tree` | 1.73e15 | 1.14e15 | 3580 |
+| `lamina zoom --refine 4` | 1.81e15 | 1.09e15 | 239,682 |
+
+R200c is 2.57 Mpc, the centre lies 0.22 Mpc from the twin's, and the nearest larger particle is at 4.1 R200c.
+
+- Clusters come out lighter in a `--code pm` twin than in the zoom, whose centre is not softened by a mesh: the list is right
+  for choosing a cluster, and the zoom gives its mass.
+- PS-DTFE triangulates the exact lattice of a zoom about 3 times slower than displaced particles (24 against 7 seconds for 0.44
+  million on one thread); the tessellation cache keeps it for the next grid.
 
 ## Slice stacks
 

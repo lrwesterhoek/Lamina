@@ -97,6 +97,7 @@ script or a SLURM job. Its first start asks for the data folder and offers a dem
 | [docs/output-files.md](docs/output-files.md) | Every output file and its format |
 | [docs/environment.md](docs/environment.md) | The programs' environment variables |
 | [docs/tng.md](docs/tng.md) | IllustrisTNG: download, batch drivers, pipeline, slice stacks |
+| [docs/quijote.md](docs/quijote.md) | Quijote's 1000 Mpc/h boxes: download, set-up, running on them |
 | [docs/cluster.md](docs/cluster.md) | Slurm clusters (Snellius, Hábrók): setup with EESSI, job scripts, twins over several jobs |
 | [docs/launcher.md](docs/launcher.md) | The app, Explore, `dtfelib` and the analysis scripts |
 | [docs/developing.md](docs/developing.md) | Tests, conventions and developer switches |

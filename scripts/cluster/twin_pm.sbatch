@@ -6,9 +6,9 @@
 #
 # monofonIC makes the initial conditions (built by scripts/cluster/build.sh monofonic). A run that does not finish in
 # the job's time stops with a restart file; 'lamina twin' exits 75 and this script submits the next job, which goes on
-# from it (LAMINA_TWIN_MAX_JOBS, default 10, caps the chain). The 624^3 TNG300 twin took
-# 95 minutes on 10 Mac cores in 35 GB (the 3x mesh); on 64 to 192 cores, well under an hour. Set LAMINA_REPO (default
-# ~/Lamina) and, if not ~/lamina-tools, LAMINA_TOOLS.
+# from it (LAMINA_TWIN_MAX_JOBS, default 10, caps the chain). The 624^3 TNG300 twin takes 33 GB (the 3x mesh). It took 95
+# minutes on 10 Mac cores with the solver's first force; the present one is 4 times faster there. Set LAMINA_REPO
+# (default ~/Lamina) and, if not ~/lamina-tools, LAMINA_TOOLS.
 #SBATCH --job-name=lamina-twin-pm
 #SBATCH --nodes=1
 #SBATCH --ntasks=1

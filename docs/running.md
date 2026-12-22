@@ -52,7 +52,13 @@ took about 20% longer on 256^3 CAMELS particles.
   `.causticClass` strata, no `--ps-caustic-cusps`). On straight lattice cells these equal the Delaunay run's
   (`--per-tet-gradient`) to float rounding. It does not combine with `--partition` (it works in x slabs of its own,
   so the partition planner does not run), `--sample-points`, `--serve` or `--ps-halo-release`. The grid is summed in
-  x slabs sized to `LAMINA_LATTICE_SLAB_GB` (default a quarter of RAM).
+  x slabs (`LAMINA_LATTICE_SLAB_GB` gives their size; else they fill what the particles and the grids leave of 70% of
+  RAM, up to a quarter of it), and the log says beforehand how much memory the run takes.
+- With `--ps-lattice-ids` on a Gadget, Arepo or SWIFT HDF5 snapshot that has no initial positions of its own, the
+  particles are read straight onto their lattice sites, 24 bytes a site (36 when its positions are float64), instead of
+  into the general particle list (132 bytes a particle at its peak), and the grids are the same: a 910^3 box takes 48 GB
+  of a 64 GB machine with 1024^3 grids of the density and velocity (41 with the thinnest slabs), instead of 100.
+  `LAMINA_LATTICE_DIRECT=0` goes back to the list.
 - `--grid-window` works as on the Delaunay path (wrapping across the box edge): only the elements that reach the
   window are cut, and the window holds the full run's cells. With no tessellation to build or load this is fast: a
   4 x 4 Mpc/h window one cell thick of a 96^3-particle box took 0.4 s, against 36 s for the whole 96^3 grid. On
@@ -60,7 +66,8 @@ took about 20% longer on 256^3 CAMELS particles.
   cells; a 5 x 5 Mpc/h patch one cell thick took 11-19 s, nearly all of it reading the snapshot and placing the
   particles (the cut itself 0.3 s). The zoom's gradient and dispersion add about 40% to the cut.
 - With `--tessellation-cache DIR` the run keeps the placed lattice there (`lattice_<key>.bin`: each site's
-  displacement in double and velocity in float, 36 bytes a particle, 4.8 GB for 512^3), keyed by the snapshot (its
+  position and velocity in float, 24 bytes a particle, 3.2 GB for 512^3; 36 bytes, with the displacement in double, when
+  the snapshot's positions are float64 or the particles did not come straight from it), keyed by the snapshot (its
   size and time), the initial-conditions file, the units, the box and the site options. The next lattice run with
   the same inputs reads that file instead of the snapshot and only cuts: the same cells. On CAMELS the 5 x 5 Mpc/h
   patch then took 3.8 s instead of 11.3 s and 5.2 GB instead of 17.7 GB; the run that writes the file takes about 4 s
@@ -79,6 +86,8 @@ took about 20% longer on 256^3 CAMELS particles.
   it tries each divisor of n on about 100,000 particles and keeps the one whose sites lie closest to the initial
   positions (the log names it), so it needs those positions (`--ps-lagrangian-input` or the snapshot's own).
 - `./lamina twin` makes such a run for a TNG box: see [tng.md](tng.md#a-lattice-twin-for-curved-cells).
+  A zoom simulation of one of its clusters ([`lamina zoom`](tng.md#zoom-simulations-lamina-zoom)) has particles of
+  several sizes and takes the straight cells.
 - `--ps-fold-levels L` (default 0) halves a sub-cube again where a fold crosses it. On the tests this closed only
   about 20% of the gap to the curved cell's own limit for 1.7 to 4 times the time; a higher `--ps-subdivide` gains
   more for the same time. On a smooth Zel'dovich box it changed nothing.

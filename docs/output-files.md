@@ -153,10 +153,35 @@ the critical points' height pdf, fit and cdf, eigenvalue percentiles, tidal alig
 KDEs, contour levels, Gaussian fits, the GRF theory curves), `./lamina slices` (`plot_DTFE`, `plot_PS_DTFE`: the
 middle slices, arrows and their statistics), `./lamina skeleton` (`plot_caustic_skeleton`),
 `./lamina basins`, `./lamina convergence --pair` and `./lamina anti-halos` (`plot_void_basins`, `plot_void_pairs`,
-`plot_anti_halos`: these keep their table beside the figures),
+`plot_anti_halos`: these keep their table beside the figures), `./lamina zoom --report` (`plot_zoom`: `cluster.json` in
+the zoom's folder),
 `./lamina pointmaps plane|stack` (`plot_pointeval*`: point-evaluated planes, a stack's slices and slab means), and
 `./lamina redshifts` (a simulation's snapshot -> redshift table, each snapshot folder's own header redshift and the
 box; `dtfelib.config` reads the box of a simulation it does not list and checks the ladder through it).
+
+## Box sets
+
+`./lamina box-set <folder>` ([tng.md](tng.md#many-boxes-lamina-box-set)) writes:
+
+| File | Holds |
+| --- | --- |
+| `set.json` | The set's settings, seeds and `--keep` |
+| `box-<seed>/` | A twin folder (`twin.json`, `output/`, and `ics/`, `grids/<nnn>/` with `--keep`), and `logs/` with every step's log |
+| `box-<seed>/tables/zZ_sS_population.h5`, `..._profiles.h5`, `..._voids.h5` | The box's void size functions, stacked profiles and catalogue at redshift Z, smoothed over S Mpc |
+| `combined/zZ_sS.h5` | The set together, such as `z0.00_s5.91.h5` |
+
+In a combined table the size functions are means over the boxes and come with `<name>_err`, the error of that mean from
+the scatter between the boxes, and `<name>_scatter`, the scatter of a single box. The profiles are means over all voids of
+the set; their `<name>_err` comes from leaving out one box at a time (NaN where fewer than two boxes have a void):
+
+| Dataset | Holds |
+| --- | --- |
+| `radii_mpc`, `n_cum`; `edges_mpc`, `dn_dlnr` | All distinct voids by their radius R_v: the number density above R, and per ln R in bins (Mpc^-3) |
+| `sf_n_cum`, `sf_dn_dlnr`, `sf_theory_...` | The same by the radius within which the mean density is 0.2, as the linear-theory size function counts voids, and that theory (`sf_theory_r_mpc`; `..._binned` over the same bins) |
+| `<name>_boxes`, `<name>_count`, `<name>_poisson` | Every box's own numbers, the voids counted in all boxes, and the Poisson error of the mean |
+| `bins`, `density`, `v_r`, `v_r_linear`, `single` | The profiles stacked in `profile_edges` of R_v, against the distance in R_v: density, radial velocity, linear theory's velocity, single-stream share |
+| `r_v`, `r_v_box`, `e`, `p`, `e_box`, `e_median`, `p_median` | The voids one by one with their box, and the shapes of the well-resolved ones |
+| `seeds`, `voids_per_box`, `single_stream_per_box` | Per box |
 
 ## Point outputs
 

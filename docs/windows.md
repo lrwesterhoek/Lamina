@@ -40,7 +40,7 @@ in the WSL2 file system; keep grids in `~` there.
 Install MSYS2 (https://www.msys2.org), open the **MSYS2 UCRT64** shell and install the toolchain and libraries:
 
 ```bash
-pacman -S make git zip mingw-w64-ucrt-x86_64-{gcc,pkgconf,cgal,boost,hdf5,fftw,gsl,gmp,mpfr,libdeflate,tbb}
+pacman -S make git zip mingw-w64-ucrt-x86_64-{gcc,pkgconf,cgal,boost,hdf5,fftw,gsl,gmp,mpfr,libdeflate,tbb,blosc}
 pacman -S mingw-w64-ucrt-x86_64-{qt6-base,qt6-shadertools,vulkan-headers}          # the app
 pacman -S mingw-w64-ucrt-x86_64-python-{numpy,h5py,scipy,matplotlib,psutil}        # figures, tests
 ```

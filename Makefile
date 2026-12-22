@@ -67,7 +67,7 @@ else ifeq ($(PLATFORM),linux)
     HDF5_EXTRA_LIB := $(if $(EBROOTHDF5),,$(firstword $(wildcard /usr/lib/*/hdf5/serial)))
     CC := $(shell which g++ 2>/dev/null || which clang++ 2>/dev/null || echo "g++")
 else ifeq ($(PLATFORM),windows)
-    # MSYS2 (pacman -S mingw-w64-ucrt-x86_64-{toolchain,cgal,boost,hdf5,fftw,gsl,qt6-base,qt6-shadertools,libdeflate}):
+    # MSYS2 (pacman -S mingw-w64-ucrt-x86_64-{toolchain,cgal,boost,hdf5,fftw,gsl,qt6-base,qt6-shadertools,libdeflate,blosc}):
     # every library under $MINGW_PREFIX (/ucrt64)
     WIN_PREFIX ?= $(or $(MINGW_PREFIX),/ucrt64)
     GSL_PATH   = $(WIN_PREFIX)
@@ -376,6 +376,29 @@ ifeq ($(HAVE_LIBDEFLATE),1)
     BASE_LIBS += -ldeflate
 endif
 
+# c-blosc (optional): snapshots stored with HDF5's Blosc filter (Quijote, CAMELS) read without HDF5's plug-ins
+# (src/hdf5_filters.h). BLOSC=auto (default) uses it when found, BLOSC=0 leaves it out, BLOSC=1 requires it;
+# BLOSC_PATH_OVERRIDE=/path points elsewhere. Only the objects that read HDF5 snapshots (input_output, lamina's
+# h5util) see it, and a stamp file rebuilds just those on a toggle.
+BLOSC ?= auto
+ifeq ($(PLATFORM),macos)
+    BLOSC_PATH := $(or $(BLOSC_PATH_OVERRIDE),$(BREW_PREFIX)/opt/c-blosc)
+else ifeq ($(PLATFORM),windows)
+    BLOSC_PATH := $(or $(BLOSC_PATH_OVERRIDE),$(WIN_PREFIX))
+else
+    BLOSC_PATH := $(or $(BLOSC_PATH_OVERRIDE),$(EBROOTBLOSC),/usr)
+endif
+HAVE_BLOSC := $(if $(filter 1,$(BLOSC)),1,$(if $(filter auto,$(BLOSC)),$(if $(wildcard $(BLOSC_PATH)/include/blosc.h),1,0),0))
+ifeq ($(HAVE_BLOSC),1)
+    BLOSC_FLAGS = -DLAMINA_HAVE_BLOSC
+    BLOSC_LIBS  = -lblosc
+    ifneq ($(BLOSC_PATH),/usr)
+        BLOSC_FLAGS += $(call sysinc,$(BLOSC_PATH)/include)
+        BLOSC_LIBS  := $(call syslib,$(BLOSC_PATH)) $(BLOSC_LIBS)
+    endif
+    BASE_LIBS += $(BLOSC_LIBS)
+endif
+
 # TBB-parallel Delaunay insertion (CGAL Parallel_tag, CGAL_triangulation/triangulation.cpp); the result is the
 # same Delaunay tessellation. 'auto': compiled in when tbb is installed; TBB=0 forces it off, TBB=1 requires it.
 # The DT type changes with it, so o_ps/ is stamped and wiped on a toggle. Override the location with TBB_PATH_OVERRIDE=/path.
@@ -512,7 +535,7 @@ HEADERS_2 = $(addprefix CGAL_triangulation/, CGAL_include_2D.h CGAL_include_3D.h
 # One object per NAME.deps below: the standard programs in $(OBJ_DIR), the PS programs in $(OBJ_DIR_PS)
 # (COMPILE_FLAGS_PS: -DPHASE_SPACE) and the library (position-independent *_l objects). NAME.deps lists an object's
 # source first, then the files it is rebuilt for (under $(SRC)); the compiler's .d files complete the lists.
-IO_SOURCES = $(addprefix io/, input_output.h gadget_reader_header.cc gadget_reader_binary.cc gadget_reader_HDF5.cc text_io.cc binary_io.cc)
+IO_SOURCES = $(addprefix io/, input_output.h gadget_reader_header.cc gadget_reader_binary.cc gadget_reader_HDF5.cc text_io.cc binary_io.cc) gadget_binary.h hdf5_filters.h
 TRIANG_HEADERS = $(addprefix CGAL_triangulation/, triangulation_common.h triangulation_miscellaneous.h field_computation.h sample_eval.h padding_test.h my_function.h CGAL_include_2D.h CGAL_include_3D.h vertexData.h particle_data_traits.h) define.h particle_data.h user_options.h box.h quantities.h Pvector.h message.h math_functions.h miscellaneous.h ps_point_eval.h thread_count.h
 # The parts of the three split units, relative to $(SRC): each root (DTFE.cpp, auto_tune.cc,
 # CGAL_triangulation/ps_interpolation.cc) includes its parts in order and is still ONE object; a part is never
@@ -568,6 +591,13 @@ endef
 $(foreach n,DTFE triangulation main $(PROGRAM_TAIL),$(eval $(call cxx_rule,$(OBJ_DIR)/$(n),$(n),COMPILE_FLAGS)))
 $(foreach n,DTFE triangulation main $(PROGRAM_TAIL),$(eval $(call cxx_rule,$(OBJ_DIR_PS)/$(n),$(n),COMPILE_FLAGS_PS)))
 $(foreach n,DTFE triangulation scratch_alloc_stub $(CC_STEMS) auto_tune input_output $(TRIANG_STEMS),$(eval $(call cxx_rule,$(OBJ_DIR)/$(n)_l,$(n),COMPILE_FLAGS)))
+
+# c-blosc (BLOSC, above): its flag for the snapshot reader only; the stamp, named by the mode, rebuilds it on a toggle
+$(OBJ_DIR)/input_output$(OBJ_EXT) $(OBJ_DIR)/input_output_l$(OBJ_EXT) $(OBJ_DIR_PS)/input_output$(OBJ_EXT): DTFE_INC += $(BLOSC_FLAGS)
+$(OBJ_DIR)/input_output$(OBJ_EXT) $(OBJ_DIR)/input_output_l$(OBJ_EXT): $(OBJ_DIR)/.blosc_$(HAVE_BLOSC)
+$(OBJ_DIR_PS)/input_output$(OBJ_EXT): $(OBJ_DIR_PS)/.blosc_$(HAVE_BLOSC)
+%/.blosc_$(HAVE_BLOSC):
+	@$(MKDIR_P) $(@D) && rm -f $(@D)/.blosc_* && touch $@
 
 # kdtree2 keeps flags of its own (-ffast-math, none of the project's defines); one object per build
 $(OBJ_DIR)/kdtree2$(OBJ_EXT) $(OBJ_DIR_PS)/kdtree2$(OBJ_EXT) $(OBJ_DIR)/kdtree2_l$(OBJ_EXT): $(SRC)/kdtree/kdtree2.hpp $(SRC)/kdtree/kdtree2.cpp Makefile
@@ -640,14 +670,14 @@ library-build: set_directories set_directories_2 copy_headers $(LIBRARY_OBJS) $(
 # C++20, separate from the DTFE objects. -ffp-contract=off with every compiler: the smoothing and the sums keep
 # numpy/scipy's own rounding, so 'lamina voids --python' rebuilds the Python pipeline's catalogues.
 LAMINA_OBJ_DIR = ./o_lamina
-LAMINA_NAMES = lamina_main voids extrema spectral catalogue_io grid_input json_impl util fieldset pointstack tool_coarse bricks tool_bricks disk_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate tool_basins tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos halo_env halo_branches splashback tool_haloassembly tool_phasehalos tool_tidaltorque tool_satellites tool_slices tool_export tool_run runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_job critical tool_critical jobrun jobqueue launcher_text jobs_find jobs_setup explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_view3d tess_cache tool_explore tool_twin expansion twin_pm fof tool_antihalos tool_streams
+LAMINA_NAMES = lamina_main voids extrema spectral catalogue_io grid_input json_impl util fieldset pointstack tool_coarse bricks tool_bricks disk_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate tool_basins tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos halo_env halo_branches splashback tool_haloassembly tool_phasehalos tool_tidaltorque tool_satellites tool_slices tool_export tool_run runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_job critical tool_critical jobrun jobqueue launcher_text jobs_find jobs_setup explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_view3d tess_cache tool_explore tool_twin tool_box_set expansion twin_pm pm_force batch_fft fof tool_antihalos tool_streams quijote tool_quijote treepm treepm_run zoom_ics halo_so tool_zoom
 LAMINA_OBJS = $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(LAMINA_NAMES)))
 LAMINA_OPENMP = $(if $(filter macos,$(PLATFORM)),-fopenmp=libomp,-fopenmp)
 LAMINA_FLAGS = $(if $(filter debug,$(BUILD_MODE)),-O0 -g3,-O3 -DNDEBUG) -std=c++20 $(LAMINA_OPENMP) -ffp-contract=off \
                -Wall -Wno-sign-compare -MMD -MP $(ARCH_FLAGS) $(DEBUG_FLAGS) $(EXTRA_FLAGS) $(MACOS_ISYSROOT) $(WIN_DEFS)
 # (Boost.JSON from 1.87 formats numbers with Boost.Charconv, a library of its own: MSYS2's Boost)
 BOOST_CHARCONV = $(if $(filter windows,$(PLATFORM)),$(if $(wildcard $(BOOST_PATH)/lib/libboost_charconv$(BOOST_SFX).*),-lboost_charconv$(BOOST_SFX)))
-LAMINA_LIBS = $(LIBRARIES) -lhdf5 $(filter -lmpi,$(HDF5_LIBS)) -lboost_program_options$(BOOST_SFX) $(BOOST_CHARCONV) $(filter -lfftw3f_threads,$(FFTW_THREADS_LIBS)) -lfftw3f $(filter -lfftw3_threads,$(FFTW_THREADS_LIBS)) -lfftw3 -lgsl -lgslcblas -lm
+LAMINA_LIBS = $(LIBRARIES) -lhdf5 $(filter -lmpi,$(HDF5_LIBS)) $(BLOSC_LIBS) -lboost_program_options$(BOOST_SFX) $(BOOST_CHARCONV) $(filter -lfftw3f_threads,$(FFTW_THREADS_LIBS)) -lfftw3f $(filter -lfftw3_threads,$(FFTW_THREADS_LIBS)) -lfftw3 -lgsl -lgslcblas -lz -lm
 # Windows: lamina and lamina-app link the POSIX shims and the manifest too
 LAMINA_WIN_OBJS = $(if $(filter windows,$(PLATFORM)),$(LAMINA_OBJ_DIR)/win_compat$(OBJ_EXT) $(LAMINA_OBJ_DIR)/lamina_res$(OBJ_EXT))
 LAMINA_LIBS += $(WIN_LIBS)
@@ -658,6 +688,15 @@ lamina$(EXE_EXT): $(LAMINA_OBJS) $(LAMINA_WIN_OBJS)
 
 $(LAMINA_OBJ_DIR)/%$(OBJ_EXT): $(SRC)/analysis/%.cc Makefile | $(LAMINA_OBJ_DIR)
 	$(CC) $(LAMINA_FLAGS) $(INCLUDES) -c $< -o $@
+
+# (h5util alone opens snapshots: c-blosc's flag and its stamp, as input_output's above)
+$(LAMINA_OBJ_DIR)/h5util$(OBJ_EXT): INCLUDES += $(BLOSC_FLAGS)
+$(LAMINA_OBJ_DIR)/h5util$(OBJ_EXT): $(LAMINA_OBJ_DIR)/.blosc_$(HAVE_BLOSC)
+# the tree solver's force sums: fused multiply-adds and vectorised square roots (its results are checked against an
+# exact sum, not bit by bit)
+$(LAMINA_OBJ_DIR)/treepm$(OBJ_EXT): LAMINA_FLAGS += -ffp-contract=fast -fno-math-errno -fno-trapping-math
+# the particle-mesh force and its transforms: fused multiply-adds where the CPU has them (nothing there copies NumPy's rounding)
+$(LAMINA_OBJ_DIR)/pm_force$(OBJ_EXT) $(LAMINA_OBJ_DIR)/batch_fft$(OBJ_EXT): LAMINA_FLAGS += -ffp-contract=fast
 
 $(LAMINA_OBJ_DIR):
 	@mkdir -p $@
@@ -674,8 +713,8 @@ $(LAMINA_OBJ_DIR)/lamina_res$(OBJ_EXT): $(SRC)/win/lamina.rc $(SRC)/win/lamina.m
 # Built on lamina's library objects. Qt comes from pkg-config (Homebrew: brew install qt; Debian/Ubuntu:
 # qt6-base-dev). No moc: the app's classes use lambdas and plain callbacks, not Qt's signal macros.
 APP_OBJ_DIR = ./o_app
-APP_NAMES = app_main app_icon runs_tab running_tab run_panel widgets widget_dump job_tabs job_tabs_build job_tabs_specs job_tabs_advanced job_tabs_check figures_tab figure_export setup_dialog explore_canvas explore_tab explore_voids_ui explore_critical_ui explore_flow_ui explore_grid_ui explore_nested_ui explore_save figure_draw explore_zoom_ui explore_server_ui volume_rhi volume_check gpu_sums view3d_ui explore_3d_ui twin_dialog
-APP_LAMINA = runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot jobrun jobqueue launcher_text jobs_find jobs_setup h5util util proc json_impl explore_data explore_view explore_slice explore_contours explore_voids explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_meanfield spectral tess_cache query_client fieldset manifest npstats pointstack bricks expansion
+APP_NAMES = app_main app_icon runs_tab running_tab run_panel widgets widget_dump job_tabs job_tabs_build job_tabs_specs job_tabs_advanced job_tabs_check figures_tab figure_export setup_dialog explore_canvas explore_tab explore_voids_ui explore_critical_ui explore_flow_ui explore_grid_ui explore_nested_ui explore_save figure_draw explore_zoom_ui explore_server_ui volume_rhi volume_check gpu_sums view3d_ui explore_3d_ui twin_dialog quijote_dialog zoom_dialog
+APP_LAMINA = runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot jobrun jobqueue launcher_text jobs_find jobs_setup h5util util proc json_impl explore_data explore_view explore_slice explore_contours explore_voids explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_meanfield spectral tess_cache query_client fieldset manifest npstats pointstack bricks expansion quijote
 APP_OBJS = $(addprefix $(APP_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(APP_NAMES)))
 QT_PKG = Qt6Widgets
 QT_PKG_CONFIG = pkg-config
@@ -719,7 +758,7 @@ endif
 
 lamina-app$(EXE_EXT): $(APP_OBJS) $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(APP_LAMINA))) $(LAMINA_WIN_OBJS)
 	@[ -n "$(QT_LIBS)" ] || { echo ">> lamina-app needs Qt 6 (pkg-config $(QT_PKG)): brew install qt / apt install qt6-base-dev"; exit 1; }
-	$(CC) $(LAMINA_FLAGS) $^ $(QT_LIBS) $(LAMINA_LIBS) -lz $(if $(filter windows,$(PLATFORM)),-mwindows) -o $@
+	$(CC) $(LAMINA_FLAGS) $^ $(QT_LIBS) $(LAMINA_LIBS) $(if $(filter windows,$(PLATFORM)),-mwindows) -o $@
 
 $(APP_OBJ_DIR)/%$(OBJ_EXT): $(SRC)/app/%.cc Makefile | $(APP_OBJ_DIR)
 	@[ -n "$(QT_CFLAGS)" ] || { echo ">> lamina-app needs Qt 6 (pkg-config $(QT_PKG)): brew install qt / apt install qt6-base-dev"; exit 1; }
@@ -790,6 +829,11 @@ deps-check:
 		printf '   OK       %-12s %s (optional: the tessellation cache codec)\n' "libdeflate" "$(LIBDEFLATE_PATH)/include/libdeflate.h"; \
 	else \
 		printf '   optional %-12s not found: the tessellation cache uses zlib (brew install libdeflate / apt-get install libdeflate-dev)\n' "libdeflate"; \
+	fi; \
+	if [ "$(HAVE_BLOSC)" = 1 ]; then \
+		printf '   OK       %-12s %s (optional: Blosc-compressed snapshots, Quijote and CAMELS)\n' "c-blosc" "$(BLOSC_PATH)/include/blosc.h"; \
+	else \
+		printf '   optional %-12s not found: Quijote and CAMELS snapshots need HDF5 plug-ins without it (brew install c-blosc / apt-get install libblosc-dev)\n' "c-blosc"; \
 	fi; \
 	if [ "$$fail" -eq 1 ]; then \
 		echo ""; \

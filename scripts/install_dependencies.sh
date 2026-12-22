@@ -110,7 +110,7 @@ install_macos() {
 
     # fftw: the interlacing and the analysis' transforms; llvm + libomp: the Makefile prefers Homebrew clang++
     # (Apple's clang has no bundled OpenMP runtime, so a plain CLT setup fails on -fopenmp); qt: the app (lamina-app)
-    PACKAGES=(gsl boost cgal tbb mpfr hdf5 gmp fftw libdeflate llvm libomp qt)
+    PACKAGES=(gsl boost cgal tbb mpfr hdf5 gmp fftw libdeflate c-blosc llvm libomp qt)
     
     for package in "${PACKAGES[@]}"; do
         if brew list "$package" &> /dev/null; then
@@ -143,6 +143,7 @@ install_ubuntu_debian() {
         libgmp-dev \
         libfftw3-dev \
         libdeflate-dev \
+        libblosc-dev \
         qt6-base-dev qt6-base-private-dev qt6-shadertools-dev qt6-svg-dev libvulkan-dev
     
     print_success "All dependencies installed successfully!"
@@ -175,6 +176,7 @@ install_fedora_rhel() {
         hdf5-devel \
         gmp-devel \
         fftw-devel \
+        blosc-devel \
         qt6-qtbase-devel qt6-qtbase-private-devel qt6-qtshadertools-devel qt6-qtsvg-devel
     
     print_success "All dependencies installed successfully!"
@@ -198,6 +200,7 @@ install_arch() {
         gmp \
         fftw \
         libdeflate \
+        blosc \
         qt6-base qt6-shadertools qt6-svg
     
     print_success "All dependencies installed successfully!"
@@ -218,6 +221,7 @@ install_opensuse() {
         gmp-devel \
         fftw3-devel \
         libdeflate-devel \
+        blosc-devel \
         qt6-base-devel qt6-base-private-devel qt6-shadertools-devel qt6-svg-devel
     
     print_success "All dependencies installed successfully!"

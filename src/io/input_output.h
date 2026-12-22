@@ -315,27 +315,3 @@ void checkFileOperations(std::fstream & file,
     else if ( file.fail() )
         error << "The " << operationName << " file operation has failed. A format error has happened. There are two possible causes for the error: you were trying to read a number, but an alphabetical character was found or you got to the end of the file before being able to read all the data." << MESSAGE::EndError;
 }
-
-
-// Reverses 'n' bytes in place to convert a single value between endiannesses.
-inline void ByteSwap(unsigned char * b, int n)
-{
-	int i = 0;
-	int j = n-1;
-	while (i<j)
-	{
-		std::swap(b[i], b[j]);
-		i++, j--;
-	}
-}
-// Swaps the endianness of each of the 'elements' values in array 'x'.
-template <typename T>
-void ByteSwapArray(T *x, size_t const elements)
-{
-	int size = sizeof(x[0]);
-	for (size_t i=0; i<elements; ++i)
-		ByteSwap( (unsigned char *) &(x[i]), size );
-}
-
-#define BYTESWAP(x) ByteSwap( (unsigned char *) &x, sizeof(x) )
-

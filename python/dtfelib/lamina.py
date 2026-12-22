@@ -18,6 +18,14 @@ def binary() -> Path:
     return p
 
 
+def program(name: str) -> Path:
+    """Another of the repository's programs (PS-DTFE, DTFE): in $LAMINA_BIN_DIR, else in the repository."""
+    p = Path(os.environ.get("LAMINA_BIN_DIR") or REPO) / name
+    if not p.is_file():
+        raise FileNotFoundError(f"{p} is not built: run 'make {name}' in {REPO}")
+    return p
+
+
 def run(cmd: str, *args, say=print) -> str:
     """Run 'lamina <cmd> <args>'; its progress lines go through 'say' (indented). RuntimeError with its last line when
     it fails. Returns what it printed on stderr."""

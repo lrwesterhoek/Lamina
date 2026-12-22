@@ -9,9 +9,11 @@
 //   lamina-app --dump-tabs FILE.json                 load jobs into the job tabs, then print every tab's widgets (tests)
 //   lamina-app --explore-steps FILE.json             drive the Explore tab step by step, print its state (tests)
 //   lamina-app --dump-twin FILE.json                 fill the Lattice twin dialog, print its widgets and job (tests)
+//   lamina-app --dump-quijote FILE.json              the same of the Quijote box dialog (tests)
 #include <cstdio>
 #include <cstdlib>
 #include <iostream>
+#include <map>
 #include <string>
 #include <optional>
 #include <tuple>
@@ -92,7 +94,9 @@
 #include "widget_dump.h"
 #include "running_tab.h"
 #include "setup_dialog.h"
+#include "quijote_dialog.h"
 #include "twin_dialog.h"
+#include "zoom_dialog.h"
 #include "runs_tab.h"
 #include "explore_canvas.h"
 #include "explore_tab.h"
@@ -119,6 +123,7 @@ using lamina::app::SetupDialog;
 using lamina::app::TwinDialog;
 using lamina::app::JobToRun;
 using lamina::app::twin_job;
+using lamina::app::ZoomDialog;
 
 struct Options {
     std::string root;
@@ -127,7 +132,7 @@ struct Options {
     bool dump_runs = false, dump_voids = false;
     bool dump_running = false;
     std::string screenshot;
-    std::string run_steps, run_queue, dump_tabs, dump_setup, dump_twin, explore_steps, volume_check, gpu_check;
+    std::string run_steps, run_queue, dump_tabs, dump_setup, dump_twin, dump_quijote, explore_steps, volume_check, gpu_check;
     std::string make_icon, iconset;
     std::string draw_figure, draw_figure_out;
     bool setup = false;
@@ -154,7 +159,10 @@ const char* kUsage =
     "mean-field gradient planes it lists ({output, planes: [[axis, index]], kept_gb}) on the CPU and the GPU and prints\n"
     "how far apart they are and their times (tests). --dump-twin FILE.json fills the Lattice twin dialog ({data_root,\n"
     "sim, particles, redshifts, folder, check, monofonic, gadget, ics_only, run, use}) and prints its widgets, the job\n"
-    "its Run button hands the run panel and, with use, the Grids tab's own-file job after its Use button (tests).\n"
+    "its Run button hands the run panel and, with use, the Grids tab's own-file job after its Use button (tests); with\n"
+    "zoom ({twin, find, row, refine, redshifts, folder, estimate, run, use}) the same of the Zoom dialog instead.\n"
+    "--dump-quijote FILE.json does so for the Quijote box dialog ({data_root, set, run, into, snapdir_00X, ics,\n"
+    "delete_source, set_up, use, grab: FILE.png}).\n"
     "--make-icon OUT.png [--iconset DIR]\n"
     "draws the app's icon (1024 px; DIR: the sizes of a macOS .iconset) and quits (scripts/install_gui_app.sh).\n"
     "--draw-figure FOLDER OUT draws a saved figure's folder (kept with LAMINA_KEEP_FIGURE_DATA=1) into OUT with the\n"
@@ -191,6 +199,8 @@ bool parse(int argc, char** argv, Options& o) {
             o.setup = true;
         } else if (a == "--dump-setup") {
             if (!value(o.dump_setup)) return false;
+        } else if (a == "--dump-quijote") {
+            if (!value(o.dump_quijote)) return false;
         } else if (a == "--dump-twin") {
             if (!value(o.dump_twin)) return false;
         } else if (a == "--explore-steps") {
@@ -351,6 +361,7 @@ public:
         tabs_->run_setup = [this] { run_setup(); };
         tabs_->run_setup_page = [this](int page) { run_setup(page); };
         tabs_->run_twin = [this] { run_twin(); };
+        tabs_->run_quijote = [this] { run_quijote(); };
         build_menus();
         if (settings_) tabs_->set_advanced_start(settings_->value("advanced_settings").toString() == "true");
         tabs_->start();
@@ -406,7 +417,7 @@ public:
         if (kind == "data") return 0;
         capped_ = true;
         const bool heavy = kind == "grids" || kind == "custom" || kind == "pipeline" || kind == "voids" ||
-                           kind == "meanfield" || kind == "twin";          // (~17 GB at 1024^3: no void or critical-point search beside it)
+                           kind == "meanfield" || kind == "twin" || kind == "zoom";          // (~17 GB at 1024^3: no void or critical-point search beside it)
         const int64_t freed = explore_->job_started(heavy), mapped = lamina::explore::last_closed_mapped();
         if (freed >= (int64_t(1) << 28) || mapped >= (int64_t(1) << 30))
             statusBar()->showMessage(let_go_text("Explore let go of %1 GB of cached grids for the job", freed, mapped), 8000);
@@ -716,6 +727,24 @@ public:
         lamina::app::TwinDialog dlg(this, tabs_->data_root_text());
         dlg.start_job = [this](lamina::app::JobToRun job) { return !panel_->running() && panel_->start(std::move(job)); };
         dlg.use_snapshot = [this](const std::string& snap, const std::string& out) { tabs_->use_twin_snapshot(snap, out); };
+        dlg.open_zoom = [this](const std::string& twin) { run_zoom(twin); };
+        dlg.exec();
+    }
+    // ... and the zoom simulation of one of its clusters (zoom_dialog.cc)
+    void run_zoom(const std::string& twin) {
+        lamina::app::ZoomDialog dlg(this, twin);
+        dlg.start_job = [this](lamina::app::JobToRun job) { return !panel_->running() && panel_->start(std::move(job)); };
+        dlg.use_zoom = [this](const std::string& folder) { tabs_->use_zoom(folder); };
+        dlg.searching = [this](bool on) {
+            if (!panel_->running()) job_memory(on, "zoom");
+        };
+        dlg.exec();
+    }
+    // the Data tab's Quijote box... (quijote_dialog.cc): its set-up goes to the run panel
+    void run_quijote() {
+        lamina::app::QuijoteDialog dlg(this, tabs_->data_root_text());
+        dlg.start_job = [this](lamina::app::JobToRun job) { return !panel_->running() && panel_->start(std::move(job)); };
+        dlg.use_simulation = [this](const std::string& sim) { tabs_->use_simulation(sim); };
         dlg.exec();
     }
     // the first launch: the setup, unless this is a working installation (jobs remembered, data folder there, the
@@ -1452,6 +1481,87 @@ int dump_setup(const std::string& path) {
     return 0;
 }
 
+// --dump-twin with "zoom": the Zoom dialog (zoom_dialog.cc) filled the same way, its clusters found, what a zoom takes, its
+// job and the Grids tab after its Use button (tests/py_lamina_new_methods_app_test.py)
+int dump_zoom(MainWindow& w, const json::object& req) {
+    auto str = [&](const char* k) {
+        const json::value* v = req.if_contains(k);
+        return v && v->is_string() ? std::string(v->as_string()) : std::string();
+    };
+    auto flag = [&](const char* k) {
+        const json::value* v = req.if_contains(k);
+        return v && v->is_bool() && v->as_bool();
+    };
+    ZoomDialog dlg(&w, str("twin"));
+    std::optional<JobToRun> handed;
+    dlg.start_job = [&](JobToRun job) {
+        handed = std::move(job);
+        return true;
+    };
+    bool used = false;
+    dlg.use_zoom = [&](const std::string& folder) { used = w.job_tabs()->use_zoom(folder); };
+    int searches = 0;
+    dlg.searching = [&](bool on) { searches += on ? 1 : -1; };
+    if (flag("find")) {
+        dlg.find_clusters();
+        dlg.wait();
+    }
+    if (const json::value* v = req.if_contains("row"); v && v->is_int64()) dlg.findChild<QTableWidget*>("clusters")->selectRow(int(v->as_int64()));
+    if (const json::value* v = req.if_contains("refine"); v && v->is_int64()) {
+        auto* c = dlg.findChild<QComboBox*>("refine");
+        c->setCurrentIndex(c->findData(int(v->as_int64())));
+    }
+    for (const char* k : {"redshifts", "folder"})
+        if (req.if_contains(k)) {
+            auto* e = dlg.findChild<QLineEdit*>(k);
+            e->setText(QString::fromStdString(str(k)));
+            emit e->textEdited(e->text());
+        }
+    json::object out{{"found", dlg.findChild<QLabel*>("result")->text().toStdString()}, {"searches", searches}};
+    if (flag("estimate")) {
+        dlg.estimate();
+        dlg.wait();
+    }
+    out["result"] = dlg.findChild<QLabel*>("result")->text().toStdString();
+    json::array rows, buttons, argv, steps;
+    auto* t = dlg.findChild<QTableWidget*>("clusters");
+    for (int i = 0; i < t->rowCount(); ++i) {
+        json::array row;
+        for (int k = 0; k < t->columnCount(); ++k) row.push_back(json::value(t->item(i, k)->text().toStdString()));
+        rows.push_back(row);
+    }
+    out["clusters"] = rows;
+    QPushButton *run = nullptr, *use = nullptr;
+    for (QPushButton* b : dlg.findChildren<QPushButton*>()) {
+        buttons.push_back(json::object{{"text", b->text().toStdString()}, {"enabled", b->isEnabled()}});
+        if (b->text() == "Run in the run panel") run = b;
+        if (b->text().startsWith("Use its last snapshot")) use = b;
+    }
+    out["buttons"] = buttons;
+    out["folder"] = dlg.settings().folder;
+    if (const std::string grab = str("grab"); !grab.empty()) {
+        dlg.show();
+        QApplication::processEvents();
+        dlg.grab().save(QString::fromStdString(grab), "PNG");
+    }
+    if (flag("run") && run && run->isEnabled()) run->click();
+    if (handed) {
+        for (const auto& st : handed->steps) steps.push_back(st.to_json());
+        out["job"] = json::object{{"kind", handed->kind}, {"steps", steps}, {"spec", handed->spec}};
+    }
+    if (flag("use") && use && use->isEnabled()) {
+        use->click();
+        JobTabs* tabs = w.job_tabs();
+        tabs->read_widgets();
+        json::array cmd, problems;
+        for (const auto& a : tabs->custom.command()) cmd.emplace_back(a);
+        for (const auto& [level, text] : tabs->custom.problems()) problems.push_back(json::array{level, text});
+        out["use"] = json::object{{"used", used}, {"custom", tabs->custom.to_dict()}, {"command", cmd}, {"problems", problems}};
+    }
+    std::cout << lamina::py_json_dumps(out) << std::endl;
+    return 0;
+}
+
 // --dump-twin: the Lattice twin dialog filled from a JSON file, its widgets, the job its Run button hands the run panel
 // (not run) and, with "use", the Grids tab's own-file job after its Use button (tests/py_lamina_new_methods_app_test.py)
 int dump_twin(MainWindow& w, const std::string& path) {
@@ -1464,6 +1574,7 @@ int dump_twin(MainWindow& w, const std::string& path) {
         std::cerr << "lamina-app: " << path << ": " << e.what() << std::endl;
         return 2;
     }
+    if (const json::value* z = req.if_contains("zoom"); z && z->is_object()) return dump_zoom(w, z->as_object());
     auto str = [&](const char* k, std::string& out) {
         const json::value* v = req.if_contains(k);
         if (v && v->is_string()) out = std::string(v->as_string());
@@ -1482,13 +1593,16 @@ int dump_twin(MainWindow& w, const std::string& path) {
         return true;
     };
     dlg.use_snapshot = [&](const std::string& snap, const std::string& out) { w.job_tabs()->use_twin_snapshot(snap, out); };
-    for (const char* k : {"sim", "code"})
+    for (const char* k : {"sim", "code", "keep"})
         if (str(k, s)) {
             auto* c = dlg.findChild<QComboBox*>(k);
             c->setCurrentIndex(c->findData(QString::fromStdString(s)));
+            emit c->activated(c->currentIndex());   // as the user's pick
         }
     if (const json::value* v = req.if_contains("particles"); v && v->is_number())
         dlg.findChild<QSpinBox*>("particles")->setValue(int(v->to_number<int64_t>()));
+    if (const json::value* v = req.if_contains("boxes"); v && v->is_number())
+        dlg.findChild<QSpinBox*>("boxes")->setValue(int(v->to_number<int64_t>()));
     for (const char* k : {"redshifts", "folder", "check", "monofonic", "gadget"})
         if (str(k, s)) {
             auto* e = dlg.findChild<QLineEdit*>(k);
@@ -1497,6 +1611,11 @@ int dump_twin(MainWindow& w, const std::string& path) {
         }
     if (const json::value* v = req.if_contains("ics_only"); v && v->is_bool())
         dlg.findChild<QCheckBox*>("ics_only")->setChecked(v->as_bool());
+    if (str("keep_later", s)) {   // the same row, picked once the folder is in
+        auto* c = dlg.findChild<QComboBox*>("keep");
+        c->setCurrentIndex(c->findData(QString::fromStdString(s)));
+        emit c->activated(c->currentIndex());
+    }
     QApplication::processEvents();
     json::array buttons;
     QPushButton *run = nullptr, *use = nullptr;
@@ -1505,6 +1624,7 @@ int dump_twin(MainWindow& w, const std::string& path) {
         if (b->text() == "Run in the run panel") run = b;
         if (b->text().startsWith("Use its last snapshot")) use = b;
     }
+    if (str("grab", s)) dlg.grab().save(QString::fromStdString(s), "PNG");
     json::object out{{"dialog", lamina::app::dump_widget(&dlg)}, {"buttons", buttons}};
     json::array argv;
     for (const auto& a : dlg.settings().argv("lamina")) argv.emplace_back(a);
@@ -1524,6 +1644,78 @@ int dump_twin(MainWindow& w, const std::string& path) {
         for (const auto& a : t->custom.command()) cmd.emplace_back(a);
         out["use"] = json::object{{"custom", t->custom.to_dict()}, {"tab", t->tabs()->currentIndex()},
                                   {"command", cmd}, {"page", lamina::app::dump_widget(t->tabs()->currentWidget())}};
+    }
+    std::cout << lamina::py_json_dumps(out) << std::endl;
+    return 0;
+}
+
+// --dump-quijote: the Quijote box dialog filled from a JSON file, its widgets, the download it asks for, the job its button
+// hands the run panel (not run) and, with "use", the Grids tab's job after its other button (tests/py_lamina_quijote_test.py)
+int dump_quijote(MainWindow& w, const std::string& path) {
+    std::ifstream in(path);
+    const std::string text{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    json::object req;
+    try {
+        req = lamina::parse_json(text).as_object();
+    } catch (const std::exception& e) {
+        std::cerr << "lamina-app: " << path << ": " << e.what() << std::endl;
+        return 2;
+    }
+    auto str = [&](const char* k) {
+        const json::value* v = req.if_contains(k);
+        return v && v->is_string() ? std::optional<std::string>(std::string(v->as_string())) : std::nullopt;
+    };
+    lamina::app::QuijoteDialog dlg(&w, str("data_root").value_or(""));
+    std::optional<JobToRun> handed;
+    bool used = false;
+    dlg.start_job = [&](JobToRun job) {
+        handed = std::move(job);
+        return true;
+    };
+    dlg.use_simulation = [&](const std::string& sim) { w.job_tabs()->use_simulation(sim), used = true; };
+    const auto png = str("grab");
+    if (png) dlg.show();                             // (as for a user: the choices come after)
+    if (const auto s = str("set")) {
+        auto* c = dlg.findChild<QComboBox*>("set");
+        c->setCurrentIndex(c->findData(QString::fromStdString(*s)));
+    }
+    for (const char* k : {"run", "into"})
+        if (const auto s = str(k)) dlg.findChild<QLineEdit*>(k)->setText(QString::fromStdString(*s));
+    for (const char* k : {"snapdir_000", "snapdir_001", "snapdir_002", "snapdir_003", "snapdir_004", "ics", "delete_source"})
+        if (const json::value* v = req.if_contains(k); v && v->is_bool()) dlg.findChild<QCheckBox*>(k)->setChecked(v->as_bool());
+    QApplication::processEvents();
+    json::object out{{"dialog", lamina::app::dump_widget(&dlg)}};
+    json::object labels, buttons;
+    for (const char* k : {"needs", "found", "result"}) labels[k] = dlg.findChild<QLabel*>(k)->text().toStdString();
+    std::map<std::string, QPushButton*> by;
+    for (QPushButton* b : dlg.findChildren<QPushButton*>()) by[b->text().toStdString()] = b;
+    for (const auto& [name, b] : by) buttons[name] = b->isEnabled();
+    out["labels"] = labels;
+    out["buttons"] = buttons;
+    const auto d = dlg.settings().download();
+    out["download"] = json::object{{"url", d.url}, {"into", d.into}, {"gb", d.gb}};
+    if (png) {
+        json::array cut;                             // the texts that the window is too small for
+        for (const char* k : {"needs", "found", "result"})
+            if (const auto* l = dlg.findChild<QLabel*>(k); l->height() < l->heightForWidth(l->width())) cut.push_back(k);
+        out["cut"] = cut;
+        if (!dlg.grab().save(QString::fromStdString(*png))) std::cerr << "lamina-app: cannot write " << *png << std::endl;
+    }
+    const auto press = [&](const char* k, const char* name) {
+        const json::value* v = req.if_contains(k);
+        if (v && v->is_bool() && v->as_bool() && by.count(name) && by[name]->isEnabled()) by[name]->click();
+    };
+    press("set_up", "Set it up in the run panel");
+    if (handed) {
+        json::array steps;
+        for (const auto& st : handed->steps) steps.push_back(st.to_json());
+        out["job"] = json::object{{"kind", handed->kind}, {"steps", steps}, {"spec", handed->spec}};
+    }
+    press("use", "Use it on the Grids tab");
+    if (used) {
+        JobTabs* t = w.job_tabs();
+        t->read_widgets();
+        out["use"] = json::object{{"spec", t->spec.to_dict()}, {"tab", t->tabs()->currentIndex()}};
     }
     std::cout << lamina::py_json_dumps(out) << std::endl;
     return 0;
@@ -2334,13 +2526,14 @@ int main(int argc, char** argv) {
     }
     if (!o.draw_figure.empty()) return draw_figure(o.draw_figure, o.draw_figure_out);
     const bool test = !o.run_steps.empty() || !o.run_queue.empty() || !o.dump_tabs.empty() || o.dump_runs ||
-                      o.dump_running || !o.screenshot.empty() || !o.dump_setup.empty() || !o.dump_twin.empty() ||
+                      o.dump_running || !o.screenshot.empty() || !o.dump_setup.empty() || !o.dump_twin.empty() || !o.dump_quijote.empty() ||
                       !o.explore_steps.empty();
     MainWindow w(o, test);
     if (!o.explore_steps.empty()) return explore_steps(w, o.explore_steps);
     if (!o.dump_tabs.empty()) return dump_tabs(w, o.dump_tabs);
     if (!o.dump_setup.empty()) return dump_setup(o.dump_setup);
     if (!o.dump_twin.empty()) return dump_twin(w, o.dump_twin);
+    if (!o.dump_quijote.empty()) return dump_quijote(w, o.dump_quijote);
     if (!o.run_steps.empty()) return run_steps(w, o.run_steps);
     if (!o.run_queue.empty()) return run_queue(w, o.run_queue);
     if (o.dump_runs) return dump_runs(w, o.dump_voids);

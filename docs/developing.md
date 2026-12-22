@@ -27,7 +27,7 @@ make check
 `tests/ci_suite.sh <stage>` is the one list of suites that CI and the Docker image run: `build` (the single, double
 and 2D pairs, CPU-only), `core` (every CPU suite on the single pair, the dtfelib and void suites, the documents
 check, the app's suites), `double`, `2d`, `oldpy` (every file parses under Python 3.10) and `variants` (builds
-without TBB and libdeflate, the library and its demo).
+without TBB, libdeflate and c-blosc, the library and its demo).
 
 ```bash
 tests/ci_suite.sh core

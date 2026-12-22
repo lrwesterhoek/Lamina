@@ -17,6 +17,8 @@
 
 #include "job_tabs.h"
 #include "../analysis/launcher_text.h"
+#include "../analysis/util.h"
+#include "twin_dialog.h"
 #include "widgets.h"
 
 namespace lamina::app {
@@ -395,6 +397,47 @@ void JobTabs::use_twin_snapshot(const std::string& snapshot, const std::string& 
     set_current_tab(OWN);
     changed();
     if (status_message) status_message("the Grids tab is set for curved cells on " + snapshot);
+}
+
+// A zoom simulation's last snapshot (zoom_dialog.cc's Use): PS-DTFE in the window around the cluster that 'lamina zoom'
+// wrote into zoom.json. The snapshot carries its own initial positions, and PS-DTFE reads every particle size of a zoom
+// and refines only the Delaunay cells (curved cells take one lattice).
+bool JobTabs::use_zoom(const std::string& folder) {
+    const auto j = read_json_file(folder + "/zoom.json");
+    const auto snaps = twin_snapshots(folder);
+    if (!j || !j->is_object() || snaps.empty()) return false;
+    jobs::CustomSpec& c = custom;
+    c.input_file = snaps.back();
+    c.input_type = 105;
+    c.dim_ = 3;
+    c.mpc_unit = 1.0;
+    c.periodic = true;
+    c.box.clear();
+    c.estimator_ = "ps";
+    c.quality = "exact";
+    c.elements = "delaunay";
+    c.lattice_sites = "positions";
+    c.vertex_mass = false;
+    const std::string ics = folder + "/ics/ics.hdf5";
+    const bool own = jobs::hdf5_has(c.input_file, "InitialCoordinates").value_or(true);     // (Gadget-4's snapshots have none)
+    c.lagrangian = own ? "file" : "separate";
+    c.lagrangian_file = own ? "" : ics;
+    c.window.clear();
+    if (const json::value* w = j->as_object().if_contains("window"); w && w->is_object()) {
+        c.grid = json_int(w->as_object().at("grid"));
+        for (const json::value& v : w->as_object().at("mpc_h").as_array()) c.window.push_back(json_num(v));
+    }
+    for (const char* f : {"density_a", "velocity_a"})
+        if (std::find(c.fields.begin(), c.fields.end(), f) == c.fields.end()) c.fields.push_back(f);
+    c.sample_points.clear();
+    c.output_dir = folder + "/lamina";
+    c.output_name.clear();
+    c.normalise();
+    load_into_widgets();
+    set_current_tab(OWN);
+    changed();
+    if (status_message) status_message("the Grids tab is set for the density around the zoom's cluster");
+    return true;
 }
 
 }  // namespace lamina::app

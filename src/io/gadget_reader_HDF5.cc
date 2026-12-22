@@ -45,6 +45,7 @@ using namespace H5;
 // damaged (an interrupted download). HDF5's own error stack is printed above it.
 H5File *HDF5_openReadOnly(std::string const &filename, std::string const &what)
 {
+    hdf5filters::enable();
     try
     {
         return new H5File( filename.c_str(), H5F_ACC_RDONLY );
@@ -70,6 +71,23 @@ H5File *HDF5_openReadOnly(std::string const &filename, std::string const &what)
         throwError( "HDF5 cannot open the " + what + " '" + filename + "' (" + e.getDetailMsg() + "): " + why + "." );
     }
     return nullptr;
+}
+
+
+// dataset.read(), ending the run with an error that names the dataset instead of an uncaught HDF5 exception: a dataset
+// compressed with a filter this build lacks says which one and what to install (hdf5_filters.h).
+void HDF5_readDataset(DataSet const &dataset, void *buf, DataType const &type, std::string const &file)
+{
+    try
+    {
+        dataset.read( buf, type );
+    }
+    catch ( H5::Exception const &e )
+    {
+        std::string const why = hdf5filters::missing( dataset.getId() );
+        throwError( "HDF5 cannot read the dataset '" + dataset.getObjName() + "' of '" + file + "' (" + e.getDetailMsg() + "): "
+                    + ( why.empty() ? std::string( "the file is damaged (an interrupted download? fetch it again)" ) : why ) + "." );
+    }
 }
 
 
@@ -283,7 +301,7 @@ static void HDF5_readCoordinatesBlock(H5File *file,
         DataSet dataset = group->openDataSet("Coordinates");
         HDF5_checkParticleDataset( dataset, buf, "Coordinates", gadgetHeader.npart[type], NO_DIM, file->getFileName().c_str() );
 
-        dataset.read( &(positions[dataOffset]), POS_H5_TYPE );
+        HDF5_readDataset( dataset, &(positions[dataOffset]), POS_H5_TYPE, file->getFileName() );
         delete group;
 
         dataOffset += gadgetHeader.npart[type] * NO_DIM;
@@ -325,7 +343,7 @@ static void HDF5_readMassesBlock(H5File *file,
             DataSet dataset = group->openDataSet(massName);
             HDF5_checkParticleDataset( dataset, buf, massName, gadgetHeader.npart[type], 0, file->getFileName().c_str() );
 
-            dataset.read( &(weights[dataOffset]), REAL_H5_TYPE );
+            HDF5_readDataset( dataset, &(weights[dataOffset]), REAL_H5_TYPE, file->getFileName() );
             delete group;
         }
         dataOffset += gadgetHeader.npart[type];
@@ -356,7 +374,7 @@ static void HDF5_readVelocitiesBlock(H5File *file,
         DataSet dataset = group->openDataSet("Velocities");
         HDF5_checkParticleDataset( dataset, buf, "Velocities", gadgetHeader.npart[type], NO_DIM, file->getFileName().c_str() );
 
-        dataset.read( &(velocities[dataOffset]), REAL_H5_TYPE );
+        HDF5_readDataset( dataset, &(velocities[dataOffset]), REAL_H5_TYPE, file->getFileName() );
         delete group;
 
         // SWIFT's velocities are peculiar (a dx/dt): stored in Gadget's convention (a^(-1/2) times that), which the
@@ -389,7 +407,7 @@ static void HDF5_readGasTemperatureBlock(H5File *file,
     DataSet dataset = group->openDataSet("Temperature");
     HDF5_checkParticleDataset( dataset, "/PartType0", "Temperature", gadgetHeader.npart[0], 0, file->getFileName().c_str() );
     Real *tempData = new Real[ gadgetHeader.npart[0] ];
-    dataset.read( tempData, REAL_H5_TYPE );
+    HDF5_readDataset( dataset, tempData, REAL_H5_TYPE, file->getFileName() );
     delete group;
 
     // store the mass-weighted temperature as a scalar field
@@ -448,7 +466,7 @@ static void HDF5_readScalarDatasetBlock(H5File *file,
                         + std::to_string( gadgetHeader.npart[type] ) + " entries)." );
         }
         std::vector<Real> values( size_t(gadgetHeader.npart[type]) );
-        dataset.read( values.data(), REAL_H5_TYPE );
+        HDF5_readDataset( dataset, values.data(), REAL_H5_TYPE, file->getFileName() );
         delete group;
         for (size_t i=0; i<values.size(); ++i)
             scalar[ (dataOffset + i) * NO_SCALARS + noScalarsRead ] = values[i];
@@ -500,7 +518,7 @@ void HDF5_readGadgetData(std::string filename,
             group = new Group( file->openGroup(buf) );
             DataSet dataset = group->openDataSet("ParticleIDs");
             HDF5_checkParticleDataset( dataset, buf, "ParticleIDs", gadgetHeader.npart[type], 0, filename.c_str() );
-            dataset.read( &(readData->_particleIDs[dataOffset]), PredType::NATIVE_UINT64 );
+            HDF5_readDataset( dataset, &(readData->_particleIDs[dataOffset]), PredType::NATIVE_UINT64, file->getFileName() );
             delete group;
             dataOffset += gadgetHeader.npart[type];
         }
@@ -530,7 +548,7 @@ void HDF5_readGadgetData(std::string filename,
 
             DataSet dataset = group->openDataSet("InitialCoordinates");
             HDF5_checkParticleDataset( dataset, buf, "InitialCoordinates", gadgetHeader.npart[type], NO_DIM, filename.c_str() );
-            dataset.read( &(lagPositions[dataOffset]), REAL_H5_TYPE );
+            HDF5_readDataset( dataset, &(lagPositions[dataOffset]), REAL_H5_TYPE, file->getFileName() );
             delete group;
             dataOffset += gadgetHeader.npart[type] * NO_DIM;
         }
@@ -748,7 +766,7 @@ void HDF5_readGadgetData_HI(std::string filename,
         DataSet dataset = group->openDataSet("Hydrogen");
         HDF5_checkParticleDataset( dataset, "/PartType0/ElementAbundance", "Hydrogen", gadgetHeader.npart[0], 0, filename.c_str() );
         float *hydrogenMassFraction = new float[ gadgetHeader.npart[0] ];
-        dataset.read( hydrogenMassFraction, PredType::NATIVE_FLOAT );
+        HDF5_readDataset( dataset, hydrogenMassFraction, PredType::NATIVE_FLOAT, filename );
         delete group;
         
         group = new Group( file2->openGroup( "/PartType0" ) );
@@ -758,9 +776,9 @@ void HDF5_readGadgetData_HI(std::string filename,
         HDF5_checkParticleDataset( datasetHydrogen, "/PartType0", "HydrogenOneFraction", gadgetHeader.npart[0], 0, h1FileName.c_str() );
         
         float *molecularMassFraction = new float[ gadgetHeader.npart[0] ];
-        datasetMolecular.read( molecularMassFraction, PredType::NATIVE_FLOAT );
+        HDF5_readDataset( datasetMolecular, molecularMassFraction, PredType::NATIVE_FLOAT, h1FileName );
         float *hydrogenOneFraction   = new float[ gadgetHeader.npart[0] ];
-        datasetHydrogen.read( hydrogenOneFraction, PredType::NATIVE_FLOAT );
+        HDF5_readDataset( datasetHydrogen, hydrogenOneFraction, PredType::NATIVE_FLOAT, h1FileName );
         delete group;
 
 

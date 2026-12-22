@@ -39,7 +39,7 @@ lamina_cluster_env() {
         # the toolchain (GCC, Open MPI, FFTW) and its compiler wrappers, which link against EESSI's libraries
         module load "buildenv/default-foss-$tc" || return 1
         # each library: the newest module built with this toolchain's GCC (or with its MPI, for HDF5)
-        for name in Boost CGAL GSL HDF5 tbb libdeflate CMake; do
+        for name in Boost CGAL GSL HDF5 tbb libdeflate Blosc CMake; do
             pick=$(module -t avail "$name/" 2>&1 | sed 's/(.*)$//' |
                    grep -E "^$name/[^ ]*-(GCCcore-$gcc|GCC-$gcc|gompi-$tc|foss-$tc)$" | sort -V | tail -n 1)
             if [ -n "$pick" ]; then
@@ -56,7 +56,7 @@ lamina_cluster_env() {
     fi
     # Compilers find each library's headers and libraries through CPATH / LIBRARY_PATH too (monofonIC's CMake and
     # Gadget-4's Makefile look only in default places); HDF5 built for MPI needs MPI's headers even without MPI
-    for m in GSL BOOST CGAL GMP MPFR HDF5 FFTW TBB LIBDEFLATE OPENMPI ZLIB; do
+    for m in GSL BOOST CGAL GMP MPFR HDF5 FFTW TBB LIBDEFLATE BLOSC OPENMPI ZLIB; do
         eval "pick=\${EBROOT$m:-}"
         [ -n "$pick" ] || continue
         case ":${CPATH:-}:" in *":$pick/include:"*) ;; *) export CPATH="$pick/include${CPATH:+:$CPATH}" ;; esac

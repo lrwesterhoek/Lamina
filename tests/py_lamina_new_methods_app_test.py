@@ -10,8 +10,11 @@ values (--ps-cell-streams) and their maps, flat tetrahedra (--ps-flat-tets), and
     written, agree with the records (past the cap too), 'lamina streams' makes them again, and 'lamina explore
     outputs' offers them as fields; the Explore tab draws them (lamina-app --explore-steps);
   * twin: 'lamina-app --dump-twin': the dialog's presets (even particle counts, the -3 run's ICs found under the data
-    root), the job its Run button hands the run panel, and its Use button, which sets the Grids tab for curved cells
-    on the twin's last snapshot; that job's program call then runs on a mock twin folder.
+    root; the 1 Gpc boxes), a set of boxes with different seeds ('lamina box-set'), the job its Run button hands the run panel, and its Use button, which sets the Grids tab for curved cells
+    on the twin's last snapshot; that job's program call then runs on a mock twin folder;
+  * zoom: the Zoom dialog the twin dialog opens: the clusters of a mock twin found by './lamina zoom', what a zoom
+    takes, the job its Run button hands over (going on with one that stopped), and its Use button: the Grids tab set
+    for the window around the cluster, whose program call then runs.
 Usage:  python3 tests/py_lamina_new_methods_app_test.py   (exit 0 = pass; needs ./lamina, ./PS-DTFE, ./lamina-app, h5py)"""
 import json
 import os
@@ -341,12 +344,12 @@ def t_explore():
 
 
 # ---------------------------------------------------------------- twin
-def dump_twin(req):
+def dump_twin(req, env=None):
     p = TMP / "twin.json"
     p.write_text(json.dumps(req))
     pr = subprocess.run([str(APP), "--dump-twin", str(p)], capture_output=True, text=True, timeout=300,
                         env={**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen", "PYTHON": PYTHON,
-                             "PATH": "/usr/bin:/bin"})
+                             "PATH": "/usr/bin:/bin", **(env or {})})
     assert pr.returncode == 0, pr.stderr[-800:]
     return json.loads(pr.stdout)
 
@@ -394,10 +397,11 @@ def t_twin():
     assert j["steps"][1]["argv"][1:] == a[1:] and j["steps"][1]["tee"] == str(TMP / "twin" / "twin.runlog"), j
     labels = [w.get("text") for w in widgets(d["dialog"], "label")]
     assert any("monofonIC NOT found" in (t or "") for t in labels), labels
-    # Gadget-4: no --code (its default), the Gadget-4 program asked for; the particle-mesh run does not need it
+    # Gadget-4: said in the command (lamina twin's default is not the same for every box), its program asked for; the
+    # particle-mesh run does not need it
     g = dump_twin({"data_root": str(root), "sim": "TNG100", "folder": str(TMP / "twin"), "code": "gadget4",
                    "gadget": "/nowhere/Gadget4"})
-    assert "--code" not in g["argv"] and g["argv"][g["argv"].index("--gadget4") + 1] == "/nowhere/Gadget4", g["argv"]
+    assert flag_value(g["argv"], "--code") == "gadget4" and g["argv"][g["argv"].index("--gadget4") + 1] == "/nowhere/Gadget4", g["argv"]
     assert g["job"]["spec"]["code"] == "gadget4", g["job"]
     glabels = [w.get("text") or "" for w in widgets(g["dialog"], "label")]
     assert any("Gadget-4 NOT found" in t for t in glabels), glabels
@@ -414,6 +418,45 @@ def t_twin():
     for sim, n in (("TNG300", 624), ("TNG50", 540)):
         a = dump_twin({"sim": sim})["argv"]
         assert a[a.index("--particles") + 1] == str(n) and a[2].endswith(f"twin-{sim}-{n}"), a
+    # TNG300's initial conditions are found to check against, and go again with another box
+    root300 = TMP / "data300"
+    own = root300 / "TNG300" / "TNG300-3-Dark" / "TNG300-3-Dark_ics.hdf5"
+    own.parent.mkdir(parents=True)
+    own.write_bytes(b"")
+    a = dump_twin({"sim": "TNG300", "data_root": str(root300)})["argv"]
+    assert flag_value(a, "--check") == str(own), a
+    a = dump_twin({"sim": "Gpc", "code": "gadget4"})["argv"]
+    assert flag_value(a, "--sim") == "Gpc" and flag_value(a, "--code") == "gadget4", a
+    # the 1 Gpc box, with its 910^3 particles as a choice of its own; a seed of its own is lamina twin's to pick
+    for sim, n in (("Gpc", 624), ("Gpc-910", 910)):
+        g = dump_twin({"sim": sim, "data_root": str(root300)})
+        a = g["argv"]
+        assert a[a.index("--sim") + 1] == "Gpc" and a[a.index("--particles") + 1] == str(n), a
+        assert a[a.index("--code") + 1] == "pm" and "--check" not in a and a[2].endswith(f"-{n}"), a
+    # more than one box: a 'lamina box-set' job; one box: a twin again, the choice of what stays greyed
+    s = dump_twin({"sim": "TNG300", "boxes": 8, "keep": "tables", "redshifts": "1,0", "folder": str(TMP / "a set"), "run": True})
+    a = s["argv"]
+    assert a[:5] == ["lamina", "box-set", str(TMP / "a set"), "--boxes", "8"], a
+    assert flag_value(a, "--sim") == "TNG300" and flag_value(a, "--keep") == "tables" and flag_value(a, "--redshifts") == "1,0", a
+    assert "--check" not in a and "--reuse-ics" not in a and s["job"]["steps"][1]["argv"][1:] == a[1:], s["job"]
+    assert any("8 boxes with seeds of their own" in (w.get("text") or "") for w in widgets(s["dialog"], "label")), s["dialog"]
+    # a set that is there keeps to what it kept, unless another choice is made
+    (TMP / "a set").mkdir()
+    (TMP / "a set" / "set.json").write_text('{"made_by": "lamina box-set", "keep": "all"}')
+    d = dump_twin({"sim": "TNG300", "boxes": 9, "folder": str(TMP / "a set")})
+    assert "--keep" not in d["argv"], d["argv"]
+    assert any("keep everything" in str(w) for w in widgets(d["dialog"], "combo")), widgets(d["dialog"], "combo")
+    a = dump_twin({"sim": "TNG300", "boxes": 9, "folder": str(TMP / "a set"), "keep_later": "tables"})["argv"]
+    assert flag_value(a, "--keep") == "tables", a
+    home = TMP / "home"            # another set's choice does not carry over to a new folder
+    (home / "DTFE-output/boxes-TNG300-624").mkdir(parents=True)
+    (home / "DTFE-output/boxes-TNG300-624/set.json").write_text('{"made_by": "lamina box-set", "keep": "tables"}')
+    a = dump_twin({"sim": "TNG300", "boxes": 5, "folder": str(TMP / "a new set")}, env={"HOME": str(home)})["argv"]
+    assert flag_value(a, "--keep") == "snapshots", a
+    a = dump_twin({"sim": "TNG300", "boxes": 1})["argv"]
+    assert a[1] == "twin", a
+    a = dump_twin({"sim": "TNG300", "boxes": 5})["argv"]
+    assert a[2].endswith("boxes-TNG300-624"), a
     # the Use button on a finished twin: the Grids tab's own-file job, curved cells from the IDs, run for real
     folder = TMP / "twin-done"
     mock_twin(folder)
@@ -437,6 +480,80 @@ def t_twin():
     assert den.size == G ** 3 and abs(den.mean() - 1) < 1e-4, (den.size, den.mean())
 
 
+def clump_twin(folder, n=24, box=60.0):
+    """A finished twin with two clusters: n^3 lattice sites, those within 6 (4) spacings of two centres put in r^-2
+    balls of 200 times the critical density."""
+    g = np.arange(n) * box / n
+    q = np.stack(np.meshgrid(g, g, g, indexing="ij"), -1).reshape(-1, 3)
+    rng = np.random.default_rng(8)
+    x = np.mod(q + 0.02 * rng.normal(size=q.shape), box)
+    for c, reach in (((15.0, 15.0, 15.0), 6), ((45.0, 40.0, 35.0), 4)):
+        inside = ((q - np.array(c)) ** 2).sum(1) < (reach * box / n) ** 2
+        r = rng.uniform(0, 1.6 * reach * box / n / (200 / 0.3089) ** (1 / 3), inside.sum())
+        u = rng.normal(size=(inside.sum(), 3))
+        x[inside] = np.array(c) + u / np.sqrt((u**2).sum(1))[:, None] * r[:, None]
+    for name, z, at in (("ics/ics.hdf5", 127.0, np.mod(q + 1e-3, box)), ("output/snapshot_000.hdf5", 0.0, x)):
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        with h5py.File(folder / name, "w") as h:
+            hd = h.create_group("Header")
+            for k, v in (("BoxSize", box), ("Time", 1 / (1 + z)), ("Redshift", z), ("NumFilesPerSnapshot", 1), ("Omega0", 0.3089),
+                         ("OmegaLambda", 0.6911), ("HubbleParam", 0.6774)):
+                hd.attrs[k] = v
+            hd.attrs["NumPart_ThisFile"] = hd.attrs["NumPart_Total"] = np.array([0, n**3, 0, 0, 0, 0], np.uint64)
+            hd.attrs["MassTable"] = np.array([0, 27.7536627 * 0.3089 * (box / n) ** 3, 0, 0, 0, 0])
+            h["PartType1/Coordinates"] = at
+            h["PartType1/Velocities"] = np.zeros((n**3, 3), np.float32)
+            h["PartType1/ParticleIDs"] = np.arange(1, n**3 + 1, dtype=np.uint32)
+
+
+def t_zoom():
+    need(LAMINA, APP)
+    if LAMINA != REPO / "lamina":
+        raise Skip("the dialog runs the repo's own lamina")
+    twin = TMP / "clump-twin"
+    clump_twin(twin)
+    d = dump_twin({"zoom": {"twin": str(twin), "find": True, "row": 1, "refine": 2, "redshifts": "0, 1", "estimate": True, "run": True}})
+    rows = d["clusters"]
+    assert len(rows) == 2 and d["searches"] == 0, d
+    m = [float(r[0]) for r in rows]
+    assert m[0] > 2 * m[1] > 0 and rows[0][3].startswith("15.") and rows[0][4] == "\u2013", rows
+    assert "particles:" in d["result"] and "memory: about" in d["result"], d["result"]
+    b = {x["text"]: x["enabled"] for x in d["buttons"]}
+    assert b["Run in the run panel"] and not b["Use its last snapshot on the Grids tab"], b
+    folder = twin / "zoom_halo2_2x"
+    j = d["job"]
+    a = j["steps"][1]["argv"]
+    assert j["kind"] == "zoom" and [s["argv"][0] for s in j["steps"][:2]] == ["mkdir", str(LAMINA)], j
+    assert j["steps"][2]["argv"][1:] == [str(REPO / "python/plot/plot_zoom.py"), str(folder), "--map"], j
+    assert a[1:3] == ["zoom", str(twin)] and flag_value(a, "--halo") == "2" and flag_value(a, "--refine") == "2", a
+    assert flag_value(a, "--redshifts") == "0,1" and flag_value(a, "--out") == str(folder), a
+    assert j["steps"][1]["tee"] == str(folder / "zoom.runlog") and not folder.exists(), j
+    # a run that stopped: Run goes on with it, no cluster needed
+    (folder / "tree").mkdir(parents=True)
+    (folder / "tree/restart.hdf5").write_bytes(b"")
+    r = dump_twin({"zoom": {"twin": str(twin), "folder": str(folder), "run": True}})
+    assert r["job"]["steps"][1]["argv"][1:] == ["zoom", str(folder), "--continue"], r
+    # a finished one: the Grids tab in the window around its cluster, run for real; finer than 4096 cells in a window only
+    done = TMP / "zoom-done"
+    mock_twin(done)
+    with h5py.File(done / "output/snapshot_001.hdf5", "a") as h, h5py.File(done / "ics/ics.hdf5") as q:
+        h["PartType1/InitialCoordinates"] = q["PartType1/Coordinates"][:]
+    window = [30.0, 60.0, 45.0, 75.0, 10.0, 40.0]
+    (done / "zoom.json").write_text(json.dumps({"window": {"grid": 80, "mpc_h": window}}))
+    d = dump_twin({"zoom": {"twin": str(twin), "folder": str(done), "use": True}})
+    c = d["use"]["custom"]
+    assert c["input_file"] == str(done / "output/snapshot_001.hdf5") and c["window"] == window and c["grid"] == 80, c
+    assert c.get("elements", "delaunay") == "delaunay" and c["lagrangian"] == "file" and c["output_dir"] == str(done / "lamina"), c
+    assert "--grid-window" in d["use"]["command"] and "--ps-lattice-ids" not in d["use"]["command"], d["use"]["command"]
+    rep = lamina_job([c])[0]
+    assert not levels(rep, "error"), rep["problems"]
+    out = run_command(rep, "zoom")
+    den = np.fromfile(f"{out}.a_den", dtype=np.float32)
+    assert den.size == 24**3 and 0.05 < den.mean() < 20, (den.size, den.mean())
+    fine, whole = (lamina_job([{**c, "grid": 20000, "window": w}])[0] for w in (window, []))
+    assert not any("outside" in str(p) for p in fine["problems"]) and any("outside 8..4096" in str(p) for p in whole["problems"]), (fine, whole)
+
+
 def main():
     check("lamina job custom with curved cells, lattice sites, per-stream values, flat tetrahedra: program call, "
           "checks, kept settings, summary", t_jobs, required=True)
@@ -447,8 +564,10 @@ def main():
           required=True)
     check("the Explore tab draws the per-stream maps of the curved-cell run (count, heaviest stream's density on a log "
           "scale, its share): the planes are the files' (lamina-app --explore-steps)", t_explore)
-    check("the Lattice twin dialog: presets, the -3 run's ICs found, its run-panel job, its Use button's Grids job "
+    check("the Lattice twin dialog: presets, the 1 Gpc boxes, a set of boxes, the -3 run's ICs found, its run-panel job, its Use button's Grids job "
           "run on a mock twin (lamina-app --dump-twin)", t_twin)
+    check("the Zoom dialog: a twin's clusters, what a zoom takes, the job, going on with one, and the Grids tab around "
+          "the cluster, run on a mock zoom (lamina-app --dump-twin)", t_zoom)
     return summary()
 
 

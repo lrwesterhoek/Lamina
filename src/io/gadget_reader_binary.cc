@@ -22,114 +22,93 @@
 
 
 
-/* Reader for binary Gadget snapshot files; which particles and properties are read is controlled by the program options. */
+/* Reader for binary Gadget snapshot files; which particles and properties are read is controlled by the program options.
+The file format itself is in ../gadget_binary.h. */
 
 
+// Opens a binary Gadget file; one that cannot be read ends the run with an error that names it.
+static gadgetbin::Reader openGadgetBinary(std::string const &fileName)
+{
+    try { return gadgetbin::Reader( fileName, NO_DIM ); }
+    catch ( std::exception const &e ) { throwError( std::string( "The GADGET snapshot file " ) + e.what() ); }
+    throw;      // (throwError does not return)
+}
+
+// Whether a file has a block; a damaged one ends the run.
+static bool hasGadgetBlock(gadgetbin::Reader const &file, gadgetbin::Reader::Block const block)
+{
+    try { return file.has( block ); }
+    catch ( std::exception const &e ) { throwError( std::string( "The GADGET snapshot file " ) + e.what() ); }
+    throw;
+}
+
+// One block of the requested species of a file, one species after the other from 'out' on (in values), as T.
+template <typename T>
+static void readGadgetBlock(gadgetbin::Reader &file,
+                            gadgetbin::Reader::Block const block,
+                            std::vector<int> const &species,
+                            int const valuesPerParticle,
+                            T *out)
+{
+    try
+    {
+        if ( block != gadgetbin::Reader::Masses ) file.require( block );   // (the header may give the masses)
+        for (int i=0; i<6; ++i)
+        {
+            if ( not species[i] or file.header().npart[i]==0 ) continue;
+            if ( file.holds( block, i ) ) file.read( block, i, out );
+            out += size_t(file.header().npart[i]) * valuesPerParticle;
+        }
+    }
+    catch ( std::exception const &e ) { throwError( std::string( "The GADGET snapshot file " ) + e.what() ); }
+}
 
 
-// Counts the particles per species across a multi-file snapshot (declaration; defined below).
-void countGadgetParticleNumber(std::string filenameRoot,
-                               int const noFiles,
-                               int const gadgetFileType,
-                               bool const swapEndian,
-                               int const verboseLevel,
-                               size_t numberTotalParticles[]);
+// Counts the particles per species over the files of a snapshot.
+static void countGadgetParticleNumber(std::string filenameRoot,
+                                      int const noFiles,
+                                      int const verboseLevel,
+                                      size_t numberTotalParticles[])
+{
+    for (int i=0; i<6; ++i)
+        numberTotalParticles[i] = 0;
+    for (int i=0; i<noFiles; ++i)
+    {
+        gadgetbin::Reader file = openGadgetBinary( Gadget_header().filename( filenameRoot, i ) );
+        for (int j=0; j<6; ++j)
+            numberTotalParticles[j] += file.header().npart[j];
+    }
 
-// Reads one Gadget file's data, called once per file by readGadgetFile (declaration; defined below).
-void readGadgetData(std::string fileName,
-                    Read_data<Real> *readData,
-                    User_options &userOptions,
-                    int const gadgetFileType,
-                    int const noBytesPos,
-                    int const noBytesVel,
-                    bool const swapEndian,
-                    size_t *numberParticlesRead);
+    MESSAGE::Message message( verboseLevel );
+    message << "The data is in " << noFiles << " files and contains the following number of particles: " << numberTotalParticles[0] << " + "  << numberTotalParticles[1] << " + "  << numberTotalParticles[2] << " + "  << numberTotalParticles[3] << " + "  << numberTotalParticles[4] << " + "  << numberTotalParticles[5] << " .\n" << MESSAGE::Flush;
+}
 
 
-
-
-// Reads the Gadget header of one input file and sets everything needed to read the data:
-// number of files, header type and endianness, box dimensions, particle count, and memory allocation.
+// Reads the Gadget header of the first input file and sets everything needed to read the data:
+// number of files, box dimensions, particle count, and memory allocation.
 template <typename T>
 void initializeGadget(std::string filename,
                       Read_data<T> *readData,
                       User_options *userOptions,
                       Gadget_header *gadgetHeader,
-                      int *gadgetFileType,
-                      int *noBytesPos,
-                      int *noBytesVel,
-                      bool *swapEndian,
                       size_t *noParticles)
 {
     MESSAGE::Message message( userOptions->verboseLevel );
-    std::string fileName = filename;
-    bool singleFile = true;
-    if ( not bfs::exists(fileName) ) // a missing root file means the input is split across several files
-    {
-        fileName = gadgetHeader->filename( filename, 0 );
-        singleFile = false;
-    }
-
-
-    std::fstream inputFile;
-    openInputBinaryFile( inputFile, fileName );
-
-
-    // detect the Gadget file format (type 1 or 2) and endianness
-    int buffer1, buffer2, buffer3, buffer4;       // record-size integers bracketing each data block
-    inputFile.read( reinterpret_cast<char *>(&buffer1), sizeof(buffer1) );
-    bool validFile = gadgetHeader->detectSnapshotType( buffer1, gadgetFileType, swapEndian );
-    if ( not validFile )
-        throwError( "Unknown file type for the input Gadget snapshot. Tried Gadget snapshots type 1 and 2 as well as changing endianness, but none worked. Check that you inserted the correct input file." );
-    if ( *swapEndian )
+    bool const singleFile = bfs::exists( filename );    // a missing root file means the input is split across several files
+    gadgetbin::Reader file = openGadgetBinary( singleFile ? filename : gadgetHeader->filename( filename, 0 ) );
+    static_assert( sizeof(Gadget_header) == sizeof(gadgetbin::Header), "one header layout" );
+    std::memcpy( static_cast<void *>(gadgetHeader), &file.header(), sizeof(gadgetbin::Header) );
+    if ( file.swapped() )
         message << "Detected that the input data file has a different endianness than the current system. The program will automatically change endianness for the data!" << MESSAGE::Flush;
-    int offset = (*gadgetFileType)==2 ? 16 : 0;      // type 2 prefixes each block with a 16-byte label
 
-
-    // read the gadget header
-    inputFile.seekg( offset, std::ios::beg );
-    inputFile.read( reinterpret_cast<char *>(&buffer1), sizeof(buffer1) );
-    inputFile.read( reinterpret_cast<char *>(gadgetHeader), sizeof(*gadgetHeader) );
-    inputFile.read( reinterpret_cast<char *>(&buffer2), sizeof(buffer2) );
-    SWAP_HEADER_ENDIANNESS( *swapEndian, buffer1, buffer2, (*gadgetHeader) );
-
-    // read the record sizes of the position and velocity blocks (to infer their data type)
-    inputFile.seekg( offset, std::ios::cur );
-    inputFile.read( reinterpret_cast<char *>(&buffer3), sizeof(buffer3) );
-    inputFile.seekg( buffer3, std::ios::cur );
-    inputFile.seekg( offset, std::ios::cur );
-    inputFile.read( reinterpret_cast<char *>(&buffer4), sizeof(buffer4) );
-    inputFile.read( reinterpret_cast<char *>(&buffer4), sizeof(buffer4) );
-    inputFile.close();
-
-    SWAP_HEADER_ENDIANNESS( *swapEndian, buffer1, buffer2, (*gadgetHeader) );
-    if ( buffer1!=buffer2 or buffer1!=256 )
-        throwError( "The was an error while reading the header of the GADGET snapshot file. The integers before and after the header do not match the value 256. The GADGET snapshot file is corrupt." );
-
-    // bytes per real value = block size / (3 components * particle count)
-    int thisNoParts = 0;
-    for (int i=0; i<6; ++i)
-        thisNoParts += gadgetHeader->npart[i];
-    *noBytesPos = buffer3 / (3*thisNoParts);
-    *noBytesVel = buffer4 / (3*thisNoParts);
-
-    // Only 4 (float) and 8 (double) bytes/value exist. Some writers store inconsistent record
-    // markers (e.g. npart*36-byte markers around a float32 velocity block): trusting such a marker
-    // would leave every read/skip branch doing nothing (there is no 12-byte branch) and the block
-    // delimiter check would then fail with a misleading "file is corrupt". Warn and fall back to
-    // float32, the standard Gadget width.
-    if ( *noBytesPos!=4 and *noBytesPos!=8 )
-    {
-        MESSAGE::Warning warning( userOptions->verboseLevel );
-        warning << "The position block's record marker implies " << *noBytesPos << " bytes per value, but only 4 (float) or 8 (double) exist -- the file's record markers are inconsistent. Assuming float32." << MESSAGE::EndWarning;
-        *noBytesPos = 4;
-    }
-    if ( *noBytesVel!=4 and *noBytesVel!=8 )
-    {
-        MESSAGE::Warning warning( userOptions->verboseLevel );
-        warning << "The velocity block's record marker implies " << *noBytesVel << " bytes per value, but only 4 (float) or 8 (double) exist -- the file's record markers are inconsistent. Assuming float32." << MESSAGE::EndWarning;
-        *noBytesVel = 4;
-    }
+    // Only 4 (float) and 8 (double) bytes/value exist. Some writers store inconsistent record markers (e.g. npart*36-byte
+    // markers around a float32 velocity block): warn and read float32, the standard Gadget width.
+    for (auto const &[block, name] : { std::pair( gadgetbin::Reader::Positions, "position" ), std::pair( gadgetbin::Reader::Velocities, "velocity" ) })
+        if ( file.odd_length( block ) )
+        {
+            MESSAGE::Warning warning( userOptions->verboseLevel );
+            warning << "The " << name << " block's record marker implies " << file.stated_width( block ) << " bytes per value, but only 4 (float) or 8 (double) exist -- the file's record markers are inconsistent. Assuming float32." << MESSAGE::EndWarning;
+        }
 
 
     // box coordinates + HubbleParam defaults from the header (shared, gadget_reader_header.cc)
@@ -145,7 +124,7 @@ void initializeGadget(std::string filename,
             numberTotalParticles[i] = gadgetHeader->npart[i];
     }
     else
-        countGadgetParticleNumber( filename, gadgetHeader->num_files, *gadgetFileType, *swapEndian, userOptions->verboseLevel, numberTotalParticles );
+        countGadgetParticleNumber( filename, gadgetHeader->num_files, userOptions->verboseLevel, numberTotalParticles );
 
     // keep only the species the user requested
     *noParticles = 0;
@@ -178,7 +157,20 @@ void initializeGadget(std::string filename,
         if ( userOptions->readParticleData[i] )
             noScalars += 1;
     if ( noScalars>0 )
-        readData->scalar( *noParticles );
+    {
+        // the one scalar of a binary snapshot is its gas' internal energy: other particles have none
+        if ( not userOptions->scalarDataset.empty() )
+            throwError( "'--scalar-dataset ", userOptions->scalarDataset, "' reads a dataset of an HDF5 snapshot; '", filename, "' is a binary one." );
+        if ( numberTotalParticles[0]==0 and ( userOptions->uField.selectedScalar() or userOptions->aField.selectedScalar() or userOptions->psPtsScalar ) )
+            throwError( "The scalar field of a binary GADGET snapshot is the internal energy of its gas, and there is no gas among the particles read from '", filename, "'." );
+        Real *scalar = readData->scalar( *noParticles );
+        std::fill( scalar, scalar + *noParticles * NO_SCALARS, Real(0) );
+    }
+#endif
+#ifdef PHASE_SPACE
+    // the IDs: for the match to the initial positions ('--ps-lagrangian-input') or the lattice sites ('--ps-lattice-ids')
+    readData->lagrangianPosition( *noParticles );
+    readData->_particleIDs.resize( *noParticles );
 #endif
     message << "Done.\n";
 
@@ -196,355 +188,128 @@ void initializeGadget(std::string filename,
 
 
 
+// Reads the gadget data from a single file (called once per file when reading a multi-file snapshot).
+void readGadgetData(std::string fileName,
+                    Read_data<Real> *readData,
+                    User_options &userOptions,
+                    size_t *numberParticlesRead)
+{
+    using gadgetbin::Reader;
+    MESSAGE::Message message( userOptions.verboseLevel );
+    Reader file = openGadgetBinary( fileName );
+    std::vector<int> const &species = userOptions.readParticleSpecies;
+    size_t const first = *numberParticlesRead;
+
+    if ( userOptions.readParticleData[0] )
+    {
+        message << "\t reading positions of the particles... " << MESSAGE::Flush;
+        readGadgetBlock( file, Reader::Positions, species, NO_DIM, readData->position() + first * NO_DIM );
+        message << "Done.";
+    }
+    else
+        message << "\n\t (skipping positions)" << MESSAGE::Flush;
+
+#ifdef VELOCITY
+    if ( userOptions.readParticleData[2] )
+    {
+        message << "\n\t reading velocities of the particles... " << MESSAGE::Flush;
+        // a file of positions alone will do for a density
+        bool const wanted = userOptions.uField.selectedVelocity() or userOptions.aField.selectedVelocity() or userOptions.transformToRedshiftSpaceOn
+                            or userOptions.psServe or not userOptions.psSamplePointsFile.empty();
+        bool readable = false;
+        try { readable = file.has( Reader::Velocities ); }
+        catch ( std::exception const & ) {}
+        if ( wanted or readable )
+        {
+            readGadgetBlock( file, Reader::Velocities, species, NO_DIM, readData->velocity() + first * NO_DIM );
+            message << "Done.";
+        }
+        else
+        {
+            size_t n = 0;
+            for (int i=0; i<6; ++i) if ( species[i] ) n += size_t(file.header().npart[i]);
+            std::fill( readData->velocity() + first * NO_DIM, readData->velocity() + ( first + n ) * NO_DIM, Real(0) );
+            message << "the file holds none that can be read, and none is needed.";
+        }
+    }
+    else
+#endif
+        message << "\n\t (skipping velocities)" << MESSAGE::Flush;
+
+#ifdef PHASE_SPACE
+    if ( not hasGadgetBlock( file, Reader::Ids ) )
+        throwError( "The GADGET snapshot file '" + fileName + "' holds no particle IDs, which PS-DTFE links each particle to its initial position with." );
+    message << "\n\t reading ids of the particles... " << MESSAGE::Flush;
+    readGadgetBlock( file, Reader::Ids, species, 1, readData->_particleIDs.data() + first );
+    message << "Done.";
+#else
+    message << "\n\t (skipping ids)" << MESSAGE::Flush;
+#endif
+
+    if ( userOptions.readParticleData[1] )
+    {
+        message << "\n\t reading masses of the particles... " << MESSAGE::Flush;
+        Real *weights = readData->weight() + first;
+        for (int i=0; i<6; ++i)         // a common mass from the header, else the mass record (below)
+        {
+            if ( not species[i] ) continue;
+            size_t const n = size_t(file.header().npart[i]);
+            if ( n > 0 and file.header().mass[i]==0. and not hasGadgetBlock( file, Reader::Masses ) )
+                throwError( "The GADGET snapshot file '" + fileName + "' gives no mass for its particles of type ", i, ": neither in the header nor in a mass record." );
+            std::fill( weights, weights + n, Real( float( file.header().mass[i] ) ) );
+            weights += n;
+        }
+        readGadgetBlock( file, Reader::Masses, species, 1, readData->weight() + first );
+        message << "Done.\n";
+    }
+
+    // the internal energy (gas particles only), per unit mass in Gadget, so multiplied by the mass
+#ifdef SCALAR
+    size_t const nGas = size_t(file.header().npart[0]);
+    if ( userOptions.readParticleData[3] and species[0] and nGas>0 )
+    {
+        if ( not hasGadgetBlock( file, Reader::Energy ) )
+            throwError( "The GADGET snapshot file '" + fileName + "' holds no internal energies for its gas particles." );
+        message << "\t reading internal energy of the particles... " << MESSAGE::Flush;
+        std::vector<float> energy( nGas );
+        std::vector<int> const gas = {1, 0, 0, 0, 0, 0};
+        readGadgetBlock( file, Reader::Energy, gas, 1, energy.data() );
+        Real *scalar = readData->scalar();
+        Real *weights = readData->weight();
+        float mean = 0;
+        for (size_t i=0; i<nGas; ++i)
+        {
+            size_t const index = (first + i) * NO_SCALARS;
+            scalar[index] = weights[first + i] * energy[i];
+            mean += scalar[index];
+        }
+        mean /= nGas;
+        message << "\r\t reading internal energy of the particles (mean energy: " << mean << ")... Done.\n";
+    }
+#endif
+
+    message << "\n";
+    for (int i=0; i<6; ++i)
+        if ( species[i] )
+            (*numberParticlesRead) += file.header().npart[i];
+}
+
+
 // Reads a Gadget snapshot saved in a single or multiple files.
 void readGadgetFile(std::string filename,
                     Read_data<Real> *readData,
                     User_options *userOptions)
 {
-    int gadgetFileType;     // gadget file format (1 or 2)
-    int noBytesPos, noBytesVel;     // bytes per value for positions and velocities (4=float, 8=double)
-    bool swapEndian;        // true if the data endianness must be swapped
     size_t noParticles;     // total number of particles to read
     Gadget_header gadgetHeader; // header of the first file
-
-
-    // determine file type, endianness, particle/file counts and reserve memory for the data
-    initializeGadget( filename, readData, userOptions, &gadgetHeader, &gadgetFileType, &noBytesPos, &noBytesVel, &swapEndian, &noParticles );
-
+    initializeGadget( filename, readData, userOptions, &gadgetHeader, &noParticles );
 
     MESSAGE::Message message( userOptions->verboseLevel );
-    std::string fileName = filename;
-
-
     size_t numberParticlesRead = 0;   // running particle count across files
-
     for (int i=0; i<gadgetHeader.num_files; ++i )
     {
-        fileName = gadgetHeader.filename( filename, i );
+        std::string const fileName = gadgetHeader.num_files == 1 and bfs::exists( filename ) ? filename : gadgetHeader.filename( filename, i );
         message << "Reading GADGET snapshot file '" << fileName << "' which is file " << i+1 << " of " << gadgetHeader.num_files << " files...\n" << MESSAGE::Flush;
-
-        readGadgetData( fileName, readData, *userOptions, gadgetFileType, noBytesPos, noBytesVel, swapEndian, &numberParticlesRead );
+        readGadgetData( fileName, readData, *userOptions, &numberParticlesRead );
     }
-
-
-    // swap endianness of all read data if needed
-    if ( swapEndian )
-    {
-        // (positions widened from the file's float32 into PosReal were swapped before widening, in readGadgetData)
-        if ( userOptions->readParticleData[0] and size_t(noBytesPos) == sizeof(PosReal) )
-            ByteSwapArray( readData->position(), NO_DIM*noParticles );
-        if ( userOptions->readParticleData[1] )
-            ByteSwapArray( readData->weight(), noParticles );
-#ifdef VELOCITY
-        if ( userOptions->readParticleData[2] )
-            ByteSwapArray( readData->velocity(), NO_DIM*noParticles );
-#endif
-    }
-
-    return;
 }
-
-
-
-
-// Counts the particles in a Gadget snapshot split across multiple files.
-void countGadgetParticleNumber(std::string filenameRoot,
-                               int const noFiles,
-                               int const gadgetFileType,
-                               bool const swapEndian,
-                               int const verboseLevel,
-                               size_t numberTotalParticles[])
-{
-    for (int i=0; i<6; ++i)
-        numberTotalParticles[i] = 0;
-    int offset = gadgetFileType==2 ? 16 : 0;
-
-    for (int i=0; i<noFiles; ++i)
-    {
-        Gadget_header gadgetHeader;
-        std::string fileName = gadgetHeader.filename( filenameRoot, i );
-
-        std::fstream inputFile;
-        openInputBinaryFile( inputFile, fileName );
-
-        // read the header
-        int buffer1, buffer2;
-        inputFile.seekg( offset, std::ios::beg );
-        inputFile.read( reinterpret_cast<char *>(&buffer1), sizeof(buffer1) );
-        inputFile.read( reinterpret_cast<char *>(&gadgetHeader), sizeof(gadgetHeader) );
-        inputFile.read( reinterpret_cast<char *>(&buffer2), sizeof(buffer2) );
-        inputFile.close();
-        SWAP_HEADER_ENDIANNESS( swapEndian, buffer1, buffer2, gadgetHeader );
-        if ( buffer1!=buffer2 or buffer1!=256 )
-            throwError( "The was an error while reading the header of the GADGET snapshot file '" + fileName + "'. The integers before and after the header do not match the value 256. The GADGET snapshot file is corrupt." );
-
-        for (int j=0; j<6; ++j)
-            numberTotalParticles[j] += gadgetHeader.npart[j];
-    }
-
-    MESSAGE::Message message( verboseLevel );
-    message << "The data is in " << noFiles << " files and contains the following number of particles: " << numberTotalParticles[0] << " + "  << numberTotalParticles[1] << " + "  << numberTotalParticles[2] << " + "  << numberTotalParticles[3] << " + "  << numberTotalParticles[4] << " + "  << numberTotalParticles[5] << " .\n" << MESSAGE::Flush;
-}
-
-
-
-// Reads the gadget data from a single file (called once per file when reading a multi-file snapshot).
-void readGadgetData(std::string fileName,
-                    Read_data<Real> *readData,
-                    User_options &userOptions,
-                    int const gadgetFileType,
-                    int const noBytesPos,
-                    int const noBytesVel,
-                    bool const swapEndian,
-                    size_t *numberParticlesRead)
-{
-    MESSAGE::Message message( userOptions.verboseLevel );
-    int offset = gadgetFileType==2 ? 16 : 0;
-
-
-    std::fstream inputFile;
-    openInputBinaryFile( inputFile, fileName );
-
-
-    // read the header
-    int buffer1, buffer2;
-    Gadget_header tempHeader;
-    READ_DELIMETER;
-    inputFile.read( reinterpret_cast<char *>(&tempHeader), sizeof(tempHeader) );
-    DELIMETER_CONSISTANCY_CHECK("header");
-    if ( buffer1!=256 )
-        throwError( "The integers before and after the header do not match the value 256. The GADGET snapshot file is corrupt." );
-
-
-    // read the position block
-    READ_DELIMETER;
-    if ( userOptions.readParticleData[0] )
-    {
-        PosReal *positions = readData->position();
-        size_t dataOffset = (*numberParticlesRead) * NO_DIM;
-        message << "\t reading positions of the particles... " << MESSAGE::Flush;
-
-        for (int i=0; i<6; ++i)   // read each requested species, seeking past the rest
-        {
-            if ( tempHeader.npart[i]==0 )
-                continue;
-            else if ( not userOptions.readParticleSpecies[i] )
-            {
-                size_t skipBytes = tempHeader.npart[i] * noBytesPos * NO_DIM;
-                inputFile.seekg( skipBytes, std::ios::cur );
-                continue;
-            }
-
-            // read directly if file type matches Real, otherwise read and convert
-            size_t readBytes = tempHeader.npart[i] * noBytesPos * NO_DIM;
-            if ( sizeof(PosReal) == noBytesPos )
-                inputFile.read( reinterpret_cast<char *>( &(positions[dataOffset]) ), readBytes );
-            else if ( noBytesPos==4 )
-            {
-                float *temp = new float[ tempHeader.npart[i] * NO_DIM ];
-                inputFile.read( reinterpret_cast<char *>( temp ), readBytes );
-                if ( swapEndian ) ByteSwapArray( temp, size_t(tempHeader.npart[i]) * NO_DIM );   // before widening
-                for (int u=0; u<tempHeader.npart[i] * NO_DIM; ++u)  positions[ dataOffset + u ] = temp[u];
-                delete[] temp;
-            }
-            else if ( noBytesPos==8 )
-            {
-                double *temp = new double[ tempHeader.npart[i] * NO_DIM ];
-                inputFile.read( reinterpret_cast<char *>( temp ), readBytes );
-                if ( swapEndian ) ByteSwapArray( temp, size_t(tempHeader.npart[i]) * NO_DIM );   // before narrowing
-                for (int u=0; u<tempHeader.npart[i] * NO_DIM; ++u)  positions[ dataOffset + u ] = temp[u];
-                delete[] temp;
-            }
-            dataOffset += tempHeader.npart[i] * NO_DIM;
-        }
-
-        message << "Done.";
-    }
-    else    // skip the positions if not needed
-    {
-        message << "\n\t (skipping positions)" << MESSAGE::Flush;
-        size_t skipBytes = 0;
-        for (int i=0; i<6; ++i) skipBytes += tempHeader.npart[i] * noBytesPos * NO_DIM;
-        inputFile.seekg( skipBytes, std::ios::cur );
-    }
-    DELIMETER_CONSISTANCY_CHECK("position");
-
-
-    // read the velocities block
-    READ_DELIMETER;
-#ifdef VELOCITY
-    if ( userOptions.readParticleData[2] )
-    {
-        Real *velocities = readData->velocity();
-        size_t dataOffset = (*numberParticlesRead) * NO_DIM;
-        message << "\n\t reading velocities of the particles... " << MESSAGE::Flush;
-
-        for (int i=0; i<6; ++i)   // read each requested species, seeking past the rest
-        {
-            if ( tempHeader.npart[i]==0 )
-                continue;
-            else if ( not userOptions.readParticleSpecies[i] )
-            {
-                size_t skipBytes = tempHeader.npart[i] * noBytesVel * NO_DIM;
-                inputFile.seekg( skipBytes, std::ios::cur );
-                continue;
-            }
-
-            // read directly if file type matches Real, otherwise read and convert
-            size_t readBytes = tempHeader.npart[i] * noBytesVel * NO_DIM;
-            if ( sizeof(Real) == noBytesVel )
-                inputFile.read( reinterpret_cast<char *>( &(velocities[dataOffset]) ), readBytes );
-            else if ( noBytesVel==4 )
-            {
-                float *temp = new float[ tempHeader.npart[i] * NO_DIM ];
-                inputFile.read( reinterpret_cast<char *>( temp ), readBytes );
-                for (int u=0; u<tempHeader.npart[i] * NO_DIM; ++u)  velocities[ dataOffset + u ] = temp[u];
-                delete[] temp;
-            }
-            else if ( noBytesVel==8 )
-            {
-                double *temp = new double[ tempHeader.npart[i] * NO_DIM ];
-                inputFile.read( reinterpret_cast<char *>( temp ), readBytes );
-                for (int u=0; u<tempHeader.npart[i] * NO_DIM; ++u)  velocities[ dataOffset + u ] = temp[u];
-                delete[] temp;
-            }
-            dataOffset += tempHeader.npart[i] * NO_DIM;
-        }
-        message << "Done.";
-    }
-    else
-    {   // skip the velocities if not needed
-        message << "\n\t (skipping velocities)" << MESSAGE::Flush;
-        size_t skipBytes = 0;
-        for (int i=0; i<6; ++i) skipBytes += tempHeader.npart[i] * noBytesVel * NO_DIM;
-        inputFile.seekg( skipBytes, std::ios::cur );
-    }
-#else
-    message << "\n\t (skipping velocities)" << MESSAGE::Flush;
-    size_t skipBytes = 0;
-    for (int i=0; i<6; ++i)
-        skipBytes += tempHeader.npart[i] * noBytesVel * NO_DIM;
-    inputFile.seekg( skipBytes, std::ios::cur );
-#endif
-    DELIMETER_CONSISTANCY_CHECK("velocity");
-
-
-    // skip the particle ID block
-    message << "\n\t (skipping ids)" << MESSAGE::Flush;
-    READ_DELIMETER;
-    inputFile.seekg( buffer1, std::ios::cur );
-    DELIMETER_CONSISTANCY_CHECK("id");
-
-
-    // the mass block is present only if some present species has a per-particle mass (header mass==0)
-    bool massBlockPresent = false;
-    for (int i=0; i<6; ++i)
-        if ( tempHeader.mass[i]==0. and tempHeader.npart[i]!=0 )
-            massBlockPresent = true;
-
-    if ( massBlockPresent )
-    {
-        READ_DELIMETER;
-        if ( not userOptions.readParticleData[1] )
-            inputFile.seekg( buffer1, std::ios::cur );  // masses unrequested: seek past the block
-                                                        // (or the closing marker check below reads mass data)
-    }
-    if ( userOptions.readParticleData[1] )
-    {
-        Real *weights = readData->weight();
-        size_t dataOffset = (*numberParticlesRead);
-        message << "\n\t reading masses of the particles... " << MESSAGE::Flush;
-
-        for (int i=0; i<6; ++i)   // read each requested species, seeking past the rest
-        {
-            if ( tempHeader.npart[i]==0 )
-                continue;
-            else if ( tempHeader.mass[i]==0. and not userOptions.readParticleSpecies[i] )
-            {
-                size_t skipBytes = tempHeader.npart[i] * noBytesPos;    // same element width as the read path
-                inputFile.seekg( skipBytes, std::ios::cur );
-                continue;
-            }
-
-            if ( tempHeader.mass[i]==0. )       // per-particle mass: read directly or convert
-            {
-                size_t readBytes = tempHeader.npart[i] * noBytesPos;
-                if ( sizeof(Real) == noBytesPos )
-                    inputFile.read( reinterpret_cast<char *>( &(weights[dataOffset]) ), readBytes );
-                else if ( noBytesPos==4 )
-                {
-                    float *temp = new float[ tempHeader.npart[i] ];
-                    inputFile.read( reinterpret_cast<char *>( temp ), readBytes );
-                    for (int u=0; u<tempHeader.npart[i]; ++u)  weights[ dataOffset + u ] = temp[u];
-                    delete[] temp;
-                }
-                else if ( noBytesPos==8 )
-                {
-                    double *temp = new double[ tempHeader.npart[i] ];
-                    inputFile.read( reinterpret_cast<char *>( temp ), readBytes );
-                    for (int u=0; u<tempHeader.npart[i]; ++u)  weights[ dataOffset + u ] = temp[u];
-                    delete[] temp;
-                }
-            }
-            else if ( userOptions.readParticleSpecies[i] ) // common mass for all particles of the species
-            {
-                float mass = tempHeader.mass[i];
-                if ( swapEndian ) BYTESWAP(mass);       // match endianness of the rest of the data
-                for (size_t j=dataOffset; j<dataOffset+tempHeader.npart[i]; ++j)
-                    weights[j] = mass;
-            }
-
-            dataOffset += tempHeader.npart[i];
-        }
-        message << "Done.\n";
-    }
-    if ( massBlockPresent )
-    {
-        DELIMETER_CONSISTANCY_CHECK("mass");
-    }
-
-
-    // read the internal energy (gas particles only)
-    size_t noScalarsRead = 0;
-    if ( userOptions.readParticleData[3] and tempHeader.npart[0]>0)
-    {
-        READ_DELIMETER;
-        Real *scalar = readData->scalar();
-        Real *weights = readData->weight();
-        size_t dataOffset = (*numberParticlesRead);
-        message << "\t reading internal energy of the particles... " << MESSAGE::Flush;
-
-        size_t readBytes = tempHeader.npart[0] * sizeof(float);
-        float *tempData = new float[ tempHeader.npart[0] ];
-        inputFile.read( reinterpret_cast<char *>( tempData ), readBytes );
-
-        float mean = 0;
-        for (size_t i=0; i<size_t(tempHeader.npart[0]); ++i)
-        {
-            size_t index1 = dataOffset + i;
-            size_t index2 = index1 * NO_SCALARS + noScalarsRead;
-            scalar[index2] = weights[index1] * tempData[i]; // U is per unit mass in Gadget, so multiply by mass
-            mean += scalar[index2];
-        }
-        mean /= tempHeader.npart[0];
-
-        delete[] tempData;
-        noScalarsRead += 1;
-        message << "\r\t reading internal energy of the particles (mean energy: " << mean << ")... Done.\n";
-        DELIMETER_CONSISTANCY_CHECK("internal energy U");
-    }
-
-    inputFile.close();
-    message << "\n";
-    for (int i=0; i<6; ++i)
-        if ( userOptions.readParticleSpecies[i] )
-            (*numberParticlesRead) += tempHeader.npart[i];
-}
-
-
-
-
-
-
-
-

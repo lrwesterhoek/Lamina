@@ -125,6 +125,8 @@ Cosmo snapshot_cosmology(const std::string& path, std::string* source) {
         if (h && *h > 0.1 && *h < 2.0) c.h = *h, found++;
         if (const auto w0 = get("DarkEnergyW0")) c.de.w0 = *w0, c.de.wa = get("DarkEnergyWa").value_or(0.0);
         if (const auto ok = get("OmegaCurvature"); ok && *ok == 0.0) c.curvature = false;
+        if (const auto ob = get("OmegaBaryon"); ob && *ob > 0.005 && *ob < c.omega_m) c.omega_b = *ob;
+        if (const auto ns = get("SpectralIndex"); ns && *ns > 0.5 && *ns < 1.5) c.n_s = *ns;
         if (const auto s8 = get("Sigma8"); s8 && *s8 > 0.0 && *s8 < 5.0) c.sigma8 = *s8;
     }
     if (source) *source = found == 3 ? "header" : found == 0 ? "planck2015" : "header+planck2015";

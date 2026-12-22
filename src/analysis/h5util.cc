@@ -1,6 +1,10 @@
 #include "h5util.h"
 
+#include "../h5_rows.h"
+
 #include <cctype>
+
+#include "../hdf5_filters.h"
 
 namespace lamina::h5 {
 
@@ -21,6 +25,12 @@ hid_t check(hid_t id, const std::string& what) {
 
 void check(herr_t rc, const char* what, const std::string& name) {
     if (rc < 0) fail(std::string(what) + " " + name);
+}
+
+// a failed read of a dataset compressed with a filter this build lacks says which one and what to install
+[[noreturn]] void fail_read(hid_t dset) {
+    const std::string why = error_text(), missing = hdf5filters::missing(dset);
+    throw Error("Can't read data: " + (missing.empty() ? why : missing));
 }
 
 }  // namespace
@@ -60,6 +70,7 @@ bool Id::close() {
 }
 
 Id open_file(const std::string& path, unsigned flags) {
+    hdf5filters::enable();
     const hid_t f = H5Fopen(path.c_str(), flags, H5P_DEFAULT);
     if (f < 0) throw Error(error_text());   // "Unable to open file (truncated file: ...)", as h5py words it
     return Id(f);
@@ -170,7 +181,7 @@ static void rows_io(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, void* rbuf
     if (s.scalar()) {
         const herr_t rc = rbuf ? H5Dread(dset, memtype, H5S_ALL, H5S_ALL, H5P_DEFAULT, rbuf)
                                : H5Dwrite(dset, memtype, H5S_ALL, H5S_ALL, H5P_DEFAULT, wbuf);
-        if (rc < 0) fail(rbuf ? "Can't read data" : "Can't write data");
+        if (rc < 0) rbuf ? fail_read(dset) : fail("Can't write data");
         return;
     }
     if (n == 0) return;
@@ -183,10 +194,15 @@ static void rows_io(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, void* rbuf
     Id msp(check(H5Screate_simple(int(count.size()), count.data(), nullptr), "Unable to make a dataspace"));
     const herr_t rc = rbuf ? H5Dread(dset, memtype, msp, fsp, H5P_DEFAULT, rbuf)
                            : H5Dwrite(dset, memtype, msp, fsp, H5P_DEFAULT, wbuf);
-    if (rc < 0) fail(rbuf ? "Can't read data" : "Can't write data");
+    if (rc < 0) rbuf ? fail_read(dset) : fail("Can't write data");
 }
 
 void read_rows(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, void* buf) {
+    // compressed chunks (a compact snapshot, h5_rows.h): inflated by every thread; HDF5 does it on one
+    if (n >= 65536 && h5rows::compressed(dset)) {
+        if (!h5rows::read(dset, lo, n, memtype, buf)) fail("Can't read data");
+        return;
+    }
     rows_io(dset, lo, n, memtype, buf, nullptr);
 }
 
@@ -208,7 +224,7 @@ void read_row_list(hid_t dset, const std::vector<hsize_t>& rows, hid_t memtype, 
     Id fsp(check(H5Dget_space(dset), "Unable to get a dataspace"));
     if (H5Sselect_elements(fsp, H5S_SELECT_SET, size_t(npts), coords.data()) < 0) fail("Unable to select rows");
     Id msp(check(H5Screate_simple(1, &npts, nullptr), "Unable to make a dataspace"));
-    if (H5Dread(dset, memtype, msp, fsp, H5P_DEFAULT, buf) < 0) fail("Can't read data");
+    if (H5Dread(dset, memtype, msp, fsp, H5P_DEFAULT, buf) < 0) fail_read(dset);
 }
 void write_rows(hid_t dset, hsize_t lo, hsize_t n, hid_t memtype, const void* buf) {
     rows_io(dset, lo, n, memtype, nullptr, buf);

@@ -87,31 +87,58 @@ else
     echo ">> runs 7-9 skipped (CPU-only build: no exact-deposit GPU parity to check)"
 fi
 
-echo ">> C: '--ps-lagrangian-input' on a binary Gadget snapshot, named ('--input-format 101') and found (refused: no particle IDs)"
-PS_LAGRANGIAN_ONLY_105="'--ps-lagrangian-input' needs an HDF5 Gadget snapshot ('--input-format 105'): only that reader"
-PS_LAGRANGIAN_ONLY_105="${PS_LAGRANGIAN_ONLY_105} gives the particle IDs the Lagrangian positions are matched by."
-[ -f "${ROOT}/demo/z0_64.gadget" ] || { echo "FAIL: demo/z0_64.gadget is missing"; exit 1; }
-LAG_RC=""
-lag_refused() {  # $1 = run tag, rest = the input type's option (none: the reader finds the binary type in the file)
-    local tag="$1" rc=0; shift
-    rm -f "${TMP}/${tag}".*
-    "${BIN}" "${ROOT}/demo/z0_64.gadget" "${TMP}/${tag}" --grid "${GRID}" --field density_a "$@" \
-        --ps-lagrangian-input "${SNAP_PAN}" --verbose 1 > "${TMP}/${tag}.log" 2>&1 || rc=$?
-    LAG_RC="${LAG_RC}${LAG_RC:+ and }${rc}"
-    [ "${rc}" -ne 0 ] && grep -qF -e "${PS_LAGRANGIAN_ONLY_105}" "${TMP}/${tag}.log" && [ ! -e "${TMP}/${tag}.a_den" ]
-}
-LAG_REFUSED=1
-lag_refused pdep_lag --input-format 101 || LAG_REFUSED=0
-lag_refused pdep_lags || LAG_REFUSED=0
+echo ">> C: a binary Gadget snapshot, named ('--input-format 101') and found, with '--ps-lagrangian-input': the HDF5 snapshot's own grid"
+# the pancake as a binary snapshot (positions, velocities, IDs, one mass), which has no initial positions; those as
+# snapshots of their own, HDF5 and binary (big-endian, format 2), matched by ID; and a text file, whose particles have no
+# IDs: refused
+"${PY}" - "${SNAP_PAN}" "${TMP}" <<'PY'
+import struct, sys
+import h5py, numpy as np
+def binary(path, box, mass, blocks, order="<", names=False):
+    n = len(blocks[0][1])
+    head = struct.pack(order + "6i6d2d2i6i2i4d", 0, n, 0, 0, 0, 0, 0, mass, 0, 0, 0, 0, 1.0, 0.0, 0, 0,
+                       0, n, 0, 0, 0, 0, 0, 1, box, 0.3, 0.7, 0.7).ljust(256, b"\0")
+    with open(path, "wb") as o:
+        for name, d in [(b"HEAD", head)] + [(k, v.astype(order + t).tobytes()) for k, v, t in blocks]:
+            if names:
+                o.write(struct.pack(order + "i4sii", 8, name, len(d) + 8, 8))
+            o.write(struct.pack(order + "I", len(d)) + d + struct.pack(order + "I", len(d)))
+
+
+tmp = sys.argv[2]
+with h5py.File(sys.argv[1]) as f:
+    g, box, mass = f["PartType1"], float(f["Header"].attrs["BoxSize"]), float(f["Header"].attrs["MassTable"][1])
+    x, v, i, q = (g[k][:] for k in ("Coordinates", "Velocities", "ParticleIDs", "InitialCoordinates"))
+    binary(tmp + "/pan.gadget", box, mass, [(b"POS ", x, "f4"), (b"VEL ", v, "f4"), (b"ID  ", i, "u4")])
+    p = np.random.default_rng(3).permutation(len(i))
+    binary(tmp + "/pan_ics.gadget", box, mass, [(b"POS ", q[p], "f4"), (b"VEL ", v[p], "f4"), (b"ID  ", i[p], "u4")], ">", True)
+    with h5py.File(tmp + "/pan_ics.hdf5", "w") as o:
+        f.copy("Header", o)
+        o["PartType1/Coordinates"], o["PartType1/ParticleIDs"] = q[p], i[p]
+with open(tmp + "/pan.txt", "w") as o:
+    o.write(f"{len(x)}\n0 {box} 0 {box} 0 {box}\n")
+    np.savetxt(o, x)
+PY
+run "${TMP}/pdep_lag0" "${SNAP_PAN}" --periodic --exact
+run "${TMP}/pdep_lag1" "${TMP}/pan.gadget" --periodic --exact --input-format 101 --ps-lagrangian-input "${TMP}/pan_ics.hdf5"
+run "${TMP}/pdep_lag2" "${TMP}/pan.gadget" --periodic --exact --ps-lagrangian-input "${TMP}/pan_ics.gadget"
+LAG_SAME=1
+for tag in pdep_lag1 pdep_lag2; do cmp -s "${TMP}/pdep_lag0.a_den" "${TMP}/${tag}.a_den" || LAG_SAME=0; done
+LAG_REFUSED=0
+LAG_RC=0
+"${BIN}" "${TMP}/pan.txt" "${TMP}/pdep_lagt" --grid "${GRID}" --field density_a --input-format 112 \
+    --ps-lagrangian-input "${SNAP_PAN}" --verbose 1 > "${TMP}/pdep_lagt.log" 2>&1 || LAG_RC=$?
+[ "${LAG_RC}" -ne 0 ] && grep -qF -e "'--ps-lagrangian-input' needs a Gadget snapshot, HDF5 or binary" "${TMP}/pdep_lagt.log" \
+    && [ ! -e "${TMP}/pdep_lagt.a_den" ] && LAG_REFUSED=1
 
 echo ">> checking the numbers ..."
-"${PY}" - "${TMP}" "${GRID}" "${GPU_BUILT}" "${LAG_REFUSED}" "${LAG_RC}" <<'PY'
+"${PY}" - "${TMP}" "${GRID}" "${GPU_BUILT}" "${LAG_REFUSED}" "${LAG_RC}" "${LAG_SAME}" <<'PY'
 import sys
 import numpy as np
 import os as _os; REAL = np.dtype(_os.environ.get("LAMINA_TEST_REAL", "float32"))   # tests/precision.sh
 
 tmp, grid, gpu = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
-lag_refused, lag_rc = int(sys.argv[4]), sys.argv[5]
+lag_refused, lag_rc, lag_same = int(sys.argv[4]), sys.argv[5], int(sys.argv[6])
 ncell = grid ** 3
 fails = []
 
@@ -220,9 +247,11 @@ if gpu:
 else:
     print("   SKIP A exact GPU parity, B (CPU-only build)")
 
-# ---------- (C) a Lagrangian input needs the HDF5 reader ----------
-check("C '--ps-lagrangian-input' on a binary Gadget snapshot stops the run with its message, no grid written",
-      lag_refused == 1, f"the type named and found in the file: exit {lag_rc} (logs: {tmp}/pdep_lag.log, pdep_lags.log)")
+# ---------- (C) a Lagrangian input needs a reader that gives the IDs ----------
+check("C a binary Gadget snapshot with '--ps-lagrangian-input' gives the HDF5 snapshot's density, bit for bit",
+      lag_same == 1, f"the type named and found in the file (logs: {tmp}/pdep_lag1.log, pdep_lag2.log)")
+check("C '--ps-lagrangian-input' on a text file stops the run with its message, no grid written",
+      lag_refused == 1, f"exit {lag_rc} (log: {tmp}/pdep_lagt.log)")
 
 print("-" * 60)
 if fails:

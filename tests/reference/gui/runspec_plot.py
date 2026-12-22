@@ -314,8 +314,8 @@ class PlotSpec:
                 out.append(_rs.Step(name, a, env))      # its per-box workers get their own DTFE_SIM
             elif key in ("voidevol", "voidenv", "voidfate", "voidconv"):
                 out.append(_rs.Step(name, base + ["--sim", self.sim] + self._common() + self._script_args(key), env))
-            elif key in ("voidbasins", "voidpairs", "antihalos"):
-                n = "" if key == "antihalos" or self._redraws(key) else f" {len(snaps)} snapshots"
+            elif key in ("voidbasins", "voidpairs", "antihalos", "boxset"):
+                n = "" if key in ("antihalos", "boxset") or self._redraws(key) else f" {len(snaps)} snapshots"
                 out.append(_rs.Step(name + n, base + self._clean_args(key, snaps), env))
             elif key == "voidcat":
                 for n in snaps:
@@ -396,6 +396,11 @@ class PlotSpec:
         def given(*pairs):
             return [w for opt, flag in pairs if self._text(key, opt) for w in (flag, self._text(key, opt))]
 
+        if key == "boxset":            # (a set's own folder, not a simulation of the data root)
+            a = given(("folder", "--set"))
+            if Path(self.figures_root) != FIGURES_ROOT:
+                a += ["--out", str(Path(self.figures_root) / "box_set" / Path(self._text(key, "folder")).name)]
+            return a
         folder = {"voidbasins": "void_basins", "voidpairs": "void_pairs", "antihalos": "anti_halos"}[key]
         a = ["--sim", self.sim]
         if Path(self.figures_root) != FIGURES_ROOT:
@@ -529,6 +534,8 @@ class PlotSpec:
                 out.append(("error", "The same voids in two runs: the second run needs one snapshot for each selected one"))
         if "antihalos" in self.sets and not self._redraws("antihalos") and not self._text("antihalos", "mirror"):
             out.append(("error", "Voids as inverted halos: choose the inverted twin's folder"))
+        if "boxset" in self.sets and not self._text("boxset", "folder"):
+            out.append(("error", "Voids of a box set: choose the set's folder"))
         if "voidpop" in self.sets and self.opt("voidpop", "size_fixed_r"):
             # the fixed-R smoothings are free text: refused here, not as the script's error in the log
             cells, mpc = self._fixed_r_smoothings()

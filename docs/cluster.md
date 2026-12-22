@@ -31,7 +31,7 @@ sbatch -p regular scripts/cluster/build.sbatch # builds ./DTFE ./PS-DTFE ./lamin
 
 - `scripts/cluster/env.sh` loads the compilers and libraries: EESSI (`LAMINA_EESSI`, default 2025.06) with its foss
   toolchain (`LAMINA_TOOLCHAIN`, default 2025b: GCC 14.3, Open MPI, FFTW) and the newest Boost, CGAL, GSL, HDF5, TBB,
-  libdeflate and CMake built with it. `LAMINA_MODULES="..."` loads a site's own modules instead. Every job script
+  libdeflate, Blosc and CMake built with it. `LAMINA_MODULES="..."` loads a site's own modules instead. Every job script
   sources it, so runs use the libraries the build used.
 - The Makefile finds each library through the modules' `EBROOT<NAME>` folders, and copes with the MPI-enabled HDF5
   that EESSI and EasyBuild stacks ship (it adds MPI's headers; Lamina itself uses no MPI).
@@ -86,8 +86,9 @@ the job's limit (`SLURM_MEM_PER_NODE` or `SLURM_MEM_PER_CPU`, and the job's cgro
 node's memory and get killed. The log's run-mode line says when the job limits them ("limited: this job's 64 of 128
 CPUs"). `OMP_NUM_THREADS`, when set, is kept.
 
-Storage: a 1024^3 float32 field is 4 GB and a 624^3 snapshot about 7 GB; mind the scratch quota and its file-count
-limit (the tessellation caches are few, large files), and copy results off scratch that is cleaned.
+Storage: a 1024^3 float32 field is 4 GB and a 624^3 snapshot 3 GB (`--code pm`) or 8 GB (Gadget-4); mind the scratch
+quota and its file-count limit (the tessellation caches are few, large files), and copy results off scratch that is
+cleaned.
 
 ## Jobs from the app
 

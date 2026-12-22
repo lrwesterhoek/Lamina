@@ -21,6 +21,9 @@
 #       its per-stream counts are the full run's
 #   L9  the placed lattice kept in '--tessellation-cache' (ps_lattice_cache.h): the next window run reads it instead
 #       of the snapshot and writes the same cells; other inputs (shuffled IDs) neither read it nor replace it
+#   L10 with '--ps-lattice-ids' the snapshot is read straight onto the lattice (io/lattice_sites.cc): the grids of the
+#       particle-list route (LAMINA_LATTICE_DIRECT=0) from compressed, shuffled, float64, tiled and multi-part files, in a
+#       window, and from the lattice kept by such a run; two particles with one ID are refused
 # Usage: tests/ps_lattice_check.sh [--no-build]
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -97,6 +100,7 @@ runz zq2 --ps-elements quadratic
 runz zq2win --ps-elements quadratic --grid-window 0.075 0.125 0.015625 0.046875 0 0.1
 run swin "${SNAP}" --ps-elements quadratic --ps-cell-streams 8 --grid-window 0.075 0.125 0.015625 0.046875 0 0.1
 # L9: the lattice kept in the cache folder, then read back; another snapshot's lattice beside it
+export LAMINA_LATTICE_CACHE_MIN_GB=0     # (PS-DTFE keeps none where less than 16 GB would stay free: a full disk is no failure here)
 mkdir -p "${TMP}/lcache"
 runz zq2c1 --ps-elements quadratic --grid-window 0.075 0.125 0.015625 0.046875 0 0.1 --tessellation-cache "${TMP}/lcache"
 runz zq2c2 --ps-elements quadratic --grid-window 0.075 0.125 0.015625 0.046875 0 0.1 --tessellation-cache "${TMP}/lcache"
@@ -106,6 +110,59 @@ l9() { if eval "$2"; then echo "   OK   L9 $1"; else echo "   FAIL L9 $1"; L9=1;
 l9 "the first run keeps its lattice" "grep -q 'placed lattice kept in' '${TMP}/zq2c1.log' && ! grep -q 'Lattice cached' '${TMP}/zq2c1.log'"
 l9 "the second run reads it, not the snapshot" "grep -q 'Lattice cached' '${TMP}/zq2c2.log' && ! grep -q 'Reading' '${TMP}/zq2c2.log'"
 l9 "other inputs keep their own" "! grep -q 'Lattice cached' '${TMP}/idsc.log' && [ \$(ls '${TMP}/lcache' | grep -c '^lattice_.*\\.bin\$') -eq 2 ]"
+# L10: the same particles in other files, read both ways
+"${PY}" - "${TMP}/shuffled.hdf5" "${TMP}" <<'PY'
+import sys, h5py, numpy as np
+src, tmp = sys.argv[1], sys.argv[2]
+f = h5py.File(src)
+x, v, i = (f["PartType1/" + k][:] for k in ("Coordinates", "Velocities", "ParticleIDs"))
+def write(name, parts=1, dup=False, **kw):
+    n = len(i)
+    for p in range(parts):
+        s = slice(p * n // parts, (p + 1) * n // parts)
+        with h5py.File(f"{tmp}/{name}" + (f".{p}.hdf5" if parts > 1 else ".hdf5"), "w") as g:
+            h = g.create_group("Header")
+            for k, w in f["Header"].attrs.items(): h.attrs[k] = w
+            c = np.zeros(6, np.uint32); c[1] = s.stop - s.start
+            h.attrs["NumPart_ThisFile"] = c; h.attrs["NumFilesPerSnapshot"] = np.int32(parts)
+            ids = i[s].copy()
+            if dup: ids[5] = ids[17]
+            g.create_dataset("PartType1/Coordinates", data=x[s].astype(kw.get("xt", np.float32)), **kw.get("ds", {}))
+            g.create_dataset("PartType1/Velocities", data=v[s].astype(np.float32), **kw.get("ds", {}))
+            g.create_dataset("PartType1/ParticleIDs", data=ids.astype(kw.get("it", np.uint32)), **({"compression": "gzip", "shuffle": True, "chunks": (1000,)} if "ds" in kw else {}))
+write("packed", ds=dict(compression="gzip", shuffle=True, chunks=(1000, 3)))
+write("wide", xt=np.float64, it=np.uint64)
+write("parts", parts=3)
+write("twice", dup=True)
+with h5py.File(f"{tmp}/crossed.hdf5") as c:        # initial conditions of their own: the particles on their sites
+    x, i = c["PartType1/InitialCoordinates"][:], c["PartType1/ParticleIDs"][:]
+    v = np.zeros_like(x)
+write("ics")
+with h5py.File(f"{tmp}/tiled.hdf5") as c, h5py.File(f"{tmp}/tiles.hdf5", "w") as g:
+    h = g.create_group("Header")
+    for k, a in c["Header"].attrs.items(): h.attrs[k] = a
+    for k in ("Coordinates", "Velocities", "ParticleIDs"): c.copy("PartType1/" + k, g.require_group("PartType1"))
+PY
+L10=("--ps-elements" quadratic --ps-lattice-ids)
+both() { local tag=$1; shift; run "${tag}_d" "$@"; LAMINA_LATTICE_DIRECT=0 run "${tag}_l" "$@"; }
+both r_packed "${TMP}/packed.hdf5" "${L10[@]}"
+both r_wide "${TMP}/wide.hdf5" "${L10[@]}"
+both r_parts "${TMP}/parts.%i.hdf5" "${L10[@]}"
+both r_tiles "${TMP}/tiles.hdf5" "${L10[@]}" --ps-lattice-tiles 2
+both r_ics "${TMP}/packed.hdf5" "${L10[@]}" --ps-lagrangian-input "${TMP}/ics.hdf5"
+both r_win "${TMP}/packed.hdf5" "${L10[@]}" --grid-window 0.075 0.125 0.015625 0.046875 0 0.1
+run r_kept1 "${TMP}/packed.hdf5" "${L10[@]}" --tessellation-cache "${TMP}/lcache"
+run r_kept2 "${TMP}/packed.hdf5" "${L10[@]}" --tessellation-cache "${TMP}/lcache"
+LAMINA_LATTICE_SLAB_GB=0.0002 run r_slabs "${TMP}/packed.hdf5" "${L10[@]}"
+DIRECT=0
+# the memory check: the sites of float64 positions take 36 bytes, not 24 (13824 of them); a cached lattice's as it was kept
+sites() { sed -n 's/.* at its peak (particles \([^,]*\),.*/\1/p' "${TMP}/$1.log"; }
+[ "$(sites r_packed_d)" = 0.000331776 ] && [ "$(sites r_wide_d)" = 0.000497664 ] || { echo "   FAIL L10 the sites' memory"; DIRECT=1; }
+for t in packed wide parts tiles ics win; do
+    grep -q 'straight onto their lattice sites' "${TMP}/r_${t}_d.log" && ! grep -q 'straight onto their lattice sites' "${TMP}/r_${t}_l.log" \
+        || { echo "   FAIL L10 ${t}: the wrong route was taken"; DIRECT=1; }
+done
+grep -q 'Lattice cached' "${TMP}/r_kept2.log" || { echo "   FAIL L10 the kept lattice was not read"; DIRECT=1; }
 refused() {   # refused LABEL PATTERN ARGS...
     local label=$1 pat=$2; shift 2
     if "${BIN}" "$@" > "${TMP}/refused.log" 2>&1; then echo "   FAIL L6 ${label}: the run went on"; return 1; fi
@@ -147,6 +204,9 @@ with h5py.File(sys.argv[1]) as f, h5py.File(sys.argv[2], "w") as g:     # tile-n
     for k, v in f["Header"].attrs.items(): h.attrs[k] = v
     for k in ("Coordinates", "Velocities", "ParticleIDs"): g.create_dataset("PartType1/" + k, data=f["PartType1/" + k][:])
 PY
+refused "two particles with one ID" "repeat an ID another one has" "${TMP}/twice.hdf5" "${TMP}/x" "${COMMON[@]}" --ps-elements quadratic --ps-lattice-ids || L6=1
+refused "--auto-tune-report without --grid" "give '--grid'" "${TMP}/packed.hdf5" "${TMP}/x" --periodic --input-format 105 --mpc-unit 1000 \
+    --exact --field density_a "${L10[@]}" --auto-tune-report || L6=1
 refused "auto without initial positions" "needs the initial positions" "${TMP}/tilednoic.hdf5" "${TMP}/x" "${COMMON[@]}" \
     --ps-elements quadratic --ps-lattice-ids --ps-lattice-tiles auto || L6=1
 refused "--ps-lattice-tiles 0" "1 or more tiles per axis" "${TMP}/tiled.hdf5" "${TMP}/x" "${COMMON[@]}" \
@@ -156,7 +216,7 @@ refused "--ps-lattice-tiles alone" "goes with '--ps-lattice-ids'" "${SNAP}" "${T
 refused "--partition" "works in x slabs of its own" "${SNAP}" "${TMP}/x" "${COMMON[@]}" \
     --ps-elements quadratic --partition 2 || L6=1
 refused "--face-gradient" "own velocity gradient" "${SNAP}" "${TMP}/x" "${ZOOM[@]}" --ps-elements quadratic --face-gradient || L6=1
-"${PY}" - "${TMP}" ${N} ${BOX} ${AMP} ${G} $(( L6 + L9 )) <<'PY'
+"${PY}" - "${TMP}" ${N} ${BOX} ${AMP} ${G} $(( L6 + L9 + DIRECT )) <<'PY'
 import sys
 import numpy as np
 tmp, n, box, amp, G, l6 = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
@@ -249,6 +309,17 @@ for f in zf + ("a_streams",):
     a, b = grid("zq2win", f), grid("zq2c2", f)
     worst = max(worst, np.max(np.abs(a - b)) / max(np.max(np.abs(a)), 1e-30) if a.size == b.size else 1.)
 check("L9 the lattice read from the cache gives the same cells", worst < 1e-12, f"max |difference| / max {worst:.1e}")
+# L10: straight onto the lattice against the particle list
+def far(a, b, rel=True):
+    out = 0.
+    for f in ("a_den", "a_streams", "a_vel"):
+        x, y = grid(a, f), grid(b, f)
+        out = max(out, np.max(np.abs(x - y)) / np.max(np.abs(x)) if x.size == y.size else 1.)
+    return out
+d = {t: far(f"r_{t}_d", f"r_{t}_l") for t in ("packed", "wide", "parts", "tiles", "ics", "win")}
+check("L10 read straight onto the lattice = the particle list's grids", max(d.values()) < 1e-6, ", ".join(f"{k} {v:.0e}" for k, v in d.items()))
+d = {t: far("r_packed_d", f"r_{t}") for t in ("kept1", "kept2", "slabs")}
+check("L10 the lattice kept by such a run, and thin slabs, give the same grids", max(d.values()) < 1e-6, ", ".join(f"{k} {v:.0e}" for k, v in d.items()))
 sys.exit(0 if ok else 1)
 PY
 rc=$?

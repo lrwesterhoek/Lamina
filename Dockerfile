@@ -12,8 +12,8 @@ FROM ubuntu:24.04 AS build
 ENV DEBIAN_FRONTEND=noninteractive
 
 # the documented dependency set (docs/building.md): GSL, Boost, CGAL (+GMP/MPFR),
-# HDF5, FFTW, libdeflate (optional, the cache's codec), Qt 6 for the app (lamina-app), plus python3 with
-# numpy/h5py for the test battery
+# HDF5, FFTW, libdeflate (optional, the cache's codec), c-blosc (optional, compressed snapshots), Qt 6 for the app
+# (lamina-app), plus python3 with numpy/h5py for the test battery
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         make \
@@ -26,6 +26,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libgmp-dev \
         libfftw3-dev \
         libdeflate-dev \
+        libblosc-dev \
         pkg-config \
         python3 \
         python3-numpy \
@@ -44,7 +45,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 # and PySide6, as in CI (.github/workflows/ci.yml): a Python of its own beside Ubuntu's 3.12
 RUN pip3 install --break-system-packages --no-cache-dir uv \
     && uv venv --python 3.13 /opt/py \
-    && uv pip install --python /opt/py/bin/python --no-cache numpy scipy h5py matplotlib psutil pillow PySide6-Essentials
+    && uv pip install --python /opt/py/bin/python --no-cache numpy scipy h5py hdf5plugin matplotlib psutil pillow PySide6-Essentials
 ENV PYTHON=/opt/py/bin/python PATH=/opt/py/bin:$PATH
 
 WORKDIR /opt/dtfe
@@ -57,8 +58,8 @@ ARG ARCH_FLAGS="-mtune=generic"
 RUN set -eux; ARCH_FLAGS="$ARCH_FLAGS" tests/ci_suite.sh build
 
 # ---- the test battery must pass for the image to exist ----
-# Every CPU suite against the single pair, again against the double pair (all but face_sweep_check
-# and interlacing_check, which read no precision), and the 2D suite. The
+# Every CPU suite against the single pair, again against the double pair (all but face_sweep_check,
+# interlacing_check and pm_force_check, which read no precision), and the 2D suite. The
 # standard-DTFE regression compares with the reference stored in the repo
 # (tests/reference/regression_periodic.txt): a periodic set without Delaunay ties, so every CGAL
 # builds the same tessellation, compared to 3e-4 relative (tests/run_tests.py says why). A

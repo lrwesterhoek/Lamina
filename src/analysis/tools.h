@@ -49,7 +49,10 @@ int run_runs(int argc, char** argv);        // earlier runs read back from their
 int run_job(int argc, char** argv);
 int run_streams(int argc, char** argv);     // the per-stream maps of a --ps-cell-streams output (src/cell_stream_maps.h)
 int run_anti_halos(int argc, char** argv);  // a twin against its mirror universe (lamina twin --invert): halos and their voids
+int run_quijote(int argc, char** argv);     // downloaded Quijote boxes into Lamina's layout (quijote.h)
 int run_twin(int argc, char** argv);        // a lattice-start twin of a TNG box (monofonIC + Gadget-4 settings, runs, seed check)
+int run_box_set(int argc, char** argv);     // many boxes with different seeds, their voids combined (lamina twin + PS-DTFE + voids)
+int run_zoom(int argc, char** argv);        // a cluster of a twin simulated again at 2, 4 or 8 times its resolution
 int run_explore(int argc, char** argv);     // the Explore tab's data side: runs with grids, what their grids are         // the launcher's run jobs worked out (settings, checks, commands, steps)
 
 }  // namespace lamina

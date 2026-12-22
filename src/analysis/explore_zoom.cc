@@ -603,6 +603,22 @@ std::string fmt_duration(double sec) {
     return b;
 }
 
+// Bytes a site of the lattice a run keeps in the cache: the snapshot's own float32 positions and velocities when it is
+// read straight onto the sites (io/lattice_sites.cc), else displacements in double
+static double lattice_site_bytes(const ExactPlan& plan) {
+    if (!plan.lattice_ids || has_initial_coordinates(plan.snapshot) != std::optional<bool>(false)) return 36.;
+    try {
+        h5::Id f = h5::open_file(plan.snapshot);
+        for (int t = 0; t < 6; t++) {
+            const std::string d = "PartType" + std::to_string(t) + "/Coordinates";
+            if (h5::exists(f, d) && h5::type_size(h5::type_of(h5::open_dataset(f, d))) > 4) return 36.;
+        }
+        return 24.;
+    } catch (...) {
+        return 36.;
+    }
+}
+
 std::optional<ZoomEstimate> exact_zoom_estimate(const ExactPlan& plan, double ram_bytes) {
     if (!plan.ps || plan.snapshot.empty() || plan.grid.size() == 2) return std::nullopt;
     const auto cost = server_cost(plan.snapshot, true, ram_bytes);
@@ -639,7 +655,7 @@ std::optional<ZoomEstimate> exact_zoom_estimate(const ExactPlan& plan, double ra
             e.lattice_gb = double(*kept) / 1e9;
             e.seconds = double(*kept) / kEstLatticeCacheBps + n_part * kEstLatticeSpanSPerParticle / threads + cut;
         } else {
-            e.lattice_gb = n_part * 36 / 1e9;       // 3 doubles of displacement, 3 floats of velocity a site
+            e.lattice_gb = n_part * lattice_site_bytes(plan) / 1e9;
             e.new_gb = plan.cache_dir.empty() ? 0 : e.lattice_gb;
             e.seconds = size / kEstLatticeReadBps + n_part * kEstLatticeSPerParticle / threads + cut +
                         (plan.cache_dir.empty() ? 0 : e.lattice_gb * 1e9 / kEstLatticeWriteBps);

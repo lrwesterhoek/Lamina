@@ -310,7 +310,9 @@ Problems DataSpec::problems() const {
     const Todo t = todo();
     if (steps().empty()) return {{"error", "nothing left to do: everything selected is already merged"}};
     const auto sims = tng_simulations();
-    if (std::find(sims.begin(), sims.end(), sim) == sims.end())
+    if (sim.rfind("Quijote-", 0) == 0 && downloads())
+        out.emplace_back("error", "a Quijote box downloads through Globus, not the TNG API: use Quijote box… above");
+    else if (std::find(sims.begin(), sims.end(), sim) == sims.end())
         out.emplace_back("warning", sim + " is not a TNG run this GUI knows; the TNG API may not serve it");
     if (downloads()) {
         if (!api_key_available())

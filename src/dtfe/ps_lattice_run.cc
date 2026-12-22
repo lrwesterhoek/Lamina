@@ -22,15 +22,20 @@
 
    Fields: 'density_a' (with '.a_streams', the volume-weighted stream count) and 'velocity_a' (volume-weighted over the
    streams, as the Delaunay path's): the cell sums are made in x slabs of the grid sized to LAMINA_LATTICE_SLAB_GB
-   (default a quarter of the machine's memory), every element that reaches a slab re-evaluated for it. The sums are
-   doubles added atomically by the threads, so a rerun can differ at double rounding (the Delaunay path's fixed-point
-   sums are order-free). Masses are uniform per lattice site ('--ps-vertex-mass' has nothing to correct here). */
+   (default a quarter of the machine's memory, less when the particles and the grids leave less: ps_lattice_plan.h),
+   every element that reaches a slab re-evaluated for it. The sums are doubles added atomically by the threads, so a
+   rerun can differ at double rounding (the Delaunay path's fixed-point sums are order-free). Masses are uniform per
+   lattice site ('--ps-vertex-mass' has nothing to correct here).
+
+   The particles come from a list (the general reader), from the lattice an earlier run kept (ps_lattice_cache.h), or,
+   with '--ps-lattice-ids', straight from the snapshot onto their sites (io/lattice_sites.cc): 24 bytes a site. */
 
 #if NO_DIM==3
 
 #include "../CGAL_triangulation/exact_proj.h"
 #include "../run_progress.h"
 #include "../ps_lattice_cache.h"
+#include "../ps_lattice_plan.h"
 
 #include <array>
 #include <atomic>
@@ -76,6 +81,8 @@ struct Run
     double L[3], box0[3], h[3];   // box, its origin, the lattice spacing
     double f0[3];                 // the lattice's offset in spacings: site i sits at box0 + (i + f0) h
     std::vector<double> disp;     // [site][3] displacement from the site (minimum image)
+    std::vector<float>  pos;      // ... or the position as the snapshot stores it, 'unit' of its units per Mpc
+    double unit = 1.;
     std::vector<float>  vel;      // [site][3]
     bool quadratic = true;        // curved elements (tri-quadratic, or tri-cubic with cubic)
     bool cubic = false;           // '--ps-elements cubic': elements of 3 x 3 x 3 spacings
@@ -97,6 +104,19 @@ struct Run
     uint32_t *caus = nullptr;
     // per-stream records (--ps-cell-streams K, 0 = off): the streams of each cell, at most K
     int streamCap = 0;
+
+    // site s = (i, j, k): its particle's displacement along each axis (minimum image)
+    inline void siteDisp(size_t const s, long const idx[3], double out[3]) const
+    {
+        if ( pos.empty() ) { for (int d = 0; d < 3; ++d) out[d] = disp[3*s + d]; return; }
+        for (int d = 0; d < 3; ++d)
+        {
+            double const q = box0[d] + ( double( idx[d] ) + f0[d] ) * h[d];
+            double dd = double( pos[3*s + d] ) / unit - q;
+            dd -= L[d] * std::round( dd / L[d] );
+            out[d] = dd;
+        }
+    }
 };
 
 // a piece of a cell from one lattice cube's sub-tetrahedra of one orientation: the unit the streams are built from
@@ -111,19 +131,47 @@ struct SRec
 // one thread's state: counters, and (per-stream) the records of the element being cut and of the slab
 struct Sink
 {
-    long long nTets = 0, nRefined = 0, nFlat = 0, nPieces = 0, nOneCell = 0;
+    long long nTets = 0, nRefined = 0, nFlat = 0, nPieces = 0, nOneCell = 0, nDone = 0;
     uint64_t key = 0;                 // the current sub-cube's index (<< 1), the orientation bit added per tet
     std::vector<SRec> elem, slab;
 };
 
-inline size_t site(Run const &R, long i, long j, long k)
+// the site of an unwrapped node, its wrapped indices into 'idx'
+inline size_t site(Run const &R, long const i, long const j, long const k, long idx[3])
 {
     long const n = long(R.n);
-    i %= n; if ( i < 0 ) i += n;
-    j %= n; if ( j < 0 ) j += n;
-    k %= n; if ( k < 0 ) k += n;
-    return ( size_t(i) * R.n + size_t(j) ) * R.n + size_t(k);
+    idx[0] = i % n; if ( idx[0] < 0 ) idx[0] += n;
+    idx[1] = j % n; if ( idx[1] < 0 ) idx[1] += n;
+    idx[2] = k % n; if ( idx[2] < 0 ) idx[2] += n;
+    return ( size_t(idx[0]) * R.n + size_t(idx[1]) ) * R.n + size_t(idx[2]);
 }
+
+// memory of the slab's sums: from the C allocator, zeroed as it is first touched, and never a '--scratch-dir' file
+// (the full grids', which the slabs are there to fill)
+template <typename T>
+struct SlabArray
+{
+    T *p = nullptr;
+    explicit SlabArray(size_t const n)
+    {
+        if ( n == 0 ) return;
+        p = static_cast<T*>( std::calloc( n, sizeof(T) ) );
+        if ( !p ) throwError( "No memory for the lattice run's slab (", double( n * sizeof(T) ) / 1e9, " GB). A thinner one: "
+                              "LAMINA_LATTICE_SLAB_GB." );
+    }
+    ~SlabArray() { std::free( p ); }
+    SlabArray(SlabArray const &) = delete;
+    SlabArray &operator=(SlabArray const &) = delete;
+    T *data() const { return p; }
+    T &operator[](size_t const i) const { return p[i]; }
+    void clear(size_t const n) const   // the first n back to zero, over the threads
+    {
+        size_t const piece = size_t(1) << 20;
+        #pragma omp parallel for schedule(static)
+        for (long c = 0; c < long( ( n + piece - 1 ) / piece ); ++c)
+            std::memset( static_cast<void*>( p + size_t(c) * piece ), 0, std::min( piece, n - size_t(c) * piece ) * sizeof(T) );
+    }
+};
 
 // one element: its nodes' Lagrangian origin (in spacings, unwrapped), lengths, and node values [a][b][c][6]
 struct Element
@@ -480,10 +528,11 @@ void element(Run &R, Sink &K, long const ei, long const ej, long const ek, std::
         for (int b = 0; b <= E.len[1]; ++b)
             for (int c = 0; c <= E.len[2]; ++c)
             {
-                size_t const s = site( R, E.o[0] + a, E.o[1] + b, E.o[2] + c );
+                long idx[3];
+                size_t const s = site( R, E.o[0] + a, E.o[1] + b, E.o[2] + c, idx );
+                R.siteDisp( s, idx, E.node[a][b][c] );
                 for (int d = 0; d < 3; ++d)
                 {
-                    E.node[a][b][c][d] = R.disp[3*s + d];
                     E.node[a][b][c][3+d] = double( R.vel[3*s + d] );
                 }
             }
@@ -579,11 +628,14 @@ inline void elementSpans(Run const &R, long const ix[3], long lo[3], long hi[3])
         for (int b = 0; b <= len[1]; ++b)
             for (int c = 0; c <= len[2]; ++c)
             {
-                size_t const s = site( R, o[0] + a, o[1] + b, o[2] + c );
+                long idx[3];
+                size_t const s = site( R, o[0] + a, o[1] + b, o[2] + c, idx );
+                double disp[3];
+                R.siteDisp( s, idx, disp );
                 int const u[3] = { a, b, c };
                 for (int d = 0; d < 3; ++d)
                 {
-                    double const x = R.box0[d] + ( double(o[d] + u[d]) + R.f0[d] ) * R.h[d] + R.disp[3*s + d];
+                    double const x = R.box0[d] + ( double(o[d] + u[d]) + R.f0[d] ) * R.h[d] + disp[d];
                     mn[d] = std::min( mn[d], x ); mx[d] = std::max( mx[d], x );
                 }
             }
@@ -617,7 +669,10 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
     // the placed lattice kept by an earlier run (main() took the file's header): no particles were read
     std::string const cacheFile = userOptions.psLatticeCacheFile;
     bool const fromCache = !cacheFile.empty();
-    size_t const N = fromCache ? userOptions.psPresetN : parts.size();
+    // ... or the snapshot's particles already on their sites (io/lattice_sites.cc)
+    std::shared_ptr<PSLatticeSites> const direct = userOptions.psLatticeSites;
+    bool const fromList = !fromCache && !direct;
+    size_t const N = fromList ? parts.size() : userOptions.psPresetN;
     Run R;
     R.cubic = userOptions.psElements == "cubic";
     R.quadratic = userOptions.psElements == "quadratic" || R.cubic;
@@ -645,13 +700,22 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
     {
         PSLatticeCache::Header h;
         auto const tRead = std::chrono::steady_clock::now();
-        if ( !PSLatticeCache::readHeader( userOptions, cacheFile, h ) || h.N != N || !PSLatticeCache::load( cacheFile, h, R.disp, R.vel ) )
+        if ( !PSLatticeCache::readHeader( userOptions, cacheFile, h ) || h.N != N || !PSLatticeCache::load( cacheFile, h, R.disp, R.pos, R.vel ) )
             throwError( "The lattice kept in '", cacheFile, "' could not be read (changed or cut short since the run "
                         "began). Delete it and run again: the run then reads the snapshot." );
         for (int d = 0; d < 3; ++d) R.f0[d] = h.f0[d];
+        R.unit = h.unit;
         worst = h.worst;
         message << "PS-DTFE lattice run: the placed lattice read from the cache in "
                 << std::chrono::duration<double>( std::chrono::steady_clock::now() - tRead ).count() << " s\n" << MESSAGE::Flush;
+    }
+    else if ( direct )
+    {
+        for (int d = 0; d < 3; ++d) R.f0[d] = 0.;   // (the IDs' sites are the lattice's own)
+        R.unit = direct->unit;
+        R.disp = std::move( direct->disp );
+        R.pos = std::move( direct->pos );
+        R.vel = std::move( direct->vel );
     }
     else
     {
@@ -720,11 +784,14 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
     }
     std::vector<Particle_data>().swap( parts );   // the lattice holds what is needed
     std::vector<uint8_t>().swap( seen );
+    }
     // kept for the next run with these inputs (Explore's zooms): beside the tessellations, '--tessellation-cache'
-    if ( PSLatticeCache::eligible( userOptions ) )
+    if ( !fromCache && PSLatticeCache::eligible( userOptions ) )
     {
         PSLatticeCache::Header h;
         h.N = N;
+        h.raw = !R.pos.empty();
+        h.unit = R.unit;
         for (int d = 0; d < 3; ++d) h.f0[d] = R.f0[d];
         h.worst = worst;
         for (int i = 0; i < 6; ++i) h.box[i] = double( box[i] );
@@ -734,7 +801,7 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
         h.averageDensityExact = userOptions.averageDensityExact;
         auto const tWrite = std::chrono::steady_clock::now();
         std::string why;
-        size_t const bytes = PSLatticeCache::store( userOptions, h, R.disp, R.vel, why );
+        size_t const bytes = PSLatticeCache::store( userOptions, h, R.disp, R.pos, R.vel, why );
         if ( bytes > 0 )
             message << "PS-DTFE lattice run: the placed lattice kept in '" << PSLatticeCache::path( userOptions ) << "' ("
                     << double( bytes ) / 1e9 << " GB, " << std::chrono::duration<double>( std::chrono::steady_clock::now()
@@ -745,7 +812,6 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
             warning << "The placed lattice was not kept in the tessellation cache: " << why << ". The run goes on; the next "
                     << "one reads the snapshot again.\n" << MESSAGE::EndWarning;
         }
-    }
     }
     R.tetMassUnit = 1.;                               // one site's mass; the density is normalized below
     double const rhoBar = double( N ) / ( R.L[0] * R.L[1] * R.L[2] );
@@ -781,29 +847,50 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
         message << "PS-DTFE lattice run: the window of " << R.WN[0] << "x" << R.WN[1] << "x" << R.WN[2] << " cells at ("
                 << R.W0[0] << ", " << R.W0[1] << ", " << R.W0[2] << ") of the " << R.G[0] << "x" << R.G[1] << "x" << R.G[2]
                 << " grid\n" << MESSAGE::Flush;
-    // every element's span (one pass over its nodes) and, with a window, whether it reaches the window on all three
-    // axes; the elements that do are listed (a zoom's few thousand), each with its x span for the slabs
-    size_t const nEl = size_t(nE) * nE * nE;
+    // the x span of every group of kGroup elements along z (which slabs need it). With a window, only the elements that
+    // reach it on all three axes, listed one by one (a zoom's few thousand)
+    long const kGroup = windowed ? 1 : 8, nG = ( nE + kGroup - 1 ) / kGroup;
+    size_t const nEl = size_t(nE) * nE * nE, nGroups = size_t(nE) * nE * nG;
     auto const tSpans = std::chrono::steady_clock::now();
-    std::vector<uint8_t> reach( nEl, 1 );
-    std::vector<long> spLo( nEl ), spHi( nEl );
-    #pragma omp parallel for schedule(static)
-    for (long e = 0; e < long(nEl); ++e)
-    {
-        long const ix[3] = { e / ( nE * nE ), ( e / nE ) % nE, e % nE };
-        long lo[3], hi[3];
-        elementSpans( R, ix, lo, hi );
-        spLo[e] = lo[0]; spHi[e] = hi[0];
-        for (int d = 0; d < 3 && windowed; ++d)
-            if ( !spanReaches( lo[d], hi[d], R.W0[d], R.W0[d] + R.WN[d], long( R.G[d] ) ) ) { reach[e] = 0; break; }
-    }
-    std::vector<long> list;
-    for (size_t e = 0; e < nEl; ++e) if ( reach[e] ) list.push_back( long( e ) );
-    std::vector<uint8_t>().swap( reach );
-    size_t const nList = list.size();
+    struct Span { uint64_t g; int32_t lo, hi; };      // a window's: the group and its raw x cells [lo, hi)
+    std::vector<Span> list;
+    std::vector<int32_t> spLo, spHi;
     if ( windowed )
-        message << "PS-DTFE lattice run: " << nList << " of " << nEl << " elements reach the window (their spans in "
+    {
+        std::vector<std::vector<Span>> found( std::max( 1, omp_get_max_threads() ) );
+        #pragma omp parallel for schedule(static)
+        for (long e = 0; e < long(nEl); ++e)
+        {
+            long const ix[3] = { e / ( nE * nE ), ( e / nE ) % nE, e % nE };
+            long lo[3], hi[3];
+            elementSpans( R, ix, lo, hi );
+            bool reach = true;
+            for (int d = 0; d < 3 && reach; ++d) reach = spanReaches( lo[d], hi[d], R.W0[d], R.W0[d] + R.WN[d], long( R.G[d] ) );
+            if ( reach ) found[ omp_get_thread_num() ].push_back( Span{ uint64_t( e ), int32_t( lo[0] ), int32_t( hi[0] ) } );
+        }
+        for (auto &f : found) { list.insert( list.end(), f.begin(), f.end() ); std::vector<Span>().swap( f ); }
+        std::sort( list.begin(), list.end(), [](Span const &a, Span const &b) { return a.g < b.g; } );
+        message << "PS-DTFE lattice run: " << list.size() << " of " << nEl << " elements reach the window (their spans in "
                 << std::chrono::duration<double>( std::chrono::steady_clock::now() - tSpans ).count() << " s)\n" << MESSAGE::Flush;
+    }
+    else
+    {
+        spLo.resize( nGroups ); spHi.resize( nGroups );
+        #pragma omp parallel for schedule(static)
+        for (long g = 0; g < long(nGroups); ++g)
+        {
+            long a = LONG_MAX, b = LONG_MIN;
+            for (long k = ( g % nG ) * kGroup; k < std::min( nE, ( g % nG + 1 ) * kGroup ); ++k)
+            {
+                long const ix[3] = { g / ( nE * nG ), ( g / nG ) % nE, k };
+                long lo[3], hi[3];
+                elementSpans( R, ix, lo, hi );
+                a = std::min( a, lo[0] ); b = std::max( b, hi[0] );
+            }
+            spLo[g] = int32_t( a ); spHi[g] = int32_t( b );
+        }
+    }
+    size_t const nList = windowed ? list.size() : nGroups;
     size_t const nx = size_t( R.WN[0] ), plane = size_t( R.WN[1] ) * size_t( R.WN[2] ), nCells = nx * plane;
     R.streamCap = userOptions.psCellStreams;
     bool const streams = R.streamCap > 0;
@@ -812,19 +899,27 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
     bool const wantGrad = af.velocity_gradient || af.velocity_divergence || af.velocity_shear || af.velocity_vorticity;
     bool const wantDisp = af.velocity_dispersion;
     bool const wantCaus = userOptions.psCaustics;
-    double slabGB = Env::real( "LAMINA_LATTICE_SLAB_GB", 0. );
-    if ( !( slabGB > 0. ) ) slabGB = std::max( 1., 0.25 * autoTunePhysicalRAM() / 1e9 );
-    // per layer: 5 double sums a cell (+9 gradient, +10 dispersion, +1 caustic word), and with per-stream records room
-    // for ~16 cube pieces a cell (sorted twice)
-    size_t const sums = 5 + ( wantGrad ? 9 : 0 ) + ( wantDisp ? 10 : 0 );
-    size_t const perLayer = plane * ( sums * sizeof(double) + ( wantCaus ? sizeof(uint32_t) : 0 )
-                                      + ( streams ? 16 * 2 * sizeof(SRec) : 0 ) );
-    size_t layers = std::max<size_t>( 1, size_t( slabGB * 1e9 / double( perLayer ) ) );
-    layers = std::min( layers, nx );
-    std::vector<double> den( layers * plane ), wv( layers * plane ), mv( 3 * layers * plane );
-    std::vector<double> grad( wantGrad ? 9 * layers * plane : 0 ), dW( wantDisp ? layers * plane : 0 ),
-                        dM( wantDisp ? 3 * layers * plane : 0 ), dS( wantDisp ? 6 * layers * plane : 0 );
-    std::vector<uint32_t> caus( wantCaus ? layers * plane : 0 );
+    // the slab: its 5 double sums a cell (+9 gradient, +10 dispersion, +1 caustic word; with per-stream records room for
+    // ~16 cube pieces a cell, sorted twice) over as many x layers as the memory left takes
+    static_assert( sizeof(SRec) == size_t( kLatticeSRecBytes ), "ps_lattice_plan.h kLatticeSRecBytes" );
+    PSLatticePlan const plan = psLatticePlan( userOptions, double( N ), R.pos.empty() ? 36. : 24., fromList,
+                                              windowed ? double( list.capacity() * sizeof(Span) ) : -1. );
+    size_t const layers = plan.layers;
+    message << "PS-DTFE lattice run: about " << plan.run() / 1e9 << " GB at its peak (particles " << plan.sites / 1e9 << ", grids "
+            << plan.grids / 1e9 << ", a slab of " << layers << " of " << nx << " x layers " << plan.perLayer * double( layers ) / 1e9
+            << ")";
+    if ( plan.read > plan.run() ) message << "; the particle list took " << plan.read / 1e9 << " GB while it was read";
+    message << "\n" << MESSAGE::Flush;
+    runProgressSetPredicted( plan.peak() );
+    if ( plan.run() > autoTunePhysicalRAM() )
+    {
+        MESSAGE::Warning warning( userOptions.verboseLevel );
+        warning << "This run needs more memory than the machine has (" << autoTunePhysicalRAM() / 1e9 << " GB): fewer fields, a coarser "
+                << "'--grid', or '--scratch-dir' (the full grids in files on a fast disk).\n" << MESSAGE::EndWarning;
+    }
+    SlabArray<double> const den( layers * plane ), wv( layers * plane ), mv( 3 * layers * plane ), grad( wantGrad ? 9 * layers * plane : 0 ),
+                            dW( wantDisp ? layers * plane : 0 ), dM( wantDisp ? 3 * layers * plane : 0 ), dS( wantDisp ? 6 * layers * plane : 0 );
+    SlabArray<uint32_t> const caus( wantCaus ? layers * plane : 0 );
     bool const wantVel = af.velocity;
     aQuantities->density.assign( nCells, Real(0.) );
     aQuantities->stream_count.assign( nCells, Real(0.) );
@@ -848,8 +943,18 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
     }
     double const denNorm = 1. / ( rhoBar * R.cellVol );
     size_t nSlabs = 0;
-    // progress: the share of the elements done (over all slabs), in the log and the progress sidecar every 60 s
+    // progress: the share done of the groups that reach a slab, over all slabs (the others cost next to nothing, and the
+    // threads may take them first), in the log and the progress sidecar every 60 s
     size_t const slabsTotal = ( nx + layers - 1 ) / layers;
+    auto reaches = [&]( long const i, size_t const s0 ) {
+        size_t const g = windowed ? size_t( list[ size_t(i) ].g ) : size_t( i );
+        return spanReaches( windowed ? list[ size_t(i) ].lo : spLo[g], windowed ? list[ size_t(i) ].hi : spHi[g],
+                            R.W0[0] + long( s0 ), R.W0[0] + long( std::min( nx, s0 + layers ) ), long( R.G[0] ) );
+    };
+    long work = 0;
+    #pragma omp parallel for schedule(static) reduction(+:work)
+    for (long i = 0; i < long(nList); ++i)
+        for (size_t s0 = 0; s0 < nx; s0 += layers) work += reaches( i, s0 );
     std::atomic<long> elDone{ 0 };
     std::mutex progressMutex;
     auto const tLoop = std::chrono::steady_clock::now();
@@ -861,7 +966,7 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
         auto const now = std::chrono::steady_clock::now();
         if ( now - lastReport < std::chrono::seconds( 60 ) ) return;
         lastReport = now;
-        double const f = ( double( slab ) + double( elDone.load() ) / double( std::max<size_t>( 1, nList ) ) ) / double( slabsTotal );
+        double const f = double( elDone.load() ) / double( std::max( 1l, work ) );
         double const el = std::chrono::duration<double>( now - tLoop ).count();
         double const eta = f > 0. ? el * ( 1. - f ) / f : -1.;
         std::ostringstream line;
@@ -877,31 +982,37 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
         ++nSlabs;
         R.s0 = s0; R.s1 = std::min( nx, s0 + layers );
         size_t const cells = ( R.s1 - R.s0 ) * plane;
-        std::fill( den.begin(), den.begin() + cells, 0. );
-        std::fill( wv.begin(), wv.begin() + cells, 0. );
-        std::fill( mv.begin(), mv.begin() + 3 * cells, 0. );
+        if ( s0 > 0 ) { den.clear( cells ); wv.clear( cells ); mv.clear( 3 * cells ); }
         R.den = den.data(); R.wv = wv.data(); R.mv = mv.data();
-        if ( wantGrad ) { std::fill( grad.begin(), grad.begin() + 9 * cells, 0. ); R.grad = grad.data(); }
+        if ( wantGrad ) { if ( s0 > 0 ) grad.clear( 9 * cells ); R.grad = grad.data(); }
         if ( wantDisp )
         {
-            std::fill( dW.begin(), dW.begin() + cells, 0. );
-            std::fill( dM.begin(), dM.begin() + 3 * cells, 0. );
-            std::fill( dS.begin(), dS.begin() + 6 * cells, 0. );
+            if ( s0 > 0 ) { dW.clear( cells ); dM.clear( 3 * cells ); dS.clear( 6 * cells ); }
             R.dW = dW.data(); R.dM = dM.data(); R.dS = dS.data();
         }
-        if ( wantCaus ) { std::fill( caus.begin(), caus.begin() + cells, 0u ); R.caus = caus.data(); }
+        if ( wantCaus ) { if ( s0 > 0 ) caus.clear( cells ); R.caus = caus.data(); }
         long const Gx = long( R.G[0] ), x0 = R.W0[0] + long( R.s0 ), x1 = R.W0[0] + long( R.s1 );
-        #pragma omp parallel for schedule(dynamic, 16)
+        bool const oneSlab = R.s0 == 0 && R.s1 == nx && !windowed;   // (every element reaches it)
+        #pragma omp parallel for schedule(dynamic, 4)
         for (long i = 0; i < long(nList); ++i)
         {
-            // does the element reach the slab (any periodic image)?
-            long const e = list[ size_t(i) ];
-            if ( spanReaches( spLo[e], spHi[e], x0, x1, Gx ) )
-                element( R, sinks[ omp_get_thread_num() ], e / ( nE * nE ), ( e / nE ) % nE, e % nE, lagSign );
-            // (counted a thousand at a time: one shared counter per element held the threads up)
-            if ( ( i & 1023 ) == 1023 ) { elDone.fetch_add( 1024, std::memory_order_relaxed ); report( nSlabs - 1 ); }
+            // does the group reach the slab (any periodic image), and each of its elements?
+            if ( !reaches( i, s0 ) ) continue;
+            long const g = windowed ? long( list[ size_t(i) ].g ) : i;
+            for (long k = ( g % nG ) * kGroup; k < std::min( nE, ( g % nG + 1 ) * kGroup ); ++k)
+            {
+                long const ix[3] = { g / ( nE * nG ), ( g / nG ) % nE, k };
+                if ( !windowed && !oneSlab )
+                {
+                    long lo[3], hi[3];
+                    elementSpans( R, ix, lo, hi );
+                    if ( !spanReaches( lo[0], hi[0], x0, x1, Gx ) ) continue;
+                }
+                element( R, sinks[ omp_get_thread_num() ], ix[0], ix[1], ix[2], lagSign );
+            }
+            // (counted 64 at a time: one shared counter per group could hold the threads up)
+            if ( ++sinks[ omp_get_thread_num() ].nDone % 64 == 0 ) { elDone.fetch_add( 64, std::memory_order_relaxed ); report( nSlabs - 1 ); }
         }
-        elDone = 0;
         #pragma omp parallel for schedule(static)
         for (long cl = 0; cl < long(cells); ++cl)
         {

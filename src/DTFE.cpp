@@ -56,6 +56,7 @@
 #include "run_mode.h"
 #include "thread_count.h"
 #include "auto_tune.h"
+#include "ps_lattice_plan.h"
 #include "scratch_alloc.h"
 #include "ps_point_eval.h"
 #include "ps_globals_record.h"

@@ -2049,6 +2049,12 @@ FIGURE_SETS: tuple[FigureSet, ...] = (
               "A lattice twin beside its inverted universe, in which the matter of every void forms a halo: both maps, "
               "and the voids' density, size, shape and growth against the mass of that halo. One figure per question, "
               "each as a PNG and a PDF.", "anti_halos/<sim>", common=False, opts=_MIRROR_OPTS),
+    FigureSet("boxset", "Voids of a box set", "plot/plot_box_set.py", "sim",
+              "The voids of many boxes with different seeds together (lamina box-set, or the lattice twin form with more "
+              "than one box): how many there are of each size, how far one box alone is off, and the density and the "
+              "outflow around them, with errors from the scatter between the boxes. One figure per question, each as a "
+              "PNG and a PDF.", "box_set/<set>", common=False,
+              opts=(Opt("folder", "Box set", "text", "", help="the folder of the set (it holds set.json)"),)),
     # the convergence check (contract K4): registered by name, default arguments '--sim SIM' (like
     # every void script it needs DTFE_SIM, which _plot_env sets) plus the common grid options when set
     FigureSet("voidconv", "Void convergence", "plot/plot_void_convergence.py", "sim",

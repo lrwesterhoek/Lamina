@@ -24,8 +24,11 @@ TMP = Path(setup("lamina_cjob_", paths=("python", "tests/reference/gui", "tests"
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 NOW = "2026-01-02 03:04"
 
+import _reference_patches  # noqa: E402
 import runspec as rs  # noqa: E402
 import runspec_custom as rc  # noqa: E402
+
+_reference_patches.apply_binary_ps()   # (PS-DTFE on a binary snapshot)
 
 D = TMP / "snaps"
 OUT = TMP / "out dir"

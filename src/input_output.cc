@@ -38,6 +38,10 @@
 namespace bfs=boost::filesystem;
 
 #include "define.h"
+#include "gadget_binary.h"
+#ifdef HDF5
+#include "hdf5_filters.h"
+#endif
 #include "particle_data.h"
 #include "quantities.h"
 #include "user_options.h"
@@ -46,6 +50,8 @@ namespace bfs=boost::filesystem;
 #include "output_plan.h"
 #include "field_table.h"
 #include "cell_stream_maps.h"
+#include "env_knobs.h"
+#include <chrono>
 
 // the field table (src/field_table.h) holds every grid's file and values a cell for lamina, Python and the app; the
 // output plan below reads it, and these hold it to the writer's own counts in every build (2D, NO_SCALARS)
@@ -137,39 +143,77 @@ FunctionReadInputData chooseInputDataReadFunction(int const inputFileType)
 
 
 // The quickstart footgun: the default input type is 105 (Gadget HDF5), but a plain binary Gadget snapshot (type 101) is not
-// HDF5, so the HDF5 open would die with an opaque exception. A real HDF5 file begins with the 8-byte HDF5 signature; a
-// binary Gadget file with a Fortran record marker (256 for type 1, 8 for type 2, either endianness). Redirect exactly that
-// case to the binary Gadget reader; anything else keeps the requested type.
+// HDF5, so the HDF5 open would die with an opaque exception. A binary Gadget file starts with a Fortran record marker (256
+// for type 1, 8 for type 2, either endianness), an HDF5 file never does. Redirect exactly that case to the binary Gadget
+// reader; anything else keeps the requested type. A snapshot in several files ('snap_004.%i') is known by its first one.
 static int sniffGadgetBinaryInput(std::string const &filename, int const inputFileType,
                                   int const verboseLevel)
 {
     if ( inputFileType != 105 )
         return inputFileType;
-    std::ifstream file( filename.c_str(), std::ios::binary );
-    if ( not file )
-        return inputFileType;   // missing file / multi-file basename: the HDF5 reader resolves it
-    unsigned char head[8] = {0};
-    file.read( reinterpret_cast<char *>(head), sizeof(head) );
-    if ( not file )
-        return inputFileType;
-    static unsigned char const hdf5Magic[8] = { 0x89, 'H', 'D', 'F', '\r', '\n', 0x1a, '\n' };
-    if ( std::memcmp(head, hdf5Magic, sizeof(hdf5Magic)) == 0 )
-        return inputFileType;
-    uint32_t marker;
-    std::memcpy( &marker, head, sizeof(marker) );
-    uint32_t const swapped = ((marker >> 24) & 0xffu) | ((marker >> 8) & 0xff00u)
-                             | ((marker << 8) & 0xff0000u) | (marker << 24);
-    if ( marker == 256u || marker == 8u || swapped == 256u || swapped == 8u )
-    {
-        MESSAGE::Message message( verboseLevel );
-        message << MESSAGE::cYellow() << "NOTE: '" << filename << "' is not an HDF5 file but "
-                "starts with a Gadget record marker; reading it as a binary Gadget snapshot "
-                "(--input-format 101). Pass '--input-format' explicitly to override." << MESSAGE::cReset()
-                << "\n" << MESSAGE::Flush;
-        return 101;
-    }
-    return inputFileType;
+    std::string const file = bfs::exists( filename ) ? filename : Gadget_header().filename( filename, 0, false );
+    if ( gadgetbin::format_of( file ) == 0 )
+        return inputFileType;   // (also a missing file: the HDF5 reader says so)
+    MESSAGE::Message message( verboseLevel );
+    message << MESSAGE::cYellow() << "NOTE: '" << file << "' is not an HDF5 file but "
+            "starts with a Gadget record marker; reading it as a binary Gadget snapshot "
+            "(--input-format 101). Pass '--input-format' explicitly to override." << MESSAGE::cReset()
+            << "\n" << MESSAGE::Flush;
+    return 101;
 }
+
+
+#ifdef PHASE_SPACE
+// The initial positions and IDs of one file of '--ps-lagrangian-input' (binary Gadget or HDF5), the requested species one
+// after the other: appended to 'coords' (NO_DIM a particle) and 'ids' at 'offset', which moves on. With 'coords' null only
+// the particles are counted. Returns the files the snapshot is in, as this one's header says.
+static int readLagrangianFile(std::string const &file, User_options const &userOptions, float *coords, uint64_t *ids, size_t *offset)
+{
+    if ( gadgetbin::format_of( file ) != 0 )
+    {
+        gadgetbin::Reader in = openGadgetBinary( file );
+        if ( coords )
+        {
+            if ( not hasGadgetBlock( in, gadgetbin::Reader::Ids ) )
+                throwError( "The initial-conditions file '" + file + "' holds no particle IDs to match the particles by." );
+            readGadgetBlock( in, gadgetbin::Reader::Positions, userOptions.readParticleSpecies, NO_DIM, coords + *offset * NO_DIM );
+            readGadgetBlock( in, gadgetbin::Reader::Ids, userOptions.readParticleSpecies, 1, ids + *offset );
+        }
+        for (int type=0; type<6; ++type)
+            if ( userOptions.readParticleSpecies[type] ) *offset += in.header().npart[type];
+        return in.header().num_files;
+    }
+#ifdef HDF5
+    Gadget_header header;
+    HDF5_readGadgetHeader( file, &header );
+    H5::H5File in( file.c_str(), H5F_ACC_RDONLY );
+    for (int type = 0; type < 6; ++type)
+    {
+        if ( not userOptions.readParticleSpecies[type] or header.npart[type] <= 0 ) continue;
+        if ( coords )
+        {
+            char buf[500];
+            snprintf( buf, sizeof(buf), "/PartType%d", type );
+            H5::Group group = in.openGroup( buf );
+            // the shapes, before reading into buffers sized N*NO_DIM / N (gadget_reader_HDF5.cc)
+            // ('LatticeCoordinates': the undisplaced sites, which 'lamina zoom' writes beside its perturbed positions)
+            char const * const sites = H5Lexists( group.getId(), "LatticeCoordinates", H5P_DEFAULT ) > 0 ? "LatticeCoordinates" : "Coordinates";
+            H5::DataSet coordDS = group.openDataSet( sites );
+            HDF5_checkParticleDataset( coordDS, buf, sites, header.npart[type], NO_DIM, file.c_str() );
+            HDF5_readDataset( coordDS, coords + *offset * NO_DIM, H5::PredType::NATIVE_FLOAT, file );
+            H5::DataSet idDS = group.openDataSet( "ParticleIDs" );
+            HDF5_checkParticleDataset( idDS, buf, "ParticleIDs", header.npart[type], 0, file.c_str() );
+            HDF5_readDataset( idDS, ids + *offset, H5::PredType::NATIVE_UINT64, file );
+        }
+        *offset += header.npart[type];
+    }
+    return header.num_files;
+#else
+    throwError( "'" + file + "' is no binary Gadget snapshot, and reading an HDF5 one needs HDF5 support. Please compile with -DHDF5." );
+    return 0;
+#endif
+}
+#endif
 
 
 // A position that is not finite (NaN or infinite: a damaged file, or a dataset of another kind) would leave the
@@ -189,6 +233,9 @@ static void checkFinitePositions(T const *x, size_t const n, std::string const &
 }
 
 
+#include "io/lattice_sites.cc"   // readLatticeSites: a lattice run's particles straight onto their sites
+
+
 // Read the particle data used for the DTFE computation.
 void readInputData(std::vector<Particle_data> *p,
                    std::vector<Sample_point> *samplingCoordinates,
@@ -201,11 +248,11 @@ void readInputData(std::vector<Particle_data> *p,
     int const inputFileType = sniffGadgetBinaryInput( filename, userOptions->inputFileType,
                                                       userOptions->verboseLevel );
 #ifdef PHASE_SPACE
-    // the match by 'ParticleIDs' needs the IDs, which only the HDF5 Gadget reader fills (the type as read, after the
+    // the match by 'ParticleIDs' needs the IDs, which only the Gadget readers fill (the type as read, after the
     // binary Gadget file's redirect above)
-    if ( inputFileType != 105 and not userOptions->lagrangianInputFilename.empty() )
-        throwError( "'--ps-lagrangian-input' needs an HDF5 Gadget snapshot ('--input-format 105'): only that reader ",
-                    "gives the particle IDs the Lagrangian positions are matched by." );
+    if ( inputFileType != 105 and inputFileType != 101 and not userOptions->lagrangianInputFilename.empty() )
+        throwError( "'--ps-lagrangian-input' needs a Gadget snapshot, HDF5 or binary ('--input-format 105' or '101'): only ",
+                    "those readers give the particle IDs the Lagrangian positions are matched by." );
 #endif
     FunctionReadInputData functionReadInputData = chooseInputDataReadFunction( inputFileType );
     (*functionReadInputData)( filename, &readData, userOptions );
@@ -262,41 +309,20 @@ void readInputData(std::vector<Particle_data> *p,
         if ( userOptions->lagrangianInputFilename.empty() )
             throwError( "PS-DTFE requires Lagrangian (initial condition) positions. The main input file does not contain an 'InitialCoordinates' dataset. Specify an IC snapshot using '--ps-lagrangian-input'." );
 
-#ifdef HDF5
         MESSAGE::Message message( userOptions->verboseLevel );
         size_t const noParticles = readData.noParticles();
 
-        // read Lagrangian file header for file count and particle numbers
-        Gadget_header lagHeader;
-        std::string lagFilename = userOptions->lagrangianInputFilename;
-        std::string lagFirstFile = lagFilename;
-        bool lagSingleFile = true;
+        // the file, or the first of the snapshot's files ('ics.%i')
+        std::string const lagFilename = userOptions->lagrangianInputFilename;
+        bool const lagSingleFile = bfs::exists( lagFilename );
+        auto lagFile = [&](int i) { return lagSingleFile ? lagFilename : Gadget_header().filename( lagFilename, i ); };
 
-        if ( not bfs::exists(lagFilename) )
-        {
-            lagFirstFile = lagHeader.filename(lagFilename, 0);
-            lagSingleFile = false;
-        }
-        HDF5_readGadgetHeader(lagFirstFile, &lagHeader);
-
-        int lagNumFiles = lagSingleFile ? 1 : lagHeader.num_files;
-
-        // count total particles in the Lagrangian file
+        // count total particles in the Lagrangian file(s)
         size_t lagTotalParticles = 0;
-        if (lagSingleFile)
-        {
-            for (int i=0; i<6; ++i)
-                if (userOptions->readParticleSpecies[i])
-                    lagTotalParticles += lagHeader.npart[i];
-        }
-        else
-        {
-            size_t lagPartCount[6];
-            HDF5_countGadgetParticleNumber(lagFilename, lagNumFiles, userOptions->verboseLevel, lagPartCount);
-            for (int i=0; i<6; ++i)
-                if (userOptions->readParticleSpecies[i])
-                    lagTotalParticles += lagPartCount[i];
-        }
+        int lagNumFiles = readLagrangianFile( lagFile( 0 ), *userOptions, nullptr, nullptr, &lagTotalParticles );
+        if ( lagSingleFile ) lagNumFiles = 1;
+        for (int fi = 1; fi < lagNumFiles; ++fi)
+            readLagrangianFile( lagFile( fi ), *userOptions, nullptr, nullptr, &lagTotalParticles );
 
         if (lagTotalParticles != noParticles)
             throwError( "Particle count mismatch: main file has ", noParticles, " particles, Lagrangian file has ", lagTotalParticles, "." );
@@ -307,39 +333,9 @@ void readInputData(std::vector<Particle_data> *p,
 
         std::vector<float> lagCoords(lagTotalParticles * NO_DIM);
         std::vector<uint64_t> lagIDs(lagTotalParticles);
-
-        // read Coordinates and ParticleIDs from all file chunks
         size_t lagOffset = 0;
         for (int fi = 0; fi < lagNumFiles; ++fi)
-        {
-            std::string fn = lagSingleFile ? lagFilename : lagHeader.filename(lagFilename, fi);
-
-            Gadget_header chunkHeader;
-            HDF5_readGadgetHeader(fn, &chunkHeader);
-
-            H5::H5File lagFile( fn.c_str(), H5F_ACC_RDONLY );
-
-            for (int type = 0; type < 6; ++type)
-            {
-                if (!userOptions->readParticleSpecies[type]) continue;
-                if (chunkHeader.npart[type] <= 0) continue;
-
-                char buf[500];
-                snprintf(buf, sizeof(buf), "/PartType%d", type);
-                H5::Group grp = lagFile.openGroup(buf);
-
-                // the shapes, before reading into buffers sized N*NO_DIM / N (gadget_reader_HDF5.cc)
-                H5::DataSet coordDS = grp.openDataSet("Coordinates");
-                HDF5_checkParticleDataset(coordDS, buf, "Coordinates", chunkHeader.npart[type], NO_DIM, fn.c_str());
-                coordDS.read(&lagCoords[lagOffset * NO_DIM], H5::PredType::NATIVE_FLOAT);
-
-                H5::DataSet idDS = grp.openDataSet("ParticleIDs");
-                HDF5_checkParticleDataset(idDS, buf, "ParticleIDs", chunkHeader.npart[type], 0, fn.c_str());
-                idDS.read(&lagIDs[lagOffset], H5::PredType::NATIVE_UINT64);
-
-                lagOffset += chunkHeader.npart[type];
-            }
-        }
+            readLagrangianFile( lagFile( fi ), *userOptions, lagCoords.data(), lagIDs.data(), &lagOffset );
 
         // match Lagrangian positions to main-file particles by ID
         Real *lagPosOut = readData.lagrangianPosition();
@@ -369,6 +365,8 @@ void readInputData(std::vector<Particle_data> *p,
             for (size_t i = 0; i < noParticles; ++i)
             {
                 uint64_t id = readData._particleIDs[i];
+                if ( id < minID or id > maxID )
+                    throwError( "Particle ID ", id, " from main file not found in Lagrangian file." );
                 size_t slot = id - minID;
                 for (int d = 0; d < NO_DIM; ++d)
                     lagPosOut[NO_DIM*i + d] = lagByID[slot * NO_DIM + d];
@@ -406,9 +404,6 @@ void readInputData(std::vector<Particle_data> *p,
 
         readData._lagrangianPositionPopulated = true;
         message << "\t " << MESSAGE::cGreen() << "Lagrangian position matching complete." << MESSAGE::cReset() << "\n" << MESSAGE::Flush;
-#else
-        throwError( "The '--ps-lagrangian-input' option requires HDF5 support. Please compile with -DHDF5." );
-#endif
     }
 
     // '--ps-lattice-ids' (with '--ps-elements'): each particle's Lagrangian position is its lattice site from its ID,
@@ -421,7 +416,7 @@ void readInputData(std::vector<Particle_data> *p,
         MESSAGE::Message message( userOptions->verboseLevel );
         size_t const N = readData.noParticles();
         if ( readData._particleIDs.size() != N or N == 0 )
-            throwError( "'--ps-lattice-ids' needs the particles' 'ParticleIDs' (an HDF5 Gadget snapshot, '--input-format 105')." );
+            throwError( "'--ps-lattice-ids' needs the particles' IDs (a Gadget snapshot, HDF5 or binary: '--input-format 105' or '101')." );
         size_t const n = size_t( std::llround( std::cbrt( double( N ) ) ) );
         if ( n * n * n != N )
             throwError( "'--ps-lattice-ids': ", N, " particles is no cube of an integer." );

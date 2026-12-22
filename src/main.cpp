@@ -40,6 +40,7 @@
 #include "CGAL_triangulation/ps_cell_streams.h"
 #include "ps_globals_record.h"
 #include "ps_lattice_cache.h"
+#include "ps_lattice_plan.h"
 #include "run_progress.h"
 #include "output_staging.h"
 #include "output_plan.h"
@@ -223,11 +224,24 @@ try
             userOptions.psPresetN = h.N;
             userOptions.psParticlesDeferred = true;
             userOptions.psLatticeCacheFile = file;
+            userOptions.psSiteBytes = h.raw ? 24. : 36.;
             particlesDeferred = true;
             MESSAGE::Message message( userOptions.verboseLevel );
             message << "Lattice cached: the " << h.N << " particles' sites, displacements and velocities are read from '"
                     << file << "'; the snapshot is not read.\n" << MESSAGE::Flush;
         }
+    }
+    // a lattice run with '--ps-lattice-ids': the snapshot straight onto the sites, no particle list (io/lattice_sites.cc)
+    if ( not particlesDeferred and readLatticeSites( &userOptions ) ) particlesDeferred = true;
+    // the memory check of a lattice run ('--auto-tune-report'): its own plan, from the headers where they tell enough
+    if ( userOptions.autoTuneReport and particlesDeferred and userOptions.psElements != "delaunay" )
+    {
+        if ( userOptions.gridSize.size() != NO_DIM )   // (updateEntries says so in a run; this comes before it)
+            throwError( "The array storing the interpolation grid should have ", NO_DIM, " values, but it has ",
+                        userOptions.gridSize.size(), ": give '--grid'." );
+        if ( userOptions.psWindowOn ) userOptions.computePsWindow();
+        std::cout << psLatticePlan( userOptions, double( userOptions.psPresetN ), userOptions.psSiteBytes, false ).line() << "\n" << std::flush;
+        return 0;
     }
 #endif
     if ( not particlesDeferred )

@@ -21,21 +21,8 @@
  */
  
  
-// Helper macros for reading Gadget blocks: swap endianness when needed, read the record-size
-// delimiter, and verify the integers bracketing a block match (else the file is corrupt).
-#define SWAP_HEADER_ENDIANNESS(x1,x2,x3,x4) { if( x1 ) {BYTESWAP( x2 ); BYTESWAP( x3 ); x4.swapBytes();} }
-#define SWAP_ENDIANNESS(x1,x2,x3)           { if( x1 ) {BYTESWAP( x2 ); BYTESWAP( x3 );} }
-#define READ_DELIMETER \
-    inputFile.seekg( offset, std::ios::cur ); \
-    inputFile.read( reinterpret_cast<char *>(&buffer1), sizeof(buffer1) )
-#define DELIMETER_CONSISTANCY_CHECK(field) \
-    inputFile.read( reinterpret_cast<char *>(&buffer2), sizeof(buffer2) ); \
-    SWAP_ENDIANNESS( swapEndian, buffer1, buffer2 ); \
-    if ( buffer1!=buffer2 ) \
-        throwError( "The integers before and after the particle " field " data block in the GADGET file '" + fileName + "' did not match. The GADGET snapshot file is corrupt." )
-
-
-// The 256-byte Gadget snapshot header (standard layout), with helpers for file naming and endianness.
+// The 256-byte Gadget snapshot header (standard layout), with helpers for file naming and printing; gadget_binary.h reads
+// it from a binary file.
 struct Gadget_header
 {
     int      npart[6];
@@ -82,51 +69,6 @@ struct Gadget_header
             << "Omega0       =  " << Omega0 << "\n"
             << "OmegaLambda  =  " << OmegaLambda << "\n"
             << "h            =  " << HubbleParam << "\n\n";
-    }
-
-    // Swaps the endianness of every header field in place.
-    void swapBytes()
-    {
-        ByteSwapArray( npart, 6 );
-        ByteSwapArray( mass, 6 );
-        BYTESWAP( time );
-        BYTESWAP( redshift );
-        BYTESWAP( flag_sfr );
-        BYTESWAP( flag_feedback );
-        ByteSwapArray( npartTotal, 6 );
-        BYTESWAP( flag_cooling );
-        BYTESWAP( num_files );
-        BYTESWAP( BoxSize );
-        BYTESWAP( Omega0 );
-        BYTESWAP( OmegaLambda );
-        BYTESWAP( HubbleParam );
-    }
-
-    // Detect Gadget file format (1 or 2) from the first record-size integer; sets swapEndian if the
-    // value only matches after a byte swap. Returns false if neither format is recognized.
-    bool detectSnapshotType(int const bufferValue,
-                            int *gadgetFileType,
-                            bool *swapEndian)
-    {
-        int buffer1 = bufferValue;
-        *swapEndian = false;
-
-        if ( buffer1 == 8 )             // format 2
-            *gadgetFileType = 2;
-        else if ( buffer1 == 256 )      // format 1
-            *gadgetFileType = 1;
-        else                            // retry with swapped endianness
-        {
-            BYTESWAP( buffer1 );
-            *swapEndian = true;
-            if ( buffer1 == 8 )
-                *gadgetFileType = 2;
-            else if ( buffer1 == 256 )
-                *gadgetFileType = 1;
-            else
-                return false;
-        }
-        return true;
     }
 };
 

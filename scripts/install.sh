@@ -106,6 +106,13 @@ if [ -f "$DEFL_INC/libdeflate.h" ]; then
 else
     warn "libdeflate not found: the tessellation cache uses zlib (optional: brew install libdeflate / apt-get install libdeflate-dev)"
 fi
+# optional: c-blosc reads snapshots stored with HDF5's Blosc filter (Makefile BLOSC=auto)
+BLOSC_INC="$([ "$UNAME_S" = "Darwin" ] && echo "$(brew --prefix c-blosc 2>/dev/null)/include" || echo /usr/include)"
+if [ -f "$BLOSC_INC/blosc.h" ]; then
+    info "c-blosc found: Quijote's and CAMELS' compressed snapshots are read as they are"
+else
+    warn "c-blosc not found: Quijote's and CAMELS' compressed snapshots cannot be read (optional: brew install c-blosc / apt-get install libblosc-dev)"
+fi
 
 # ---------------------------------------------------------------- 2/6 pick the backend
 GPU_ARG=""
