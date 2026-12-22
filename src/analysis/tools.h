@@ -23,6 +23,7 @@ int run_population(int argc, char** argv);
 int run_shapes(int argc, char** argv);      // the void shapes' statistics, KDEs and BBKS's theory (shape figures)  // void counts, shapes, abundance and the size function
 int run_convergence(int argc, char** argv); // the voids against block-averaged grids / another estimator
 int run_fate(int argc, char** argv);        // void fates between snapshots by member particles
+int run_basins(int argc, char** argv);      // the voids of one snapshot followed by their cores into watershed basins
 int run_fields(int argc, char** argv);
 int run_fieldstats(int argc, char** argv);
 int run_pointmaps(int argc, char** argv);
@@ -47,6 +48,7 @@ int run_run(int argc, char** argv);         // the batch drivers (run_ps_dtfe.sh
 int run_runs(int argc, char** argv);        // earlier runs read back from their run logs (the Runs browser)
 int run_job(int argc, char** argv);
 int run_streams(int argc, char** argv);     // the per-stream maps of a --ps-cell-streams output (src/cell_stream_maps.h)
+int run_anti_halos(int argc, char** argv);  // a twin against its mirror universe (lamina twin --invert): halos and their voids
 int run_twin(int argc, char** argv);        // a lattice-start twin of a TNG box (monofonIC + Gadget-4 settings, runs, seed check)
 int run_explore(int argc, char** argv);     // the Explore tab's data side: runs with grids, what their grids are         // the launcher's run jobs worked out (settings, checks, commands, steps)
 

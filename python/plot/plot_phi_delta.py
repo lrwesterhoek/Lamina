@@ -10,9 +10,7 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-import matplotlib.pyplot as plt
 
-from dtfelib.figures import save_figure
 from dtfelib.cli import make_parser
 from dtfelib import config
 from dtfelib import figures as style
@@ -26,7 +24,6 @@ OUTPUT_DIR = config.figures_path('extrema')
 FIELD_RESOLUTION = config.FIELD_RESOLUTION
 BOX_SIZE = config.BOX_SIZE
 CELL_SIZE = config.CELL_SIZE
-AXIS_UNITS = config.AXIS_UNITS
 
 
 def _set_geometry(t):
@@ -75,159 +72,72 @@ def phi_voids_table(snapshot, sim, method, prefix, data_root, work):
 
 
 def plot_profile(radii, profile, lo, hi, redshift, output_path):
-    fig, ax = plt.subplots(figsize=style.FIGSIZE['single'])
+    fig, ax = style.line_figure()
     if config.SHOW_NULL_BANDS:
-        ax.fill_between(radii, lo, hi, color='0.55', alpha=0.35, lw=0,
-                        label='95% random-position null')
-    ax.plot(radii, profile, 'o-', lw=2.5, color='darkblue', markersize=4,
-            label=r'$\langle\delta(r)\rangle$ around $\phi$ maxima')
-    ax.axhline(0.0, color='black', linestyle='--', alpha=0.4, linewidth=1.2)
-    ax.set_xlabel('Distance from potential maximum [Mpc]')
-    ax.set_ylabel(r'Shell-averaged density contrast $\langle\delta\rangle$')
-    ax.grid(alpha=0.25, linestyle=':', linewidth=1.0)
-    ax.legend(framealpha=0.9)
-    plt.tight_layout()
-    save_figure(fig, output_path, bbox_inches='tight', facecolor='white')
-    plt.close(fig)
-
-
-def _phi_contour_levels(phi_slice, num=12):
-    lo, hi = np.percentile(phi_slice, [1, 99])
-    if not np.isfinite(hi - lo) or hi <= lo:
-        return np.linspace(float(np.min(phi_slice)),
-                           float(np.max(phi_slice)), num)
-    return np.linspace(lo, hi, num)
+        style.chance_band(ax, radii, lo, hi, "95% of random positions")
+    style.line(ax, radii, profile, label='around the maxima of the potential')
+    style.level(ax, 0)
+    ax.set(xlabel='distance from the maximum [Mpc]', ylabel='mean ' + style.MAP_LABELS['delta'])
+    style.legend(ax)
+    style.title(ax, 'density around the maxima of the potential', style.at_redshift(redshift))
+    style.save_figure(fig, output_path)
 
 
 def plot_max_slices(t, snapshot, redshift, output_dir):
-    """One figure per potential maximum: the contrast and the potential on its z plane (the table's planes), the
-    voids within the footprint's half-width of the plane."""
+    """Per potential maximum two maps of its z plane (the table's planes), the density contrast and the potential, each with
+    the maximum (star) and the voids within the footprint's half-width of the plane (dots); the highest maximum's again as
+    phi_top_hill."""
     n = FIELD_RESOLUTION
     phi_coords = np.asarray(t['phi_maxima_coords'], dtype=int) % n
-    phi_values = np.asarray(t['phi_maxima_values'], dtype=float)
-    void_coords = t['void_coords']
-    plane = {int(z): k for k, z in enumerate(t['slice_z'])}
-    void_coords = np.asarray(void_coords, dtype=int)
     if len(phi_coords) == 0:
         return
-    top = int(np.argmax(phi_values))
-    extent = [0, BOX_SIZE, 0, BOX_SIZE]
-    xs = np.linspace(0, BOX_SIZE, n)
-
-    def _markers(ax, vx, vy, cx, cy):
-        ax.scatter(vx, vy, s=14, c='yellow', marker='o', edgecolors='black',
-                   linewidths=0.9, alpha=0.95, zorder=5)
-        ax.scatter([cx], [cy], marker='*', s=280, c='white',
-                   edgecolors='black', linewidths=1.4, zorder=6)
+    void_coords = np.asarray(t['void_coords'], dtype=int)
+    plane = {int(z): k for k, z in enumerate(t['slice_z'])}
+    top = int(np.argmax(np.asarray(t['phi_maxima_values'], dtype=float)))
 
     for i, c in enumerate(phi_coords):
-        dsl = t['delta_slices'][plane[int(c[2])]]
-        psl = t['phi_slices'][plane[int(c[2])]]
-        dnorm = style.field_norm('delta', dsl)
-        pnorm = style.field_norm('potential', psl)
-
         rel_z = (void_coords[:, 2] - c[2] + n // 2) % n - n // 2
-        near = np.abs(rel_z) <= SLICE_TOLERANCE_CELLS
-        vx = void_coords[near, 0] * CELL_SIZE
-        vy = void_coords[near, 1] * CELL_SIZE
-        cx, cy = c[0] * CELL_SIZE, c[1] * CELL_SIZE
+        near = void_coords[np.abs(rel_z) <= SLICE_TOLERANCE_CELLS]
 
-        fig, (axd, axp) = plt.subplots(1, 2, figsize=(14, 6.6))
+        def marks(ax, near=near, c=c):
+            ax.scatter(near[:, 0] * CELL_SIZE, near[:, 1] * CELL_SIZE, s=16, c='white', edgecolors='black', linewidths=0.8, zorder=5)
+            ax.scatter([c[0] * CELL_SIZE], [c[1] * CELL_SIZE], marker='*', s=220, c='gold', edgecolors='black', linewidths=1, zorder=6)
 
-        imd = axd.imshow(dsl.T, origin='lower', cmap=style.CMAP['delta'],
-                         norm=dnorm, extent=extent)
-        axd.contour(xs, xs, dsl.T,
-                    levels=style.delta_contour_levels(dsl, dnorm),
-                    colors='black', alpha=0.6, linewidths=0.5)
-        _markers(axd, vx, vy, cx, cy)
-        style.set_title(axd, 'Density field')
-        axd.set_xlabel(f'X [{AXIS_UNITS}]')
-        axd.set_ylabel(f'Y [{AXIS_UNITS}]')
-        cbd = fig.colorbar(imd, ax=axd, fraction=0.046, pad=0.04,
-                           ticks=style.norm_ticks(dnorm))
-        cbd.set_label(r'Density contrast $\delta$')
-        axd.set_aspect('equal')
-        axd.set_xlim(0, BOX_SIZE)
-        axd.set_ylim(0, BOX_SIZE)
-
-        imp = axp.imshow(psl.T, origin='lower', cmap=style.CMAP['potential'],
-                         norm=pnorm, extent=extent)
-        axp.contour(xs, xs, psl.T, levels=_phi_contour_levels(psl),
-                    colors='black', alpha=0.5, linewidths=0.5)
-        _markers(axp, vx, vy, cx, cy)
-        style.set_title(axp, 'Gravitational potential')
-        axp.set_xlabel(f'X [{AXIS_UNITS}]')
-        axp.set_ylabel(f'Y [{AXIS_UNITS}]')
-        cbp = fig.colorbar(imp, ax=axp, fraction=0.046, pad=0.04)
-        cbp.set_label(r'Gravitational potential $\phi$')
-        axp.set_aspect('equal')
-        axp.set_xlim(0, BOX_SIZE)
-        axp.set_ylim(0, BOX_SIZE)
-
-        style.set_suptitle(
-            fig, f'Potential maximum {i + 1} (z={redshift:.2f})')
-        plt.tight_layout()
-
-        stem = f'phi_max_slice_snap{snapshot}_z{redshift:.2f}_m{i:02d}.png'
-        save_figure(fig, output_dir / stem, bbox_inches='tight', facecolor='white')
-        if i == top:
-            save_figure(
-                fig, output_dir / f'phi_top_hill_snap{snapshot}'
-                                  f'_z{redshift:.2f}.png',
-                bbox_inches='tight', facecolor='white')
-        plt.close(fig)
+        for field, key in (('delta', 'delta_slices'), ('potential', 'phi_slices')):
+            data = t[key][plane[int(c[2])]]
+            norm = style.field_norm(field, data)
+            for stem in [f'phi_max_slice_snap{snapshot}_z{redshift:.2f}_m{i:02d}'] + \
+                    ([f'phi_top_hill_snap{snapshot}_z{redshift:.2f}'] if i == top else []):
+                style.slice_map(data.T, BOX_SIZE, 2, field, output_dir / f'{stem}_{field}.png', norm=norm, redshift=redshift,
+                                over=marks)
 
 
-def _redshift_axis(ax):
-    ax.set_xscale('log')
-    ax.set_xticks([1, 2, 3, 6, 11, 21])
-    ax.set_xticklabels(['0', '1', '2', '5', '10', '20'])
-    ax.invert_xaxis()
-    ax.set_xlabel('Redshift $z$')
-
-
-def plot_trend(zs, values, null_lo, null_hi, ylabel, fname, ref_line=None):
-    fig, ax = plt.subplots(figsize=style.FIGSIZE['single'])
-    x = 1.0 + np.asarray(zs)
+def plot_trend(zs, values, null_lo, null_hi, ylabel, name, fname):
+    fig, ax = style.line_figure()
+    z = np.asarray(zs)
     if config.SHOW_NULL_BANDS:
-        ax.fill_between(x, null_lo, null_hi, color='0.55', alpha=0.35, lw=0,
-                        label='95% random-position null')
-    ax.plot(x, values, 'o-', lw=2.5, color='steelblue', label='Measured')
-    if ref_line is not None:
-        ax.axhline(ref_line, color='black', linestyle='--', alpha=0.4,
-                   linewidth=1.2)
-    _redshift_axis(ax)
+        style.chance_band(ax, 1 + z, null_lo, null_hi, "95% of random positions")
+    style.line(ax, 1 + z, values, label='maxima of the potential')
+    style.redshift_axis(ax, z)
     ax.set_ylabel(ylabel)
-    ax.grid(alpha=0.25, linestyle=':', linewidth=1.0)
-    ax.legend(framealpha=0.9)
-    plt.tight_layout()
-    save_figure(fig, Path(OUTPUT_DIR) / fname, bbox_inches='tight', facecolor='white')
-    plt.close(fig)
+    style.legend(ax)
+    style.title(ax, name)
+    style.save_figure(fig, Path(OUTPUT_DIR) / fname)
 
 
 def plot_profile_evolution(profile_rows):
-    rows = [r for r in profile_rows
-            if r['snapshot'] in config.PANEL_SNAPSHOTS]
+    rows = sorted((r for r in profile_rows if r['snapshot'] in config.PANEL_SNAPSHOTS), key=lambda r: -r['z'])
     if not rows:
         return
-    fig, ax = plt.subplots(figsize=style.FIGSIZE['single'])
-    for r in sorted(rows, key=lambda q: -q['z']):
-        line, = ax.plot(r['radii'], r['profile'], 'o-', lw=2,
-                        markersize=3.5, label=f"z = {r['z']:.2f}")
-        if config.SHOW_NULL_BANDS:
-            ax.fill_between(r['radii'], r['lo'], r['hi'],
-                            color=line.get_color(), alpha=0.10, lw=0)
-    ax.axhline(0.0, color='black', linestyle='--', alpha=0.4, linewidth=1.2)
-    ax.set_xlabel('Distance from potential maximum [Mpc]')
-    ax.set_ylabel(r'Shell-averaged $\langle\delta\rangle$')
-    ax.grid(alpha=0.25, linestyle=':', linewidth=1.0)
-    ax.legend(framealpha=0.9,
-              title='Shaded: 95% null' if config.SHOW_NULL_BANDS else None)
-    plt.tight_layout()
-    save_figure(
-        fig, Path(OUTPUT_DIR) / 'phi_delta_profile_evolution.png',
-        bbox_inches='tight', facecolor='white')
-    plt.close(fig)
+    fig, ax = style.line_figure()
+    for r, color in zip(rows, style.shades(len(rows))):
+        style.line(ax, r['radii'], r['profile'], color=color, label=style.at_redshift(r['z']), marker=None,
+                   band=(r['lo'], r['hi']) if config.SHOW_NULL_BANDS else None)
+    style.level(ax, 0)
+    ax.set(xlabel='distance from the maximum [Mpc]', ylabel='mean ' + style.MAP_LABELS['delta'])
+    style.legend(ax, title='shaded: 95% of random positions' if config.SHOW_NULL_BANDS else None)
+    style.title(ax, 'density around the maxima of the potential')
+    style.save_figure(fig, Path(OUTPUT_DIR) / 'phi_delta_profile_evolution.png')
 
 
 def analyze_snapshot(snapshot, redshift, output_root, sim, method, prefix=None, data_root=None):
@@ -321,12 +231,12 @@ def main():
     plot_trend(zs, [r['stats']['match_fraction'] for r in rows],
                [r['null']['frac_lo'] for r in rows],
                [r['null']['frac_hi'] for r in rows],
-               'Match fraction of φ maxima',
+               'share of the maxima inside a void', 'maxima of the potential and voids',
                'phi_delta_match_fraction_evolution.png')
     plot_trend(zs, [r['stats']['median_sep_mpc'] for r in rows],
                [r['null']['med_lo'] for r in rows],
                [r['null']['med_hi'] for r in rows],
-               'Median nearest-neighbour separation [Mpc]',
+               'median distance to the nearest void [Mpc]', 'maxima of the potential and voids',
                'phi_delta_separation_evolution.png')
     plot_profile_evolution(rows)
 

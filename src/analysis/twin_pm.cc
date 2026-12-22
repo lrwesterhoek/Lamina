@@ -5,7 +5,8 @@
 // dp/da = 1.5 Omega_m F / (a^2 E) and, in linear theory, F = D psi. FastPM's factors (Feng et al. 2016, eqs. 13-17):
 //   drift  x += p (D(a1) - D(a0)) / g_p(a_half)            g_p = a^3 E dD/da
 //   kick   p += F(a_r) (g_p(a1) - g_p(a0)) / D(a_r)        (d g_p / da = 1.5 Omega_m D / (a^2 E): the growth equation)
-// so the Zel'dovich motion x = q + D psi comes out exact whatever the step.
+// so the Zel'dovich motion x = q + D psi comes out exact whatever the step. E(a) and D(a) are expansion.h's: the dark
+// energy acts on the particles through them alone.
 #include "twin_pm.h"
 
 #include <algorithm>
@@ -33,27 +34,6 @@ namespace fs = std::filesystem;
 namespace lamina {
 
 namespace {
-
-double hubble_e(double a, double om, double ol) { return std::sqrt(om / (a * a * a) + ol); }
-
-// I(a) = int_0^a da' / (a' E(a'))^3, in u = a'^(5/2) (the integrand ~ a'^(3/2) at small a'), Simpson's rule
-double growth_integral(double a, double om, double ol) {
-    const int n = 4000;   // even
-    const double umax = std::pow(a, 2.5);
-    double s = 0.;
-    for (int i = 0; i <= n; ++i) {
-        const double u = umax * i / n;
-        double f;
-        if (i == 0) f = 0.4 * std::pow(om, -1.5);   // the limit of (1 / (a E)^3) da/du at a -> 0
-        else {
-            const double x = std::pow(u, 0.4);
-            const double ae = x * hubble_e(x, om, ol);
-            f = 1. / (ae * ae * ae) * 0.4 * std::pow(u, -0.6);
-        }
-        s += f * (i == 0 || i == n ? 1. : (i % 2 ? 4. : 2.));
-    }
-    return s * umax / n / 3.;
-}
 
 struct Clock {
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
@@ -83,23 +63,12 @@ void sync_file(const fs::path& file) {
 #endif
 }
 
-constexpr int kRestartVersion = 1;
+constexpr int kRestartVersion = 2;      // 1: a run from its ICs with the cosmological constant
 constexpr double kRestartBytes = 24.;   // a particle: displacement and momentum (the force is worked out again)
 
 bool same(double a, double b) { return std::abs(a - b) <= 1e-9 * std::max(std::abs(a), std::abs(b)); }
 
 }  // namespace
-
-double growth_d(double a, double om, double ol) {
-    return 2.5 * om * hubble_e(a, om, ol) * growth_integral(a, om, ol);
-}
-
-double growth_gp(double a, double om, double ol) {
-    const double e = hubble_e(a, om, ol), ae = a * e;
-    const double de = -1.5 * om / (a * a * a * a) / e;
-    const double dd = 2.5 * om * (de * growth_integral(a, om, ol) + e / (ae * ae * ae));
-    return a * a * a * e * dd;
-}
 
 int pm_mesh_size(double factor, int particles) {
     // a whole number of cells per particle spacing: a mesh that does not divide the lattice gave beat patterns in the
@@ -125,9 +94,17 @@ std::vector<double> pm_steps(double a0, int steps, double a_lin, const std::vect
     } else {
         for (int i = 0; i <= steps; ++i) b.push_back(a0 + (1. - a0) * i / steps);
     }
+    // past a = 1 (outputs in the future): steps uniform in log a, as long as the last step before a = 1
+    const double a_end = out_a.empty() ? 1. : std::max(1., *std::max_element(out_a.begin(), out_a.end()));
+    if (a_end > 1.) {
+        const double h = b.back() - b[b.size() - 2];
+        for (int i = 1; std::exp(i * h) < a_end; ++i) b.push_back(std::exp(i * h));
+        if (b.back() > 1. && std::log(a_end / b.back()) < 0.3 * h) b.pop_back();
+        b.push_back(a_end);
+    }
     // an output time takes the place of a step boundary within 30% of a step of it (no sliver steps)
     for (double a : out_a) {
-        if (!(a > a0 && a < 1.)) continue;
+        if (!(a > a0 && a < a_end)) continue;
         const auto hi = std::lower_bound(b.begin(), b.end(), a);
         if (hi == b.begin() || hi == b.end()) continue;
         auto near = (a - *(hi - 1) < *hi - a) ? hi - 1 : hi;
@@ -135,7 +112,7 @@ std::vector<double> pm_steps(double a0, int steps, double a_lin, const std::vect
         if (near != b.begin() && near + 1 != b.end() && std::abs(*near - a) < 0.3 * step) b.erase(near);
     }
     for (double a : out_a)
-        if (a > a0 && a < 1.) b.push_back(a);
+        if (a > a0 && a < a_end) b.push_back(a);
     std::sort(b.begin(), b.end());
     std::vector<double> out;
     for (double a : b)
@@ -150,11 +127,17 @@ PmRestart read_pm_restart(const fs::path& file) {
     h5::Id g = h5::open_group(f, "Run");
     auto i = [&](const char* k) { return int(h5::attr_ints(g, k).at(0)); };
     auto d = [&](const char* k) { return h5::attr_doubles(g, k).at(0); };
-    if (i("Version") != kRestartVersion) throw std::runtime_error(file.string() + ": another version's restart file");
+    const int version = i("Version");
+    if (version < 1 || version > kRestartVersion) throw std::runtime_error(file.string() + ": another version's restart file");
     PmRestart r;
     r.n = i("ParticlesPerAxis"), r.mesh = i("Mesh"), r.steps = i("Steps"), r.done = i("StepsDone"), r.total = i("StepsTotal");
     r.box = d("BoxSize"), r.a = d("Time"), r.a_lin = d("LogStepsUntil"), r.a_filter = d("FilterUntil"), r.offset = d("MeshOffset");
     r.out_a = h5::attr_doubles(g, "OutputTimes");
+    r.a_start = h5::attr_doubles(g, "StepTimes").at(0), r.a_ics = r.a_start;
+    if (version >= 2) {
+        r.a_ics = d("ICTime"), r.first_output = i("FirstOutput");
+        r.omega_l = d("OmegaLambda"), r.de.w0 = d("DarkEnergyW0"), r.de.wa = d("DarkEnergyWa");
+    }
     return r;
 }
 
@@ -167,8 +150,10 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
     const auto began = total.t0;
     auto since_start = [&] { return std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count(); };
 
-    // ---- the ICs, in lattice order (a resumed run takes only their header: the particles come from the restart file)
-    h5::Id icf = h5::open_file(r.ics.string());
+    // ---- the ICs, or the snapshot to go on from, in lattice order (a stopped run takes only their header: its particles
+    // come from the restart file)
+    const bool from_snapshot = !r.start.empty();
+    h5::Id icf = h5::open_file((from_snapshot ? r.start : r.ics).string());
     h5::Id ihdr = h5::open_group(icf, "Header");
     const double box = h5::attr_doubles(ihdr, "BoxSize").at(0);
     const double a0 = h5::attr_doubles(ihdr, "Time").at(0);
@@ -177,7 +162,8 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
     h5::Id did = h5::open_dataset(icf, "PartType1/ParticleIDs");
     const hsize_t np = h5::shape_of(dpos).rows();
     const int n = int(std::lround(std::cbrt(double(np))));
-    if (size_t(n) * n * n != np) throw std::runtime_error("the ICs hold " + std::to_string(np) + " particles, not a cube");
+    const std::string whose = from_snapshot ? r.start.filename().string() + "'s" : "the ICs'";
+    if (size_t(n) * n * n != np) throw std::runtime_error(whose + " particles (" + std::to_string(np) + ") are not a cube");
     const bool long_ids = h5::type_size(h5::type_of(did)) > 4;
     const hsize_t chunk = 1 << 22;
     std::vector<uint64_t> ids(std::min<hsize_t>(chunk, np));
@@ -199,7 +185,7 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
             h5::read_rows(dvel, lo, m, H5T_NATIVE_DOUBLE, w.data());
             for (hsize_t i = 0; i < m; ++i) {
                 const uint64_t q = ids[i] - idmin;
-                if (q >= np || seen[q]) throw std::runtime_error("the ICs' IDs are not a lattice's (i n + j) n + k");
+                if (q >= np || seen[q]) throw std::runtime_error(whose + " IDs are not a lattice's (i n + j) n + k");
                 seen[q] = 1;
                 const uint64_t qi[3] = {q / (uint64_t(n) * n), (q / n) % n, q % n};
                 for (int d = 0; d < 3; ++d) {
@@ -215,7 +201,21 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
     std::vector<uint64_t>().swap(ids);
 
     // ---- kick-drift-kick, one force a step: the steps of a run to a = 1, up to the last output
-    std::vector<double> b = pm_steps(a0, r.steps, r.a_lin, r.out_a);
+    // (or past it)
+    std::vector<double> b;
+    int n_force = 0;   // forces made
+    if (from_snapshot) {
+        // the steps the run from the ICs takes after this snapshot, with the mesh offsets it takes there
+        std::vector<double> marks = r.out_a;
+        marks.push_back(a0);
+        for (double a : pm_steps(r.a_ics, r.steps, r.a_lin, marks))
+            if (a < a0 * (1. - 1e-7)) ++n_force;
+            else b.push_back(a);
+        if (b.size() < 2) throw std::runtime_error("no output after " + r.start.filename().string() + " to run to");
+        b.front() = a0;
+    } else {
+        b = pm_steps(a0, r.steps, r.a_lin, r.out_a);
+    }
     if (!r.out_a.empty()) {
         const double last = *std::max_element(r.out_a.begin(), r.out_a.end());
         while (b.size() > 2 && b[b.size() - 2] >= last * (1. - 1e-7)) b.pop_back();
@@ -223,7 +223,7 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
     const int nsteps = int(b.size()) - 1;
 
     // ---- a stopped run's state
-    int first = 0, n_force = 0, out_no = 0;   // steps, forces and outputs made
+    int first = 0, out_no = r.first_output;   // steps made, and the next output's NNN
     if (r.resume) {
         const std::string file = r.restart_file.string();
         const PmRestart at = read_pm_restart(r.restart_file);
@@ -231,7 +231,8 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
         h5::Id g = h5::open_group(rf, "Run");
         const std::vector<double> rb = h5::attr_doubles(g, "StepTimes");
         bool ok = at.n == n && same(at.box, box) && at.mesh == r.mesh && same(at.offset, r.offset) &&
-                  same(at.a_filter, r.a_filter) && rb.size() == b.size() && at.done > 0 && at.done < nsteps;
+                  same(at.a_filter, r.a_filter) && at.first_output == r.first_output && same(at.omega_l, ol) &&
+                  at.de.w0 == r.de.w0 && at.de.wa == r.de.wa && rb.size() == b.size() && at.done > 0 && at.done < nsteps;
         for (size_t i = 0; ok && i < b.size(); ++i) ok = same(rb[i], b[i]);
         if (!ok) throw std::runtime_error(file + " is of a run with other settings (particles, box, mesh, steps or outputs)");
         first = at.done;
@@ -249,7 +250,8 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
     }
     say("  pm: " + std::to_string(n) + "^3 particles from a = " + fmt("%.6g", a0) + " (z = " + fmt("%.4g", 1. / a0 - 1.) +
         "), box " + fmt("%.6g", box) + " Mpc/h, mesh " + std::to_string(r.mesh) + "^3, " + std::to_string(threads) +
-        " threads; " + (r.resume ? "restart file" : "ICs") + " read in " + fmt("%.1f", total.lap()) + " s");
+        " threads; " + (r.resume ? "restart file" : from_snapshot ? r.start.filename().string() : "ICs") + " read in " +
+        fmt("%.1f", total.lap()) + " s");
 
     // ---- the mesh: in-place real-to-complex transforms
     const int nm = r.mesh, nz = nm / 2 + 1;
@@ -384,7 +386,13 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
             h5::set_attr_f64(hdr, "Time", a);
             h5::set_attr_f64(hdr, "Redshift", 1. / a - 1.);
             h5::set_attr_f64(hdr, "Omega0", om);
-            h5::set_attr_f64(hdr, "OmegaLambda", ol);
+            h5::set_attr_f64(hdr, "OmegaLambda", ol);   // (the dark energy's, whatever its equation of state)
+            if (!r.de.lambda()) {
+                h5::set_attr_f64(hdr, "DarkEnergyW0", r.de.w0);
+                h5::set_attr_f64(hdr, "DarkEnergyWa", r.de.wa);
+            }
+            if (r.sigma8 > 0.) h5::set_attr_f64(hdr, "Sigma8", r.sigma8);
+            if (ol == 0.) h5::set_attr_f64(hdr, "OmegaCurvature", 0.);   // E^2 = Omega0 / a^3 alone
             if (h5::has_attr(hdr, "Flag_DoublePrecision")) h5::set_attr_i64(hdr, "Flag_DoublePrecision", 0);   // float32 below
             h5::Id grp = h5::create_group(of, "PartType1");
             h5::Id cx = h5::create_dataset(grp, "Coordinates", H5T_NATIVE_FLOAT, {np, 3});
@@ -440,10 +448,11 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
             h5::Id g = h5::create_group(of, "Run");
             const std::pair<const char*, int64_t> ints[] = {{"Version", kRestartVersion}, {"ParticlesPerAxis", n},
                 {"Mesh", r.mesh}, {"Steps", r.steps}, {"StepsDone", done}, {"StepsTotal", nsteps}, {"Forces", n_force},
-                {"Outputs", out_no}, {"FirstID", int64_t(idmin)}};
+                {"Outputs", out_no}, {"FirstOutput", r.first_output}, {"FirstID", int64_t(idmin)}};
             for (const auto& [k, v] : ints) h5::set_attr_i64(g, k, v);
             const std::pair<const char*, double> reals[] = {{"BoxSize", box}, {"Time", b[done]}, {"LogStepsUntil", r.a_lin},
-                {"FilterUntil", r.a_filter}, {"MeshOffset", r.offset}};
+                {"FilterUntil", r.a_filter}, {"MeshOffset", r.offset}, {"ICTime", from_snapshot ? r.a_ics : a0},
+                {"OmegaLambda", ol}, {"DarkEnergyW0", r.de.w0}, {"DarkEnergyWa", r.de.wa}};
             for (const auto& [k, v] : reals) h5::set_attr_f64(g, k, v);
             h5::set_attr_f64(g, "OutputTimes", r.out_a, {hsize_t(r.out_a.size())});
             h5::set_attr_f64(g, "StepTimes", b, {hsize_t(b.size())});
@@ -462,7 +471,7 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
             " GB, " + fmt("%.1f", write_s) + " s)");
     };
 
-    if (!r.resume && is_output(a0)) write_snapshot(a0);
+    if (!r.resume && !from_snapshot && is_output(a0)) write_snapshot(a0);
     a_now = b[first];
     force();
     Clock wall;
@@ -471,8 +480,8 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
     for (int st = first; st < nsteps; ++st) {
         const double t_step = since_start();
         const double ai = b[st], an = b[st + 1], ah = 0.5 * (ai + an);
-        const double di = growth_d(ai, om, ol), dn = growth_d(an, om, ol);
-        const double gi = growth_gp(ai, om, ol), gh = growth_gp(ah, om, ol), gn = growth_gp(an, om, ol);
+        const double di = growth_d(ai, om, ol, r.de), dn = growth_d(an, om, ol, r.de);
+        const double gi = growth_gp(ai, om, ol, r.de), gh = growth_gp(ah, om, ol, r.de), gn = growth_gp(an, om, ol, r.de);
         const float k1 = float((gh - gi) / di), dr = float((dn - di) / gh), k2 = float((gn - gh) / dn);
 #pragma omp parallel for schedule(static)
         for (int64_t i = 0; i < int64_t(3 * np); ++i) {

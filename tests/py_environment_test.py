@@ -145,9 +145,9 @@ def t_environment_script():
         out = Path(config.figures_path("void_environment")) / "SYN"
         names = sorted(q.name for q in out.iterdir())
         # density_raw: the untagged names (existing density_raw files keep their names)
-        want = ["environment_evolution.png", "environment_stats.npz", "environment_tracking.png",
-                "environment_z0.00.png", "environment_z1.00.png"]
-        assert names == want, (names, text[-500:])
+        raw_only = ("delta_smoothed_enclosed", "v_shell_norm", "two_criteria")        # no velocity here, nor a second criterion
+        want = ET.figure_files("", without=raw_only)
+        assert names == sorted(want + ["environment_stats.npz"]), (sorted(set(names) ^ set(want)), text[-500:])
         assert "f_vic = 0.500" in text and "tracked void 2: no R_v" in text and "0: S" in text and "1: R" in text, text[-800:]
         with np.load(out / "environment_stats.npz") as z:
             assert list(z["snaps"]) == [50, 99] and list(z["f_vic"]) == [0.5, 0.5] and list(z["n"]) == [2, 2]
@@ -155,13 +155,18 @@ def t_environment_script():
             assert list(z["tracked_voids"]) == [0, 1] and list(z["tracked_type"]) == ["S", "R"]
             assert z["r_v_mpc_S_pct"].shape == (2, 3)
         # a non-default factor tags the set, no tracking: an earlier tracking figure of that tag is not left behind
-        (out / "environment_tracking_x1.5.png").write_bytes(b"old")
+        for f in ("environment_tracking_x1.5_radius.png", "environment_tracking_x1.5_radius.pdf"):
+            (out / f).write_bytes(b"old")
         with redirect_stdout(_io.StringIO()):
             pev.main(["--sim", "SYN", "--data-root", str(root / "data"), "--tracking-dir", str(root / "none"),
                       "--factor", "1.5", "--criterion", "density-raw"])
         names = sorted(q.name for q in out.iterdir() if "_x1.5" in q.name)
-        assert names == ["environment_evolution_x1.5.png", "environment_stats_x1.5.npz",
-                         "environment_z0.00_x1.5.png", "environment_z1.00_x1.5.png"], names
+        assert names == sorted(ET.figure_files("_x1.5", tracked=False, without=raw_only) + ["environment_stats_x1.5.npz"]), names
+        # and an untagged run without tracking leaves the tagged set's figures alone
+        (out / "environment_tracking_x1.5_radius.png").write_bytes(b"theirs")
+        with redirect_stdout(_io.StringIO()):
+            pev.main(["--sim", "SYN", "--data-root", str(root / "data"), "--tracking-dir", str(root / "none"), "--criterion", "density-raw"])
+        assert (out / "environment_tracking_x1.5_radius.png").is_file() and not (out / "environment_tracking_radius.png").exists()
         assert pev.name_tag({99: "dtfe"}, {99: "output."}, True, 2.0, "delta08") == "_dtfe_overlaps_rvdelta08_velocity"
         assert pev.name_tag({99: "dtfe"}, {99: "output."}, True, 2.0, "delta08", "density_raw") == "_dtfe_overlaps_rvdelta08"
         assert pev.name_tag({99: "ps"}, {99: "ps_caustic."}, False, 2.0, criterion="density_raw") == "_ps_caustic"

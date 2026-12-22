@@ -9,11 +9,8 @@ histograms and the statistics come from lamina; this script only lays them out.
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from pathlib import Path
 
-import matplotlib.pyplot as plt
-from dtfelib.figures import save_figure
 from dtfelib import config
 from dtfelib import figures as style
-from dtfelib import settings
 from dtfelib import lamina
 from dtfelib.cli import make_parser
 from dtfelib.cli import snapshot_series, run_series, report_series
@@ -23,75 +20,45 @@ style.apply()
 OUTPUT_DIR = config.figures_path('void_shapes')
 
 
-def _delta_scatter(x, y, t, sim):
-    """Scatter (x, y) coloured by the voids' central contrast on the series' signed-log scale."""
-    delta = t['delta']
-    if len(delta):
-        dnorm = style.norm_signed_log(field='delta', vmax=settings.series_vmax('delta', delta, sim=sim))
-        sc = plt.scatter(x, y, c=delta, cmap=style.CMAP['delta'], norm=dnorm, s=30, alpha=0.7)
-        cbar = plt.colorbar(sc)
-        cbar.set_label('Density Contrast δ')
-    else:
-        plt.scatter(x, y, color='blue', s=30, alpha=0.7)
+def _scatter(t, x, y, name, redshift, **axes):
+    """The voids at (x, y), coloured by the density contrast at their centres."""
+    fig, ax = style.map_figure()
+    dots = ax.scatter(x, y, c=t['delta'], cmap='magma', s=14, linewidths=0.3, edgecolors='0.3')
+    fig.colorbar(dots, ax=ax, label=style.MAP_LABELS['delta'] + " at the centre")
+    style.title(ax, name, style.at_redshift(redshift))
+    ax.set(**axes)
+    return fig, ax
 
 
-def _finish(title, redshift, save_path):
-    if redshift is not None:
-        title += f' (z={redshift:.2f})'
-    style.set_title(plt.gca(), title, fontsize=12)
-    plt.tight_layout()
-    if save_path:
-        save_figure(plt.gcf(), save_path, bbox_inches='tight')
-        plt.close()
-    else:
-        plt.show()
-
-
-def plot_axis_ratios(t, redshift=None, save_path=None, sim=None):
+def plot_axis_ratios(t, redshift, save_path):
     if not t['@n_voids']:
         print("  No data to plot for axis ratios")
         return
-    plt.figure(figsize=(8, 7))
-    _delta_scatter(t['ba'], t['ca'], t, sim)
-    plt.plot([0, 1], [0, 1], 'k--', alpha=0.4)
-    plt.xlim(0, 1.05)
-    plt.ylim(0, 1.05)
-    plt.xlabel('b/a (Intermediate-to-Major Axis Ratio)')
-    plt.ylabel('c/a (Minor-to-Major Axis Ratio)')
-    _finish('Shape Distribution of Void Ellipsoids', redshift, save_path)
+    fig, ax = _scatter(t, t['ba'], t['ca'], "axis ratios of the voids", redshift, xlim=(0, 1), ylim=(0, 1),
+                       xlabel="middle to longest axis b/a", ylabel="shortest to longest axis c/a")
+    ax.plot([0, 1], [0, 1], color=style.MUTED, lw=1, ls=(0, (4, 3)))
+    style.save_figure(fig, save_path)
 
 
-def plot_bbks_parameters(t, redshift=None, save_path=None, sim=None):
+def plot_bbks_parameters(t, redshift, save_path):
     if not t['@n_voids']:
         print("  No data to plot for BBKS parameters")
         return
-    plt.figure(figsize=(8, 7))
-    _delta_scatter(t['e'], t['p'], t, sim)
-    plt.axhline(y=0, color='k', linestyle='--', alpha=0.4)
-    plt.xlim(0, 0.55)
-    plt.ylim(-0.55, 0.55)
-    plt.xlabel('e (Ellipticity)')
-    plt.ylabel('p (Prolateness)')
-    _finish('BBKS Shape Parameters of Void Ellipsoids', redshift, save_path)
+    fig, ax = _scatter(t, t['e'], t['p'], "shapes of the voids", redshift, xlim=(0, 0.55), ylim=(-0.55, 0.55),
+                       xlabel="ellipticity e", ylabel="prolateness p")
+    style.level(ax, 0)
+    style.save_figure(fig, save_path)
 
 
-def _plot_histogram(edges, counts, mean_v, xlabel, color, save_path, redshift=None, mark_zero=False):
+def _plot_histogram(edges, counts, mean_v, name, save_path, redshift=None):
     """A histogram lamina counted (edges, counts) with its mean (over every valid value, as lamina took it)."""
-    fig, ax = plt.subplots(figsize=style.FIGSIZE['single'])
-    ax.hist(edges[:-1], bins=edges, weights=counts, color=color, alpha=0.7, edgecolor='black')
-    ax.set_xlabel(xlabel)
-    ax.set_ylabel('Frequency')
-    ax.axvline(x=mean_v, color='red', linestyle='--', linewidth=1.5, label=f'Mean: {mean_v:.3f}')
-    if mark_zero:
-        ax.axvline(x=0, color='black', linestyle='-', linewidth=0.5, alpha=0.5)
-    ax.legend()
-    title = f'Distribution of {xlabel}'
-    if redshift is not None:
-        title += f' (z={redshift:.2f})'
-    style.set_title(ax, title)
-    plt.tight_layout()
-    save_figure(fig, save_path, bbox_inches='tight')
-    plt.close(fig)
+    fig, ax = style.line_figure()
+    style.bars(ax, edges, counts)
+    style.level(ax, x=mean_v, label=f"mean {mean_v:.3f}")
+    ax.set(xlabel=name, ylabel="number of voids")
+    style.legend(ax)
+    style.title(ax, f"{name.split()[0]} of the voids", style.at_redshift(redshift))
+    style.save_figure(fig, save_path)
 
 
 def plot_bbks_histograms(t, redshift=None, save_path=None):
@@ -99,10 +66,8 @@ def plot_bbks_histograms(t, redshift=None, save_path=None):
         print("  No data to plot for BBKS histograms")
         return
     stem = Path(save_path)
-    _plot_histogram(t['e_hist_edges'], t['e_hist'], t['@mean_e'], 'e (Ellipticity)', 'blue',
-                    stem.with_name(stem.stem + '_e.png'), redshift)
-    _plot_histogram(t['p_hist_edges'], t['p_hist'], t['@mean_p'], 'p (Prolateness)', 'green',
-                    stem.with_name(stem.stem + '_p.png'), redshift, mark_zero=True)
+    for k, name in (('e', 'ellipticity e'), ('p', 'prolateness p')):
+        _plot_histogram(t[f'{k}_hist_edges'], t[f'{k}_hist'], t[f'@mean_{k}'], name, stem.with_name(f'{stem.stem}_{k}.png'), redshift)
 
 
 def _stats_lines(t):
@@ -163,8 +128,8 @@ def process_snapshot(snapshot, redshift, sim=None, method=None, prefix=None, dat
             print(f"  Triaxiality T: prolate {t['@prolate_T']:.1f}%, oblate {t['@oblate_T']:.1f}% "
                   f"(mean T {t['@mean_T']:.3f})")
         print("Creating visualizations")
-        plot_axis_ratios(t, redshift=redshift, sim=sim, save_path=output_path / f'void_axis_ratios_z{redshift:.2f}.png')
-        plot_bbks_parameters(t, redshift=redshift, sim=sim,
+        plot_axis_ratios(t, redshift, output_path / f'void_axis_ratios_z{redshift:.2f}.png')
+        plot_bbks_parameters(t, redshift=redshift,
                              save_path=output_path / f'void_bbks_params_z{redshift:.2f}.png')
         plot_bbks_histograms(t, redshift=redshift, save_path=output_path / f'void_bbks_histograms_z{redshift:.2f}.png')
         write_summary(t, snapshot, redshift, output_path / f'void_shape_analysis_summary_z{redshift:.2f}.txt')

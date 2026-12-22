@@ -1866,12 +1866,12 @@ _POP_OPTS = (
              "production 10 cells the delta08 radius is mostly below the smoothing and undefined); 0 = the "
              "catalogue of the other figures", limits=(0.0, 100.0, 2), row="Size function"),
     # the size function at fixed R: a job step of its own (the script's flag makes ONLY that figure),
-    # run with DTFE_VOID_GATE=none in its environment: it is defined on the ungated voids and refuses the gate
+    # run with DTFE_VOID_GATE=none in its environment: it needs voids of every size and refuses the ellipsoid gate
     Opt("size_fixed_r", "size function at fixed R", "bool", False,
         help="also the size function at fixed radius: the raw -0.8 radius of the distinct voids from catalogues at "
              "the smoothings beside, against the Vdn model over the radii where every smoothing is complete, at "
-             "z = 0, 0.5, 1 and 2 (void_population/<sim>/gatenone). Its own step, run UNGATED (DTFE_VOID_GATE=none, "
-             "shown in the command): the ellipsoid gate cuts the large voids differently at each smoothing",
+             "z = 0, 0.5, 1 and 2 (void_population/<sim>). Its own step, with voids of every size "
+             "(DTFE_VOID_GATE=none, shown in the command)",
         row="Fixed R"),
     Opt("fixed_r_smooth", "cells", "text", FIXED_R_SMOOTH_CELLS,
         help=f"the fixed-R catalogues' smoothings in grid cells, space-separated (default {FIXED_R_SMOOTH_CELLS}); "
@@ -1941,6 +1941,28 @@ _SKEL_OPTS = (
         help="every snapshot of the simulation that has a caustic class grid under this prefix; the snapshot "
              "selection is then not used"))
 
+_BASIN_OPTS = (
+    Opt("ref_snap", "voids of snapshot", "int", 0,
+        help="the snapshot whose voids are followed (0: the first of the selected ones)", row="Voids"),
+    Opt("smooth_mpc", "smoothing (Mpc)", "float", 0.0,
+        help="the smoothing length that makes the voids (0: the void catalogue's)", limits=(0.0, 100.0, 4), row="Voids"),
+    Opt("beside", "Beside it", "text", "", help="a second simulation, drawn in the same figures (blank: none)"),
+    Opt("table", "Redraw a table", "text", "", help="a table these figures were drawn from (.h5): drawn again without measuring"))
+_PAIR_OPTS = (
+    Opt("other", "Second run", "text", "", help="its simulation (blank: the selected one, with the grid prefix below)"),
+    Opt("other_prefix", "Its grid prefix", "text", "", help="such as ps_curved (blank: the usual grids)"),
+    Opt("other_snaps", "Its snapshots", "text", "", help="one for each selected snapshot (blank: the same numbers)"),
+    Opt("label_a", "first run", "text", "", help="what the figures call the selected run, such as standard cells", row="Names"),
+    Opt("label_b", "second", "text", "", help="what the figures call the second run, such as curved cells", row="Names"),
+    Opt("smooth_mpc", "smoothing (Mpc)", "float", 0.0,
+        help="the smoothing length that makes the voids (0: the void catalogue's)", limits=(0.0, 100.0, 4), row="Voids"))
+_MIRROR_OPTS = (
+    Opt("twin", "Twin", "text", "", help="the folder of a lattice twin (blank: the selected simulation)"),
+    Opt("mirror", "Inverted twin", "text", "", help="the folder of its mirror, made with lamina twin --invert"),
+    Opt("voids", "Void catalogue", "text", "", help="the twin's, its .voids_gatenone.h5 file, to match with the halos (blank: none)"),
+    Opt("min_particles", "Particles per halo", "int", 100, help="halos of at least this many particles"),
+    Opt("table", "Redraw a table", "text", "", help="a table these figures were drawn from (.h5): drawn again without measuring"))
+
 FIGURE_SETS: tuple[FigureSet, ...] = (
     FigureSet("fields", "Field slice maps", "plot/plot_PS_DTFE.py", "snapshot",
               "Slices through every field grid of a snapshot: density, streams, velocity and "
@@ -1966,7 +1988,7 @@ FIGURE_SETS: tuple[FigureSet, ...] = (
                     Opt("force", "Re-render up-to-date figures", "bool", False))),
     FigureSet("panels", "Publication panels", "plot/plot_pointeval_panels.py", "snapshot",
               "Projected density, the inverted 'sheet' view and the pointwise stream count of a "
-              "hi-res slice, as one publication-resolution figure per snapshot.",
+              "hi-res slice, each a figure at publication resolution.",
               "pointeval_panels/<sim>", common=False,
               opts=(_PLANE,
                     Opt("panels", "Panels", "text", "density,sheet,streams"),
@@ -2014,6 +2036,19 @@ FIGURE_SETS: tuple[FigureSet, ...] = (
     FigureSet("voidfate", "Void fate", "plot/plot_void_fate.py", "sim",
               "What becomes of each void between snapshots, linked by its member particles: survives, merges, "
               "splits or vanishes.", "void_fate/<sim>", opts=_FATE_OPTS),
+    # the void figures: one thing per figure, each its own PNG and PDF
+    FigureSet("voidbasins", "What becomes of the voids", "plot/plot_void_basins.py", "series",
+              "How many voids of the first snapshot have merged or been crushed by the later ones, by their size and "
+              "their surroundings, and the same slab of the universe at each time. One figure per question, each as a "
+              "PNG and a PDF. Needs two or more snapshots with their particles.", "void_basins/<sim>", opts=_BASIN_OPTS),
+    FigureSet("voidpairs", "The same voids in two runs", "plot/plot_void_pairs.py", "series",
+              "Two sets of grids of one box, such as curved against standard cells, or a universe without dark energy "
+              "against one with it: the multi-stream volume in the voids, their shape, and how much each measure of the "
+              "same void differs. One figure per question, each as a PNG and a PDF.", "void_pairs/<sim>", opts=_PAIR_OPTS),
+    FigureSet("antihalos", "Voids as inverted halos", "plot/plot_anti_halos.py", "sim",
+              "A lattice twin beside its inverted universe, in which the matter of every void forms a halo: both maps, "
+              "and the voids' density, size, shape and growth against the mass of that halo. One figure per question, "
+              "each as a PNG and a PDF.", "anti_halos/<sim>", common=False, opts=_MIRROR_OPTS),
     # the convergence check (contract K4): registered by name, default arguments '--sim SIM' (like
     # every void script it needs DTFE_SIM, which _plot_env sets) plus the common grid options when set
     FigureSet("voidconv", "Void convergence", "plot/plot_void_convergence.py", "sim",

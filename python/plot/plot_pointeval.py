@@ -14,9 +14,13 @@ import matplotlib
 matplotlib.use("Agg")
 
 from dtfelib import config
+from dtfelib import figures as style
 from dtfelib import pointeval
 from dtfelib.cli import NoDataRoot, find_sims, require_data_root, sim_dir, snapdir_path, snapshot_ladder
 from dtfelib.cli import new_parser, add_list_arg, add_estimator_arg
+
+
+style.apply()
 
 
 def discover_sims(data_root: Path):

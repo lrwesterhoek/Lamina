@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include "../posix_compat.h"
+#include "util.h"
 
 #include <hdf5.h>
 
@@ -353,6 +354,15 @@ bool read_catalogue(const std::string& path, const VoidSettings& want, const Cat
         const auto lo = read_attr_vec<double>(r, "lo_mpc");
         for (size_t a = 0; a < 3 && a < lo.size(); a++) fr.lo_mpc[a] = lo[a];
         fr.periodic = read_attr<int>(r, "periodic") != 0;
+        if (want_src.frame) {     // the grid may have had no box, or another --box-mpc, when the catalogue was built
+            const double box = want_src.frame->box_mpc();
+            double off = std::fabs(fr.box_mpc() - box);
+            for (int a = 0; a < fr.dim; a++) off = std::max(off, std::fabs(fr.lo_mpc[size_t(a)] - want_src.frame->lo_mpc[size_t(a)]));
+            if (off > 1e-3 * box) {
+                why = "built for another box (" + fmt_g(fr.box_mpc()) + " Mpc)";
+                return false;
+            }
+        }
         cat.density_mean = float(read_attr<double>(r, "density_mean"));
         cat.reach_cells = read_attr<double>(r, "reach_cells");
 

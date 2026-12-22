@@ -8,9 +8,6 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 
 from dtfelib import config
 from dtfelib import lamina, names, settings
@@ -27,15 +24,15 @@ criterion_arg = cli.choice_type("--criterion", CRITERION_ARGS,
 
 FOLDER = "void_environment"
 PCT = (16, 50, 84)
-TYPE_COLORS = {"R": "tab:blue", "S": "tab:red"}
+TYPE_COLORS = {"R": style.COLORS[0], "S": style.COLORS[1]}
 # the per-void quantities stored and drawn: (key, label, histogram range or None)
-QUANTITIES = (("r_v_mpc", r"$R_v$ [Mpc]", None),
-              ("delta_c", r"central $\delta$ (smoothed)", (-1.0, 0.2)),
-              ("delta_enclosed", r"raw $\Delta(<2R_v)$", None),
-              ("delta_smoothed_enclosed", r"smoothed $\Delta(<3R_v)$", None),
-              ("v_shell_norm", r"$\bar v_r(2$-$3R_v)\,/\,(H a R_v)$", None),
-              ("e", "BBKS ellipticity e", (0.0, 0.6)),
-              ("p", "BBKS prolateness p", (-0.4, 0.4)),
+QUANTITIES = (("r_v_mpc", "void radius $R_v$ [Mpc]", None),
+              ("delta_c", style.MAP_LABELS["delta"] + " at the centre", (-1.0, 0.2)),
+              ("delta_enclosed", "mean density contrast within {factor} $R_v$, not smoothed", None),
+              ("delta_smoothed_enclosed", "mean density contrast within 3 $R_v$, smoothed", None),
+              ("v_shell_norm", "outflow velocity at 2 – 3 $R_v$ / ($aHR_v$)", None),
+              ("e", "ellipticity e", (0.0, 0.6)),
+              ("p", "prolateness p", (-0.4, 0.4)),
               ("c_over_a", "axis ratio c/a", (0.0, 1.0)))
 TABLE_KEYS = ("index", "delta_enclosed", "vic", "r_v_mpc", "delta_c", "e", "p", "b_over_a", "c_over_a", "r_eff_mpc",
               "delta_smoothed_enclosed", "v_shell_kms", "v_shell_norm", "vic_velocity", "vic_density_smoothed",
@@ -46,7 +43,9 @@ DECIDING = {"velocity": "v_shell_norm", "density_smoothed": "delta_smoothed_encl
 # environment_*.png / environment_stats.npz hold its fraction, and a name must not change
 # meaning (plot_void_population's rule), so the default velocity is tagged '_velocity' like the others
 UNTAGGED_CRITERION = "density_raw"
-CRIT_STYLE = {"velocity": "-", "density_smoothed": "--", "density_raw": ":"}
+# the criteria in words for a legend
+CRITERION_WORDS = {"velocity": "matter flows in at 2 – 3 $R_v$", "density_smoothed": "overdense within 3 $R_v$, smoothed",
+                   "density_raw": "overdense within {factor} $R_v$, not smoothed"}
 
 
 def criterion_text(criterion, factor=names.ENV_FACTOR):
@@ -121,119 +120,98 @@ def name_tag(method_used, prefix_used, keep_overlaps, factor, definition="crossi
             + ("" if criterion == UNTAGGED_CRITERION else f"_{criterion}"))
 
 
-def plot_evolution(sims, z, summ, sim, methods, factor, path, criterion=names.DEFAULT_CRITERION):
-    fig, axes = plt.subplots(5, 1, figsize=(8, 17), sharex=True)
+def quantity_label(key, factor):
+    return {k: lab for k, lab, _rng in QUANTITIES}[key].format(factor=f"{factor:g}")
+
+
+def plot_evolution(sims, z, summ, sim, factor, path, criterion=names.DEFAULT_CRITERION):
+    """'<path>_<fraction|radius|depth|ellipticity|prolateness|outflow>.png' against redshift."""
     x = 1.0 + np.asarray(z)
-    f = np.array([summ[s]["f_vic"] for s in sims])
-    lo = np.array([summ[s]["f_vic_lo"] for s in sims])
-    hi = np.array([summ[s]["f_vic_hi"] for s in sims])
-    ax = axes[0]
-    ax.plot(x, f, "o-", color="k", ms=4, label=f"void-in-cloud: {criterion_text(criterion, factor)}")
-    ax.fill_between(x, lo, hi, color="0.5", alpha=0.25, label="16-84% bootstrap")
-    for c in names.CRITERIA:                 # the other criteria, for comparison
-        fc = np.array([summ[s].get(f"f_vic_{c}", np.nan) for s in sims], dtype=float)
-        if c != criterion and np.isfinite(fc).any():
-            ax.plot(x, fc, "s" + CRIT_STYLE[c], color="0.45", ms=3, lw=1.0, label=criterion_text(c, factor))
-    for s, xi in zip(sims, x):
-        ax.annotate(f"{summ[s]['n']}", (xi, summ[s]["f_vic"]), textcoords="offset points", xytext=(0, 6),
-                    ha="center", fontsize=7)
-    ax.set_ylim(0, 1); ax.axhline(0.5, color="0.6", lw=0.7, ls=":")
-    ax.set_ylabel("void-in-cloud fraction"); ax.legend(fontsize=7)
-    for ax, key, lab in ((axes[1], "r_v_mpc", r"$R_v$ [Mpc]"), (axes[2], "delta_c", r"central $\delta$"),
-                         (axes[3], "e", "BBKS e (solid), p (dashed)"),
-                         (axes[4], "v_shell_norm", r"$\bar v_r(2$-$3R_v)\,/\,(H a R_v)$")):
+    fig, ax = style.line_figure()
+    for c, color in zip(names.CRITERIA, style.COLORS):        # the band: the type's own criterion's
+        frac = np.array([summ[s].get(f"f_vic_{c}", np.nan) for s in sims], dtype=float)
+        band = None
+        if c == criterion:
+            frac = np.array([summ[s]["f_vic"] for s in sims])
+            band = [np.array([summ[s][f"f_vic_{e}"] for s in sims]) for e in ("lo", "hi")]
+        if np.isfinite(frac).any():
+            style.line(ax, x, frac, color=color, band=band, label=CRITERION_WORDS[c].format(factor=f"{factor:g}"))
+    style.redshift_axis(ax, z)
+    ax.set(ylabel="voids inside an overdense region", ylim=(0, 1))
+    style.percent(ax.yaxis)
+    ax.legend()
+    style.title(ax, "void-in-cloud fraction", sim)
+    style.save_figure(fig, style.part(path, "fraction"))
+    for name, key in (("radius", "r_v_mpc"), ("depth", "delta_c"), ("ellipticity", "e"), ("prolateness", "p"),
+                      ("outflow", "v_shell_norm")):
+        fig, ax = style.line_figure()
         for t in ("R", "S"):
-            pct = np.array([summ[s].get(f"{key}_{t}_pct", np.full(3, np.nan)) for s in sims], dtype=float)
-            ax.plot(x, pct[:, 1], "o-", ms=4, color=TYPE_COLORS[t], label=f"{names.TYPE_NAMES[t]} ({t})")
-            ax.fill_between(x, pct[:, 0], pct[:, 2], color=TYPE_COLORS[t], alpha=0.15)
-            if key == "e":
-                pp = np.array([summ[s][f"p_{t}_pct"] for s in sims])
-                ax.plot(x, pp[:, 1], "s--", ms=3, color=TYPE_COLORS[t])
-        ax.set_ylabel(lab); ax.legend(fontsize=8)
-    axes[3].axhline(0, color="0.6", lw=0.7, ls=":")
-    axes[4].axhline(0, color="0.6", lw=0.7, ls=":")
-    axes[-1].set_xscale("log"); axes[-1].set_xlabel("1 + z")
-    for ax in axes:
-        ax.grid(alpha=0.3, which="both")
-    axes[-1].invert_xaxis()
-    style.set_suptitle(fig, f"{sim}: void-in-void and void-in-cloud by {criterion_text(criterion, factor)} "
-                            f"({'/'.join(methods)}, distinct well-resolved voids)")
-    fig.tight_layout()
-    style.save_figure(fig, path)
-    plt.close(fig)
+            lo, med, hi = np.array([summ[s].get(f"{key}_{t}_pct", np.full(3, np.nan)) for s in sims], dtype=float).T
+            style.line(ax, x, med, color=TYPE_COLORS[t], label=names.TYPE_NAMES[t], band=(lo, hi))
+        if key in ("p", "v_shell_norm"):
+            style.level(ax, 0)
+        style.redshift_axis(ax, z)
+        ax.set_ylabel("median " + quantity_label(key, factor))
+        ax.legend()
+        style.title(ax, "two kinds of voids", sim)
+        style.save_figure(fig, style.part(path, name))
 
 
 def plot_snapshot(envd, summ, z, sim, factor, path, criterion=names.DEFAULT_CRITERION):
+    """'<path>_<quantity>.png' (one histogram each), '_profile', '_size' and '_two_criteria'; the agreement of the
+    criteria goes to the log."""
     vic = np.asarray(envd["vic"], dtype=bool)
-    fig, axes = plt.subplots(3, 4, figsize=(18, 12))
-    flat = axes.ravel()
     deciding = DECIDING[criterion]
-    for ax, (key, lab, rng) in zip(flat, QUANTITIES):
+    kinds = (("R", ~vic), ("S", vic))
+
+    def done(fig, ax, name, heading="two kinds of voids"):
+        style.legend(ax)
+        style.title(ax, heading, sim, style.at_redshift(z))
+        style.save_figure(fig, style.part(path, name))
+
+    for key, _lab, rng in QUANTITIES:
         vals = np.asarray(envd.get(key, np.full(vic.size, np.nan)), dtype=float)
         fin = vals[np.isfinite(vals)]
-        edges = np.linspace(*(rng or ((fin.min(), fin.max()) if fin.size and np.ptp(fin) > 0 else
-                                      ((fin.min() - 0.5, fin.min() + 0.5) if fin.size else (0.0, 1.0)))), 21)
-        for t, sel in (("R", ~vic), ("S", vic)):
-            v = vals[sel]
-            v = v[np.isfinite(v)]
+        if not fin.size:
+            continue
+        edges = np.linspace(*(rng or ((fin.min(), fin.max()) if np.ptp(fin) > 0 else (fin.min() - 0.5, fin.min() + 0.5))), 21)
+        fig, ax = style.line_figure()
+        for t, sel in kinds:
+            v = vals[sel & np.isfinite(vals)]
             if v.size:
-                ax.hist(v, bins=edges, histtype="step", lw=1.6, color=TYPE_COLORS[t],
-                        label=f"{t}: n={v.size}, median {summ[f'{key}_{t}_pct'][1]:.3g}")
-        if key in DECIDING.values():
-            ax.axvline(0.0, color="k", lw=1.2 if key == deciding else 0.6, ls="-" if key == deciding else ":")
-        ax.set_xlabel(lab.replace("2R_v", f"{factor:g}R_v") if key == "delta_enclosed" else lab)
-        ax.set_ylabel("voids")
-        if ax.get_legend_handles_labels()[0]:
-            ax.legend(fontsize=7)
-        ax.grid(alpha=0.3)
-    ax = flat[len(QUANTITIES)]
-    bins = np.asarray(envd["bins"])
-    for t in ("R", "S"):
+                ax.hist(v, bins=edges, histtype="step", lw=1.8, color=TYPE_COLORS[t], label=f"{names.TYPE_NAMES[t]} ({v.size})")
+        if key == deciding:
+            style.level(ax, x=0)
+        ax.set(xlabel=quantity_label(key, factor), ylabel="number of voids")
+        done(fig, ax, key)
+
+    fig, ax = style.line_figure()
+    for t, _sel in kinds:
         if f"profile_mean_{t}" in envd:                 # lamina's mean over the type's voids
-            ax.plot(bins, envd[f"profile_mean_{t}"], color=TYPE_COLORS[t], lw=1.6, label=f"{names.TYPE_NAMES[t]}: rho")
-            ax.plot(bins, np.asarray(envd[f"profile_enclosed_mean_{t}"]) + 1.0, color=TYPE_COLORS[t],
-                    lw=1.2, ls="--", label=r"$1 + \Delta(<r)$")
-    ax.axhline(1, color="0.6", lw=0.7, ls=":")
-    ax.set_xlabel(r"$r / R_v$"); ax.set_ylabel(r"raw $\rho/\bar\rho$ (mean over voids)"); ax.legend(fontsize=7)
-    ax.grid(alpha=0.3)
-    ax = flat[len(QUANTITIES) + 1]
-    colors = np.where(vic, "tab:red", "tab:blue")
-    ax.scatter(envd["r_v_mpc"], envd[deciding], s=10, c=colors, alpha=0.7)
-    ax.axhline(0.0, color="k", lw=0.8, ls=":")
-    ax.set_xscale("log"); ax.set_xlabel(r"$R_v$ [Mpc]")
-    ax.set_ylabel(dict((k, lab) for k, lab, _r in QUANTITIES)[deciding]); ax.grid(alpha=0.3)
-    ax = flat[len(QUANTITIES) + 2]
-    xs = np.asarray(envd.get("delta_smoothed_enclosed", np.full(vic.size, np.nan)), dtype=float)
-    ys = np.asarray(envd.get("v_shell_norm", np.full(vic.size, np.nan)), dtype=float)
-    raw = np.asarray(envd.get("vic_density_raw", np.zeros(vic.size, dtype=bool)), dtype=bool)
-    for mk, sel, lab in (("o", raw, "raw: void-in-cloud"), ("x", ~raw, "raw: void-in-void")):
-        ok = sel & np.isfinite(xs) & np.isfinite(ys)
-        if ok.any():
-            ax.scatter(xs[ok], ys[ok], s=14, marker=mk, c=colors[ok], alpha=0.7, label=lab)
-    ax.axhline(0.0, color="k", lw=0.8, ls=":"); ax.axvline(0.0, color="k", lw=0.8, ls=":")
-    ax.set_xlabel(r"smoothed $\Delta(<3R_v)$"); ax.set_ylabel(r"$\bar v_r(2$-$3R_v)\,/\,(H a R_v)$")
-    ax.grid(alpha=0.3)
-    if ax.get_legend_handles_labels()[0]:
-        ax.legend(fontsize=7, title="colour: chosen type", title_fontsize=7)
-    ax = flat[len(QUANTITIES) + 3]
-    ax.axis("off")
-    # the type's criterion stated in the panel too: the suptitle is off when config.SHOW_TITLES is
-    lines = [f"z = {z:.2f}, type by {criterion_text(criterion, factor)}", "", "void-in-cloud fraction"]
-    for c in names.CRITERIA:
-        lines.append(f"  {criterion_text(c, factor)}: {summ.get(f'f_vic_{c}', float('nan')):.2f}"
-                     f" (n = {summ.get(f'n_{c}', 0)})" + ("  <- chosen" if c == criterion else ""))
-    lines.append("agreement (same label)")
-    for i, a in enumerate(names.CRITERIA):
-        for b in names.CRITERIA[i + 1:]:
-            lines.append(f"  {a} / {b}: {summ.get(agree_key(a, b), float('nan')):.2f}"
-                         f" (n = {summ.get(agree_key(a, b) + '_n', 0)})")
-    ax.text(0.0, 1.0, "\n".join(lines), va="top", ha="left", family="monospace", fontsize=8, transform=ax.transAxes)
-    style.set_suptitle(fig, f"{sim}  z = {z:.2f}, void-in-cloud by {criterion_text(criterion, factor)}: "
-                            f"{summ['n_S']} void-in-cloud, {summ['n_R']} void-in-void "
-                            f"(f = {summ['f_vic']:.2f}, {summ['dropped']} beyond the wrap rule)")
-    fig.tight_layout()
-    style.save_figure(fig, path)
-    plt.close(fig)
+            style.line(ax, envd["bins"], envd[f"profile_mean_{t}"], color=TYPE_COLORS[t], marker=None, label=names.TYPE_NAMES[t])
+    style.level(ax, 1)
+    ax.set(xlabel="distance from the centre r/$R_v$", ylabel=style.MAP_LABELS["density"])
+    done(fig, ax, "profile", "density around the voids")
+
+    fig, ax = style.line_figure()
+    for t, sel in kinds:
+        ax.scatter(np.asarray(envd["r_v_mpc"])[sel], np.asarray(envd[deciding])[sel], s=10, lw=0, color=TYPE_COLORS[t],
+                   alpha=0.7, label=names.TYPE_NAMES[t])
+    style.level(ax, 0)
+    ax.set_xscale("log")
+    ax.set(xlabel=quantity_label("r_v_mpc", factor), ylabel=quantity_label(deciding, factor))
+    style.log_ticks(ax.xaxis)
+    done(fig, ax, "size")
+
+    xs, ys = (np.asarray(envd.get(k, np.full(vic.size, np.nan)), dtype=float) for k in ("delta_smoothed_enclosed", "v_shell_norm"))
+    if (np.isfinite(xs) & np.isfinite(ys)).any():
+        fig, ax = style.line_figure()
+        for t, sel in kinds:
+            ax.scatter(xs[sel], ys[sel], s=10, lw=0, color=TYPE_COLORS[t], alpha=0.7, label=names.TYPE_NAMES[t])
+        style.level(ax, 0)
+        style.level(ax, x=0)
+        ax.set(xlabel=quantity_label("delta_smoothed_enclosed", factor), ylabel=quantity_label("v_shell_norm", factor))
+        done(fig, ax, "two_criteria", "density and flow around the voids")
 
 
 def default_tracking_dir(sim):
@@ -299,35 +277,26 @@ def classify_tracks(files, sim, method, prefix, args, work_dir):
     return out
 
 
-def plot_tracking(typed, sim, factor, path, criterion=names.DEFAULT_CRITERION):
-    fig, axes = plt.subplots(2, 2, figsize=(12, 9), sharex=True)
-    specs = ((axes[0, 0], "r_v", r"$R_v$ [Mpc]"), (axes[0, 1], "delta_min", r"central $\delta$"),
-             (axes[1, 0], "e", "BBKS e"), (axes[1, 1], "p", "BBKS p"))
-    seen = set()
-    for k, t in typed.items():
-        x = 1.0 + np.asarray(t["redshift"], dtype=float)
-        for ax, key, _lab in specs:
-            y = np.asarray(t[key], dtype=float)
-            ok = np.isfinite(y) & np.isfinite(x)
-            lab = None
-            if (t["type"], key) not in seen and ax is axes[0, 0]:
-                lab = f"{names.TYPE_NAMES[t['type']]} ({t['type']})"
-            seen.add((t["type"], key))
-            ax.plot(x[ok], y[ok], "o-", ms=3, lw=1.2, color=TYPE_COLORS[t["type"]], alpha=0.8, label=lab)
-        axes[0, 0].annotate(f"{k}", (x[np.isfinite(t['r_v'])][0], t["r_v"][np.isfinite(t["r_v"])][0])
-                            if np.isfinite(t["r_v"]).any() else (x[0], 0), fontsize=7)
-    for ax, _key, lab in specs:
-        ax.set_ylabel(lab); ax.grid(alpha=0.3, which="both"); ax.set_xscale("log")
-    for ax in axes[1]:
-        ax.set_xlabel("1 + z")
-    axes[1, 0].invert_xaxis()
-    axes[0, 0].legend(fontsize=8, title=f"type by {criterion_text(criterion, factor)}", title_fontsize=8)
-    n_s = sum(t["type"] == "S" for t in typed.values())
-    style.set_suptitle(fig, f"{sim}: {len(typed)} tracked voids, {n_s} void-in-cloud at the reference snapshot "
-                            f"({criterion_text(criterion, factor)})")
-    fig.tight_layout()
-    style.save_figure(fig, path)
-    plt.close(fig)
+# the tracked voids' figures: name -> (their key in the tracking file, the quantity on the axis)
+TRACKED = {"radius": ("r_v", "r_v_mpc"), "depth": ("delta_min", "delta_c"), "ellipticity": ("e", "e"), "prolateness": ("p", "p")}
+
+
+def plot_tracking(typed, sim, factor, path):
+    """'<path>_<radius|depth|ellipticity|prolateness>.png': each tracked void's line, coloured by its type."""
+    for name, (key, quantity) in TRACKED.items():
+        fig, ax = style.line_figure()
+        seen, zs = set(), []
+        for t in typed.values():
+            z = np.asarray(t["redshift"], dtype=float)
+            zs.extend(z[np.isfinite(z)])
+            style.line(ax, 1.0 + z, np.asarray(t[key], dtype=float), color=TYPE_COLORS[t["type"]], lw=1.2, ms=3,
+                       label=None if t["type"] in seen else names.TYPE_NAMES[t["type"]])
+            seen.add(t["type"])
+        style.redshift_axis(ax, np.unique(zs))
+        ax.set_ylabel(quantity_label(quantity, factor))
+        style.legend(ax)
+        style.title(ax, "tracked voids", sim)
+        style.save_figure(fig, style.part(path, name))
 
 
 def main(argv=None):
@@ -391,12 +360,11 @@ def main(argv=None):
         raise SystemExit(f"no {args.method} field grids for {args.sim} -- nothing to classify"
                          + (f" ({len(refused)} snapshot(s) left out, see above)" if refused else ""))
     snaps = sorted(envs, key=lambda s: -zs[s])            # high z first
-    methods = sorted(set(method_used.values()))
     tag = name_tag(method_used, prefix_used, args.keep_overlaps, args.factor, args.r_v_definition, args.criterion)
     outdir = Path(config.figures_path(FOLDER)) / args.sim / settings.smoothing_tag()
     outdir.mkdir(parents=True, exist_ok=True)
 
-    plot_evolution(snaps, [zs[s] for s in snaps], summ, args.sim, methods, args.factor,
+    plot_evolution(snaps, [zs[s] for s in snaps], summ, args.sim, args.factor,
                    outdir / f"environment_evolution{tag}.png", args.criterion)
     for s in snaps:
         plot_snapshot(envs[s], summ[s], zs[s], args.sim, args.factor, outdir / f"environment_z{zs[s]:.2f}{tag}.png",
@@ -408,14 +376,15 @@ def main(argv=None):
     if files:
         typed = classify_tracks(files, args.sim, args.method, args.prefix, args, work_dir.name)
         if typed:
-            plot_tracking(typed, args.sim, args.factor, outdir / f"environment_tracking{tag}.png", args.criterion)
+            plot_tracking(typed, args.sim, args.factor, outdir / f"environment_tracking{tag}.png")
             print(f"  tracked voids typed by {criterion_text(args.criterion, args.factor)}: "
                   + ", ".join(f"{k}: {t['type']} ({DECIDING[args.criterion]} {t['measure']:+.3f})"
                               for k, t in typed.items()))
     else:
         print(f"  no tracking files in {tdir}: the trajectories by type are skipped (plot_void_tracking.py writes them)")
     if not typed:
-        (outdir / f"environment_tracking{tag}.png").unlink(missing_ok=True)   # an earlier run's is not this one's
+        for name in TRACKED:                                                  # an earlier run's are not this one's
+            style.remove_figure(outdir / f"environment_tracking{tag}_{name}.png")
 
     arrays = {"snaps": np.array(snaps), "redshift": np.array([zs[s] for s in snaps]),
               "method": np.array([method_used[s] for s in snaps]), "prefix": np.array([prefix_used[s] for s in snaps]),
@@ -442,8 +411,8 @@ def main(argv=None):
         arrays["tracked_measure"] = np.array([typed[k]["measure"] for k in sorted(typed)])
     np.savez_compressed(outdir / f"environment_stats{tag}.npz", **arrays)
     work_dir.cleanup()
-    print(f"-> {outdir}/environment_evolution{tag}.png, environment_z<z>{tag}.png, "
-          + (f"environment_tracking{tag}.png, " if typed else "") + f"environment_stats{tag}.npz")
+    print(f"-> {outdir}/environment_evolution{tag}_*.png, environment_z<z>{tag}_*.png, "
+          + (f"environment_tracking{tag}_*.png, " if typed else "") + f"environment_stats{tag}.npz")
 
 
 if __name__ == "__main__":

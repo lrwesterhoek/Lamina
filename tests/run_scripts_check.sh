@@ -864,11 +864,12 @@ head -c 20000 "${TMP}/snap_099.2.keep" > "${DL2}/snapdir_099/snap_099.2.hdf5"   
 touch -t 209901010000 "${DL2}/snapdir_099/snap_099.2.hdf5"   # ... and stays "just now" however loaded the machine (the guard keeps a chunk younger than 60 s; a slow run would age a real 'now' past that)
 cat > "${TMP}/fakebin/wget" <<'WEOF'
 #!/usr/bin/env bash
-# no network: records every argument and URL, fails for snapshot-98; '-i -' REFUSES plain http. FAKE_WGET_EMPTY=1: empty
+# no network: records every argument and URL, and the mode and lines of the --config file (CONF:), fails for snapshot-98; '-i -' REFUSES plain http. FAKE_WGET_EMPTY=1: empty
 # listing; FAKE_WGET_COUNT=<file> counts '-i -' calls; the first FAKE_WGET_CHUNK_FAIL of them fail with a 403 (exit 8).
-url=""; dest=""; out=""; list=""; all="$*"
-while [ $# -gt 0 ]; do case "$1" in http*) url="$1" ;; -P) dest="$2"; shift ;; -O) out="$2"; shift ;; -i) list="$2"; shift ;; esac; shift; done
+url=""; dest=""; out=""; list=""; conf=""; all="$*"
+while [ $# -gt 0 ]; do case "$1" in --config=*) conf="${1#--config=}" ;; http*) url="$1" ;; -P) dest="$2"; shift ;; -O) out="$2"; shift ;; -i) list="$2"; shift ;; esac; shift; done
 echo "ARGS: $all" >> "${FAKE_WGET_LOG}"; [ -n "$url" ] && echo "$url" >> "${FAKE_WGET_LOG}"
+[ -n "$conf" ] && { echo "CONF: $(ls -l "$conf" | cut -c1-10) $conf"; sed 's/^/CONF: /' "$conf"; } >> "${FAKE_WGET_LOG}"
 case "$url" in *snapshot-98*) echo "fake wget: 404 for $url" >&2; exit 8 ;; esac
 if [ "$out" = "-" ]; then
     [ -n "${FAKE_WGET_EMPTY:-}" ] && { echo '{"files":[]}'; exit 0; }
@@ -907,7 +908,8 @@ fetch_one "$url"
 exit 0
 WEOF
 chmod +x "${TMP}/fakebin/wget"
-rc=0; PATH="${TMP}/fakebin:${PATH}" FAKE_WGET_LOG="${TMP}/i_urls.log" TNG_API_KEY=dummykey \
+printf 'user_agent = mine' > "${TMP}/i_wgetrc"                                             # no line end on purpose
+rc=0; PATH="${TMP}/fakebin:${PATH}" FAKE_WGET_LOG="${TMP}/i_urls.log" WGETRC="${TMP}/i_wgetrc" TNG_API_KEY=dummykey \
     scripts/download_snapshots.sh -d "${DL2}" -s SIMX 98 99 >"${TMP}/i_download.log" 2>&1 || rc=$?
 check_rc "$([ "${rc}" = "1" ] && echo 0 || echo 1)" "download_snapshots.sh exits 1 when a fetch failed, not 0 (${rc})"
 check_rc "$(has01 "${TMP}/i_download.log" 'Error downloading snapshot-98')" "... the failed endpoint is reported"
@@ -916,7 +918,12 @@ check_rc "$(has01 "${TMP}/i_download.log" 'Error downloading snapshot-99: an unr
 check_rc "$(has01 "${TMP}/i_urls.log" '^ARGS: .*--https-only')" "the fetches are https-only (redirects with the key header too)"
 check_rc "$(has01 "${TMP}/i_urls.log" '^https://www.tng-project.org/api/SIMX/files/snapshot-99\.0\.hdf5$')" "the listing's http:// chunk link is fetched, upgraded to https"
 check_rc "$(lacks "${TMP}/i_urls.log" '^http://')" "... and no plain-http URL is ever requested"
-check_rc "$(has01 "${TMP}/i_urls.log" '^ARGS: .*--header=API-Key: dummykey')" "... and the key travels as a header"
+check_rc "$(has01 "${TMP}/i_urls.log" '^CONF: header = API-Key: dummykey$')" "... and the key travels as a header"
+check_rc "$(lacks "${TMP}/i_urls.log" '^ARGS: .*dummykey')" "... which wget reads from a file: never in its arguments, which every program can list"
+check_rc "$([ "$(grep '^CONF: -' "${TMP}/i_urls.log" | cut -c1-16 | sort -u)" = "CONF: -rw-------" ] && echo 0 || echo 1)" "... a file only the user can read"
+check_rc "$(has01 "${TMP}/i_urls.log" '^CONF: user_agent = mine$')" "... that keeps the user's own wget settings"
+i_conf="$(sed -n 's/^CONF: -[^ ]* //p' "${TMP}/i_urls.log" | sort -u)"
+check_rc "$([ -n "${i_conf}" ] && [ ! -e "${i_conf}" ] && echo 0 || echo 1)" "... and that is gone after the run, a failed one too"
 check_rc "$(lacks "${TMP}/i_download.log" 'Download complete!')" "... really no 'Download complete!'"
 check_rc "$([ "$(grep -c '^https://www.tng-project.org/api/SIMX/files/snapshot-9[89]/' "${TMP}/i_urls.log")" = "2" ] && echo 0 || echo 1)" \
       "both fetches went to https (the key is a header, never sent over plain http)"
@@ -944,9 +951,9 @@ check_rc "$([ "${rc_i}" = "0" ] && [ "${rc_t}" = "0" ] && [ "${rc_c}" = "0" ] &&
 check_rc "$(has01 "${TMP}/i_urls_i.log" '^https://www.tng-project.org/api/SIMX/files/ics.hdf5$')" "-i: https, and '-Dark' stripped for the API name"
 check_rc "$(has01 "${TMP}/i_urls_t.log" '^https://www.tng-project.org/api/SIMX/files/sublink/')" "-t: https"
 check_rc "$(has01 "${TMP}/i_urls_c.log" '^https://www.tng-project.org/api/SIMX/files/groupcat-99/')" "-c: https"
-check_rc "$([ "$(cat "${TMP}"/i_urls_i.log "${TMP}"/i_urls_t.log "${TMP}"/i_urls_c.log | grep -c 'header=API-Key: dummykey')" = "5" ] && echo 0 || echo 1)" "the key is a header in all five wget calls (ics; listing + chunks for trees and catalogues)"
+check_rc "$([ "$(cat "${TMP}"/i_urls_i.log "${TMP}"/i_urls_t.log "${TMP}"/i_urls_c.log | grep -c '^CONF: header = API-Key: dummykey')" = "5" ] && echo 0 || echo 1)" "the key is a header in all five wget calls (ics; listing + chunks for trees and catalogues)"
 check_rc "$([ -f "${DL3}/Merger Trees/tree_extended.0.hdf5" ] && [ -f "${DL3}/groups_099/fof_subhalo_tab_099.0.hdf5" ] && echo 0 || echo 1)" "-t and -c fetch the chunks their listings name"
-check_rc "$(lacks "${TMP}/i_urls_i.log" '^https.*dummykey')" "... never in a URL"
+check_rc "$(cat "${TMP}"/i_urls_[itc].log > "${TMP}/i_urls_all.log"; lacks "${TMP}/i_urls_all.log" '^(https|ARGS: ).*dummykey')" "... never in a URL or an argument"
 check_rc "$(has01 "${TMP}/i_dl_ics.log" 'Removed incomplete chunk ics\.hdf5')" "-i prunes an aged truncated ics.hdf5 first"
 check_rc "$(has01 "${TMP}/i_dl_trees.log" 'Removed incomplete chunk tree_extended\.0\.hdf5')" "-t prunes an aged truncated tree chunk first"
 check_rc "$(has01 "${TMP}/i_dl_gc.log" 'Removed incomplete chunk fof_subhalo_tab_099\.0\.hdf5')" "-c prunes an aged truncated catalogue chunk first"

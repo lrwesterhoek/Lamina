@@ -44,10 +44,15 @@ _CACHE = {}
 
 def _cats():
     if not _CACHE:
+        from dtfelib import config
         from dtfelib import convergence as cv
         rho = _field()
-        _CACHE.update(rho=rho, native=cv.build_catalog(rho, BOX, SIGMA),
-                      coarse=cv.build_catalog(cv.block_average(rho, 2), BOX, SIGMA))
+        gate, config.VOID_GATE = config.VOID_GATE, "ellipsoid"      # (the four voids lie in a flat field, whose rounding
+        try:                                                        # has minima of any width)
+            _CACHE.update(rho=rho, native=cv.build_catalog(rho, BOX, SIGMA),
+                          coarse=cv.build_catalog(cv.block_average(rho, 2), BOX, SIGMA))
+        finally:
+            config.VOID_GATE = gate
     return _CACHE
 
 
@@ -249,7 +254,7 @@ def _dn(r):
 
 def t_figure_and_table():
     """draw() with all three rows (the estimator row from a synthetic 'DTFE' match), and with (b) and (c) missing:
-    the PNGs, the not-drawn notes in the summary; the estimator table has one line per reference void."""
+    the figures, the not-drawn notes in the summary; the estimator table has one line per reference void."""
     import plot_void_convergence as pc
     grid, est = _grid_result()
     out = Path(_FIGS_TMP) / "conv"
@@ -257,7 +262,10 @@ def t_figure_and_table():
     args = Namespace(sim="SYN", match_sigma=1.0, rv_range=[2.5, 5.0], crossbox_smooth_mpc=2.1625)
     pc.draw(0.0, grid, est, [], args, SIGMA, out / "full.png")
     pc.draw(1.0, None, None, [], args, SIGMA, out / "empty.png")
-    assert (out / "full.png").is_file() and (out / "empty.png").is_file()
+    grid_figures = {f"grid_{k}" for k in ("radius", "offset", "sizes", "profile")}
+    drawn = {f.stem for f in out.glob("*.png")}
+    assert drawn == {f"full_{k}" for k in grid_figures | {f"estimator_{e}" for e in ("radius", "offset", "sizes", "depth")}}, drawn
+    assert drawn == {f.stem for f in out.glob("*.pdf")}
     lines = pc.summary_lines(0.0, 99, grid, est, [], SIGMA)
     text = "\n".join(lines)
     assert "(b) not drawn" in text and "(c) PS-DTFE 4 vs DTFE 4 distinct: matched 4" in text, text
@@ -279,7 +287,7 @@ def t_crossbox_and_missing():
         assert pc.load_crossbox(args) == []
     assert "row (b) not drawn" in buf.getvalue(), buf.getvalue()
     rv = np.array([5.0, 6.0, 7.0, 8.0, 9.0])
-    np.savez_compressed(d / "crossbox_SYN-1_ps_s2.1625Mpc.npz", sim="SYN-1", sigma_mpc=2.1625, box_mpc=100.0,
+    np.savez_compressed(d / "crossbox_SYN-1_ps_s2.1625Mpc.npz", sim="SYN-1", sigma_mpc=2.1625, box_mpc=100.0, void_gate="none",
                         snaps=np.array([50, 99]), redshift=np.array([1.0, 0.0]), r_v_concat=np.r_[rv, rv],
                         r_v_count=np.array([5, 5]), r_v_pct=np.tile([5.6, 7.0, 8.4], (2, 1)),
                         pz_target=np.array([0.0]), pz_bins=np.linspace(0.1, 3, 30),
@@ -291,30 +299,40 @@ def t_crossbox_and_missing():
                         dn_count=np.ones((2, 15), dtype=np.int64))
     cross = pc.load_crossbox(args)
     assert len(cross) == 1 and cross[0]["sim"] == "SYN-1"
-    # an UNGATED run reads the ungated per-box files (plot_void_crossbox.sigma_tag's
-    # '_gatenone'), never the gated one -- a glob for the gated name only would lose row (b) ungated
+    # a run under the ellipsoid gate reads that gate's per-box files (plot_void_crossbox.sigma_tag's '_gateellipsoid'),
+    # and neither takes a file that records the other gate, whatever its name
     from dtfelib import config
-    saved_gate = config.VOID_GATE
+    saved_gate, gated = config.VOID_GATE, d / "crossbox_SYN-1_ps_s2.1625Mpc_gateellipsoid.npz"
     try:
-        config.VOID_GATE = "none"
+        config.VOID_GATE = "ellipsoid"
         buf = io.StringIO()
         with redirect_stdout(buf):
             assert pc.load_crossbox(args) == []
-        assert "under the none gate" in buf.getvalue(), buf.getvalue()
-        shutil.copy(d / "crossbox_SYN-1_ps_s2.1625Mpc.npz", d / "crossbox_SYN-1_ps_s2.1625Mpc_gatenone.npz")
+        assert "under the ellipsoid gate" in buf.getvalue(), buf.getvalue()
+        with np.load(d / "crossbox_SYN-1_ps_s2.1625Mpc.npz") as f:
+            old = {k: f[k] for k in f.files if k != "void_gate"}     # as before the .npz named its gate
+        np.savez_compressed(gated, **old)
         got = pc.load_crossbox(args)
-        assert [str(r["sim"]) for r in got] == ["SYN-1"] and len(got) == 1, got
-        config.VOID_GATE = "ellipsoid"
-        assert len(pc.load_crossbox(args)) == 1                      # the gated run still reads only its own
+        assert [str(r["sim"]) for r in got] == ["SYN-1"], got
+        config.VOID_GATE = "none"
+        assert len(pc.load_crossbox(args)) == 1                      # the default run still reads only its own
+        shutil.copy(gated, d / "crossbox_SYN-2_ps_s2.1625Mpc.npz")   # an old untagged file: the old gate's voids
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            assert len(pc.load_crossbox(args)) == 1
+        assert "SYN-2" in buf.getvalue() and "ellipsoid gate" in buf.getvalue(), buf.getvalue()
     finally:
         config.VOID_GATE = saved_gate
-        (d / "crossbox_SYN-1_ps_s2.1625Mpc_gatenone.npz").unlink(missing_ok=True)
+        gated.unlink(missing_ok=True)
+        (d / "crossbox_SYN-2_ps_s2.1625Mpc.npz").unlink(missing_ok=True)
     rows = pc.mass_summary(cross, 0.0)
     assert len(rows) == 1 and rows[0][1] == 99 and np.allclose(rows[0][2], rv)
     grid, est = _grid_result()
     pc.draw(0.0, grid, None, cross, Namespace(sim="SYN", match_sigma=1.0, rv_range=[2.5, 5.0],
                                                crossbox_smooth_mpc=2.1625), SIGMA, d / "b.png")
-    assert (d / "b.png").is_file()
+    drawn = {f.stem for f in d.glob("b_*.png")}
+    assert drawn == {f"b_{k}" for k in ("grid_radius", "grid_offset", "grid_sizes", "grid_profile", "mass_sizes", "mass_radius",
+                                        "mass_evolution", "mass_profile")}, drawn
     root = Path(_FIGS_TMP) / "emptyroot"
     (root / "SYN").mkdir(parents=True, exist_ok=True)
     buf = io.StringIO()

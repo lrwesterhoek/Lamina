@@ -10,7 +10,6 @@ import time
 from pathlib import Path
 
 import numpy as np
-import matplotlib.pyplot as plt
 
 from dtfelib import config
 from dtfelib import settings
@@ -19,11 +18,12 @@ from dtfelib.cli import make_parser, use_data_root, snapshot_ladder, add_snaps_a
 from dtfelib import figures as style
 
 FIGURE_ROOT = Path(config.figures_path("void_fate"))
-CLASS_COLORS = {"survive": "tab:green", "merge": "tab:blue", "unresolved": "yellowgreen", "split": "tab:orange",
-                "vanish": "0.55"}
+CLASS_COLORS = {"survive": style.COLORS[0], "merge": style.COLORS[2], "unresolved": "#c9a3d1", "split": style.COLORS[1],
+                "vanish": "#a8a8a8"}
 # drawing order: the voids that live on (followed, then not), split, and the real vanishing on top
 PLOT_ORDER = ("survive", "merge", "unresolved", "split", "vanish")
-CLASS_LABELS = {"unresolved": "unresolved (lives on in an unfollowed minimum)"}
+CLASS_LABELS = {"survive": "lives on", "merge": "merged", "unresolved": "lives on, not followed", "split": "split",
+                "vanish": "vanished"}
 CLASSES = ("survive", "merge", "split", "vanish", "unresolved")     # lamina fate's class codes 0..4
 CLASS_CODE = {c: i for i, c in enumerate(CLASSES)}
 LINK_VERSION = 2         # descendants from the whole pool (lagrangian.LINK_VERSION's meaning)
@@ -151,62 +151,51 @@ def write_table(intervals, path, exclusive=False):
 
 
 def plot_census(intervals, direct, chain, args, path):
-    style.apply()
-    fig, axes = plt.subplots(2, 2, figsize=(13, 9.5))
-    ax = axes[0, 0]
-    labels = [f"{zlab(iv['z_a'])}$\\to${zlab(iv['z_b'])}" for iv in intervals]
-    bottom = np.zeros(len(intervals))
-    for c in PLOT_ORDER:
-        h = np.array([iv["fate"]["class_counts"][CLASS_CODE[c]] for iv in intervals], dtype=float)
-        ax.bar(np.arange(len(intervals)), h, bottom=bottom, color=CLASS_COLORS[c], label=CLASS_LABELS.get(c, c),
-               width=0.75)
-        bottom += h
-    ax.set_xticks(np.arange(len(intervals)))
-    ax.set_xticklabels(labels, rotation=35, ha="right", fontsize=9)
-    ax.set_xlabel("interval (redshift)")
-    ax.set_ylabel("distinct resolved voids (progenitors)")
-    # above the bars: 'best' puts it over the middle intervals (TNG100 --exclusive), the late ones are short
-    ax.set_ylim(0, bottom.max() * 1.45 if bottom.size and bottom.max() > 0 else 1.0)
-    ax.legend(fontsize=8, loc="upper right", ncol=2)
-
-    ax = axes[0, 1]
-    zs = np.array([iv["z_a"] for iv in intervals])
-    ax.plot(np.log10(1 + zs), chain["frac"], "o-", color="tab:green",
-            label="followed main descendant to the last snapshot")
-    for x, y, nn in zip(np.log10(1 + zs), chain["frac"], chain["n"]):
-        ax.annotate(f"{nn}", (x, y), textcoords="offset points", xytext=(4, 4), fontsize=8)
-    if direct is not None:
-        ax.plot(np.log10(1 + direct["z_a"]), direct["fate"]["survive_fraction"], "s", mfc="none", color="tab:blue", ms=9,
-                label=f"direct link z={zlab(direct['z_a'])} $\\to$ {zlab(direct['z_b'])}")
-    ax.set_xlabel(r"$\log_{10}(1+z)$ of the progenitor snapshot")
-    ax.set_ylabel("fraction surviving (survive or merge)")
-    ax.set_ylim(-0.02, 1.02)
-    ax.legend(fontsize=9)
-
-    for ax, key, xlab in ((axes[1, 0], "rv", r"progenitor $R_v$ / $\sigma$ (smoothing length)"),
-                          (axes[1, 1], "dc", r"progenitor central $\delta$ (smoothed)")):
-        edges, frac, n = chain["bins"][key]
-        mid = np.sqrt(edges[1:] * edges[:-1]) if ax is axes[1, 0] else 0.5 * (edges[1:] + edges[:-1])
-        bottom = np.zeros(mid.size)
-        width = np.diff(edges) * 0.9
+    """'<path>_<counts|survival|by_size|by_depth>.png'."""
+    def stacked(ax, left, width, heights):
+        bottom = np.zeros(len(left))
         for c in PLOT_ORDER:
-            i = CLASS_CODE[c]
-            ax.bar(edges[:-1] + 0.05 * np.diff(edges), frac[i], width=width, bottom=bottom, align="edge",
-                   color=CLASS_COLORS[c], label=c)
-            bottom += frac[i]
-        for m, nn in zip(mid, n):
-            if nn:
-                ax.annotate(f"{int(nn)}", (m, 1.0), textcoords="offset points", xytext=(0, 2), ha="center", fontsize=8)
-        if ax is axes[1, 0]:
+            h = heights[CLASS_CODE[c]]
+            ax.bar(left, h, width, bottom=bottom, align="edge", color=CLASS_COLORS[c], ec="white", lw=0.6, label=CLASS_LABELS[c])
+            bottom = bottom + h
+        handles, labels = ax.get_legend_handles_labels()       # beside the axes, in the order of the stack
+        ax.legend(handles[::-1], labels[::-1], loc="upper left", bbox_to_anchor=(1.01, 1.0))
+
+    def done(fig, ax, name, heading):
+        style.title(ax, heading, args.sim)
+        style.save_figure(fig, style.part(path, name))
+
+    fig, ax = style.line_figure()
+    stacked(ax, np.arange(len(intervals)) - 0.4, 0.8,
+            np.array([iv["fate"]["class_counts"] for iv in intervals], dtype=float).reshape(len(intervals), -1).T)
+    ax.set_xticks(np.arange(len(intervals)), [f"{zlab(iv['z_a'])} – {zlab(iv['z_b'])}" for iv in intervals], rotation=45,
+                  ha="right", rotation_mode="anchor")
+    ax.set(xlabel="from redshift – to redshift", ylabel="number of voids")
+    done(fig, ax, "counts", "what becomes of the voids")
+
+    fig, ax = style.line_figure()
+    zs = np.array([iv["z_a"] for iv in intervals])
+    style.line(ax, 1 + zs, chain["frac"], color=style.COLORS[0], label="followed snapshot by snapshot")
+    if direct is not None:
+        style.line(ax, [1 + direct["z_a"]], [direct["fate"]["survive_fraction"]], color=style.COLORS[1], ls="", marker="s", ms=7,
+                   label="linked directly")
+    style.redshift_axis(ax, zs)
+    ax.set(ylabel="voids still there at the last snapshot", ylim=(0, 1.02))
+    style.percent(ax.yaxis)
+    style.legend(ax)
+    done(fig, ax, "survival", "voids that survive")
+
+    for name, key, xlab in (("by_size", "rv", "void radius $R_v$ / smoothing length"),
+                            ("by_depth", "dc", style.MAP_LABELS["delta"] + " at the centre")):
+        edges, frac, _n = chain["bins"][key]
+        fig, ax = style.line_figure()
+        stacked(ax, edges[:-1], np.diff(edges), np.nan_to_num(np.asarray(frac, dtype=float)))
+        if key == "rv":
             ax.set_xscale("log")
-        ax.set_xlabel(xlab)
-        ax.set_ylabel("class fraction (all intervals)")
-        ax.set_ylim(0, 1.08)
-    style.set_suptitle(fig, f"{args.sim}: fate of the distinct resolved voids (Lagrangian particle links"
-                            f"{', exclusive members' if getattr(args, 'exclusive', False) else ''})")
-    fig.tight_layout()
-    style.save_figure(fig, path)
-    plt.close(fig)
+            style.log_ticks(ax.xaxis)
+        ax.set(xlabel=xlab, ylabel="share of the voids", xlim=(edges[0], edges[-1]), ylim=(0, 1))
+        style.percent(ax.yaxis)
+        done(fig, ax, name, "what becomes of the voids")
 
 
 def main(argv=None):
@@ -223,6 +212,7 @@ def main(argv=None):
     add_out_arg(parser, help="write the figure, table and npz into this folder instead")
     settings.add_smoothing_mpc_arg(parser)
     args = parser.parse_args(argv)
+    style.apply()
     settings.apply_smoothing_args(args, "void-fate")
     use_data_root(args.data_root)
     ladder = args.snaps or snapshot_ladder(args.sim)
@@ -260,7 +250,7 @@ def main(argv=None):
         exclusive=args.exclusive, link_version=LINK_VERSION,
         **({} if direct is None else {"direct_snaps": np.array([direct["snap_a"], direct["snap_b"]]),
                                       "direct_counts": np.array([class_counts(direct["fate"])[c] for c in CLASSES])}))
-    print(f"-> {outdir}/fate_census{tag_out}.png, fate_table{tag_out}.csv, fate_census{tag_out}.npz  "
+    print(f"-> {outdir}/fate_census{tag_out}_*.png, fate_table{tag_out}.csv, fate_census{tag_out}.npz  "
           f"(peak memory {peak_rss_gb():.1f} GB)")
 
 

@@ -9,6 +9,8 @@
 #include <string>
 #include <vector>
 
+#include "expansion.h"
+
 namespace lamina {
 class TableWriter;
 class TableReader;
@@ -19,20 +21,25 @@ namespace lamina::theory {
 // config.COSMOLOGY and HUBBLE_H (IllustrisTNG, Planck 2015).
 struct Cosmo {
     double h = 0.6774, omega_m = 0.3089, omega_l = 0.6911, omega_b = 0.0486, sigma8 = 0.8159, n_s = 0.9667;
+    DarkEnergy de;              // a twin's other dark energy (lamina twin --w0, --wa): omega_l is then its density
+    bool curvature = true;      // the rest 1 - Omega_m - Omega_Lambda is curvature; false: nothing (--no-dark-energy)
+    double omega_k() const { return curvature ? 1.0 - omega_m - omega_l : 0.0; }
+    bool lambda() const { return de.lambda() && curvature; }   // matter, a cosmological constant and curvature
 };
 
 // The cosmology of the snapshot at 'path' (a snapshot folder, a grid root '<folder>/<prefix>', or a combined_*.hdf5):
 // Omega_m, Omega_Lambda and h from the merged snapshot's Header (Omega0, OmegaLambda, HubbleParam), each one that is
 // missing or out of range Planck 2015's (an OmegaLambda missing beside a good Omega0: 1 - Omega0, flat). Omega_b,
 // sigma_8 and n_s are in no snapshot header: Planck 2015's always. 'source' says where the three came from: "header",
-// "planck2015" (no header, or none of them in it) or "header+planck2015".
+// "planck2015" (no header, or none of them in it) or "header+planck2015". A twin with other dark energy also has
+// DarkEnergyW0, DarkEnergyWa, OmegaCurvature = 0 and Sigma8 (its own, from the Lambda twin's initial conditions).
 Cosmo snapshot_cosmology(const std::string& path, std::string* source = nullptr);
 // A table's attributes that record the cosmology (omega_m, omega_lambda, hubble_h, omega_b, sigma8, n_s and
 // 'cosmology', the source), and the cosmology read back from them (Planck 2015's for each one missing: a table written
 // before they were recorded).
 void write_cosmology(TableWriter& t, const Cosmo& c, const std::string& source);
 Cosmo read_cosmology(const TableReader& t, std::string* source = nullptr);
-// E(z)^2 = H(z)^2 / H0^2, Omega_m(z) and Omega_Lambda(z) (radiation left out; curvature 1 - Omega_m - Omega_Lambda).
+// E(z)^2 = H(z)^2 / H0^2, Omega_m(z) and Omega_Lambda(z) (radiation left out; curvature Cosmo::omega_k).
 double e2_of_z(double z, const Cosmo& c);
 double omega_m_of_z(double z, const Cosmo& c);
 double omega_l_of_z(double z, const Cosmo& c);
@@ -57,7 +64,7 @@ std::vector<double> linear_pk(const std::vector<double>& k_mpc, double z, const 
 // sigma(R, z) of the linear density in top-hat spheres of radius R [Mpc] (theory.sigma_tophat).
 std::vector<double> sigma_tophat(const std::vector<double>& r_mpc, double z, const Cosmo& c = {});
 
-// Halofit (Takahashi et al. 2012, w = -1): the nonlinear P(k, z) [Mpc^3] at each k [1/Mpc], from the linear spectrum
+// Halofit (Takahashi et al. 2012; its w = -1 form, also for a twin's other dark energy): the nonlinear P(k, z) [Mpc^3] at each k [1/Mpc], from the linear spectrum
 // linear_pk gives (EH98 without wiggles, sigma_8). The linear spectrum's Gaussian-filtered variance sets the nonlinear
 // scale k_sigma (sigma(1 / k_sigma) = 1), the effective index n_eff and the curvature C (integrals in ln k over the
 // z = 0 table sigma_tophat uses, trapezoids; k_sigma by bisection in ln R). Omega_m(z) and Omega_Lambda(z) enter the

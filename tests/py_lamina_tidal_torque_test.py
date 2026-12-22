@@ -495,7 +495,7 @@ def t_plot():
     figs = TMP / "figs"
     drawn = P.draw(P.lamina.read_table(t_path), figs / "tidal", "test")
     pngs = sorted(p.name for p in figs.glob("*.png"))
-    assert len(pngs) >= 4 and len(drawn) == len(pngs), (pngs, drawn)
+    assert len(drawn) >= 4 and all(any(p.startswith(f"tidal_{s}") for p in pngs) for s in drawn), (pngs, drawn)
     assert "halos" in P.summary(P.lamina.read_table(t_path))
 
 

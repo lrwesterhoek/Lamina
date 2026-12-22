@@ -1051,7 +1051,7 @@ int run_fate(int argc, char** argv) {
     tw.attr("method", snaps.back().in.method);
     tw.attr("prefix", snaps.back().in.prefix);
     tw.attr("rules", o.python ? "python" : "default");
-    tw.attr("gate", o.gate);
+    tw.attr("gate", void_gate(o));
     tw.attr("n_snaps", int64_t(snaps.size()));
     tw.attr("n_intervals", int64_t(links.size()));
     tw.attr_strings("left_out", left_out);

@@ -767,7 +767,7 @@ def t_plot():
     figs = TMP / "figs"
     drawn = P.draw(P.lamina.read_table(t_path), figs / "satellites", "test")
     pngs = sorted(p.name for p in figs.glob("*.png"))
-    assert len(pngs) >= 6 and len(drawn) == len(pngs), (pngs, drawn)
+    assert len(drawn) >= 6 and all(any(p.startswith(f"satellites_{s}") for p in pngs) for s in drawn), (pngs, drawn)
     assert "satellites" in P.summary(P.lamina.read_table(t_path))
 
 

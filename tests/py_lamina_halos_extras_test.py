@@ -584,10 +584,12 @@ def t_script():
                 "--env-smooth", "2", "5", "--tidal-smooth", "3", "--voids", "--shape-iterative", "--shape-radii", "0.3",
                 "1", "--images", "32", "--tree", "--tree-min-ratio", "0.01", "--animate", "gif"])
     outdir = P.FIGURE_ROOT / SIM.sim.name
-    for kind in ("filmstrip", "deformation", "tree"):
-        assert len(sorted(outdir.glob(f"subhalo*_{kind}.png"))) == 3, (kind, sorted(outdir.iterdir()))
+    for kind, n in (("filmstrip_major_minor", 3), ("deformation_path", 3), ("deformation_directions", 3),
+                    ("deformation_twist", 1),                   # two halos have too few particles for a second radius
+                    ("deformation_c_over_a_radius", 3), ("tree_density", 3), ("tree_web", 3), ("tree_void", 3)):
+        assert len(sorted(outdir.glob(f"subhalo*_{kind}.png"))) == n, (kind, sorted(outdir.iterdir()))
     assert not list(outdir.glob("subhalo*_evolution.gif"))      # one snapshot with particles: nothing to animate
-    envs = sorted(outdir.glob("subhalo*_environment.png"))
+    envs = sorted(outdir.glob("subhalo*_environment_tide.png"))
     assert len(envs) == 3 and len(sorted(outdir.glob("subhalo*_extras.npz"))) == 3, (sorted(outdir.iterdir()), buf.getvalue())
     z = np.load(sorted(outdir.glob("subhalo*_extras.npz"))[0])
     assert {"env_smooth", "tidal_eigenvalues", "void_x", "it_b_over_a", "snap"} <= set(z.files), z.files

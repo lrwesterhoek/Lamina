@@ -51,12 +51,12 @@ def apply_smoothing_args(args: argparse.Namespace, tag: str = "pipeline") -> flo
 def smoothing_tag() -> str:
     """'' at the production smoothing (config.PRODUCTION_SMOOTHING), else a tag for file and folder names
     ('s2.1625Mpc_f5') so a --smooth / --smooth-mpc run never overwrites the default products. Six significant
-    digits, so 2.16 and 2.1625 Mpc stay distinct. A non-default void gate adds 'gatenone'."""
+    digits, so 2.16 and 2.1625 Mpc stay distinct. A non-default void gate adds 'gateellipsoid'."""
     parts = []
     sig0, fp0 = config.PRODUCTION_SMOOTHING
     if (float(config.SMOOTHING_SIGMA_CELLS), int(config.FOOTPRINT_SIZE)) != (float(sig0), int(fp0)):
         parts.append(f"s{smoothing_length_mpc():.6g}Mpc_f{int(config.FOOTPRINT_SIZE)}")
-    if void_gate() != 'ellipsoid':
+    if void_gate() != VOID_GATES[0]:
         parts.append(f"gate{void_gate()}")
     return "_".join(parts)
 
@@ -79,13 +79,13 @@ def ellipsoid_cuts_mpc() -> dict[str, float]:
             'max_axis_ratio': float(r['max_axis_ratio'])}
 
 
-VOID_GATES = ('ellipsoid', 'none')
+VOID_GATES = ('none', 'ellipsoid')      # the default first
 
 
 def void_gate() -> str:
-    """The void sample gate for this process (config.VOID_GATE, LAMINA_VOID_GATE): 'ellipsoid' (default:
-    well_resolved is the ellipsoid cut) or 'none' (the max-axis clause dropped, gate_view). Read at call time."""
-    g = str(getattr(config, 'VOID_GATE', 'ellipsoid') or 'ellipsoid').strip().lower()
+    """The void sample gate for this process (config.VOID_GATE, LAMINA_VOID_GATE): 'none' (default: voids
+    of any size) or 'ellipsoid' (well_resolved is the whole ellipsoid cut, its max-axis clause too). Read at call time."""
+    g = str(getattr(config, 'VOID_GATE', '') or VOID_GATES[0]).strip().lower()
     if g not in VOID_GATES:
         raise ValueError(f"LAMINA_VOID_GATE must be one of {VOID_GATES}, got {g!r}")
     return g

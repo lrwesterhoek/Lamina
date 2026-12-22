@@ -314,6 +314,9 @@ class PlotSpec:
                 out.append(_rs.Step(name, a, env))      # its per-box workers get their own DTFE_SIM
             elif key in ("voidevol", "voidenv", "voidfate", "voidconv"):
                 out.append(_rs.Step(name, base + ["--sim", self.sim] + self._common() + self._script_args(key), env))
+            elif key in ("voidbasins", "voidpairs", "antihalos"):
+                n = "" if key == "antihalos" or self._redraws(key) else f" {len(snaps)} snapshots"
+                out.append(_rs.Step(name + n, base + self._clean_args(key, snaps), env))
             elif key == "voidcat":
                 for n in snaps:
                     a = base + ["build", "--sim", self.sim, "--snap", str(n), "--estimator", self._snap_estimator(n)]
@@ -381,6 +384,45 @@ class PlotSpec:
                 out.append(_rs.Step(f"analyze.py {mode}", a, env))
         return out
 
+    def _text(self, key: str, opt: str) -> str:
+        return str(self.opt(key, opt)).strip()
+
+    def _redraws(self, key: str) -> bool:
+        """Whether a set of the clean void figures only draws a table again."""
+        return key in ("voidbasins", "antihalos") and bool(self._text(key, "table"))
+
+    def _clean_args(self, key: str, snaps: list[int]) -> list[str]:
+        """The arguments of the clean void figures (plot_void_basins, plot_void_pairs, plot_anti_halos)."""
+        def given(*pairs):
+            return [w for opt, flag in pairs if self._text(key, opt) for w in (flag, self._text(key, opt))]
+
+        folder = {"voidbasins": "void_basins", "voidpairs": "void_pairs", "antihalos": "anti_halos"}[key]
+        a = ["--sim", self.sim]
+        if Path(self.figures_root) != FIGURES_ROOT:
+            a += ["--out", str(Path(self.figures_root) / folder / self.sim)]
+        if self._redraws(key):
+            return a + given(("table", "--table"))
+        if key == "antihalos":
+            a += given(("twin", "--twin"), ("mirror", "--mirror"), ("voids", "--voids"))
+            return a + ([] if int(self.opt(key, "min_particles")) == 100 else ["--min-particles", str(int(self.opt(key, "min_particles")))])
+        a += ["--snaps", *map(str, snaps)]
+        if self.method != "auto":
+            a += ["--estimator", self.method]
+        if self.prefix:
+            a += ["--prefix", self.prefix]
+        if float(self.opt(key, "smooth_mpc")) > 0:
+            a += ["--smooth-mpc", f"{float(self.opt(key, 'smooth_mpc')):g}"]
+        if key == "voidbasins":
+            if int(self.opt(key, "ref_snap")) > 0:
+                a += ["--ref-snap", str(int(self.opt(key, "ref_snap")))]
+            return a + given(("beside", "--beside"))
+        a += given(("other", "--other"), ("other_prefix", "--other-prefix"))
+        there = _rs.words(self.opt(key, "other_snaps"))
+        a += ["--other-snaps", *there] if there else []
+        if self._text(key, "label_a") and self._text(key, "label_b"):
+            a += ["--labels", self._text(key, "label_a"), self._text(key, "label_b")]
+        return a
+
     def problems(self) -> list[tuple[str, str]]:
         out = _rs._root_problems(self.data_root)
         if not out:
@@ -396,7 +438,8 @@ class PlotSpec:
         need_snaps = [k for k in self.sets
                       if _rs.FIGURE_SET[k].per in ("snapshot", "series")
                       and not (k == "core" and self.opt(k, "mode") in ("plot", "check"))
-                      and not (k == "skeleton" and self.opt(k, "all_caustic"))]
+                      and not (k == "skeleton" and self.opt(k, "all_caustic"))
+                      and not self._redraws(k)]
         if need_snaps and not snaps:
             out.append(("error", "no snapshots selected (needed by: "
                                  + ", ".join(_rs.FIGURE_SET[k].title for k in need_snaps) + ")"))
@@ -472,6 +515,20 @@ class PlotSpec:
             r = self._numbers(self.opt("voidconv", "rv_range"))
             if not r or len(r) != 2 or not 0 <= r[0] < r[1]:
                 out.append(("error", "Void convergence: the stack R_v range must be two numbers, low then high"))
+        if "voidbasins" in self.sets and not self._redraws("voidbasins"):
+            if len(snaps) == 1:
+                out.append(("error", "What becomes of the voids: select two or more snapshots"))
+            ref = int(self.opt("voidbasins", "ref_snap"))
+            if ref > 0 and snaps and ref not in snaps:
+                out.append(("error", f"What becomes of the voids: snapshot {ref:03d} is not selected"))
+        if "voidpairs" in self.sets:
+            if not self._text("voidpairs", "other") and not self._text("voidpairs", "other_prefix"):
+                out.append(("error", "The same voids in two runs: name the second run's simulation or its grid prefix"))
+            there = self._numbers(self.opt("voidpairs", "other_snaps"), int)
+            if there is None or (there and len(there) != len(snaps)):
+                out.append(("error", "The same voids in two runs: the second run needs one snapshot for each selected one"))
+        if "antihalos" in self.sets and not self._redraws("antihalos") and not self._text("antihalos", "mirror"):
+            out.append(("error", "Voids as inverted halos: choose the inverted twin's folder"))
         if "voidpop" in self.sets and self.opt("voidpop", "size_fixed_r"):
             # the fixed-R smoothings are free text: refused here, not as the script's error in the log
             cells, mpc = self._fixed_r_smoothings()

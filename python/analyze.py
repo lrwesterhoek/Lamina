@@ -389,12 +389,12 @@ def main():
         gate = _settings.void_gate()
     except ValueError as e:
         sys.exit(f"refused: {e}")
-    if gate != 'ellipsoid' and args.mode in ('plot', 'all'):
-        # checked apart from the smoothing: smoothing_tag() carries 'gatenone' too, and the smoothing
+    if gate != _settings.VOID_GATES[0] and args.mode in ('plot', 'all'):
+        # checked apart from the smoothing: smoothing_tag() carries 'gateellipsoid' too, and the smoothing
         # refusal below would blame LAMINA_SMOOTH_MPC at the production smoothing. 'compute' stays allowed: its caches (the
-        # void catalogue keeps the production gate, gate_view is never saved; slices, limits) do not depend on it
+        # void catalogues of the two gates are two files; slices, limits) do not mix them
         sys.exit(f"refused: LAMINA_VOID_GATE={os.environ.get('LAMINA_VOID_GATE', '')!r} (void gate '{gate}', not the "
-                 f"production 'ellipsoid'): '{args.mode}' writes the core figures under their production names. "
+                 f"production '{_settings.VOID_GATES[0]}'): '{args.mode}' writes the core figures under their production names. "
                  f"Unset LAMINA_VOID_GATE; it is for the void scripts (they tag their outputs 'gate{gate}').")
     sig0, fp0 = config.PRODUCTION_SMOOTHING
     if (float(config.SMOOTHING_SIGMA_CELLS), int(config.FOOTPRINT_SIZE)) != (float(sig0), int(fp0)):

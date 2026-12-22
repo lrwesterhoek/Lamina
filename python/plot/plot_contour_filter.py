@@ -6,10 +6,6 @@ import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from pathlib import Path
 
 import numpy as np
-import matplotlib as mpl
-import matplotlib.pyplot as plt
-from matplotlib.lines import Line2D
-from dtfelib.figures import save_figure
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
@@ -20,39 +16,24 @@ style.apply()
 
 OUTPUT_DIR = config.figures_path('void_analysis')
 MIN_VOIDS = 10                  # a snapshot's contours are drawn from this many valid voids up
+SHOWN = 0.68                    # the share of the voids inside a drawn contour (one of the table's 95/68/50%)
 
 
 def get_redshift(snapshot_id):
     return config.SNAPSHOT_TO_REDSHIFT.get(snapshot_id)
 
 
-def get_distinct_colors(n_colors):
-    if n_colors <= 10:
-        cmap = mpl.colormaps['tab10']
-        return [cmap(i) for i in range(n_colors)]
-    if n_colors <= 12:
-        cmap = mpl.colormaps['Set3']
-        return [cmap(i) for i in range(n_colors)]
-    cmap1, cmap2 = mpl.colormaps['tab10'], mpl.colormaps['Set3']
-    return [cmap1(i) if i < 10 else cmap2((i - 10) % 12) for i in range(n_colors)]
-
-
-def draw_kde_contours(t, name, color):
-    """The table's KDE 'name' (Z[iy, ix] on its x, y grid, NaN outside the drawn region) as the contours enclosing
-    95/68/50% of the voids (its '_levels') and their mean as a dot. Returns whether contours were drawn."""
-    Z, levels = np.asarray(t[name]), np.asarray(t[f'{name}_levels'])
-    X, Y = np.meshgrid(t[f'{name}_x'], t[f'{name}_y'])
-    drawn = bool(np.all(np.isfinite(levels)) and np.all(np.diff(levels) > 0) and np.nanmax(Z) > levels[0])
+def draw_kde_contour(ax, t, name, color, label):
+    """The table's KDE 'name' (Z[iy, ix] on its x, y grid, NaN outside the drawn region) as the contour that encloses
+    SHOWN of the voids, with their mean as a dot. Returns whether the contour was drawn."""
+    Z, fr = np.ma.masked_invalid(t[name]), np.asarray(t['contour_fractions'])
+    level = np.asarray(t[f'{name}_levels'])[int(np.argmin(np.abs(fr - SHOWN)))]
+    drawn = bool(np.isfinite(level) and Z.count() and Z.max() > level)
     if drawn:
-        fr = np.asarray(t['contour_fractions'])
-        print(f"    contours enclosing {', '.join(f'{f:.0%}' for f in fr)} of the voids")
-        Zm = np.ma.masked_invalid(Z)
-        plt.contour(X, Y, Zm, levels=levels, colors=[color], linewidths=2.0, alpha=0.8)
-        plt.contourf(X, Y, Zm, levels=levels, colors=[color], alpha=0.15, extend='max')
+        ax.contour(t[f'{name}_x'], t[f'{name}_y'], Z, levels=[level], colors=[color], linewidths=1.8)
     else:
-        print("    Warning: no distinct contour levels, only plotting the mean")
-    mx, my = t[f'{name}_mean']
-    plt.scatter(mx, my, color=color, s=120, edgecolor='black', marker='o', linewidths=2.5, zorder=10)
+        print("    Warning: no distinct contour level, only plotting the mean")
+    ax.plot(*t[f'{name}_mean'], "o", ms=6, color=color, label=label, zorder=10)
     return drawn
 
 
@@ -115,78 +96,54 @@ def _by_redshift(tables, snapshot_ids):
     return out
 
 
-def plot_contour_axis_ratios(tables, snapshot_ids, output_path=None):
-    plt.figure(figsize=(12, 9))
+def _panel_rows(tables, snapshot_ids):
+    """_by_redshift's rows of config.PANEL_SNAPSHOTS (all of them where fewer than two are there): few enough to tell apart."""
     rows = _by_redshift(tables, snapshot_ids)
+    some = [r for r in rows if r[1] in config.PANEL_SNAPSHOTS]
+    return some if len(some) > 1 else rows
+
+
+def plot_contour_axis_ratios(tables, snapshot_ids, output_path):
+    rows = _panel_rows(tables, snapshot_ids)
     if not rows:
         return
-    colors = get_distinct_colors(len(rows))
-    legend_elements = []
-    for i, (redshift, _snap, t) in enumerate(rows):
+    fig, ax = style.line_figure(style.MAP)
+    for (redshift, _snap, t), color in zip(rows, style.shades(len(rows))):
         print(f"  z={redshift:.2f}: {t['@n_axis']} valid axis ratio points")
         if t['@n_axis'] < MIN_VOIDS:
             print(f"    Skipping - too few points (need at least {MIN_VOIDS})")
             continue
-        draw_kde_contours(t, 'kde_axis', colors[i])
-        legend_elements.append(Line2D([0], [0], color=colors[i], linewidth=2, label=f'z = {redshift:.2f}'))
-    plt.plot([0, 1], [0, 1], 'k--', alpha=0.4)
-    plt.xlim(0, 1.0)
-    plt.ylim(0, 1.0)
-    plt.xlabel('b/a (Intermediate-to-Major Axis Ratio)')
-    plt.ylabel('c/a (Minor-to-Major Axis Ratio)')
-    style.set_title(plt.gca(), 'Evolution of Void Shape Distribution', fontsize=14)
-    if legend_elements:
-        plt.legend(handles=legend_elements, loc='lower right', title='Redshift')
-    plt.grid(alpha=0.3)
-    plt.tight_layout()
-    if output_path:
-        save_figure(plt.gcf(), output_path, bbox_inches='tight')
-        plt.close()
-    else:
-        plt.show()
+        draw_kde_contour(ax, t, 'kde_axis', color, style.at_redshift(redshift))
+    ax.plot([0, 1], [0, 1], color=style.MUTED, lw=1, ls=(0, (4, 3)))
+    ax.set(xlim=(0, 1), ylim=(0, 1), xlabel='middle to longest axis b/a', ylabel='shortest to longest axis c/a')
+    style.legend(ax, loc='upper left')
+    style.title(ax, f'axis ratios: mean and the {SHOWN:.0%} of the voids nearest to it')
+    style.save_figure(fig, output_path)
 
 
-def plot_contour_bbks(tables, snapshot_ids, output_path=None):
-    plt.figure(figsize=(12, 9))
-    rows = _by_redshift(tables, snapshot_ids)
+def plot_contour_bbks(tables, snapshot_ids, output_path):
+    rows = _panel_rows(tables, snapshot_ids)
     if not rows:
         return
-    colors = get_distinct_colors(len(rows))
+    fig, ax = style.line_figure(style.MAP)
     # the axes reach 10% past the largest e of any snapshot (at least 0.5: BBKS's whole wedge)
     max_e = 1.1 * max([0.5] + [float(t['@e_max']) for _, _, t in rows if np.isfinite(t['@e_max'])])
-    th = rows[0][2]                  # BBKS's (e, p) of ALL Gaussian-field minima: the same in every table
-    TE, TP = np.meshgrid(th['theory_e'], th['theory_p'], indexing='ij')
-    plt.contour(TE, TP, th['theory_pdf'], levels=th['theory_levels'], colors=['gray'], linestyles=['--'],
-                alpha=0.6, linewidths=1.0)
-    legend_elements = [Line2D([0], [0], color='gray', linestyle='--', linewidth=1.0,
-                              label='Gaussian-field minima (BBKS)')]
-    for i, (redshift, _snap, t) in enumerate(rows):
+    for (redshift, _snap, t), color in zip(rows, style.shades(len(rows))):
         print(f"  z={redshift:.2f}: {t['@n_bbks']} valid BBKS points")
         if t['@n_bbks'] < MIN_VOIDS:
             print(f"    Skipping - too few points (need at least {MIN_VOIDS})")
             continue
-        t_text = (f"; T: Pro={t['@prolate_T']:.1f}%, Obl={t['@oblate_T']:.1f}%"
-                  if np.isfinite(t['@prolate_T']) else "")
-        draw_kde_contours(t, 'kde_bbks', colors[i])
-        legend_elements.append(Line2D([0], [0], color=colors[i], linewidth=2,
-                                      label=f"z = {redshift:.2f}: Pro={t['@prolate_p']:.1f}%, "
-                                            f"Obl={t['@oblate_p']:.1f}% (p){t_text}"))
-    plt.plot([0, max_e], [0, max_e], 'k-', alpha=0.3)
-    plt.plot([0, max_e], [0, -max_e], 'k-', alpha=0.3)
-    plt.axhline(y=0, color='k', linestyle='--', alpha=0.4)
-    plt.xlim(0, max_e)
-    plt.ylim(-max_e, max_e)
-    plt.xlabel('e (Ellipticity)')
-    plt.ylabel('p (Prolateness)')
-    style.set_title(plt.gca(), 'Evolution of Void Shape Distribution', fontsize=14)
-    plt.legend(handles=legend_elements, loc='lower right', title='Redshift')
-    plt.grid(alpha=0.3)
-    plt.tight_layout()
-    if output_path:
-        save_figure(plt.gcf(), output_path, bbox_inches='tight')
-        plt.close()
-    else:
-        plt.show()
+        draw_kde_contour(ax, t, 'kde_bbks', color, style.at_redshift(redshift))
+    th = rows[0][2]                  # BBKS's (e, p) of ALL Gaussian-field minima: the same in every table
+    level = np.asarray(th['theory_levels'])[int(np.argmin(np.abs(np.asarray(th['contour_fractions']) - SHOWN)))]
+    ax.contour(th['theory_e'], th['theory_p'], np.asarray(th['theory_pdf']).T, levels=[level], colors=[style.MUTED],
+               linestyles=['--'], linewidths=1.2)
+    ax.plot([], [], color=style.MUTED, ls='--', lw=1.2, label='minima of a Gaussian field (BBKS)')
+    ax.plot([max_e, 0, max_e], [max_e, 0, -max_e], color='0.8', lw=0.8)      # |p| <= e
+    ax.set(xlim=(0, max_e), ylim=(-max_e, max_e), xlabel='ellipticity e', ylabel='prolateness p')
+    style.legend(ax, loc='upper left')
+    style.title(ax, f'shapes: mean and the {SHOWN:.0%} of the voids nearest to it')
+    style.save_figure(fig, output_path)
 
 
 def write_summary_table(rows, output_path):
@@ -207,73 +164,54 @@ def write_summary_table(rows, output_path):
 
 def plot_distribution_evolution(tables, snapshot_ids, key, xlabel, output_path):
     """The KDE of b/a or c/a alone ('kde1_ba' / 'kde1_ca') per snapshot."""
-    plt.figure(figsize=style.FIGSIZE['large'])
-    rows = _by_redshift(tables, snapshot_ids)
+    rows = _panel_rows(tables, snapshot_ids)
     if not rows:
         return
-    colors = get_distinct_colors(len(rows))
-    for i, (z, _snap, t) in enumerate(rows):
+    fig, ax = style.line_figure()
+    for (z, _snap, t), color in zip(rows, style.shades(len(rows))):
         if t['@n_axis'] < MIN_VOIDS or not np.isfinite(t[key]).any():
             continue
-        plt.plot(t['kde1_x'], t[key], color=colors[i], lw=2, label=f'z = {z:.2f}')
-    plt.xlabel(xlabel)
-    plt.ylabel('Probability density')
-    plt.xlim(0, 1)
-    plt.legend(title='Redshift', ncol=2)
-    plt.grid(alpha=0.3)
-    plt.tight_layout()
-    save_figure(plt.gcf(), output_path, bbox_inches='tight')
-    plt.close()
+        ax.plot(t['kde1_x'], t[key], color=color, lw=1.8, label=style.at_redshift(z))
+    ax.set(xlabel=xlabel, ylabel='probability density', xlim=(0, 1), ylim=(0, None))
+    style.legend(ax)
+    style.title(ax, 'axis ratio of the voids')
+    style.save_figure(fig, output_path)
 
 
-def _evolution_panel(zp1, series, ylabel, output_path):
-    fig, ax = plt.subplots(figsize=style.FIGSIZE['single'])
-    for y, spread, sem, kwargs in series:
+def _evolution(z, series, ylabel, name, output_path):
+    """Means against redshift: series = [(label, mean, spread or None, error or None), ...]."""
+    fig, ax = style.line_figure()
+    for label, y, spread, sem in series:
         y = np.asarray(y, dtype=float)
-        if sem is not None:
-            container = ax.errorbar(zp1, y, yerr=np.asarray(sem, dtype=float), lw=2, capsize=2, **kwargs)
-            line = container[0]
-        else:
-            line, = ax.plot(zp1, y, lw=2, **kwargs)
-        if spread is not None:
-            s = np.asarray(spread, dtype=float)
-            ax.fill_between(zp1, y - s, y + s, color=line.get_color(), alpha=0.15, lw=0)
+        style.line(ax, 1 + z, y, label=label, err=sem,
+                   band=None if spread is None else (y - np.asarray(spread, dtype=float), y + np.asarray(spread, dtype=float)))
+    style.redshift_axis(ax, z)
     ax.set_ylabel(ylabel)
-    ax.set_xlabel('$1 + z$')
-    if any(kw.get('label') for *_, kw in series):
-        ax.legend()
-    ax.grid(alpha=0.3)
-    ax.set_xscale('log')
-    ax.invert_xaxis()
-    plt.tight_layout()
-    save_figure(fig, output_path, bbox_inches='tight')
-    plt.close(fig)
+    if len(series) > 1:
+        style.legend(ax)
+    style.title(ax, name)
+    style.save_figure(fig, output_path)
 
 
 def plot_shape_evolution_summary(rows, output_dir):
     """rows: [(z, snapshot, table)] with valid shapes, highest z first."""
     if len(rows) < 2:
         return
-    zp1 = np.array([1 + z for z, _, _ in rows])
+    z = np.array([z for z, _, _ in rows])
     output_dir = Path(output_dir)
 
     def col(key):
         return [t[f'@{key}'] for _, _, t in rows]
-    _evolution_panel(zp1, [
-        (col('mean_e'), col('std_e'), col('sem_e'), dict(marker='o', label='ellipticity $e$')),
-        (col('mean_p'), col('std_p'), col('sem_p'), dict(marker='s', label='prolateness $p$')),
-    ], 'BBKS shape parameters', output_dir / 'evolution_bbks_parameters.png')
-    _evolution_panel(zp1, [
-        (col('mean_ca'), col('std_ca'), col('sem_ca'), dict(marker='o', label='$c/a$')),
-        (col('mean_ba'), col('std_ba'), col('sem_ba'), dict(marker='s', label='$b/a$')),
-    ], 'Axis ratios', output_dir / 'evolution_axis_ratios.png')
+    _evolution(z, [('ellipticity e', col('mean_e'), col('std_e'), col('sem_e')),
+                   ('prolateness p', col('mean_p'), col('std_p'), col('sem_p'))],
+               'mean, shaded: the spread', 'shapes of the voids', output_dir / 'evolution_bbks_parameters.png')
+    _evolution(z, [('c/a', col('mean_ca'), col('std_ca'), col('sem_ca')), ('b/a', col('mean_ba'), col('std_ba'), col('sem_ba'))],
+               'mean, shaded: the spread', 'axis ratios of the voids', output_dir / 'evolution_axis_ratios.png')
     cut = rows[0][2]['@prolate_cut']
-    _evolution_panel(zp1, [
-        (col('prolate_p'), None, col('prolate_p_err'), dict(marker='o', color='tab:red', label=f'BBKS $p < -{cut:g}$')),
-        (col('prolate_T'), None, col('prolate_T_err'), dict(marker='s', color='tab:purple', label='axes $T > 2/3$')),
-    ], 'Prolate fraction [%]', output_dir / 'evolution_prolate_fraction.png')
-    _evolution_panel(zp1, [(col('n_bbks'), None, None, dict(marker='o', color='tab:gray'))],
-                     'Number of voids', output_dir / 'evolution_void_count.png')
+    _evolution(z, [(f'p < −{cut:g}', col('prolate_p'), None, col('prolate_p_err')),
+                   ('T > 2/3, from the axes', col('prolate_T'), None, col('prolate_T_err'))],
+               'prolate voids [%]', 'prolate voids', output_dir / 'evolution_prolate_fraction.png')
+    _evolution(z, [('', col('n_bbks'), None, None)], 'number of voids', 'voids found', output_dir / 'evolution_void_count.png')
 
 
 def create_evolution_summary(tables, snapshot_ids):
@@ -284,9 +222,9 @@ def create_evolution_summary(tables, snapshot_ids):
         return
     plot_contour_axis_ratios(tables, snapshot_ids, output_path=Path(OUTPUT_DIR) / 'axis_ratios_contour.png')
     plot_contour_bbks(tables, snapshot_ids, output_path=Path(OUTPUT_DIR) / 'bbks_contour.png')
-    plot_distribution_evolution(tables, snapshot_ids, 'kde1_ca', 'c/a (Minor-to-Major Axis Ratio)',
+    plot_distribution_evolution(tables, snapshot_ids, 'kde1_ca', 'shortest to longest axis c/a',
                                 Path(OUTPUT_DIR) / 'c_a_distribution.png')
-    plot_distribution_evolution(tables, snapshot_ids, 'kde1_ba', 'b/a (Intermediate-to-Major Axis Ratio)',
+    plot_distribution_evolution(tables, snapshot_ids, 'kde1_ba', 'middle to longest axis b/a',
                                 Path(OUTPUT_DIR) / 'b_a_distribution.png')
     shaped = [r for r in rows if r[2]['@n_axis'] and r[2]['@n_bbks']]
     plot_shape_evolution_summary(shaped, Path(OUTPUT_DIR))

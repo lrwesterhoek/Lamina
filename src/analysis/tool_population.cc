@@ -453,7 +453,7 @@ int run_population(int argc, char** argv) {
         ("grf", po::bool_switch(&grf), "also the Gaussian-random-field expectation of the e, p percentiles at the minima's own heights and e's pdf there (the smoothing's gamma)")
         ("grf-redshift", po::value(&grf_z), "with --grf: the redshift of sigma_0 (default: the snapshot header's)")
         ("model", po::value(&model), "the size function model: vdn (default, Jennings, Li & Hu 2013) or svdw (Sheth & van de Weygaert 2004)")
-        ("fixed-r", po::bool_switch(&fixed_r), "also the fixed-R sample: the raw -0.8 radii and centres of the distinct voids (with --gate none: the ungated ones)")
+        ("fixed-r", po::bool_switch(&fixed_r), "also the fixed-R sample: the raw -0.8 radii and centres of the distinct voids")
         ("recentre", po::bool_switch(&recentre), "fixed R: about the re-centred centres (the raw density's minimum near each void)")
         ("distinct", po::value(&distinct), "fixed R: catalogue (default; the deepest smoothed minimum of a region first) or raw (the largest raw -0.8 sphere first, none overlapping a kept one)")
         ("fixed-r-combine", po::value(&combine_files)->multitoken(), "TABLES: compare the --fixed-r samples of one output at several smoothings (no grids read)")
@@ -582,7 +582,7 @@ int run_population(int argc, char** argv) {
         tw.attr("output", in.root);
         tw.attr("catalogue", cr.file);
         tw.attr("rules", o.python ? "python" : "default");
-        tw.attr("gate", o.gate);
+        tw.attr("gate", void_gate(o));
         tw.attr("distinct", !keep_overlaps);
         tw.attr("sigma_mpc", sig);
         tw.attr("sigma_cells", cat.settings.sigma_cells);

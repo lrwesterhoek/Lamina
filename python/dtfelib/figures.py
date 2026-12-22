@@ -1,97 +1,326 @@
-"""Figure styling and output for the plot scripts: colormaps, rcParams, colour norms and save_figure.
-Import as `from dtfelib import figures as style`. Reads config only at call time."""
+"""The one style of every figure the scripts draw: the look of the field maps Lamina's Explore tab saves. Sans-serif text, a
+thin black frame with outward ticks, one short title line, the magma colour map with its bar on the right, no grid; a figure
+shows one thing and is saved on its own, as a PNG and a PDF. Also the colour norms and save_figure. Import as
+`from dtfelib import figures as style`. Reads config only at call time; the helpers draw numbers they are given."""
 
 from __future__ import annotations
 
 from pathlib import Path
 
 import matplotlib as mpl
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib import colors
+from matplotlib.ticker import FuncFormatter, MaxNLocator, NullFormatter
+
 from . import config
+from .names import STREAM_TOL
 
-CMAP = {
-    'density': 'plasma',
-    'delta': 'coolwarm',
-    'delta_raw': 'seismic',
-    'divergence': 'RdBu_r',
-    'potential': 'RdBu_r',
-    'shear': 'plasma',
-    'triaxiality': 'viridis',
-    'velocity': 'viridis',
-    'probability': 'hot',
-    'sequential': 'plasma',
-}
+MAP, LINES = (7, 6), (7, 5)          # inches: a map with its colour bar (Explore's saved figure), a figure of lines
+INK, MUTED = "#191919", "#666666"
+# kinds of things, in this order: two colours of the magma map, then a blue and a green (told apart by colour-blind readers)
+COLORS = ("#7e2482", "#ee6a3d", "#2c7fb8", "#1b9e77")
 
-FIGSIZE = {
-    'single': (8, 7),
-    'wide': (12, 7),
-    'large': (12, 9),
-    'grid': (14, 11),
+# a field's name on the colour bar and its colour map, as Explore has them: magma for the density and the dispersions, blue
+# to red through white where the sign matters, viridis for the rest
+MAP_LABELS = {
+    'density': 'density ρ/ρ̄',
+    'delta': 'density contrast δ',
+    'density_gradient': 'density gradient |∇ρ/ρ̄| [1/Mpc]',
+    'divergence': 'velocity divergence ∇·v [km/s/Mpc]',
+    'shear': 'velocity shear |σ| [km/s/Mpc]',
+    'triaxiality': 'triaxiality of the shear',
+    'vorticity': 'vorticity |ω| [km/s/Mpc]',
+    'speed': 'speed |v| [km/s]',
+    'dispersion': 'velocity dispersion tr σ² [(km/s)²]',
+    'dispersion_tensor': 'dispersion tensor |σ²| [(km/s)²]',
+    'sigma': 'velocity dispersion σ [km/s]',
+    'streams': 'stream count',
+    'caustic': 'caustic (fold) cells',
+    'potential': 'potential φ (grid units)',
 }
+MAP_CMAPS = {'density': 'magma', 'dispersion': 'magma', 'dispersion_tensor': 'magma', 'sigma': 'magma', 'probability': 'magma',
+             'delta': 'RdBu_r', 'divergence': 'RdBu_r', 'residual': 'RdBu_r', 'potential': 'RdBu_r', 'eigenvalue': 'RdBu_r'}      # others: viridis
 
 
 def apply() -> None:
-    """The house style into matplotlib's rcParams: serif text with Computer Modern maths, the font sizes, config.DPI
-    and tight bounding boxes for savefig, thin axes and faint grids."""
+    """The style into matplotlib's rcParams, whatever was set before: matplotlib's own defaults, which Explore's saved
+    figures use, with the colours above, legends without a box and config.DPI."""
+    mpl.use("Agg")                                  # files only, never a window
+    mpl.rcdefaults()
     mpl.rcParams.update({
-        'font.family': 'serif',
-        'mathtext.fontset': 'cm',
-        'font.size': 11,
-        'axes.labelsize': 11,
-        'axes.titlesize': 12,
-        'xtick.labelsize': 10,
-        'ytick.labelsize': 10,
-        'legend.fontsize': 10,
-        'legend.framealpha': 0.7,
-        'savefig.dpi': config.DPI,
+        'axes.prop_cycle': mpl.cycler(color=COLORS),
+        'axes.titlesize': 'medium',
+        'image.cmap': 'magma',
+        'legend.frameon': False,
+        'legend.fontsize': 9,
+        'pdf.fonttype': 42,
         'savefig.bbox': 'tight',
-        'figure.constrained_layout.use': False,
-        'axes.linewidth': 0.8,
-        'grid.alpha': 0.3,
+        'savefig.dpi': config.DPI,
     })
 
 
-def set_title(ax, *args, **kwargs) -> None:
-    """ax.set_title(...) only under config.SHOW_TITLES (fontsize / fontweight dropped: the house style sets them)."""
-    if not config.SHOW_TITLES:
-        return
-    kwargs.pop('fontsize', None)
-    kwargs.pop('fontweight', None)
-    ax.set_title(*args, **kwargs)
+def title(ax, *parts) -> None:
+    """One line over the axes, the parts that are not empty joined by dots as in Explore's titles; nothing when
+    config.SHOW_TITLES is off."""
+    if config.SHOW_TITLES:
+        ax.set_title(" · ".join(str(p) for p in parts if p))
 
 
-def set_suptitle(fig, *args, **kwargs) -> None:
-    """fig.suptitle(...) only under config.SHOW_TITLES (fontsize / fontweight dropped: the house style sets them)."""
-    if not config.SHOW_TITLES:
-        return
-    kwargs.pop('fontsize', None)
-    kwargs.pop('fontweight', None)
-    fig.suptitle(*args, **kwargs)
+def part(path: str | Path, name: str) -> Path:
+    """'<folder>/<stem>_<name>.png' beside a figure's 'path': one of the figures of a set."""
+    path = Path(path)
+    return path.with_name(f"{path.stem}_{name}{path.suffix}")
 
 
-def z_title(text: str, redshift: float | None) -> str:
-    """'text (z=0.50)', or the text alone without a redshift: the map titles of plot_DTFE and plot_PS_DTFE
-    (drawn only under config.SHOW_TITLES)."""
-    return f"{text} (z={redshift:.2f})" if redshift is not None else text
+def at_redshift(z: float | None) -> str:
+    """'redshift 0.50' for a title ('' without one)."""
+    return "" if z is None else f"redshift {z:.2f}"
 
 
-import numpy as _np
-from matplotlib import colors as _mcolors
+def save_figure(fig, path: str | Path, dpi: float | None = None) -> None:
+    """Save a figure to 'path' (its folder made first) at 'dpi' (None: config.DPI, read at call time) and close it: a PNG
+    with every other format of config.FIGURE_FORMATS beside it, but alone where a finer 'dpi' than config.DPI shows every
+    cell of a map (a PDF of those would only be a huge image). Every figure script saves through here."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    dpi = config.DPI if dpi is None else dpi
+    for ext in config.FIGURE_FORMATS if path.suffix == ".png" and dpi <= config.DPI else (path.suffix[1:],):
+        fig.savefig(path.with_suffix(f".{ext}"), dpi=dpi, bbox_inches="tight")
+    plt.close(fig)
 
 
-def plot_finite(ax, x, y, *fmt, **kw):
-    """Line+marker plot connected through FINITE samples only (sparse quantities are NaN elsewhere; a plain
-    plot() would break the line at every NaN)."""
-    x, y = _np.asarray(x, dtype=float), _np.asarray(y, dtype=float)
-    ok = _np.isfinite(x) & _np.isfinite(y)
-    return ax.plot(x[ok], y[ok], *fmt, **kw)
+def remove_figure(path: str | Path) -> None:
+    """Remove the files save_figure wrote at 'path', by an earlier run whose figure this one does not draw."""
+    for ext in config.FIGURE_FORMATS:
+        Path(path).with_suffix(f".{ext}").unlink(missing_ok=True)
 
 
+# ---------------------------------------------------------------- lines
+def shades(n: int) -> list:
+    """n colours along the magma map, dark to light: a set with an order (redshifts, sizes, masses)."""
+    return [mpl.colormaps['magma'](x) for x in ([0.35] if n == 1 else np.linspace(0.12, 0.78, n))]
+
+
+def by_redshift(ax, zs) -> list:
+    """[(colour, label), ...] per redshift, early dark to late light: the labels for a legend up to five of them, else a
+    colour bar on the right and no labels."""
+    zs = np.asarray(zs, dtype=float)
+    if len(zs) <= 5:
+        order = np.argsort(np.argsort(-zs))
+        return [(shades(len(zs))[i], at_redshift(z)) for i, z in zip(order, zs)]
+    lz = np.log10(1 + zs)
+    norm = colors.Normalize(lz.min(), lz.max() if lz.max() > lz.min() else lz.min() + 1)
+    cmap = colors.ListedColormap(shades(256)[::-1])
+    ticks = [z for z in (0, 0.2, 0.5, 1, 2, 3, 5, 10, 20) if zs.min() - 0.01 <= z <= zs.max() * 1.02]
+    ax.figure.colorbar(mpl.cm.ScalarMappable(norm, cmap), ax=ax, label="redshift", ticks=np.log10(1 + np.asarray(ticks))
+                       ).set_ticklabels([f"{z:g}" for z in ticks])
+    return [(cmap(norm(v)), None) for v in lz]
+
+
+def line_figure(figsize=LINES):
+    """(fig, ax) of a figure of lines, bars or points."""
+    return plt.subplots(figsize=figsize)
+
+
+def line(ax, x, y, color=None, label: str | None = None, err=None, band=None, marker: str | None = "o", ls: str = "-", **kw):
+    """A line through the finite points (a plain plot() would break it at every NaN), each with its error as a thin
+    bar ('err': one size, or those below and above); 'band' = (low, high) shaded instead."""
+    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+    ok = np.isfinite(x) & np.isfinite(y)
+    drawn, = ax.plot(x[ok], y[ok], color=color, label=label if ok.any() else None, marker=marker, ls=ls or "none", **{"lw": 1.8, "ms": 5, "zorder": 3, **kw})
+    if err is not None:
+        down, up = np.broadcast_to(np.nan_to_num(np.asarray(err, dtype=float)), (2, y.size))
+        ax.vlines(x[ok], (y - down)[ok], (y + up)[ok], color=drawn.get_color(), lw=1.2, alpha=0.6, zorder=2)
+    if band is not None:
+        ax.fill_between(x[ok], np.asarray(band[0], dtype=float)[ok], np.asarray(band[1], dtype=float)[ok],
+                        color=drawn.get_color(), alpha=0.16, lw=0, zorder=1)
+    return drawn
+
+
+def level(ax, y: float | None = None, label: str | None = None, x: float | None = None) -> None:
+    """A thin dashed grey line across the axes at 'y' (or up them at 'x'): a model, a chance level, a threshold."""
+    kw = dict(color=MUTED, lw=1, ls=(0, (4, 3)), zorder=1, label=label)
+    ax.axhline(y, **kw) if x is None else ax.axvline(x, **kw)
+
+
+def legend(ax, **kw) -> None:
+    """The names of the lines, only where there are two or more to tell apart."""
+    if len(ax.get_legend_handles_labels()[1]) > 1:
+        ax.legend(**kw)
+
+
+def chance_band(ax, x, lo, hi, label: str = "95% of random shuffles") -> None:
+    """The grey band chance alone gives."""
+    ax.fill_between(x, lo, hi, color="0.55", alpha=0.35, lw=0, label=label, zorder=0)
+
+
+def dashed(ax, label: str, ls="--") -> None:
+    """A grey line in the legend that says what every dashed (or dotted) line of the figure is."""
+    ax.plot([], [], color=MUTED, lw=1.2, ls=ls, label=label)
+
+
+def nothing(ax, text: str) -> None:
+    """The words of a figure that has nothing to show."""
+    ax.text(0.5, 0.5, text, transform=ax.transAxes, ha="center", va="center", color=MUTED)
+
+
+def bars(ax, edges, counts, color=COLORS[0], label: str | None = None) -> None:
+    """A histogram already counted: 'counts' over the bins between 'edges', filled, a white hairline between two bars."""
+    ax.bar(edges[:-1], counts, np.diff(edges), align="edge", color=color, ec="white", lw=0.6, label=label)
+
+
+# ---------------------------------------------------------------- axes
+def steps(top: float, most: int = 5) -> list:
+    """Round tick values from 0 past 'top', at most 'most' steps."""
+    top = top if np.isfinite(top) and top > 0 else 1.0
+    e = 10.0 ** np.floor(np.log10(top / most))
+    step = next(k * e for k in (1, 2, 2.5, 5, 10, 20) if k * e * most >= top * (1 - 1e-9))
+    return [round(i * step, 12) for i in range(int(np.ceil(top / step - 1e-9)) + 1)]
+
+
+def from_zero(ax, top: float, percent: bool = False) -> None:
+    """The y axis from 0 up to a round value past 'top'; 'percent': of a fraction, its ticks in per cent."""
+    t = steps(min(100 * top, 100) if percent else top)
+    scale, unit = (100, "%") if percent else (1, "")
+    ax.set_ylim(0, t[-1] / scale)
+    ax.set_yticks([v / scale for v in t], [f"{v:g}{unit}" for v in t])
+
+
+def percent(axis) -> None:
+    """The ticks of an axis of fractions in per cent."""
+    axis.set_major_formatter(FuncFormatter(lambda v, _: f"{100 * v:.3g}%".replace("-", "−")))
+
+
+def few_ticks(axis) -> None:
+    """At most six steps of 1, 2 or 5 along an axis."""
+    axis.set_major_locator(MaxNLocator(6, steps=[1, 2, 5, 10]))
+
+
+def log_ticks(axis, plain: bool = True) -> None:
+    """Labels at round values of a log axis: the powers of ten, or 1, 2 and 5 times them, or finer steps where fewer than
+    two of those fit; written as powers of ten unless 'plain'."""
+    lo, hi = sorted(axis.get_view_interval())
+    tens = range(int(np.floor(np.log10(lo))), int(np.ceil(np.log10(hi))) + 1)
+    for digits in ((1,), (1, 2, 5), (1, 2, 3, 5, 7), (1, 1.5, 2, 2.5, 3, 4, 5, 6, 7, 8, 9)):
+        t = [m * 10.0 ** e for e in tens for m in digits if lo * (1 - 1e-9) <= m * 10.0 ** e <= hi * (1 + 1e-9)]
+        if len(t) >= (3 if digits == (1,) else 2):
+            break
+
+    def power(v):
+        e = int(np.floor(np.log10(v) + 1e-9))
+        m = v / 10.0 ** e
+        return f"$10^{{{e}}}$" if abs(m - 1) < 1e-6 else rf"${m:.3g}\!\times\!10^{{{e}}}$"
+
+    axis.set_ticks(t, [f"{v:g}" if plain else power(v) for v in t])
+    axis.set_minor_formatter(NullFormatter())
+
+
+def redshift_axis(ax, z) -> None:
+    """The x axis as 1 + z on a log scale, early times on the left; draw at 1 + z. The ticks are the redshifts 'z', or
+    round ones where there are many."""
+    z = np.unique(np.round(np.maximum(np.asarray(z, dtype=float), -0.99), 2))
+    x = np.log10(1 + z)
+    span = max(x[-1] - x[0], 0.1)
+    ticks = z if len(z) <= 7 else [v for v in (0, 0.2, 0.5, 1, 2, 3, 5, 10, 20, 50) if z[0] - 0.01 <= v <= z[-1] * 1.05]
+    keep = []
+    for v in ticks:                          # no two labels on top of each other
+        if not keep or np.log10((1 + v) / (1 + keep[-1])) > 0.07 * span:
+            keep.append(v)
+    ax.set_xscale("log")
+    ax.set_xticks([1 + v for v in keep], [f"{v:.2g}".replace("-", "\N{MINUS SIGN}") for v in keep])
+    ax.xaxis.set_minor_formatter(NullFormatter())
+    ax.tick_params(axis="x", which="minor", length=0)
+    ax.set_xlim((1 + z[-1]) * 10 ** (0.03 * span), (1 + z[0]) * 10 ** (-0.03 * span))
+    ax.set_xlabel("redshift")
+
+
+def finish(fig, ax, path: str | Path, *heading) -> str:
+    """The last three steps of a figure: its legend, its title, its files. Returns the file's name without its ending."""
+    legend(ax)
+    title(ax, *heading)
+    save_figure(fig, path)
+    return Path(path).stem
+
+
+def categories(ax, labels, xlabel: str) -> None:
+    """The x axis with a name at 0, 1, 2, ..."""
+    ax.set_xticks(np.arange(len(labels)), labels, rotation=20, ha="right", rotation_mode="anchor")
+    ax.set(xlabel=xlabel, xlim=(-0.5, len(labels) - 0.5))
+
+
+def times(redshift, snap):
+    """(x, finish) of something followed through the snapshots: the x values to draw at and finish(ax), which labels the
+    axis. The redshift axis; the snapshot numbers when no redshift is known."""
+    z = np.asarray(redshift, dtype=float)
+    if np.isfinite(z).any():
+        return 1.0 + z, lambda ax: redshift_axis(ax, z[np.isfinite(z)])
+    return np.asarray(snap, dtype=float), lambda ax: ax.set_xlabel("snapshot")
+
+
+# ---------------------------------------------------------------- mass and size bins
+def mass_text(m: float) -> str:
+    """A mass in Msun as math, without the dollars: '10^{12}', '3.2 × 10^{13}'."""
+    e = int(np.floor(np.log10(m)))
+    c = round(m / 10 ** e, 6)
+    if c >= 10:                                        # 1e12 read back as 9.999999e11
+        c, e = c / 10, e + 1
+    return f"10^{{{e}}}" if abs(c - 1) < 1e-6 else f"{c:.2g} × 10^{{{e}}}"
+
+
+def mass_labels(edges, everything: str = "all halos") -> list:
+    """The labels of the halo-mass bins above these edges (the last one open) and of the row of them all."""
+    e = np.asarray(edges, dtype=float)
+    return [f"${mass_text(lo)}$ – ${mass_text(hi)}$ $M_⊙$" for lo, hi in zip(e[:-1], e[1:])] + [f"above ${mass_text(e[-1])}$ $M_⊙$", everything]
+
+
+def bin_colours(n: int) -> list:
+    """The colours of n rows of which the last is 'all': shades of one map, then ink."""
+    return (shades(n - 1) if n > 1 else []) + [INK]
+
+
+def bin_name(k: int, n: int, kind: str) -> str:
+    """Row k of n in a file name: 'mass1', 'mass2', ... and 'all' for the last."""
+    return "all" if k == n - 1 else f"{kind}{k + 1}"
+
+
+# ---------------------------------------------------------------- how much things change
+def changes(rows, label: str, path: str | Path, *heading) -> str:
+    """A figure with a dot per row on one scale from no change, its value beside it. rows = [(name, value, low, high), ...],
+    fractions."""
+    fig, ax = plt.subplots(figsize=(LINES[0], 0.5 * len(rows) + 1))
+    v = np.array([r[1] for r in rows], dtype=float)
+    least, most = min(0.0, np.nanmin(v, initial=0.0)), max(0.0, np.nanmax(v, initial=0.0))
+    big, span = max(most, -least), max(most - least, 1e-6)
+    digits = 0 if big >= 0.1 else 1
+    level(ax, x=0)
+    for i, (_, x, lo, hi) in enumerate(rows):
+        if not np.isfinite(x):
+            continue
+        ax.plot([0, x], [i, i], color=COLORS[0], lw=1.8, alpha=0.35, zorder=2, solid_capstyle="butt")
+        if np.isfinite(lo) and np.isfinite(hi):
+            ax.plot([lo, hi], [i, i], color=COLORS[0], lw=1.2, zorder=2)
+        ax.plot(x, i, "o", ms=7, color=COLORS[0], zorder=3)
+        s = f"{100 * x:+.{digits}f}"
+        text = ("0" if float(s) == 0 else s.replace("-", "\N{MINUS SIGN}")) + "%"
+        right = x >= 0 or -x < 0.1 * span            # (a small loss: to the right of the zero line, clear of the frame)
+        end = max(x, 0.0, np.nan_to_num(hi, nan=x)) if right else min(x, np.nan_to_num(lo, nan=x))
+        ax.annotate(text, (end, i), (8 if right else -8, 0), textcoords="offset points", ha="left" if right else "right", va="center")
+    ax.set(ylim=(len(rows) - 0.4, -0.6), xlim=(least - (0.08 if -least < 0.1 * span else 0.2) * span, most + 0.16 * span),
+           yticks=range(len(rows)), yticklabels=[r[0] for r in rows], xlabel=label)
+    ax.tick_params(length=0, axis="y")
+    few_ticks(ax.xaxis)
+    percent(ax.xaxis)
+    return finish(fig, ax, path, *heading)
+
+
+# ---------------------------------------------------------------- colour norms
 def _finite(data):
-    a = _np.asarray(data)
-    return a[_np.isfinite(a)]
+    a = np.asarray(data)
+    return a[np.isfinite(a)]
 
 
-def norm_signed_log(data=None, field: str | None = None, vmax: float | None = None) -> _mcolors.SymLogNorm:
+def norm_signed_log(data=None, field: str | None = None, vmax: float | None = None) -> colors.SymLogNorm:
     """A symmetric log norm (-vmax .. vmax) for a signed field: vmax from config.FIELD_LIMITS[field], else the
     config.PERCENTILE_CLIP[1] percentile of |data|; the linear threshold config.SYMLOG_LINTHRESH_OVERRIDES[field]
     (at most vmax / 2), else config.SYMLOG_LINTHRESH_FRAC x vmax."""
@@ -101,7 +330,7 @@ def norm_signed_log(data=None, field: str | None = None, vmax: float | None = No
             vmax = float(fixed)
         else:
             a = _finite(data)
-            vmax = float(_np.percentile(_np.abs(a), config.PERCENTILE_CLIP[1])) if a.size else 1.0
+            vmax = float(np.percentile(np.abs(a), config.PERCENTILE_CLIP[1])) if a.size else 1.0
     if vmax <= 0:
         vmax = 1.0
     override = config.SYMLOG_LINTHRESH_OVERRIDES.get(field)
@@ -109,11 +338,11 @@ def norm_signed_log(data=None, field: str | None = None, vmax: float | None = No
         linthresh = min(override, vmax / 2)
     else:
         linthresh = config.SYMLOG_LINTHRESH_FRAC * vmax
-    return _mcolors.SymLogNorm(linthresh=linthresh, vmin=-vmax, vmax=vmax, base=10)
+    return colors.SymLogNorm(linthresh=linthresh, vmin=-vmax, vmax=vmax, base=10)
 
 
 def norm_positive_log(data=None, field: str | None = None, vmin: float | None = None,
-                      vmax: float | None = None) -> _mcolors.LogNorm:
+                      vmax: float | None = None) -> colors.LogNorm:
     """A log norm for a positive field: (vmin, vmax) from config.FIELD_LIMITS[field], else the config.PERCENTILE_CLIP
     percentiles of the positive values of 'data' (1e-6 .. 1 without any); vmin > 0 and vmax > vmin always."""
     if vmin is None or vmax is None:
@@ -125,51 +354,51 @@ def norm_positive_log(data=None, field: str | None = None, vmin: float | None = 
             a = a[a > 0]
             if a.size:
                 lo, hi = config.PERCENTILE_CLIP
-                vmin = float(_np.percentile(a, lo))
-                vmax = float(_np.percentile(a, hi))
+                vmin = float(np.percentile(a, lo))
+                vmax = float(np.percentile(a, hi))
             else:
                 vmin, vmax = 1e-6, 1.0
     if vmin <= 0:
         vmin = 1e-12
     if vmax <= vmin:
         vmax = vmin * 10
-    return _mcolors.LogNorm(vmin=vmin, vmax=vmax)
+    return colors.LogNorm(vmin=vmin, vmax=vmax)
 
 
-def norm_bounded(lo: float = 0.0, hi: float = 1.0, field: str | None = None) -> _mcolors.Normalize:
+def norm_bounded(lo: float = 0.0, hi: float = 1.0, field: str | None = None) -> colors.Normalize:
     """A linear norm lo .. hi (config.FIELD_LIMITS[field] when set): a bounded quantity, a probability."""
     fixed = config.FIELD_LIMITS.get(field) if field else None
     if fixed is not None:
         lo, hi = fixed
-    return _mcolors.Normalize(vmin=lo, vmax=hi)
+    return colors.Normalize(vmin=lo, vmax=hi)
 
 
-class SignedTwoSlopeLogNorm(_mcolors.Normalize):
+class SignedTwoSlopeLogNorm(colors.Normalize):
 
     def __init__(self, vmin, vmax, linthresh):
         super().__init__(vmin=float(vmin), vmax=float(vmax))
         self.linthresh = max(float(linthresh), 1e-12)
 
     def _t(self, x):
-        x = _np.asarray(x, dtype=float)
-        return _np.sign(x) * _np.log10(1.0 + _np.abs(x) / self.linthresh)
+        x = np.asarray(x, dtype=float)
+        return np.sign(x) * np.log10(1.0 + np.abs(x) / self.linthresh)
 
     def _tinv(self, y):
-        y = _np.asarray(y, dtype=float)
-        return _np.sign(y) * self.linthresh * (10.0 ** _np.abs(y) - 1.0)
+        y = np.asarray(y, dtype=float)
+        return np.sign(y) * self.linthresh * (10.0 ** np.abs(y) - 1.0)
 
     def __call__(self, value, clip=None):
-        t = self._t(_np.clip(value, self.vmin, self.vmax))
+        t = self._t(np.clip(value, self.vmin, self.vmax))
         tpos = max(float(self._t(self.vmax)), 1e-12) if self.vmax > 0 else 1.0
         tneg = max(float(-self._t(self.vmin)), 1e-12) if self.vmin < 0 else 1.0
-        out = _np.where(t >= 0, 0.5 + 0.5 * t / tpos, 0.5 - 0.5 * (-t) / tneg)
-        return _np.ma.masked_invalid(out)
+        out = np.where(t >= 0, 0.5 + 0.5 * t / tpos, 0.5 - 0.5 * (-t) / tneg)
+        return np.ma.masked_invalid(out)
 
     def inverse(self, value):
-        value = _np.asarray(value, dtype=float)
+        value = np.asarray(value, dtype=float)
         tpos = max(float(self._t(self.vmax)), 1e-12) if self.vmax > 0 else 1.0
         tneg = max(float(-self._t(self.vmin)), 1e-12) if self.vmin < 0 else 1.0
-        t = _np.where(value >= 0.5, (value - 0.5) * 2.0 * tpos,
+        t = np.where(value >= 0.5, (value - 0.5) * 2.0 * tpos,
                       -(0.5 - value) * 2.0 * tneg)
         return self._tinv(t)
 
@@ -186,8 +415,8 @@ def norm_signed_centered(data=None, field: str | None = None, vmin: float | None
         else:
             a = _finite(data)
             lo, hi = config.PERCENTILE_CLIP
-            vmin = float(_np.percentile(a, lo)) if a.size else -1.0
-            vmax = float(_np.percentile(a, hi)) if a.size else 1.0
+            vmin = float(np.percentile(a, lo)) if a.size else -1.0
+            vmax = float(np.percentile(a, hi)) if a.size else 1.0
     span = max(abs(vmin), abs(vmax), 1e-12)
     vmin = min(vmin, -1e-3 * span)
     vmax = max(vmax, 1e-3 * span)
@@ -195,7 +424,7 @@ def norm_signed_centered(data=None, field: str | None = None, vmin: float | None
     return SignedTwoSlopeLogNorm(vmin=vmin, vmax=vmax, linthresh=linthresh)
 
 
-def norm_signed_linear(data=None, field: str | None = None, vmax: float | None = None) -> _mcolors.Normalize:
+def norm_signed_linear(data=None, field: str | None = None, vmax: float | None = None) -> colors.Normalize:
     """A linear norm -vmax .. vmax: vmax from config.FIELD_LIMITS[field] (a scalar), else robust_vmax(data) (1 for
     an empty slice)."""
     if vmax is None:
@@ -204,31 +433,22 @@ def norm_signed_linear(data=None, field: str | None = None, vmax: float | None =
             vmax = float(fixed)
         else:
             vmax = robust_vmax(data) or 1.0
-    return _mcolors.Normalize(vmin=-vmax, vmax=vmax)
+    return colors.Normalize(vmin=-vmax, vmax=vmax)
 
 
 def norm_ticks(norm) -> list[float] | None:
-    """Colour-bar ticks for a SignedTwoSlopeLogNorm: its ends, 0 and the decades in between; None for any other norm."""
-    if not isinstance(norm, SignedTwoSlopeLogNorm):
+    """Colour-bar ticks of a signed logarithmic norm: 0 and the powers of ten clear of its linear middle; None for any other
+    norm (matplotlib's own)."""
+    if not isinstance(norm, (SignedTwoSlopeLogNorm, colors.SymLogNorm)):
         return None
 
-    def decades(limit):
-        out = []
-        if limit <= 0:
-            return out
-        k0 = int(_np.ceil(_np.log10(norm.linthresh)))
-        for k in range(k0, int(_np.floor(_np.log10(limit))) + 1):
-            v = 10.0 ** k
-            if norm.linthresh <= v <= limit:
-                out.append(v)
-        return out
-
-    ticks = ([norm.vmin] + [-v for v in decades(-norm.vmin)] + [0.0]
-             + decades(norm.vmax) + [norm.vmax])
-    return sorted(set(ticks))
+    def tens(limit):
+        lo = np.log10(3 * norm.linthresh)
+        return [10.0 ** k for k in range(int(np.ceil(lo)), int(np.floor(np.log10(limit))) + 1)] if limit > 0 else []
+    return sorted({0.0, *(-v for v in tens(-norm.vmin)), *tens(norm.vmax)})
 
 
-def field_norm(field: str, data=None) -> _mcolors.Normalize:
+def field_norm(field: str, data=None) -> colors.Normalize:
     """The norm of a field by its kind in config.FIELD_KINDS (signed, signed_centered, signed_linear, positive,
     bounded); KeyError for a field config does not list."""
     kind = config.FIELD_KINDS.get(field)
@@ -249,16 +469,16 @@ def robust_vmax(data) -> float:
     """The config.PERCENTILE_CLIP[1] percentile of the finite |data| (0 for none): a colour amplitude that ignores
     the few extreme cells."""
     a = _finite(data)
-    return float(_np.percentile(_np.abs(a), config.PERCENTILE_CLIP[1])) if a.size else 0.0
+    return float(np.percentile(np.abs(a), config.PERCENTILE_CLIP[1])) if a.size else 0.0
 
 
 def symmetric_limits(data, pct: float | None = None) -> tuple[float, float]:
     """(-m, m) for a diverging map centred on 0: m = the 'pct' (default config.PERCENTILE_CLIP[1]) percentile of
     the finite |values|; (-1, 1) when the slice is empty or all zero, so imshow never gets vmin == vmax."""
     a = _finite(data)
-    m = float(_np.percentile(_np.abs(a), config.PERCENTILE_CLIP[1] if pct is None else pct)) if a.size else 0.0
+    m = float(np.percentile(np.abs(a), config.PERCENTILE_CLIP[1] if pct is None else pct)) if a.size else 0.0
     if not m > 0 and a.size:            # a MOSTLY-zero slice: its percentile is 0, its few values are not
-        m = float(_np.abs(a).max())     # (sparse or zero-padded data; (-1, 1) would hide every pixel)
+        m = float(np.abs(a).max())     # (sparse or zero-padded data; (-1, 1) would hide every pixel)
     if not m > 0:
         m = 1.0
     return -m, m
@@ -278,87 +498,29 @@ def log_limits(data, floor: float = 1e-6) -> tuple[float, float] | None:
     return vmin, vmax
 
 
-def delta_contour_levels(field_slice: _np.ndarray, norm, num_contours: int = 20) -> _np.ndarray:
-    """Contour levels of a density-contrast slice: evenly spaced between its extremes, or under a
-    SignedTwoSlopeLogNorm evenly spaced in the norm's own scale, three quarters of them in the voids, with 0."""
-    vmin = float(_np.min(field_slice))
-    vmax = float(_np.max(field_slice))
-    if not isinstance(norm, SignedTwoSlopeLogNorm):
-        return _np.linspace(vmin, vmax, num_contours)
-
-    num_void = int(num_contours * 0.75)
-    num_over = num_contours - num_void
-    t, tinv = norm._t, norm._tinv
-    levels = [0.0]
-    if vmin < -0.01:
-        levels.extend(tinv(_np.linspace(t(vmin), t(-0.01), num_void)))
-    if vmax > 0.01:
-        levels.extend(tinv(_np.linspace(t(0.01), t(vmax), num_over)))
-    return _np.unique(_np.asarray(levels))
-
-
-def sample_hdr_levels(density_at_samples, fractions) -> _np.ndarray:
+def sample_hdr_levels(density_at_samples, fractions) -> np.ndarray:
     """The levels of a density estimate (a KDE) whose contours enclose 'fractions' of the samples it was built from:
     level f is the value that a fraction f of the samples lies above (a highest-density region; independent of the
     plotted window). density_at_samples: the estimate at each sample. In the order given: fractions largest first
     give increasing levels, as contour wants them."""
-    v = _np.asarray(density_at_samples, dtype=_np.float64)
-    v = v[_np.isfinite(v)]
-    return _np.array([_np.quantile(v, 1.0 - float(f)) for f in fractions]) if v.size else _np.full(len(fractions), _np.nan)
+    v = np.asarray(density_at_samples, dtype=np.float64)
+    v = v[np.isfinite(v)]
+    return np.array([np.quantile(v, 1.0 - float(f)) for f in fractions]) if v.size else np.full(len(fractions), np.nan)
 
 
-def grid_hdr_levels(pdf, fractions) -> _np.ndarray:
+def grid_hdr_levels(pdf, fractions) -> np.ndarray:
     """The levels of a pdf on a regular grid whose upper sets hold 'fractions' of its mass (highest-density
     regions), in the order given (fractions largest first: increasing levels)."""
-    z = _np.sort(_np.ravel(_np.asarray(pdf, dtype=_np.float64)))[::-1]
-    z = z[_np.isfinite(z)]
+    z = np.sort(np.ravel(np.asarray(pdf, dtype=np.float64)))[::-1]
+    z = z[np.isfinite(z)]
     if not z.size or not z.sum() > 0:
-        return _np.full(len(fractions), _np.nan)
-    mass = _np.cumsum(z) / z.sum()
-    return _np.array([z[min(int(_np.searchsorted(mass, float(f))), z.size - 1)] for f in fractions])
+        return np.full(len(fractions), np.nan)
+    mass = np.cumsum(z) / z.sum()
+    return np.array([z[min(int(np.searchsorted(mass, float(f))), z.size - 1)] for f in fractions])
 
 
-def save_figure(fig, path: str | Path, dpi: float | None = None, **kwargs) -> None:
-    """Save a figure to 'path' (its folder made first) at 'dpi' -- None: config.DPI, read at call time -- with every
-    other keyword passed on to fig.savefig. Every figure script saves through here."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=config.DPI if dpi is None else dpi, **kwargs)
-
-
-# ---------------------------------------------------------------- slice maps in the house style
-# plot_DTFE.py and plot_PS_DTFE.py draw their maps as thin calls of slice_map / slice_row,
-# sharing one font, SHOW_TITLES, the colour maps and ranges, and the axis-label and DPI constants. Style: serif
-# text, no titles, lowercase axis letters from config.SLICE_PLANES, ONE rule per quantity, and the density/streams
-# colour floors (set_bad / set_under at the map's lowest colour).
-from .names import STREAM_TOL as _STREAM_TOL
-
-MAP_LABELS = {
-    'density': r'$\rho / \bar\rho$',
-    'divergence': r'$\nabla \cdot v$ [km/s/Mpc]',
-    'shear': r'$|\sigma|$ [km/s/Mpc]',
-    'streams': 'number of streams',
-    'velDisp': r'Tr $\sigma^2$  [(km/s)$^2$]',
-    'velDispTensor': r'$|\sigma^2|$  [(km/s)$^2$]',
-    'velMag': r'$|v|$  [km/s]',
-    'velocity': r'$|v|$  [km/s]',
-    'eigenvalue': r'$\lambda$',
-}
-MAP_CMAPS = {'density': 'plasma', 'divergence': 'RdBu_r', 'shear': 'plasma', 'streams': 'inferno',
-             'streams_single': 'viridis', 'velDisp': 'magma', 'velDispTensor': 'magma', 'velMag': 'magma',
-             'velocity': 'viridis', 'eigenvalue': 'RdBu_r'}
-
-def cmap_floored(name: str) -> _mcolors.Colormap:
-    """A copy of the named colour map whose 'bad' (NaN) and 'under' colours are its lowest colour: an empty
-    or sub-range cell on a log map shows as the darkest, not white."""
-    import matplotlib.pyplot as _plt
-    cmap = _plt.get_cmap(name).copy()
-    cmap.set_bad(cmap(0))
-    cmap.set_under(cmap(0))
-    return cmap
-
-
-def norm_log_range(data, fixed: tuple | None = None, floor: float = 1e-6) -> _mcolors.LogNorm | None:
+# ---------------------------------------------------------------- maps
+def norm_log_range(data, fixed: tuple | None = None, floor: float = 1e-6) -> colors.LogNorm | None:
     """A LogNorm for a positive field: 'fixed' = (vmin, vmax) with a None end taken from the slice's own
     log_limits; None only when an end must come from a slice with no positive value. The explicit range wins
     over config.FIELD_LIMITS."""
@@ -370,103 +532,93 @@ def norm_log_range(data, fixed: tuple | None = None, floor: float = 1e-6) -> _mc
     vmax = float(hi) if hi is not None else own[1]
     if not vmax > vmin:
         vmax = vmin * 10.0
-    return _mcolors.LogNorm(vmin=vmin, vmax=vmax)
+    return colors.LogNorm(vmin=vmin, vmax=vmax)
 
 
-def norm_symmetric(data, pct: float | None = None) -> _mcolors.Normalize:
+def norm_symmetric(data, pct: float | None = None) -> colors.Normalize:
     """A linear norm centred on 0 (symmetric_limits): a divergence, a residual."""
     lo, hi = symmetric_limits(data, pct)
-    return _mcolors.Normalize(vmin=lo, vmax=hi)
+    return colors.Normalize(vmin=lo, vmax=hi)
 
 
-def norm_streams(data) -> tuple[str, _mcolors.Normalize] | None:
-    """The stream-count map's rule: (cmap name, norm) -- a slice with no multi-stream cell (max <= 1 + tol)
-    on a linear 0..1 viridis, else inferno on a log scale from 0.5 to max(max, 2); None for a slice
-    without streams (max < tol). '.streams' is a float (STREAM_TOL), never compared as an integer."""
+def norm_streams(data) -> colors.Normalize | None:
+    """The stream-count map's norm: 0..1 for a slice with no multi-stream cell (max <= 1 + tol), else a log scale from
+    0.5 to max(max, 2); None for a slice without streams (max < tol). '.streams' is a float (STREAM_TOL), never
+    compared as an integer."""
     a = _finite(data)
     smax = float(a.max()) if a.size else 0.0
-    if smax < _STREAM_TOL:
+    if smax < STREAM_TOL:
         return None
-    if smax <= 1.0 + _STREAM_TOL:
-        return MAP_CMAPS['streams_single'], _mcolors.Normalize(vmin=0.0, vmax=1.0)
-    return MAP_CMAPS['streams'], _mcolors.LogNorm(vmin=0.5, vmax=max(smax, 2.0))
+    if smax <= 1.0 + STREAM_TOL:
+        return colors.Normalize(vmin=0.0, vmax=1.0)
+    return colors.LogNorm(vmin=0.5, vmax=max(smax, 2.0))
 
 
-def slice_axes(ax, plane: int, box_mpc: float, ylabel: bool = True) -> None:
-    """Axis labels from config.SLICE_PLANES[plane] in config.AXIS_UNITS, equal aspect, the box as limits."""
-    labels = config.SLICE_PLANES[plane]['axis_labels']
-    ax.set_xlabel(f"{labels[0]} [{config.AXIS_UNITS}]")
-    if ylabel:
-        ax.set_ylabel(f"{labels[1]} [{config.AXIS_UNITS}]")
-    ax.set_xlim(0, box_mpc)
-    ax.set_ylim(0, box_mpc)
-    ax.set_aspect('equal')
+def slice_axes(ax, plane: int, box_mpc: float) -> None:
+    """Axis names from config.SLICE_PLANES[plane] in config.AXIS_UNITS, equal aspect, the box as limits."""
+    x, y = config.SLICE_PLANES[plane]['axis_labels']
+    ax.set(xlabel=f"{x} [{config.AXIS_UNITS}]", ylabel=f"{y} [{config.AXIS_UNITS}]", xlim=(0, box_mpc), ylim=(0, box_mpc), aspect='equal')
 
 
-def _draw_panel(fig, ax, panel, box_mpc, plane, ylabel=True):
-    """One map into 'ax' from a panel dict: data (rows vertical), cmap (a name or a Colormap), norm or
-    vmin/vmax, label (the colour bar's), title, interpolation, cbar_ticks / cbar_ticklabels, floor, text."""
-    cmap = panel.get('cmap', 'viridis')
-    if isinstance(cmap, str):
-        cmap = cmap_floored(cmap) if panel.get('floor') else cmap
-    kw = {'norm': panel['norm']} if panel.get('norm') is not None else {'vmin': panel.get('vmin'), 'vmax': panel.get('vmax')}
-    im = ax.imshow(panel['data'], origin='lower', cmap=cmap, extent=[0, box_mpc, 0, box_mpc],
-                   interpolation=panel.get('interpolation'), **kw)
-    slice_axes(ax, plane, box_mpc, ylabel=ylabel)
-    set_title(ax, panel.get('title', ''))
-    cb = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04, ticks=panel.get('cbar_ticks'))
-    if panel.get('cbar_ticklabels') is not None:
-        cb.ax.set_yticklabels(panel['cbar_ticklabels'])
-    if panel.get('label'):
-        cb.set_label(panel['label'])
-    if panel.get('text'):
-        ax.text(0.02, 0.98, panel['text'], transform=ax.transAxes, va='top', fontsize=9,
-                bbox=dict(boxstyle='round', facecolor='white', alpha=0.7))
+def drawn_values(data, norm):
+    """The numbers field_image colours: under a log norm the log10 of the values, nothing below its range."""
+    return np.log10(np.maximum(np.nan_to_num(data), norm.vmin)) if isinstance(norm, colors.LogNorm) else data
+
+
+def field_image(ax, data, extent, field: str, norm=None, label: str | None = None, cmap: str | None = None, ticks=None, cax=None,
+                **kw):
+    """An image with its colour bar on the right (in 'cax' if given), as Explore draws a field: data[row, column] over
+    'extent' in the axes' units, in the colours and with the name MAP_CMAPS and MAP_LABELS give 'field' ('label', 'cmap':
+    others). A log norm draws the log10 of the values on a plain bar; a cell without a value (NaN) is grey."""
+    label = MAP_LABELS.get(field, field) if label is None else label
+    cmap = mpl.colormaps[cmap or MAP_CMAPS.get(field, 'viridis')].copy()
+    cmap.set_bad('0.5')
+    data = drawn_values(data, norm)
+    if isinstance(norm, colors.LogNorm):
+        norm, label = colors.Normalize(np.log10(norm.vmin), np.log10(norm.vmax)), f"log₁₀ {label}"
+    im = ax.imshow(data, origin='lower', cmap=cmap, norm=norm, extent=extent, **kw)
+    ax.figure.colorbar(im, ax=ax if cax is None else None, cax=cax, label=label, ticks=norm_ticks(norm) if ticks is None else ticks)
     return im
 
 
-def _save(fig, path):
-    import matplotlib.pyplot as _plt
-    if path is not None:
-        save_figure(fig, path, bbox_inches='tight')
-    _plt.close(fig)
+def map_figure(aspect: float = 1.0):
+    """(fig, ax) of a map with room for its colour bar: 7 inches wide, its height after the map's own (height / width)."""
+    return plt.subplots(figsize=(MAP[0], min(max(5.64 * aspect + 0.36, 2.2), 12)))
 
 
-def slice_map(data, box_mpc: float, plane: int, cmap, norm=None, label: str = '', title: str = '',
-              path: str | Path | None = None, vmin: float | None = None, vmax: float | None = None,
-              interpolation: str | None = None, text: str | None = None, footnote: str | None = None,
-              cbar_ticks=None, cbar_ticklabels=None, floor: bool = False, figsize=(8, 7)) -> dict:
-    """One slice map in the house style, saved to 'path' (config.DPI, tight) and closed. 'data' is passed as
-    imshow wants it (rows vertical: the scripts keep their .T); 'text' = a boxed note in the corner, 'footnote' = a line under the axes. Returns
-    {'path', 'vmin', 'vmax'} -- the range drawn, for tests and logs."""
-    import matplotlib.pyplot as _plt
-    fig, ax = _plt.subplots(figsize=figsize)
-    im = _draw_panel(fig, ax, dict(data=data, cmap=cmap, norm=norm, vmin=vmin, vmax=vmax, label=label, title=title,
-                                   interpolation=interpolation, text=text, cbar_ticks=cbar_ticks,
-                                   cbar_ticklabels=cbar_ticklabels, floor=floor), box_mpc, plane)
-    if footnote:
-        ax.text(0.5, -0.12, footnote, transform=ax.transAxes, ha='center', fontsize=9, style='italic')
-    fig.tight_layout()
-    lo, hi = im.norm.vmin, im.norm.vmax
-    _save(fig, path)
-    return {'path': None if path is None else Path(path), 'vmin': lo, 'vmax': hi}
+def slice_map(data, box_mpc: float, plane: int, field: str, path: str | Path, norm=None, redshift: float | None = None,
+              name: str | None = None, run: str = '', over=None, **kw) -> str:
+    """One slice of the box as a map, saved to 'path'. 'data' as imshow wants it (rows vertical: the scripts keep their .T);
+    'name' heads it (default: the field's), then the 'run' it is of and the redshift; 'over(ax)' draws on top of it, the rest
+    goes to field_image."""
+    fig, ax = map_figure()
+    field_image(ax, data, (0, box_mpc, 0, box_mpc), field, norm, **kw)
+    if over is not None:
+        over(ax)
+    slice_axes(ax, plane, box_mpc)
+    return finish(fig, ax, path, name or MAP_LABELS[field].split(" [")[0], run, at_redshift(redshift))
 
 
-def slice_row(panels: list[dict], box_mpc: float, plane: int, path: str | Path | None = None, suptitle: str = '',
-              footnote: str | None = None, figsize=None) -> dict:
-    """A row of maps of one plane (a triptych of eigenvalues, the density next to the streams, the two webs
-    and their residual): 'panels' = the dicts _draw_panel takes; only the first carries the y label.
-    'footnote' goes under the row. Returns {'path', 'ranges': [(vmin, vmax), ...]}."""
-    import matplotlib.pyplot as _plt
-    n = len(panels)
-    fig, axes = _plt.subplots(1, n, figsize=figsize or (6.6 * n + 1.0, 6.0), squeeze=False)
-    ranges = []
-    for i, (ax, panel) in enumerate(zip(axes[0], panels)):
-        im = _draw_panel(fig, ax, panel, box_mpc, plane, ylabel=(i == 0))
-        ranges.append((im.norm.vmin, im.norm.vmax))
-    if footnote:
-        fig.text(0.5, -0.02, footnote, ha='center', style='italic')
-    set_suptitle(fig, suptitle, y=1.02)
-    fig.tight_layout()
-    _save(fig, path)
-    return {'path': None if path is None else Path(path), 'ranges': ranges}
+def region_map(mask, width: float, path: str | Path, *heading, color: str = COLORS[0], over=None) -> str:
+    """Where a yes/no map (mask[i, j]: i to the right, j up), 'width' Mpc wide, says yes: filled in one colour on white."""
+    fig, ax = map_figure()
+    z = np.asarray(mask, dtype=float).T
+    x = (np.arange(z.shape[0]) + 0.5) * width / z.shape[0]
+    ax.contourf(x, x, z, levels=[0.5, 2], colors=[color])
+    if over is not None:
+        over(ax)
+    slice_axes(ax, 2, width)
+    return finish(fig, ax, path, *heading)
+
+
+def outline(ax, mask, width: float, smooth: float = 0.0, color: str = "white") -> None:
+    """The edge of a yes/no map of the periodic box as a line over a map of it, the map blurred over 'smooth' Mpc first so
+    that the line is smooth, and left open where the region crosses the box's edge."""
+    a = np.asarray(mask, dtype=float).T
+    n = len(a)
+    ky, kx = np.fft.fftfreq(n)[:, None], np.fft.rfftfreq(n)[None, :]
+    a = np.fft.irfft2(np.fft.rfft2(a) * np.exp(-2 * (np.pi * smooth * n / width) ** 2 * (kx**2 + ky**2)), a.shape)
+    pad = n // 8
+    x = (np.arange(-pad, n + pad) + 0.5) * width / n
+    if a.max() > 0.5 > a.min():
+        ax.contour(x, x, np.pad(a, pad, mode="wrap"), levels=[0.5], colors=[color], linewidths=1.2)

@@ -35,7 +35,10 @@ def text(rs) -> str:
 if __name__ == "__main__":
     if sys.argv[1:] != ["--write"]:
         raise SystemExit(__doc__)
-    sys.path[:0] = [str(REPO / "python"), str(REPO / "tests" / "reference" / "gui")]
+    from _harness import setup
+    tmp = setup("figure_sets_", paths=("python", "tests/reference/gui", "tests"))
     import runspec
+    import _reference_patches              # the table as the app has it: with what it does otherwise on purpose
+    _reference_patches.apply(tmp)
     TABLE.write_text(text(runspec), encoding="utf-8")
     print(f"wrote {TABLE}")

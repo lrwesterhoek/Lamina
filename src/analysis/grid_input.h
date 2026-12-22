@@ -52,6 +52,10 @@ OutputInput find_output(const std::string& path, const InputOverrides& ov);
 // by the header's rho_bar, as FieldSet.density(units='mean').
 Grid<float> read_density(const OutputInput& in, int k);
 
+// The mean density (rho/rho_bar) along the first axis over the planes i0 .. i1 - 1 (periodic), n x n: the map of a slab,
+// read without the rest of the grid. 3D grid sets only.
+std::vector<float> read_density_slab(const OutputInput& in, int64_t i0, int64_t i1);
+
 // Another field's grid averaged over k^3 blocks: 'divergence' (the velocity divergence) or 'streams' with
 // 'hidden_streams' (for the single-stream regions: a block is single-stream only where all its cells are). Empty
 // grid (n0 = 0) when the output has none.
@@ -64,5 +68,9 @@ VecGrid read_velocity(const OutputInput& in, int k);
 // The single-stream fraction of each k^3 block (k = 1: 1 single-stream, 0 not; io.single_stream_mask: |streams - 1|
 // <= 1e-3 in float32 and bit 1 of hidden_streams clear). Empty grid when the output has no stream count.
 Grid<float> read_single_fraction(const OutputInput& in, int k);
+
+// The stream count itself, averaged over k^3 blocks (a cell's value is its volume-weighted mean count: 1 + 2 f where a
+// share f of the cell is a three-stream fold). Empty grid when the output has none, or is a slice stack.
+Grid<float> read_stream_count(const OutputInput& in, int k);
 
 }  // namespace lamina

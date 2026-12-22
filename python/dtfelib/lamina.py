@@ -32,25 +32,45 @@ def run(cmd: str, *args, say=print) -> str:
 
 
 def read_table(path) -> dict:
-    """A table written by lamina: every dataset by name, every attribute as '@name' (strings as str)."""
+    """A table written by lamina: every dataset by name, every attribute as '@name' (strings as str), a group as a table
+    of its own."""
     import h5py
     import numpy as np
-    out = {}
-    with h5py.File(path, "r") as f:
-        for k in f:
-            v = f[k][()]
-            if isinstance(v, np.ndarray) and v.dtype.kind == "O":
-                v = np.array([x.decode() if isinstance(x, bytes) else x for x in v.tolist()])
-            out[k] = v
-        for k, v in f.attrs.items():
+
+    def text(v):
+        return [x.decode() if isinstance(x, bytes) else x for x in v.tolist()]
+
+    def read(node):
+        out = {}
+        for k, d in node.items():
+            if isinstance(d, h5py.Group):
+                out[k] = read(d)
+                continue
+            v = d[()]
+            out[k] = np.array(text(v)) if isinstance(v, np.ndarray) and v.dtype.kind == "O" else v
+        for k, v in node.attrs.items():
             if isinstance(v, bytes):
                 v = v.decode()
             elif isinstance(v, np.ndarray) and v.dtype.kind == "O":
-                v = [x.decode() if isinstance(x, bytes) else x for x in v.tolist()]
+                v = text(v)
             elif isinstance(v, np.generic):
                 v = v.item()
             out[f"@{k}"] = v
-    return out
+        return out
+
+    with h5py.File(path, "r") as f:
+        return read(f)
+
+
+def grid_root(path) -> Path:
+    """What names one set of grids: a snapshot folder's PS-DTFE set when it has one, else its DTFE set ('<folder>/ps_output'
+    or '<folder>/output'); any other path as it is (a set's own '<folder>/<prefix>')."""
+    p = Path(path).expanduser()
+    if p.is_dir():
+        for r in ("ps_output", "output"):
+            if any((p / f"{r}.{x}").is_file() for x in ("a_den", "den")):
+                return p / r
+    return p
 
 
 def output_args(sim: str, snap, method: str = "auto", prefix: str | None = None, root=None) -> list:
@@ -97,9 +117,9 @@ def redshift_table(sim: str, root=None) -> dict:
 def catalogue_args() -> list:
     """The void catalogue's settings for lamina, as this process has them: the smoothing (config, as --smooth /
     --smooth-mpc / LAMINA_SMOOTH_MPC set it; nothing when it is lamina's own default, 10 cells of a 512^3 grid of the
-    box with its footprint, else --smooth-mpc and --footprint) and the gate (--gate none under LAMINA_VOID_GATE=none)."""
+    box with its footprint, else --smooth-mpc and --footprint) and the gate (LAMINA_VOID_GATE)."""
     from . import config, settings
-    gate = ["--gate", "none"] if settings.void_gate() == "none" else []
+    gate = ["--gate", settings.void_gate()]
     sigma = float(settings.smoothing_length_mpc())
     lam = 10.0 * float(config.BOX_SIZE) / 512.0
     lam_fp = config.footprint_for(round(lam / float(config.CELL_SIZE), 9))

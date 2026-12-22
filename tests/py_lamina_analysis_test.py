@@ -368,8 +368,9 @@ def t_environment_script():
         text = buf.getvalue()
         out = Path(config.figures_path("void_environment")) / "SIM"
         names = sorted(q.name for q in out.iterdir())
-        assert names == ["environment_evolution_velocity.png", "environment_stats_velocity.npz",
-                         "environment_tracking_velocity.png", "environment_z0.50_velocity.png"], (names, text[-600:])
+        import _env_tables as ET
+        want = ET.figure_files("_velocity", redshifts=("0.50",))
+        assert names == sorted(want + ["environment_stats_velocity.npz"]), (sorted(set(names) ^ set(want)), text[-600:])
         with np.load(out / "environment_stats_velocity.npz") as z:
             for key in ("index", "vic", "delta_enclosed", "v_shell_norm", "r_v_mpc", "delta_c", "e"):
                 same(f"npz snap050_{key}", z[f"snap050_{key}"], np.asarray(t[key], dtype=z[f"snap050_{key}"].dtype))

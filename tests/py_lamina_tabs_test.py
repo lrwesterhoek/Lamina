@@ -679,7 +679,7 @@ def t_load_settings(qa, A, tmp):
 def t_menus(qa, A, tmp):
     """The menu bar: File, Edit, View, Run, Queue, Figures, Runs and Help hold the launcher's items, in its order, with
     its shortcuts (the Runs menu adds 'Build Void Catalogue', 'Write Mean-Field Grids' and 'Make Fast-Read Copies', the
-    Explore menu 'Open Output Folder…')."""
+    Explore menu 'Open Output Folder…', the Figures menu the two exports)."""
     from PySide6.QtGui import QKeySequence
     jobs = tab_cases(*tab_root(tmp))[0][1]
     req = tmp / "menus.json"
@@ -704,6 +704,7 @@ def t_menus(qa, A, tmp):
     assert list(got) == list(want), (list(got), list(want))
     got["Runs"] = [it for it in got["Runs"] if it == "-" or it[0] not in ("Build Void Catalogue", "Write Mean-Field Grids",
                                                                           "Make Fast-Read Copies")]
+    got["Figures"] = [it for it in got["Figures"] if it == "-" or it[0] not in ("Export Figure…", "Export All Figures…")]
     got["Explore"] = [it for it in got["Explore"] if it == "-" or it[0] != "Open Output Folder…"]   # (the app's own)
     bad = [(t, got[t], want[t]) for t in got if got[t] != want[t]]
     assert not bad, "menus differ (C++, Python): " + "\n".join(repr(b) for b in bad)
@@ -769,6 +770,58 @@ def t_figures(qa, A, tmp):
     assert not bad, "figure lists differ (C++, Python): " + "\n".join(repr(b)[:800] for b in bad)
 
 
+def t_export(qa, A, tmp):
+    """The Figures tab's export: one figure into a file, some or all of them into a folder, as PNG, PDF or both. A figure
+    saved as a PNG and a PDF is one line and keeps its own files; an image alone becomes a PDF page of its size; the
+    subfolders stay; what is there already is replaced only when asked."""
+    import time
+    figs, to = tmp / "export roots", tmp / "exported"
+    now = time.time()
+    for k, (rel, mt) in enumerate((("run/z0/voids.png", now), ("run/z0/voids.pdf", now), ("run/z1/voids.png", now - 1),
+                                   ("run/z1/voids.pdf", now - 9000), ("run/only.pdf", now - 2), ("run/z0/photo.jpg", now - 3))):
+        p = figs / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(_tiny_png(k + 200) if p.suffix != ".pdf" else b"%PDF own " + rel.encode())
+        os.utime(p, (mt, mt))
+    taken = to / "kept" / "z0" / "voids.png"
+    taken.parent.mkdir(parents=True)
+    taken.write_bytes(b"mine")
+    ask = [{"to": str(to / "one.pdf"), "format": "PDF", "rows": [0], "file": True, "replace": True},
+           {"to": str(to / "image.pdf"), "format": "PDF", "rows": [1], "file": True, "replace": True},
+           {"to": str(to / "png"), "format": "PNG", "all": True},
+           {"to": str(to / "both"), "format": "PNG and PDF", "all": True},
+           {"to": str(to / "two"), "format": "PNG", "rows": [0, 3]},
+           {"to": str(to / "kept"), "format": "PNG", "all": True}]
+    jobs = tab_cases(*tab_root(tmp))[0][1]
+    req = tmp / "export.json"
+    req.write_text(json.dumps({"jobs": jobs, "tabs": [], "figures": {"since": now - 60, "roots": [str(figs)], "filter": "export roots",
+                                                                 "export": ask}}))
+    pr = subprocess.run([str(APP), "--dump-tabs", str(req)], capture_output=True, text=True, timeout=300,
+                        env={**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen"})
+    assert pr.returncode == 0, pr.stderr[-500:]
+    got = json.loads(pr.stdout)["figures"]
+    real = os.path.realpath(figs / "run")               # (the app lists real paths; macOS's temporary folder is a link)
+    rows = [os.path.relpath(p, real) for _, p in got["items"]]
+    assert rows == ["z0/voids.png", "z1/voids.png", "only.pdf", "z0/photo.jpg"], rows
+    said = [s for _, s in got["export"]]
+    assert [b for b, _ in got["export"]] == ["Export…", "Export…", "Export…", "Export…", "Export 2…", "Export…"], got["export"]
+    own = (figs / "run/z0/voids.pdf").read_bytes()
+    assert (to / "one.pdf").read_bytes() == own and "Exported 1 file to " in said[0], said[0]
+    page = (to / "image.pdf").read_bytes()              # (the old PDF beside z1's image is another figure's)
+    assert page.startswith(b"%PDF-") and b"/Image" in page and "holds the image" in said[1], said[1]
+
+    def tree(d):
+        return sorted(str(p.relative_to(to / d)) for p in (to / d).rglob("*") if p.is_file())
+    assert tree("png") == ["only.pdf", "z0/photo.png", "z0/voids.png", "z1/voids.png"], tree("png")
+    assert (to / "png/z0/voids.png").read_bytes() == (figs / "run/z0/voids.png").read_bytes()
+    assert "Only there as a PDF" in said[2], said[2]
+    assert tree("both") == ["only.pdf", "z0/photo.pdf", "z0/photo.png", "z0/voids.pdf", "z0/voids.png", "z1/voids.pdf",
+                            "z1/voids.png"], tree("both")
+    assert (to / "both/z0/voids.pdf").read_bytes() == own and "Exported 7 files" in said[3], said[3]
+    assert tree("two") == ["photo.png", "voids.png"], tree("two")
+    assert taken.read_bytes() == b"mine" and "Left alone, already there: 1 file." in said[5], said[5]
+
+
 def app_part():
     if not APP.is_file():
         raise Skip("./lamina-app is not built (make lamina-app)")
@@ -795,6 +848,8 @@ def app_part():
           required=True)
     check("the Figures tab after a run: what it wrote under the figures roots, a filter, all figures, nothing new "
           "(== the launcher's FigureBrowser)", lambda: t_figures(qa, A, tmp), required=True)
+    check("the Figures tab's export: one figure, several, all; PNG, PDF, both; a folder that holds some already",
+          lambda: t_export(qa, A, tmp), required=True)
     check("the menu bar: File, Edit, View, Run, Explore, Queue, Figures, Runs, Help items, order and shortcuts (== the launcher's)",
           lambda: t_menus(qa, A, tmp), required=True)
 

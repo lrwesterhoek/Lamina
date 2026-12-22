@@ -10,8 +10,6 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.ticker import FormatStrFormatter
 
 from dtfelib import config
 from dtfelib import lamina, names, settings
@@ -24,14 +22,14 @@ SIZE_FUNCTION_RV = "delta08"     # the R_v definition of the size function (name
                                  # theory's radius is where the enclosed contrast reaches DELTA_V_NONLINEAR = -0.8
 RAW_RV = "delta08raw"            # the enclosed -0.8 radius on the RAW density about the same centres (dtfelib.raw_radius):
 SIZE_RV_CHOICES = ("crossing", "delta08", "ridge", RAW_RV)
-# Why the size function is NOT a test of Vdn with either -0.8 radius, said on the figure under the definition drawn
+# Why the size function is NOT a test of Vdn with either -0.8 radius, said in the log for the definition drawn
 # (TNG100-3-Dark z = 0, 0.5, 1, 2 and TNG300-3-Dark z = 0, 1, catalogues at 10 / 5 / 3 cells):
 SIZE_FUNCTION_CAVEAT = {
     "delta08": "not a test of Vdn: the smoothed-field -0.8 radius is a smoothing length (median 0.7-1.1 sigma at "
                "10, 5, 3, 2 cells)",
     RAW_RV: "not a test of Vdn: the sample's median radius follows the smoothing that found the centres "
-            "(TNG100 z = 0: 4.4, 2.4, 1.5 Mpc at 10, 5, 3 cells) and the ellipsoid gate removes the large voids; "
-            "ungated, measured/Vdn at 8 Mpc (z = 0) is 0.8-0.9 at 10, 5 and 3 cells",
+            "(TNG100 z = 0, ellipsoid gate: 4.4, 2.4, 1.5 Mpc at 10, 5, 3 cells); that gate also removes the large "
+            "voids: without it measured/Vdn at 8 Mpc (z = 0) is 0.8-0.9 at 10, 5 and 3 cells",
 }
 SIZE_FUNCTION_MODEL = "vdn"      # theory.void_size_function's model ('vdn' or 'svdw')
 RATIO_HALF_WIDTH = 0.25
@@ -103,19 +101,19 @@ def size_function_figure(stats, panel, ztab, box, args, methods, path) -> dict:
     if args.size_rv not in defs:                   # said, not silent, until the catalogues carry it
         print(f"  size function: R_v definition {args.size_rv!r} is not in these catalogues: using "
               f"{'/'.join(defs) or 'crossing'} (rebuild the void catalogues so they carry every R_v definition)")
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4.6))
-    colors = plt.cm.viridis(np.linspace(0.1, 0.9, max(len(panel), 1)))
+    figs = {k: style.line_figure() for k in ("cumulative", "differential", "against_theory")}
+    cum, diff, against = (ax for _, ax in figs.values())
     out = {"size_function_rv": "/".join(defs) or args.size_rv, "size_function_model": SIZE_FUNCTION_MODEL,
            "size_function_edges_mpc": edges, "size_function_radii_mpc": radii, "size_function_theory_r_mpc": fine}
-    for c_, s in zip(colors, panel):
+    for c_, s in zip(style.shades(len(panel)), panel):
         st, t, z = stats[s], tabs[s], float(ztab.get(s, np.nan))
         rv = st["_r_v_sf"]
         n_cum, err, cnt = t["sf_n_cum"], t["sf_n_cum_err"], t["sf_count_cum"]
         dn, derr, dcnt = t["sf_dn_dlnr"], t["sf_dn_dlnr_err"], t["sf_count_bin"]
-        lab = f"z={z:.2f} (n={rv.size})"
+        lab = style.at_redshift(z)
         ok, okd = cnt > 0, dcnt > 0
-        axes[0].errorbar(radii[ok], n_cum[ok], yerr=err[ok], fmt="o", ms=3, color=c_, capsize=2, label=lab)
-        axes[1].errorbar(mid[okd], dn[okd], yerr=derr[okd], fmt="o", ms=3, color=c_, capsize=2, label=lab)
+        style.line(cum, radii[ok], n_cum[ok], err=err[ok], ls="", ms=3.5, color=c_, label=lab)
+        style.line(diff, mid[okd], dn[okd], err=derr[okd], ls="", ms=3.5, color=c_, label=lab)
         med = float(t["@sf_median_rv_mpc"])
         ratio, rerr, rn = float(t["@sf_ratio_at_median"]), float(t["@sf_ratio_at_median_err"]), int(t["@sf_ratio_count"])
         out[f"size_function_{s}_frac_defined"] = float(st.get("frac_sf_defined", np.nan))
@@ -129,15 +127,11 @@ def size_function_figure(stats, panel, ztab, box, args, methods, path) -> dict:
         out[f"size_function_{s}_theory_dn_dlnr"] = th
         # at high z the model's voids are exp-rare (sigma << |delta_v|: no region has shell-crossed), so its curve
         # falls through any axis: drawn only where it is within the axes' 1e-12 Mpc^-3 floor
-        axes[0].plot(radii, np.where(th_cum > 1e-12, th_cum, np.nan), color=c_, lw=1.2)
-        axes[1].plot(t["sf_theory_r_mpc"], np.where(th > 1e-12, th, np.nan), color=c_, lw=1.2)
+        cum.plot(radii, np.where(th_cum > 1e-12, th_cum, np.nan), color=c_, lw=1.4)
+        diff.plot(t["sf_theory_r_mpc"], np.where(th > 1e-12, th, np.nan), color=c_, lw=1.4)
         rr, re_ = t["sf_ratio_bin"], t["sf_ratio_bin_err"]
         okr = okd & np.isfinite(rr) & (rr > RATIO_SHOWN[0]) & (rr < RATIO_SHOWN[1])
-        if okr.any():
-            axes[2].errorbar(mid[okr], rr[okr], yerr=re_[okr], fmt="o-", ms=3, lw=1.0, color=c_, capsize=2,
-                             label=f"z={z:.2f}: {ratio:.3g} +- {rerr:.2g} at median {med:.3g} Mpc")
-        else:
-            axes[2].plot([], [], "o", color=c_, label=f"z={z:.2f}: {ratio:.3g} (off the axis)")
+        style.line(against, mid[okr], rr[okr], err=re_[okr], ms=3.5, color=c_, label=lab)
         if st["rv_sf_definition"] == RAW_RV:
             out[f"size_function_{s}_n_never_below"] = int(st.get("n_sf_never_below", 0))
             out[f"size_function_{s}_n_capped"] = int(st.get("n_sf_capped", 0))
@@ -146,48 +140,34 @@ def size_function_figure(stats, panel, ztab, box, args, methods, path) -> dict:
               f"sigma {sig:.3g} Mpc); measured/{SIZE_FUNCTION_MODEL} there {ratio:.3g} +- {rerr:.2g} ({rn} voids "
               f"within exp(+-{RATIO_HALF_WIDTH}))")
     cut = min((stats[s]["max_axis_mpc"] for s in panel), default=np.inf)
-    for ax in axes:
+    model = SIZE_FUNCTION_MODEL.upper().replace("VDN", "Vdn").replace("SVDW", "SvdW")
+    for ax, ylabel in ((cum, "voids larger than $R_v$ [Mpc⁻³]"), (diff, "$dn/d\\ln R_v$ [Mpc⁻³]"), (against, f"measured / {model} model")):
         ax.set_xscale("log")
-        ax.set_xlabel(r"$R_v$ [Mpc]")
-        ax.grid(alpha=0.3, which="both")
-        if np.isfinite(cut):
-            ax.axvline(cut, color="0.4", lw=0.8, ls=":")
-    axes[0].set_yscale("log"); axes[1].set_yscale("log"); axes[2].set_yscale("log")
-    axes[2].set_ylim(*RATIO_SHOWN)
-    for ax in axes[:2]:
-        lo, hi = ax.get_ylim()
-        ax.set_ylim(max(lo, 1e-12), max(hi, 1e-11))
-    axes[0].set_ylabel(r"$n(>R_v)$ [Mpc$^{-3}$]")
-    axes[1].set_ylabel(r"$dn/d\ln R_v$ [Mpc$^{-3}$]")
-    axes[2].set_ylabel("measured / theory")
-    axes[2].axhline(1.0, color="gray", lw=0.7, ls=":")
-    axes[0].legend(fontsize=7, title="points: measured, lines: Vdn" if SIZE_FUNCTION_MODEL == "vdn" else
-                   "points: measured, lines: SvdW", title_fontsize=7)
-    axes[2].legend(fontsize=7)
-    # where the sample is cut, said on the figure: the ellipsoid gate's max semi-axis (dotted) bounds R_eff ~ 1.75 R_v,
-    # and the resolved voids without an R_v (the larger, deeper ones) are missing from the large-R end
-    no_rv = sum(stats[s]["n_no_rv"] for s in panel)
-    sig_cells = stats[panel[0]]["sigma_cells"] if panel else config.SMOOTHING_SIGMA_CELLS
-    axes[1].text(0.02, 0.03, f"catalogue smoothed at sigma = {sig_cells:g} cells = {sig:.3g} Mpc\n"
-                 f"dotted: max semi-axis cut {cut:.3g} Mpc; {no_rv} resolved voids without R_v not counted"
-                 + (f"\nR_v: {out['size_function_rv']} ({args.size_rv} not in the catalogue)"
-                    if args.size_rv not in defs else f"\nR_v: {out['size_function_rv']}")
-                 + ("\nraw density, step "
-                    f"{names.RAW_STEP_CELLS:g} cells, reach {names.RAW_REACH_FRAC:g} L; defined for "
-                    + ", ".join(f"{stats[s].get('frac_sf_defined', np.nan):.0%}" for s in panel)
-                    + "\nof the distinct voids" if RAW_RV in defs else ""),
-                 transform=axes[1].transAxes, fontsize=7, color="0.3")
-    # why the comparison is not a test, under the panels: inside an axis the long lines squeeze the
-    # layout
-    caveat = "\n".join(SIZE_FUNCTION_CAVEAT[d] for d in defs if d in SIZE_FUNCTION_CAVEAT)
-    if caveat:
-        fig.text(0.5, 0.01, caveat, ha="center", va="bottom", fontsize=8, color="0.25", wrap=True)
-    style.set_suptitle(fig, f"{args.sim}: void size function ({'/'.join(methods)}, distinct well-resolved voids) "
-                            f"against {SIZE_FUNCTION_MODEL.upper()} (delta_v = {names.DELTA_V_LINEAR}, "
-                            f"delta_c = {names.DELTA_C})")
-    fig.tight_layout(rect=(0, 0.07 if caveat else 0, 1, 1))
-    style.save_figure(fig, path)
-    plt.close(fig)
+        ax.set_yscale("log")
+        ax.set(xlabel="void radius $R_v$ [Mpc]", ylabel=ylabel)
+        if np.isfinite(cut):                       # the ellipsoid gate's max semi-axis bounds R_eff ~ 1.75 R_v
+            style.level(ax, x=cut, label="largest axis the catalogue allows")
+        if ax is against:
+            ax.set_ylim(*RATIO_SHOWN)
+            style.level(ax, 1)
+        else:
+            lo, hi = ax.get_ylim()
+            ax.set_ylim(max(lo, 1e-12), max(hi, 1e-11))
+            style.dashed(ax, f"{model} model", "-")
+        if ax.get_legend_handles_labels()[0]:      # the ratio panel names nothing when the catalogue has no largest axis
+            ax.legend()
+    # where the sample is cut and why the comparison is not a test: said in the log
+    print(f"  size function: catalogue smoothed at {sig:.3g} Mpc; {sum(stats[s]['n_no_rv'] for s in panel)} resolved voids "
+          "without R_v (the larger, deeper ones) are not counted")
+    if RAW_RV in defs:
+        print(f"  R_v from the raw density, step {names.RAW_STEP_CELLS:g} cells, reach {names.RAW_REACH_FRAC:g} L; defined for "
+              + ", ".join(f"{stats[s].get('frac_sf_defined', np.nan):.0%}" for s in panel) + " of the distinct voids")
+    for d in defs:
+        if d in SIZE_FUNCTION_CAVEAT:
+            print(f"  {SIZE_FUNCTION_CAVEAT[d]}")
+    for name, (fig, ax) in figs.items():
+        style.title(ax, "sizes of the voids", args.sim, "/".join(methods).upper().replace("PS", "PS-DTFE"))
+        style.save_figure(fig, style.part(path, name))
     return out
 
 
@@ -275,7 +255,7 @@ def size_function_stats(args, snaps, work) -> dict:
 # ---------------------------------------------------------------- the size function at fixed R (--size-fixed-r)
 
 def fixed_r_samples(args, snaps, smooths, work, recentre=None, distinct=None) -> tuple:
-    """'lamina population --fixed-r' of each snapshot at each smoothing (ungated). Returns (entries, box per snapshot,
+    """'lamina population --fixed-r' of each snapshot at each smoothing. Returns (entries, box per snapshot,
     (method, prefix) per snapshot); each entry {'kind', 'value', 'sigma_mpc', 'label', 'tables': {snap: path},
     'catalogues': {snap: path}, 'rc': {snap: offsets and radii}, 'n_dup': {snap: int}}."""
     recentre = FIXED_R_RECENTRE if recentre is None else bool(recentre)
@@ -384,28 +364,24 @@ def fixed_r_verdict(st) -> str:
 
 
 def fixed_r_figure(fstats, snaps, sim, methods, path, model=SIZE_FUNCTION_MODEL, recentre=False) -> dict:
-    """The verdict per z under the panels. Returns the arrays for the npz."""
+    """Three figures per redshift, '<path>_z<z>_<name>.png' (none where the smoothings share no complete range); the verdicts
+    go to the log. Returns the arrays for the npz."""
     rows = [s for s in snaps if s in fstats]
-    fig, axes = plt.subplots(max(len(rows), 1), 3, figsize=(15, 3.6 * max(len(rows), 1) + 1.0), squeeze=False)
     nsm = max([len(fstats[s]["per"]) for s in rows] + [1])
-    colors = plt.cm.plasma(np.linspace(0.1, 0.8, nsm))
+    radius = "radius R at density contrast −0.8" + (", re-centred" if recentre else "") + " [Mpc]"
     out = {"fixed_r_model": model, "fixed_r_snaps": np.array(rows, dtype=np.int64),
            "fixed_r_min_sigma": FIXED_R_MIN_SIGMA, "fixed_r_min_count": FIXED_R_MIN_COUNT,
            "fixed_r_nsub": FIXED_R_NSUB, "fixed_r_nboot": FIXED_R_NBOOT}
     verdicts = []
-    for row, s in zip(axes, rows):
+    for s in rows:
         st = fstats[s]
         verdicts.append(fixed_r_verdict(st))
         print("  size function at fixed R: " + verdicts[-1])
         out.update({f"fixed_r_{s}_n_above_lo": st["n_above_lo"], f"fixed_r_{s}_z": st["z"],
                     f"fixed_r_{s}_r_lo": st["r_lo"], f"fixed_r_{s}_r_hi": st["r_hi"],
                     f"fixed_r_{s}_labels": np.array(st["labels"]), f"fixed_r_{s}_sigma_mpc": st["sigma_mpc"]})
-        zl = f"z={st['z']:.2f}"
         if st["empty"]:
-            for ax in row:
-                ax.text(0.5, 0.5, f"{zl}: no common complete range", ha="center", va="center", transform=ax.transAxes,
-                        fontsize=9, color="0.3")
-                ax.set_xticks([]); ax.set_yticks([])
+            print(f"  size function at fixed R: z={st['z']:.2f}: no common complete range, no figure")
             continue
         out.update({f"fixed_r_{s}_edges_mpc": st["edges"], f"fixed_r_{s}_radii_mpc": st["radii"],
                     f"fixed_r_{s}_theory_dn_dlnr": st["theory_dn_dlnr"], f"fixed_r_{s}_theory_n_cum": st["theory_n_cum"],
@@ -414,73 +390,49 @@ def fixed_r_figure(fstats, snaps, sim, methods, path, model=SIZE_FUNCTION_MODEL,
                     f"fixed_r_{s}_chi2": st["chi2"], f"fixed_r_{s}_too_few": st["too_few"],
                     f"fixed_r_{s}_paired_chi2": st["paired_chi2"],
                     f"fixed_r_{s}_paired_max_sigma": st["paired_max_sigma"]})
-        for k, (p, c_) in enumerate(zip(st["per"], colors)):
+        figs = {k: style.line_figure() for k in ("cumulative", "differential", "against_theory")}
+        cum, diff, against = (ax for _, ax in figs.values())
+        for k, (p, c_) in enumerate(zip(st["per"], style.shades(nsm))):
             for key in ("n_cum", "n_cum_err", "n_cum_boot", "dn_dlnr", "dn_dlnr_err", "dn_dlnr_boot", "ratio_bin",
                         "ratio_bin_err", "ratio_bin_boot", "ratio", "ratio_err", "ratio_boot", "n_total", "n_expected",
                         "n_distinct", "n_resolved", "n_never_below", "n_capped"):
                 out[f"fixed_r_{s}_{k}_{key}"] = p[key]
             ok, okd = p["count_cum"] > 0, p["count_bin"] > 0
             f = 1.0 + 0.012 * (k - (nsm - 1) / 2.0)                 # a small x offset per smoothing: bars apart
-            row[0].errorbar(st["radii"][ok] * f, p["n_cum"][ok], yerr=p["n_cum_err"][ok], fmt="o", ms=3, color=c_,
-                            capsize=2, label=f"{p['label']} (n={p['n_total']})")
-            row[0].fill_between(st["radii"], np.clip(p["n_cum"] - p["n_cum_boot"], 1e-30, None),
-                                p["n_cum"] + p["n_cum_boot"], color=c_, alpha=0.15, lw=0)
-            row[1].errorbar(st["mid"][okd] * f, p["dn_dlnr"][okd], yerr=p["dn_dlnr_err"][okd], fmt="o", ms=3,
-                            color=c_, capsize=2)
-            row[1].fill_between(st["mid"], np.clip(p["dn_dlnr"] - p["dn_dlnr_boot"], 1e-30, None),
-                                p["dn_dlnr"] + p["dn_dlnr_boot"], color=c_, alpha=0.15, lw=0)
-            err = np.maximum(p["ratio_bin_err"], p["ratio_bin_boot"])
-            row[2].errorbar(st["mid"][okd] * f, p["ratio_bin"][okd], yerr=err[okd], fmt="o-", ms=3, lw=1.0, color=c_,
-                            capsize=2, label=f"{p['ratio']:.2f} +- {max(p['ratio_err'], p['ratio_boot']):.2f}")
-        row[0].plot(st["radii"], st["theory_n_cum"], color="k", lw=1.2, label=model.upper())
-        row[1].stairs(st["theory_dn_dlnr"], st["edges"], color="k", lw=1.2)
-        row[2].axhline(1.0, color="k", lw=0.8)
-        row[2].axhspan(st["ratio_mean"] - st["ratio_scatter"], st["ratio_mean"] + st["ratio_scatter"], color="0.5",
-                       alpha=0.15, lw=0)
-        for ax in row:
-            ax.set_xscale("log")
-            ax.set_xlim(st["r_lo"] * 0.95, st["r_hi"] * 1.05)
-            # the range is often under a decade: plain numbers on the minor ticks, else one '10^1' is all the axis says
-            ax.xaxis.set_major_formatter(FormatStrFormatter("%g"))
-            ax.xaxis.set_minor_formatter(FormatStrFormatter("%g"))
-            ax.tick_params(axis="x", which="minor", labelsize=7)
-            ax.grid(alpha=0.3, which="both")
-            ax.set_xlabel(r"raw $-0.8$ radius $R$ [Mpc]" + (" (re-centred)" if recentre else ""))
-        row[0].set_yscale("log"); row[1].set_yscale("log")
-        # the y range from the points and the model only: a zero bin's band or error bar reaches 0 and a log axis
-        # would follow it down to 1e-30
-        for ax, keys, th in ((row[0], "n_cum", st["theory_n_cum"]), (row[1], "dn_dlnr", st["theory_dn_dlnr"])):
+            style.line(cum, st["radii"][ok] * f, p["n_cum"][ok], err=np.maximum(p["n_cum_err"], p["n_cum_boot"])[ok], ls="", ms=3.5,
+                       color=c_, label=p["label"])
+            style.line(diff, st["mid"][okd] * f, p["dn_dlnr"][okd], err=np.maximum(p["dn_dlnr_err"], p["dn_dlnr_boot"])[okd],
+                       ls="", ms=3.5, color=c_, label=p["label"])
+            style.line(against, st["mid"][okd] * f, p["ratio_bin"][okd], err=np.maximum(p["ratio_bin_err"], p["ratio_bin_boot"])[okd],
+                       ms=3.5, color=c_, label=p["label"])
+        cum.plot(st["radii"], st["theory_n_cum"], color=style.MUTED, lw=1.4, label=f"{model} model")
+        diff.stairs(st["theory_dn_dlnr"], st["edges"], color=style.MUTED, lw=1.4, label=f"{model} model")
+        style.level(against, 1)
+        # the y range from the points and the model only: a zero bin's error bar reaches 0 and a log axis would follow it down
+        for ax, keys, th in ((cum, "n_cum", st["theory_n_cum"]), (diff, "dn_dlnr", st["theory_dn_dlnr"])):
             v = np.concatenate([np.asarray(th, dtype=float)] + [np.asarray(p[keys], dtype=float) for p in st["per"]])
             v = v[np.isfinite(v) & (v > 0)]
+            ax.set_yscale("log")
             if v.size:
                 ax.set_ylim(v.min() / 3.0, v.max() * 3.0)
-        row[0].set_ylabel(r"$n(>R)$ [Mpc$^{-3}$]")
-        row[1].set_ylabel(r"$dn/d\ln R$ [Mpc$^{-3}$]")
-        row[2].set_ylabel(f"measured / {model.upper()}")
-        row[0].legend(fontsize=7, title=zl, title_fontsize=8)
-        row[2].legend(fontsize=7, title="whole range (band: scatter)", title_fontsize=7)
-    fig.text(0.5, 0.005, "\n".join(verdicts) + f"\nungated distinct voids; points: Poisson, bands: {FIXED_R_NSUB}^3 "
-             f"sub-cube bootstrap; range from {FIXED_R_MIN_SIGMA:g} x the largest sigma to >= {FIXED_R_MIN_COUNT} "
-             "voids above R in every smoothing; the smoothings share one density field, so they are compared on the "
-             "paired bootstrap (the same sub-cube draws for each)",
-             ha="center", va="bottom", fontsize=7, color="0.25")
-    style.set_suptitle(fig, f"{sim}: void size function at fixed R, raw -0.8 radius"
-                            f"{' about re-centred centres' if recentre else ''}, ungated ({'/'.join(methods)}) "
-                            f"against {model.upper()}")
-    fig.tight_layout(rect=(0, 0.035 * (len(verdicts) + 2) / max(len(rows), 1), 1, 1))
-    style.save_figure(fig, path)
-    plt.close(fig)
+        for (name, (fig, ax)), ylabel in zip(figs.items(), ("voids larger than R [Mpc⁻³]", "$dn/d\\ln R$ [Mpc⁻³]", f"measured / {model} model")):
+            ax.set_xscale("log")
+            ax.set(xlabel=radius, ylabel=ylabel, xlim=(st["r_lo"] * 0.95, st["r_hi"] * 1.05))
+            style.log_ticks(ax.xaxis)
+            ax.legend(title="smoothing", title_fontsize=9)
+            style.title(ax, "sizes of the voids", sim, style.at_redshift(st["z"]))
+            style.save_figure(fig, style.part(path, f"z{st['z']:.2f}_{name}"))
     out["fixed_r_verdicts"] = np.array(verdicts)
     return out
 
 
 def fixed_r_main(args, ztab) -> Path:
-    """--size-fixed-r: only the fixed-R size function figure and its npz. Refuses unless
-    LAMINA_VOID_GATE=none: gated, the ellipsoid gate truncates the large voids differently at each smoothing (TNG100
-    z = 0, R = 3 Mpc: 0.015 / 0.108 / 0 of Vdn at 10 / 5 / 3 cells), so there is nothing to converge."""
+    """--size-fixed-r: only the fixed-R size function figure and its npz. Refused under
+    LAMINA_VOID_GATE=ellipsoid, which truncates the large voids differently at each smoothing (TNG100 z = 0, R = 3 Mpc:
+    0.015 / 0.108 / 0 of Vdn at 10 / 5 / 3 cells), so there is nothing to converge."""
     if settings.void_gate() != "none":
-        raise SystemExit("the size function at fixed R is defined on the UNGATED voids: run it as "
-                         f"LAMINA_VOID_GATE=none LAMINA_SIM={args.sim} python3 plot/plot_void_population.py --size-fixed-r")
+        raise SystemExit("the size function at fixed R needs voids of every size: run it without LAMINA_VOID_GATE (or as "
+                         f"LAMINA_VOID_GATE=none LAMINA_SIM={args.sim} python3 plot/plot_void_population.py --size-fixed-r)")
     smooths = fixed_r_smoothings(args.fixed_r_smooth, args.fixed_r_smooth_mpc)
     snaps = [int(s) for s in (args.panel_snaps or FIXED_R_SNAPS)]
     recentre = FIXED_R_RECENTRE if getattr(args, "fixed_r_recentre", None) is None else bool(args.fixed_r_recentre)
@@ -493,7 +445,7 @@ def fixed_r_main(args, ztab) -> Path:
     methods = sorted({m for m, _p in used.values()})
     name_tag = names.output_tag(used.values())
     with smoothing_cells(cells=config.PRODUCTION_SMOOTHING[0]):
-        outdir = FIGURE_ROOT / args.sim / settings.smoothing_tag()        # 'gatenone': the ungated products' folder
+        outdir = FIGURE_ROOT / args.sim / settings.smoothing_tag()
     outdir.mkdir(parents=True, exist_ok=True)
     tag = name_tag + fixed_r_tag(smooths, args.fixed_r_range)
     if recentre != FIXED_R_RECENTRE:
@@ -548,10 +500,10 @@ def build_parser():
                              "the catalogue of the other figures")
     parser.add_argument("--size-fixed-r", action="store_true",
                         help="make ONLY the size function at fixed radius (population_size_function_fixedR.png + npz): "
-                             "the raw -0.8 radius of the ungated distinct voids from catalogues at several smoothings, "
+                             "the raw -0.8 radius of the distinct voids from catalogues at several smoothings, "
                              f"over the radii where every one is complete ({FIXED_R_MIN_SIGMA:g} x the largest sigma up "
                              f"to {FIXED_R_MIN_COUNT} voids), against Vdn with Poisson and bootstrap errors, at z = 0, "
-                             "0.5, 1, 2 (panel-snaps overrides); needs LAMINA_VOID_GATE=none")
+                             "0.5, 1, 2 (panel-snaps overrides); not under LAMINA_VOID_GATE=ellipsoid")
     parser.add_argument("--fixed-r-smooth", type=float, nargs="*", default=None, metavar="CELLS",
                         help="fixed R: the catalogues' smoothings in cells (default "
                              f"{' '.join(f'{c:g}' for c in FIXED_R_SMOOTH_CELLS)}; with fixed-r-smooth-mpc only "
@@ -607,125 +559,111 @@ def population_statistics(args, ladder, work):
 
 
 def evolution_figure(args, stats, snaps, z, methods, outdir, name_tag):
-    """population_evolution<tag>.png: the void counts, the radii, the shapes and the central delta against z."""
-    # ---- evolution figure ---------------------------------------------------------------
-    fig, axes = plt.subplots(4, 1, figsize=(8, 15), sharex=True)
-    ax = axes[0]
-    for key, lab, c_, ls in (("n_total", "all catalog minima", "0.6", "o-"),
-                             ("n_rv_all", r"minima with an $R_v$ (no ellipsoid gate)", "0.35", "s:"),
-                             ("n_bbks", "BBKS-valid (correlation sample)", "tab:blue", "o-"),
-                             ("n_resolved", "well-resolved", "tab:orange", "o-"),
-                             ("n_deep", "deep + resolved (tracking sample)", "tab:red", "o-")):
-        ax.plot(z, [stats[s][key] for s in snaps], ls, ms=4, color=c_, label=lab)
-    ax.set_yscale("log"); ax.set_ylabel("void count")
-    lo_, hi_ = ax.get_ylim()
-    ax.set_ylim(lo_, hi_ * 4.0)                    # room above the curves for the caveat
-    ax.legend(fontsize=7, loc="lower center", ncol=2)
-    # the caveat: the well-resolved count rises and falls with the max-axis cut (10 sigma)
-    # turning on as voids grow, while the minima stay nearly flat -- not voids forming at z > 5 and dying since
-    ax.text(0.02, 0.97, "well-resolved counts follow the ellipsoid gate (max semi-axis "
-            f"{stats[snaps[-1]]['max_axis_mpc']:.3g} Mpc), not void formation",
-            transform=ax.transAxes, fontsize=7, color="0.3", va="top")
-    style.set_title(ax, f"{args.sim}: void population evolution ({'/'.join(methods)}, "
-                        f"$\\sigma$={config.SMOOTHING_SIGMA_CELLS:g} cells)")
+    """population_evolution<tag>_<counts|radius|shape|depth>.png: the void counts, the radii, the shapes and the central
+    density contrast against redshift, medians with the 16-84% range shaded."""
+    base = outdir / f"population_evolution{name_tag}.png"
 
-    for ax, key, lab, c_ in ((axes[1], "r_eff_pct", r"$R_{\rm eff}$ [Mpc] (well-resolved)", "tab:purple"),
-                             (axes[2], "e_pct", "BBKS ellipticity e (BBKS-valid)", "tab:blue"),
-                             (axes[3], "delta_pct", r"central $\delta$ (all minima)", "tab:red")):
+    def drawn(key, color, label, ax, **kw):
         lo, med, hi = (np.array([stats[s][key][i] for s in snaps]) for i in range(3))
-        ax.plot(z, med, "o-", ms=4, color=c_, label=f"median {lab}")
-        ax.fill_between(z, lo, hi, color=c_, alpha=0.2, label="16-84%")
-        ax.set_ylabel(lab); ax.legend(fontsize=8)
-    lo, med, hi = (np.array([stats[s]["r_v_pct"][i] for s in snaps]) for i in range(3))
-    rv_lab = r"$R_v$ [Mpc] (" + ("" if args.keep_overlaps else "distinct ") + "well-resolved)"
-    axes[1].plot(z, med, "s--", ms=4, color="tab:green", label=f"median {rv_lab}")
-    axes[1].fill_between(z, lo, hi, color="tab:green", alpha=0.15)
-    axes[1].set_ylabel("void radius [Mpc]"); axes[1].legend(fontsize=8)
-    # overlay prolateness on the ellipticity panel
-    lo, med, hi = (np.array([stats[s]["p_pct"][i] for s in snaps]) for i in range(3))
-    axes[2].plot(z, med, "s--", ms=4, color="tab:orange", label="median p")
-    axes[2].fill_between(z, lo, hi, color="tab:orange", alpha=0.15)
-    axes[2].axhline(0, color="gray", lw=0.7, ls=":")
+        style.line(ax, 1 + z, med, color=color, label=label, band=(lo, hi), **kw)
+
+    def done(fig, ax, name, ylabel, heading):
+        style.redshift_axis(ax, z)
+        ax.set_ylabel(ylabel)
+        style.legend(ax)
+        style.title(ax, heading, args.sim)
+        style.save_figure(fig, style.part(base, name))
+
+    # under LAMINA_VOID_GATE=ellipsoid the well-resolved count rises and falls with the max-axis cut (10 sigma) turning on
+    # as voids grow, while the minima stay nearly flat: not voids forming at z > 5 and dying since
+    fig, ax = style.line_figure()
+    for key, label, color in (("n_total", "every minimum of the density", style.MUTED), ("n_bbks", "with a valid shape", style.COLORS[2]),
+                              ("n_resolved", "well resolved", style.COLORS[0]), ("n_deep", "well resolved and deep", style.COLORS[1])):
+        style.line(ax, 1 + z, [stats[s][key] for s in snaps], color=color, label=label)
+    ax.set_yscale("log")
+    done(fig, ax, "counts", "number of voids", "voids found")
+
+    fig, ax = style.line_figure()
+    drawn("r_v_pct", style.COLORS[0], "$R_v$, " + ("" if args.keep_overlaps else "distinct ") + "voids", ax)
+    drawn("r_eff_pct", style.COLORS[1], r"$R_\mathrm{eff}$, of the ellipsoid", ax)
+    done(fig, ax, "radius", "median radius [Mpc]", "size of the well-resolved voids")
+
+    fig, ax = style.line_figure()
     grf = stats[snaps[-1]]["grf"]                    # all minima of a Gaussian field: the same for every spectrum
-    axes[2].axhline(grf["e"][1], color="tab:blue", lw=0.9, ls="-.", alpha=0.7, label="Gaussian field, all minima: median e")
-    axes[2].axhline(grf["p"][1], color="tab:orange", lw=0.9, ls="-.", alpha=0.7, label="Gaussian field: median p")
-    axes[2].legend(fontsize=8)
-    axes[3].set_xlabel("redshift z")
-    for ax in axes:
-        ax.grid(alpha=0.3)
-    axes[-1].invert_xaxis()
-    fig.tight_layout()
-    style.save_figure(fig, outdir / f"population_evolution{name_tag}.png")
-    plt.close(fig)
+    for key, color, label in (("e", style.COLORS[0], "ellipticity e"), ("p", style.COLORS[1], "prolateness p")):
+        drawn(f"{key}_pct", color, label, ax)
+        ax.axhline(grf[key][1], color=color, lw=1, ls="--")
+    style.dashed(ax, "minima of a Gaussian field")
+    done(fig, ax, "shape", "median", "shapes of the voids")
+
+    fig, ax = style.line_figure()
+    drawn("delta_pct", style.COLORS[0], None, ax)
+    done(fig, ax, "depth", "median " + style.MAP_LABELS["delta"] + " at the centre", "depth of the voids")
 
 
 def distribution_figure(args, stats, ztab, methods, outdir, name_tag):
-    """population_distributions<tag>.png: the R_eff, e, p and central-delta histograms at the panel snapshots.
-    Returns the panel snapshots (those with statistics)."""
-    # ---- distribution figure ------------------------------------------------------------
+    """population_distributions<tag>_<r_eff|e|p|delta>.png: the histograms at the panel snapshots. Returns the panel
+    snapshots (those with statistics)."""
     panel = args.panel_snaps or [int(s) for s in config.PANEL_SNAPSHOTS]
     panel = [s for s in panel if s in stats]
-    fig, axes = plt.subplots(2, 2, figsize=(11, 9))
-    specs = (("_r_eff", axes[0, 0], r"$R_{\rm eff}$ [Mpc]", {}),
-             ("_e", axes[0, 1], "BBKS ellipticity e", {"range": (0, 0.6)}),
-             ("_p", axes[1, 0], "BBKS prolateness p", {"range": (-0.4, 0.4)}),
-             ("_delta", axes[1, 1], r"central $\delta$", {"range": (-1, 0.2)}))
-    for key, ax, lab, hkw in specs:
-        for s in panel:
-            x = stats[s][key]
+    for key, xlabel, heading, hkw in (("r_eff", r"radius of the ellipsoid $R_\mathrm{eff}$ [Mpc]", "sizes of the voids", {}),
+                                      ("e", "ellipticity e", "ellipticity of the voids", {"range": (0, 0.6)}),
+                                      ("p", "prolateness p", "prolateness of the voids", {"range": (-0.4, 0.4)}),
+                                      ("delta", style.MAP_LABELS["delta"] + " at the centre", "depth of the voids", {"range": (-1, 0.2)})):
+        fig, ax = style.line_figure()
+        for s, color in zip(panel, style.shades(len(panel))):
+            x = stats[s][f"_{key}"]
             if x.size:
-                ax.hist(x, bins=30, density=True, histtype="step", lw=1.6,
-                        label=f"z={ztab.get(s, float('nan')):.2f} (n={x.size})", **hkw)
-        ax.set_xlabel(lab); ax.set_ylabel("pdf"); ax.legend(fontsize=8); ax.grid(alpha=0.3)
-    style.set_suptitle(fig, f"{args.sim}: void population distributions ({'/'.join(methods)})")
-    fig.tight_layout()
-    style.save_figure(fig, outdir / f"population_distributions{name_tag}.png")
-    plt.close(fig)
+                ax.hist(x, bins=30, density=True, histtype="step", lw=1.8, color=color, label=style.at_redshift(ztab.get(s)), **hkw)
+        ax.set(xlabel=xlabel, ylabel="probability density")
+        style.legend(ax)
+        style.title(ax, heading, args.sim)
+        style.save_figure(fig, style.part(outdir / f"population_distributions{name_tag}.png", key))
     return panel
 
 
 def abundance_figure(args, stats, other, box, panel, snaps, ztab, methods, outdir, name_tag):
-    """population_abundance<tag>.png: n(>R_v), dn/dlnR_v (the other estimator's dashed) and R_v against the
-    central delta at the latest panel snapshot. Returns (radii, edges, abund) for the table."""
+    """population_abundance<tag>_<cumulative|differential|size_depth>.png: n(>R_v), dn/dlnR_v (the other estimator's dashed)
+    and R_v against the central density contrast at the latest panel snapshot. Returns (radii, edges, abund) for the table."""
     t0 = stats[snaps[-1]]["table"]
     radii, edges = t0["radii_mpc"], t0["edges_mpc"]          # 0.3 to 30 sigma (sigma = 0 counts as one cell)
-    fig, axes = plt.subplots(1, 3, figsize=(15, 4.6))
-    colors = plt.cm.viridis(np.linspace(0.1, 0.9, max(len(panel), 1)))
-    abund = {}
-    for c_, s in zip(colors, panel):
-        zlab = f"z={ztab.get(s, float('nan')):.2f}"
-        for st_, ls, tag in ((stats[s], "-", ""), (other.get(s), "--", " (other estimator)")):
+    mid = np.sqrt(edges[1:] * edges[:-1])
+    base = outdir / f"population_abundance{name_tag}.png"
+    figs = {k: style.line_figure() for k in ("cumulative", "differential")}
+    abund, two = {}, False
+    for color, s in zip(style.shades(len(panel)), panel):
+        for st_, ls in ((stats[s], "-"), (other.get(s), "--")):
             if st_ is None:
                 continue
+            two = two or ls == "--"
+            label = style.at_redshift(ztab.get(s)) if ls == "-" else None
             t = st_["table"]
             n_cum, err, cnt = t["abundance_n_cum"], t["abundance_n_cum_err"], t["abundance_count_cum"]
             dn, derr, dcnt = t["abundance_dn_dlnr"], t["abundance_dn_dlnr_err"], t["abundance_count_bin"]
-            abund[f"{s}{'_other' if tag else ''}"] = (n_cum, err, dn, derr)
-            ok = cnt > 0
-            axes[0].errorbar(radii[ok], n_cum[ok], yerr=err[ok], color=c_, ls=ls, lw=1.4, capsize=2,
-                             label=f"{zlab}{tag} (n={cnt[0]})")
-            mid = np.sqrt(edges[1:] * edges[:-1])
-            okd = dcnt > 0
-            axes[1].errorbar(mid[okd], dn[okd], yerr=derr[okd], color=c_, ls=ls, lw=1.4, capsize=2, label=f"{zlab}{tag}")
-    for ax, ylab in ((axes[0], r"$n(>R_v)$ [Mpc$^{-3}$]"), (axes[1], r"$dn/d\ln R_v$ [Mpc$^{-3}$]")):
-        ax.set_xscale("log"); ax.set_yscale("log"); ax.set_xlabel(r"$R_v$ [Mpc]"); ax.set_ylabel(ylab)
-        ax.grid(alpha=0.3, which="both"); ax.legend(fontsize=7)
+            abund[f"{s}{'_other' if ls == '--' else ''}"] = (n_cum, err, dn, derr)
+            ok, okd = cnt > 0, dcnt > 0
+            style.line(figs["cumulative"][1], radii[ok], n_cum[ok], err=err[ok], color=color, ls=ls, marker=None, label=label)
+            style.line(figs["differential"][1], mid[okd], dn[okd], err=derr[okd], color=color, ls=ls, marker=None, label=label)
+    for (name, (fig, ax)), ylabel in zip(figs.items(), ("voids larger than $R_v$ [Mpc⁻³]", "$dn/d\\ln R_v$ [Mpc⁻³]")):
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set(xlabel="void radius $R_v$ [Mpc]", ylabel=ylabel)
+        if two:
+            style.dashed(ax, "the other estimator")
+        style.legend(ax)
+        style.title(ax, "sizes of the voids", args.sim)
+        style.save_figure(fig, style.part(base, name))
     last = max(panel, key=lambda s: -ztab.get(s, 0.0)) if panel else None
     if last is not None and stats[last]["_r_v"].size:
-        r_res = stats[last]["_r_v"]
-        d_res = stats[last]["_delta_counted"]
-        hb = axes[2].hexbin(r_res, d_res, gridsize=30, xscale="log", bins="log", cmap="viridis", mincnt=1)
-        fig.colorbar(hb, ax=axes[2], label="voids per cell (log)")
-        axes[2].axhline(config.DEEP_VOID_THRESHOLD, color="tab:red", lw=0.8, ls=":", label="deep-void threshold")
-        axes[2].set_xlabel(r"$R_v$ [Mpc]"); axes[2].set_ylabel(r"central $\delta$ (smoothed)")
-        style.set_title(axes[2], f"z={ztab.get(last, float('nan')):.2f}, {'' if args.keep_overlaps else 'distinct '}"
-                                 "well-resolved voids")
-        axes[2].legend(fontsize=7, loc="lower right")
-    style.set_suptitle(fig, f"{args.sim}: void abundance in R_v ({'/'.join(methods)}, "
-                            f"{'' if args.keep_overlaps else 'distinct '}well-resolved voids, box {box[snaps[-1]]:.0f} Mpc)")
-    fig.tight_layout()
-    style.save_figure(fig, outdir / f"population_abundance{name_tag}.png")
-    plt.close(fig)
+        fig, ax = style.map_figure()
+        counts = ax.hexbin(stats[last]["_r_v"], stats[last]["_delta_counted"], gridsize=30, xscale="log", bins="log", cmap="magma",
+                           mincnt=1, linewidths=0.2)
+        fig.colorbar(counts, ax=ax, label="number of voids")
+        style.level(ax, config.DEEP_VOID_THRESHOLD)
+        ax.set(xlabel="void radius $R_v$ [Mpc]", ylabel=style.MAP_LABELS["delta"] + " at the centre")
+        style.log_ticks(ax.xaxis)
+        style.title(ax, "size and depth of the voids", args.sim, style.at_redshift(ztab.get(last)))
+        style.save_figure(fig, style.part(base, "size_depth"))
     return radii, edges, abund
 
 
@@ -770,8 +708,7 @@ def size_function_and_table(args, stats, panel, ztab, box, snaps, z, methods, me
         **sf,
         **{f"abundance_{key}_{part}": np.asarray(vals[i])
            for key, vals in abund.items() for i, part in enumerate(("n_cum", "n_cum_err", "dn_dlnr", "dn_dlnr_err"))})
-    print(f"-> {outdir}/population_evolution{name_tag}.png, population_distributions{name_tag}.png, "
-          f"population_abundance{name_tag}.png, {sf_path.name}, "
+    print(f"-> {outdir}/population_{{evolution,distributions,abundance}}{name_tag}_*.png, {sf_path.stem}_*.png, "
           f"population_stats{name_tag}{sf_tag}.npz")
 
 

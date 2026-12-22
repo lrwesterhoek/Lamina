@@ -82,3 +82,14 @@ def centres_table(rows, density, cell, n, criterion, factor=classify.ENV_FACTOR,
         for key in ("delta_enclosed", "delta_smoothed_enclosed", "v_shell_kms", "v_shell_norm"):
             t[key] = np.zeros(0)
     return t
+
+
+def figure_files(tag, redshifts=("0.00", "1.00"), tracked=True, without=()):
+    """The files of plot_void_environment's figures of a set, each a PNG and a PDF; 'without': the ones a
+    set has no numbers for."""
+    quantities = ("r_v_mpc", "delta_c", "e", "p", "c_over_a", "delta_enclosed", "delta_smoothed_enclosed", "v_shell_norm")
+    stems = [f"environment_evolution{tag}_{k}" for k in ("fraction", "radius", "depth", "ellipticity", "prolateness", "outflow")]
+    stems += [f"environment_z{z}{tag}_{k}" for z in redshifts for k in quantities + ("profile", "size", "two_criteria")
+              if k not in without]
+    stems += [f"environment_tracking{tag}_{k}" for k in ("radius", "depth", "ellipticity", "prolateness") if tracked]
+    return [f"{s}.{e}" for s in stems for e in ("pdf", "png")]

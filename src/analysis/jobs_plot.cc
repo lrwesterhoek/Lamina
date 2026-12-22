@@ -391,6 +391,51 @@ Step PlotSpec::fixed_r_step(const std::vector<std::string>& base, const Env& env
     return Step{name_of(base[1]) + " size function at fixed R", a, e, "", ""};
 }
 
+std::string PlotSpec::text(const std::string& set_key, const std::string& key) const { return py_strip(str(opt(set_key, key))); }
+
+bool PlotSpec::redraws(const std::string& key) const {
+    return (key == "voidbasins" || key == "antihalos") && !text(key, "table").empty();
+}
+
+std::vector<std::string> PlotSpec::clean_args(const std::string& key, const std::vector<std::string>& snap_words) const {
+    std::vector<std::string> a{"--sim", sim};
+    auto given = [&](const char* k, const char* flag) {
+        if (const std::string v = text(key, k); !v.empty()) a.insert(a.end(), {flag, v});
+    };
+    const std::string folder = key == "voidbasins" ? "void_basins" : key == "voidpairs" ? "void_pairs" : "anti_halos";
+    if (py_path(figures_root_) != figures_root()) a.insert(a.end(), {"--out", join(join(figures_root_, folder), sim)});
+    if (redraws(key)) {
+        given("table", "--table");
+        return a;
+    }
+    if (key == "antihalos") {
+        given("twin", "--twin");
+        given("mirror", "--mirror");
+        given("voids", "--voids");
+        if (as_int(opt(key, "min_particles")) != 100)
+            a.insert(a.end(), {"--min-particles", std::to_string(as_int(opt(key, "min_particles")))});
+        return a;
+    }
+    a.push_back("--snaps");
+    a.insert(a.end(), snap_words.begin(), snap_words.end());
+    if (method != "auto") a.insert(a.end(), {"--estimator", method});
+    if (!prefix.empty()) a.insert(a.end(), {"--prefix", prefix});
+    if (as_float(opt(key, "smooth_mpc")) > 0) a.insert(a.end(), {"--smooth-mpc", g_text(as_float(opt(key, "smooth_mpc")))});
+    if (key == "voidbasins") {
+        if (as_int(opt(key, "ref_snap")) > 0) a.insert(a.end(), {"--ref-snap", std::to_string(as_int(opt(key, "ref_snap")))});
+        given("beside", "--beside");
+        return a;
+    }
+    given("other", "--other");
+    given("other_prefix", "--other-prefix");
+    if (const auto there = words(str(opt(key, "other_snaps"))); !there.empty()) {
+        a.push_back("--other-snaps");
+        a.insert(a.end(), there.begin(), there.end());
+    }
+    if (const std::string u = text(key, "label_a"), v = text(key, "label_b"); !u.empty() && !v.empty()) a.insert(a.end(), {"--labels", u, v});
+    return a;
+}
+
 std::vector<Step> PlotSpec::steps() const {
     const FigureTable& t = figure_table();
     std::vector<Step> out;
@@ -494,6 +539,9 @@ std::vector<Step> PlotSpec::steps() const {
             out.push_back(Step{name, a, env, "", ""});
         } else if (key == "voidevol" || key == "voidenv" || key == "voidfate" || key == "voidconv") {
             out.push_back(Step{name, cat(cat(cat(base, {"--sim", sim}), common_args()), script_args(key)), env, "", ""});
+        } else if (key == "voidbasins" || key == "voidpairs" || key == "antihalos") {
+            const bool alone = key == "antihalos" || redraws(key);
+            out.push_back(Step{name + (alone ? "" : " " + nsn), cat(base, clean_args(key, snap_words)), env, "", ""});
         } else if (key == "voidcat") {
             // lamina voids into lamina's cache (void_cache_dir), as the Runs tab's Build void catalogue (the launcher's
             // void_cache.py built the old Python catalogue, which no figure or Explore reads any more)
@@ -595,7 +643,7 @@ Problems PlotSpec::problems() const {
         const FigureSet* fs = t.find(k);
         const std::string mode = str(opt(k, "mode"));
         if ((fs->per == "snapshot" || fs->per == "series") && !(k == "core" && (mode == "plot" || mode == "check")) &&
-            !(k == "skeleton" && truthy(opt(k, "all_caustic"))))
+            !(k == "skeleton" && truthy(opt(k, "all_caustic"))) && !redraws(k))
             need.push_back(fs->title);
     }
     if (!need.empty() && snaps.empty())
@@ -706,6 +754,21 @@ Problems PlotSpec::problems() const {
         if (!r || r->size() != 2 || !(0 <= (*r)[0] && (*r)[0] < (*r)[1]))
             out.emplace_back("error", "Void convergence: the stack R_v range must be two numbers, low then high");
     }
+    if (has("voidbasins") && !redraws("voidbasins")) {
+        if (snaps.size() == 1) out.emplace_back("error", "What becomes of the voids: select two or more snapshots");
+        const int64_t ref = as_int(opt("voidbasins", "ref_snap"));
+        if (ref > 0 && !snaps.empty() && std::find(snaps.begin(), snaps.end(), ref) == snaps.end())
+            out.emplace_back("error", "What becomes of the voids: snapshot " + snap3(ref) + " is not selected");
+    }
+    if (has("voidpairs")) {
+        if (text("voidpairs", "other").empty() && text("voidpairs", "other_prefix").empty())
+            out.emplace_back("error", "The same voids in two runs: name the second run's simulation or its grid prefix");
+        const auto there = numbers(opt("voidpairs", "other_snaps"), true);
+        if (!there || (!there->empty() && there->size() != snaps.size()))
+            out.emplace_back("error", "The same voids in two runs: the second run needs one snapshot for each selected one");
+    }
+    if (has("antihalos") && !redraws("antihalos") && text("antihalos", "mirror").empty())
+        out.emplace_back("error", "Voids as inverted halos: choose the inverted twin's folder");
     if (has("voidpop") && truthy(opt("voidpop", "size_fixed_r"))) {
         const auto [cells, mpcs] = fixed_r_smoothings();
         bool bad = !cells || !mpcs;

@@ -586,6 +586,11 @@ private:
     std::vector<std::string> halo_args(const std::string& key) const;
     std::vector<std::string> set_args(const std::string& key) const;     // a halo analysis set's own options
     std::vector<std::string> script_args(const std::string& key) const;
+    // the clean void figures (voidbasins, voidpairs, antihalos): their arguments, an option's text without the spaces
+    // around it, and whether the set only draws a table again
+    std::vector<std::string> clean_args(const std::string& key, const std::vector<std::string>& snap_words) const;
+    std::string text(const std::string& set_key, const std::string& key) const;
+    bool redraws(const std::string& key) const;
     std::pair<std::optional<std::vector<double>>, std::optional<std::vector<double>>> fixed_r_smoothings() const;
     Step fixed_r_step(const std::vector<std::string>& base, const Env& env) const;
 };

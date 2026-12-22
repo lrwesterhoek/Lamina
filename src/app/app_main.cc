@@ -629,6 +629,14 @@ private:
         QObject::connect(fig_show, &QAction::triggered, this, [this] {
             if (figures_->reveal_button()->isEnabled()) figures_->reveal_button()->click();
         });
+        QAction* fig_export = figs->addAction("Export Figure…");
+        QObject::connect(fig_export, &QAction::triggered, this, [this] {
+            if (figures_->export_button()->isEnabled()) figures_->export_button()->click();
+        });
+        QAction* fig_export_all = figs->addAction("Export All Figures…");
+        QObject::connect(fig_export_all, &QAction::triggered, this, [this] {
+            if (figures_->export_all_button()->isEnabled()) figures_->export_all_button()->click();
+        });
         figs->addSeparator();
         auto* fig_modes = new QActionGroup(this);
         std::vector<QAction*> mode_actions;
@@ -643,10 +651,12 @@ private:
             });
             mode_actions.push_back(a);
         }
-        QObject::connect(figs, &QMenu::aboutToShow, this, [this, fig_open, fig_show, mode_actions] {
+        QObject::connect(figs, &QMenu::aboutToShow, this, [this, fig_open, fig_show, fig_export, fig_export_all, mode_actions] {
             const bool shown = panel_->results()->currentWidget() == figures_;
             fig_open->setEnabled(shown && figures_->open_button()->isEnabled());
             fig_show->setEnabled(shown && figures_->reveal_button()->isEnabled());
+            fig_export->setEnabled(shown && figures_->export_button()->isEnabled());
+            fig_export_all->setEnabled(shown && figures_->export_all_button()->isEnabled());
             mode_actions[size_t(std::clamp(figures_->mode()->currentIndex(), 0, 1))]->setChecked(true);
         });
 
@@ -1585,6 +1595,21 @@ int dump_tabs(MainWindow& w, const std::string& path) {
             items.push_back(json::array{json::value(f->list()->item(i)->text().toStdString()),
                                         json::value(f->list()->item(i)->data(Qt::UserRole).toString().toStdString())});
         figs = json::object{{"count", count}, {"items", items}, {"open", f->open_button()->isEnabled()}};
+        // {"export": [{to, format, all | rows, file, replace}, ...]}: the export buttons' work without their dialogs
+        if (const json::value* ev = fq.if_contains("export"); ev && ev->is_array()) {
+            json::array said;
+            for (const auto& x : ev->as_array()) {
+                const json::object& e = x.as_object();
+                auto on = [&](const char* k) { const json::value* b = e.if_contains(k); return b && b->is_bool() && b->as_bool(); };
+                f->export_format()->setCurrentText(QString::fromStdString(std::string(e.at("format").as_string())));
+                f->list()->clearSelection();
+                if (const json::value* r = e.if_contains("rows"); r && r->is_array())
+                    for (const auto& i : r->as_array()) f->list()->item(int(i.as_int64()))->setSelected(true);
+                const std::string label = f->export_button()->text().toStdString();
+                said.push_back(json::array{json::value(label), json::value(f->export_to(f->chosen(on("all")), std::string(e.at("to").as_string()), on("file"), on("replace")))});
+            }
+            figs["export"] = said;
+        }
     }
     std::string loaded;
     if (const json::value* v = req.if_contains("load_run"); v && v->is_object()) {

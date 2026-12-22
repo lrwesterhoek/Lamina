@@ -161,7 +161,8 @@ def t_size_function_figure():
     with redirect_stdout(buf):
         sf = pop.size_function_figure(stats, [50, 99], {50: 1.0, 99: 0.0}, {50: 100.0, 99: 100.0}, args, ["ps"],
                                       out / "population_size_function.png")
-    assert (out / "population_size_function.png").is_file()
+    assert {f.name for f in out.glob("*.p*")} >= {f"population_size_function_{k}.{e}" for k in ("cumulative", "differential", "against_theory")
+                                                  for e in ("png", "pdf")}, list(out.iterdir())
     assert "'delta08' is not in these catalogues" in buf.getvalue(), buf.getvalue()[:300]
     assert sf["size_function_rv"] == "crossing" and sf["size_function_model"] == "vdn"
     for s in (50, 99):
@@ -269,12 +270,13 @@ def t_crossbox_shapes():
     out.mkdir(parents=True, exist_ok=True)
     results = [_crossbox_result("TNG100-3-Dark", 110.7, 1), _crossbox_result("TNG300-3-Dark", 302.6, 2)]
     args = Namespace(smooth_mpc=2.1625, method="ps")
-    path = xb.draw(results, 0.0, args, out)
-    assert path.is_file(), path
+    figures = {f"crossbox_ps_{xb.sigma_tag(args.smooth_mpc)}_z0.00_{k}" for k in ("sizes", "ellipticity")}     # (no stacks here)
+    drawn = xb.draw(results, 0.0, args, out)
+    assert {Path(f).stem for f in drawn} == figures and all(Path(f).is_file() for f in drawn), drawn
     lines = xb.summary_lines(results)
     assert any("GRF e" in ln for ln in lines) and any("Gaussian field, all minima" in ln for ln in lines), lines[:3]
     old = [{k: v for k, v in r.items() if k not in ("e_med",)} for r in results]
-    assert xb.draw(old, 0.0, args, out).is_file()
+    assert {Path(f).stem for f in xb.draw(old, 0.0, args, out)} == {f for f in figures if not f.endswith("ellipticity")}
     assert not any("GRF e" in ln for ln in xb.summary_lines(old))
     # an .npz from before lamina gave the densities and dn/dlnR: refused by name, not drawn wrong
     stale = out / "stale.npz"
@@ -310,18 +312,18 @@ def t_analyze_void_scripts():
 
 
 def t_analyze_gate_refusal():
-    """'analyze.py plot' under LAMINA_VOID_GATE=none at the production smoothing is refused for the GATE, by name
-    (smoothing_tag() carries 'gatenone'; LAMINA_SMOOTH_MPC, which is not set, is not blamed)."""
+    """'analyze.py plot' under LAMINA_VOID_GATE=ellipsoid at the production smoothing is refused for the GATE, by name
+    (smoothing_tag() carries 'gateellipsoid'; LAMINA_SMOOTH_MPC, which is not set, is not blamed)."""
     import subprocess
     env = {k: v for k, v in os.environ.items() if k != "LAMINA_SMOOTH_MPC"}
-    env.update(LAMINA_SIM="TNG50-3-Dark", LAMINA_VOID_GATE="none", LAMINA_ANALYSIS_CACHE=tempfile.mkdtemp(prefix="analyze_gate_cache_"))
+    env.update(LAMINA_SIM="TNG50-3-Dark", LAMINA_VOID_GATE="ellipsoid", LAMINA_ANALYSIS_CACHE=tempfile.mkdtemp(prefix="analyze_gate_cache_"))
     try:
         pr = subprocess.run([sys.executable, str(REPO / "python" / "analyze.py"), "plot"], env=env,
                             capture_output=True, text=True, timeout=120)
     finally:
         shutil.rmtree(env["LAMINA_ANALYSIS_CACHE"], ignore_errors=True)
     assert pr.returncode != 0, (pr.returncode, pr.stdout[-400:])
-    assert "refused: LAMINA_VOID_GATE='none'" in pr.stderr and "LAMINA_SMOOTH_MPC" not in pr.stderr, pr.stderr[-400:]
+    assert "refused: LAMINA_VOID_GATE='ellipsoid'" in pr.stderr and "LAMINA_SMOOTH_MPC" not in pr.stderr, pr.stderr[-400:]
 
 
 # ---------------------------------------------------------------- data-backed
@@ -436,7 +438,7 @@ def main():
     check("catalog.output_tag == the population / fixed-R / environment tag rules it replaces, over estimators, "
           "prefixes, mixed snapshots and --keep-overlaps", t_output_tag)
     check("analyze.py: VOID_SCRIPTS registered, a missing script skipped with a note", t_analyze_void_scripts)
-    check("analyze.py: LAMINA_VOID_GATE=none refuses 'plot' for the gate, not the smoothing", t_analyze_gate_refusal)
+    check("analyze.py: LAMINA_VOID_GATE=ellipsoid refuses 'plot' for the gate, not the smoothing", t_analyze_gate_refusal)
     print("data-backed:")
     check("TNG100-3-Dark z=0: size-function sample and measured/Vdn at the median R_v", t_tng100_size_function)
     check("TNG100-3-Dark z=0, 1: the --size-smooth catalogue's delta08 fraction and measured/Vdn", t_tng100_size_smooth)

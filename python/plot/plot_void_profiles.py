@@ -7,10 +7,8 @@ import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from dtfelib import config
 from pathlib import Path
 
-import numpy as np
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 
 from dtfelib import lamina, settings
 from dtfelib.cli import make_parser, add_snaps_arg, add_out_arg, add_list_arg, use_data_root
@@ -20,47 +18,42 @@ OUTPUT_DIR = Path(config.figures_path("void_profiles"))
 DEFAULT_POINTS, DEFAULT_N_BOOT = 400, 200
 
 
-def plot_stack(t, title, path, linear=True):
-    """One panel per stacked field of the table 't' (lamina profiles), a curve with its band per radius bin; the
-    dashed linear-theory v_r; the dotted HSW fit of each bin on the density panel where it is constrained."""
-    panels = [(k, lab) for k, lab in (("density", r"$\rho / \bar\rho$"), ("v_r", r"$v_r$ [km/s]  (positive = outflow)"),
-                                      ("single", "single-stream fraction of the shell")) if f"{k}_mean" in t]
-    fig, axes = plt.subplots(1, len(panels), figsize=(4.6 * len(panels), 4.0), squeeze=False)
+def plot_stack(t, sim, path, linear=True):
+    """One figure per stacked field of the table 't' (lamina profiles), '<path>_<field>.png': a curve with its band per
+    radius bin; dashed: linear theory's v_r; dotted: the HSW fit of each bin where it is constrained."""
     edges, count, bins, min_count = t["edges"], t["count"], t["bins"], int(t["@min_count"])
-    nbin = len(edges) - 1
-    colors = plt.cm.viridis(np.linspace(0.1, 0.9, max(nbin, 1)))
-    rlab = r"R_v" if t["@radius"] == "r_v" else r"R_{\rm eff}"
-    fitted = "hsw_constrained" in t and bool(np.any(t["hsw_constrained"]))
-    for ax, (k, lab) in zip(axes[0], panels):
-        for i in range(nbin):
-            if count[i] < min_count:
-                continue
-            label = f"{edges[i]:.3g}-{edges[i + 1]:.3g} Mpc (n = {count[i]})"
-            ax.plot(bins, t[f"{k}_mean"][i], color=colors[i], label=label)
-            ax.fill_between(bins, t[f"{k}_lo"][i], t[f"{k}_hi"][i], color=colors[i], alpha=0.2, lw=0)
+    shown = [i for i in range(len(edges) - 1) if count[i] >= min_count]
+    radius = "$R_v$" if t["@radius"] == "r_v" else r"$R_\mathrm{eff}$"
+    fitted = "hsw_constrained" in t and any(t["hsw_constrained"][i] for i in shown)
+    for k, name, ylabel, one in (("density", "density", style.MAP_LABELS["density"], 1.0),
+                                 ("v_r", "outflow", "outflow velocity [km/s]", 0.0),
+                                 ("single", "share of the shell with one stream", "share with one stream", None)):
+        if f"{k}_mean" not in t:
+            continue
+        fig, ax = style.line_figure()
+        for i, color in zip(shown, style.shades(len(shown))):
+            style.line(ax, bins, t[f"{k}_mean"][i], color=color, marker=None, band=(t[f"{k}_lo"][i], t[f"{k}_hi"][i]),
+                       label=f"{radius} = {edges[i]:.3g} – {edges[i + 1]:.3g} Mpc ({count[i]} voids)")
             if k == "density" and fitted and t["hsw_constrained"][i]:
-                ax.plot(t["hsw_curve_x"], t["hsw_curve"][i], ":", color=colors[i], lw=1.2)
+                ax.plot(t["hsw_curve_x"], t["hsw_curve"][i], ":", color=color, lw=1.4)
             if k == "v_r" and linear:
-                ax.plot(bins, t["v_r_linear"][i], "--", color=colors[i], lw=1.0)
-        ax.axhline(1.0 if k == "density" else 0.0, color="gray", lw=0.7, ls=":")
-        ax.axvline(1.0, color="gray", lw=0.7, ls=":")
-        ax.set_xlabel(f"$r / {rlab}$")
-        ax.set_ylabel(lab)
-        ax.grid(alpha=0.3)
-        if k == "v_r" and linear:
-            ax.text(0.03, 0.03, "dashed: linear theory from the stacked density", transform=ax.transAxes, fontsize=7, color="0.3")
-        if k == "single":
-            ax.set_ylim(0, 1.02)
+                ax.plot(bins, t["v_r_linear"][i], "--", color=color, lw=1.2)
+        if one is None:
+            style.percent(ax.yaxis)
+        else:
+            style.level(ax, one)
         if k == "density" and fitted:
-            ax.text(0.97, 0.03, "dotted: HSW 2014 fit", transform=ax.transAxes, fontsize=7, color="0.3", ha="right")
-    if any(count[i] >= min_count for i in range(nbin)):
-        axes[0][0].legend(fontsize=7, title=f"${rlab}$ bin")
-    else:
-        axes[0][0].text(0.5, 0.5, f"no radius bin with {min_count} voids", transform=axes[0][0].transAxes, ha="center", color="0.4")
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    style.save_figure(fig, path)
-    plt.close(fig)
+            style.dashed(ax, "fit of Hamaus et al. (2014)", ":")
+        if k == "v_r" and linear and shown:
+            style.dashed(ax, "linear theory")
+        style.level(ax, x=1)
+        ax.set(xlabel=f"distance from the centre r/{radius}", ylabel=ylabel)
+        if shown:
+            ax.legend()
+        else:
+            style.nothing(ax, f"no radius bin with {min_count} voids")
+        style.title(ax, f"{name} around the voids", sim, style.at_redshift(float(t["@redshift"])))
+        style.save_figure(fig, style.part(path, k))
 
 
 def edges_tag(edges, default_edges) -> str:
@@ -126,9 +119,7 @@ def main():
             + (f"_{settings.smoothing_tag()}" if settings.smoothing_tag() else "")    # a non-default sigma: its own file
         base = out_dir / f"void_profiles_{tag}_{kind}_z{z:.2f}"    # suffixes APPENDED
         work.replace(f"{base}.h5")
-        what = f"{'' if args.keep_overlaps else 'distinct '}{args.sample}"
-        title = f"{args.sim}  z = {z:.2f}  {t['@method']}  ({what} voids, {len(t['index'])}, r/{args.radius})"
-        plot_stack(t, title, Path(f"{base}.png"), linear=not args.no_linear and "v_r_linear" in t)
+        plot_stack(t, args.sim, Path(f"{base}.png"), linear=not args.no_linear and "v_r_linear" in t)
         written.append(base)
     print(f"\n{len(written)} snapshot(s) under {out_dir}" + (f"; failed: {failed}" if failed else ""))
     raise SystemExit(1 if failed or not written else 0)

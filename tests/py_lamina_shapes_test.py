@@ -184,8 +184,7 @@ def t_another_smoothing():
 
 
 def t_scripts():
-    """plot_contour_filter draws the tables: its figures, legend (prolate fractions from the table) and summary
-    table."""
+    """plot_contour_filter draws the tables: its figures, their legend (one entry per redshift) and the summary table."""
     import matplotlib.pyplot as plt
     import plot_contour_filter as C
     from dtfelib import config
@@ -195,29 +194,26 @@ def t_scripts():
     out.mkdir(exist_ok=True)
     C.OUTPUT_DIR = str(out)
     seen = {}
-    orig = C.save_figure
+    orig = C.style.save_figure
 
     def spy(fig, path, **kw):
         leg = fig.axes[0].get_legend()
         seen[Path(path).name] = [x.get_text() for x in leg.get_texts()] if leg else []
         orig(fig, path, **kw)
-    C.save_figure = spy
+    C.style.save_figure = spy
     try:
         C.create_evolution_summary(tables, ids)
     finally:
-        C.save_figure = orig
+        C.style.save_figure = orig
     plt.close("all")
     for name in ("axis_ratios_contour.png", "bbks_contour.png", "c_a_distribution.png", "b_a_distribution.png",
                  "evolution_bbks_parameters.png", "evolution_prolate_fraction.png", "void_shape_table.txt"):
         assert (out / name).is_file(), name
     texts = seen["bbks_contour.png"]
-    assert texts[0] == "Gaussian-field minima (BBKS)", texts
     zs = sorted(((config.SNAPSHOT_TO_REDSHIFT[k], t) for k, t in zip(ids, tables)), key=lambda r: -r[0])
-    for text, (z, t) in zip(texts[1:], zs):
-        assert text.startswith(f"z = {z:.2f}: Pro={t['@prolate_p']:.1f}%, Obl={t['@oblate_p']:.1f}% (p); "
-                               f"T: Pro={t['@prolate_T']:.1f}%"), (text, z)
+    assert texts == [f"redshift {z:.2f}" for z, _ in zs] + ["minima of a Gaussian field (BBKS)"], texts
     rows = (out / "void_shape_table.txt").read_text().splitlines()[2:]
-    assert len(rows) == 2 and f"{zs[0][1]['@mean_e']:7.3f}" in rows[0], rows
+    assert len(rows) == 2 and f"{zs[0][1]['@mean_e']:7.3f}" in rows[0] and f"{zs[0][1]['@prolate_p']:9.1f}" in rows[0], rows
 
 
 def _box_config():

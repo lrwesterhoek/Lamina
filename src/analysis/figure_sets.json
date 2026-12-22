@@ -149,7 +149,7 @@
    "title": "Publication panels",
    "script": "plot/plot_pointeval_panels.py",
    "per": "snapshot",
-   "about": "Projected density, the inverted 'sheet' view and the pointwise stream count of a hi-res slice, as one publication-resolution figure per snapshot.",
+   "about": "Projected density, the inverted 'sheet' view and the pointwise stream count of a hi-res slice, each a figure at publication resolution.",
    "output": "pointeval_panels/<sim>",
    "common": false,
    "opts": [
@@ -314,7 +314,7 @@
      "kind": "bool",
      "default": false,
      "choices": [],
-     "help": "also the size function at fixed radius: the raw -0.8 radius of the distinct voids from catalogues at the smoothings beside, against the Vdn model over the radii where every smoothing is complete, at z = 0, 0.5, 1 and 2 (void_population/<sim>/gatenone). Its own step, run UNGATED (LAMINA_VOID_GATE=none, shown in the command): the ellipsoid gate cuts the large voids differently at each smoothing",
+     "help": "also the size function at fixed radius: the raw -0.8 radius of the distinct voids from catalogues at the smoothings beside, against the Vdn model over the radii where every smoothing is complete, at z = 0, 0.5, 1 and 2 (void_population/<sim>). Its own step, with voids of every size (LAMINA_VOID_GATE=none, shown in the command)",
      "limits": [],
      "row": "Fixed R"
     },
@@ -592,6 +592,197 @@
      "help": "a particle inside several voids' spheres goes to the one whose centre is nearest in units of its R_v (a partition of the matter: overlapping high-z voids cannot both pass half their matter to one descendant); its files are tagged '_exclusive'",
      "limits": [],
      "row": "Links"
+    }
+   ]
+  },
+  {
+   "key": "voidbasins",
+   "title": "What becomes of the voids",
+   "script": "plot/plot_void_basins.py",
+   "per": "series",
+   "about": "How many voids of the first snapshot have merged or been crushed by the later ones, by their size and their surroundings, and the same slab of the universe at each time. One figure per question, each as a PNG and a PDF. Needs two or more snapshots with their particles.",
+   "output": "void_basins/<sim>",
+   "common": true,
+   "opts": [
+    {
+     "key": "ref_snap",
+     "label": "voids of snapshot",
+     "kind": "int",
+     "default": 0,
+     "choices": [],
+     "help": "the snapshot whose voids are followed (0: the first of the selected ones)",
+     "limits": [],
+     "row": "Voids"
+    },
+    {
+     "key": "smooth_mpc",
+     "label": "smoothing (Mpc)",
+     "kind": "float",
+     "default": 0.0,
+     "choices": [],
+     "help": "the smoothing length that makes the voids (0: the void catalogue's)",
+     "limits": [
+      0.0,
+      100.0,
+      4
+     ],
+     "row": "Voids"
+    },
+    {
+     "key": "beside",
+     "label": "Beside it",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "a second simulation, drawn in the same figures (blank: none)",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "table",
+     "label": "Redraw a table",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "a table these figures were drawn from (.h5): drawn again without measuring",
+     "limits": [],
+     "row": ""
+    }
+   ]
+  },
+  {
+   "key": "voidpairs",
+   "title": "The same voids in two runs",
+   "script": "plot/plot_void_pairs.py",
+   "per": "series",
+   "about": "Two sets of grids of one box, such as curved against standard cells, or a universe without dark energy against one with it: the multi-stream volume in the voids, their shape, and how much each measure of the same void differs. One figure per question, each as a PNG and a PDF.",
+   "output": "void_pairs/<sim>",
+   "common": true,
+   "opts": [
+    {
+     "key": "other",
+     "label": "Second run",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "its simulation (blank: the selected one, with the grid prefix below)",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "other_prefix",
+     "label": "Its grid prefix",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "such as ps_curved (blank: the usual grids)",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "other_snaps",
+     "label": "Its snapshots",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "one for each selected snapshot (blank: the same numbers)",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "label_a",
+     "label": "first run",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "what the figures call the selected run, such as standard cells",
+     "limits": [],
+     "row": "Names"
+    },
+    {
+     "key": "label_b",
+     "label": "second",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "what the figures call the second run, such as curved cells",
+     "limits": [],
+     "row": "Names"
+    },
+    {
+     "key": "smooth_mpc",
+     "label": "smoothing (Mpc)",
+     "kind": "float",
+     "default": 0.0,
+     "choices": [],
+     "help": "the smoothing length that makes the voids (0: the void catalogue's)",
+     "limits": [
+      0.0,
+      100.0,
+      4
+     ],
+     "row": "Voids"
+    }
+   ]
+  },
+  {
+   "key": "antihalos",
+   "title": "Voids as inverted halos",
+   "script": "plot/plot_anti_halos.py",
+   "per": "sim",
+   "about": "A lattice twin beside its inverted universe, in which the matter of every void forms a halo: both maps, and the voids' density, size, shape and growth against the mass of that halo. One figure per question, each as a PNG and a PDF.",
+   "output": "anti_halos/<sim>",
+   "common": false,
+   "opts": [
+    {
+     "key": "twin",
+     "label": "Twin",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "the folder of a lattice twin (blank: the selected simulation)",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "mirror",
+     "label": "Inverted twin",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "the folder of its mirror, made with lamina twin --invert",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "voids",
+     "label": "Void catalogue",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "the twin's, its .voids_gatenone.h5 file, to match with the halos (blank: none)",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "min_particles",
+     "label": "Particles per halo",
+     "kind": "int",
+     "default": 100,
+     "choices": [],
+     "help": "halos of at least this many particles",
+     "limits": [],
+     "row": ""
+    },
+    {
+     "key": "table",
+     "label": "Redraw a table",
+     "kind": "text",
+     "default": "",
+     "choices": [],
+     "help": "a table these figures were drawn from (.h5): drawn again without measuring",
+     "limits": [],
+     "row": ""
     }
    ]
   },

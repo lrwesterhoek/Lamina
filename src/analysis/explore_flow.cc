@@ -343,7 +343,13 @@ Cosmology cosmology(const OutputSet& o) {
             const auto om = header_value(s, "Omega0"), h = header_value(s, "HubbleParam");
             if (om && h) {
                 const auto ol = header_value(s, "OmegaLambda");
-                if (0.0 < *om && *om <= 1.5 && 0.1 < *h && *h < 2.0) return Cosmology{100.0 * *h, *om, ol ? *ol : 1.0 - *om};
+                if (0.0 < *om && *om <= 1.5 && 0.1 < *h && *h < 2.0) {
+                    Cosmology c{100.0 * *h, *om, ol ? *ol : 1.0 - *om};
+                    if (const auto w0 = header_value(s, "DarkEnergyW0"))
+                        c.de = {*w0, header_value(s, "DarkEnergyWa").value_or(0.0)};
+                    if (const auto ok = header_value(s, "OmegaCurvature"); ok && *ok == 0.0) c.curvature = false;
+                    return c;
+                }
             }
         }
     }
@@ -351,8 +357,9 @@ Cosmology cosmology(const OutputSet& o) {
 }
 
 double hubble_rate(double a, const Cosmology& c) {
-    const double ok = 1.0 - c.Om - c.OL;
-    return c.H0 * std::sqrt(c.Om / std::pow(a, 3.0) + ok / (a * a) + c.OL);
+    const double ok = c.curvature ? 1.0 - c.Om - c.OL : 0.0;
+    const double de = c.de.lambda() ? c.OL : c.OL * dark_energy_density(a, c.de);
+    return c.H0 * std::sqrt(c.Om / std::pow(a, 3.0) + ok / (a * a) + de);
 }
 
 // ---------------------------------------------------------------------- the flow grid

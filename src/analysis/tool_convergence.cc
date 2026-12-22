@@ -3,14 +3,15 @@
 // its density averaged over f^3 blocks at the same smoothing in Mpc, matched void by void (the nearest centre within
 // --match-sigma smoothing lengths, periodic, and whether the match is mutual), with the R_v of the distinct voids and
 // the stacked density (and radial velocity) profile of the voids with R_v in one range at every grid; and, with --pair,
-// one output's catalogue against another's (PS-DTFE against DTFE) at the same grid. One HDF5 table (-o); the script
-// only draws.
+// one output's catalogue against another's (PS-DTFE against DTFE, or two PS-DTFE runs) at the same grid, with the
+// matched voids' shapes and the multi-stream volumes. One HDF5 table (-o); the script only draws.
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <regex>
 #include <sstream>
@@ -279,12 +280,237 @@ void write_match(TableWriter& tw, const std::string& pre, const Match& m, const 
     tw.attr(pre + "delta_diff_med", s.delta_diff_med);
 }
 
+// The mean of the finite values and its standard error
+std::pair<double, double> mean_and_error(const std::vector<double>& x) {
+    double s = 0, s2 = 0;
+    int64_t n = 0;
+    for (double v : x)
+        if (std::isfinite(v)) s += v, s2 += v * v, n++;
+    const double mean = n ? s / double(n) : NAN;
+    return {mean, n > 1 ? std::sqrt(std::max(s2 / double(n) - mean * mean, 0.0) / double(n - 1)) : NAN};
+}
+
+// --pair: the shapes of the matched voids side by side ('<key>_ref', '<key>_test' per reference void, NaN where
+// unmatched), and the paired difference test - ref: its mean and that mean's standard error ('d_<key>_mean', '_err');
+// and the matched voids' mean in each output ('<key>_mean_ref', '<key>_err_ref', '_mean_test', '_err_test')
+void write_shapes(TableWriter& tw, const Match& m, const VoidCatalogue& ref, const VoidCatalogue& test) {
+    const std::vector<double> reff_r = r_eff_mpc_of(ref), reff_t = r_eff_mpc_of(test);
+    auto value = [](const VoidCatalogue& c, const std::vector<double>& reff, int key, int64_t row) -> double {
+        const size_t i = size_t(row);
+        return key < 2 ? c.axis_ratios[i][size_t(key)] : key < 4 ? c.bbks[i][size_t(key - 2)] : reff[i];
+    };
+    static const char* const keys[5] = {"b_a", "c_a", "e", "p", "r_eff"};
+    for (int k = 0; k < 5; k++) {
+        std::vector<double> a(m.ref.size(), NAN), b(m.ref.size(), NAN);
+        double s = 0, s2 = 0;
+        int64_t n = 0;
+        for (size_t i = 0; i < m.ref.size(); i++) {
+            a[i] = value(ref, reff_r, k, m.ref[i]);
+            if (m.test[i] < 0) continue;
+            b[i] = value(test, reff_t, k, m.test[i]);
+            const double d = b[i] - a[i];
+            if (!std::isfinite(d)) continue;
+            s += d, s2 += d * d, n++;
+        }
+        const double mean = n ? s / double(n) : NAN;
+        tw.f64(std::string(keys[k]) + "_ref", a);
+        tw.f64(std::string(keys[k]) + "_test", b);
+        tw.attr("d_" + std::string(keys[k]) + "_mean", mean);
+        tw.attr("d_" + std::string(keys[k]) + "_err",
+                n > 1 ? std::sqrt(std::max(s2 / double(n) - mean * mean, 0.0) / double(n - 1)) : NAN);
+        for (size_t i = 0; i < a.size(); i++)
+            if (!std::isfinite(a[i]) || !std::isfinite(b[i])) a[i] = b[i] = NAN;
+        for (const auto& [tag, x] : {std::pair{"ref", &a}, std::pair{"test", &b}}) {
+            const auto [mx, ex] = mean_and_error(*x);
+            tw.attr(std::string(keys[k]) + "_mean_" + tag, mx);
+            tw.attr(std::string(keys[k]) + "_err_" + tag, ex);
+        }
+    }
+}
+
+// --pair: how much of the box, and of each reference void's R_v sphere, is multi-stream in both outputs. 'multi': cells
+// whose mean stream count is 2 or more, at least half of them in a fold, a volume that hardly depends on the cell size;
+// 'touched': cells a fold reaches at all (above 1.001), which grows with the cell size. Also the multi-stream share
+// against the distance from the voids' centres, the mean over the voids with its error, and that of the map's void.
+constexpr int64_t kBlocks = 8;       // the box in 8^3 blocks: the multi-stream volume's error comes from resampling them
+struct Streams {
+    bool have = false;
+    double multi = NAN;              // the multi-stream share of the box
+    std::vector<double> blocks;      // and of each block
+};
+// The window around one void that the maps show: the void's cell and the cells to each side of it
+struct MapWindow {
+    int64_t n = 0, half = 0;
+    Cell at{0, 0, 0};
+};
+Streams write_streams(TableWriter& tw, const OutputInput& in, const std::string& tag, int k, const VoidCatalogue& rc,
+                      const std::vector<int64_t>& rows, const std::vector<double>& r_v_mpc, const MapWindow& map) {
+    Streams out;
+    Grid<float> g = read_stream_count(in, k);
+    if (!g.n0) return out;
+    out.have = true;
+    std::vector<Cell> cells;
+    std::vector<double> r;
+    for (size_t i = 0; i < rows.size(); i++) {
+        cells.push_back(rc.coords[size_t(rows[i])]);
+        r.push_back(r_v_mpc[i] / rc.frame.cell_mpc);
+    }
+    double sum = 0;
+#pragma omp parallel for reduction(+ : sum) schedule(static)
+    for (int64_t i = 0; i < int64_t(g.v.size()); i++) sum += double(g.v[size_t(i)]);
+    tw.attr("streams_mean_" + tag, sum / double(g.v.size()));
+    tw.f64("streams_in_rv_" + tag, interior_single_fraction(g, cells, r, {1.0}));
+    for (const auto& [name, least] : {std::pair<std::string, float>{"multi", 2.0f}, {"touched", 1.001f}}) {
+        const float floor = least;   // (clang cannot use a structured binding in an OpenMP loop)
+        Grid<float> is(3, g.n0, g.n1, g.n2);
+        int64_t count = 0;
+#pragma omp parallel for reduction(+ : count) schedule(static)
+        for (int64_t i = 0; i < int64_t(g.v.size()); i++) {
+            const bool in_it = floor == 2.0f ? g.v[size_t(i)] >= floor : g.v[size_t(i)] > floor;
+            is.v[size_t(i)] = in_it ? 1.0f : 0.0f;
+            count += in_it;
+        }
+        tw.attr(name + "_volume_" + tag, double(count) / double(g.v.size()));
+        const std::vector<double> inside = interior_single_fraction(is, cells, r, {1.0});
+        tw.f64(name + "_in_rv_" + tag, inside);
+        const auto [mean, err] = mean_and_error(inside);
+        tw.attr(name + "_in_rv_mean_" + tag, mean);
+        tw.attr(name + "_in_rv_err_" + tag, err);
+        if (name != "multi") continue;
+        out.multi = double(count) / double(g.v.size());
+        if (g.n0 >= kBlocks) {
+            std::vector<double> sum(size_t(kBlocks * kBlocks * kBlocks), 0.), n(sum);
+            for (int64_t i = 0; i < g.n0; i++)
+                for (int64_t j = 0; j < g.n1; j++)
+                    for (int64_t l = 0; l < g.n2; l++) {
+                        const size_t b = size_t(((i * kBlocks / g.n0) * kBlocks + j * kBlocks / g.n1) * kBlocks + l * kBlocks / g.n2);
+                        sum[b] += double(is.v[size_t(is.idx(i, j, l))]), n[b] += 1;
+                    }
+            for (size_t b = 0; b < sum.size(); b++) out.blocks.push_back(sum[b] / n[b]);
+        }
+        // against the distance from the centre, in the reference's R_v
+        ProfileGrids pg;
+        pg.single = &is;
+        std::vector<double> bins;
+        for (int b = 0; b < 20; b++) bins.push_back(0.05 + 0.1 * b);
+        const Profiles prof = profile_grids(pg, centres_frac(rc, rows), r, bins, 400);
+        std::vector<double> pm, pe;
+        for (size_t b = 0; b < bins.size(); b++) {
+            std::vector<double> x;
+            for (size_t t = 0; t < prof.rows(); t++) x.push_back(prof.single[t * bins.size() + b]);
+            const auto [m, e] = mean_and_error(x);
+            pm.push_back(m), pe.push_back(e);
+        }
+        if (tag == "ref") tw.f64("multi_profile_r", bins);
+        tw.f64("multi_profile_" + tag, pm);
+        tw.f64("multi_profile_err_" + tag, pe);
+        tw.attr("multi_profile_n", int64_t(prof.rows()));
+        if (map.half > 0) {
+            const int64_t side = 2 * map.half + 1;
+            std::vector<uint8_t> m;
+            for (int64_t a = -map.half; a <= map.half; a++)
+                for (int64_t b = -map.half; b <= map.half; b++)
+                    m.push_back(is(map.at[0], ((map.at[1] + a) % g.n1 + g.n1) % g.n1, ((map.at[2] + b) % g.n2 + g.n2) % g.n2) > 0.5f);
+            tw.u8("map_multi_" + tag, m, {hsize_t(side), hsize_t(side)});
+        }
+    }
+    return out;
+}
+
+// --pair: how much the same voids differ, test / ref - 1 ('change_names'): the median over the matched voids with the 16
+// and 84% points of its bootstrap; for the multi-stream volume the box's, with those of the resampled blocks.
+void write_changes(TableWriter& tw, const Match& m, const VoidCatalogue& ref, const VoidCatalogue& test, const Streams& a, const Streams& b) {
+    const std::vector<double> reff_r = r_eff_mpc_of(ref), reff_t = r_eff_mpc_of(test);
+    const double cr = ref.frame.cell_mpc, ct = test.frame.cell_mpc;
+    auto core = [](const VoidCatalogue& c, size_t i) {       // the radius within which the mean density is 0.2
+        return i < c.raw_r_cells.size() && c.raw_measured[i] && !c.raw_never_below[i] ? c.raw_r_cells[i] : NAN;
+    };
+    using Value = std::function<std::pair<double, double>(size_t, size_t)>;
+    const std::vector<std::pair<std::string, Value>> rows{
+        {"r_v", [&](size_t i, size_t j) { return std::pair{ref.r_v_cells[i] * cr, test.r_v_cells[j] * ct}; }},
+        {"r_80", [&](size_t i, size_t j) { return std::pair{core(ref, i) * cr, core(test, j) * ct}; }},
+        {"r_eff", [&](size_t i, size_t j) { return std::pair{reff_r[i], reff_t[j]}; }},
+        {"depth", [&](size_t i, size_t j) { return std::pair{-double(ref.delta_values[i]), -double(test.delta_values[j])}; }},
+        {"b_a", [&](size_t i, size_t j) { return std::pair{ref.axis_ratios[i][0], test.axis_ratios[j][0]}; }},
+        {"c_a", [&](size_t i, size_t j) { return std::pair{ref.axis_ratios[i][1], test.axis_ratios[j][1]}; }}};
+    constexpr int kBoot = 1000;
+    NumpyRng rng(0);
+    std::vector<std::string> names;
+    std::vector<double> change;
+    std::vector<int64_t> count;
+    for (const auto& [name, value] : rows) {
+        std::vector<double> x;
+        for (size_t i = 0; i < m.ref.size(); i++) {
+            if (m.test[i] < 0) continue;
+            const auto [u, v] = value(size_t(m.ref[i]), size_t(m.test[i]));
+            if (std::isfinite(u) && std::isfinite(v) && u > 0 && v > 0) x.push_back(v / u - 1.);
+        }
+        names.push_back(name);
+        count.push_back(int64_t(x.size()));
+        std::vector<double> boot, y;
+        for (int s = 0; s < kBoot && !x.empty(); s++) {
+            y.clear();
+            for (size_t t = 0; t < x.size(); t++) y.push_back(x[size_t(rng.below(int64_t(x.size())))]);
+            boot.push_back(np_median(y));
+        }
+        const std::vector<double> q = boot.empty() ? std::vector<double>{NAN, NAN} : np_percentiles(boot, {16., 84.});
+        change.insert(change.end(), {x.empty() ? NAN : np_median(x), q[0], q[1]});
+    }
+    if (a.have && b.have && a.multi > 0) {
+        names.push_back("multi_volume");
+        count.push_back(int64_t(a.blocks.size()));
+        std::vector<double> boot;
+        for (int s = 0; s < kBoot && !a.blocks.empty() && b.blocks.size() == a.blocks.size(); s++) {
+            double u = 0, v = 0;
+            for (size_t t = 0; t < a.blocks.size(); t++) {
+                const size_t i = size_t(rng.below(int64_t(a.blocks.size())));
+                u += a.blocks[i], v += b.blocks[i];
+            }
+            if (u > 0) boot.push_back(v / u - 1.);
+        }
+        const std::vector<double> q = boot.empty() ? std::vector<double>{NAN, NAN} : np_percentiles(boot, {16., 84.});
+        change.insert(change.end(), {b.multi / a.multi - 1., q[0], q[1]});
+    }
+    tw.strings("change_names", names);
+    tw.f64("change", change, {hsize_t(names.size()), 3});
+    tw.i64("change_n", count);
+}
+
+// --pair: one void in both outputs, the deepest of the matched ones that are larger than the typical one and fit well
+// into the box: the density of a slab one smoothing length deep around its centre, 1.6 R_v to each side
+MapWindow write_map(TableWriter& tw, const Match& m, const VoidCatalogue& rc, const OutputInput& in, const OutputInput& in2, double sigma) {
+    MapWindow w;
+    const double box = rc.frame.box_mpc(), typical = median_or_nan(m.r_v_ref);
+    int64_t best = -1;
+    for (size_t i = 0; i < m.ref.size(); i++)
+        if (m.test[i] >= 0 && m.r_v_ref[i] >= typical && 3.2 * m.r_v_ref[i] < box && (best < 0 || m.delta_ref[i] < m.delta_ref[size_t(best)]))
+            best = int64_t(i);
+    if (best < 0) return w;
+    w.n = rc.frame.n;
+    w.at = rc.coords[size_t(m.ref[size_t(best)])];
+    w.half = std::min<int64_t>((w.n - 1) / 2, std::llround(1.6 * m.r_v_ref[size_t(best)] / rc.frame.cell_mpc));
+    tw.attr("map_void", best);
+    tw.attr("map_r_v_mpc", m.r_v_ref[size_t(best)]);
+    tw.attr("map_half_mpc", (double(w.half) + 0.5) * rc.frame.cell_mpc);
+    tw.attr("map_depth_mpc", sigma);
+    for (const auto& [tag, grid] : {std::pair{"ref", &in}, std::pair{"pair", &in2}}) {
+        const int64_t k = grid->n / w.n, planes = std::max<int64_t>(1, std::llround(sigma / grid->frame.cell_mpc)), h = w.half * k + k / 2;
+        const int64_t mid[3] = {w.at[0] * k + k / 2, w.at[1] * k + k / 2, w.at[2] * k + k / 2}, n = grid->n;
+        const std::vector<float> slab = read_density_slab(*grid, mid[0] - planes / 2, mid[0] - planes / 2 + planes);
+        std::vector<float> cut;
+        for (int64_t a = -h; a <= h; a++)
+            for (int64_t b = -h; b <= h; b++) cut.push_back(slab[size_t(((mid[1] + a) % n + n) % n * n + ((mid[2] + b) % n + n) % n)]);
+        tw.f32(std::string("map_density_") + tag, cut, {hsize_t(2 * h + 1), hsize_t(2 * h + 1)});
+    }
+    return w;
+}
+
 void write_frame(TableWriter& tw, const OutputInput& in, const CatalogueResult& cr, const CatalogueOptions& o,
                  double sigma) {
     tw.attr("output", in.root);
     tw.attr("catalogue", cr.file);
     tw.attr("rules", o.python ? "python" : "default");
-    tw.attr("gate", o.gate);
+    tw.attr("gate", void_gate(o));
     tw.attr("sigma_mpc", sigma);
     tw.attr("sigma_cells", cr.cat.settings.sigma_cells);
     tw.attr("cell_mpc", cr.cat.frame.cell_mpc);
@@ -322,7 +548,10 @@ int run_convergence(int argc, char** argv) {
         "back), the R_v ratio and centre offset of the matched voids, the unmatched fractions both ways, the distinct "
         "voids' R_v at every grid and the stacked rho/rho_bar (and radial velocity, block-averaged as the run deposited "
         "it) of the voids with R_v in --rv-range. --pair matches the output's catalogue to another output's at the same "
-        "grid (PS-DTFE against DTFE) instead.\n\nOptions");
+        "grid (PS-DTFE against DTFE, or two PS-DTFE runs, such as Delaunay against curved cells) instead: also the matched "
+        "voids' axis ratios, e, p and R_eff side by side with their mean differences, how much the same voids differ (the "
+        "median change of every measure), one void's map in both and, where an output has a stream count, the multi-stream "
+        "share of the box, of each reference void (inside R_v) and against the distance from their centres.\n\nOptions");
     opts.add_options()
         ("help,h", "this help")
         ("out,o", po::value(&out), "the table to write (HDF5)")
@@ -420,6 +649,7 @@ int run_convergence(int argc, char** argv) {
             tw.attr("pair_catalogue", other.file);
             tw.attr("pair_method", in2.method);
             tw.attr("pair_prefix", in2.prefix);
+            tw.attr("pair_redshift", in2.redshift);
             tw.attr("match_sigma", match_sigma);
             write_match(tw, "", m, s);
             tw.f64("r_v_pair", r_v_other);
@@ -427,10 +657,17 @@ int run_convergence(int argc, char** argv) {
             write_dn(tw, "ref_", m.r_v_ref, box, dn_edges(sigma));
             write_dn(tw, "pair_", r_v_other, box, dn_edges(sigma));
             tw.f64("pos_ref_mpc", pos, {hsize_t(ref_rows.size()), 3});
+            write_shapes(tw, m, rc, other.cat);
+            const MapWindow map = write_map(tw, m, rc, in, in2, sigma);
+            const Streams sr = write_streams(tw, in, "ref", int(in.n / n), rc, ref_rows, m.r_v_ref, map);
+            const Streams sp = write_streams(tw, in2, "pair", int(in2.n / n), rc, ref_rows, m.r_v_ref, map);
+            write_changes(tw, m, rc, other.cat, sr, sp);
             tw.close();
             say("lamina convergence: " + std::to_string(s.n_ref) + " distinct voids of " + in.root + " against " +
                 std::to_string(s.n_test) + " of " + in2.root + ": " + std::to_string(s.n_matched) + " matched (" +
-                std::to_string(s.n_mutual) + " mutual), R_v ratio " + gfmt(s.ratio_pct[1], 4) + " -> " + out);
+                std::to_string(s.n_mutual) + " mutual), R_v ratio " + gfmt(s.ratio_pct[1], 4) +
+                (sr.have && sp.have ? ", multi-stream volume " + gfmt(100 * sr.multi, 3) + "% and " + gfmt(100 * sp.multi, 3) + "%" : "") +
+                " -> " + out);
             return 0;
         }
 

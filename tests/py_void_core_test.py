@@ -216,13 +216,18 @@ def t_void_gate_and_export():
     try:
         config.CACHE_DIR = root / "cache"
         config.SMOOTHING_SIGMA_CELLS = 1.0
+        assert pipeline.void_gate() == "none" and "gate" not in pipeline.smoothing_tag(), pipeline.smoothing_tag()
         # a max axis tight enough that the gate binds on this fixture (the other cuts as production)
         config.ELLIPSOID_CUT_RULES = dict(old[3], max_axis_sigma=3.0)
+        config.VOID_GATE = "ellipsoid"
         with redirect_stdout(io.StringIO()):
             cat = P("099", 0.0, sim="SYN").voids()
         path = P("099", 0.0, sim="SYN")._cpath("voids")
         before = path.read_bytes()
-        assert pipeline.void_gate() == "ellipsoid" and "gate" not in pipeline.smoothing_tag(), pipeline.smoothing_tag()
+        assert pipeline.smoothing_tag().endswith("gateellipsoid") and "--" not in pipeline.smoothing_tag()
+        config.SMOOTHING_SIGMA_CELLS = old[1]                      # the production smoothing: the gate tag alone
+        assert pipeline.smoothing_tag() == "gateellipsoid", pipeline.smoothing_tag()
+        config.SMOOTHING_SIGMA_CELLS = 1.0
         config.VOID_GATE = "none"
         with redirect_stdout(io.StringIO()):
             ung = P("099", 0.0, sim="SYN").voids()
@@ -230,10 +235,6 @@ def t_void_gate_and_export():
         assert (res_n | ~res).all() and res_n.sum() > res.sum(), (res, res_n)      # a superset, strictly
         assert str(ung["void_gate"]) == "none" and np.isinf(ung["cuts_mpc"][1])
         assert path.read_bytes() == before, "the gate view was written into the shared cache"
-        assert pipeline.smoothing_tag().endswith("gatenone") and "--" not in pipeline.smoothing_tag()
-        config.SMOOTHING_SIGMA_CELLS = old[1]                      # the production smoothing: the gate tag alone
-        assert pipeline.smoothing_tag() == "gatenone", pipeline.smoothing_tag()
-        config.SMOOTHING_SIGMA_CELLS = 1.0
         # the export: the delta08 / ridge radius columns (cells x cell) and the R_v settings + gate in the provenance
         import _export_ref as R             # the Python catalogue's export (catalog's before 'lamina export')
         out = R.export_voids(P("099", 0.0, sim="SYN"), root / "out")
@@ -290,9 +291,9 @@ def t_env_overrides():
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
     r = _config_in_child({}, "config.VOID_GATE")
-    assert r.returncode == 0 and r.stdout.strip() == "ellipsoid", r.stdout
-    r = _config_in_child({"LAMINA_VOID_GATE": " None "}, "config.VOID_GATE")
-    assert r.returncode == 0 and r.stdout.strip() == "none", (r.stdout, r.stderr[-300:])
+    assert r.returncode == 0 and r.stdout.strip() == "none", r.stdout
+    r = _config_in_child({"LAMINA_VOID_GATE": " Ellipsoid "}, "config.VOID_GATE")
+    assert r.returncode == 0 and r.stdout.strip() == "ellipsoid", (r.stdout, r.stderr[-300:])
     r = _config_in_child({"LAMINA_VOID_GATE": "bogus"}, "config.VOID_GATE")
     assert r.returncode != 0 and "LAMINA_VOID_GATE" in r.stderr, (r.returncode, r.stderr[-300:])
 
@@ -613,7 +614,7 @@ def main():
     check("catalog.R_V_DEFINITIONS, r_v_cells / r_v_mpc per definition, NaN without the key", t_r_v_accessors)
     check("R_v settings in the cache identity: built with them; missing or other ones re-measured once from "
           "the smoothed field (no Hessian), then silent", t_r_v_cache_identity)
-    check("LAMINA_VOID_GATE=none ungates the served catalogue only (cache bytes unchanged), tag 'gatenone'; "
+    check("LAMINA_VOID_GATE=ellipsoid gates the served catalogue only (cache bytes unchanged), tag 'gateellipsoid'; "
           "export columns r_v_delta08_mpc / r_v_ridge_mpc and the R_v provenance", t_void_gate_and_export)
     check("LAMINA_ANALYSIS_CACHE (default kept, ~ expanded, the products follow) and LAMINA_VOID_GATE at config "
           "import (an unknown value refused)", t_env_overrides)

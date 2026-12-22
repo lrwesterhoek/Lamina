@@ -102,13 +102,14 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
     s.sigma_cells = sigma_at(k);
     s.footprint = o.footprint > 0 ? o.footprint : (o.smooth_cells > 0 ? 11 : footprint_for(s.sigma_cells));
     s.raw = !o.no_raw;
-    if (o.gate != "ellipsoid" && o.gate != "none") throw CatalogueRefused("--gate must be ellipsoid or none, got " + o.gate);
-    if (o.gate == "none") s.max_axis_sigma = s.max_axis_box_frac = std::numeric_limits<double>::infinity();
+    const std::string gate = void_gate(o);
+    if (gate != "ellipsoid" && gate != "none") throw CatalogueRefused("--gate must be none or ellipsoid, got " + gate);
+    if (gate == "none") s.max_axis_sigma = s.max_axis_box_frac = std::numeric_limits<double>::infinity();
     // the catalogue's file: next to the grids, tagged by a non-production smoothing and a block average
     std::string tag;
     if (!res.production) tag += "_s" + gfmt(o.smooth_cells > 0 ? o.smooth_cells * cell : o.smooth_mpc) + "Mpc";
     if (k > 1) tag += "_avg" + std::to_string(k);
-    if (o.gate == "none") tag += "_gatenone";
+    if (gate == "none") tag += "_gatenone";   // (always named: an untagged file holds the ellipsoid gate's voids)
     if (o.python) tag += "_py";
     if (s.smoothing == "fourier") tag += "_fourier";
     // given --cache-dir (the app's), it is written there and one next to the grids is only read: nothing is
@@ -140,6 +141,7 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
     want.snap = in.snap;
     want.method = in.method;
     want.prefix = in.prefix;
+    if (in.box_known) want.frame = fr;
     std::string why;
     bool reuse = !o.force && read_catalogue(file.generic_string(), s, want, res.cat, res.src, res.extrema, why);
     if (!reuse && !o.force && !near_only.empty()) {   // one beside the data that matches (a run's own build)
@@ -162,6 +164,7 @@ CatalogueResult catalogue_for(const OutputInput& in, const CatalogueOptions& o, 
     say(who + ": " + in.root + ": " + std::to_string(fr.n) + "^" + std::to_string(in.dim) + " cells" +
         (k > 1 ? " (blocks of " + std::to_string(k) + " averaged)" : "") + ", sigma " + gfmt(s.sigma_cells) +
         " cells = " + gfmt(s.sigma_cells * fr.cell_mpc, 4) + " Mpc, footprint " + std::to_string(s.footprint) +
+        (in.box_known ? "" : " (no box found, cells of 1 Mpc: --box-mpc gives it)") +
         (fr.periodic ? "" : ", a region with edges") + (why == "no catalogue yet" || why.empty() ? "" : " (the file there was " + why + ")"));
     StageClock clock;
     Grid<float> rho = read_density(in, k);
@@ -223,7 +226,7 @@ void add_catalogue_options(po::options_description& opts, CatalogueOptions& o, I
         ("cache-dir", po::value(&o.cache_dir), "write catalogues here, never beside the data (a matching one beside the grids is still read); default: beside the grids when that folder is writable, else the cache")
         ("python", po::bool_switch(&o.python), "the void catalogue under the Python pipeline's rules (lamina voids --python)")
         ("smoothing", po::value(&o.smoothing), "the catalogue's smoothing of a periodic grid: real (default: three float32 passes as scipy's) or fourier (one product in Fourier space, the same kernel, rounded once; file tag _fourier)")
-        ("gate", po::value(&o.gate), "the resolution gate: ellipsoid (default) or none, without its largest-semi-axis clause (the ungated voids; LAMINA_VOID_GATE=none)");
+        ("gate", po::value(&o.gate), "the resolution gate: none (default), voids of any size, or ellipsoid, which leaves out those with a semi-axis over 10 smoothing lengths or half the box (the default under --python)");
 }
 
 }  // namespace lamina

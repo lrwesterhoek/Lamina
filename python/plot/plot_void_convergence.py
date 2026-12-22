@@ -6,9 +6,6 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 
 from dtfelib import config
 from dtfelib import settings, lamina
@@ -159,8 +156,8 @@ def estimator_table(est, path):
 
 def load_crossbox(args):
     """(b): the crossbox per-box results at the common sigma UNDER THIS PROCESS'S VOID GATE (plot_void_crossbox's own
-    file tag, sigma_tag: '_gatenone' under LAMINA_VOID_GATE=none); [] (said) when none is there. The gate matters:
-    rows (a) and (b) are R_v statistics, best taken ungated, so an ungated run must find the ungated files."""
+    file tag, sigma_tag: '_gateellipsoid' under that gate; one of the other gate is left out); [] (said) when none is
+    there. The gate matters: rows (a) and (b) are R_v statistics of one sample, so both must hold the same voids."""
     import plot_void_crossbox as cb
     d = Path(args.crossbox_dir).expanduser()
     tag = cb.sigma_tag(args.crossbox_smooth_mpc)
@@ -177,11 +174,6 @@ def load_crossbox(args):
     return out
 
 
-def no_panel(ax, text):
-    ax.text(0.5, 0.5, text, transform=ax.transAxes, ha="center", va="center", fontsize=8, color="0.3", wrap=True)
-    ax.set_xticks([]); ax.set_yticks([])
-
-
 def mass_summary(results, z):
     """(b) at z per box: (its crossbox result, the snapshot, its distinct voids' R_v, its row in the per-snapshot
     arrays)."""
@@ -196,129 +188,125 @@ def mass_summary(results, z):
     return rows
 
 
+SIZES = ("void radius $R_v$ [Mpc]", "$dn/d\\ln R_v$ [(100 Mpc)⁻³]")
+RATIO_BINS = np.linspace(0.4, 1.6, 31)
+
+
 def draw(z, grid, est, cross, args, sigma, path):
-    fig, axes = plt.subplots(3, 4, figsize=(19, 13))
-    colors = plt.cm.viridis(np.linspace(0.05, 0.8, 4))
-    # ---- (a) grid resolution
+    """One figure per question and quantity: '<path>_grid_<radius|offset|sizes|profile>', '_mass_<sizes|radius|evolution|
+    profile>' and '_estimator_<radius|offset|sizes|depth>'. A question without its data is said in the log and draws
+    nothing; the matched and unmatched counts are in the table beside the figures."""
+    at = style.at_redshift(z)
+
+    def done(fig, ax, name, *heading):
+        style.legend(ax)
+        style.title(ax, *heading)
+        style.save_figure(fig, style.part(path, name))
+
+    def sizes(ax, edges, dn, err, count, color, label):
+        ok = np.asarray(count) > 0
+        style.line(ax, np.sqrt(edges[1:] * edges[:-1])[ok], np.asarray(dn)[ok] * PER_VOLUME, err=np.asarray(err)[ok] * PER_VOLUME,
+                   color=color, label=label)
+
+    def sizes_axes(ax):
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        ax.set(xlabel=SIZES[0], ylabel=SIZES[1])
+        style.log_ticks(ax.xaxis)
+
+    def histogram(ax, values, bins, color, label=None, **kw):
+        ax.hist(values[np.isfinite(values)], bins=bins, histtype="step", lw=1.8, color=color, label=label, **kw)
+
+    def profile_axes(ax):
+        style.level(ax, 1)
+        ax.set(xlabel="distance from the centre r/$R_v$", ylabel=style.MAP_LABELS["density"])
+
+    # ---- (a) grid resolution, the same particles
     if grid is None:
-        for ax in axes[0]:
-            no_panel(ax, f"(a) no grids at z = {z:g}")
+        print(f"  (a) grid resolution: no grids at z = {z:g}, no figures")
     else:
-        for c, lev in zip(colors, grid["levels"]):
-            lab = f"{lev['n_grid']}$^3$" + ("" if lev["factor"] == 1 else f" (x{lev['factor']} block mean)")
-            s = lev["summary"]
-            if s is not None:
+        what = ("grid resolution", args.sim, at)
+        figs = {k: style.line_figure() for k in ("radius", "offset", "sizes", "profile")}
+        for c, lev in zip(style.shades(len(grid["levels"])), grid["levels"]):
+            lab = f"{lev['n_grid']}³ grid"
+            if lev["summary"] is not None:
                 m = lev["match"]
                 ok = m["test"] >= 0
-                ratio = m["ratio"][ok]
-                axes[0, 0].hist(ratio[np.isfinite(ratio)], bins=np.linspace(0.4, 1.6, 31), histtype="step", lw=1.5,
-                                color=c, label=f"{lab}: {s['ratio_pct'][1]:.3f}, {s['n_matched']}/{s['n_ref']} matched")
-                axes[0, 1].hist(m["dist_mpc"][ok] / sigma, bins=np.linspace(0, args.match_sigma, 21), histtype="step",
-                                lw=1.5, color=c, label=f"{lab}: unmatched {s['frac_ref_unmatched']:.0%} native, "
-                                                       f"{s['frac_test_unmatched']:.0%} coarse")
+                histogram(figs["radius"][1], m["ratio"][ok], RATIO_BINS, c, lab)
+                histogram(figs["offset"][1], m["dist_mpc"][ok] / sigma, np.linspace(0, args.match_sigma, 21), c, lab)
             d = lev["dn"]
-            mid = np.sqrt(d["edges"][1:] * d["edges"][:-1])
-            ok = d["count"] > 0
-            axes[0, 2].errorbar(mid[ok], d["dn"][ok] * PER_VOLUME, yerr=d["err"][ok] * PER_VOLUME, fmt="o-", ms=3, capsize=2,
-                                color=c, label=f"{lab} (n={lev['r_v'].size})")
+            sizes(figs["sizes"][1], d["edges"], d["dn"], d["err"], d["count"], c, lab)
             st = lev["stack"]
-            mean = st["density"]["mean"][0]
-            if np.isfinite(mean).any():
-                axes[0, 3].plot(st["bins"], mean, color=c, lw=1.5, label=f"{lab} ({int(st['count'][0])} voids)")
-                axes[0, 3].fill_between(st["bins"], st["density"]["lo"][0], st["density"]["hi"][0], color=c, alpha=0.2)
-            else:
-                axes[0, 3].plot([], [], color=c, ls=":", label=f"{lab}: too few voids")
-        axes[0, 0].axvline(1.0, color="gray", lw=0.7, ls=":")
-        axes[0, 0].set_xlabel(r"$R_v$(coarse) / $R_v$(native), matched voids"); axes[0, 0].set_ylabel("voids")
-        axes[0, 1].set_xlabel(r"centre offset / $\sigma$"); axes[0, 1].set_ylabel("voids")
-        axes[0, 2].set_xscale("log"); axes[0, 2].set_yscale("log")
-        axes[0, 2].set_xlabel(r"$R_v$ [Mpc]"); axes[0, 2].set_ylabel(r"$dn/d\ln R_v$ per $(100\,$Mpc$)^3$")
-        axes[0, 3].axhline(1.0, color="gray", lw=0.7, ls=":")
-        axes[0, 3].set_xlabel(r"$r / R_v$"); axes[0, 3].set_ylabel(r"$\rho/\bar\rho$ (stacked)")
-        style.set_title(axes[0, 0], f"(a) grid resolution, same particles, sigma {sigma:.4g} Mpc")
-        style.set_title(axes[0, 3], f"R_v {args.rv_range[0]:g}-{args.rv_range[1]:g} sigma")
-        for ax in axes[0]:
-            ax.grid(alpha=0.3); ax.legend(fontsize=7)
+            if np.isfinite(st["density"]["mean"][0]).any():
+                style.line(figs["profile"][1], st["bins"], st["density"]["mean"][0], color=c, label=lab, marker=None,
+                           band=(st["density"]["lo"][0], st["density"]["hi"][0]))
+        style.level(figs["radius"][1], x=1)
+        figs["radius"][1].set(xlabel=f"$R_v$ / $R_v$ on the {grid['levels'][0]['n_grid']}³ grid", ylabel="number of voids")
+        figs["offset"][1].set(xlabel="distance between the centres / smoothing length", ylabel="number of voids")
+        sizes_axes(figs["sizes"][1])
+        profile_axes(figs["profile"][1])
+        for name, (fig, ax) in figs.items():
+            done(fig, ax, f"grid_{name}", *what)
     # ---- (b) mass resolution (other boxes, common sigma)
     rows = mass_summary(cross, z) if cross else []
     if not rows:
-        why = "no crossbox products" if not cross else f"no box has a snapshot at z = {z:g}"
-        for ax in axes[1]:
-            no_panel(ax, f"(b) mass resolution not drawn: {why}\n(plot_void_crossbox.py at sigma "
-                         f"{args.crossbox_smooth_mpc:g} Mpc; --crossbox-dir)")
+        print("  (b) particle mass: " + ("no products of plot_void_crossbox.py at a smoothing of "
+              f"{args.crossbox_smooth_mpc:g} Mpc (--crossbox-dir)" if not cross else f"no box has a snapshot at z = {z:g}") + ", no figures")
     else:
         sig_b = float(cross[0]["sigma_mpc"])
-        bc = dict(zip([r["sim"] for r in cross], plt.cm.tab10(np.arange(len(cross)))))
-        for r, snap, rv, j in rows:                      # lamina population's dn/dlnR_v and R_v percentiles
-            sim = r["sim"]
-            e_b = np.asarray(r["dn_edges_mpc"][j], float)
-            m_b = np.sqrt(e_b[1:] * e_b[:-1])
-            ok = np.asarray(r["dn_count"][j]) > 0
-            axes[1, 0].errorbar(m_b[ok], r["dn_dlnr"][j][ok] * PER_VOLUME, yerr=r["dn_dlnr_err"][j][ok] * PER_VOLUME,
-                                fmt="o-", ms=3, capsize=2, color=bc[sim], label=f"{sim} (n={rv.size})")
+        bc = dict(zip([str(r["sim"]) for r in cross], style.shades(len(cross)) if len(cross) > len(style.COLORS) else style.COLORS))
+        figs = {k: style.line_figure() for k in ("sizes", "radius", "evolution", "profile")}
+        for r, _snap, rv, j in rows:                     # lamina population's dn/dlnR_v and R_v percentiles
+            sim = str(r["sim"])
+            sizes(figs["sizes"][1], np.asarray(r["dn_edges_mpc"][j], float), r["dn_dlnr"][j], r["dn_dlnr_err"][j], r["dn_count"][j],
+                  bc[sim], sim)
             if rv.size:
-                axes[1, 1].hist(rv / sig_b, bins=np.linspace(0, 10, 26), density=True, histtype="step", lw=1.5,
-                                color=bc[sim], label=f"{sim}: median {float(r['r_v_pct'][j][1]):.3g} Mpc")
+                histogram(figs["radius"][1], rv / sig_b, np.linspace(0, 10, 26), bc[sim], sim, density=True)
+        zs = []
         for r in cross:
-            zz = np.asarray(r["redshift"], float)
-            ok = np.isfinite(zz)
-            pc = np.asarray(r["r_v_pct"], float)
-            axes[1, 2].plot(zz[ok], pc[ok, 1], "o-", ms=4, color=bc[r["sim"]], label=str(r["sim"]))
-            axes[1, 2].fill_between(zz[ok], pc[ok, 0], pc[ok, 2], color=bc[r["sim"]], alpha=0.12)
+            sim, zz = str(r["sim"]), np.asarray(r["redshift"], float)
+            lo, med, hi = np.asarray(r["r_v_pct"], float).T
+            zs.extend(zz[np.isfinite(zz)])
+            style.line(figs["evolution"][1], 1 + zz, med, color=bc[sim], label=sim, band=(lo, hi))
             i = int(np.argmin(np.abs(np.asarray(r["pz_target"], float) - z)))
             if abs(float(r["pz_target"][i]) - z) < 1e-9 and np.isfinite(r["pz_density_mean"][i]).any():
-                axes[1, 3].plot(r["pz_bins"], r["pz_density_mean"][i], color=bc[r["sim"]], lw=1.5,
-                                label=f"{r['sim']} ({int(r['pz_count'][i])} voids)")
-                axes[1, 3].fill_between(r["pz_bins"], r["pz_density_lo"][i], r["pz_density_hi"][i], color=bc[r["sim"]],
-                                        alpha=0.2)
-        axes[1, 0].set_xscale("log"); axes[1, 0].set_yscale("log")
-        axes[1, 0].set_xlabel(r"$R_v$ [Mpc]"); axes[1, 0].set_ylabel(r"$dn/d\ln R_v$ per $(100\,$Mpc$)^3$")
-        axes[1, 1].set_xlabel(r"$R_v / \sigma$"); axes[1, 1].set_ylabel("pdf")
-        axes[1, 2].set_xlabel("redshift z"); axes[1, 2].set_ylabel(r"median $R_v$ [Mpc] (16-84%)")
-        axes[1, 2].invert_xaxis()
-        axes[1, 3].axhline(1.0, color="gray", lw=0.7, ls=":")
-        axes[1, 3].set_xlabel(r"$r / R_v$"); axes[1, 3].set_ylabel(r"$\rho/\bar\rho$ (stacked)")
-        style.set_title(axes[1, 0], f"(b) particle mass: boxes at sigma {sig_b:.5g} Mpc (different ICs)")
-        for ax in axes[1]:
-            ax.grid(alpha=0.3); ax.legend(fontsize=7)
+                style.line(figs["profile"][1], r["pz_bins"], r["pz_density_mean"][i], color=bc[sim], label=sim, marker=None,
+                           band=(r["pz_density_lo"][i], r["pz_density_hi"][i]))
+        sizes_axes(figs["sizes"][1])
+        figs["radius"][1].set(xlabel="void radius $R_v$ / smoothing length", ylabel="probability density")
+        style.redshift_axis(figs["evolution"][1], np.unique(zs))
+        figs["evolution"][1].set_ylabel("median void radius $R_v$ [Mpc]")
+        profile_axes(figs["profile"][1])
+        for name, (fig, ax) in figs.items():
+            done(fig, ax, f"mass_{name}", "particle mass", None if name == "evolution" else at)
     # ---- (c) estimator
     if est is None:
-        for ax in axes[2]:
-            no_panel(ax, f"(c) estimator not drawn: no snapshot at z = {z:g}\nwith both DTFE (output.*) and "
-                         "PS-DTFE (ps_output.*) grids")
+        print(f"  (c) estimator: no snapshot at z = {z:g} with both DTFE and PS-DTFE grids, no figures")
     else:
-        m, s = est["match"], est["summary"]
+        what = ("DTFE and PS-DTFE", args.sim, at)
+        m = est["match"]
         ok = m["test"] >= 0
-        ratio = m["ratio"][ok]
-        axes[2, 0].hist(ratio[np.isfinite(ratio)], bins=np.linspace(0.4, 1.6, 31), histtype="step", lw=1.5,
-                        color="tab:blue", label=f"median {s['ratio_pct'][1]:.3f}, {s['n_matched']}/{s['n_ref']} matched")
-        axes[2, 0].axvline(1.0, color="gray", lw=0.7, ls=":")
-        axes[2, 0].set_xlabel(r"$R_v$(DTFE) / $R_v$(PS-DTFE), matched voids")
-        axes[2, 1].scatter(m["delta_ref"][ok], m["delta_test"][ok], s=8, color="tab:blue")
-        lim = [min(-1.0, np.nanmin(m["delta_ref"]) if m["delta_ref"].size else -1.0), 0.0]
-        axes[2, 1].plot(lim, lim, color="gray", lw=0.7, ls=":")
-        axes[2, 1].set_xlabel(r"central $\delta$ PS-DTFE"); axes[2, 1].set_ylabel(r"central $\delta$ DTFE")
-        for rv, d, lab, c in ((est["r_v_ps"], est["dn_ps"], "PS-DTFE", "tab:blue"),
-                              (est["r_v_dtfe"], est["dn_dtfe"], "DTFE", "tab:orange")):
-            mid = np.sqrt(d["edges"][1:] * d["edges"][:-1])
-            okd = d["count"] > 0
-            axes[2, 2].errorbar(mid[okd], d["dn"][okd] * PER_VOLUME, yerr=d["err"][okd] * PER_VOLUME, fmt="o-", ms=3, capsize=2,
-                                color=c, label=f"{lab} (n={rv.size})")
-        axes[2, 2].set_xscale("log"); axes[2, 2].set_yscale("log")
-        axes[2, 2].set_xlabel(r"$R_v$ [Mpc]"); axes[2, 2].set_ylabel(r"$dn/d\ln R_v$ per $(100\,$Mpc$)^3$")
-        axes[2, 3].hist(m["dist_mpc"][ok] / sigma, bins=np.linspace(0, args.match_sigma, 21), histtype="step", lw=1.5,
-                        color="tab:blue", label=f"unmatched: {s['frac_ref_unmatched']:.0%} PS, {s['frac_test_unmatched']:.0%} DTFE")
-        axes[2, 3].set_xlabel(r"centre offset / $\sigma$")
-        sets = est.get("sets", {"ps": "ps", "dtfe": "dtfe"})
-        style.set_title(axes[2, 0], f"(c) estimator, snapshot {est['snap']} (grid sets {sets['ps']} / {sets['dtfe']})")
-        for ax in axes[2]:
-            ax.grid(alpha=0.3)
-            if ax.get_legend_handles_labels()[0]:
-                ax.legend(fontsize=7)
-    style.set_suptitle(fig, f"{args.sim}: void statistics against grid, particle mass and estimator, z = {z:g}")
-    fig.tight_layout()
-    style.save_figure(fig, path)
-    plt.close(fig)
+        fig, ax = style.line_figure()
+        histogram(ax, m["ratio"][ok], RATIO_BINS, style.COLORS[0])
+        style.level(ax, x=1)
+        ax.set(xlabel="$R_v$ in DTFE / $R_v$ in PS-DTFE", ylabel="number of voids")
+        done(fig, ax, "estimator_radius", *what)
+        fig, ax = style.line_figure()
+        histogram(ax, m["dist_mpc"][ok] / sigma, np.linspace(0, args.match_sigma, 21), style.COLORS[0])
+        ax.set(xlabel="distance between the centres / smoothing length", ylabel="number of voids")
+        done(fig, ax, "estimator_offset", *what)
+        fig, ax = style.map_figure()
+        ax.scatter(m["delta_ref"][ok], m["delta_test"][ok], s=10, lw=0, color=style.COLORS[0], alpha=0.7)
+        low = min(-1.0, np.nanmin(m["delta_ref"]) if m["delta_ref"].size else -1.0)
+        ax.plot([low, 0], [low, 0], color=style.MUTED, lw=1, ls=(0, (4, 3)), zorder=1)
+        ax.set(xlabel=style.MAP_LABELS["delta"] + " at the centre, PS-DTFE", ylabel=style.MAP_LABELS["delta"] + " at the centre, DTFE",
+               aspect="equal")
+        done(fig, ax, "estimator_depth", *what)
+        fig, ax = style.line_figure()
+        for d, lab, c in ((est["dn_ps"], "PS-DTFE", style.COLORS[0]), (est["dn_dtfe"], "DTFE", style.COLORS[1])):
+            sizes(ax, d["edges"], d["dn"], d["err"], d["count"], c, lab)
+        sizes_axes(ax)
+        done(fig, ax, "estimator_sizes", *what)
 
 
 def summary_lines(z, snap, grid, est, cross, sigma):
@@ -453,7 +441,7 @@ def main(argv=None):
     table.write_text("\n".join(lines) + "\n")
     np.savez_compressed(out_dir / f"convergence_{name}.npz", sigma_mpc=sigma, factors=np.array(args.factors),
                         match_sigma=args.match_sigma, grid_set=np.array(name), **arrays)
-    print(f"-> {out_dir}: {', '.join(q.name for q in written)}, {table.name}, convergence_{name}.npz")
+    print(f"-> {out_dir}: {', '.join(f'{q.stem}_*.png' for q in written)}, {table.name}, convergence_{name}.npz")
 
 
 if __name__ == "__main__":

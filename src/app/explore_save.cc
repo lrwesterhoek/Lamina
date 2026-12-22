@@ -116,8 +116,8 @@ const std::map<std::string, std::string>& preset_tips() {
     static const std::map<std::string, std::string> t{
         {"standard", "What Save image and Save figure always wrote: title, axes in Mpc, colour bar, arrows, void "
                      "outlines and critical points as on screen, PNG at 200 dpi, cropped tight"},
-        {"publication", "Everything on, as a vector PDF (the text stays text, editable) in the figure scripts' serif "
-                        "style; a PNG or TIFF chosen in the file dialog gets 300 dpi"},
+        {"publication", "Everything on, as a vector PDF (the text stays text, editable) with serif text; a PNG or "
+                        "TIFF chosen in the file dialog gets 300 dpi"},
         {"bare", "Only the map and the contour lines it shows: no frame, axes, title, colour bar, arrows or outlines; "
                  "one data pixel per image pixel, the colours and range as on screen"},
         {"slide", "Everything on with fonts 1.8 times larger, for a projector"},
@@ -697,8 +697,8 @@ OptionsDialog::OptionsDialog(QWidget* parent, const json::object& opts, const Co
     font_scale_->setSuffix(" %");
     font_scale_->setToolTip("Every text of the figure scaled by this");
     form->addRow("Font size", font_scale_);
-    serif_ = new QCheckBox("Serif text, as the figure scripts");
-    serif_->setToolTip("Serif text with Computer Modern maths: the look of the paper figures the scripts make");
+    serif_ = new QCheckBox("Serif text");
+    serif_->setToolTip("Serif text with Computer Modern maths, as in many papers");
     pv->addWidget(serif_);
     transparent_ = new QCheckBox("Transparent background");
     transparent_->setToolTip("No white behind the axes and text (PNG, TIFF, PDF, SVG)");

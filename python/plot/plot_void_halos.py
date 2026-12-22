@@ -8,12 +8,10 @@ import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from pathlib import Path
 
 import numpy as np
-import matplotlib.pyplot as plt
 
 from dtfelib import config, lamina, settings
 from dtfelib import figures as style
 from dtfelib.cli import make_parser, add_snaps_arg, add_out_arg, add_list_arg, use_data_root
-from dtfelib.figures import save_figure
 
 OUTPUT_DIR = Path(config.figures_path("void_halos"))
 
@@ -66,20 +64,6 @@ def lamina_args(args) -> list:
 
 # ---------------------------------------------------------------------------------------------------------- labels
 
-def _mass(m: float) -> str:
-    e = int(np.floor(np.log10(m)))
-    c = m / 10 ** e
-    return f"10^{{{e}}}" if abs(c - 1) < 1e-6 else f"{c:.2g}\\times10^{{{e}}}"
-
-
-def mass_labels(t) -> list:
-    """One label per mass row of the stacks: each lower edge's bin (the last open), then every kept halo."""
-    e = np.asarray(t["mass_edges"], float)
-    out = [f"${_mass(lo)}$–${_mass(hi)}\\,M_\\odot$" for lo, hi in zip(e[:-1], e[1:])]
-    out.append(f"$\\geq{_mass(e[-1])}\\,M_\\odot$")
-    return out + ["all halos"]
-
-
 def size_labels(t) -> list:
     e = np.asarray(t["edges"], float)
     rad = "R_v" if t["@radius"] == "r_v" else "R_{\\rm eff}"
@@ -89,18 +73,13 @@ def size_labels(t) -> list:
 
 
 def _xlabel(t) -> str:
-    return "$r / R_v$" if t["@radius"] == "r_v" else "$r / R_{\\rm eff}$"
+    return "distance from the centre r/$R_v$" if t["@radius"] == "r_v" else "distance from the centre r/$R_\\mathrm{eff}$"
 
 
-def _band(ax, x, s, color, label=None, ls="-", lw=1.6):
+def _band(ax, x, s, color, label=None, ls="-", lw=1.8):
     """A stack's value with its 16-84% bootstrap band: s[..., 0] value, s[..., 1:3] band."""
-    ok = np.isfinite(s[:, 0])
-    if not ok.any():
-        return
-    ax.plot(x[ok], s[ok, 0], ls, color=color, lw=lw, label=label)
-    b = ok & np.isfinite(s[:, 1]) & np.isfinite(s[:, 2])
-    if b.any():
-        ax.fill_between(x[b], s[b, 1], s[b, 2], color=color, alpha=0.18, lw=0)
+    if np.isfinite(s[:, 0]).any():
+        style.line(ax, x, s[:, 0], color=color, label=label, ls=ls, lw=lw, marker=None, band=(s[:, 1], s[:, 2]))
 
 
 def _rows_with_voids(t) -> list:
@@ -110,70 +89,48 @@ def _rows_with_voids(t) -> list:
 
 # ---------------------------------------------------------------------------------------------------------- figures
 
-def plot_profiles(t, title, path):
-    """Halo number profiles n_h / n_bar per mass bin, the matter profile dashed, one panel per void-size row."""
+def plot_profiles(t, where, path):
+    """Halo number profiles n_h / n_bar per mass bin with the matter profile dashed: '<path>_size<k>' per void-size row,
+    '<path>_all' for every void."""
     rows = _rows_with_voids(t)
-    if not rows:
-        return False
-    x, sh, sm = t["x_mid"], t["stack_halo"], t["stack_matter"]
-    ml, sl = mass_labels(t), size_labels(t)
-    colors = plt.cm.viridis(np.linspace(0.1, 0.85, len(ml) - 1)).tolist() + ["black"]
-    fig, axes = plt.subplots(1, len(rows), figsize=(4.6 * len(rows), 4.6), sharey=True, squeeze=False)
-    for ax, b in zip(axes[0], rows):
-        for m in range(len(ml)):
-            _band(ax, x, sh[b, m], colors[m], ml[m], lw=2.2 if m == len(ml) - 1 else 1.5)
-        _band(ax, x, sm[b], "gray", "matter", ls="--")
-        ax.axhline(1.0, color="gray", lw=0.7, ls=":")
-        ax.axvline(1.0, color="gray", lw=0.7, ls=":")
-        ax.set_title(f"{sl[b]} ({int(t['size_count'][b])} voids)", fontsize=10)
-        ax.set_xlabel(_xlabel(t))
-        ax.set_xlim(0, float(t["@x_max"]))
-    axes[0][0].set_ylabel(r"$n_h(r) / \bar n_h$  ($\rho / \bar\rho$ dashed)")
-    axes[0][0].legend(fontsize=8, loc="lower right")
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
-    return True
+    ml, sl = style.mass_labels(t["mass_edges"]), size_labels(t)
+    for b in rows:
+        fig, ax = style.line_figure()
+        for m, color in enumerate(style.bin_colours(len(ml))):
+            _band(ax, t["x_mid"], t["stack_halo"][b, m], color, ml[m])
+        _band(ax, t["x_mid"], t["stack_matter"][b], style.MUTED, "matter", ls="--")
+        style.level(ax, 1)
+        style.level(ax, x=1)
+        ax.set(xlabel=_xlabel(t), ylabel="halos around the voids / the box's mean", xlim=(0, float(t["@x_max"])))
+        style.finish(fig, ax, style.part(path, style.bin_name(b, len(sl), "size")), sl[b], *where)
+    return bool(rows)
 
 
-def plot_bias(t, title, path):
-    """Halo bias delta_h / delta_m per shell (where |delta_m| >= the threshold) and its linear fit, per mass bin."""
+def plot_bias(t, where, path):
+    """Halo bias delta_h / delta_m per shell (where |delta_m| >= the threshold) and its linear fit, dashed:
+    '<path>_mass<k>' per mass bin, '<path>_all' for every halo; the fits are in the log."""
     rows = _rows_with_voids(t)
     if not rows:
         return False
     x, sb, fit = t["x_mid"], t["stack_bias"], t["stack_bias_fit"]
-    ml, sl = mass_labels(t), size_labels(t)
-    colors = plt.cm.plasma(np.linspace(0.05, 0.8, max(len(rows) - 1, 1))).tolist()[:len(rows) - 1] + ["black"]
-    nm = len(ml)
-    fig, axes = plt.subplots(1, nm, figsize=(4.2 * nm, 4.4), sharey=True, squeeze=False)
-    fx = float(t["@fit_x"])
-    for m, ax in enumerate(axes[0]):
-        for c, b in zip(colors, rows):
-            _band(ax, x, sb[b, m], c, sl[b], lw=2.0 if b == len(t["size_count"]) - 1 else 1.3)
-            f = fit[b, m]
-            if np.isfinite(f[0]):
-                ax.hlines(f[0], 0, fx, color=c, lw=0.9, ls="--")
-        ax.axhline(1.0, color="gray", lw=0.7, ls=":")
-        ax.set_title(ml[m], fontsize=10)
-        ax.set_xlabel(_xlabel(t))
-        ax.set_xlim(0, float(t["@x_max"]))
-        f_all = fit[len(t["size_count"]) - 1, m]
-        if np.isfinite(f_all[0]):
-            ax.text(0.03, 0.95, f"fit (all voids, $x\\leq${fx:g}): $b$ = {f_all[0]:.2f} [{f_all[1]:.2f}, {f_all[2]:.2f}]",
-                    transform=ax.transAxes, fontsize=8, va="top", bbox=dict(fc="white", alpha=0.8, lw=0))
-    vals = np.concatenate([sb[b, m, :, 0] for b in rows for m in range(nm)] + [fit[b, :, 0] for b in rows])
+    ml, sl = style.mass_labels(t["mass_edges"]), size_labels(t)
+    vals = np.concatenate([sb[b, m, :, 0] for b in rows for m in range(len(ml))] + [fit[b, :, 0] for b in rows])
     vals = vals[np.isfinite(vals)]
-    if vals.size:
-        lo, hi = min(-1.0, float(np.percentile(vals, 5))), max(3.0, float(np.percentile(vals, 95)))
-        pad = 0.1 * (hi - lo)
-        axes[0][0].set_ylim(lo - pad, hi + pad)        # a shell where delta_m just passes the threshold can spike
-    axes[0][0].set_ylabel(r"$b = \delta_h / \delta_m$" + f"  ($|\\delta_m|\\geq${float(t['@bias_min_delta']):g})")
-    axes[0][0].legend(fontsize=8, loc="lower right")
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
+    for m, name in enumerate(ml):
+        fig, ax = style.line_figure()
+        for color, b in zip(style.bin_colours(len(sl)), range(len(sl))):
+            if b not in rows:
+                continue
+            _band(ax, x, sb[b, m], color, sl[b])
+            if np.isfinite(fit[b, m][0]):
+                ax.hlines(fit[b, m][0], 0, float(t["@fit_x"]), color=color, lw=1.2, ls="--")
+        style.level(ax, 1)
+        style.dashed(ax, "linear fit")
+        ax.set(xlabel=_xlabel(t), ylabel="halo bias $δ_h/δ_m$", xlim=(0, float(t["@x_max"])))
+        if vals.size:                                  # a shell where delta_m just passes the threshold can spike
+            lo, hi = min(-1.0, float(np.percentile(vals, 5))), max(3.0, float(np.percentile(vals, 95)))
+            ax.set_ylim(lo - 0.1 * (hi - lo), hi + 0.1 * (hi - lo))
+        style.finish(fig, ax, style.part(path, style.bin_name(m, len(ml), "mass")), name, *where)
     return True
 
 
@@ -194,51 +151,53 @@ def _poisson_1sigma(n):
     return lo, hi
 
 
-def plot_hmf(t, title, path):
-    """dn/dlog10 M of the halos within --hmf-x R of a void (the union of those spheres) against the whole box."""
+def plot_hmf(t, where, path):
+    """'<path>_counts': dn/dlog10 M of the halos within --hmf-x R of a void (the union of those spheres) and in the whole
+    box; '<path>_ratio': the one over the other."""
     e = np.asarray(t["hmf_log10_edges"], float)
     if len(e) < 2:
         return False
     dlog = np.diff(e)
-    mid = 0.5 * (e[:-1] + e[1:])
+    mass = 10 ** (0.5 * (e[:-1] + e[1:]))
     nb, nv = np.asarray(t["hmf_box_count"], float), np.asarray(t["hmf_void_count"], float)
     vb, vv = float(t["@box_volume_mpc3"]), float(t["@union_volume_mpc3"])
-    fig, (a1, a2) = plt.subplots(2, 1, figsize=(7, 7), sharex=True, gridspec_kw=dict(height_ratios=(2.2, 1)))
-    for n, vol, c, lab in ((nb, vb, "black", "whole box"),
-                           (nv, vv, "tab:blue", f"within {float(t['@hmf_x']):g} {_hmf_radius_label(t)} of a void "
-                                                f"({100 * vv / vb:.1f}% of the volume)")):
+    inside = f"within {float(t['@hmf_x']):g} {_hmf_radius_label(t)} of a void"
+    has = np.flatnonzero(nb > 0)
+
+    def mass_axis(ax):
+        ax.set_xscale("log")
+        ax.set_xlabel("halo mass [$M_⊙$]")
+        if has.size:
+            ax.set_xlim(10 ** (e[has[0]] - 0.5 * dlog[has[0]]), 10 ** (e[has[-1] + 1] + 0.5 * dlog[has[-1]]))
+
+    fig, ax = style.line_figure()
+    for n, vol, c, lab in ((nb, vb, style.INK, "whole box"), (nv, vv, style.COLORS[0], inside)):
         ok = n > 0
         if vol > 0 and ok.any():
-            y = np.where(ok, n / vol / dlog, np.nan)              # an empty bin breaks the line
             lo, hi = _poisson_1sigma(n)
-            a1.errorbar(10 ** mid, y, yerr=[np.where(ok, (n - lo) / vol / dlog, np.nan),
-                                            np.where(ok, (hi - n) / vol / dlog, np.nan)],
-                        fmt="o-", ms=3, color=c, lw=1.2, capsize=2, label=lab)
-    a1.set_xscale("log"); a1.set_yscale("log")
-    has = np.flatnonzero(nb > 0)
-    if has.size:
-        a1.set_xlim(10 ** (e[has[0]] - 0.5 * dlog[has[0]]), 10 ** (e[has[-1] + 1] + 0.5 * dlog[has[-1]]))
-    a1.set_ylabel(r"$dn / d\log_{10} M$  [Mpc$^{-3}$]")
-    a1.legend(fontsize=9)
+            style.line(ax, mass, np.where(ok, n / vol / dlog, np.nan), color=c, label=lab,
+                       err=[(n - lo) / vol / dlog, (hi - n) / vol / dlog])
+    ax.set_yscale("log")
+    mass_axis(ax)
+    ax.set_ylabel("$dn/d\\log_{10}M$ [Mpc⁻³]")
+    style.finish(fig, ax, style.part(path, "counts"), "halo masses", *where)
+
     ok = (nb > 0) & (nv > 0) & (vv > 0)
-    if ok.any():
-        r = (nv[ok] / vv) / (nb[ok] / vb)
-        err = r * np.sqrt(1 / nv[ok] + 1 / nb[ok])
-        a2.errorbar(10 ** mid[ok], r, yerr=err, fmt="o-", ms=3, color="tab:blue", capsize=2)
-    a2.axhline(1.0, color="gray", lw=0.7, ls=":")
-    a2.set_xscale("log")
-    a2.set_ylabel("void / box")
-    a2.set_xlabel(f"halo mass ({t['@mass']}) [$M_\\odot$]")
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
+    if not ok.any():
+        return True                                    # no halo in the voids: nothing to compare
+    fig, ax = style.line_figure()
+    r = (nv[ok] / vv) / (nb[ok] / vb)
+    style.line(ax, mass[ok], r, err=r * np.sqrt(1 / nv[ok] + 1 / nb[ok]), color=style.COLORS[0])
+    style.level(ax, 1)
+    mass_axis(ax)
+    ax.set_ylabel(f"halos {inside} / in the box")
+    style.finish(fig, ax, style.part(path, "ratio"), "halo masses", *where)
     return True
 
 
-def plot_census(t, title, path):
-    """Per census radius: the distribution of halo counts within x R of each void centre against random spheres of
-    the same radii (cumulative), per mass bin; the empty fractions in the legend."""
+def plot_census(t, where, path):
+    """'<path>_x<X>' per census radius: the distribution (cumulative) of halo counts within X R of each void centre,
+    against random spheres of the same radii (dashed), per mass bin; the empty fractions go to the log."""
     cx = np.asarray(t["census_x"], float)
     cc = np.asarray(t["census_counts"])               # (nv, ncx, NM)
     rc = np.asarray(t["random_counts"]) if "random_counts" in t else None   # (nv, K, ncx, NM)
@@ -246,62 +205,50 @@ def plot_census(t, title, path):
     rempty = np.asarray(t["random_empty_fraction"]) if rc is not None else None
     if cc.size == 0:
         return False
-    ml = mass_labels(t)
-    colors = plt.cm.viridis(np.linspace(0.1, 0.85, len(ml) - 1)).tolist() + ["black"]
-    fig, axes = plt.subplots(1, len(cx), figsize=(4.6 * len(cx), 4.4), squeeze=False)
-    for j, ax in enumerate(axes[0]):
-        for m in range(len(ml)):
-            v = np.sort(cc[:, j, m])
-            ax.step(np.concatenate([[0], v]), np.linspace(0, 1, len(v) + 1), where="post", color=colors[m], lw=1.6,
-                    label=f"{ml[m]}: {100 * empty[j, m]:.0f}% empty"
-                          + (f" (random {100 * rempty[j, m]:.0f}%)" if rc is not None else ""))
-            if rc is not None:
-                r = np.sort(rc[:, :, j, m].ravel())
-                ax.step(np.concatenate([[0], r]), np.linspace(0, 1, len(r) + 1), where="post", color=colors[m],
-                        lw=1.0, ls="--")
-        ax.set_xscale("symlog", linthresh=1)
+    ml = style.mass_labels(t["mass_edges"])
+    for j, x in enumerate(cx):
+        fig, ax = style.line_figure()
+        for m, color in enumerate(style.bin_colours(len(ml))):
+            for counts, kw in ((cc[:, j, m], dict(lw=1.8, label=ml[m])), (None if rc is None else rc[:, :, j, m].ravel(), dict(lw=1, ls="--"))):
+                if counts is not None:
+                    v = np.sort(counts)
+                    ax.step(np.concatenate([[0], v]), np.linspace(0, 1, len(v) + 1), where="post", color=color, **kw)
+        if rc is not None:
+            style.dashed(ax, "around random points")
         top = max(int(cc[:, j, :].max()), int(rc[:, :, j, :].max()) if rc is not None else 0)
-        ax.set_xlim(-0.2, max(2.0, 1.3 * top))
-        ax.set_xlabel(f"halos within {cx[j]:g} $R$")
-        ax.set_title(f"$x$ = {cx[j]:g}" + (" (dashed: random spheres)" if rc is not None else ""), fontsize=10)
-        ax.legend(fontsize=7, loc="lower right")
-    axes[0][0].set_ylabel("fraction of spheres with at most N halos")
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
+        ax.set_xscale("symlog", linthresh=1)
+        ax.set(xlabel=f"number of halos within {x:g} void radii", ylabel="spheres with at most that many", xlim=(-0.2, max(2.0, 1.3 * top)))
+        style.percent(ax.yaxis)
+        print(f"    without a halo within {x:g} R: " + ", ".join(f"{100 * empty[j, m]:.0f}%" + (f" (random {100 * rempty[j, m]:.0f}%)" if rc is not None else "")
+                                                                 for m in range(len(ml))) + " per mass bin, all halos last")
+        style.finish(fig, ax, style.part(path, f"x{x:g}"), "halos in the voids", *where)
     return True
 
 
-def plot_massive(t, title, path):
-    """The most massive halo within the census's outer radius against the void radius, and how far the nearest halo
-    above each --massive mass lies (cumulative, in R)."""
+def plot_massive(t, where, path):
+    """'<path>_mass': the most massive halo within the census's outer radius against the void radius; '<path>_distance':
+    how far the nearest halo above each --massive mass lies (cumulative, in R)."""
     mm, R = np.asarray(t["max_mass_msun"], float), np.asarray(t["r_mpc"], float)
     near, thr = np.asarray(t["nearest_massive_x"], float), np.asarray(t["massive_msun"], float)
-    within2 = np.asarray(t["nearest_massive_within2"], float)
     if len(R) == 0:
         return False
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.6))
+    fig, ax = style.map_figure()
     ok = np.isfinite(mm)
-    sc = a1.scatter(R[ok], mm[ok], s=10, c=np.asarray(t["delta_c"], float)[ok], cmap="viridis", alpha=0.8)
-    fig.colorbar(sc, ax=a1, fraction=0.046, pad=0.04).set_label(r"$\delta_c$ at the void centre")
-    a1.set_yscale("log")
-    a1.set_xlabel("void radius [Mpc]")
-    a1.set_ylabel(f"most massive halo within {float(np.max(t['census_x'])):g} $R$ [$M_\\odot$]")
-    a1.set_title(f"{int((~ok).sum())} of {len(R)} voids have none", fontsize=10)
-    for k, m in enumerate(thr):
+    dots = ax.scatter(R[ok], mm[ok], s=14, lw=0, c=np.asarray(t["delta_c"], float)[ok], cmap="magma")
+    fig.colorbar(dots, ax=ax, label=style.MAP_LABELS["delta"] + " at the centre")
+    ax.set_yscale("log")
+    ax.set(xlabel="void radius [Mpc]", ylabel=f"most massive halo within {float(np.max(t['census_x'])):g} void radii [$M_⊙$]")
+    print(f"    {int((~ok).sum())} of {len(R)} voids have no halo there")
+    style.finish(fig, ax, style.part(path, "mass"), "largest halo near a void", *where)
+
+    fig, ax = style.line_figure()
+    for color, k in zip(style.COLORS, range(len(thr))):
         v = np.sort(near[:, k][np.isfinite(near[:, k])])
         if len(v):
-            a2.step(v, np.arange(1, len(v) + 1) / len(R), where="post", lw=1.6,
-                    label=f"$M\\geq{_mass(m)}\\,M_\\odot$: {100 * within2[k]:.0f}% within 2 $R$")
-    a2.set_xlabel("nearest such halo [$R$]")
-    a2.set_ylabel("fraction of voids")
-    a2.set_xlim(0, None)
-    a2.legend(fontsize=8)
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
+            ax.step(v, np.arange(1, len(v) + 1) / len(R), where="post", lw=1.8, color=color, label=f"above ${style.mass_text(thr[k])}$ $M_⊙$")
+    ax.set(xlabel="distance to the nearest such halo / void radius", ylabel="voids with one that near", xlim=(0, None), ylim=(0, 1.02))
+    style.percent(ax.yaxis)
+    style.finish(fig, ax, style.part(path, "distance"), "nearest large halo", *where)
     return True
 
 
@@ -398,11 +345,9 @@ def main(argv=None):
             + (f"_{settings.smoothing_tag()}" if settings.smoothing_tag() else "")
         base = out_dir / f"void_halos_{tag}_{kind}_z{z:.2f}"
         work.replace(f"{base}.h5")
-        title = (f"{args.sim}  z = {z:.2f}  {t['@method']}  ({int(t['@n_voids'])} voids, {int(t['@n_halos'])} "
-                 f"{t['@halos']}, {t['@mass']})")
         drawn = [suffix for suffix, fn in (("profiles", plot_profiles), ("bias", plot_bias), ("hmf", plot_hmf),
                                            ("census", plot_census), ("massive", plot_massive))
-                 if fn(t, title, Path(f"{base}_{suffix}.png"))]
+                 if fn(t, (args.sim, style.at_redshift(z)), Path(f"{base}_{suffix}.png"))]
         print(f"    {summary(t)}")
         print(f"    -> {base}.h5 and {', '.join(drawn) or 'no'} figures")
         written.append(base)

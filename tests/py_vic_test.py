@@ -220,9 +220,7 @@ def t_environment_script():
     rho, vel, cat = _three_voids()
     root = Path(tempfile.mkdtemp(prefix="vic_run_"))
     import _env_tables as ET
-    saved = (pev.environment_table, pev.centres_table, pev.lamina, pev.style.set_suptitle, catalog.frame_of,
-             catalog.assert_frame, cli._data_root_override)
-    titles = []
+    saved = (pev.environment_table, pev.centres_table, pev.lamina, catalog.frame_of, catalog.assert_frame, cli._data_root_override)
     try:
         data = root / "data" / "SYN"
         for s in (50, 99):
@@ -245,8 +243,6 @@ def t_environment_script():
         pev.environment_table, pev.centres_table = environment_table, centres_table
         pev.lamina = types.SimpleNamespace(has_grids=lambda *a, **kw: True,
                                            redshift_table=lambda *a, **kw: {})   # no headers: the tables' own z
-        real_title = saved[3]
-        pev.style.set_suptitle = lambda fig, text, *a, **kw: (titles.append(text), real_title(fig, text, *a, **kw))[1]
         tdir = root / "tracking"
         tdir.mkdir()
         for k, c in enumerate(((16, 16, 16), (48, 48, 48))):            # A: R by the velocity, B: S
@@ -262,10 +258,9 @@ def t_environment_script():
         out = Path(config.figures_path("void_environment")) / "SYN"
         names = sorted(q.name for q in out.iterdir())
         # the default criterion is TAGGED: the untagged names keep density_raw's meaning
-        want = ["environment_evolution_overlaps_velocity.png", "environment_stats_overlaps_velocity.npz",
-                "environment_tracking_overlaps_velocity.png", "environment_z0.00_overlaps_velocity.png",
-                "environment_z1.00_overlaps_velocity.png"]
-        assert names == want, (names, text[-600:])
+        want = ET.figure_files("_overlaps_velocity")
+        assert names == sorted(want + ["environment_stats_overlaps_velocity.npz"]), (sorted(set(names) ^ set(want)), text[-600:])
+        assert "typed by mean v_r(2-3 R_v) < 0" in text, text[-900:]
         assert "f_vic = 0.667" in text and "0: R" in text and "1: S" in text, text[-900:]
         assert "agree velocity/density_smoothed 0.667" in text, text[-900:]
         with np.load(out / "environment_stats_overlaps_velocity.npz") as z:
@@ -275,27 +270,22 @@ def t_environment_script():
             assert np.allclose(z["agree_velocity__density_raw"], 1 / 3) and list(z["agree_velocity__density_raw_n"]) == [3, 3]
             assert list(z["snap099_vic_velocity"]) == [False, True, True] and z["snap099_v_shell_norm"].shape == (3,)
             assert list(z["tracked_type"]) == ["R", "S"] and z["tracked_measure"][0] > 0 > z["tracked_measure"][1]
-        assert titles and all("--" not in t for t in titles), titles
-        assert all("v_r(2-3 R_v) < 0" in t for t in titles), titles
         # the raw criterion: the UNTAGGED files (existing density_raw files keep their names), its own fraction, D
-        titles.clear()
-        with redirect_stdout(_io.StringIO()):
+        buf = _io.StringIO()
+        with redirect_stdout(buf):
             pev.main(args + ["--criterion", "density-raw"])
         names = sorted(q.name for q in out.iterdir() if "_velocity" not in q.name)
-        assert names == ["environment_evolution_overlaps.png", "environment_stats_overlaps.npz",
-                         "environment_tracking_overlaps.png", "environment_z0.00_overlaps.png",
-                         "environment_z1.00_overlaps.png"], names
+        assert names == sorted(ET.figure_files("_overlaps") + ["environment_stats_overlaps.npz"]), names
         with np.load(out / "environment_stats_overlaps.npz") as z:
             assert str(z["criterion"]) == "density_raw" and list(z["n"]) == [4, 4]
             assert list(z["tracked_type"]) == ["S", "R"], z["tracked_type"]
-        assert all("raw Delta(<2 R_v) > 0" in t and "--" not in t for t in titles), titles
+        assert "typed by raw Delta(<2 R_v) > 0" in buf.getvalue(), buf.getvalue()[-900:]
         assert pev.name_tag({99: "ps"}, {99: "ps_output."}, False, 2.0, "crossing", "density_smoothed") == "_density_smoothed"
         assert pev.name_tag({99: "ps"}, {99: "ps_output."}, False, 2.0) == "_velocity"          # the default
         assert pev.name_tag({99: "ps"}, {99: "ps_output."}, False, 2.0, "crossing", "density_raw") == ""
         assert all("--" not in pev.criterion_text(c) for c in classify.CRITERIA)
     finally:
-        (pev.environment_table, pev.centres_table, pev.lamina, pev.style.set_suptitle, catalog.frame_of,
-         catalog.assert_frame, _root) = saved
+        (pev.environment_table, pev.centres_table, pev.lamina, catalog.frame_of, catalog.assert_frame, _root) = saved
         cli.use_data_root(_root)                    # main()'s --data-root is process-wide
         shutil.rmtree(root, ignore_errors=True)
 

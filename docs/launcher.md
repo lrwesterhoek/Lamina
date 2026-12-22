@@ -47,6 +47,13 @@ initial conditions to check against (found under the data folder when there), th
 the tab for curved cells on the twin's newest snapshot, with the lattice sites from the IDs and its initial
 conditions beside it.
 
+The *Figures* tab beside the run panel lists what the last run drew, or every figure (`LAMINA_FIGURES_ROOT`), with a
+preview; a figure saved as a PNG and a PDF is one line. *Export…* saves a copy of the selected figure where you like (of
+several selected ones, into one folder) and *Export all…* every figure in the list, each as its own file, into one
+folder with the subfolders they came from. The box beside them says what the copies are: PNG, PDF or both. A figure
+that was saved as an image only becomes a PDF page that holds the image, which the line below the buttons says. Figures
+already in the folder are replaced only after a yes. The Figures menu has both exports too.
+
 ## The analysis
 
 `python/analyze.py` runs the core analysis of one simulation on its grids: `check` (which snapshots have grids),
@@ -58,6 +65,17 @@ its options.
 ```bash
 LAMINA_SIM=TNG100-3-Dark python3 python/analyze.py all
 ```
+
+Every figure of the Plots tab shows one thing and has the look of a field plot that Explore saves: the same font, frame,
+colours and size, one title line, a PNG and a PDF. `dtfelib/figures.py` is that one style. A set of figures shares its
+name: `void_profiles_<...>_density.png`, `_v_r.png` and so on. `SHOW_TITLES = False` in `dtfelib/config.py` leaves the
+titles out, for a paper with captions.
+
+Three sets are about the voids' fate and their surroundings: *What becomes of the voids* (`plot_void_basins.py`: how many of a
+snapshot's voids are gone later, which ones by their size and surroundings, and maps of the same slab at each time), *The
+same voids in two runs* (`plot_void_pairs.py`: curved against standard cells, or another dark energy) and *Voids as
+inverted halos* (`plot_anti_halos.py`). They keep `lamina`'s table beside the figures, and `--table` draws it again
+without measuring.
 
 ## dtfelib
 
@@ -314,7 +332,7 @@ IDs are read once per draw, in chunks of 4 million.
 | `LAMINA_FIGURE_FONTS` | a folder with DejaVu Sans and Serif for the app's own figures, when neither the system nor the analysis Python's matplotlib has them | |
 | `LAMINA_ANALYSIS_CACHE` | the analysis cache's folder | the recorded folder, else `python/cache` |
 | `LAMINA_SMOOTH_MPC` | the void smoothing in Mpc | 10 cells |
-| `LAMINA_VOID_GATE` | `none` drops the cut's largest-axis clause from the void samples | `ellipsoid` |
+| `LAMINA_VOID_GATE` | `ellipsoid` leaves out of the void samples the largest voids, those with a semi-axis over 10 smoothing lengths or half the box (the default until 22 December 2026) | `none` |
 | `LAMINA_PY_RAM_GB`, `LAMINA_PY_LOAD_FRAC` | the RAM `FieldSet.load` sees; the share one grid may take before it is memory-mapped | detected, 0.5 |
 | `LAMINA_FATE_CHUNK` | the particles per read of `lamina fate --chunk` in `plot_void_fate.py` and `plot_void_tracking.py --link particles` | 8000000 |
 | `LAMINA_BIN_DIR` | the folder holding the programs, for `Estimator` | the repository root, then `PATH` |

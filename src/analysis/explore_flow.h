@@ -14,6 +14,7 @@
 #include <string>
 #include <vector>
 
+#include "expansion.h"
 #include "explore_data.h"
 
 namespace lamina::explore {
@@ -63,6 +64,8 @@ struct Cancelled : std::runtime_error {
 // ---- the cosmology
 struct Cosmology {
     double H0 = 67.74, Om = 0.3089, OL = 0.6911;
+    DarkEnergy de;          // a twin's other dark energy (theory::Cosmo)
+    bool curvature = true;
 };
 Cosmology cosmology(const OutputSet& o);          // the snapshot header's, else IllustrisTNG's Planck 2015
 double hubble_rate(double a, const Cosmology& c); // km/s/Mpc

@@ -123,12 +123,12 @@ ELLIPSOID_CUT_RULES = {
     'max_axis_box_frac': 0.5,
     'max_axis_ratio': 10.0,
 }
-# The void sample gate, LAMINA_VOID_GATE: 'ellipsoid' (default) = well_resolved is the gate above;
-# 'none' = its max-axis clause dropped, so the R_v samples are defined on R_v and depth, not on the curvature length
-# (dtfelib.pipeline.gate_view; applied to the catalogue a process reads, never to the cache; outputs tagged 'gatenone').
-VOID_GATE = (os.environ.get('LAMINA_VOID_GATE') or 'ellipsoid').strip().lower()
-if VOID_GATE not in ('ellipsoid', 'none'):
-    raise ValueError(f"LAMINA_VOID_GATE must be 'ellipsoid' or 'none', got {os.environ.get('LAMINA_VOID_GATE')!r}")
+# The void sample gate, LAMINA_VOID_GATE: 'none' (default) = the gate above without its max-axis clauses, so the samples
+# hold voids of any size; 'ellipsoid' = the whole gate, which leaves out the largest voids (a semi-axis 2 / sqrt(eigenvalue)
+# above 10 sigma; outputs tagged 'gateellipsoid').
+VOID_GATE = (os.environ.get('LAMINA_VOID_GATE') or 'none').strip().lower()
+if VOID_GATE not in ('none', 'ellipsoid'):
+    raise ValueError(f"LAMINA_VOID_GATE must be 'none' or 'ellipsoid', got {os.environ.get('LAMINA_VOID_GATE')!r}")
 
 CORRELATION_MAX_SEP = None
 CORRELATION_YLIM = 0.75
@@ -336,9 +336,9 @@ FIELD_LIMITS = {
 AXIS_UNITS = "Mpc"
 VELOCITY_UNITS = "km/s"
 DPI = 300                   # every figure (dtfelib.figures.save_figure's default)
-TRACK_DPI = 200             # the halo / void tracking figures (plot_halo_tracking, plot_void_tracking): on purpose
 
-SHOW_TITLES = False
+FIGURE_FORMATS = ("png", "pdf")     # every figure is written as each of these (save_figure)
+SHOW_TITLES = True          # the title line over each figure (False: none, for a paper with captions)
 
 # the density slice maps' colour range in rho/rho_bar, the same for both estimators so DTFE and PS-DTFE
 # panels compare side by side (None for either end: the slice's own range); shared by plot_DTFE.py and

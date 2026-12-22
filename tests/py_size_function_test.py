@@ -336,31 +336,15 @@ def t_figure():
              for s, z in ((50, 1.0), (99, 0.0))}
     out = Path(_FIGS_TMP) / "sf"
     out.mkdir(parents=True, exist_ok=True)
-    texts = []
-    import matplotlib.axes
-    import matplotlib.figure
-    orig, orig_fig = matplotlib.axes.Axes.text, matplotlib.figure.Figure.text
-
-    def spy(self, *a, **k):
-        texts.append(str(a[2]) if len(a) > 2 else "")
-        return orig(self, *a, **k)
-
-    def spy_fig(self, *a, **k):                           # the caveat is a figure text under the panels
-        texts.append(str(a[2]) if len(a) > 2 else "")
-        return orig_fig(self, *a, **k)
-    matplotlib.axes.Axes.text, matplotlib.figure.Figure.text = spy, spy_fig
-    try:
-        with redirect_stdout(io.StringIO()):
-            sf = pop.size_function_figure(stats, [50, 99], {50: 1.0, 99: 0.0}, {50: 100.0, 99: 100.0},
-                                          Namespace(size_rv="delta08raw", sim="SYN"), ["ps"],
-                                          out / "population_size_function_delta08raw.png")
-    finally:
-        matplotlib.axes.Axes.text, matplotlib.figure.Figure.text = orig, orig_fig
-    assert (out / "population_size_function_delta08raw.png").is_file()
+    with redirect_stdout(io.StringIO()) as buf:
+        sf = pop.size_function_figure(stats, [50, 99], {50: 1.0, 99: 0.0}, {50: 100.0, 99: 100.0},
+                                      Namespace(size_rv="delta08raw", sim="SYN"), ["ps"],
+                                      out / "population_size_function_delta08raw.png")
+    assert all((out / f"population_size_function_delta08raw_{k}.png").is_file() for k in ("cumulative", "differential", "against_theory"))
     assert sf["size_function_rv"] == "delta08raw" and sf["size_function_99_n_capped"] == 25, sf.get("size_function_99_n_capped")
-    said = "\n".join(texts)
+    said = buf.getvalue()                                                        # the caveats: in the log
     assert "raw density" in said and "75%" in said, said[-400:]
-    assert pop.SIZE_FUNCTION_CAVEAT["delta08raw"] in said, said[-400:]          # why it is not a test, on the figure
+    assert pop.SIZE_FUNCTION_CAVEAT["delta08raw"] in said, said[-400:]          # why it is not a test
 
 
 def t_help():
@@ -525,7 +509,7 @@ def t_fixed_r():
     bs = R.bootstrap_counts(np.array([7.0, 8.0, 9.0]), np.array([[1, 1, 1], [399, 1, 1], [200, 200, 399.9]]), box,
                             np.array([6.0, 8.5, 10.0]), np.array([6.0, 8.5]), nboot=50)
     assert bs["hist"].shape == (50, 2) and bs["cum"].shape == (50, 2) and np.allclose(bs["hist"].sum(1), bs["tot"])
-    # the figure: an empty row said, the verdicts and arrays returned
+    # the figures: an empty redshift said, the verdicts and arrays returned
     st_empty = _fixed_stats([{"label": "x", "sigma_mpc": 2.0, "r": {33: np.array([1.0, 2.0])},
                               "pos": {33: np.zeros((2, 3))}, "n_resolved": {33: 2}, "n_never_below": {33: 0},
                               "n_capped": {33: 0}}], {33: box}, {33: 2.0}, [33])
@@ -536,7 +520,9 @@ def t_fixed_r():
     path.parent.mkdir(parents=True, exist_ok=True)
     with redirect_stdout(io.StringIO()):
         arr = pop.fixed_r_figure({99: good, 33: st_empty[33]}, [99, 33], "SYN", ["ps"], path)
-    assert path.is_file() and len(arr["fixed_r_verdicts"]) == 2, arr.get("fixed_r_verdicts")
+    drawn = {f.name for f in path.parent.glob("*.png")}                          # none for the redshift without a common range
+    assert drawn == {f"{path.stem}_z0.00_{k}.png" for k in ("cumulative", "differential", "against_theory")}, drawn
+    assert len(arr["fixed_r_verdicts"]) == 2, arr.get("fixed_r_verdicts")
     assert "CONSISTENT with Vdn" in str(arr["fixed_r_verdicts"][0]) and arr["fixed_r_99_consistent"]
     assert arr["fixed_r_99_2_ratio"] == good["per"][2]["ratio"] and "fixed_r_33_edges_mpc" not in arr
     # gated: refused (nothing converges with the gate on), with the run line

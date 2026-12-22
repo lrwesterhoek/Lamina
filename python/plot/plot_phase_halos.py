@@ -11,12 +11,10 @@ import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from pathlib import Path
 
 import numpy as np
-import matplotlib.pyplot as plt
 
 from dtfelib import config, lamina
 from dtfelib import figures as style
 from dtfelib.cli import make_parser, add_snaps_arg, add_out_arg, add_list_arg, use_data_root
-from dtfelib.figures import save_figure
 
 OUTPUT_DIR = Path(config.figures_path("phase_halos"))
 
@@ -63,30 +61,8 @@ def lamina_args(args) -> list:
 
 # ---------------------------------------------------------------------------------------------------------- labels
 
-def _mass(m: float) -> str:
-    e = int(np.floor(np.log10(m)))
-    c = round(m / 10 ** e, 6)
-    if c >= 10:                                        # 1e12 read back as 9.999999e11
-        c, e = c / 10, e + 1
-    return f"10^{{{e}}}" if abs(c - 1) < 1e-6 else f"{c:.2g}\\times10^{{{e}}}"
-
-
-def mass_labels(t) -> list:
-    e = np.asarray(t["mass_edges"], float)
-    out = [f"${_mass(lo)}$–${_mass(hi)}\\,M_\\odot$" for lo, hi in zip(e[:-1], e[1:])]
-    return out + [f"$\\geq{_mass(e[-1])}\\,M_\\odot$", "all halos"]
-
-
 def _names(t, key):
     return [x.decode() if isinstance(x, bytes) else str(x) for x in t[key]]
-
-
-def _colors(n):
-    return plt.cm.viridis(np.linspace(0.1, 0.85, max(n - 1, 1))).tolist()[:n - 1] + ["black"]
-
-
-def _bin_colors(n):
-    return ["#d9d9d9"] + plt.cm.magma(np.linspace(0.85, 0.15, max(n - 1, 1))).tolist()[:n - 1]
 
 
 def _frac(v):
@@ -97,430 +73,310 @@ def _frac(v):
 
 # ---------------------------------------------------------------------------------------------------------- figures
 
-def plot_box(t, title, path):
-    """The volume and mass fractions per stream bin (and collapse class), with the particles' FoF / non-FoF split."""
-    bins = _names(t, "stream_bin_names")
-    have_class = "class_cells" in t
-    have_part = "particle_bin_counts" in t
-    ncol = 2 if have_class else 1
-    fig, axes = plt.subplots(1, ncol, figsize=(6.2 * ncol, 4.6), squeeze=False)
-    groups = [("stream count", bins, t["bin_cells"], t["bin_mass"], t.get("particle_bin_counts"))]
-    if have_class:
-        groups.append(("collapse class", _names(t, "class_names"), t["class_cells"], t["class_mass"],
-                       t.get("particle_class_counts")))
-    for ax, (label, labels, cells, mass, part) in zip(axes[0], groups):
-        x = np.arange(len(labels), dtype=float)
-        w = 0.27 if have_part else 0.38
-        ax.bar(x - w, _frac(cells), w, color="tab:gray", label="volume")
-        ax.bar(x, _frac(mass), w, color="tab:blue", label="mass (grid)")
-        if have_part:
-            p = np.asarray(part, float)
-            tot = p.sum()
-            ax.bar(x + w, p[:, 0] / tot, w, color="tab:red", label="particles in FoF groups")
-            ax.bar(x + w, p[:, 1] / tot, w, bottom=p[:, 0] / tot, color="tab:orange", label="particles outside FoF")
-        ax.set_xticks(x)
-        ax.set_xticklabels(labels, rotation=20 if label == "collapse class" else 0)
-        ax.set_xlabel(label)
-        ax.set_ylabel("fraction of the box")
-        ax.set_yscale("log")
-        ax.set_ylim(bottom=1e-4)
-        ax.legend(fontsize=7, loc="upper right")
-        ax.grid(alpha=0.3, axis="y")
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
+def _splits(t) -> list:
+    """The two ways the table splits the box: (name, the parts' names, the x label, the key prefix)."""
+    out = [("streams", [n.replace(">=", "≥ ").replace("-", " – ") for n in _names(t, "stream_bin_names")], "number of streams", "bin")]
+    if "class_cells" in t:
+        out.append(("class", _names(t, "class_names"), "axes collapsed", "class"))
+    return out
+
+
+def plot_box(t, where, path):
+    """'<path>_<streams|class>.png': the share of the volume and of the mass per stream bin and per collapse class; with
+    the particles '<path>_halos_<streams|class>.png': the mass there inside and outside the FoF groups."""
+    def bars(name, labels, xlabel, series, stacked):
+        fig, ax = style.line_figure()
+        x, below = np.arange(len(labels), dtype=float), np.zeros(len(labels))
+        width = 0.7 if stacked else 0.8 / len(series)
+        for i, (share, label, color) in enumerate(series):
+            at = x if stacked else x + (i - (len(series) - 1) / 2) * width
+            ax.bar(at, share, width, bottom=below if stacked else 0, color=color, ec="white", lw=0.6, label=label)
+            below = below + share
+        ax.set_xticks(x, labels)
+        ax.set(xlabel=xlabel, ylabel="share of the box" if not stacked else "share of the mass")
+        style.percent(ax.yaxis)
+        style.finish(fig, ax, style.part(path, name), "the box by streams" if xlabel != "axes collapsed" else "the box by collapse", *where)
+
+    for name, labels, xlabel, key in _splits(t):
+        bars(name, labels, xlabel, [(_frac(t[f"{key}_cells"]), "volume", "#b5b5b5"), (_frac(t[f"{key}_mass"]), "mass", style.COLORS[0])], False)
+        p = np.asarray(t.get(f"particle_{key}_counts", np.empty(0)), float)
+        if p.sum() > 0:
+            bars(f"halos_{name}", labels, xlabel, [(p[:, 0] / p.sum(), "in halos", style.COLORS[0]),
+                                                   (p[:, 1] / p.sum(), "outside halos", style.COLORS[1])], True)
     return True
 
 
-def plot_centres(t, title, path):
-    """Per halo-mass bin the share of the halo centres (by number) in each stream bin and collapse class."""
-    ml = mass_labels(t)
-    keys = [("halo_bin_count", _names(t, "stream_bin_names"), "stream count at the centre")]
-    if "halo_class_count" in t:
-        keys.append(("halo_class_count", _names(t, "class_names"), "collapse class at the centre"))
-    fig, axes = plt.subplots(1, len(keys), figsize=(6.2 * len(keys), 4.6), squeeze=False)
-    for ax, (k, labels, xlabel) in zip(axes[0], keys):
-        c = np.asarray(t[k], float)
-        f = _frac(c)
-        colors = _bin_colors(len(labels)) if k == "halo_bin_count" else plt.cm.cividis(np.linspace(0, 1, len(labels)))
-        y = np.arange(c.shape[0])
-        left = np.zeros(c.shape[0])
-        for b, lab in enumerate(labels):
-            ax.barh(y, f[:, b], left=left, color=colors[b], edgecolor="white", lw=0.5, label=lab)
-            left += f[:, b]
-        ax.set_yticks(y)
-        ax.set_yticklabels([f"{m} ({int(n)})" for m, n in zip(ml, c.sum(axis=1))], fontsize=8)
-        ax.set_xlim(0, 1)
-        ax.invert_yaxis()                              # the lightest bin on top, all halos last
-        ax.set_xlabel(f"share of the halos: {xlabel}")
-        ax.legend(fontsize=7, ncol=3, loc="upper center", bbox_to_anchor=(0.5, -0.14))
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
-    return True
-
-
-def plot_profiles(t, title, path):
-    """The stacked mean stream count and multi-stream fraction in shells of r / R200 per mass bin, with bands and
-    the median phase-space boundary."""
-    sm, sf, sb = t["stack_mean_streams"], t["stack_multi_fraction"], t["stack_boundary_x"]
-    if not np.isfinite(sf[..., 0]).any():
-        return False
-    xm = np.asarray(t["x_mid"], float)
-    ml = mass_labels(t)
-    colors = _colors(len(ml))
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(11.5, 4.6))
-    for m in range(sf.shape[0]):
-        ok = np.isfinite(sf[m, :, 0])
-        if not ok.any():
+def plot_centres(t, where, path):
+    """'<path>_<streams|class>.png': per halo-mass bin the share of the halo centres (by number) in each stream bin and
+    collapse class."""
+    rows = style.mass_labels(t["mass_edges"])
+    for name, labels, xlabel, key in _splits(t):
+        if f"halo_{key}_count" not in t:
             continue
-        lab = f"{ml[m]} ({int(t['stack_count'][m])})"
-        lw = 1.8 if m == sf.shape[0] - 1 else 1.2
-        for ax, s in ((a1, sm), (a2, sf)):
-            okm = np.isfinite(s[m, :, 0])
-            ax.plot(xm[okm], s[m, okm, 0], "-", color=colors[m], lw=lw, label=lab)
-            b = okm & np.isfinite(s[m, :, 1]) & np.isfinite(s[m, :, 2])
-            if b.any():
-                ax.fill_between(xm[b], s[m, b, 1], s[m, b, 2], color=colors[m], alpha=0.18, lw=0)
-        if np.isfinite(sb[m, 0]):
-            a2.axvline(sb[m, 0], color=colors[m], lw=0.9, ls="--")
-    a1.set_yscale("log")
-    a1.set_ylabel("median of the mean stream count")
-    if t.get("@boundary_method", "fraction") == "fraction":
-        a2.axhline(float(t.get("@boundary_level", 0.5)), color="gray", lw=0.7, ls=":")
-    a2.set_ylim(0, 1.02)
-    a2.set_ylabel("multi-stream fraction (mean; dashed: median " + _boundary_text(t) + ")")
-    for ax in (a1, a2):
-        ax.axvline(1.0, color="gray", lw=0.7, ls=":")
-        ax.set_xlabel("$r / R_{200}$")
-        ax.grid(alpha=0.3)
-        ax.legend(fontsize=7)
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
+        share = _frac(np.asarray(t[f"halo_{key}_count"], float))
+        fig, ax = style.line_figure()
+        left = np.zeros(len(share))
+        for b, (label, color) in enumerate(zip(labels, style.shades(len(labels)))):
+            ax.barh(np.arange(len(share)), share[:, b], left=left, color=color, ec="white", lw=0.6, label=label)
+            left += share[:, b]
+        ax.set_yticks(np.arange(len(share)), rows)
+        ax.invert_yaxis()                              # the lightest bin on top, all halos last
+        ax.set(xlabel="share of the halos", xlim=(0, 1))
+        style.percent(ax.xaxis)
+        ax.legend(title=f"{xlabel}\nat the centre", title_fontsize=9, loc="upper left", bbox_to_anchor=(1.01, 1.0))
+        style.title(ax, "where the halo centres lie", *where)
+        style.save_figure(fig, style.part(path, name))
     return True
 
 
-def plot_halos(t, title, path):
-    """Every halo: the phase-space boundary in R200 and the mean stream count within R200 against its mass."""
+def _distance(t) -> str:
+    return f"distance from the centre r/${_r_name(t)}$"
+
+
+def plot_profiles(t, where, path):
+    """In shells of r / R200 per mass bin, with bands: '<path>_streams.png' the median of the mean stream count,
+    '<path>_multi.png' the mean multi-stream fraction with the median phase-space boundary dotted."""
+    counts, multi, boundary = t["stack_mean_streams"], t["stack_multi_fraction"], t["stack_boundary_x"]
+    if not np.isfinite(multi[..., 0]).any():
+        return False
+    rows = style.mass_labels(t["mass_edges"])
+    for name, s, ylabel in (("streams", counts, "median number of streams"), ("multi", multi, "share of the shell with several streams")):
+        fig, ax = style.line_figure()
+        for m, color in enumerate(style.bin_colours(len(rows))):
+            if np.isfinite(s[m, :, 0]).any():
+                style.line(ax, t["x_mid"], s[m, :, 0], color=color, label=rows[m], marker=None, band=(s[m, :, 1], s[m, :, 2]))
+                if name == "multi" and np.isfinite(boundary[m, 0]):
+                    ax.axvline(boundary[m, 0], color=color, lw=1.2, ls=":")
+        if name == "multi":
+            if np.isfinite(boundary[:, 0]).any():
+                style.dashed(ax, _boundary_text(t), ":")
+            ax.set_ylim(0, 1.02)
+            style.percent(ax.yaxis)
+        else:
+            ax.set_yscale("log")
+            style.log_ticks(ax.yaxis)
+        style.level(ax, x=1)
+        ax.set(xlabel=_distance(t), ylabel=ylabel)
+        style.finish(fig, ax, style.part(path, name), "streams around the halos", *where)
+    return True
+
+
+def plot_halos(t, where, path):
+    """Every halo against its mass: '<path>_streams.png' the mean stream count within R200, '<path>_boundary.png' the
+    phase-space boundary in R200."""
     m = t["halo_mass_msun"]
     bx, ms = t["boundary_x"], t["r200_mean_streams"]
     okb = np.isfinite(bx) & (m > 0)
     oks = np.isfinite(ms) & (m > 0)
     if oks.sum() < 3:
         return False
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.6))
-    sc = a1.scatter(m[oks], ms[oks], c=t["r200_multi_fraction"][oks], cmap="magma_r", s=8, vmin=0, vmax=1)
-    fig.colorbar(sc, ax=a1, label="multi-stream fraction within $R_{200}$")
-    a1.set_xscale("log")
-    a1.set_yscale("log")
-    a1.set_ylabel("mean stream count within $R_{200}$")
+    fig, ax = style.map_figure()
+    dots = ax.scatter(m[oks], ms[oks], c=t["r200_multi_fraction"][oks], cmap="magma", s=10, lw=0, vmin=0, vmax=1)
+    bar = fig.colorbar(dots, ax=ax, label="share of its volume with several streams")
+    style.percent(bar.ax.yaxis)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    style.log_ticks(ax.yaxis)
+    ax.set(xlabel="halo mass [$M_⊙$]", ylabel=f"mean number of streams within ${_r_name(t)}$")
+    style.finish(fig, ax, style.part(path, "streams"), "streams in the halos", *where)
+
+    fig, ax = style.line_figure()
     if okb.any():
-        a2.scatter(m[okb], bx[okb], s=8, color="tab:blue", label=f"boundary found ({int(okb.sum())})")
-    nob = t["profiled"].astype(bool) & ~np.isfinite(bx)
-    if nob.any():
-        a2.scatter(m[nob], np.full(nob.sum(), float(t["@x_max"])), marker="^", s=10, color="gray",
-                   label=f"multi-stream out to {float(t['@x_max']):g} $R_{{200}}$ ({int(nob.sum())})")
-    a2.axhline(1.0, color="gray", lw=0.7, ls=":")
-    a2.set_xscale("log")
-    a2.set_ylabel("phase-space boundary $r / R_{200}$")
-    a2.legend(fontsize=7)
-    for ax in (a1, a2):
-        ax.set_xlabel(f"halo mass ({t['@mass']}) [$M_\\odot$]")
-        ax.grid(alpha=0.3, which="both")
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
+        ax.scatter(m[okb], bx[okb], s=10, lw=0, color=style.COLORS[0], label="its boundary")
+    beyond = t["profiled"].astype(bool) & ~np.isfinite(bx)
+    if beyond.any():
+        ax.scatter(m[beyond], np.full(beyond.sum(), float(t["@x_max"])), marker="^", s=12, lw=0, color="#b5b5b5", label="farther out")
+    style.level(ax, 1)
+    ax.set_xscale("log")
+    ax.set(xlabel="halo mass [$M_⊙$]", ylabel=f"phase-space boundary / ${_r_name(t)}$")
+    style.finish(fig, ax, style.part(path, "boundary"), "edge of the halos in phase space", *where)
     return True
 
 
-def plot_outside(t, title, path):
-    """The single-stream mass against the mass outside the FoF groups (grid, catalogue, particles), and with the
-    particles the 2 x 2 split single / multi-stream x in / out of a FoF group."""
-    have_part = "particle_bin_counts" in t
-    vals = [("single-stream\n(grid mass)", float(t["@single_mass_fraction"]), "tab:gray"),
-            ("outside FoF\n(catalogue)", float(t["@outside_fof_fraction"]), "tab:orange")]
-    if have_part:
-        vals.insert(1, ("single-stream\n(particles)", float(t["@single_mass_fraction_particles"]), "tab:gray"))
-        vals.append(("outside FoF\n(particles)", float(t["@outside_fof_fraction_particles"]), "tab:orange"))
-    vals = [v for v in vals if np.isfinite(v[1])]
-    if not vals:
+def plot_outside(t, where, path):
+    """'<path>.png': the single-stream mass beside the mass outside the FoF groups, from the grid and catalogue and, where
+    the table has them, from the particles. How the particles split over both goes to the log."""
+    groups = [("one stream", ("@single_mass_fraction", "@single_mass_fraction_particles")),
+              ("outside the halos", ("@outside_fof_fraction", "@outside_fof_fraction_particles"))]
+    values = np.array([[float(t.get(k, np.nan)) for k in keys] for _name, keys in groups])
+    if not np.isfinite(values).any():
         return False
-    fig, axes = plt.subplots(1, 2 if have_part else 1, figsize=(11 if have_part else 5.5, 4.4), squeeze=False)
-    ax = axes[0][0]
-    ax.bar(range(len(vals)), [v[1] for v in vals], color=[v[2] for v in vals])
-    for i, v in enumerate(vals):
-        ax.text(i, v[1], f"{100 * v[1]:.1f}%", ha="center", va="bottom", fontsize=8)
-    ax.set_xticks(range(len(vals)))
-    ax.set_xticklabels([v[0] for v in vals], fontsize=8)
-    ax.set_ylabel("fraction of the mass")
-    ax.set_ylim(0, 1)
-    ax.grid(alpha=0.3, axis="y")
-    if have_part:
-        p = np.asarray(t["particle_bin_counts"], float)
-        grid = np.array([[p[0, 0], p[0, 1]], [p[1:, 0].sum(), p[1:, 1].sum()]]) / p.sum()
-        ax2 = axes[0][1]
-        ax2.imshow(grid, cmap="Blues", vmin=0, vmax=max(grid.max(), 1e-9))
-        for i in range(2):
-            for j in range(2):
-                ax2.text(j, i, f"{100 * grid[i, j]:.1f}%", ha="center", va="center", fontsize=11,
-                         color="white" if grid[i, j] > 0.5 * grid.max() else "black")
-        ax2.set_xticks([0, 1])
-        ax2.set_xticklabels(["in a FoF group", "outside FoF"])
-        ax2.set_yticks([0, 1])
-        ax2.set_yticklabels(["single-stream", "multi-stream"])
-        ax2.set_title("particles", fontsize=10)
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
+    fig, ax = style.line_figure()
+    shown = [(i, label, color) for i, label, color in ((0, "grid and catalogue", style.COLORS[0]), (1, "particles", style.COLORS[1]))
+             if np.isfinite(values[:, i]).any()]
+    for j, (i, label, color) in enumerate(shown):
+        width = 0.7 / len(shown)
+        ax.bar(np.arange(2) + (j - (len(shown) - 1) / 2) * width, values[:, i], width, color=color, ec="white", lw=0.6, label=label)
+    ax.set_xticks(range(2), [name for name, _keys in groups])
+    ax.set(ylabel="share of the mass", ylim=(0, 1))
+    style.percent(ax.yaxis)
+    if "particle_bin_counts" in t:
+        p = np.asarray(t["particle_bin_counts"], float) / np.sum(t["particle_bin_counts"])
+        print(f"    particles: one stream {p[0, 0]:.1%} in halos, {p[0, 1]:.1%} outside; several streams {p[1:, 0].sum():.1%} in halos, "
+              f"{p[1:, 1].sum():.1%} outside")
+    style.finish(fig, ax, path, "mass that has not collapsed", *where)
     return True
 
 
 def _boundary_text(t):
     """What the table's boundary is: the stream count's steepest fall or a multi-stream fraction level."""
     if t.get("@boundary_method", "fraction") == "steepest":
-        return "boundary, the stream count's steepest fall"
-    return f"boundary, fraction {float(t.get('@boundary_level', 0.5)):g}"
+        return "steepest fall of the streams"
+    return f"{float(t.get('@boundary_level', 0.5)):.0%} with several streams"
 
 
 def _r_name(t):
-    return {"m200m": "R_{200m}", "m200c": "R_{200c}"}.get(t["@mass"], "R_{200}")
+    return {"m200m": "R_\\mathrm{200m}", "m200c": "R_\\mathrm{200c}"}.get(t["@mass"], "R_\\mathrm{200}")
 
 
 def _density_kind(t, pre):
     """The density the slopes are drawn from: the particles' where the table has them, else the grid's."""
-    part = "particles, no satellites" if str(t.get("@rho_satellites", "keep")) == "remove" else "particles"
-    for k, lab in (("rho_part", part), ("rho_grid", "grid")):
+    for k in ("rho_part", "rho_grid"):
         if f"{pre}log_{k}" in t and np.isfinite(t[f"{pre}log_{k}"][..., 0]).any():
-            return k, lab
-    return None, None
+            return k
+    return None
 
 
 def _log_x(ax, t):
     """A log r / R200 axis over the log-spaced profiles' range, plain tick labels."""
-    from matplotlib.ticker import NullFormatter
     e = np.asarray(t["x_log_edges"], float)
     ax.set_xscale("log")
-    ax.set_xlim(e[0], e[-1])
-    ticks = [v for v in (0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20) if e[0] <= v <= e[-1]]
-    ax.set_xticks(ticks)
-    ax.set_xticklabels([f"{v:g}" for v in ticks])
-    ax.xaxis.set_minor_formatter(NullFormatter())
+    ax.set(xlim=(e[0], e[-1]), xlabel=_distance(t))
+    style.log_ticks(ax.xaxis)
 
 
-def _dk14(t, pre, kind):
-    """The Diemer & Kravtsov fits of the table's stacks of 'kind' (the fitted slope, R_sp and its band, the slope
-    there, pinned), or None without them."""
-    if f"{pre}dk14_rsp_{kind}" not in t:
-        return None
-    return (np.asarray(t[f"{pre}dk14_slope_{kind}"], float), np.asarray(t[f"{pre}dk14_rsp_{kind}"], float),
-            np.asarray(t[f"{pre}dk14_slope_min_{kind}"], float), np.asarray(t[f"{pre}dk14_pinned_{kind}"]).astype(bool))
-
-
-def _slope_panel(ax, t, pre, kind, labels, colors, ylab):
-    """The median profiles' log slopes per row with the steepest point (marker, band of its bootstrap) drawn; where
-    the table has them, the fitted Diemer & Kravtsov profiles' slopes (dashed) and their steepest points (triangles)."""
-    xl = np.asarray(t["x_log_mid"], float)
-    sl, sp, n = t[f"{pre}slope_{kind}"], t[f"{pre}sp_{kind}"], t[f"{pre}n_{kind}"]
-    smin = t[f"{pre}slope_min_{kind}"]
-    dk = _dk14(t, pre, kind)
-    drawn = fitted = False
-    for k in range(sl.shape[0]):
-        ok = np.isfinite(sl[k])
-        if not ok.any():
+def _slope_figure(t, pre, kind, labels, colors, path, *heading):
+    """The median profiles' log slopes per row, a dot with its bootstrap band where each falls most steeply; dashed,
+    where the table has them, the fitted Diemer & Kravtsov (2014) profiles' slopes. False when no row has one."""
+    x = np.asarray(t["x_log_mid"], float)
+    slope, steepest, low = (t[f"{pre}{k}_{kind}"] for k in ("slope", "sp", "slope_min"))
+    if not np.isfinite(slope).any():
+        return False
+    fig, ax = style.line_figure()
+    fitted = np.asarray(t.get(f"{pre}dk14_pinned_{kind}", np.ones(len(slope)))).astype(bool) == 0      # the rows with a fit
+    for k, color in enumerate(colors):
+        if not np.isfinite(slope[k]).any():
             continue
-        ax.plot(xl[ok], sl[k, ok], "-", color=colors[k], lw=1.4, label=f"{labels[k]} ({int(n[k])})")
-        if dk is not None and not dk[3][k] and (ok & np.isfinite(dk[0][k])).any():
-            fo = ok & np.isfinite(dk[0][k])
-            ax.plot(xl[fo], dk[0][k, fo], "--", color=colors[k], lw=0.9)
-            fitted = True
-            if np.isfinite(dk[1][k, 0]):
-                ax.plot([dk[1][k, 0]], [dk[2][k]], "^", color=colors[k], ms=6, mec="k", mew=0.5)
-        band = np.isfinite(sp[k, 1]) and np.isfinite(sp[k, 2])
-        if np.isfinite(sp[k, 0]):
-            ax.plot([sp[k, 0]], [smin[k]], "o", color=colors[k], ms=5, mec="k", mew=0.5)
-            if band:
-                ax.axvspan(sp[k, 1], sp[k, 2], color=colors[k], alpha=0.12, lw=0)
-        elif band:      # the median profile still steepens at the edge; its bootstraps find a minimum
-            ax.axvspan(sp[k, 1], sp[k, 2], facecolor="none", edgecolor=colors[k], hatch="///", alpha=0.35, lw=0)
-        drawn = True
+        style.line(ax, x, slope[k], color=color, label=labels[k], marker=None)
+        if fitted[k]:
+            style.line(ax, x, np.where(np.isfinite(slope[k]), np.asarray(t[f"{pre}dk14_slope_{kind}"], float)[k], np.nan), color=color,
+                       ls="--", lw=1, marker=None)
+        if np.isfinite(steepest[k, 0]):
+            ax.plot(steepest[k, 0], low[k], "o", ms=7, color=color, zorder=5)
+            if np.isfinite(steepest[k, 1:]).all():
+                ax.plot(steepest[k, 1:], [low[k]] * 2, color=color, lw=1.2, zorder=4)
+    if (fitted & np.isfinite(slope).any(axis=1)).any():
+        style.dashed(ax, "fit of Diemer & Kravtsov (2014)")
+    style.level(ax, x=1)
     _log_x(ax, t)
-    ax.set_xlabel(f"$r / {_r_name(t)}$")
-    ax.set_ylabel(ylab)
-    ax.axvline(1.0, color="gray", lw=0.7, ls=":")
-    ax.grid(alpha=0.3)
-    if drawn:
-        h, _ = ax.get_legend_handles_labels()
-        if fitted:
-            from matplotlib.lines import Line2D
-            h.append(Line2D([], [], color="0.4", lw=0.9, ls="--", marker="^", mec="k", mew=0.5,
-                            label="Diemer & Kravtsov fit, its steepest"))
-        ax.legend(handles=h, fontsize=7)
-    return drawn
+    ax.set_ylabel("slope of the density dln ρ/dln r" if kind != "streams" else "slope of the number of streams dln N/dln r")
+    style.finish(fig, ax, path, *heading)
+    return True
 
 
-def plot_splashback(t, title, path):
-    """Per mass bin: the median density (particles, else grid) and mean stream count against r / R200 on log axes,
-    their log slopes, and where each falls most steeply (the splashback radius and the outermost caustic) with the
-    bootstrap band of that radius."""
+def plot_splashback(t, where, path):
+    """Per mass bin against r / R200 on log axes: '<path>_density.png' the median density (particles, else grid) and
+    '<path>_streams.png' the median stream count, and '<path>_<density|streams>_slope.png' their log slopes with where
+    each falls most steeply (the splashback radius and the outermost caustic)."""
     if "stack_log_streams" not in t:
         return False
-    dk, dlab = _density_kind(t, "stack_")
-    if dk is None and not np.isfinite(t["stack_log_streams"][..., 0]).any():
+    density = _density_kind(t, "stack_")
+    if density is None and not np.isfinite(t["stack_log_streams"][..., 0]).any():
         return False
-    ml = mass_labels(t)
-    colors = _colors(len(ml))
-    xl = np.asarray(t["x_log_mid"], float)
-    fig, axs = plt.subplots(2, 2, figsize=(11.5, 8.0), sharex=True)
-    for col, (kind, ylab) in enumerate(((dk, rf"median $\rho/\bar\rho$ ({dlab})" if dk else ""),
-                                        ("streams", "median of the mean stream count"))):
-        top = axs[0, col]
+    rows = style.mass_labels(t["mass_edges"])
+    colors = style.bin_colours(len(rows))
+    x = np.asarray(t["x_log_mid"], float)
+    for name, kind, ylabel in (("density", density, "median " + style.MAP_LABELS["density"]), ("streams", "streams", "median number of streams")):
         if kind is None:
-            top.set_visible(False)
-            axs[1, col].set_visible(False)
             continue
-        prof = t[f"stack_log_{kind}"]
-        dmod = t.get(f"stack_dk14_model_{kind}")
-        dpin = t.get(f"stack_dk14_pinned_{kind}")
-        for m in range(prof.shape[0]):
-            ok = np.isfinite(prof[m, :, 0]) & (prof[m, :, 0] > 0)
-            if not ok.any():
-                continue
-            top.plot(xl[ok], prof[m, ok, 0], "-", color=colors[m], lw=1.8 if m == prof.shape[0] - 1 else 1.2)
-            if dmod is not None and not bool(dpin[m]):
-                top.plot(xl[ok], np.asarray(dmod[m], float)[ok], "--", color=colors[m], lw=0.8)
-            b = ok & np.isfinite(prof[m, :, 1]) & np.isfinite(prof[m, :, 2]) & (prof[m, :, 1] > 0)
-            if b.any():
-                top.fill_between(xl[b], prof[m, b, 1], prof[m, b, 2], color=colors[m], alpha=0.18, lw=0)
-        _log_x(top, t)
-        top.set_yscale("log")
-        top.set_ylabel(ylab)
-        top.axvline(1.0, color="gray", lw=0.7, ls=":")
-        top.grid(alpha=0.3)
-        _slope_panel(axs[1, col], t, "stack_", kind, ml, colors,
-                     r"$d\ln\rho/d\ln r$ (dot: steepest, $R_{sp}$)" if kind != "streams"
-                     else r"$d\ln N_s/d\ln r$ (dot: steepest, the phase-space boundary)")
-    style.set_suptitle(fig, title + " — splashback and phase-space boundary")
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
+        s = np.asarray(t[f"stack_log_{kind}"], float)
+        s = np.where(s > 0, s, np.nan)
+        fig, ax = style.line_figure()
+        for m, color in enumerate(colors):
+            if np.isfinite(s[m, :, 0]).any():
+                style.line(ax, x, s[m, :, 0], color=color, label=rows[m], marker=None, band=(s[m, :, 1], s[m, :, 2]))
+        style.level(ax, x=1)
+        ax.set_yscale("log")
+        _log_x(ax, t)
+        ax.set_ylabel(ylabel)
+        what = "density around the halos" if name == "density" else "streams around the halos"
+        style.finish(fig, ax, style.part(path, name), what, *where)
+        _slope_figure(t, "stack_", kind, rows, colors, style.part(path, f"{name}_slope"), what, *where)
+    return True
+
+
+def plot_accretion(t, where, path):
+    """The splashback test per bin of the accretion rate Gamma, '<path>_<name>.png': the density's and the stream count's
+    log slopes (density_slope, streams_slope), the multi-stream fraction (multi), the phase-space boundary against Gamma
+    (boundary) and the splashback radius against Gamma beside the fits of More, Diemer & Kravtsov (2015) and Diemer
+    (2020, at the sample's median nu200m) (radius)."""
+    if not bool(t.get("@accretion", False)) or "gamma_stack_multi_fraction" not in t:
+        return False
+    gf, gb = t["gamma_stack_multi_fraction"], t["gamma_stack_boundary_x"]
+    g, bx = np.asarray(t["halo_gamma"], float), np.asarray(t["boundary_x"], float)
+    ok = np.asarray(t["profiled"]).astype(bool) & np.isfinite(g) & np.isfinite(bx)
+    if not (np.isfinite(gf[..., 0]).any() or ok.any()):
+        return False
+    r_name = _r_name(t)
+    ge = np.asarray(t["gamma_edges"], float)
+    labels = [f"Γ below {ge[0]:g}"] + [f"Γ = {a:g} – {b:g}" for a, b in zip(ge[:-1], ge[1:])] + [f"Γ above {ge[-1]:g}"]
+    colors = style.shades(len(labels))
+    gmed = np.asarray(t["gamma_stack_median"], float)
+    density = _density_kind(t, "gamma_stack_")
+    heading = ("halos by accretion rate", *where)
+    for name, kind in (("density", density), ("streams", "streams")):
+        if kind is None or f"gamma_stack_slope_{kind}" not in t \
+                or not _slope_figure(t, "gamma_stack_", kind, labels, colors, style.part(path, f"{name}_slope"), *heading):
+            print(f"    no {name} slopes per accretion rate")
+
+    if np.isfinite(gf[..., 0]).any():
+        fig, ax = style.line_figure()
+        for k, color in enumerate(colors):
+            if np.isfinite(gf[k, :, 0]).any():
+                style.line(ax, t["x_mid"], gf[k, :, 0], color=color, marker=None, label=labels[k], band=(gf[k, :, 1], gf[k, :, 2]))
+                if np.isfinite(gb[k, 0]):
+                    ax.axvline(gb[k, 0], color=color, lw=1.2, ls=":")
+        if np.isfinite(gb[:, 0]).any():
+            style.dashed(ax, _boundary_text(t), ":")
+        ax.set(xlabel=_distance(t), ylabel="share of the shell with several streams", ylim=(0, 1.02))
+        style.percent(ax.yaxis)
+        style.finish(fig, ax, style.part(path, "multi"), *heading)
+
+    def binned(ax, key, color, marker, label):
+        v = np.asarray(t.get(key, np.full((len(gmed), 3), np.nan)), float)
+        if np.isfinite(v[:, 0]).any():
+            style.line(ax, gmed, v[:, 0], err=[v[:, 0] - v[:, 1], v[:, 2] - v[:, 0]], color=color, marker=marker, ms=7, ls="", label=label, zorder=5)
+
+    left = min(0.0, float(np.nanmin(g[ok])) if ok.any() else 0.0)
+    fig, ax = style.line_figure()
+    ax.scatter(g[ok], bx[ok], s=6, color="#c4c4c4", lw=0, label="one halo")
+    binned(ax, "gamma_stack_boundary_x", style.COLORS[0], "o", "median of the halos")
+    binned(ax, "gamma_stack_sp_streams", style.COLORS[1], "D", "steepest fall of the median profile")
+    top = max(2.5, float(np.nanpercentile(bx[ok], 99)) * 1.1) if ok.any() else 2.5
+    ax.set(xlabel="accretion rate Γ = dln M/dln a", ylabel=f"phase-space boundary / ${r_name}$", xlim=(left, None), ylim=(0, top))
+    style.finish(fig, ax, style.part(path, "boundary"), "edge of the halos in phase space", *where)
+    print(f"    {_gamma_text(t)}; Spearman of the accretion rate and the boundary {float(t.get('@gamma_boundary_spearman', np.nan)):.2f} "
+          f"({int(t.get('@gamma_boundary_n', 0))} halos)")
+
+    fig, ax = style.line_figure()
+    if density is not None:
+        binned(ax, f"gamma_stack_sp_{density}", style.COLORS[0], "o", "steepest fall of the density")
+        binned(ax, f"gamma_stack_dk14_rsp_{density}", style.COLORS[1], "D", "fit of Diemer & Kravtsov (2014)")
+    gg = np.asarray(t["more15_gamma"], float)
+    style.line(ax, gg, t["more15_rsp_r200m"], color=style.INK, lw=1.4, marker=None, label="More et al. (2015)")
+    if "diemer20_p75_rsp_r200m" in t and np.isfinite(t["diemer20_p75_rsp_r200m"]).any():
+        style.line(ax, gg, t["diemer20_p75_rsp_r200m"], color=style.INK, lw=1.4, ls="--", marker=None, label="Diemer (2020)")
+    if t["@mass"] != "m200m":
+        print("    the fits are in R200m, the halos here in another radius: compare the trend only")
+    ax.set(xlabel="accretion rate Γ = dln M/dln a", ylabel=f"splashback radius / ${r_name}$", xlim=(left, None))
+    style.finish(fig, ax, style.part(path, "radius"), "splashback radius", *where)
     return True
 
 
 def _gamma_text(t):
     if t.get("@gamma_definition", "dlna") == "dyn":
-        return (rf"$\Gamma_{{dyn}}$ over one crossing time ($\Delta\ln a$ = {float(t['@dlna_dyn']):.3g}, "
-                f"{float(t['@t_crossing_gyr']):.2g} Gyr)")
-    return rf"$\Gamma$ over $\Delta\ln a$ = {float(t['@accretion_dlna']):.3g}"
-
-
-def plot_accretion(t, title, path):
-    """The splashback test per bin of the accretion rate Gamma: the density's and the stream count's log slopes with
-    their steepest points, the multi-stream fraction, and both radii against Gamma beside each halo's boundary and the
-    fits of More, Diemer & Kravtsov (2015) and Diemer (2020, at the sample's median nu200m)."""
-    if not bool(t.get("@accretion", False)) or "gamma_stack_multi_fraction" not in t:
-        return False
-    gf, gb = t["gamma_stack_multi_fraction"], t["gamma_stack_boundary_x"]
-    g, bx = np.asarray(t["halo_gamma"], float), np.asarray(t["boundary_x"], float)
-    prof = np.asarray(t["profiled"]).astype(bool)
-    if not (np.isfinite(gf[..., 0]).any() or (prof & np.isfinite(g) & np.isfinite(bx)).any()):
-        return False
-    m200m = t["@mass"] == "m200m"
-    r_name = _r_name(t)
-    ge = np.asarray(t["gamma_edges"], float)
-    labels = [rf"$\Gamma<{ge[0]:g}$"] + [rf"${a:g}\leq\Gamma<{b:g}$" for a, b in zip(ge[:-1], ge[1:])] \
-        + [rf"$\Gamma\geq{ge[-1]:g}$"]
-    colors = plt.cm.plasma(np.linspace(0.1, 0.85, len(labels)))
-    gmed = np.asarray(t["gamma_stack_median"], float)
-    fig, axs = plt.subplots(2, 2, figsize=(11.5, 8.6))
-    dk, dlab = _density_kind(t, "gamma_stack_")
-    if dk is None or not _slope_panel(axs[0, 0], t, "gamma_stack_", dk, labels, colors,
-                                      rf"$d\ln\rho/d\ln r$ ({dlab}; dot: $R_{{sp}}$)"):
-        axs[0, 0].text(0.5, 0.5, "no density slopes", transform=axs[0, 0].transAxes, ha="center", color="0.5")
-    if "gamma_stack_slope_streams" not in t or not _slope_panel(
-            axs[0, 1], t, "gamma_stack_", "streams", labels, colors, r"$d\ln N_s/d\ln r$ (dot: steepest)"):
-        axs[0, 1].text(0.5, 0.5, "no stream-count slopes", transform=axs[0, 1].transAxes, ha="center", color="0.5")
-    # the multi-stream fraction per Gamma bin
-    a1 = axs[1, 0]
-    xm = np.asarray(t["x_mid"], float)
-    for k in range(gf.shape[0]):
-        ok = np.isfinite(gf[k, :, 0])
-        if not ok.any():
-            continue
-        a1.plot(xm[ok], gf[k, ok, 0], "-", color=colors[k], lw=1.4,
-                label=f"{labels[k]} ({int(t['gamma_stack_count'][k])}, median {gmed[k]:.2g})")
-        b = ok & np.isfinite(gf[k, :, 1]) & np.isfinite(gf[k, :, 2])
-        if b.any():
-            a1.fill_between(xm[b], gf[k, b, 1], gf[k, b, 2], color=colors[k], alpha=0.18, lw=0)
-        if np.isfinite(gb[k, 0]):
-            a1.axvline(gb[k, 0], color=colors[k], lw=0.9, ls="--")
-    if t.get("@boundary_method", "fraction") == "fraction":
-        a1.axhline(float(t.get("@boundary_level", 0.5)), color="gray", lw=0.7, ls=":")
-    a1.set_ylim(0, 1.02)
-    a1.set_xlabel(f"$r / {r_name}$")
-    a1.set_ylabel("multi-stream fraction")
-    from matplotlib.lines import Line2D
-    h1, _ = a1.get_legend_handles_labels()
-    if np.isfinite(gb[:, 0]).any():
-        h1.append(Line2D([], [], color="0.4", lw=0.9, ls="--", label="dashed: median " + _boundary_text(t)))
-    if h1:
-        a1.legend(handles=h1, fontsize=7)
-    # the radii against Gamma
-    a2 = axs[1, 1]
-    ok = prof & np.isfinite(g) & np.isfinite(bx)
-    a2.scatter(g[ok], bx[ok], s=5, color="0.6", alpha=0.45, lw=0, label=f"each halo's boundary ({int(ok.sum())})")
-
-    handles = []
-
-    def bins(key, marker, lab, dx):
-        v = t.get(key)
-        if v is None:
-            return
-        for k in range(v.shape[0]):
-            if np.isfinite(v[k, 0]) and np.isfinite(gmed[k]):
-                lo = v[k, 0] - v[k, 1] if np.isfinite(v[k, 1]) else 0.0
-                hi = v[k, 2] - v[k, 0] if np.isfinite(v[k, 2]) else 0.0
-                a2.errorbar(gmed[k] * dx, v[k, 0], yerr=[[max(lo, 0)], [max(hi, 0)]], fmt=marker, color=colors[k],
-                            ms=6, capsize=3, mec="k", mew=0.5)
-        handles.append(Line2D([], [], marker=marker, ls="", color="0.45", mec="k", mew=0.5, label=lab))
-    bins("gamma_stack_boundary_x", "o", "boundary, the halos' median", 1.0)
-    bins("gamma_stack_sp_streams", "D", "stream count, steepest", 1.03)
-    if dk is not None:
-        bins(f"gamma_stack_sp_{dk}", "s", rf"$R_{{sp}}$, steepest density ({dlab})", 0.97)
-        if f"gamma_stack_dk14_rsp_{dk}" in t:
-            bins(f"gamma_stack_dk14_rsp_{dk}", "^", r"$R_{sp}$, Diemer & Kravtsov fit", 0.94)
-    gg = np.asarray(t["more15_gamma"], float)
-    a2.plot(gg, t["more15_rsp_r200m"], "k-", lw=1.3, label="More+15 median fit")
-    if "more15_mean_rsp_r200m" in t:
-        a2.plot(gg, t["more15_mean_rsp_r200m"], "k--", lw=1.0, label="More+15 mean fit")
-    nu = float(t.get("@nu200m_median", np.nan))
-    if "diemer20_p75_rsp_r200m" in t and np.isfinite(t["diemer20_p75_rsp_r200m"]).any():
-        a2.plot(gg, t["diemer20_p75_rsp_r200m"], "-", color="tab:blue", lw=1.3,
-                label=rf"Diemer 2020, p75 ($\nu_{{200m}}$ = {nu:.2g})")
-        a2.plot(gg, t["diemer20_mean_rsp_r200m"], "--", color="tab:blue", lw=1.0, label="Diemer 2020, mean")
-    rho = float(t.get("@gamma_boundary_spearman", np.nan))
-    a2.set_xlabel("accretion rate " + _gamma_text(t))
-    a2.set_ylabel(f"$r / {r_name}$" + ("" if m200m else "  (fits in $R_{200m}$: compare the trend)"))
-    fin = bx[ok]
-    top = max(2.5, float(np.nanpercentile(fin, 99)) * 1.1) if fin.size else 2.5
-    a2.set_ylim(0, 1.6 * top)                     # the legend above the points
-    a2.set_xlim(left=min(0.0, float(np.nanmin(g[ok])) if ok.any() else 0.0))
-    lines, labs = a2.get_legend_handles_labels()
-    a2.legend(lines + handles, labs + [h.get_label() for h in handles], fontsize=6.3, loc="upper right", ncol=2,
-              title=rf"Spearman($\Gamma$, boundary) = {rho:.2f} ({int(t.get('@gamma_boundary_n', 0))} halos);"
-                    r" colour: $\Gamma$ bin", title_fontsize=7)
-    for ax in (a1, a2):
-        ax.grid(alpha=0.3)
-    style.set_suptitle(fig, title + " — splashback test")
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
-    return True
+        return f"accretion rates over one crossing time (dln a = {float(t['@dlna_dyn']):.3g}, {float(t['@t_crossing_gyr']):.2g} Gyr)"
+    return f"accretion rates over dln a = {float(t['@accretion_dlna']):.3g}"
 
 
 def summary(t) -> str:
@@ -538,14 +394,15 @@ def summary(t) -> str:
     return "; ".join(parts)
 
 
-def draw(t, base, title) -> list:
-    """The figures of one table at '<base>_<suffix>.png'; the suffixes drawn."""
+def draw(t, base, sim) -> list:
+    """The figures of one table at '<base>_<suffix>_<name>.png'; the suffixes drawn."""
     base = Path(base)
     base.parent.mkdir(parents=True, exist_ok=True)
+    where = (sim, style.at_redshift(float(t["@redshift"])))
     return [suffix for suffix, fn in (("box", plot_box), ("centres", plot_centres), ("profiles", plot_profiles),
                                       ("halos", plot_halos), ("outside", plot_outside), ("splashback", plot_splashback),
                                       ("accretion", plot_accretion))
-            if fn(t, title, Path(f"{base}_{suffix}.png"))]
+            if fn(t, where, Path(f"{base}_{suffix}.png"))]
 
 
 # ---------------------------------------------------------------------------------------------------------- main
@@ -622,8 +479,7 @@ def main(argv=None):
         tag = args.prefix or t["@method"]
         base = out_dir / f"phase_halos_{tag}_{t['@halos']}_{t['@mass']}_{t['@stream_field']}_z{z:.2f}"
         work.replace(f"{base}.h5")
-        title = f"{args.sim}  z = {z:.2f}  {t['@method']}  ({int(t['@n_halos'])} {t['@halos']}, {t['@mass']})"
-        drawn = draw(t, base, title)
+        drawn = draw(t, base, args.sim)
         print(f"    {summary(t)}")
         print(f"    -> {base}.h5 and {', '.join(drawn) or 'no'} figures")
         written.append(base)

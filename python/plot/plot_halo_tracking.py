@@ -1,9 +1,9 @@
 """Track (sub)halos along their SubLink main-progenitor branch: SIZE, SHAPE, ORIENTATION, MERGERS and the DTFE / PS-DTFE
 FIELD ENVIRONMENT. 'lamina halos' measures them from the merger trees, group catalogues, snapshot chunks and grids; this
-script draws its table and keeps each branch as an .npz. With the additions (--env-smooth, --tidal-smooth, --voids,
---shape-iterative) a second figure per halo follows its environment along the branch: the density smoothed on each
-scale, the tidal eigenvalues and web class, the nearest void in its radius, the spin and the shape's axes against the
-tidal axes, and the iterative shape beside the mass tensor's (kept as subhalo<ID>_extras.npz). With --shape-radii,
+script draws its table, one figure per quantity, and keeps each branch as an .npz. With the additions (--env-smooth,
+--tidal-smooth, --voids, --shape-iterative) more figures follow its environment along the branch: the density smoothed on
+each scale, the tidal eigenvalues, the web class, the nearest void in its radius, the spin and the shape's axes against
+the tidal axes, and the iterative shape beside the mass tensor's (kept as subhalo<ID>_extras.npz). With --shape-radii,
 --images and --tree the evolution figures of plot_halo_evolution.py follow: a filmstrip of the particles in a fixed
 frame with the ellipsoids and tidal axes, the shape's path and the axes on a sphere, the shape against radius over
 time, the merger tree coloured by environment, and with --animate a GIF (or MP4) of the filmstrip."""
@@ -14,11 +14,10 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
-import matplotlib.pyplot as plt
 
 from dtfelib.cli import NoSimulation, make_parser, use_data_root, require_data_root, add_list_arg
 from dtfelib import lamina
-from dtfelib.figures import plot_finite, save_figure   # plot_finite: a line through the finite samples only
+from dtfelib import figures as style
 import plot_halo_evolution as evo
 
 FIGURE_ROOT = Path(config.figures_path("halo_tracking"))
@@ -33,7 +32,6 @@ EXTRA_KEYS = ("env_smooth", "tidal_eigenvalues", "tidal_axes", "web_class", "spi
               "it_triaxiality", "it_axes", "it_major_ckpc", "it_r0_ckpc", "it_n_used", "it_iterations", "it_converged",
               "shape_axes", "spin")
 WEB_NAMES = ("void", "sheet", "filament", "knot")
-WEB_COLORS = ("#dbe9f6", "#d9f0d3", "#fde0c5", "#f4cccc")
 
 
 def addition_args(args) -> list:
@@ -125,197 +123,121 @@ def tracks_of(t) -> dict:
     return out
 
 
-def plot_one(t: dict, sim: str, subfind0: int, snap0: int, outdir: Path, tag: str = ""):
-    x = t["redshift"]
-    xlabel = "redshift z"
-    if not np.isfinite(x).any():
-        x, xlabel = t["snap"], "snapshot"
+def _figures(t: dict, sim: str, path: Path):
+    """draw(name, series, ylabel, ...) for one branch: '<path>_<name>.png' with each (y, label) of 'series' that has a
+    finite value as a line against redshift; False (no figure) when none has."""
+    x, finish = style.times(t["redshift"], t["snap"])
 
-    have_env = np.isfinite(t.get("env_density", np.array(np.nan))).any()
-    npanel = 4 if have_env else 3
-    fig, axes_ = plt.subplots(npanel, 1, figsize=(8, 4 * npanel), sharex=True)
-    ax1, ax2, ax3 = axes_[0], axes_[1], axes_[2]
+    def draw(name, series, ylabel, colors=style.COLORS, level=None, log=False, ylim=None, over=None, heading="one halo"):
+        if not any(np.isfinite(np.asarray(y, dtype=float)).any() for y, _label in series):
+            return False
+        fig, ax = style.line_figure()
+        for color, (y, label) in zip(colors, series):
+            style.line(ax, x, y, color=color, label=label, ms=4)
+        if level is not None:
+            style.level(ax, level)
+        if over is not None:
+            over(ax, x)
+        if log:
+            ax.set_yscale("log")
+        finish(ax)
+        ax.set(ylabel=ylabel, **({"ylim": ylim} if ylim else {}))
+        style.legend(ax)
+        style.title(ax, heading, sim)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        style.save_figure(fig, style.part(path, name))
+        return True
+    return draw
 
-    ax1.plot(x, t["mass_msun"], "-", color="tab:blue", lw=1.6, label=r"$M_{\rm sub}$ [$M_\odot$]")
-    ax1.set_yscale("log")
-    # merger events: tick marks along the top edge (size ~ mass ratio) instead of full-height
-    # vertical lines, which drowned the mass curve for merger-rich halos
-    mz = np.asarray(t.get("merger_x", np.empty(0)), dtype=float)
-    mr = np.asarray(t.get("merger_ratio", np.empty(0)), dtype=float)
-    ok_m = np.isfinite(mz)
-    if ok_m.any():
-        ax1.scatter(mz[ok_m], np.full(int(ok_m.sum()), 0.97), transform=ax1.get_xaxis_transform(),
-                    marker="v", s=18 + 60 * np.clip(mr[ok_m], 0, 1), color="crimson",
-                    alpha=0.7, clip_on=False,
-                    label=f"mergers $\\geq$1:10 (n={int(ok_m.sum())}, size~ratio)")
-    ax1b = ax1.twinx()
-    plot_finite(ax1b, x, t["r_half_ckpc"], "--", color="tab:orange", lw=1.2, label=r"$r_{1/2}$ [ckpc]")
-    plot_finite(ax1b, x, t["r200c_ckpc"], "--", color="tab:green", lw=1.2, label=r"$R_{200c}$ [ckpc]")
-    ax1b.set_yscale("log")
-    ax1.set_ylabel("mass"); ax1b.set_ylabel("radius [ckpc]")
-    ax1.set_title(f"{sim}  subhalo {subfind0} (snap {snap0}) — size / shape / orientation"
-                  + (" / environment" if have_env else ""))
-    h1, l1 = ax1.get_legend_handles_labels(); h2, l2 = ax1b.get_legend_handles_labels()
-    ax1.legend(h1 + h2, l1 + l2, fontsize=9, loc="lower right")
 
-    plot_finite(ax2, x, t["b_over_a"], "o-", ms=4, label="b/a")
-    plot_finite(ax2, x, t["c_over_a"], "s-", ms=4, label="c/a")
-    plot_finite(ax2, x, t["triaxiality"], "^--", ms=4, alpha=0.5, label="triaxiality T")
-    ax2.set_ylim(0, 1.05); ax2.set_ylabel("axis ratios"); ax2.legend(fontsize=9)
-    if not np.isfinite(t["b_over_a"]).any():
-        ax2.text(0.5, 0.5, "no particle data on disk for shape\n"
-                 "(download groupcats -c and snapshot chunks)",
-                 transform=ax2.transAxes, ha="center", va="center", fontsize=10, color="crimson")
+def plot_one(t: dict, sim: str, subfind0: int, outdir: Path, tag: str = ""):
+    """subhalo<ID>_evolution<tag>_<mass|radius|shape|orientation|density>.png and the branch as an .npz."""
+    draw = _figures(t, sim, outdir / f"subhalo{subfind0}_evolution{tag}.png")
+    heading = f"subhalo {subfind0}"
 
-    plot_finite(ax3, x, t["major_axis_cos"], "o-", ms=4, label=r"major axis $|\cos\theta|$ vs latest")
-    plot_finite(ax3, x, t["spin_cos"], "-", color="tab:orange", lw=0.8, alpha=0.55,
-                label=r"spin $|\cos\theta|$ vs latest (per-snapshot, noisy)")
-    ax3.set_ylim(0, 1.05); ax3.set_ylabel("orientation drift")
-    ax3.legend(fontsize=9)
+    def mergers(ax, _x):                       # triangles along the top edge, larger for a larger mass ratio
+        at, ratio = (np.asarray(t.get(k, np.empty(0)), dtype=float) for k in ("merger_x", "merger_ratio"))
+        ok = np.isfinite(at)
+        if ok.any():
+            ax.scatter(at[ok] + np.isfinite(t["redshift"]).any(), np.full(int(ok.sum()), 0.96), transform=ax.get_xaxis_transform(),
+                       marker="v", s=15 + 80 * np.clip(ratio[ok], 0, 1), color=style.COLORS[1], lw=0, label="mergers")
 
-    if have_env:
-        ax4 = axes_[3]
-        d = t["env_density"]
-        plot_finite(ax4, x, d, "o-", ms=4, color="tab:purple",
-                    label=r"$\rho/\bar\rho$ at halo position (%s)" % t.get("env_method", "?"))
-        ax4.set_yscale("log")
-        ax4.axhline(1.0, color="gray", lw=0.8, ls=":")
-        ax4.set_ylabel(r"$\rho/\bar\rho$")
-        ax4.legend(fontsize=8, loc="lower right")
-        ax4.set_xlabel(xlabel)
-    else:
-        ax3.set_xlabel(xlabel)
-
-    for ax in axes_:
-        ax.grid(alpha=0.3)
-    if xlabel.startswith("redshift"):
-        axes_[-1].invert_xaxis()
-
+    draw("mass", [(t["mass_msun"], "mass")], "mass [$M_⊙$]", log=True, over=mergers, heading=heading)
+    draw("radius", [(t["r200c_ckpc"], "$R_\\mathrm{200c}$"), (t["r_half_ckpc"], "half-mass radius")], "comoving radius [kpc]",
+         log=True, heading=heading)
+    if not draw("shape", [(t["b_over_a"], "b/a"), (t["c_over_a"], "c/a"), (t["triaxiality"], "triaxiality T")], "shape",
+                ylim=(0, 1.05), heading=heading):
+        print("    no particle data on disk for the shape (download groupcats -c and snapshot chunks)")
+    draw("orientation", [(t["major_axis_cos"], "long axis"), (t["spin_cos"], "spin")], "|cos| of the angle to the last one",
+         ylim=(0, 1.05), heading=heading)
+    if "env_density" in t:
+        draw("density", [(t["env_density"], None)], style.MAP_LABELS["density"] + " at the halo", level=1, log=True, heading=heading)
     outdir.mkdir(parents=True, exist_ok=True)
-    fig.tight_layout()
-    save_figure(fig, outdir / f"subhalo{subfind0}_evolution{tag}.png", dpi=config.TRACK_DPI, bbox_inches="tight")
-    plt.close(fig)
     np.savez_compressed(outdir / f"subhalo{subfind0}_branch{tag}.npz",
                         **{k: v for k, v in t.items() if isinstance(v, np.ndarray)})
 
 
-def plot_environment(t: dict, sim: str, subfind0: int, snap0: int, outdir: Path, tag: str = "", attrs=None):
-    """The additions along the branch, one panel each where the table has them: the density smoothed on each scale,
-    the tidal eigenvalues over the web class, the nearest void in its radius, the spin and shape axes against the
-    tidal axes, the iterative shape beside the mass tensor's. False when the table has none."""
+def plot_environment(t: dict, sim: str, subfind0: int, outdir: Path, tag: str = "", attrs=None):
+    """The additions along the branch, subhalo<ID>_environment<tag>_<density|tide|web|alignment|void|shape>.png where the
+    table has them: the density smoothed on each scale, the tidal eigenvalues, the web class, the spin and shape axes
+    against the tidal axes, the nearest void in its radius, the iterative shape beside the mass tensor's. False when the
+    table has none."""
     e = t.get("_extras")
     if not e:
         return False
     attrs = attrs or {}
-    x = t["redshift"]
-    xlabel = "redshift z"
-    if not np.isfinite(x).any():
-        x, xlabel = t["snap"], "snapshot"
-    panels = []
-    if "env_smooth" in e and np.isfinite(e["env_smooth"]).any():
-        panels.append("density")
+    draw = _figures(t, sim, outdir / f"subhalo{subfind0}_environment{tag}.png")
+    heading, drawn = f"subhalo {subfind0}", False
+    if "env_smooth" in e:
+        sm = e["env_smooth"]
+        radii = e.get("env_smooth_mpc", np.arange(sm.shape[1], dtype=float))
+        drawn |= draw("density", [(sm[:, r], f"smoothed over {radii[r]:g} Mpc" if radii[r] > 0 else "not smoothed") for r in range(sm.shape[1])],
+                      style.MAP_LABELS["density"] + " at the halo", colors=style.shades(sm.shape[1]), level=1, log=True, heading=heading)
     if "tidal_eigenvalues" in e and np.isfinite(e["tidal_eigenvalues"]).any():
-        panels += ["tidal", "align"]
-    if "void_x" in e and np.isfinite(e["void_x"]).any():
-        panels.append("void")
+        drawn |= draw("tide", [(e["tidal_eigenvalues"][:, k], f"$λ_{k + 1}$") for k in range(3)], "eigenvalues of the tidal tensor",
+                      level=float(attrs.get("lambda_th", 0.0)), over=lambda ax, _x: ax.set_yscale("symlog", linthresh=0.1), heading=heading)
+        web = e["web_class"].astype(float)
+        draw("web", [(np.where(web >= 0, web, np.nan), None)], "", heading=heading, ylim=(-0.4, len(WEB_NAMES) - 0.6),
+             over=lambda ax, _x: ax.set_yticks(range(len(WEB_NAMES)), WEB_NAMES))
+        draw("alignment", [(e["spin_tidal_cos"][:, 0], "spin, axis of fastest collapse"), (e["spin_tidal_cos"][:, 2], "spin, filament axis"),
+                           (e["major_tidal_cos"][:, 2], "long axis, filament axis"),
+                           (e["minor_tidal_cos"][:, 0], "short axis, axis of fastest collapse")],
+             "|cos| of the angle between", level=0.5, ylim=(0, 1.05), heading=heading)
+    if "void_x" in e:
+        vx = e["void_x"]
+
+        def inside(ax, x):
+            within = e["in_void"].astype(bool) & np.isfinite(vx)
+            if within.any():
+                ax.plot(np.asarray(x)[within], vx[within], "o", ms=9, mfc="none", mec=style.INK, label="inside its underdense part")
+        drawn |= draw("void", [(vx, "to its edge"), (e.get("void_x_interior", np.full(len(vx), np.nan)), "to its underdense part")],
+                      "distance to the nearest void / its radius", level=1, over=inside, heading=heading)
     if "it_b_over_a" in e and np.isfinite(e["it_b_over_a"]).any():
-        panels.append("shape")
-    if not panels:
+        def mass_tensor(ax, x):
+            for color, k in zip(style.COLORS, ("b_over_a", "c_over_a")):
+                style.line(ax, x, t[k], color=color, ls="--", lw=1.2, marker=None)
+            style.dashed(ax, "from the mass tensor")
+            failed = ~e["it_converged"].astype(bool) & np.isfinite(e["it_b_over_a"])
+            if failed.any():
+                ax.plot(np.asarray(x)[failed], e["it_b_over_a"][failed], "x", color=style.INK, ms=8, zorder=5, label="not converged")
+        drawn |= draw("shape", [(e["it_b_over_a"], "b/a"), (e["it_c_over_a"], "c/a")], "axis ratio", ylim=(0, 1.05), over=mass_tensor, heading=heading)
+    if not drawn:
         return False
-    fig, axes = plt.subplots(len(panels), 1, figsize=(8, 3.3 * len(panels)), sharex=True, squeeze=False)
-    axes = axes[:, 0]
-    for ax, p in zip(axes, panels):
-        if p == "density":
-            sm = e["env_smooth"]
-            radii = e.get("env_smooth_mpc", np.arange(sm.shape[1], dtype=float))
-            colors = plt.cm.plasma(np.linspace(0.1, 0.8, sm.shape[1]))
-            for r in range(sm.shape[1]):
-                plot_finite(ax, x, sm[:, r], "o-", ms=3, color=colors[r],
-                            label=f"smoothed {radii[r]:g} Mpc" if radii[r] > 0 else "unsmoothed (trilinear)")
-            if "env_density" in t:
-                plot_finite(ax, x, t["env_density"], ":", color="gray", lw=1.0, label="the tracker's sample")
-            ax.set_yscale("log")
-            ax.axhline(1.0, color="gray", lw=0.7, ls=":")
-            ax.set_ylabel(r"$\rho/\bar\rho$ at the halo")
-        elif p == "tidal":
-            ev = e["tidal_eigenvalues"]
-            web = e["web_class"].astype(int)
-            xs = np.asarray(x, float)
-            for i in range(len(xs)):                   # the web class as a band about each snapshot
-                if web[i] < 0 or not np.isfinite(xs[i]):
-                    continue
-                gaps = [abs(xs[i] - xs[j]) for j in (i - 1, i + 1) if 0 <= j < len(xs) and np.isfinite(xs[j])]
-                half = 0.5 * min(gaps) if gaps else 0.05
-                ax.axvspan(xs[i] - half, xs[i] + half, color=WEB_COLORS[web[i]], lw=0)
-            for k, (c, lab) in enumerate((("tab:red", r"$\lambda_1$"), ("tab:orange", r"$\lambda_2$"),
-                                          ("tab:blue", r"$\lambda_3$"))):
-                plot_finite(ax, x, ev[:, k], "o-", ms=3, color=c, label=lab)
-            ax.axhline(float(attrs.get("lambda_th", 0.0)), color="gray", lw=0.7, ls=":")
-            ax.set_yscale("symlog", linthresh=0.1)
-            ax.set_ylabel(f"tidal eigenvalues ({float(attrs.get('tidal_smooth_mpc', 0)):g} Mpc)")
-            for w, name in enumerate(WEB_NAMES):
-                ax.fill_between([], [], color=WEB_COLORS[w], label=name)
-        elif p == "align":
-            sc = e["spin_tidal_cos"]
-            plot_finite(ax, x, sc[:, 0], "o-", ms=3, color="tab:red", label=r"spin $\cdot e_1$ (collapse)")
-            plot_finite(ax, x, sc[:, 2], "o-", ms=3, color="tab:blue", label=r"spin $\cdot e_3$ (filament axis)")
-            if np.isfinite(e["major_tidal_cos"]).any():
-                plot_finite(ax, x, e["major_tidal_cos"][:, 2], "s--", ms=3, color="tab:green",
-                            label=r"major axis $\cdot e_3$")
-                plot_finite(ax, x, e["minor_tidal_cos"][:, 0], "^--", ms=3, color="tab:purple",
-                            label=r"minor axis $\cdot e_1$")
-            ax.axhline(0.5, color="gray", lw=0.7, ls=":")
-            ax.set_ylim(0, 1.05)
-            ax.set_ylabel(r"$|\cos\theta|$ (0.5: random)")
-        elif p == "void":
-            vx = e["void_x"]
-            plot_finite(ax, x, vx, "o-", ms=3, color="tab:blue", label="nearest void")
-            if "void_x_interior" in e and np.isfinite(e["void_x_interior"]).any():
-                plot_finite(ax, x, e["void_x_interior"], "s--", ms=3, color="tab:cyan",
-                            label=r"nearest void, in its underdense radius ($\Delta = -0.8$)")
-            inside = e["in_void"].astype(bool) & np.isfinite(vx)
-            if inside.any():
-                ax.scatter(np.asarray(x)[inside], vx[inside], s=30, facecolor="none", edgecolor="crimson",
-                           label="inside a void's underdense interior", zorder=3)
-            ax.axhline(1.0, color="gray", lw=0.8, ls="--")
-            ax.set_ylabel(r"$r / R_v$" if attrs.get("void_radius", "r_v") == "r_v" else r"$r / R_{\rm eff}$")
-        elif p == "shape":
-            plot_finite(ax, x, e["it_b_over_a"], "o-", ms=3, color="tab:blue", label="b/a iterative")
-            plot_finite(ax, x, e["it_c_over_a"], "s-", ms=3, color="tab:orange", label="c/a iterative")
-            plot_finite(ax, x, t["b_over_a"], "+:", ms=7, color="tab:blue", lw=1.0, label="b/a mass tensor")
-            plot_finite(ax, x, t["c_over_a"], "+:", ms=7, color="tab:orange", lw=1.0, label="c/a mass tensor")
-            unconv = ~e["it_converged"].astype(bool) & np.isfinite(e["it_b_over_a"])
-            if unconv.any():
-                ax.scatter(np.asarray(x)[unconv], e["it_b_over_a"][unconv], marker="x", color="crimson",
-                           label="not converged")
-            ax.set_ylim(0, 1.05)
-            ax.set_ylabel("axis ratios")
-        ax.legend(fontsize=7, loc="best", ncol=2)
-        ax.grid(alpha=0.3)
-    axes[0].set_title(f"{sim}  subhalo {subfind0} (snap {snap0}) — environment along the branch")
-    axes[-1].set_xlabel(xlabel)
-    if xlabel.startswith("redshift"):
-        axes[-1].invert_xaxis()
-    outdir.mkdir(parents=True, exist_ok=True)
-    fig.tight_layout()
-    save_figure(fig, outdir / f"subhalo{subfind0}_environment{tag}.png", dpi=config.TRACK_DPI, bbox_inches="tight")
-    plt.close(fig)
     keep = {k: v for k, v in e.items() if isinstance(v, np.ndarray)}
     keep.update(snap=t["snap"], redshift=t["redshift"])
     np.savez_compressed(outdir / f"subhalo{subfind0}_extras{tag}.npz", **keep)
     return True
 
 
-def draw_evolution(t, sim, sid, snap0, outdir, tag="", attrs=None, animate="none") -> list:
+def draw_evolution(t, sim, sid, outdir, tag="", attrs=None, animate="none") -> list:
     """The evolution figures the table allows (plot_halo_evolution.py): their paths."""
     if "_evo" not in t:
         return []
     outdir.mkdir(parents=True, exist_ok=True)
-    out = [evo.filmstrip(t, sim, sid, snap0, outdir, tag, attrs), evo.deformation(t, sim, sid, snap0, outdir, tag, attrs),
-           evo.tree_diagram(t, sim, sid, snap0, outdir, tag, attrs)]
+    out = [p for draw in (evo.filmstrip, evo.deformation, evo.tree_diagram) for p in draw(t, sim, sid, outdir, tag, attrs)]
     if animate != "none":
-        out.append(evo.animation(t, sim, sid, snap0, outdir, tag, attrs, fmt=animate))
-    return [p for p in out if p is not None]
+        out += evo.animation(t, sim, sid, outdir, tag, attrs, fmt=animate)
+    return out
 
 
 def main(argv=None):
@@ -361,6 +283,7 @@ def main(argv=None):
                          snap_help="the snapshot the subhalos are chosen at and followed back from (default 99)")
     extra(parser)
     args = parser.parse_args(argv)
+    style.apply()
     # --data-root for the trees, group catalogues, headers and grids alike
     use_data_root(args.data_root)
     with tempfile.TemporaryDirectory(prefix="halo-track-") as work:
@@ -376,11 +299,11 @@ def main(argv=None):
     # another grid set's environment gets its own files (the default ones keep their names)
     tag = "" if args.no_environment else (f"_{args.prefix.rstrip('.')}" if args.prefix else "") + ("_raw" if args.raw else "")
     for sid, t in tracks.items():
-        plot_one(t, args.sim, sid, args.snap, outdir, tag)
-        print(f"    -> {outdir / f'subhalo{sid}_evolution{tag}.png'}")
-        if plot_environment(t, args.sim, sid, args.snap, outdir, tag, attrs):
-            print(f"    -> {outdir / f'subhalo{sid}_environment{tag}.png'}")
-        for path in draw_evolution(t, args.sim, sid, args.snap, outdir, tag, attrs, args.animate):
+        plot_one(t, args.sim, sid, outdir, tag)
+        print(f"    -> {outdir / f'subhalo{sid}_evolution{tag}_*.png'}")
+        if plot_environment(t, args.sim, sid, outdir, tag, attrs):
+            print(f"    -> {outdir / f'subhalo{sid}_environment{tag}_*.png'}")
+        for path in draw_evolution(t, args.sim, sid, outdir, tag, attrs, args.animate):
             print(f"    -> {path}")
     print("Done.")
 

@@ -22,9 +22,14 @@ struct CatalogueOptions {
     bool python = false, no_raw = false, no_extrema = false, force = false;
     bool status_only = false;         // find the file and test it, never build (lamina voids --status)
     std::string out, cache_dir;
-    std::string gate = "ellipsoid";   // "none": no max-axis clause in the resolution gate (LAMINA_VOID_GATE=none)
+    std::string gate;                 // "none" | "ellipsoid" ("": void_gate's default)
     std::string smoothing;            // "real" | "fourier" ('': real)
 };
+
+// The resolution gate a catalogue is built with: "none" (the default) keeps voids of any size, "ellipsoid" also drops
+// those whose largest curvature semi-axis passes 10 smoothing lengths or half the box, which left out the largest voids.
+// Under the Python pipeline's rules the default is its own, "ellipsoid".
+inline std::string void_gate(const CatalogueOptions& o) { return !o.gate.empty() ? o.gate : o.python ? "ellipsoid" : "none"; }
 
 struct CatalogueResult {
     VoidCatalogue cat;

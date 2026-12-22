@@ -7,8 +7,6 @@ import sys
 from pathlib import Path
 
 import numpy as np
-import matplotlib
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from dtfelib import config
@@ -30,9 +28,10 @@ DENSITY_KEYS = ("resolved_fraction", "counted_per_mpc3", "counted_per_mpc3_err",
 def sigma_tag(sigma_mpc: float) -> str:
     """'s2.1625Mpc': the sigma in file names, six significant digits as settings.smoothing_tag (whose footprint part
     differs per box: it is in each box's .npz instead). A non-default void gate (LAMINA_VOID_GATE, inherited by the per-box
-    workers) adds '_gatenone', as settings.smoothing_tag does, so it never overwrites the gated products."""
-    gate = str(getattr(config, "VOID_GATE", "ellipsoid") or "ellipsoid").strip().lower()
-    return f"s{float(sigma_mpc):.6g}Mpc" + ("" if gate == "ellipsoid" else f"_gate{gate}")
+    workers) adds '_gateellipsoid', as settings.smoothing_tag does; 'load' checks the gate the .npz records."""
+    from dtfelib import settings
+    gate = settings.void_gate()
+    return f"s{float(sigma_mpc):.6g}Mpc" + ("" if gate == settings.VOID_GATES[0] else f"_gate{gate}")
 
 
 def worker_path(out_dir: Path, sim: str, method: str, sigma_mpc: float) -> Path:
@@ -93,7 +92,8 @@ def measure(sim, method="ps", prefix=None, data_root=None, zs=DEFAULT_Z, rv_rang
 
         out = {"sim": sim, "method": rows[-1]["method"], "sigma_mpc": float(sigma),
                "sigma_cells": float(config.SMOOTHING_SIGMA_CELLS), "footprint": int(config.FOOTPRINT_SIZE),
-               "cache_namespace": settings._param_hash(), "box_mpc": rows[-1]["box"], "cell_mpc": rows[-1]["cell"],
+               "cache_namespace": settings._param_hash(), "void_gate": settings.void_gate(),
+               "box_mpc": rows[-1]["box"], "cell_mpc": rows[-1]["cell"],
                "n_grid": rows[-1]["n"], "refused": np.array(refused, dtype=int),
                "snaps": np.array([r["snap"] for r in rows]), "redshift": np.array([r["z"] for r in rows]),
                "box_per_snap": np.array([r["box"] for r in rows]),
@@ -212,12 +212,17 @@ def run_worker(sim, args, path) -> int:
 
 def load(path) -> dict:
     """A worker's .npz, its scalars (the sim's name, sigma, the box) as Python values. ValueError for one written
-    before lamina gave the densities and dn/dlnR (run the worker again: without --replot)."""
+    before lamina gave the densities and dn/dlnR, or with another void gate than this process's (one that names none
+    has the ellipsoid gate's voids): run the worker again, without --replot."""
+    from dtfelib import settings
     with np.load(path, allow_pickle=False) as f:
         res = {k: (f[k].item() if f[k].ndim == 0 else f[k]) for k in f.files}
     missing = [k for k in (*DENSITY_KEYS, "dn_dlnr") if k not in res]
     if missing:
         raise ValueError(f"{Path(path).name} was written by an older version (no {', '.join(missing)}): run "
+                         "plot_void_crossbox.py without --replot to measure the box again")
+    if (made := str(res.get("void_gate", "ellipsoid"))) != settings.void_gate():
+        raise ValueError(f"{Path(path).name} holds the voids of the {made} gate, not of {settings.void_gate()}: run "
                          "plot_void_crossbox.py without --replot to measure the box again")
     return res
 
@@ -266,139 +271,125 @@ def snap_row(res, snap) -> int:
     return int(np.nonzero(np.asarray(res["snaps"]) == snap)[0][0])
 
 
-def draw(results, z_target, args, out_dir) -> Path:
-    sigma = float(args.smooth_mpc)
-    colors = dict(zip([r["sim"] for r in results], plt.cm.tab10(np.arange(len(results)))))
-    shapes = all("e_med" in r for r in results)   # an older worker .npz has no shapes
-    fig, axes = plt.subplots(3 if shapes else 2, 3, figsize=(16, 14 if shapes else 9.5))
-    # ---- top: against redshift
-    for r in results:
-        c, lab = colors[r["sim"]], short(r["sim"])
-        z = r["redshift"]
-        ok = np.isfinite(z)
-        dens = {k: np.asarray(r[k], float) * (1.0 if k == "resolved_fraction" else PER_VOLUME) for k in DENSITY_KEYS}
-        axes[0, 0].plot(z[ok], dens["resolved_fraction"][ok], "o-", ms=4, color=c, label=lab)
-        axes[0, 1].errorbar(z[ok], dens["counted_per_mpc3"][ok], yerr=dens["counted_per_mpc3_err"][ok], fmt="o-",
-                            ms=4, capsize=2, color=c, label=f"{lab} ({float(r['box_mpc']):.0f} Mpc box)")
-        # the caveat: the minima, and those with an R_v, are nearly flat in z, so the rise
-        # and fall of the distinct count is the ellipsoid gate (the 10 sigma max axis) turning on, not formation
-        axes[0, 1].plot(z[ok], dens["total_per_mpc3"][ok], ":", lw=1.0, color=c)
-        axes[0, 1].plot(z[ok], dens["rv_all_per_mpc3"][ok], "-.", lw=0.8, color=c)
-        pc = np.asarray(r["r_v_pct"], float)
-        axes[0, 2].plot(z[ok], pc[ok, 1], "o-", ms=4, color=c, label=lab)
-        for q in (0, 2):
-            axes[0, 2].plot(z[ok], pc[ok, q], "--", lw=0.8, color=c, alpha=0.7)
-    axes[0, 0].set_ylabel("resolved fraction of the minima")
-    axes[0, 1].set_ylabel(r"distinct voids per $(100\,$Mpc$)^3$")
-    axes[0, 1].set_yscale("log")
-    lo_, hi_ = axes[0, 1].get_ylim()
-    axes[0, 1].set_ylim(lo_, hi_ * 3.0)            # room above the minima's lines for the caveat
-    axes[0, 1].text(0.02, 0.97, "dotted: all minima; dash-dot: minima with an R_v (no gate).\nThe distinct count "
-                    "follows the ellipsoid gate, not void formation.", transform=axes[0, 1].transAxes, fontsize=7,
-                    color="0.3", va="top")
-    axes[0, 2].set_ylabel(r"$R_v$ of the distinct voids [Mpc] (median; dashed 16, 84%)")
-    for ax in axes[0]:
-        ax.set_xlabel("redshift z"); ax.grid(alpha=0.3); ax.legend(fontsize=8)
-        ax.invert_xaxis()                          # high z on the left, as in the population figures
-    # ---- bottom: at z_target
+def box_colours(results) -> dict:
+    """{simulation: its colour in every figure}."""
+    colors = style.COLORS if len(results) <= len(style.COLORS) else style.shades(len(results))
+    return dict(zip([r["sim"] for r in results], colors))
+
+
+def figure_path(args, out_dir, name) -> Path:
+    return out_dir / f"crossbox_{args.method}_{sigma_tag(float(args.smooth_mpc))}_{name}.png"
+
+
+def draw_evolution(results, args, out_dir) -> list:
+    """Against redshift, one figure each: the well-resolved share of the minima, the number of voids, their median
+    radius and, unless a worker's .npz predates them, the median shapes."""
+    colors, written = box_colours(results), []
+    zs = np.unique([z for r in results for z in np.asarray(r["redshift"], float) if np.isfinite(z)])
+
+    def done(fig, ax, name, ylabel, heading):
+        style.redshift_axis(ax, zs)
+        ax.set_ylabel(ylabel)
+        style.legend(ax)
+        style.title(ax, heading, f"smoothed over {float(args.smooth_mpc):.3g} Mpc")
+        written.append(figure_path(args, out_dir, name))
+        style.save_figure(fig, written[-1])
+
+    def per_box(ax, values, err=None, band=None, **kw):
+        for r in results:
+            x = 1 + np.asarray(r["redshift"], float)
+            style.line(ax, x, values(r), color=colors[r["sim"]], label=short(r["sim"]) if kw.get("ls", "-") == "-" else None,
+                       err=err(r) if err else None, band=band(r) if band else None, **kw)
+
+    fig, ax = style.line_figure()
+    per_box(ax, lambda r: np.asarray(r["resolved_fraction"], float))
+    style.percent(ax.yaxis)
+    done(fig, ax, "resolved", "well-resolved share of the minima", "voids across boxes")
+
+    # the minima are nearly flat in z: under LAMINA_VOID_GATE=ellipsoid the rise and fall of the distinct count is that
+    # gate (the 10 sigma max axis) turning on, not voids forming
+    fig, ax = style.line_figure()
+    per_box(ax, lambda r: np.asarray(r["counted_per_mpc3"], float) * PER_VOLUME,
+            err=lambda r: np.asarray(r["counted_per_mpc3_err"], float) * PER_VOLUME)
+    per_box(ax, lambda r: np.asarray(r["total_per_mpc3"], float) * PER_VOLUME, ls=":", marker=None)
+    style.dashed(ax, "every minimum", ":")
+    ax.set_yscale("log")
+    done(fig, ax, "number", "voids per (100 Mpc)³", "voids across boxes")
+
+    fig, ax = style.line_figure()
+    pct = {r["sim"]: np.asarray(r["r_v_pct"], float) for r in results}
+    per_box(ax, lambda r: pct[r["sim"]][:, 1], band=lambda r: (pct[r["sim"]][:, 0], pct[r["sim"]][:, 2]))
+    done(fig, ax, "radius", "median void radius $R_v$ [Mpc]", "voids across boxes")
+
+    if all("e_med" in r for r in results):                    # median, bootstrap 68%; the Gaussian field at the same heights
+        for key, name in (("e", "ellipticity"), ("p", "prolateness")):
+            fig, ax = style.line_figure()
+            med = {r["sim"]: np.asarray(r[f"{key}_med"], float) for r in results}
+            per_box(ax, lambda r: med[r["sim"]][:, 0],
+                    err=lambda r: [med[r["sim"]][:, 0] - med[r["sim"]][:, 1], med[r["sim"]][:, 2] - med[r["sim"]][:, 0]])
+            per_box(ax, lambda r: np.asarray(r[f"grf_{key}_pct"], float)[:, 1], ls="--", marker=None)
+            style.dashed(ax, "minima of a Gaussian field")
+            done(fig, ax, name, f"median {name} {key}", "shapes across boxes")
+    return written
+
+
+def draw(results, z_target, args, out_dir) -> list:
+    """At one redshift: the void size function, the stacked density and outflow, the ellipticities."""
+    colors, written = box_colours(results), []
     # the range the stacks were MADE over (the .npz's: a --replot need not repeat --rv-range)
     lo_mpc, hi_mpc = (float(v) for v in results[0]["pz_rv_range_mpc"])
-    lo_sig, hi_sig = (float(v) for v in results[0]["pz_rv_range_sigma"])
-    abundance = False                              # anything positive to put on the log-log axes
+    figs = {k: style.line_figure() for k in ("sizes", "density", "outflow", "ellipticity")}
+    sizes, shapes = figs["sizes"][1], figs["ellipticity"][1]
     for r in results:
         c, lab = colors[r["sim"]], short(r["sim"])
         i = int(np.argmin(np.abs(np.asarray(r["pz_target"], float) - z_target)))
         if abs(float(r["pz_target"][i]) - z_target) > 1e-9 or int(r["pz_snap"][i]) < 0:
-            for ax in axes[1]:
-                ax.plot([], [], color=c, ls=":", label=f"{lab}: no snapshot at z = {z_target:g}")
+            print(f"  {lab}: no snapshot at z = {z_target:g}")
             continue
         snap = int(r["pz_snap"][i])
-        rv = r_v_at(r, snap)
         if "dn_dlnr" in r:                         # lamina population's dn/dlnR_v of this snapshot
             j = snap_row(r, snap)
-            edges = np.asarray(r["dn_edges_mpc"][j], float)
-            mid = np.sqrt(edges[1:] * edges[:-1])
-            dn, derr, okd = r["dn_dlnr"][j], r["dn_dlnr_err"][j], np.asarray(r["dn_count"][j]) > 0
-            abundance |= bool(okd.any())
-            axes[1, 0].errorbar(mid[okd], dn[okd] * PER_VOLUME, yerr=derr[okd] * PER_VOLUME, fmt="o-", ms=3,
-                                capsize=2, color=c, label=f"{lab} (n={rv.size})")
+            edges, ok = np.asarray(r["dn_edges_mpc"][j], float), np.asarray(r["dn_count"][j]) > 0
+            style.line(sizes, np.sqrt(edges[1:] * edges[:-1])[ok], r["dn_dlnr"][j][ok] * PER_VOLUME,
+                       err=r["dn_dlnr_err"][j][ok] * PER_VOLUME, color=c, label=lab)
         else:
-            axes[1, 0].plot([], [], color=c, ls=":", label=f"{lab}: no dn/dlnR in its .npz (run the worker again)")
-        x = np.asarray(r["pz_bins"], float)
-        n_in = int(r["pz_count"][i])
-        cap = float(r["box_mpc"]) / 6.0
-        note = f"{lab}: {n_in} voids" + (f", R_v <= L/6 = {cap:.3g} Mpc" if cap < hi_mpc else "")
-        for ax, k in ((axes[1, 1], "density"), (axes[1, 2], "v_r")):
-            m = np.asarray(r[f"pz_{k}_mean"][i], float)
-            if not np.isfinite(m).any():
-                ax.plot([], [], color=c, ls=":", label=f"{note} (too few)")
-                continue
-            ax.plot(x, m, color=c, lw=1.6, label=note)
-            ax.fill_between(x, r[f"pz_{k}_lo"][i], r[f"pz_{k}_hi"][i], color=c, alpha=0.2)
-    if abundance:
-        axes[1, 0].set_xscale("log"); axes[1, 0].set_yscale("log")
-    axes[1, 0].set_xlabel(r"$R_v$ [Mpc]"); axes[1, 0].set_ylabel(r"$dn/d\ln R_v$ per $(100\,$Mpc$)^3$")
-    style.set_title(axes[1, 0], f"distinct resolved voids, z = {z_target:g}")
-    axes[1, 1].set_ylabel(r"$\rho / \bar\rho$"); axes[1, 2].set_ylabel(r"$v_r$ [km/s]  (positive = outflow)")
-    for ax, base in ((axes[1, 1], 1.0), (axes[1, 2], 0.0)):
-        ax.axhline(base, color="gray", lw=0.7, ls=":")
-        ax.axvline(1.0, color="gray", lw=0.7, ls=":")
-        ax.set_xlabel(r"$r / R_v$")
-        style.set_title(ax, f"stacked, R_v {lo_mpc:.3g}-{hi_mpc:.3g} Mpc ({lo_sig:g}-{hi_sig:g} sigma), "
-                            f"z = {z_target:g}")
-    for ax in axes[1]:
-        ax.grid(alpha=0.3, which="both"); ax.legend(fontsize=8)
-    if shapes:
-        draw_shapes(results, z_target, axes[2], colors)
-    methods = "/".join(sorted({str(r["method"]) for r in results}))
-    style.set_suptitle(fig, f"Voids across boxes at one smoothing length: sigma = {sigma:.6g} Mpc ({methods}; the "
-                            f"footprint follows sigma in each box)")
-    fig.tight_layout()
-    path = out_dir / f"crossbox_{args.method}_{sigma_tag(sigma)}_z{z_target:.2f}.png"
-    style.save_figure(fig, path)
-    plt.close(fig)
-    return path
-
-
-def draw_shapes(results, z_target, row, colors):
-    """The bottom row: median e and p against z per box (bootstrap 68% interval), the Gaussian-field expectation
-    of the median at each box's own minima heights (dashed) and over all minima (grey); the e distribution at
-    z_target per box against its Gaussian-field pdf."""
-    grf_all = (np.asarray(results[0]["grf_all_e_pct"], float), np.asarray(results[0]["grf_all_p_pct"], float))
-    for ax, key, lab, g in ((row[0], "e", "BBKS ellipticity e (median)", grf_all[0]),
-                            (row[1], "p", "BBKS prolateness p (median)", grf_all[1])):
-        ax.axhline(g[1], color="0.5", lw=0.9, label="Gaussian field, all minima (median)")
-        for r in results:
-            c, lab_ = colors[r["sim"]], short(r["sim"])
-            z = np.asarray(r["redshift"], float)
-            ok = np.isfinite(z)
-            m = np.asarray(r[f"{key}_med"], float)
-            ax.errorbar(z[ok], m[ok, 0], yerr=[(m[:, 0] - m[:, 1])[ok], (m[:, 2] - m[:, 0])[ok]], fmt="o-", ms=4,
-                        capsize=2, color=c, label=f"{lab_} (n at z=0: {int(r['n_bbks'][np.argmin(np.where(ok, z, np.inf))])})")
-            ax.plot(z[ok], np.asarray(r[f"grf_{key}_pct"], float)[ok, 1], "--", lw=1.0, color=c)
-        ax.set_xlabel("redshift z"); ax.set_ylabel(lab)
-        ax.invert_xaxis()
-        ax.grid(alpha=0.3)
-    row[0].text(0.02, 0.03, "dashed: Gaussian field at the same minima heights", transform=row[0].transAxes,
-                fontsize=7, color="0.3")
-    row[0].legend(fontsize=7)
-    for r in results:
-        c, lab_ = colors[r["sim"]], short(r["sim"])
-        z = np.asarray(r["redshift"], float)
-        if not np.isfinite(z).any() or np.nanmin(np.abs(z - z_target)) > Z_TOLERANCE:
-            continue
-        snap = int(r["snaps"][np.nanargmin(np.abs(z - z_target))])
-        e = r_v_at(r, snap, "e")
+            print(f"  {lab}: no dn/dlnR in its .npz (run the worker again)")
+        for name, k in (("density", "density"), ("outflow", "v_r")):
+            mean = np.asarray(r[f"pz_{k}_mean"][i], float)
+            if np.isfinite(mean).any():
+                style.line(figs[name][1], r["pz_bins"], mean, color=c, marker=None, band=(r[f"pz_{k}_lo"][i], r[f"pz_{k}_hi"][i]),
+                           label=f"{lab} ({int(r['pz_count'][i])} voids)")
+            else:
+                print(f"  {lab}: too few voids to stack at z = {z_target:g}")
+        e = r_v_at(r, snap, "e") if "e_med" in r else np.empty(0)
         if e.size:
-            row[2].hist(e, bins=30, range=(0, 0.6), density=True, histtype="step", lw=1.5, color=c,
-                        label=f"{lab_} (n={e.size})")
+            shapes.hist(e, bins=30, range=(0, 0.6), density=True, histtype="step", lw=1.8, color=c, label=lab)
             if "grf_pdf_e" in r and np.size(r["grf_pdf_e_x"]):      # lamina's Gaussian-field pdf at these heights
-                row[2].plot(r["grf_pdf_e_x"], r["grf_pdf_e"][snap_row(r, snap)], "--", lw=1.0, color=c)
-    row[2].set_xlabel("BBKS ellipticity e"); row[2].set_ylabel("pdf")
-    style.set_title(row[2], f"z = {z_target:g}; dashed: Gaussian field at the same heights")
-    row[2].grid(alpha=0.3)
-    if row[2].get_legend_handles_labels()[0]:
-        row[2].legend(fontsize=7)
+                shapes.plot(r["grf_pdf_e_x"], r["grf_pdf_e"][snap_row(r, snap)], "--", lw=1.2, color=c)
+    empty = {k for k, (_, ax) in figs.items() if not (ax.lines or ax.patches)}       # no box has these numbers here
+    for k in empty:
+        plt.close(figs.pop(k)[0])
+    if "sizes" in figs:
+        sizes.set_xscale("log")
+        sizes.set_yscale("log")
+        style.log_ticks(sizes.xaxis)
+    sizes.set(xlabel="void radius $R_v$ [Mpc]", ylabel="$dn/d\\ln R_v$ [(100 Mpc)⁻³]")
+    for name, base, ylabel in (("density", 1, style.MAP_LABELS["density"]), ("outflow", 0, "outflow velocity [km/s]")):
+        if name in empty:
+            continue
+        ax = figs[name][1]
+        style.level(ax, base)
+        style.level(ax, x=1)
+        ax.set(xlabel="distance from the centre r/$R_v$", ylabel=ylabel)
+    style.dashed(shapes, "minima of a Gaussian field")
+    shapes.set(xlabel="ellipticity e", ylabel="probability density")
+    stack = f"voids of {lo_mpc:.3g} – {hi_mpc:.3g} Mpc"
+    for name, (fig, ax) in figs.items():
+        style.legend(ax)
+        style.title(ax, {"sizes": "sizes of the voids", "ellipticity": "ellipticity of the voids"}.get(name, stack), style.at_redshift(z_target))
+        written.append(figure_path(args, out_dir, f"z{z_target:.2f}_{name}"))
+        style.save_figure(fig, written[-1])
+    return written
 
 
 def main(argv=None):
@@ -450,7 +441,7 @@ def main(argv=None):
             failed.append(sim)
             continue
         if args.replot and [round(float(z), 9) for z in res["pz_target"]] != [round(float(z), 9) for z in args.z]:
-            print(f"{sim}: its .npz holds the stacks at z = {list(res['pz_target'])}: the bottom row follows those")
+            print(f"{sim}: its .npz holds the stacks at z = {list(res['pz_target'])}: the figures follow those")
         results.append(res)
     ranges = {tuple(np.round(r["pz_rv_range_mpc"], 6)) for r in results}
     if len(ranges) > 1:
@@ -462,7 +453,7 @@ def main(argv=None):
     table = out_dir / f"crossbox_{args.method}_{sigma_tag(args.smooth_mpc)}.txt"
     table.write_text("\n".join(lines) + "\n")
     zs = sorted({round(float(z), 9) for r in results for z in r["pz_target"]})
-    written = [draw(results, z, args, out_dir) for z in zs]
+    written = draw_evolution(results, args, out_dir) + [p for z in zs for p in draw(results, z, args, out_dir)]
     print(f"\n-> {out_dir}: {', '.join(q.name for q in written)}, {table.name}"
           + (f"; FAILED: {', '.join(failed)}" if failed else ""))
     raise SystemExit(1 if failed else 0)

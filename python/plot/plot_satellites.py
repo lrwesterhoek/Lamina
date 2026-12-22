@@ -13,12 +13,10 @@ import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from pathlib import Path
 
 import numpy as np
-import matplotlib.pyplot as plt
 
 from dtfelib import config, lamina
 from dtfelib import figures as style
 from dtfelib.cli import make_parser, add_snaps_arg, add_out_arg, add_list_arg, use_data_root
-from dtfelib.figures import save_figure
 
 OUTPUT_DIR = Path(config.figures_path("satellites"))
 
@@ -27,7 +25,7 @@ DEFAULTS = dict(radius="m200m", host_min_particles=1000, min_particles=100, sele
                 web="auto", web_smooth_mpc=3.0, x_edges=(0, 0.25, 0.5, 0.75, 1, 1.25, 1.5, 2, 2.5, 3),
                 t_edges=(0, 1, 2, 3, 4, 6, 8, 10, 14), mu_edges=(0.003, 0.01, 0.03, 0.1, 0.3, 1), splash_mu_max=0.03,
                 n_examples=8, n_boot=200, seed=0, min_count=10)
-CLASS_COLORS = ("tab:gray", "tab:orange", "tab:blue", "tab:red")
+CLASS_COLORS = ("#b5b5b5", style.COLORS[1], style.COLORS[0], style.COLORS[2])
 
 
 def lamina_args(args) -> list:
@@ -55,26 +53,8 @@ def lamina_args(args) -> list:
 
 # ---------------------------------------------------------------------------------------------------------- labels
 
-def _mass(m: float) -> str:
-    e = int(np.floor(np.log10(m)))
-    c = round(m / 10 ** e, 6)
-    if c >= 10:
-        c, e = c / 10, e + 1
-    return f"10^{{{e}}}" if abs(c - 1) < 1e-6 else f"{c:.2g}\\times10^{{{e}}}"
-
-
-def mass_labels(t) -> list:
-    e = np.asarray(t["mass_edges"], float)
-    out = [f"${_mass(lo)}$–${_mass(hi)}\\,M_\\odot$" for lo, hi in zip(e[:-1], e[1:])]
-    return out + [f"$\\geq{_mass(e[-1])}\\,M_\\odot$", "all hosts"]
-
-
 def _names(t, key):
     return [x.decode() if isinstance(x, bytes) else str(x) for x in t[key]]
-
-
-def _colors(n):
-    return plt.cm.viridis(np.linspace(0.1, 0.85, max(n - 1, 1))).tolist()[:n - 1] + ["black"]
 
 
 def _stat(t, name):
@@ -86,29 +66,15 @@ def _stat(t, name):
 
 
 def _rows(t):
-    """The host-mass rows with satellites, their labels and colours."""
-    ml = mass_labels(t)
-    colors = _colors(len(ml))
+    """The host-mass rows with satellites, every row's label and colour."""
+    labels = style.mass_labels(t["mass_edges"], "all hosts")
     n = np.asarray(t["count_satellites"])
-    return [r for r in range(len(ml)) if n[r] > 0], ml, colors
+    return [r for r in range(len(labels)) if n[r] > 0], labels, style.bin_colours(len(labels))
 
 
-def _band(ax, x, s, color, label, lw=1.3, marker="o"):
-    """A statistic's values with their bootstrap band, only where finite."""
-    v = s[:, 0]
-    f = np.isfinite(v)
-    if not f.any():
-        return False
-    ax.plot(x[f], v[f], marker=marker, ms=3.5, lw=lw, color=color, label=label)
-    fb = f & np.isfinite(s[:, 1]) & np.isfinite(s[:, 2])
-    if fb.any():
-        ax.fill_between(x[fb], s[fb, 1], s[fb, 2], color=color, alpha=0.15, lw=0)
-    return True
-
-
-def _empty(ax, what="satellites"):
-    ax.text(0.5, 0.5, f"too few {what} for statistics", transform=ax.transAxes, ha="center", va="center",
-            color="gray", fontsize=9)
+def _err(v):
+    """The distances of (..., 3) = (value, 16%, 84%) below and above, for style.line."""
+    return [v[..., 0] - v[..., 1], v[..., 2] - v[..., 0]]
 
 
 def _centres(e):
@@ -121,292 +87,251 @@ def _class_names(t):
 
 
 def _r200(t):
-    return "R_{200m}" if t["@radius"] == "m200m" else "R_{200c}"
-
-
-def _legend(ax, **kw):
-    """A legend only where something carries a label."""
-    if ax.get_legend_handles_labels()[0]:
-        ax.legend(**kw)
-
-
-def _finish(fig, title, path):
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
-    return True
+    return "$R_\\mathrm{200m}$" if t["@radius"] == "m200m" else "$R_\\mathrm{200c}$"
 
 
 # ---------------------------------------------------------------------------------------------------------- figures
 
-def plot_phase_space(t, title, path):
-    """r / R200 against v_r / V200 today: every satellite coloured by class, and the median time since infall per cell
-    (Oman, Hudson & Behroozi 2013's diagram)."""
+def plot_phase_space(t, where, path):
+    """r / R200 against v_r / V200 today: '<path>_classes.png' every satellite coloured by class, '<path>_infall.png' the
+    median time since infall per cell (Oman, Hudson & Behroozi 2013's diagram)."""
     x, vr, cls = np.asarray(t["sat_x"], float), np.asarray(t["sat_vr"], float), np.asarray(t["sat_class"], int)
     f = np.isfinite(x) & np.isfinite(vr)
     if not f.any():
         return False
-    names = _class_names(t)
-    R = _r200(t)
     xm, vm = float(t["@ps_x_max"]), float(t["@ps_vr_max"])
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(12, 4.8))
-    for c in range(len(names)):
-        m = f & (cls == c)
-        if m.any():
-            a1.scatter(x[m], vr[m], s=6, alpha=0.6, color=CLASS_COLORS[c], label=f"{names[c]} ({int(m.sum())})", lw=0)
-    for ax in (a1, a2):
-        ax.axvline(1.0, color="k", lw=0.7, ls=":")
-        ax.axhline(0.0, color="k", lw=0.5)
-        ax.set_xlim(0, xm)
-        ax.set_ylim(-vm, vm)
-        ax.set_xlabel(f"$r / {R}$")
-        ax.set_ylabel(r"$v_r / V_{200}$")
-    _legend(a1, fontsize=7, loc="upper right", markerscale=2)
-    a1.set_title("satellites today by class", fontsize=9)
-    img = np.asarray(t["ps_t_since_infall"], float)[-1]
-    if np.isfinite(img).any():
-        im = a2.imshow(img.T, origin="lower", extent=(0, xm, -vm, vm), aspect="auto", cmap="magma_r")
-        fig.colorbar(im, ax=a2, label="median time since infall (Gyr)")
-    a2.set_title("time since infall per cell (Oman et al. 2013), all hosts", fontsize=9)
-    return _finish(fig, title, path)
+    image = np.asarray(t["ps_t_since_infall"], float)[-1]
+    for name in ("classes", "infall"):
+        if name == "infall" and not np.isfinite(image).any():
+            continue
+        fig, ax = style.map_figure()
+        if name == "classes":
+            for c, (label, color) in enumerate(zip(_class_names(t), CLASS_COLORS)):
+                m = f & (cls == c)
+                if m.any():
+                    ax.scatter(x[m], vr[m], s=8, alpha=0.7, color=color, label=label, lw=0)
+        else:
+            shown = ax.imshow(image.T, origin="lower", extent=(0, xm, -vm, vm), aspect="auto", cmap="magma")
+            fig.colorbar(shown, ax=ax, label="median time since infall [Gyr]")
+        style.level(ax, 0)
+        style.level(ax, x=1)
+        ax.set(xlim=(0, xm), ylim=(-vm, vm), xlabel=f"distance from the host / {_r200(t)}", ylabel="radial velocity / $V_\\mathrm{200}$")
+        style.finish(fig, ax, style.part(path, name), "satellites", *where)
+    return True
 
 
-def plot_census(t, title, path):
-    """The classes per host-mass bin, the pre-processed fraction, the time since infall per class."""
-    rows, ml, colors = _rows(t)
+def plot_census(t, where, path):
+    """Per host-mass bin: '<path>_classes.png' the classes, '<path>_preprocessed.png' the pre-processed fraction of those
+    that fell in, '<path>_infall_time.png' the median time since infall per class."""
+    rows, labels, _colors = _rows(t)
     if not rows:
         return False
     names = _class_names(t)
-    cc = np.asarray(t["count_class"], float)
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(12, 4.6))
+    share = np.asarray(t["count_class"], float)[rows]
+    share = share / np.maximum(share.sum(axis=1, keepdims=True), 1)
     xs = np.arange(len(rows), dtype=float)
+    shown = [labels[r] for r in rows]
+
+    fig, ax = style.line_figure()
     bottom = np.zeros(len(rows))
-    for c in range(len(names)):
-        frac = np.array([cc[r, c] / max(cc[r].sum(), 1) for r in rows])
-        a1.bar(xs, frac, bottom=bottom, color=CLASS_COLORS[c], label=names[c], width=0.7)
-        bottom += frac
-    pre = _stat(t, "preprocessed")[:, 0]
-    first = True
-    for i, r in enumerate(rows):
-        if np.isfinite(pre[r, 0]):
-            a1.plot(xs[i], pre[r, 0], "kD", ms=5, label="pre-processed (of those that fell in)" if first else None)
-            first = False
-            if np.isfinite(pre[r, 1]):
-                a1.plot([xs[i], xs[i]], pre[r, 1:], "k-", lw=1)
-    a1.set_xticks(xs)
-    a1.set_xticklabels([f"{ml[r]}\n({int(t['count_satellites'][r])} sats, {int(t['count_hosts'][r])} hosts)"
-                        for r in rows], fontsize=7)
-    a1.set_ylabel("fraction of the satellites")
-    a1.set_ylim(0, 1.05)
-    _legend(a1, fontsize=7, loc="upper left", framealpha=0.7)
-    ts = _stat(t, "t_since_infall")
-    for j, c in enumerate((1, 2, 3)):
-        v = np.array([ts[r, j] for r in rows])
-        err = np.abs(np.stack([v[:, 0] - v[:, 1], v[:, 2] - v[:, 0]]))
-        err = np.where(np.isfinite(err), err, 0.0)
-        a2.errorbar(xs + (j - 1) * 0.15, v[:, 0], yerr=err, fmt="o", ms=5, capsize=2, color=CLASS_COLORS[c],
-                    label=names[c])
-    a2.set_xticks(xs)
-    a2.set_xticklabels([ml[r].replace("–", "–\n") for r in rows], fontsize=7)
-    a2.set_ylabel("median time since infall (Gyr)")
-    _legend(a2, fontsize=7)
-    a2.grid(alpha=0.3)
-    return _finish(fig, title, path)
+    for c, name in enumerate(names):
+        ax.bar(xs, share[:, c], 0.7, bottom=bottom, color=CLASS_COLORS[c], ec="white", lw=0.6, label=name)
+        bottom += share[:, c]
+    style.categories(ax, shown, "host mass")
+    ax.set(ylabel="share of the satellites", ylim=(0, 1))
+    style.percent(ax.yaxis)
+    ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1.0))
+    style.title(ax, "satellites", *where)
+    style.save_figure(fig, style.part(path, "classes"))
+
+    pre = _stat(t, "preprocessed")[rows, 0]
+    if np.isfinite(pre[:, 0]).any():
+        fig, ax = style.line_figure()
+        style.line(ax, xs, pre[:, 0], err=_err(pre), color=style.COLORS[0], ls="")
+        style.categories(ax, shown, "host mass")
+        ax.set(ylabel="satellites once in another group first", ylim=(0, 1))
+        style.percent(ax.yaxis)
+        style.finish(fig, ax, style.part(path, "preprocessed"), "satellites", *where)
+
+    since = _stat(t, "t_since_infall")[rows]
+    if np.isfinite(since[..., 0]).any():
+        fig, ax = style.line_figure()
+        for j, c in enumerate((1, 2, 3)):
+            if np.isfinite(since[:, j, 0]).any():
+                style.line(ax, xs + (j - 1) * 0.12, since[:, j, 0], err=_err(since[:, j]), color=CLASS_COLORS[c], ls="", label=names[c])
+        style.categories(ax, shown, "host mass")
+        ax.set_ylabel("median time since infall [Gyr]")
+        style.finish(fig, ax, style.part(path, "infall_time"), "satellites", *where)
+    return True
 
 
-def plot_fractions(t, title, path):
-    """Against r / R200 today: the fraction that has been inside R200 (beyond R200: the backsplash fraction) and the
-    fraction that has passed a pericentre, per host-mass bin with bootstrap bands over hosts."""
-    rows, ml, colors = _rows(t)
-    xc = _centres(t["x_edges"])
-    ever, peri = _stat(t, "ever_inside"), _stat(t, "peri_passed")
-    if not any(np.isfinite(ever[r, :, 0]).any() for r in rows):
-        return False
-    R = _r200(t)
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.4))
-    for r in rows:
-        lw = 2.0 if r == len(ml) - 1 else 1.2
-        _band(a1, xc, ever[r], colors[r], ml[r], lw)
-        _band(a2, xc, peri[r], colors[r], ml[r], lw)
-    for ax, lab in ((a1, "fraction ever inside $R_{200}$ (beyond: backsplash)"),
-                    (a2, "fraction past a pericentre")):
-        ax.axvline(1.0, color="k", lw=0.7, ls=":")
-        ax.set_xlabel(f"$r / {R}$ today")
-        ax.set_ylabel(lab)
-        ax.set_ylim(-0.02, 1.02)
-        ax.grid(alpha=0.3)
-    _legend(a1, fontsize=7)
-    return _finish(fig, title, path)
-
-
-def plot_mass_loss(t, title, path):
-    """Median M / M_peak and Vmax / Vmax_peak against the time since infall, per host-mass bin."""
-    rows, ml, colors = _rows(t)
-    tc = _centres(t["t_edges"])
-    mr, vr = _stat(t, "mass_ratio"), _stat(t, "vmax_ratio")
-    if not any(np.isfinite(mr[r, :, 0]).any() for r in rows):
-        return False
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.4))
-    for r in rows:
-        lw = 2.0 if r == len(ml) - 1 else 1.2
-        _band(a1, tc, mr[r], colors[r], ml[r], lw)
-        _band(a2, tc, vr[r], colors[r], ml[r], lw)
-    a1.set_ylabel(r"median $M_{\rm sub} / M_{\rm peak}$")
-    a2.set_ylabel(r"median $V_{\rm max} / V_{\rm max,peak}$")
-    for ax in (a1, a2):
-        ax.set_xlabel("time since infall (Gyr)")
-        ax.set_yscale("log")
-        ax.grid(alpha=0.3, which="both")
-    _legend(a1, fontsize=7)
-    return _finish(fig, title, path)
-
-
-def plot_orbits(t, title, path):
-    """The first pericentres in units of R200 at that time, the number of pericentres, and the first apocentres'
-    percentiles (Diemer 2017: R_sp from the 75th/87th percentile of the first apocentres) per host-mass bin."""
-    rows, ml, colors = _rows(t)
+def _per_host(t, x, stat, path, xlabel, ylabel, where, after=None) -> bool:
+    """One statistic against x, a line with its bootstrap band per host-mass row; False when none is finite."""
+    rows, labels, colors = _rows(t)
+    s = _stat(t, stat)
+    rows = [r for r in rows if np.isfinite(s[r, :, 0]).any()]
     if not rows:
         return False
-    R = _r200(t)
-    fig, (a1, a2, a3) = plt.subplots(1, 3, figsize=(15, 4.4))
-    pe = np.asarray(t["peri_edges"], float)
-    xp = _stat(t, "x_peri1")
+    fig, ax = style.line_figure()
     for r in rows:
-        h = np.asarray(t["hist_x_peri1"][r], float)
-        if np.isfinite(h).any() and h.sum() > 0:
-            a1.stairs(h, pe, color=colors[r], lw=1.8 if r == len(ml) - 1 else 1.1,
-                      label=f"{ml[r]}: median {xp[r, 0, 0]:.2f}" if np.isfinite(xp[r, 0, 0]) else ml[r])
-    a1.set_xlabel(f"first pericentre $r / {R}$")
-    a1.set_ylabel("satellites (density)")
-    _legend(a1, fontsize=7)
-    a1.grid(alpha=0.3)
-    npc = np.asarray(t["count_n_peri"], float)
-    k = np.arange(npc.shape[1])
-    w = 0.8 / max(len(rows), 1)
-    for i, r in enumerate(rows):
-        a2.bar(k + (i - (len(rows) - 1) / 2) * w, npc[r] / max(npc[r].sum(), 1), width=w, color=colors[r], label=ml[r])
-    a2.set_xticks(k)
-    a2.set_xticklabels([str(i) for i in k[:-1]] + [f"{k[-1]}+"])
-    a2.set_xlabel("pericentres passed")
-    a2.set_ylabel("fraction of the satellites")
-    _legend(a2, fontsize=7)
-    apo = _stat(t, "x_apo1_pct")
-    pct = np.asarray(t["apo_percentiles"], float)
-    xs = np.arange(len(rows), dtype=float)
-    for j, (p, mk) in enumerate(zip(pct, ("o", "s", "^"))):
-        v = np.array([apo[r, j] for r in rows])
-        err = np.abs(np.stack([v[:, 0] - v[:, 1], v[:, 2] - v[:, 0]]))
-        err = np.where(np.isfinite(err), err, 0.0)
-        a3.errorbar(xs + (j - 1) * 0.12, v[:, 0], yerr=err, fmt=mk, ms=5, capsize=2, color=f"C{j}",
-                    label=f"{p:g}th percentile")
-    if not np.isfinite(np.array([apo[r, :, 0] for r in rows])).any():
-        _empty(a3, "apocentres")
-    a3.axhline(1.0, color="k", lw=0.7, ls=":")
-    a3.set_xticks(xs)
-    a3.set_xticklabels([ml[r].replace("–", "–\n") for r in rows], fontsize=7)
-    a3.set_ylabel(f"first apocentre $r / {R}$ (infall mass ratio < {float(t['@splash_mu_max']):g})")
-    _legend(a3, fontsize=7, title="Diemer 2017: $R_{sp}$ from apocentres", title_fontsize=7)
-    a3.grid(alpha=0.3)
-    return _finish(fig, title, path)
+        style.line(ax, x, s[r, :, 0], color=colors[r], label=labels[r], band=(s[r, :, 1], s[r, :, 2]))
+    ax.set(xlabel=xlabel, ylabel=ylabel)
+    if after:
+        after(ax)
+    style.finish(fig, ax, path, "satellites", *where)
+    return True
 
 
-def plot_merging(t, title, path):
-    """Merging against Boylan-Kolchin et al. (2008): the fraction merged by now and the fraction their formula has
-    merged by now per infall mass ratio (all satellites that fell in, censoring-free), the measured over predicted
-    merging time of those that merged, and each merger's measured against predicted time."""
-    rows, ml, colors = _rows(t)
-    if not rows or len(t["mrg_host"]) == 0:
+def plot_fractions(t, where, path):
+    """Against r / R200 today per host-mass bin: '<path>_ever_inside.png' the fraction that has been inside R200 (beyond
+    R200: the backsplash fraction), '<path>_pericentre.png' the fraction that has passed a pericentre."""
+    def axes(ax):
+        style.level(ax, x=1)
+        ax.set_ylim(0, 1.02)
+        style.percent(ax.yaxis)
+
+    xlabel = f"distance from the host today / {_r200(t)}"
+    drawn = _per_host(t, _centres(t["x_edges"]), "ever_inside", style.part(path, "ever_inside"), xlabel,
+                      "satellites that have been inside $R_\\mathrm{200}$", where, axes)
+    if drawn:
+        _per_host(t, _centres(t["x_edges"]), "peri_passed", style.part(path, "pericentre"), xlabel,
+                  "satellites past a pericentre", where, axes)
+    return drawn
+
+
+def plot_mass_loss(t, where, path):
+    """Median M / M_peak ('<path>_mass.png') and Vmax / Vmax_peak ('<path>_vmax.png') against the time since infall, per
+    host-mass bin."""
+    drawn = _per_host(t, _centres(t["t_edges"]), "mass_ratio", style.part(path, "mass"), "time since infall [Gyr]",
+                      "median mass / peak mass", where)
+    if drawn:
+        _per_host(t, _centres(t["t_edges"]), "vmax_ratio", style.part(path, "vmax"), "time since infall [Gyr]",
+                  "median $V_\\mathrm{max}$ / its peak", where)
+    return drawn
+
+
+def plot_orbits(t, where, path):
+    """Per host-mass bin: '<path>_pericentre.png' the first pericentres in units of R200 at that time, '<path>_count.png'
+    the number of pericentres, '<path>_apocentre.png' the first apocentres' percentiles (Diemer 2017: R_sp from the
+    75th/87th percentile of the first apocentres)."""
+    rows, labels, colors = _rows(t)
+    if not rows:
         return False
-    me = np.asarray(t["mu_edges"], float)
-    mc = np.sqrt(me[1:] * me[:-1])
-    fm, fp, lt = _stat(t, "merged"), _stat(t, "merged_predicted"), _stat(t, "log_tau_ratio")
-    last = len(ml) - 1
-    fig, (a1, a2, a3) = plt.subplots(1, 3, figsize=(15, 4.4))
-    drawn = _band(a1, mc, fm[last], "black", "merged by now (measured)")
-    drawn = _band(a1, mc, fp[last], "tab:red", "merged by now (BK08)", marker="s") or drawn
-    a1.set_xscale("log")
-    a1.set_xlabel(r"infall mass ratio $M_{\rm sat} / M_{\rm host}$")
-    a1.set_ylabel("fraction of the satellites that fell in")
-    a1.set_ylim(-0.02, 1.02)
-    _legend(a1, fontsize=7)
-    a1.grid(alpha=0.3)
-    if not any([_band(a2, mc, lt[r], colors[r], ml[r], 2.0 if r == last else 1.2) for r in rows]):
-        _empty(a2, "mergers")
-    a2.axhline(0.0, color="k", lw=0.7, ls=":")
-    a2.set_xscale("log")
-    a2.set_xlabel(r"infall mass ratio $M_{\rm sat} / M_{\rm host}$")
-    a2.set_ylabel(r"median $\log_{10}(\tau_{\rm measured} / \tau_{\rm BK08})$")
-    _legend(a2, fontsize=7)
-    a2.grid(alpha=0.3)
-    tm, tb, mu = (np.asarray(t[k], float) for k in ("mrg_tau_merge_gyr", "mrg_tau_bk08_gyr", "mrg_mu_infall"))
+    hist = np.asarray(t["hist_x_peri1"], float)
+    if any(np.nansum(hist[r]) > 0 for r in rows):
+        fig, ax = style.line_figure()
+        for r in rows:
+            if np.nansum(hist[r]) > 0:
+                ax.stairs(hist[r], np.asarray(t["peri_edges"], float), color=colors[r], lw=1.8, label=labels[r])
+        ax.set(xlabel=f"first pericentre / {_r200(t)}", ylabel="probability density")
+        style.finish(fig, ax, style.part(path, "pericentre"), "orbits of the satellites", *where)
+
+    count = np.asarray(t["count_n_peri"], float)
+    k = np.arange(count.shape[1])
+    fig, ax = style.line_figure()
+    for r in rows:
+        style.line(ax, k, count[r] / max(count[r].sum(), 1), color=colors[r], label=labels[r])
+    ax.set_xticks(k, [str(i) for i in k[:-1]] + [f"{k[-1]} or more"])
+    ax.set(xlabel="pericentres passed", ylabel="share of the satellites", ylim=(0, None))
+    style.percent(ax.yaxis)
+    style.finish(fig, ax, style.part(path, "count"), "orbits of the satellites", *where)
+
+    apo = _stat(t, "x_apo1_pct")[rows]
+    if np.isfinite(apo[..., 0]).any():
+        pct = np.asarray(t["apo_percentiles"], float)
+        fig, ax = style.line_figure()
+        for j, color in enumerate(style.shades(len(pct))):
+            style.line(ax, np.arange(len(rows)) + (j - 1) * 0.12, apo[:, j, 0], err=_err(apo[:, j]), color=color, ls="",
+                       label="median" if pct[j] == 50 else f"{pct[j]:g}% below")
+        style.level(ax, 1)
+        style.categories(ax, [labels[r] for r in rows], "host mass")
+        ax.set_ylabel(f"first apocentre / {_r200(t)}")
+        style.finish(fig, ax, style.part(path, "apocentre"), "orbits of the satellites", *where)
+    return True
+
+
+def plot_merging(t, where, path):
+    """Merging against Boylan-Kolchin et al. (2008) by infall mass ratio: '<path>_fraction.png' the fraction merged by now
+    and the fraction their formula has merged by now (all satellites that fell in, censoring-free), '<path>_ratio.png'
+    the measured over predicted merging time of those that merged, '<path>_times.png' each merger's two times."""
+    if not _rows(t)[0] or len(t["mrg_host"]) == 0:
+        return False
+    e = np.asarray(t["mu_edges"], float)
+    mu = np.sqrt(e[1:] * e[:-1])
+    ratio_label = "satellite mass / host mass at infall"
+    merged, predicted = _stat(t, "merged")[-1], _stat(t, "merged_predicted")[-1]
+    drawn = np.isfinite(merged[:, 0]).any() or np.isfinite(predicted[:, 0]).any()
+
+    def mass_ratios(ax):
+        ax.set_xscale("log")
+        style.log_ticks(ax.xaxis)
+
+    if drawn:
+        fig, ax = style.line_figure()
+        style.line(ax, mu, merged[:, 0], color=style.COLORS[0], label="measured", band=(merged[:, 1], merged[:, 2]))
+        style.line(ax, mu, predicted[:, 0], color=style.COLORS[1], label="Boylan-Kolchin et al. (2008)", band=(predicted[:, 1], predicted[:, 2]))
+        mass_ratios(ax)
+        ax.set(xlabel=ratio_label, ylabel="satellites merged by now", ylim=(0, 1.02))
+        style.percent(ax.yaxis)
+        style.finish(fig, ax, style.part(path, "fraction"), "mergers of the satellites", *where)
+
+    def ratio_axes(ax):
+        style.level(ax, 0)
+        mass_ratios(ax)
+    _per_host(t, mu, "log_tau_ratio", style.part(path, "ratio"), ratio_label, "log₁₀ merging time measured / predicted", where, ratio_axes)
+
+    tm, tb, m = (np.asarray(t[k], float) for k in ("mrg_tau_merge_gyr", "mrg_tau_bk08_gyr", "mrg_mu_infall"))
     f = np.isfinite(tm) & np.isfinite(tb) & (tm > 0) & (tb > 0)
     if f.any():
-        sc = a3.scatter(tb[f], tm[f], c=np.log10(mu[f]), s=10, cmap="viridis", lw=0)
-        fig.colorbar(sc, ax=a3, label=r"$\log_{10}$ infall mass ratio")
-        lo, hi = min(tb[f].min(), tm[f].min()), max(tb[f].max(), tm[f].max())
-        a3.plot([lo, hi], [lo, hi], "k:", lw=0.8, label="1 : 1")
-        a3.set_xscale("log")
-        a3.set_yscale("log")
-        _legend(a3, fontsize=7)
-    a3.set_xlabel(r"$\tau_{\rm BK08}$ (Gyr)")
-    a3.set_ylabel("measured infall to merger (Gyr)")
-    a3.grid(alpha=0.3, which="both")
-    return drawn and _finish(fig, title, path)
+        fig, ax = style.map_figure()
+        dots = ax.scatter(tb[f], tm[f], c=np.log10(m[f]), s=14, cmap="magma", lw=0)
+        fig.colorbar(dots, ax=ax, label="log₁₀ " + ratio_label)
+        ends = [min(tb[f].min(), tm[f].min()), max(tb[f].max(), tm[f].max())]
+        ax.plot(ends, ends, color=style.MUTED, lw=1, ls=(0, (4, 3)), zorder=1)
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        for axis in (ax.xaxis, ax.yaxis):
+            style.log_ticks(axis)
+        ax.set(xlabel="predicted merging time [Gyr]", ylabel="measured merging time [Gyr]")
+        style.finish(fig, ax, style.part(path, "times"), "mergers of the satellites", *where)
+    return drawn
 
 
-def plot_infall(t, title, path):
+def plot_infall(t, where, path):
     """The infall directions against the tidal axes at the host (Libeskind et al. 2014: along e_3, the slowest
-    collapse, a filament's axis): |cos| with e_1 and e_3 against isotropy."""
+    collapse, a filament's axis): '<path>_fastest.png' and '<path>_slowest.png', |cos| with e_1 and e_3 against isotropy."""
     if t["@web"] != "tidal":
         return False
-    rows, ml, colors = _rows(t)
-    ce = np.asarray(t["cos_edges"], float)
+    rows, labels, colors = _rows(t)
     h = np.asarray(t["hist_cos_infall"], float)
-    cs = _stat(t, "cos_infall")
-    last = len(ml) - 1
-    if not np.isfinite(h[last]).any():
+    if not np.isfinite(h[-1]).any():
         return False
-    fig, axes = plt.subplots(1, 2, figsize=(11, 4.4))
-    for p, (ax, lab) in enumerate(zip(axes, (r"$e_1$ (fastest collapse)", r"$e_3$ (slowest collapse)"))):
+    for p, (name, axis) in enumerate((("fastest", "axis of fastest collapse"), ("slowest", "filament axis"))):
+        fig, ax = style.line_figure()
         for r in rows:
             if np.isfinite(h[r, p]).any():
-                med = cs[r, p, 0]
-                ax.stairs(h[r, p], ce, color=colors[r], lw=2.0 if r == last else 1.1,
-                          label=f"{ml[r]}: median {med:.2f}" if np.isfinite(med) else ml[r])
-        ax.axhline(1.0, color="gray", lw=0.8, ls=":", label="isotropic (median 0.5)")
-        ax.set_xlabel(f"|cos| infall direction, {lab}")
-        ax.set_ylabel("satellites (density)")
-        ax.set_xlim(0, 1)
-        ax.grid(alpha=0.3)
-        _legend(ax, fontsize=7)
-    return _finish(fig, title, path)
+                ax.stairs(h[r, p], np.asarray(t["cos_edges"], float), color=colors[r], lw=1.8, label=labels[r])
+        style.level(ax, 1)
+        ax.set(xlabel=f"|cos| of the angle between infall and the {axis}", ylabel="satellites / random directions", xlim=(0, 1))
+        style.finish(fig, ax, style.part(path, name), "infall of the satellites", *where)
+    return True
 
 
-def plot_examples(t, title, path):
-    """Example orbits: r / R200 against time for the heaviest satellites of the most massive host."""
+def plot_examples(t, where, path):
+    """'<path>.png', example orbits: r / R200 against time for the heaviest satellites of the most massive host."""
     ex = np.asarray(t["example_x"], float)
     if ex.size == 0 or not np.isfinite(ex).any():
         return False
-    tt = np.asarray(t["snap_t_gyr"], float)
-    names = _class_names(t)
-    sats = np.asarray(t["example_sat"], int)
+    names, cls = _class_names(t), np.asarray(t["sat_class"], int)[np.asarray(t["example_sat"], int)]
+    fig, ax = style.line_figure()
+    for c in np.unique(cls):
+        for k, e in enumerate(np.flatnonzero(cls == c)):
+            style.line(ax, t["snap_t_gyr"], ex[e], lw=1.4, color=CLASS_COLORS[c], marker=None, label=None if k else names[c])
+    style.level(ax, 1)
+    ax.set(xlabel="cosmic time [Gyr]", ylabel=f"distance from the host / {_r200(t)}", ylim=(0, max(3.0, float(np.nanmax(ex)) * 1.05)))
     host = int(t["@example_host"])
-    R = _r200(t)
-    fig, ax = plt.subplots(figsize=(9, 4.6))
-    for e, i in enumerate(sats):
-        c = int(t["sat_class"][i])
-        mu = t["sat_mu_infall"][i]
-        lab = f"{names[c]}" + (f", infall ratio {mu:.3f}" if np.isfinite(mu) else "")
-        ax.plot(tt, ex[e], lw=1.3, color=plt.cm.tab10(e % 10), label=lab)
-    ax.axhline(1.0, color="k", lw=0.7, ls=":")
-    ax.set_xlabel("cosmic time (Gyr)")
-    ax.set_ylabel(f"$r / {R}$")
-    ax.set_ylim(0, max(3.0, float(np.nanmax(ex)) * 1.05))
-    ax.set_title(f"host {int(t['host_subfind'][host])}: $M_{{200}}$ = {t['host_mass_msun'][host]:.2e} Msun", fontsize=9)
-    _legend(ax, fontsize=7, ncol=2)
-    ax.grid(alpha=0.3)
-    return _finish(fig, title, path)
+    style.finish(fig, ax, path, "orbits around one host", f"${style.mass_text(t['host_mass_msun'][host])}$ $M_⊙$", *where)
+    return True
 
 
 def summary(t) -> str:
@@ -420,15 +345,16 @@ def summary(t) -> str:
             f"pre-processed {pre:.2f}; {int(t['count_merged'][-1])} merged")
 
 
-def draw(t, base, title) -> list:
-    """The figures of one table at '<base>_<suffix>.png'; the suffixes drawn."""
+def draw(t, base, sim) -> list:
+    """The figures of one table at '<base>_<suffix>_<name>.png'; the suffixes drawn."""
     base = Path(base)
     base.parent.mkdir(parents=True, exist_ok=True)
+    where = (sim, style.at_redshift(float(t["@redshift"])))
     return [suffix for suffix, fn in (("phase_space", plot_phase_space), ("census", plot_census),
                                       ("fractions", plot_fractions), ("mass_loss", plot_mass_loss),
                                       ("orbits", plot_orbits), ("merging", plot_merging), ("infall", plot_infall),
                                       ("examples", plot_examples))
-            if fn(t, title, Path(f"{base}_{suffix}.png"))]
+            if fn(t, where, Path(f"{base}_{suffix}.png"))]
 
 
 # ---------------------------------------------------------------------------------------------------------- main
@@ -481,8 +407,7 @@ def main(argv=None):
         z = float(t["@redshift"])
         base = out_dir / f"satellites_{t['@radius']}_z{z:.2f}"
         work.replace(f"{base}.h5")
-        title = f"{args.sim}  z = {z:.2f}  ({int(t['@n_satellites'])} satellites of {int(t['@n_hosts'])} hosts)"
-        drawn = draw(t, base, title)
+        drawn = draw(t, base, args.sim)
         print(f"    {summary(t)}")
         print(f"    -> {base}.h5 and {', '.join(drawn) or 'no'} figures")
         written.append(base)

@@ -27,7 +27,7 @@ TOOLS="${LAMINA_TOOLS:-$HOME/lamina-tools}"
 "$REPO/lamina" resources
 more=()
 if [ -f "$twin/pm/restart.hdf5" ]; then
-    more+=(--continue)                                   # a later job, or a run that was cut off
+    case " $* " in *" --continue "*) ;; *) more+=(--continue) ;; esac   # a later job, or a run that was cut off
 elif [ -f "$twin/ics/ics.hdf5" ]; then
     more+=(--reuse-ics)
 fi

@@ -10,14 +10,13 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-import matplotlib.pyplot as plt
 
 from dtfelib import config
 from dtfelib import settings
 from dtfelib import lamina
 from dtfelib.cli import make_parser, use_data_root, snapshot_ladder
 from dtfelib.cli import DEFAULT_SNAP
-from dtfelib.figures import plot_finite, save_figure   # plot_finite: a line through the finite samples only
+from dtfelib import figures as style
 
 FIGURE_ROOT = Path(config.figures_path("void_tracking"))
 
@@ -118,6 +117,7 @@ def bands_of(t):
 
 def main(argv=None):
     args = parse_args(argv)
+    style.apply()
     # keep the pipeline's cache/param hash in charge of consistency: an explicit --smooth / --smooth-mpc changes
     # SMOOTHING_SIGMA_CELLS (and, in Mpc, the footprint) exactly the way a pipeline run with that value would
     settings.apply_smoothing_args(args, "void-tracking")
@@ -131,8 +131,8 @@ def main(argv=None):
     outdir.mkdir(parents=True, exist_ok=True)
     args.tag = _set_tag(args, grids0)
     summary = tracks_of(t)
-    for k, tr, r_eff0, extra in summary:
-        plot_void(tr, k, args, outdir, r_eff0)
+    for k, tr, _r, extra in summary:
+        plot_void(tr, k, args, outdir)
         np.savez_compressed(outdir / f"void{k}_track{args.tag}.npz", **tr, **extra,
                             method=grids0[0], prefix=grids0[1], ref_snap=args.snap, link=args.link)
     summary = [(k, tr) for k, tr, _r, _e in summary]
@@ -154,6 +154,10 @@ def _set_tag(args, grids):
             + ("_exclusive" if getattr(args, "exclusive", False) else ""))
 
 
+# the figures of one void: void<K>_evolution<tag>_<name>
+VOID_FIGURES = ("radius", "depth", "shape", "orientation", "tracers")
+
+
 def _remove_stale(outdir, args, written):
     """Remove this set's void<K> files (same tag; the figures also the same radius) that this run did not write: a
     smaller --n-voids, or a void skipped for too few tracers, leaves an earlier run's files beside the new ones. A run
@@ -161,7 +165,7 @@ def _remove_stale(outdir, args, written):
     if not written:
         print("  no void tracked: the earlier files of this set are left as they are")
         return
-    fig = re.compile(rf"void(\d+)_evolution{re.escape(args.tag + _radius_suffix(args))}\.png")
+    fig = re.compile(rf"void(\d+)_evolution{re.escape(args.tag + _radius_suffix(args))}_(?:{'|'.join(VOID_FIGURES)})\.\w+")
     npz = re.compile(rf"void(\d+)_track{re.escape(args.tag)}\.npz")
     for f in outdir.iterdir():
         m = fig.fullmatch(f.name) or npz.fullmatch(f.name)
@@ -170,141 +174,72 @@ def _remove_stale(outdir, args, written):
             print(f"  removed {f.name} (an earlier run's void, not tracked now)")
 
 
-def _open_markers(ax, x, y, tree_identity, **kw):
-    """Overlay open circles where the identity is frozen (pre-tree epochs)."""
-    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
-    frz = ~np.asarray(tree_identity) & np.isfinite(x) & np.isfinite(y)
-    if frz.any():
-        ax.scatter(x[frz], y[frz], facecolors="none", edgecolors=kw.pop("color", "k"),
-                   s=90, zorder=5, **kw)
-
-
-def _sub_res_markers(ax, x, y, well_resolved, **kw):
-    """Overlay open diamonds where the fit fails the resolution gate (config.ELLIPSOID_CUT_RULES)."""
-    x, y = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
-    sub = ~np.asarray(well_resolved) & np.isfinite(x) & np.isfinite(y)
-    if sub.any():
-        ax.scatter(x[sub], y[sub], facecolors="none", edgecolors=kw.pop("color", "k"),
-                   marker="D", s=70, zorder=5, **kw)
-
-
 def _radius_suffix(args):
     """The figures drawn in R_eff get their own names (the .npz holds both radii, so it has one)."""
     return "" if args.radius == "r_v" else "_reff"
 
 
-def _x_axis(t):
-    """The time axis: 1+z on a log scale (6 of the 9 ladder snapshots sit at z < 3, squeezed into the
-    right 15% of a linear z axis); the snapshot number when no redshift is known."""
-    if np.isfinite(t["redshift"]).any():
-        return 1.0 + np.asarray(t["redshift"], dtype=float), "1 + z"
-    return t["snap"].astype(float), "snapshot"
+RADIUS_LABEL = {"r_v": "void radius $R_v$ [Mpc]", "r_eff": "radius of the ellipsoid $R_\\mathrm{eff}$ [Mpc]"}
 
 
-def _finish_x(ax, xlabel):
-    if xlabel == "1 + z":
-        from matplotlib.ticker import FixedLocator, NullLocator, FuncFormatter
-        ax.set_xscale("log")
-        lo, hi = sorted(ax.get_xlim())
-        ticks = [t for t in (1, 1.5, 2, 3, 4, 6, 11, 21) if lo <= t <= hi]   # the ladder's 1+z, readable
-        ax.xaxis.set_major_locator(FixedLocator(ticks))
-        ax.xaxis.set_minor_locator(NullLocator())
-        ax.xaxis.set_major_formatter(FuncFormatter(lambda v, _p: f"{v:g}"))
-        ax.invert_xaxis()
+def plot_void(t, k, args, outdir):
+    """void<K>_evolution<tag>_<radius|depth|shape|orientation|tracers>.png. Hollow markers: before the merger trees
+    begin (the void's identity is frozen there) or below the resolution cut (config.ELLIPSOID_CUT_RULES)."""
+    x, finish = style.times(t["redshift"], t["snap"])
+    unsure = ~np.asarray(t["tree_identity"], dtype=bool) | ~np.asarray(t["well_resolved"], dtype=bool)
 
+    def draw(name, series, ylabel, ylim=None, marks=True):
+        fig, ax = style.line_figure()
+        for color, (y, label) in zip(style.COLORS, series):
+            y = np.asarray(y, dtype=float)
+            style.line(ax, x, y, color=color, label=label)
+            hollow = unsure & np.isfinite(x) & np.isfinite(y)
+            if marks and hollow.any():
+                ax.plot(x[hollow], y[hollow], "o", mfc="white", mec=color, ms=5, zorder=4)
+        if marks and unsure.any():
+            ax.plot([], [], "o", mfc="white", mec=style.MUTED, ms=5, label="less certain")
+        finish(ax)
+        ax.set(ylabel=ylabel, **({"ylim": ylim} if ylim else {}))
+        style.legend(ax)
+        style.title(ax, f"void {k}", args.sim)
+        style.save_figure(fig, style.part(outdir / f"void{k}_evolution{args.tag}{_radius_suffix(args)}.png", name))
 
-def plot_void(t, k, args, outdir, r_eff0):
-    x, xlabel = _x_axis(t)
-
-    fig, (ax1, ax2, ax3) = plt.subplots(3, 1, figsize=(8, 12), sharex=True)
-
-    main_q, other_q = ("r_v", "r_eff") if args.radius == "r_v" else ("r_eff", "r_v")
-    labels = {"r_v": r"$R_v$ (measured) [Mpc]", "r_eff": r"$R_{\rm eff}=(abc)^{1/3}$ [Mpc]"}
-    plot_finite(ax1, x, t[main_q], "o-", color="tab:purple", label=labels[main_q])
-    _open_markers(ax1, x, t[main_q], t["tree_identity"], color="tab:purple")
-    _sub_res_markers(ax1, x, t[main_q], t["well_resolved"], color="tab:purple")
-    plot_finite(ax1, x, t[other_q], ":", color="tab:purple", lw=1.0, alpha=0.7, label=labels[other_q])
-    for q, c_, lab in (("a", "0.6", "a"), ("c", "0.8", "c")):
-        plot_finite(ax1, x, t[q], "--", color=c_, lw=0.9, label=f"semi-axis {lab}")
-    ax1b = ax1.twinx()
-    plot_finite(ax1b, x, t["delta_min"], "s--", color="tab:red", ms=4, label=r"central $\delta$")
-    ax1b.axhline(config.DEEP_VOID_THRESHOLD, color="tab:red", lw=0.7, ls=":", alpha=0.6)
-    ax1.set_ylabel("size [Mpc]"); ax1b.set_ylabel(r"central $\delta$")
-    ax1.set_title(f"{args.sim}  void {k} (snap {args.snap}, {args.method}) — size / shape / orientation\n"
-                  "void-catalogue measurements; open circles: frozen identity, "
-                  "open diamonds: below the resolution cut")
-    h1, l1 = ax1.get_legend_handles_labels(); h2, l2 = ax1b.get_legend_handles_labels()
-    ax1.legend(h1 + h2, l1 + l2, fontsize=9, loc="upper left")
-
-    plot_finite(ax2, x, t["e"], "o-", label="BBKS ellipticity e")
-    plot_finite(ax2, x, t["p"], "s-", label="BBKS prolateness p")
-    plot_finite(ax2, x, t["ell"], "--", alpha=0.5, label="ellipsoid-fit 1-c/a")
-    _open_markers(ax2, x, t["e"], t["tree_identity"], color="tab:blue")
-    _open_markers(ax2, x, t["p"], t["tree_identity"], color="tab:orange")
-    ax2.axhline(0, color="gray", lw=0.7, ls=":")
-    ax2.set_ylabel("shape"); ax2.legend(fontsize=9)
-
-    plot_finite(ax3, x, t["axis_cos"], "o-", color="tab:green",
-                label=r"major axis $|\cos\theta|$ vs snap %d" % args.snap)
-    _open_markers(ax3, x, t["axis_cos"], t["tree_identity"], color="tab:green")
-    _sub_res_markers(ax3, x, t["axis_cos"], t["well_resolved"], color="tab:green")
-    ax3b = ax3.twinx()
+    draw("radius", [(t[args.radius], None)], RADIUS_LABEL[args.radius])
+    draw("depth", [(t["delta_min"], None)], style.MAP_LABELS["delta"] + " at the centre")
+    draw("shape", [(t["e"], "ellipticity e"), (t["p"], "prolateness p")], "shape")
+    draw("orientation", [(t["axis_cos"], None)], "|cos| of the angle to the last long axis", (0, 1.05))
     if "link_frac" in t:                 # --link particles: the main progenitor's share of the successor's members
-        plot_finite(ax3b, x, t["link_frac"], "-", color="0.6", lw=0.9, label="main-progenitor share of members")
-        ax3b.set_ylabel("particle share"); ax3b.set_ylim(0, 1.05)
+        draw("tracers", [(t["link_frac"], None)], "main progenitor's share of the particles", (0, 1.05), marks=False)
     else:
-        plot_finite(ax3b, x, t["n_tracers"], "-", color="0.6", lw=0.9, label="surviving tracers")
-        ax3b.set_ylabel("tracers")
-    ax3.set_ylim(0, 1.05); ax3.set_ylabel("orientation drift")
-    ax3.set_xlabel(xlabel)
-    h1, l1 = ax3.get_legend_handles_labels(); h2, l2 = ax3b.get_legend_handles_labels()
-    ax3.legend(h1 + h2, l1 + l2, fontsize=9, loc="lower left")
-
-    for ax in (ax1, ax2, ax3):
-        ax.grid(alpha=0.3)
-    _finish_x(ax3, xlabel)
-    fig.tight_layout()
-    save_figure(fig, outdir / f"void{k}_evolution{args.tag}{_radius_suffix(args)}.png", dpi=config.TRACK_DPI,
-                bbox_inches="tight")
-    plt.close(fig)
+        draw("tracers", [(t["n_tracers"], None)], "halos that still trace it", marks=False)
 
 
 BAND_MIN_VOIDS = 6
 
 
 def plot_summary(summary, args, outdir, bands):
-    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(8, 9), sharex=True)
+    """voids_summary<tag>_<radius|ellipticity|prolateness>.png: every tracked void's line, or from BAND_MIN_VOIDS voids on
+    thin grey lines under the median and its 16-84% band."""
     many = len(summary) >= BAND_MIN_VOIDS
-    xlabel = "1 + z"
-    for k, t in summary:
-        x, xlabel = _x_axis(t)
-        c = "0.75" if many else f"C{k % 10}"   # one colour per void in both panels (the cycle gave e and p different ones)
-        kw = dict(lw=0.6, ms=0, alpha=0.6) if many else dict(ms=3, alpha=0.8, label=f"void {k}")
-        plot_finite(ax1, x, t[args.radius], "o-", color=c, **kw)
-        plot_finite(ax2, x, t["e"], "o-", color=c, **kw)
-        if not many:
-            plot_finite(ax2, x, t["p"], "s--", ms=3, alpha=0.5, color=c)
-    if many and xlabel == "1 + z":
-        for ax, key, col, lab in ((ax1, args.radius, "tab:purple", "radius"), (ax2, "e", "tab:blue", "e"),
-                                  (ax2, "p", "tab:orange", "p")):
-            _s, x, pct = bands[key]
-            ok = np.isfinite(pct[1])
-            ax.plot(x[ok], pct[1][ok], "o-", color=col, ms=4, label=f"median {lab} ({len(summary)} voids)")
-            ax.fill_between(x[ok], pct[0][ok], pct[2][ok], color=col, alpha=0.2, label="16-84%")
-    ax1.set_ylabel(r"$R_v$ (measured) [Mpc]" if args.radius == "r_v" else r"$R_{\rm eff}$ [Mpc]"); ax1.legend(fontsize=8)
-    link = "particle links" if getattr(args, "link", "trees") == "particles" else "merger-tree tracers"
-    ax1.set_title(f"{args.sim} — tracked void evolution ({args.method}, void catalogues, {link}); "
-                  + ("grey: single voids" if many else "solid=e, dashed=p below"))
-    ax2.axhline(0, color="gray", lw=0.7, ls=":")
-    ax2.set_ylabel("BBKS e, p" if many else "BBKS e (solid), p (dashed)")
-    ax2.set_xlabel(xlabel); ax2.legend(fontsize=8)
-    for ax in (ax1, ax2):
-        ax.grid(alpha=0.3)
-    _finish_x(ax2, xlabel)
-    fig.tight_layout()
-    save_figure(fig, outdir / f"voids_summary{args.tag}{_radius_suffix(args)}.png", dpi=config.TRACK_DPI,
-                bbox_inches="tight")
-    plt.close(fig)
+    for name, key, ylabel in (("radius", args.radius, RADIUS_LABEL[args.radius]), ("ellipticity", "e", "ellipticity e"),
+                              ("prolateness", "p", "prolateness p")):
+        fig, ax = style.line_figure()
+        zs, snaps = [], []
+        for i, (k, t) in enumerate(summary):
+            x, _finish = style.times(t["redshift"], t["snap"])
+            zs.extend(t["redshift"])
+            snaps.extend(t["snap"])
+            style.line(ax, x, t[key], **(dict(color="#c4c4c4", lw=0.8, marker=None, label=None if i else "one void") if many else
+                                         dict(color=style.shades(len(summary))[i], label=f"void {k}")))
+        x, finish = style.times(zs, snaps)
+        if many and np.isfinite(np.asarray(zs, dtype=float)).any():
+            _s, xm, pct = bands[key]
+            style.line(ax, xm, pct[1], color=style.COLORS[0], label="median", band=(pct[0], pct[2]))
+        finish(ax)
+        ax.set_ylabel(ylabel)
+        style.legend(ax)
+        style.title(ax, "tracked voids", args.sim)
+        style.save_figure(fig, style.part(outdir / f"voids_summary{args.tag}{_radius_suffix(args)}.png", name))
 
 
 if __name__ == "__main__":

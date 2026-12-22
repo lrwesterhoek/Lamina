@@ -9,9 +9,6 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 
 from dtfelib import lamina
 from dtfelib.cli import make_parser, snapdir_path, add_snaps_arg, add_out_arg
@@ -60,95 +57,60 @@ def theory_at_bins(p):
     return lin, nl
 
 
-def plot_pk(ps, z, box, title, path, labels=None, note=None, ref=None):
-    """The spectra of 'ps' ({method: power_spectrum dict}) against linear and Halofit theory, with each estimator's
-    own k_Ny (dashed) and k_Ny/2 (dotted) when the grids differ in size (one grey pair when they agree)."""
+def plot_pk(ps, z, sim, path, labels=None, ref=None):
+    """The spectra of 'ps' ({method: spectrum dict}): '<path>_spectrum.png' against linear and Halofit theory,
+    '<path>_ratio.png' over linear theory with the scatter of one Gaussian realisation, and with 'ref' = (spectra,
+    redshift) of an early snapshot '<path>_growth.png' over its spectrum grown linearly. Grey line: half the Nyquist
+    wavenumber (of the coarsest grid), above which a grid's power is aliased."""
     labels = labels or LABEL
+    colors = dict(zip(("ps", "dtfe"), style.COLORS))
     ref_ps, z_ref = ref if ref else ({}, None)
-    use_ref = z_ref is not None and abs(z_ref - z) > 1e-6 and any(
-        m in ref_ps and same_edges(ref_ps[m]["edges"], ps[m]["edges"]) for m in ps)
-    if z_ref is not None and abs(z_ref - z) > 1e-6 and not use_ref:
-        print("    no same-realisation panel: the reference snapshot's k bins differ (another grid size?)")
-    fig, axes = plt.subplots(3 if use_ref else 2, 1, figsize=(6.4, 9.0 if use_ref else 7.2), sharex=True,
-                             gridspec_kw={"height_ratios": (3, 1.4, 1.4) if use_ref else (3, 1.4)})
-    ax, axr = axes[0], axes[1]
-    axg = axes[2] if use_ref else None
-    k_nys = {m: p["k_nyquist"] for m, p in ps.items()}
-    k_max = max(k_nys.values())
-    finest = max(ps.values(), key=lambda p: p["k_nyquist"])      # linear theory from k_f / 2 to 1.5 k_Ny of the finest
-    k, lin = finest["curve_k"], finest["curve_P"]
-    ax.plot(k, lin, "k-", lw=1.2, label=f"linear theory, z = {z:.2f} (EH98, $\\sigma_8$ = {finest['sigma8']:g})")
-    ax.plot(k, finest["curve_P_halofit"], "k--", lw=1.0, label="nonlinear (Halofit, Takahashi+ 2012)")
-    colors = {"dtfe": "#1f5fa8", "ps": "#e4572e"}
-    ratios = []
+    grown = {m for m in ps if z_ref is not None and abs(z_ref - z) > 1e-6 and m in ref_ps and same_edges(ref_ps[m]["edges"], ps[m]["edges"])}
+    if z_ref is not None and abs(z_ref - z) > 1e-6 and not grown:
+        print("    no same-realisation figure: the reference snapshot's k bins differ (another grid size?)")
+    where = (sim, style.at_redshift(z))
+    figs = {k: style.line_figure() for k in ("spectrum", "ratio") + (("growth",) if grown else ())}
+    spectrum, ratio = figs["spectrum"][1], figs["ratio"][1]
+    finest = max(ps.values(), key=lambda p: p["k_nyquist"])      # theory from k_f / 2 to 1.5 k_Ny of the finest grid
+    spectrum.plot(finest["curve_k"], finest["curve_P"], color=style.MUTED, lw=1.4, ls="--", label="linear theory")
+    spectrum.plot(finest["curve_k"], finest["curve_P_halofit"], color=style.MUTED, lw=1.4, label="Halofit")
+    seen = []
     for i, (m, p) in enumerate(ps.items()):
         ok = p["modes"] > 0
-        lo68, hi68 = p["P_lo68"][ok], p["P_hi68"][ok]              # a Gaussian field's 68% (chi-square, M modes)
-        err = np.vstack([p["P"][ok] - lo68, hi68 - p["P"][ok]])
-        th_lin, th_nl = theory_at_bins(p)
-        plin = th_lin[ok]
-        r = p["P"][ok] / plin
-        ratios.append(r)
-        ax.errorbar(p["k"][ok], p["P"][ok], yerr=err, fmt="o-", ms=3, lw=1.0, color=colors.get(m, None), label=labels.get(m, m), capsize=0)
-        axr.plot(p["k"][ok], r, "o-", ms=3, lw=1.0, color=colors.get(m, None))
-        if i == 0:                              # Halofit over linear at the bins; the band of one Gaussian
-            axr.plot(p["k"][ok], th_nl[ok] / plin, "k--", lw=1.0, label="Halofit / linear")   # realisation
-            lin_ok = p["k"][ok] ** 3 * plin / (2.0 * np.pi ** 2) < 1.0          # Delta^2_lin < 1: k < ~0.15 /Mpc at z=0
-            if lin_ok.any():
-                axr.fill_between(p["k"][ok][lin_ok], p["band_lo95"][ok][lin_ok], p["band_hi95"][ok][lin_ok],
-                                 color="0.5", alpha=0.2, lw=0,
-                                 label="95% of a Gaussian field (cosmic variance)")
-        if use_ref and m in ref_ps and same_edges(ref_ps[m]["edges"], p["edges"]):
-            g = (p["growth"] / ref_ps[m]["growth"]) ** 2         # D(z)^2 / D(z_ref)^2
-            rp = ref_ps[m]["P"][ok] * g
-            pos = rp > 0                                # a bin with no reference power has no ratio
-            axg.plot(p["k"][ok][pos], p["P"][ok][pos] / rp[pos], "o-", ms=3, lw=1.0, color=colors.get(m, None))
-    same = max(k_nys.values()) / min(k_nys.values()) < 1.0 + 1e-9
-    for a in axes:
-        if same:
-            a.axvline(k_max, color="gray", lw=0.8, ls="--")
-            a.axvline(k_max / 2, color="gray", lw=0.6, ls=":")
-        else:
-            for m, kn in k_nys.items():
-                a.axvline(kn, color=colors.get(m, "gray"), lw=0.8, ls="--")
-                a.axvline(kn / 2, color=colors.get(m, "gray"), lw=0.6, ls=":")
-        a.set_xscale("log")
-        a.grid(alpha=0.3, which="both")
-    ax.set_yscale("log")
-    ax.set_ylabel(r"$P(k)$ [Mpc$^3$]")
-    if same:
-        ax.text(k_max, ax.get_ylim()[1] / 2.0, r" $k_{\rm Ny}$", color="gray", fontsize=8, va="top")
-        ax.text(k_max / 2, ax.get_ylim()[0] * 1.5, r"$k_{\rm Ny}/2$: aliased above ", color="gray", fontsize=7, ha="right")
-    else:
-        for m, kn in k_nys.items():
-            ax.text(kn, ax.get_ylim()[1] / 2.0, f" $k_{{\\rm Ny}}$ ({labels.get(m, m)})", color=colors.get(m, "gray"), fontsize=7, va="top")
-        ax.text(0.98, 0.98, "dotted: each estimator's $k_{\\rm Ny}/2$, aliased above", transform=ax.transAxes, ha="right", va="top", fontsize=7, color="gray")
-    if any(p["window"] == "cell" for p in ps.values()):
-        note = "cell window divided out" + (f"; {note}" if note else "")
-    if note:
-        ax.text(0.02, 0.02, note, transform=ax.transAxes, fontsize=7, color="gray")
-    ax.legend(fontsize=8, loc="lower left" if not note else "upper right")
-    axr.axhline(1.0, color="k", lw=0.8)
-    axr.set_ylabel("P / linear")
-    axr.legend(fontsize=6, loc="lower right")
-    if use_ref:
-        axg.axhline(1.0, color="k", lw=0.8)
-        axg.set_yscale("log")
-        axg.set_ylabel(f"P / [P(z={z_ref:.1f}) grown]")
-        axg.set_xlabel(r"$k$ [Mpc$^{-1}$] (comoving, h-free)")
-        axg.text(0.02, 0.92, "same realisation: its cosmic variance cancels; 1 = linear growth", transform=axg.transAxes,
-                 fontsize=7, color="gray", va="top")
-    else:
-        axr.set_xlabel(r"$k$ [Mpc$^{-1}$] (comoving, h-free)")
-    allr = np.concatenate(ratios) if ratios else np.array([1.0])
-    allr = allr[np.isfinite(allr) & (allr > 0)]
-    axr.set_yscale("log")
-    if allr.size:
-        axr.set_ylim(max(0.05, 0.7 * float(allr.min())), 1.5 * float(allr.max()))
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    style.save_figure(fig, path)
-    plt.close(fig)
+        k, power = p["k"][ok], p["P"][ok]
+        lin, nl = (th[ok] for th in theory_at_bins(p))
+        seen.append(power / lin)
+        style.line(spectrum, k, power, err=[power - p["P_lo68"][ok], p["P_hi68"][ok] - power], ms=4,     # a Gaussian field's 68%
+                   color=colors.get(m), label=labels.get(m, m))
+        style.line(ratio, k, power / lin, ms=4, color=colors.get(m), label=labels.get(m, m))
+        if i == 0:                              # Halofit over linear at the bins; the band of one Gaussian realisation
+            ratio.plot(k, nl / lin, color=style.MUTED, lw=1.4, label="Halofit")
+            linear = k ** 3 * lin / (2.0 * np.pi ** 2) < 1.0            # Delta^2_lin < 1: k < ~0.15 /Mpc at z=0
+            if linear.any():
+                ratio.fill_between(k[linear], p["band_lo95"][ok][linear], p["band_hi95"][ok][linear], color=style.MUTED, alpha=0.16,
+                                   lw=0, label="95% of a Gaussian field")
+        if m in grown:                          # the same realisation: its cosmic variance cancels, 1 = linear growth
+            before = ref_ps[m]["P"][ok] * (p["growth"] / ref_ps[m]["growth"]) ** 2
+            style.line(figs["growth"][1], k, np.where(before > 0, power / np.where(before > 0, before, 1.0), np.nan), ms=4,
+                       color=colors.get(m), label=labels.get(m, m))
+    aliased = min(p["k_nyquist"] for p in ps.values()) / 2
+    seen = np.concatenate(seen)
+    seen = seen[np.isfinite(seen) & (seen > 0)]
+    if seen.size:
+        ratio.set_ylim(max(0.05, 0.7 * float(seen.min())), 1.5 * float(seen.max()))
+    for name, ylabel in (("spectrum", "power P(k) [Mpc³]"), ("ratio", "power / linear theory"),
+                         ("growth", f"power / the power at redshift {float(z_ref or 0):.0f}, grown linearly")):
+        if name not in figs:
+            continue
+        fig, ax = figs[name]
+        ax.set_xscale("log")
+        ax.set_yscale("log")
+        if name != "spectrum":
+            style.level(ax, 1)
+            style.log_ticks(ax.yaxis)
+        style.level(ax, x=aliased, label="half the Nyquist wavenumber" if name == "spectrum" else None)
+        ax.set(xlabel="wavenumber k [Mpc⁻¹]", ylabel=ylabel)
+        style.finish(fig, ax, style.part(path, name), "power spectrum", *where)
 
 
 DEFAULT_NBINS, DEFAULT_REF_SNAP = 40, 0
@@ -171,8 +133,8 @@ def main():
                         help=f"logarithmic k bins from k_f to k_Ny (default {DEFAULT_NBINS}; 0 = k_f-wide linear bins); "
                              "another value tags the files '_nb<N>'")
     parser.add_argument("--ref-snap", type=int, default=DEFAULT_REF_SNAP,
-                        help=f"the early snapshot whose growth-scaled P(k) is the same-realisation reference panel "
-                             f"(default {DEFAULT_REF_SNAP}; -1 = no panel); another value tags the files '_ref<S>' / '_noref'")
+                        help=f"the early snapshot whose growth-scaled P(k) is the same-realisation reference figure "
+                             f"(default {DEFAULT_REF_SNAP}; -1 = none); another value tags the files '_ref<S>' / '_noref'")
     add_out_arg(parser, f"{OUTPUT_DIR}/<sim>")
     args = parser.parse_args()
     lamina.binary()                                 # FileNotFoundError at once when ./lamina is not built
@@ -191,7 +153,7 @@ def main():
                                 args.nbins)
         ref = (rps, rz) if rps else None
         if ref is None:
-            print("    no grid: no same-realisation panel")
+            print("    no grid: no same-realisation figure")
     for snap in snaps:
         print(f"  snapshot {snap:03d}:")
         ps, z, box = spectra_of(snapdir_path(args.sim, snap, args.data_root), methods, args.prefix, args.nbins)
@@ -199,11 +161,9 @@ def main():
             print(f"  snapshot {snap:03d}: no density grid of any estimator; skipped")
             failed.append(snap)
             continue
-        note = None
         if len(ps) == 1 and len(methods) > 1:
             other = next(m for m in methods if m not in ps)
-            print(f"    only {LABEL[next(iter(ps))]} grids here: that estimator against linear theory alone")
-            note = f"no {LABEL[other]} grid for this snapshot"
+            print(f"    only {LABEL[next(iter(ps))]} grids here, none of {LABEL[other]}: that estimator against theory alone")
         tag = args.prefix or "+".join(ps)               # the file names what it holds: an --estimator or --prefix rerun
         base = out_dir / f"pk_{tag}{option_tag(args)}_z{z:.2f}"     # would overwrite the default file (suffixes APPENDED)
         base.parent.mkdir(parents=True, exist_ok=True)
@@ -221,8 +181,7 @@ def main():
         if ref is not None:
             arrays["ref_snapshot"], arrays["ref_redshift"] = args.ref_snap, ref[1]
         np.savez_compressed(f"{base}.npz", **arrays)
-        title = f"{args.sim}  z = {z:.2f}  P(k): {' and '.join(LABEL[m] for m in ps)} vs theory"
-        plot_pk(ps, z, box, title, Path(f"{base}.png"), labels=labels, note=note, ref=ref)
+        plot_pk(ps, z, args.sim, Path(f"{base}.png"), labels=labels, ref=ref)
         written.append(base)
     print(f"\n{len(written)} snapshot(s) under {out_dir}" + (f"; failed: {failed}" if failed else ""))
     raise SystemExit(1 if failed or not written else 0)

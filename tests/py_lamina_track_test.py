@@ -503,8 +503,8 @@ def t_script():
             outdir = T.FIGURE_ROOT / SIMNAME
             found = sorted(outdir.rglob(f"void*_track{tag}.npz"))
             assert len(found) == 4, (sorted(p.name for p in outdir.rglob("*")), buf.getvalue()[-800:])
-            assert len(sorted(outdir.rglob(f"void*_evolution{tag}.png"))) == 4
-            assert (found[0].parent / f"voids_summary{tag}.png").is_file()
+            assert all(len(sorted(outdir.rglob(f"void*_evolution{tag}_{name}.png"))) == 4 for name in T.VOID_FIGURES)
+            assert (found[0].parent / f"voids_summary{tag}_radius.png").is_file()
             z = np.load(found[0])
             assert int(z["ref_snap"]) == 84 and str(z["link"]) == (extra[1] if extra else "trees")
             assert str(z["method"]) == "ps" and str(z["prefix"]) == "ps_output."

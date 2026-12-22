@@ -7,11 +7,13 @@ snapshot header at z = 0.5; PS-DTFE grids and a perturbed DTFE density) with cat
   * the distinct rows, the void-by-void match (nearest, distance, mutual) and its summary (match, match_summary);
   * the stacked density and radial-velocity profiles at every grid (stacked_profile), the coarse velocity volume- or
     mass-weighted as the run log says (block_average_velocity, io.run_velocity_weighting);
-  * --pair: PS-DTFE against DTFE at the same grid, as estimator_rows.
+  * --pair: PS-DTFE against DTFE at the same grid, as estimator_rows; two PS-DTFE outputs: the matched voids' shapes and
+    their mean difference, the multi-stream shares of the box and inside R_v.
 Usage:  python3 tests/py_lamina_convergence_test.py            (exit 0 = pass; ./lamina is built with 'make lamina')"""
 
 import os
 import subprocess
+import sys
 from pathlib import Path
 
 import numpy as np
@@ -104,6 +106,7 @@ def frame():
     config.BOX_SIZE, config.FIELD_RESOLUTION, config.CELL_SIZE = BOX, N, BOX / N
     config.SMOOTHING_SIGMA_CELLS, config.SMOOTHING_SIGMA_MPC = SIGMA / (BOX / N), SIGMA
     config.FOOTPRINT_SIZE = footprint()
+    config.VOID_GATE = "ellipsoid"                  # lamina --python's
 
 
 def same(name, a, b):
@@ -243,16 +246,120 @@ def t_pair():
     same("pos_ref_mpc", t["pos_ref_mpc"], np.asarray(ps["coords"], float)[ref_rows] * (BOX / N))
 
 
+def figure_numbers(t, a, b, s_ref, s_pair):
+    """What plot_void_pairs.py shows of the pair: the means with their errors, the multi-stream share against the distance,
+    how much the same voids differ (medians; their bootstrap spread around them), one void's map in both."""
+    ref, test = t["ref"], t["test"]
+    ok = test >= 0
+    cell = BOX / N
+
+    def mean(name, tag, x):
+        x = x[np.isfinite(x)]
+        assert np.isclose(t[f"@{name}_mean_{tag}"], x.mean()), (name, tag)
+        assert np.isclose(t[f"@{name}_err_{tag}"], x.std(ddof=1) / np.sqrt(x.size), rtol=1e-6), (name, tag)
+    both = np.isfinite(t["c_a_ref"]) & np.isfinite(t["c_a_test"])
+    for tag in ("ref", "test"):
+        mean("c_a", tag, t[f"c_a_{tag}"][both])
+    for tag in ("ref", "pair"):
+        mean("multi_in_rv", tag, t[f"multi_in_rv_{tag}"])
+    change = {k.decode(): v for k, v in zip(t["change_names"], t["change"])}
+    assert list(change) == ["r_v", "r_80", "r_eff", "depth", "b_a", "c_a", "multi_volume"], list(change)
+    i, j = ref[ok], test[ok]
+    for k, x, y in (("r_v", t["r_v_ref"][ok], t["r_v_test"][ok]), ("c_a", t["c_a_ref"][ok], t["c_a_test"][ok]),
+                    ("depth", -np.asarray(a["delta_values"], float)[i], -np.asarray(b["delta_values"], float)[j])):
+        d = (y / x - 1)[np.isfinite(y / x) & (x > 0) & (y > 0)]
+        assert np.isclose(change[k][0], np.median(d), rtol=1e-6, atol=1e-9) and change[k][1] <= change[k][0] <= change[k][2], (k, change[k])
+        assert int(t["change_n"][list(change).index(k)]) == d.size, k
+    m = change["multi_volume"]
+    assert np.isclose(m[0], (s_pair >= 2).mean() / (s_ref >= 2).mean() - 1) and m[1] < m[0] < m[2], m
+    # against the distance from the centre: the shells of every void, the mean over the voids
+    r, p = t["multi_profile_r"], t["multi_profile_ref"]
+    assert np.allclose(r, 0.05 + 0.1 * np.arange(20)) and ((p >= 0) & (p <= 1)).all()
+    g = np.arange(N)
+    shells = []
+    for v, rv in zip(ref, t["r_v_ref"]):
+        c = a["coords"][v]
+        d = [((g - c[k] + N // 2) % N - N // 2) ** 2 for k in range(3)]
+        dist = np.sqrt(d[0][:, None, None] + d[1][None, :, None] + d[2][None, None, :]) * cell / rv
+        shells.append((s_ref[(dist > 1.4) & (dist <= 1.6)] >= 2).mean())
+    assert abs(np.mean(shells) - p[14:16].mean()) < 0.03, (np.mean(shells), p[14:16])
+    # the map: the density of a slab one smoothing length deep around one void, and its multi-stream cells
+    v = int(t["@map_void"])
+    c, h = a["coords"][ref[v]], (t["map_density_ref"].shape[0] - 1) // 2
+    assert ok[v] and np.isclose(t["@map_r_v_mpc"], t["r_v_ref"][v]) and h == min((N - 1) // 2, round(1.6 * t["r_v_ref"][v] / cell))
+    planes = max(1, round(SIGMA / cell))
+    rows, cols = np.ix_(np.arange(c[1] - h, c[1] + h + 1) % N, np.arange(c[2] - h, c[2] + h + 1) % N)
+    for tag, rho, s in (("ref", RHO, s_ref), ("pair", RHO_DT, s_pair)):
+        slab = (rho / rho.mean(dtype=float))[np.arange(c[0] - planes // 2, c[0] - planes // 2 + planes) % N].mean(0)
+        assert np.allclose(t[f"map_density_{tag}"], slab[rows, cols], rtol=1e-5), tag
+        assert np.array_equal(t[f"map_multi_{tag}"] > 0, s[c[0]][rows, cols] >= 2), tag
+    p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_void_pairs.py"), "--table", str(TMP / "pair_streams.h5"),
+                        str(TMP / "pair_streams.h5"), "--labels", "one", "the other", "--out", str(TMP / "pairs")],
+                       capture_output=True, text=True, env=dict(os.environ, MPLBACKEND="Agg"))
+    drawn = sorted(f.name for f in (TMP / "pairs").glob("*.p*"))
+    assert p.returncode == 0 and {"multistream_by_distance.png", "what_changes.pdf", "void_the_other.png"} <= set(drawn), (p.stderr[-600:], drawn)
+
+
+def t_pair_streams():
+    """--pair of two PS-DTFE outputs: the matched voids' shapes with their mean difference, and the multi-stream shares
+    (mean count of 2 or more; touched: above 1.001) of the box and of the reference's spheres, against numpy."""
+    other = SNAP / "ps_curved"
+    s_ref = np.where(RHO > 2.5, 3.4, np.where(RHO > 1.2, 1.5, 1.0)).astype(np.float32)
+    s_pair = np.where(RHO > 2.0, 3.4, np.where(RHO > 1.2, 1.5, 1.0)).astype(np.float32)
+    RHO_DT.tofile(f"{other}.a_den")
+    files = [Path(f"{PS}.a_streams"), Path(f"{other}.a_streams")]
+    s_ref.tofile(files[0])
+    s_pair.tofile(files[1])
+    try:
+        out = TMP / "pair_streams.h5"
+        p = lamina(PS, "--pair", other, "-o", out, "--smooth-mpc", repr(SIGMA), "--match-sigma", MATCH)
+    finally:
+        for f in files:
+            f.unlink()
+    assert "multi-stream volume" in p.stderr, p.stderr[-400:]
+    t = read_table(out)
+    a, b = catalogue(t["@catalogue"]), catalogue(t["@pair_catalogue"])
+    ref, test = t["ref"], t["test"]
+    ok = test >= 0
+    assert ok.sum() > 10, ok.sum()
+    for key, col in (("b_a", lambda c: c["axis_ratios"][:, 0]), ("c_a", lambda c: c["axis_ratios"][:, 1]),
+                     ("e", lambda c: c["bbks_params"][:, 0]), ("p", lambda c: c["bbks_params"][:, 1]),
+                     ("r_eff", lambda c: c["r_eff_mpc"])):
+        x, y = np.asarray(col(a), float)[ref], np.full(ref.size, np.nan)
+        y[ok] = np.asarray(col(b), float)[test[ok]]
+        same(f"{key}_ref", t[f"{key}_ref"], x)
+        same(f"{key}_test", t[f"{key}_test"], y)
+        d = (y - x)[np.isfinite(y - x)]
+        assert np.isclose(t[f"@d_{key}_mean"], d.mean(), rtol=1e-9, atol=1e-12), (key, t[f"@d_{key}_mean"], d.mean())
+        assert np.isclose(t[f"@d_{key}_err"], d.std(ddof=1) / np.sqrt(d.size), rtol=1e-6), (key, t[f"@d_{key}_err"])
+    i = np.arange(N)
+    for tag, s in (("ref", s_ref), ("pair", s_pair)):
+        assert np.isclose(t[f"@multi_volume_{tag}"], (s >= 2).mean()) and np.isclose(t[f"@touched_volume_{tag}"], (s > 1.001).mean())
+        assert np.isclose(t[f"@streams_mean_{tag}"], s.mean(dtype=float))
+        for v in range(0, ref.size, max(1, ref.size // 6)):
+            c, r = a["coords"][ref[v]], t["r_v_ref"][v] / (BOX / N)
+            if r >= N / 2:
+                continue
+            d = [((i - c[k] + N // 2) % N - N // 2) ** 2 for k in range(3)]
+            ball = d[0][:, None, None] + d[1][None, :, None] + d[2][None, None, :] <= r * r * (1 + 1e-12)
+            assert np.isclose(t[f"multi_in_rv_{tag}"][v], (s[ball] >= 2).mean()), (tag, v)
+            assert np.isclose(t[f"touched_in_rv_{tag}"][v], (s[ball] > 1.001).mean()), (tag, v)
+            assert np.isclose(t[f"streams_in_rv_{tag}"][v], s[ball].mean(dtype=float)), (tag, v)
+    figure_numbers(t, a, b, s_ref, s_pair)
+    assert t["@multi_volume_pair"] > t["@multi_volume_ref"] and t["@touched_volume_pair"] == t["@touched_volume_ref"]
+
+
 def t_script_rows():
     """plot_void_convergence.grid_rows / estimator_rows on the synthetic folder as a data root: the script's options
     and smoothing reach lamina (the same table as a direct run with them), and its dicts carry the table's numbers."""
     from argparse import Namespace
     import plot_void_convergence as pc
-    from dtfelib import lamina as lam
+    from dtfelib import config, lamina as lam
     if not LAMINA.is_file():
         raise Skip("lamina is not built")
     frame()
-    assert lam.catalogue_args() == ["--smooth-mpc", repr(SIGMA), "--footprint", str(footprint())], lam.catalogue_args()
+    config.VOID_GATE = "none"                       # the script as it runs: the default gate
+    assert lam.catalogue_args() == ["--smooth-mpc", repr(SIGMA), "--footprint", str(footprint()), "--gate", "none"], lam.catalogue_args()
     args = Namespace(sim="SIM", method="ps", prefix=None, data_root=TMP, match_sigma=MATCH, rv_range=[2.5, 5.0],
                      points=POINTS, n_boot=NBOOT, velocity=True)
     work = TMP / "script"
@@ -331,6 +438,7 @@ def main():
     check("block-averaged grids: catalogues, rows, matches, stacks", t_grid_levels)
     check("the coarse velocity mass- or volume-weighted as the run log says", t_mass_weighted)
     check("--pair: PS-DTFE against DTFE void by void", t_pair)
+    check("--pair: two PS-DTFE outputs' shapes and multi-stream shares", t_pair_streams)
     check("plot_void_convergence's rows: the script's options reach lamina; its dicts are the table's", t_script_rows)
     check("refusals", t_refusals)
     return summary()

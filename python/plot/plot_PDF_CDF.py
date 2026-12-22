@@ -7,8 +7,6 @@ import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from pathlib import Path
 
 import numpy as np
-import matplotlib.pyplot as plt
-from dtfelib.figures import save_figure
 from dtfelib.cli import make_parser, sim_dir
 from dtfelib.cli import run_series, report_series
 from dtfelib import config
@@ -19,72 +17,54 @@ style.apply()
 
 OUTPUT_DIR = config.figures_path('critical_points')
 
-# (table name, label, colour, marker) in the order the pdf and cdf figures draw them
-KINDS = [('minima', 'Minima', 'blue', 'o'), ('saddle1', '1-saddle', 'green', 's'),
-         ('saddle2', '2-saddle', 'purple', '^'), ('maxima', 'Maxima', 'red', 'd')]
+# (table name, its name in the figures), each kind its own colour everywhere
+KINDS = [('minima', 'minima'), ('saddle1', '1-saddles'), ('saddle2', '2-saddles'), ('maxima', 'maxima')]
+COLORS = {k: style.COLORS[i] for i, (k, _) in enumerate(KINDS)}
 # the summary's names (the old script's keys)
 NAMES = {'minima': 'Minima', 'saddle1': '1saddle', 'saddle2': '2saddle', 'maxima': 'Maxima'}
+HEIGHT = "height ν = δ/σ"
 
 
-def _finish(ax, title, redshift, output_path, legend_loc):
-    if redshift is not None:
-        title += f' (z={redshift:.2f})'
-    style.set_title(ax, title, fontsize=16)
-    ax.legend(loc=legend_loc, framealpha=0.7)
-    ax.grid(True, linestyle='--', alpha=0.3)
-    plt.tight_layout()
-    if output_path:
-        save_figure(plt.gcf(), output_path, bbox_inches='tight')
-        plt.close()
-    else:
-        plt.show()
+def _finish(fig, ax, name, redshift, output_path):
+    ax.set(xlabel=HEIGHT, xlim=(-4, 4))
+    style.legend(ax)
+    style.title(ax, name, style.at_redshift(redshift))
+    style.save_figure(fig, output_path)
 
 
-def plot_pdfs(t, redshift=None, output_path=None):
-    fig, ax = plt.subplots(figsize=(12, 8))
-    for k, label, color, marker in KINDS:
-        n = t[f'@n_{k}']
-        if not n:
-            continue
-        _a, mu, sigma = t[f'fit_{k}']
-        ax.plot(t['pdf_centres'], t[f'pdf_{k}'], marker=marker, ls="", ms=3, color=color, alpha=0.5)
-        ax.plot(t['fine_x'], t[f'fit_curve_{k}'], color=color, lw=2.0,
-                label=f"{label} Fit (N={n}, μ={mu:.3f}, σ={sigma:.3f})")
-    ax.set_xlabel("Normalized Density Threshold ν")
-    ax.set_ylabel("Probability Density")
-    ax.set_xlim(-4, 4)
+def plot_pdfs(t, redshift, output_path):
+    fig, ax = style.line_figure()
+    for k, label in KINDS:
+        if t[f'@n_{k}']:
+            ax.plot(t['pdf_centres'], t[f'pdf_{k}'], "o", ms=2.5, color=COLORS[k], alpha=0.6)
+            ax.plot(t['fine_x'], t[f'fit_curve_{k}'], lw=1.8, color=COLORS[k], label=label)
+    ax.set_ylabel("probability density")
     ax.set_ylim(0, None)
-    _finish(ax, "Probability Density Functions of Critical Points", redshift, output_path, 'upper right')
+    _finish(fig, ax, "critical points of the density, with Gaussian fits", redshift, output_path)
 
 
-def plot_cdfs(t, redshift=None, output_path=None):
-    fig, ax = plt.subplots(figsize=(12, 8))
-    x = t['pdf_edges'][1:]
-    for k, label, color, _marker in KINDS:
+def plot_cdfs(t, redshift, output_path):
+    fig, ax = style.line_figure()
+    for k, label in KINDS:
         if t[f'@n_{k}']:
-            ax.plot(x, t[f'cdf_{k}'], label=f"{label} (N={t[f'@n_{k}']})", color=color, lw=2.0)
-    ax.plot(t['fine_x'], t['normal_cdf'], label="Standard Normal", color='black', lw=1.5, ls='--')
-    ax.set_xlabel("Normalized Density Threshold ν")
-    ax.set_ylabel("Cumulative Probability")
-    ax.set_xlim(-4, 4)
-    ax.set_ylim(0, 1.05)
-    ax.axhline(y=0.5, color='black', linestyle=':', alpha=0.5)
-    _finish(ax, "Cumulative Distribution Functions of Critical Points", redshift, output_path, 'lower right')
+            ax.plot(t['pdf_edges'][1:], t[f'cdf_{k}'], lw=1.8, color=COLORS[k], label=label)
+    ax.plot(t['fine_x'], t['normal_cdf'], color=style.MUTED, lw=1, ls=(0, (4, 3)), label="a normal distribution")
+    ax.set_ylabel("share below ν")
+    ax.set_ylim(0, 1)
+    style.percent(ax.yaxis)
+    _finish(fig, ax, "critical points of the density", redshift, output_path)
 
 
-def plot_number_density_vs_threshold(t, redshift=None, output_path=None):
-    fig, ax = plt.subplots(figsize=(12, 8))
+def plot_number_density_vs_threshold(t, redshift, output_path):
+    fig, ax = style.line_figure()
     x = t['threshold_x']
-    for k, label, color in (('maxima', 'Maxima', 'red'), ('saddle1', '1-Saddle', 'green'),
-                            ('saddle2', '2-Saddle', 'purple'), ('minima', 'Minima', 'blue')):
+    for k, label in KINDS:
         if t[f'@n_{k}']:
-            ax.plot(x, t[f'number_density_{k}'], color=color, lw=2.0, label=f"{label} (N={t[f'@n_{k}']})")
-    ax.plot(x, t['number_density_total'], color='black', lw=3.0, ls='--', label=f"Total (N={t['@n_total']})")
-    ax.set_xlabel("Normalized Density Threshold ν")
-    ax.set_ylabel("Number Density (Mpc$^{-3}$)")
-    ax.set_xlim(-4, 4)
+            ax.plot(x, t[f'number_density_{k}'], lw=1.8, color=COLORS[k], label=label)
+    ax.plot(x, t['number_density_total'], color=style.MUTED, lw=1.8, ls="--", label="all")
+    ax.set_ylabel("number above ν [Mpc⁻³]")
     ax.set_yscale('log')
-    _finish(ax, "Number Density of Critical Points vs. Density Threshold", redshift, output_path, 'upper right')
+    _finish(fig, ax, "critical points of the density", redshift, output_path)
 
 
 def write_summary(t, snapshot, redshift, sim, path):
@@ -162,58 +142,29 @@ def create_evolution_summary(results):
     where another simulation's older run would fill in points of another box."""
     print("\nCreating evolution summary")
 
-    redshifts = [r["redshift"] for r in results]
-    total_densities = [r["total_density"] for r in results]
-    maxima_fractions = [r["maxima"] for r in results]
-    minima_fractions = [r["minima"] for r in results]
-    saddle1_fractions = [r["1saddle"] for r in results]
-    saddle2_fractions = [r["2saddle"] for r in results]
+    results = sorted(results, key=lambda r: r["redshift"])
+    if not results:
+        return
+    z = np.array([r["redshift"] for r in results])
 
-    if len(redshifts) > 0:
-        sorted_indices = np.argsort(redshifts)
-        redshifts = np.array(redshifts)[sorted_indices]
-        total_densities = np.array(total_densities)[sorted_indices]
-        maxima_fractions = np.array(maxima_fractions)[sorted_indices]
-        minima_fractions = np.array(minima_fractions)[sorted_indices]
-        saddle1_fractions = np.array(saddle1_fractions)[sorted_indices]
-        saddle2_fractions = np.array(saddle2_fractions)[sorted_indices]
-        
-        zp1 = 1.0 + redshifts
+    fig, ax = style.line_figure()
+    style.line(ax, 1 + z, [r["total_density"] for r in results])
+    ax.set_yscale('log')
+    style.redshift_axis(ax, z)
+    ax.set_ylabel('critical points per Mpc³')
+    style.title(ax, 'critical points of the density')
+    style.save_figure(fig, Path(OUTPUT_DIR) / 'critical_point_density_evolution.png')
 
-        def _zaxis(ax):
-            ax.set_xscale('log')
-            ax.set_xticks([1, 2, 3, 6, 11, 21])
-            ax.set_xticklabels(['0', '1', '2', '5', '10', '20'])
-            ax.invert_xaxis()
-            ax.set_xlabel('Redshift $z$')
+    fig, ax = style.line_figure()
+    for k, label in KINDS:
+        style.line(ax, 1 + z, [r[NAMES[k].lower()] / 100 for r in results], color=COLORS[k], label=label)
+    style.redshift_axis(ax, z)
+    style.percent(ax.yaxis)
+    ax.set_ylabel('share of the critical points')
+    style.legend(ax)
+    style.title(ax, 'critical points of the density')
+    style.save_figure(fig, Path(OUTPUT_DIR) / 'critical_point_fractions_evolution.png')
 
-        fig, ax1 = plt.subplots(figsize=style.FIGSIZE['single'])
-        ax1.semilogy(zp1, total_densities, 'ko-', markersize=4)
-        _zaxis(ax1)
-        ax1.set_ylabel('Total Number Density (Mpc$^{-3}$)')
-        style.set_title(ax1, 'Evolution of Critical Point Number Density')
-        ax1.grid(True, alpha=0.3)
-        plt.tight_layout()
-        save_figure(
-            fig, Path(OUTPUT_DIR) / 'critical_point_density_evolution.png',
-            bbox_inches='tight')
-        plt.close(fig)
-
-        fig, ax2 = plt.subplots(figsize=style.FIGSIZE['single'])
-        ax2.plot(zp1, maxima_fractions, 'ro-', label='Maxima', markersize=4)
-        ax2.plot(zp1, minima_fractions, 'bo-', label='Minima', markersize=4)
-        ax2.plot(zp1, saddle1_fractions, 'go-', label='1-Saddle', markersize=4)
-        ax2.plot(zp1, saddle2_fractions, 'mo-', label='2-Saddle', markersize=4)
-        _zaxis(ax2)
-        ax2.set_ylabel('Fraction (%)')
-        style.set_title(ax2, 'Evolution of Critical Point Type Fractions')
-        ax2.legend()
-        ax2.grid(True, alpha=0.3)
-        plt.tight_layout()
-        save_figure(
-            fig, Path(OUTPUT_DIR) / 'critical_point_fractions_evolution.png',
-            bbox_inches='tight')
-        plt.close(fig)
 
 def main():
     parser = make_parser("Critical-point PDF/CDF analysis across the snapshot series "

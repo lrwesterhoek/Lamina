@@ -476,7 +476,8 @@ def t_script():
         outdir = P.FIGURE_ROOT / SIMNAME
         ref = reference(SIMNAME, top=3, **kw)[0]
         for sid, r in ref.items():
-            assert (outdir / f"subhalo{sid}_evolution{tag}.png").is_file(), (sorted(outdir.iterdir()), buf.getvalue())
+            for name in ("mass", "radius", "shape", "orientation"):
+                assert (outdir / f"subhalo{sid}_evolution{tag}_{name}.png").is_file(), (sorted(outdir.iterdir()), buf.getvalue())
             z = np.load(outdir / f"subhalo{sid}_branch{tag}.npz")
             want = [k for k, v in r.items() if isinstance(v, np.ndarray) and not k.startswith("_")]
             assert sorted(z.files) == sorted(want), (sorted(z.files), sorted(want))

@@ -446,7 +446,7 @@ int run_halos(int argc, char** argv) {
     int64_t tree_max_nodes = 20000;
     bool tree = false;
     std::vector<double> shape_radii;
-    std::string void_gate = "ellipsoid";
+    std::string void_gate = "none";
     std::string void_sample = "resolved", void_radius = "r_v", void_definition = "crossing", void_cache, shape_keep = "major";
     std::string shape_weight = "unweighted", shape_region = "shell";
     double shape_shell_dex = 0.1;
@@ -479,7 +479,7 @@ int run_halos(int argc, char** argv) {
         ("voids", po::bool_switch(&voids), "the nearest void of each snapshot's catalogue (built where none is cached) in units of its radius, and whether the halo is inside it")
         ("void-smooth-mpc", po::value(&void_smooth), "the catalogue's smoothing in Mpc (default: the production smoothing, as lamina voids)")
         ("void-footprint", po::value(&void_footprint), "the catalogue's minima window in cells (odd; default: as lamina voids)")
-        ("void-gate", po::value(&void_gate), "the catalogue's resolution gate: ellipsoid (default) or none")
+        ("void-gate", po::value(&void_gate), "the catalogue's resolution gate: none (default), voids of any size, or ellipsoid, without the largest")
         ("void-sample", po::value(&void_sample), "resolved (default) or deep voids")
         ("void-radius", po::value(&void_radius), "r_v (default) or r_eff")
         ("void-definition", po::value(&void_definition), "which R_v: crossing (default), delta08 or ridge")
@@ -517,7 +517,7 @@ int run_halos(int argc, char** argv) {
     if (void_definition != "crossing" && void_definition != "delta08" && void_definition != "ridge")
         return say("lamina halos: --void-definition is crossing, delta08 or ridge"), 2;
     if (!(void_smooth >= 0)) return say("lamina halos: --void-smooth-mpc must be >= 0"), 2;
-    if (void_gate != "ellipsoid" && void_gate != "none") return say("lamina halos: --void-gate is ellipsoid or none"), 2;
+    if (void_gate != "ellipsoid" && void_gate != "none") return say("lamina halos: --void-gate is none or ellipsoid"), 2;
     if (void_footprint < 0 || (void_footprint > 0 && void_footprint % 2 == 0))
         return say("lamina halos: --void-footprint takes an odd number of cells"), 2;
     if (shape_keep != "volume" && shape_keep != "major") return say("lamina halos: --shape-keep is volume or major"), 2;

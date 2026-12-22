@@ -8,9 +8,7 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-import matplotlib.pyplot as plt
 from dtfelib import lamina
-from dtfelib.figures import save_figure
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib.cli import make_parser, snapdir_path, add_ps_gradient_arg, mean_field_wanted
@@ -24,43 +22,6 @@ OUTPUT_DIR = config.figures_path('shear')
 
 
 SLICE_PLANES = config.SLICE_PLANES
-
-
-def visualize_shear_magnitude(shear_slice, slice_dim, redshift, box_size, save_path, norm):
-    extent = [0, box_size, 0, box_size]
-    fig, ax = plt.subplots(figsize=style.FIGSIZE['single'])
-    plot_data = np.clip(shear_slice.T, norm.vmin, None)
-    im = ax.imshow(plot_data, origin='lower', cmap=style.CMAP['shear'],
-                   norm=norm, extent=extent)
-
-    plane_info = SLICE_PLANES[slice_dim]
-    style.set_title(ax, f'Shear Magnitude (z={redshift:.2f})')
-    ax.set_xlabel(f"{plane_info['axis_labels'][0]} [Mpc]")
-    ax.set_ylabel(f"{plane_info['axis_labels'][1]} [Mpc]")
-    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-    cbar.set_label('Shear Magnitude [km/s/Mpc]')
-    ax.set_aspect('equal', adjustable='box')
-    plt.tight_layout()
-    save_figure(fig, save_path, bbox_inches='tight')
-    plt.close(fig)
-
-
-def visualize_triaxiality(T_slice, slice_dim, redshift, box_size, save_path):
-    extent = [0, box_size, 0, box_size]
-    fig, ax = plt.subplots(figsize=style.FIGSIZE['single'])
-    im = ax.imshow(T_slice.T, origin='lower', cmap=style.CMAP['triaxiality'],
-                   norm=style.norm_bounded(field='triaxiality'), extent=extent)
-
-    plane_info = SLICE_PLANES[slice_dim]
-    style.set_title(ax, f'Triaxiality (z={redshift:.2f})')
-    ax.set_xlabel(f"{plane_info['axis_labels'][0]} [Mpc]")
-    ax.set_ylabel(f"{plane_info['axis_labels'][1]} [Mpc]")
-    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-    cbar.set_label('Triaxiality')
-    ax.set_aspect('equal', adjustable='box')
-    plt.tight_layout()
-    save_figure(fig, save_path, bbox_inches='tight')
-    plt.close(fig)
 
 
 def stats_sigma_args():
@@ -174,15 +135,12 @@ def main():
         for slice_dim in (0, 1, 2):
             plane_name = SLICE_PLANES[slice_dim]['name']
             plane_dir = output_path / plane_name
-            plane_dir.mkdir(parents=True, exist_ok=True)
             pl = r['map_planes'][slice_dim]
-            visualize_shear_magnitude(
-                pl['magnitude'], slice_dim, redshift, box_size,
-                plane_dir / f'shear_magnitude_{plane_name}_z{redshift:.2f}.png',
-                norm)
-            visualize_triaxiality(
-                pl['triaxiality'], slice_dim, redshift, box_size,
-                plane_dir / f'triaxiality_{plane_name}_z{redshift:.2f}.png')
+            style.slice_map(pl['magnitude'].T, box_size, slice_dim, 'shear',
+                            plane_dir / f'shear_magnitude_{plane_name}_z{redshift:.2f}.png', norm=norm, redshift=redshift)
+            style.slice_map(pl['triaxiality'].T, box_size, slice_dim, 'triaxiality',
+                            plane_dir / f'triaxiality_{plane_name}_z{redshift:.2f}.png',
+                            norm=style.norm_bounded(field='triaxiality'), redshift=redshift)
 
         st, sl = r['stats'], r['slice_stats']
         stats_lines.append(

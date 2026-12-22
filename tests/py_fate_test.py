@@ -682,10 +682,11 @@ def t_tracker_trees():
     outdir.mkdir()
     args.tag = T._set_tag(args, ("ps", "ps_output."))
     assert args.tag == ""
-    T.plot_void(t, 0, args, outdir, r_eff0)
+    T.plot_void(t, 0, args, outdir)
     many = [(i, {**t, "r_v": t["r_v"] * (1 + 0.05 * i)}) for i in range(8)]
     T.plot_summary(many, args, outdir, {q: R.summary_bands(many, q) for q in ("r_v", "r_eff", "e", "p")})
-    assert (outdir / "void0_evolution.png").is_file() and (outdir / "voids_summary.png").is_file()
+    assert all((outdir / f"void0_evolution_{name}.png").is_file() for name in T.VOID_FIGURES)
+    assert all((outdir / f"voids_summary_{name}.png").is_file() for name in ("radius", "ellipticity", "prolateness"))
     s_, x, pct = R.summary_bands(many, "r_v")
     assert np.allclose(x, 1 + np.array([0.1 * (99 - s) for s in snaps])) and np.all(pct[0] <= pct[2])
     assert config.SHOW_TITLES in (True, False)
@@ -710,8 +711,8 @@ def t_tracker_particles():
     assert args.tag == "_particles"
     outdir = Path(_TMP) / "track_p"
     outdir.mkdir()
-    T.plot_void(t, 1, args, outdir, r_eff0)
-    assert (outdir / "void1_evolution_particles.png").is_file()
+    T.plot_void(t, 1, args, outdir)
+    assert (outdir / "void1_evolution_particles_radius.png").is_file()
     # --exclusive: partitioned members, its own '_exclusive' set; refused with the trees
     args.exclusive = True
     assert T._set_tag(args, ("ps", "ps_output.")) == "_particles_exclusive"

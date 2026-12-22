@@ -44,7 +44,7 @@ int run_voids(int argc, char** argv) {
     std::vector<double> region;
     bool json = false, force = false, python = false, no_raw = false, no_extrema = false, periodic = false, open = false;
     bool status = false;
-    std::string gate = "ellipsoid", smoothing;
+    std::string gate, smoothing;
     po::options_description opts("lamina voids <output> [options]\n\n"
                                  "The void catalogue of one output: the minima of its smoothed density contrast, their "
                                  "Hessian, radii and ellipsoids, and the extrema of its other fields. <output> is a grid "
@@ -74,7 +74,7 @@ int run_voids(int argc, char** argv) {
         ("python", po::bool_switch(&python), "the Python pipeline's rules: ellipsoid size 2/sqrt(eigenvalue), overdense "
                                              "minima kept, ridge = largest shell mean, Hessian in float32 (rebuilds its "
                                              "catalogues)")
-        ("gate", po::value(&gate), "the resolution gate: ellipsoid (default) or none, without its largest-semi-axis clause (the ungated voids; file tag _gatenone)")
+        ("gate", po::value(&gate), "the resolution gate: none (default; file tag _gatenone), voids of any size, or ellipsoid, which leaves out those with a semi-axis over 10 smoothing lengths or half the box (the default under --python)")
         ("smoothing", po::value(&smoothing), "how a periodic grid is smoothed: real (default: three float32 passes as scipy's) or fourier (one product in Fourier space, the same kernel, the result rounded once; file tag _fourier)")
         ("no-raw", po::bool_switch(&no_raw), "skip the raw-density delta08 radii (the slowest part)")
         ("no-extrema", po::bool_switch(&no_extrema), "skip the other fields' extrema")
@@ -258,6 +258,7 @@ int main(int argc, char** argv) {
         "  shapes       the void shapes (axis ratios, BBKS e, p, triaxiality): statistics, KDEs and theory\n"
         "  convergence  the voids against a coarser grid of the same output, or another estimator's, void by void\n"
         "  fate       what becomes of every void between snapshots, by its member particles (survive, merge, split, ...)\n"
+        "  basins     the density's watershed basins followed by their particles: which voids grow, merge or are crushed\n"
         "  fields     the smoothed contrast's critical points, Hessian eigenvalues and potential, for the field figures\n"
         "  fieldstats the field figures' numbers: critical points' heights (pdf, fit, cdf, densities), eigenvalue percentiles, tidal alignment\n"
         "  skeleton   the caustic skeleton: collapse-class fractions, sheet / line / node components, walls around voids\n"
@@ -283,6 +284,7 @@ int main(int argc, char** argv) {
         "  explore    the Explore tab's data side: the runs with grids and what their grids are\n"
         "  streams    the per-stream maps of a --ps-cell-streams output (stream counts, the heaviest streams' densities)\n"
         "  twin       a lattice-start twin of a TNG box (monofonIC + Gadget-4), for PS-DTFE's curved cells\n"
+        "  anti-halos a twin against its mirror universe (twin --invert): the mirror's halos and the voids of the same particles\n"
         "  resources  the CPUs, memory, MPI tasks and time this machine or batch job gives (for job logs)\n\n"
         "'lamina <command> --help' describes one.";
     if (argc < 2) {
@@ -310,6 +312,7 @@ int main(int argc, char** argv) {
     if (cmd == "shapes") return run_shapes(argc - 1, argv + 1);
     if (cmd == "convergence") return run_convergence(argc - 1, argv + 1);
     if (cmd == "fate") return run_fate(argc - 1, argv + 1);
+    if (cmd == "basins") return run_basins(argc - 1, argv + 1);
     if (cmd == "fields") return run_fields(argc - 1, argv + 1);
     if (cmd == "fieldstats") return run_fieldstats(argc - 1, argv + 1);
     if (cmd == "skeleton") return run_skeleton(argc - 1, argv + 1);
@@ -336,6 +339,7 @@ int main(int argc, char** argv) {
     if (cmd == "explore") return run_explore(argc - 1, argv + 1);
     if (cmd == "streams") return run_streams(argc - 1, argv + 1);
     if (cmd == "twin") return run_twin(argc - 1, argv + 1);
+    if (cmd == "anti-halos") return run_anti_halos(argc - 1, argv + 1);
     if (cmd == "resources") return run_resources(argc - 1, argv + 1);
     if (cmd == "-h" || cmd == "--help" || cmd == "help") {
         std::cout << usage << std::endl;

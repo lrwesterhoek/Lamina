@@ -604,11 +604,11 @@ std::vector<HswFit> fit_stack(const Profiles& p, const std::vector<double>& r, c
 Cosmology cosmology_at(double z, const theory::Cosmo& cosmo) {
     // H0 = 100 h (67.74 exactly at TNG's h = 0.6774); the curvature term is 0 exactly for a flat header (TNG's), so
     // the numbers are then the Python's to the bit
-    const double H0 = 100.0 * cosmo.h, Om = cosmo.omega_m, OL = cosmo.omega_l, Ok = 1.0 - Om - OL;
+    const double H0 = 100.0 * cosmo.h, Om = cosmo.omega_m;
     Cosmology c{};
     c.a = 1.0 / (1.0 + z);
     const double p3 = std::pow(1.0 + z, 3.0);
-    const double e2 = Om * p3 + Ok * std::pow(1.0 + z, 2.0) + OL;
+    const double e2 = theory::e2_of_z(z, cosmo);
     c.h_z = H0 * std::sqrt(e2);
     c.omega_m_z = Om * p3 / e2;
     c.f_growth = std::pow(c.omega_m_z, 0.55);

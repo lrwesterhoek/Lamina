@@ -10,6 +10,7 @@
 //   /extrema/<field>_<kind>/   coords, values (and radius_cells where the kind has one)
 #pragma once
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -23,6 +24,7 @@ struct CatalogueSource {
     std::vector<int64_t> stamp;       // (size, mtime_ns) of that grid, taken before it was read
     int coarsen = 1;                  // block size the density was averaged over first (1: the grid itself)
     std::string sim, snap, method, prefix;   // the TNG layout's names ("" elsewhere)
+    std::optional<Frame> frame;       // asked for (read_catalogue): the grid's box, where it is known
 };
 
 void write_catalogue(const std::string& path, const VoidCatalogue& cat, const CatalogueSource& src,

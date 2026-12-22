@@ -3,9 +3,7 @@
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from pathlib import Path
 
-import matplotlib.pyplot as plt
 
-from dtfelib.figures import save_figure
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import lamina
@@ -31,31 +29,19 @@ def shapes_for(snapshot, sigma, args):
                             say=print)
 
 
-def plot_statistic(rows, redshifts, snapshots, cell_mpc, key, ylabel, fname):
-    fig, ax = plt.subplots(figsize=style.FIGSIZE['single'])
-
-    for snap in snapshots:
-        pts = [(s * cell_mpc, rows[(snap, s)][key])
-               for s in SIGMAS if (snap, s) in rows]
-        if not pts:
-            continue
-        z = redshifts[snap]
-        ax.plot([p[0] for p in pts], [p[1] for p in pts],
-                marker='o', lw=2, label=f'z = {z:.2f}')
-
-    ax.axvline(config.SMOOTHING_SIGMA_CELLS * cell_mpc,
-               color='gray', ls='--', alpha=0.6,
-               label='analysis scale')
-    ax.set_xlabel(r'Smoothing scale $\sigma$ [Mpc]')
-    ax.set_ylabel(ylabel)
+def plot_statistic(rows, redshifts, snapshots, cell_mpc, key, ylabel, name, fname):
+    fig, ax = style.line_figure()
+    for snap, color in zip(snapshots, style.shades(len(snapshots))):
+        pts = [(s * cell_mpc, rows[(snap, s)][key]) for s in SIGMAS if (snap, s) in rows]
+        if pts:
+            style.line(ax, *zip(*pts), color=color, label=style.at_redshift(redshifts[snap]))
+    style.level(ax, x=config.SMOOTHING_SIGMA_CELLS * cell_mpc, label='the analyses')
+    ax.set(xlabel='smoothing length σ [Mpc]', ylabel=ylabel)
     if key == 'n_voids':
         ax.set_yscale('log')
-    ax.grid(alpha=0.3)
-    ax.legend()
-    plt.tight_layout()
-    save_figure(fig, Path(OUTPUT_DIR) / fname,
-                bbox_inches='tight')
-    plt.close(fig)
+    style.legend(ax)
+    style.title(ax, name)
+    style.save_figure(fig, Path(OUTPUT_DIR) / fname)
 
 
 def main():
@@ -102,18 +88,14 @@ def main():
         print("No results; aborting")
         return
 
-    plot_statistic(rows, redshifts, snapshots, cell_mpc, 'n_voids',
-                   'Number of voids', 'smoothing_n_voids.png')
-    plot_statistic(rows, redshifts, snapshots, cell_mpc, 'mean_e',
-                   r'Mean ellipticity $\langle e \rangle$', 'smoothing_mean_e.png')
-    plot_statistic(rows, redshifts, snapshots, cell_mpc, 'mean_p',
-                   r'Mean prolateness $\langle p \rangle$', 'smoothing_mean_p.png')
-    plot_statistic(rows, redshifts, snapshots, cell_mpc, 'prolate_frac',
-                   f'Prolate fraction ($p < -{prolate_cut:g}$) [%]', 'smoothing_prolate_fraction.png')
-    plot_statistic(rows, redshifts, snapshots, cell_mpc, 'prolate_frac_T',
-                   'Prolate fraction (axes $T > 2/3$) [%]', 'smoothing_prolate_fraction_T.png')
-    plot_statistic(rows, redshifts, snapshots, cell_mpc, 'mean_ca',
-                   r'Mean axis ratio $\langle c/a \rangle$', 'smoothing_mean_ca.png')
+    for key, ylabel, name, fname in (
+            ('n_voids', 'number of voids', 'voids found', 'smoothing_n_voids.png'),
+            ('mean_e', 'mean ellipticity e', 'ellipticity of the voids', 'smoothing_mean_e.png'),
+            ('mean_p', 'mean prolateness p', 'prolateness of the voids', 'smoothing_mean_p.png'),
+            ('prolate_frac', f'voids with p < −{prolate_cut:g} [%]', 'prolate voids, by p', 'smoothing_prolate_fraction.png'),
+            ('prolate_frac_T', 'voids with T > 2/3 [%]', 'prolate voids, by their axes', 'smoothing_prolate_fraction_T.png'),
+            ('mean_ca', 'mean axis ratio c/a', 'flattening of the voids', 'smoothing_mean_ca.png')):
+        plot_statistic(rows, redshifts, snapshots, cell_mpc, key, ylabel, name, fname)
 
     lines = [f"{'z':>7} {'snap':>5} {'sigma':>6} {'N_voids':>8} "
              f"{'<c/a>':>7} {'<e>':>7} {'<p>':>7} {'prolate%':>9} {'T-prol%':>8}"]

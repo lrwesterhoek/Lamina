@@ -220,6 +220,29 @@ const json::object* stack_sidecar(const fs::path& dir, json::value& keep) {
 
 int axis_index(const std::string& a) { return a == "x" ? 0 : a == "y" ? 1 : 2; }
 
+// the convention: rho/rho_bar (mean ~1) or physical (mean ~rho_bar), from every 997th value as FieldSet does. Returns
+// what the stored values are divided by.
+double density_scale(const OutputInput& in, PlaneFile& f, uint64_t plane) {
+    double sum = 0.0;
+    int64_t cnt = 0;
+    std::vector<double> buf;
+    const int64_t total = in.n * int64_t(plane);
+    int64_t next = 0;
+    for (int64_t pl = 0; pl < in.n && next < total; pl++) {
+        const int64_t lo = pl * int64_t(plane), hi = lo + int64_t(plane);
+        if (next >= hi) continue;
+        f.read(pl, buf);
+        for (; next < hi; next += 997) {
+            sum += buf[size_t(next - lo)];
+            cnt++;
+        }
+    }
+    const double mean = cnt ? sum / double(cnt) : 1.0;
+    if (mean > 0.2 && mean < 5.0) return 1.0;
+    if (in.rho_bar > 0 && mean / in.rho_bar > 0.2 && mean / in.rho_bar < 5.0) return in.rho_bar;
+    fail("the density grid's mean " + std::to_string(mean) + " is neither rho/rho_bar (~1) nor a known rho_bar");
+}
+
 }  // namespace
 
 std::string OutputInput::field_path(const std::string& field) const {
@@ -476,29 +499,7 @@ Grid<float> read_density(const OutputInput& in, int k) {
     }
     const uint64_t plane = dim == 3 ? uint64_t(in.n * in.n) : uint64_t(in.n);
     PlaneFile f(in.density_path, in.bytes, plane);
-    // the convention: rho/rho_bar (mean ~1) or physical (mean ~rho_bar), from every 997th value as FieldSet does
-    double scale = 1.0;
-    {
-        double sum = 0.0;
-        int64_t cnt = 0;
-        std::vector<double> buf;
-        const int64_t total = in.n * int64_t(plane);
-        int64_t next = 0;
-        for (int64_t pl = 0; pl < in.n && next < total; pl++) {
-            const int64_t lo = pl * int64_t(plane), hi = lo + int64_t(plane);
-            if (next >= hi) continue;
-            f.read(pl, buf);
-            for (; next < hi; next += 997) {
-                sum += buf[size_t(next - lo)];
-                cnt++;
-            }
-        }
-        const double mean = cnt ? sum / double(cnt) : 1.0;
-        if (!(mean > 0.2 && mean < 5.0)) {
-            if (in.rho_bar > 0 && mean / in.rho_bar > 0.2 && mean / in.rho_bar < 5.0) scale = in.rho_bar;
-            else fail("the density grid's mean " + std::to_string(mean) + " is neither rho/rho_bar (~1) nor a known rho_bar");
-        }
-    }
+    const double scale = density_scale(in, f, plane);
     if (k == 1 && in.bytes == 4 && scale == 1.0) {   // as stored: one read
         Grid<float> g(dim, in.n, in.n, dim == 3 ? in.n : 1);
         FILE* fp = std::fopen(in.density_path.c_str(), "rb");
@@ -517,6 +518,21 @@ Grid<float> read_density(const OutputInput& in, int k) {
                          },
                          [&](int64_t pl, int64_t r, int64_t c) { return dim == 3 ? Cell{pl, r, c} : Cell{pl, c, 0}; },
                          dims);
+}
+
+std::vector<float> read_density_slab(const OutputInput& in, int64_t i0, int64_t i1) {
+    if (in.kind != "grids" || in.dim != 3 || i1 <= i0) fail(in.root + ": a slab needs a 3D grid set");
+    const size_t plane = size_t(in.n * in.n);
+    PlaneFile f(in.density_path, in.bytes, plane);
+    const double scale = density_scale(in, f, plane) * double(i1 - i0);
+    std::vector<double> sum(plane, 0.0), buf;
+    for (int64_t i = i0; i < i1; i++) {
+        f.read(((i % in.n) + in.n) % in.n, buf);
+        for (size_t c = 0; c < plane; c++) sum[c] += buf[c];
+    }
+    std::vector<float> out(plane);
+    for (size_t c = 0; c < plane; c++) out[c] = float(sum[c] / scale);
+    return out;
 }
 
 Grid<float> read_field(const OutputInput& in, const std::string& field, int k) {
@@ -660,6 +676,21 @@ Grid<float> read_single_fraction(const OutputInput& in, int k) {
                          },
                          [&](int64_t pl, int64_t r, int64_t c) { return dim == 3 ? Cell{pl, r, c} : Cell{pl, c, 0}; },
                          dims);
+}
+
+Grid<float> read_stream_count(const OutputInput& in, int k) {
+    const std::string path = in.kind == "stack" ? std::string() : in.field_path("streams");
+    if (path.empty()) return {};
+    const int dim = in.dim;
+    const int64_t m = in.n / k;
+    const uintmax_t size = fs::file_size(path);
+    const int bytes = side_of(size, dim, 1, 4) == in.n ? 4 : side_of(size, dim, 1, 8) == in.n ? 8 : 0;
+    if (!bytes) fail(path + " does not match the density grid's size");
+    PlaneFile f(path, bytes, dim == 3 ? uint64_t(in.n * in.n) : uint64_t(in.n));
+    return reduce_blocks(dim, in.n, dim == 3 ? in.n : 1, in.n, k, Reduce::mean,
+                         [&](int64_t pl, std::vector<double>& out) { f.read(pl, out); },
+                         [&](int64_t pl, int64_t r, int64_t c) { return dim == 3 ? Cell{pl, r, c} : Cell{pl, c, 0}; },
+                         {m, m, dim == 3 ? m : 1});
 }
 
 }  // namespace lamina

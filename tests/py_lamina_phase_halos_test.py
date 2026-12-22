@@ -1092,14 +1092,14 @@ def t_plot():
         figs = TMP / f"figs_{path.stem}"
         drawn = P.draw(P.lamina.read_table(path), figs / "phase", "test")
         pngs = sorted(p.name for p in figs.glob("*.png"))
-        assert len(pngs) == len(drawn) >= 3, (pngs, drawn)
+        assert len(drawn) >= 3 and all(any(p.startswith(f"phase_{s}") for p in pngs) for s in drawn), (pngs, drawn)
         assert P.summary(P.lamina.read_table(path))
     acc = TMP / "accretion.h5"
     if not acc.is_file():
         lamina("-o", acc, "--profile-min-cells", "0.3", "--x-max", "8", "--x-bins", "16", "--n-boot", "60", "--seed", "4",
                "--min-count", "4", "--accretion", "--gamma-edges", "0.3", "1")
     drawn = P.draw(P.lamina.read_table(acc), TMP / "figs_accretion" / "phase", "test")
-    assert "accretion" in drawn and (TMP / "figs_accretion" / "phase_accretion.png").is_file(), drawn
+    assert "accretion" in drawn and (TMP / "figs_accretion" / "phase_accretion_radius.png").is_file(), drawn
 
 
 check("defaults: stream and caustic classes, halos, centres, within R200, particles split by FoF", t_default)

@@ -314,8 +314,8 @@ def t_script():
     assert r["null"]["frac_lo"] == t["@frac_lo"] and np.array_equal(r["profile"], t["profile"])
     snapdir = Path(m.OUTPUT_DIR) / f"snapshot_050_z{Z:.2f}"
     pngs = sorted(p.name for p in snapdir.glob("*.png"))
-    assert f"phi_profile_snap050_z{Z:.2f}.png" in pngs and f"phi_top_hill_snap050_z{Z:.2f}.png" in pngs, pngs
-    assert sum(n.startswith("phi_max_slice_") for n in pngs) == t["@n_phi"], pngs
+    assert f"phi_profile_snap050_z{Z:.2f}.png" in pngs and f"phi_top_hill_snap050_z{Z:.2f}_delta.png" in pngs, pngs
+    assert all(sum(n.startswith("phi_max_slice_") and n.endswith(f"_{k}.png") for n in pngs) == t["@n_phi"] for k in ("delta", "potential")), pngs
     # the default rule (config's EXTREMA_MATCH_RV, no cell radius) reaches lamina as --match-rv
     m.MATCH_DIST_CELLS, m.MATCH_RV = config.EXTREMA_MATCH_DISTANCE_CELLS, config.EXTREMA_MATCH_RV
     assert m.MATCH_DIST_CELLS is None and m.match_args() == ["--match-rv", "1.0"], m.match_args()

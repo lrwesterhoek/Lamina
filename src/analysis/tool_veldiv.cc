@@ -316,6 +316,7 @@ int run_veldiv(int argc, char** argv) {
         if (std::isfinite(h0)) cosmo.h = h0 / 100.0;
         if (std::isfinite(omega_m)) cosmo.omega_m = omega_m;
         if (std::isfinite(omega_l)) cosmo.omega_l = omega_l;
+        if (std::isfinite(omega_m) || std::isfinite(omega_l)) cosmo.curvature = true;   // the options' own cosmology
         if (given) cosmo_source = given == 3 ? "options" : "options+" + cosmo_source;
         if (!std::isfinite(h0)) h0 = 100.0 * cosmo.h;
         if (!std::isfinite(omega_m)) omega_m = cosmo.omega_m;
@@ -324,7 +325,7 @@ int run_veldiv(int argc, char** argv) {
         const double a_scale = 1.0 / (1.0 + z);
         // the curvature term is 0 exactly for a flat cosmology (TNG's): then the Python's numbers to the bit
         const double p3 = std::pow(1 + z, 3);
-        const double e2 = omega_m * p3 + (1.0 - omega_m - omega_l) * std::pow(1 + z, 2) + omega_l;
+        const double e2 = theory::e2_of_z(z, cosmo);
         const double H_z = h0 * std::sqrt(e2);
         const double om_z = omega_m * p3 / e2;
         const double f_growth = std::pow(om_z, 0.55);

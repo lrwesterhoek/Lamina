@@ -26,7 +26,8 @@ struct VoidSettings {
     int footprint = 11;               // the minima finder's box, in cells (odd)
     std::string criterion = "trace";  // "trace": sum of the Hessian eigenvalues > 0; "positive": all > 0; "none"
     double deep_threshold = -0.1;     // 'deep': the smoothed contrast at the minimum below this
-    // the ellipsoid fit's resolution gate (config.ELLIPSOID_CUT_RULES)
+    // the ellipsoid fit's resolution gate (config.ELLIPSOID_CUT_RULES); the two max_axis_* limits are infinite under the
+    // default gate, "none" (void_source.h)
     double min_axis_cells = 1.0, max_axis_sigma = 10.0, max_axis_box_frac = 0.5, max_axis_ratio = 10.0;
     // the ellipsoid's semi-axes, from the fitted quadratic delta + lambda x^2 / 2: "half_depth" where it reaches
     // delta / 2, sqrt(|delta| / lambda) (as Explore draws them); "zero_crossing" where it reaches 0, sqrt(2 |delta| /

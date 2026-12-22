@@ -35,6 +35,7 @@ double trapz(const double* y, const double* x, size_t n) {
 
 double sum(const std::vector<double>& v) { return pairwise_sum<double>(v.data(), int64_t(v.size())); }
 
+// (matter, Lambda and curvature: Cosmo::lambda)
 double e_of_a(double a, double om, double ol) { return std::sqrt(om / std::pow(a, 3.0) + ol + (1.0 - om - ol) / sq(a)); }
 
 // spectra.growth_factor's raw(a): H(a) integral_0^a da' / (a' H(a'))^3 on 4000 points.
@@ -68,7 +69,7 @@ struct Pk0 {
 
 bool same_cosmo(const Cosmo& a, const Cosmo& b) {
     return a.h == b.h && a.omega_m == b.omega_m && a.omega_l == b.omega_l && a.omega_b == b.omega_b &&
-           a.sigma8 == b.sigma8 && a.n_s == b.n_s;
+           a.sigma8 == b.sigma8 && a.n_s == b.n_s && a.de.w0 == b.de.w0 && a.de.wa == b.de.wa && a.curvature == b.curvature;
 }
 
 // theory._pk0: P_lin(k, z = 0) on theory._K (6000 points from 1e-5 to 1e3 / Mpc), kept per cosmology (a deque: a
@@ -122,6 +123,9 @@ Cosmo snapshot_cosmology(const std::string& path, std::string* source) {
         if (ol && *ol >= 0.0 && *ol <= 2.0) c.omega_l = *ol, found++;
         else if (om_ok) c.omega_l = 1.0 - c.omega_m;       // flat
         if (h && *h > 0.1 && *h < 2.0) c.h = *h, found++;
+        if (const auto w0 = get("DarkEnergyW0")) c.de.w0 = *w0, c.de.wa = get("DarkEnergyWa").value_or(0.0);
+        if (const auto ok = get("OmegaCurvature"); ok && *ok == 0.0) c.curvature = false;
+        if (const auto s8 = get("Sigma8"); s8 && *s8 > 0.0 && *s8 < 5.0) c.sigma8 = *s8;
     }
     if (source) *source = found == 3 ? "header" : found == 0 ? "planck2015" : "header+planck2015";
     return c;
@@ -134,6 +138,11 @@ void write_cosmology(TableWriter& t, const Cosmo& c, const std::string& source) 
     t.attr("omega_b", c.omega_b);
     t.attr("sigma8", c.sigma8);
     t.attr("n_s", c.n_s);
+    if (!c.de.lambda()) {
+        t.attr("dark_energy_w0", c.de.w0);
+        t.attr("dark_energy_wa", c.de.wa);
+    }
+    if (!c.curvature) t.attr("omega_curvature", 0.0);
     t.attr("cosmology", source);
 }
 
@@ -148,17 +157,24 @@ Cosmo read_cosmology(const TableReader& t, std::string* source) {
     take("omega_b", c.omega_b);
     take("sigma8", c.sigma8);
     take("n_s", c.n_s);
+    take("dark_energy_w0", c.de.w0);
+    take("dark_energy_wa", c.de.wa);
+    c.curvature = !h5::has_attr(t.id(), "omega_curvature");
     if (source) *source = h5::has_attr(t.id(), "cosmology") ? t.attr_str("cosmology") : std::string("planck2015");
     return c;
 }
 
 double e2_of_z(double z, const Cosmo& c) {
-    return c.omega_m * std::pow(1.0 + z, 3.0) + (1.0 - c.omega_m - c.omega_l) * std::pow(1.0 + z, 2.0) + c.omega_l;
+    const double de = c.de.lambda() ? c.omega_l : c.omega_l * dark_energy_density(1.0 / (1.0 + z), c.de);
+    return c.omega_m * std::pow(1.0 + z, 3.0) + c.omega_k() * std::pow(1.0 + z, 2.0) + de;
 }
 
 double omega_m_of_z(double z, const Cosmo& c) { return c.omega_m * std::pow(1.0 + z, 3.0) / e2_of_z(z, c); }
 
-double omega_l_of_z(double z, const Cosmo& c) { return c.omega_l / e2_of_z(z, c); }
+double omega_l_of_z(double z, const Cosmo& c) {
+    const double de = c.de.lambda() ? c.omega_l : c.omega_l * dark_energy_density(1.0 / (1.0 + z), c.de);
+    return de / e2_of_z(z, c);
+}
 
 double hubble_of_a(double a, const Cosmo& c) { return 100.0 * c.h * std::sqrt(e2_of_z(1.0 / a - 1.0, c)); }
 
@@ -183,7 +199,11 @@ std::vector<double> geomspace(double lo, double hi, int num) {
     return y;
 }
 
-double growth(double z, const Cosmo& c) { return growth_raw(1.0 / (1.0 + z), c) / growth_raw(1.0, c); }
+double growth(double z, const Cosmo& c) {
+    if (!c.lambda())   // (a twin's: no curvature beside the dark energy)
+        return growth_d(1.0 / (1.0 + z), c.omega_m, c.omega_l, c.de) / growth_d(1.0, c.omega_m, c.omega_l, c.de);
+    return growth_raw(1.0 / (1.0 + z), c) / growth_raw(1.0, c);
+}
 
 double transfer(double k, const Cosmo& c) {
     const double om = c.omega_m, ob = c.omega_b, h = c.h;

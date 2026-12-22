@@ -66,10 +66,11 @@ _RUNS = {}
 
 
 def export(rules="default"):
-    """The default-name files of one run (both formats) under rules 'default' or 'python', made once."""
+    """The default-name files of one run (both formats) under rules 'default', 'ellipsoid' (with that gate) or 'python',
+    made once."""
     if rules not in _RUNS:
         out = TMP / f"out_{rules}"
-        lamina(SNAP, "-o", out, "--smooth-cells", SMOOTH, *(["--python"] if rules == "python" else []))
+        lamina(SNAP, "-o", out, "--smooth-cells", SMOOTH, *{"python": ["--python"], "ellipsoid": ["--gate", "ellipsoid"]}.get(rules, []))
         stem = out / "voids_SIM_ps_050_z0.50"
         _RUNS[rules] = (Path(f"{stem}.csv"), Path(f"{stem}.h5"))
     return _RUNS[rules]
@@ -95,7 +96,8 @@ def t_columns(rules):
     names = [c[0] for c in R.COLUMNS]
     assert list(th)[:len(names)] == names, list(th)[:len(names)]
     res = np.asarray(cat["well_resolved"]).astype(bool)
-    assert len(th["id"]) == len(cat["coords"]) and 3 <= res.sum() < len(res), (len(th["id"]), res.sum())
+    assert len(th["id"]) == len(cat["coords"]) and 3 <= res.sum() <= len(res), (len(th["id"]), res.sum())
+    assert (res.sum() < len(res)) == (rules != "default"), "the ellipsoid gate leaves some of these out, the default none"
     for name in names:
         got, want = th[name], np.asarray(ref[name])
         if name == "r_eff_mpc":
@@ -185,25 +187,27 @@ def t_provenance():
     _t, pc = catalog.read_csv(csv)
     assert set(ph) == set(pc), sorted(set(ph) ^ set(pc))          # h5py lists attributes by name, the CSV as written
     for k, v in ph.items():
-        txt = v if isinstance(v, str) else repr(float(v)) if isinstance(v, (float, np.floating)) else str(int(v))
+        txt = v if isinstance(v, str) else "Infinity" if v == np.inf else repr(float(v)) if isinstance(v, (float, np.floating)) else str(int(v))
         assert pc[k] == txt, (k, pc[k], txt)
     cat = lam.read_catalogue(ph["catalogue_file"])
     want = {"sim": "SIM", "snapshot": "050", "method": "ps", "prefix": "ps_output", "rules": "default", "box_source": "header",
             "size_rule": cat["@size_rule"], "gate_rule": cat["@gate_rule"], "ridge_rule": cat["@ridge_rule"],
-            "criterion": cat["@criterion"], "hessian": cat["@hessian"], "void_gate": "ellipsoid", "grid": f"{ROOT}.a_den",
+            "criterion": cat["@criterion"], "hessian": cat["@hessian"], "void_gate": "none", "grid": f"{ROOT}.a_den",
             "format": "lamina-void-export-1"}
     for k, v in want.items():
         assert str(ph[k]) == str(v), (k, ph[k], v)
     assert ph["size_rule"] == "half_depth" and ph["ridge_rule"] == "first_after_crossing" and int(ph["underdense_only"]) == 1
     nums = {"redshift": Z, "box_mpc": BOX, "cell_mpc": CELL, "grid_n": N, "coarsen": 1, "periodic": 1,
             "sigma_cells": SMOOTH, "sigma_mpc": SMOOTH * CELL, "footprint_cells": 11, "n_voids": len(cat["coords"]),
-            "deep_void_threshold": -0.1, "cut_min_axis_mpc": CELL, "cut_max_axis_mpc": min(10 * SMOOTH * CELL, BOX / 2),
+            "deep_void_threshold": -0.1, "cut_min_axis_mpc": CELL, "cut_max_axis_mpc": np.inf, "cut_max_axis_sigma": np.inf,
             "cut_max_axis_ratio": 10.0, "r_v_step_sigma": 0.2, "r_v_max_sigma": 24.0, "r_v_delta08": -0.8,
             "raw_measured": 1, "raw_level": -0.8, "recentre": 1}
     settings = np.asarray(cat["@settings"], dtype=np.float64)     # the catalogue's own record (catalogue_io settings_record)
     assert settings[0] == ph["sigma_cells"] and settings[1] == ph["footprint_cells"] and settings[2] == ph["deep_void_threshold"]
     for k, v in nums.items():
-        assert abs(float(ph[k]) - v) <= 1e-12 * max(1.0, abs(v)), (k, ph[k], v)
+        assert float(ph[k]) == v or abs(float(ph[k]) - v) <= 1e-12 * max(1.0, abs(v)), (k, ph[k], v)
+    _t, pe = catalog.read_hdf5(export("ellipsoid")[1])                 # the old gate: its limit in the header
+    assert pe["void_gate"] == "ellipsoid" and abs(pe["cut_max_axis_mpc"] - min(10 * SMOOTH * CELL, BOX / 2)) < 1e-9, pe
     assert Path(ph["catalogue_file"]).is_file() and Path(ph["catalogue_file"]).parent == SNAP, ph["catalogue_file"]
     t = datetime.fromisoformat(str(ph["created"]))
     assert t.tzinfo is not None and abs((datetime.now(timezone.utc) - t).total_seconds()) < 600, ph["created"]
@@ -262,6 +266,7 @@ def main():
     print("lamina export (synthetic):")
     check("the Python export's 33 columns value for value on lamina's catalogue (default rules), the edge flag, the raw "
           "-0.8 radii, the re-centred centre; the CSV = the HDF5 to 9 digits", lambda: t_columns("default"))
+    check("the same under --gate ellipsoid", lambda: t_columns("ellipsoid"))
     check("the same under --python (the Python pipeline's rules)", lambda: t_columns("python"))
     check("units and descriptions alike in both files (the old export's but where lamina's rules differ), the readers, "
           "a stdlib csv parse, pandas", t_layout)

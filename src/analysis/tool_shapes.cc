@@ -161,7 +161,7 @@ int run_shapes(int argc, char** argv) {
         tw.attr("method", cr.src.method);
         tw.attr("prefix", cr.src.prefix);
         tw.attr("rules", o.python ? "python" : "default");
-        tw.attr("gate", o.gate);
+        tw.attr("gate", void_gate(o));
         tw.attr("criterion", cat.settings.criterion);
         tw.attr("redshift", in.redshift);
         tw.attr("box_mpc", cat.frame.box_mpc());

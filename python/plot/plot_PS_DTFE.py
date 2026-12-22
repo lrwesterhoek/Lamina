@@ -25,10 +25,10 @@ PROCESS_VELOCITY = True     # velocity magnitude |v|
 SLICE_PLANES_TO_PLOT = [0, 1, 2]
 PROCESS_POINTEVAL = True    # point-evaluated ('--sample-points') maps, when present
 
-SLICE_PLANES = config.SLICE_PLANES              # (the maps' axis labels, DPI, units and the density range are config's)
+SLICE_PLANES = config.SLICE_PLANES
 FIGURE_ROOT = Path(config.LOCAL_FIGURES_ROOT)
 
-_title = style.z_title                          # 'text (z=..)': the map titles (SHOW_TITLES)
+style.apply()
 
 # lamina slices' field names in the order the maps are drawn
 GRID_FIELDS = (["density"] if PROCESS_DENSITY else []) + (["streams"] if PROCESS_STREAMS else []) + \
@@ -47,47 +47,27 @@ def slices_table(snap_dir, method, prefix, raw, smooth):
         return lamina.read_table(out)
 
 
-def plot_density(dens_slice, slice_dim, box_size, redshift=None, save_path=None, label="PS-DTFE"):
+def plot_density(dens_slice, slice_dim, box_size, redshift=None, save_path=None, run="PS-DTFE"):
     dens_slice = np.asarray(dens_slice).T
     if not (dens_slice > 0).any():
         print(f"    Warning: No positive density values in slice (dim={slice_dim})")
         return
-    norm = style.norm_log_range(dens_slice, config.DENSITY_MAP_RANGE)      # the fixed range, else the slice's own
-    style.slice_map(dens_slice, box_size, slice_dim, cmap=style.MAP_CMAPS['density'], norm=norm, floor=True,
-                    label=style.MAP_LABELS['density'], title=_title(f"{label} Density", redshift), path=save_path)
+    style.slice_map(dens_slice, box_size, slice_dim, 'density', save_path, redshift=redshift, run=run,
+                    norm=style.norm_log_range(dens_slice, config.DENSITY_MAP_RANGE))      # the fixed range, else the slice's own
 
 
-def plot_streams(stream_slice, slice_dim, box_size, redshift=None, save_path=None, label="PS-DTFE", text=None):
-    """The stream-count slice; 'text' is the note lamina's slice statistics give (max, multi-stream share)."""
+def plot_streams(stream_slice, slice_dim, box_size, redshift=None, save_path=None, run="PS-DTFE"):
+    """The stream-count slice. '.streams' is a float multiplicity, not an integer count (see dtfelib.STREAM_TOL): every
+    comparison carries a tolerance (figures.norm_streams), truncating with int() would read a 0.99999 cell as empty."""
     stream_slice = np.asarray(stream_slice).T
-    # '.streams' is a float multiplicity, not an integer count (see dtfelib.STREAM_TOL): every comparison
-    # carries a tolerance (figures.norm_streams), truncating with int() would read a 0.99999 cell as empty
-    rule = style.norm_streams(stream_slice)
-    if rule is None:
+    norm = style.norm_streams(stream_slice)
+    if norm is None:
         print(f"    Warning: No streams in slice (dim={slice_dim})")
         return
-    cmap, norm = rule
-    style.slice_map(stream_slice, box_size, slice_dim, cmap=cmap, norm=norm, floor=True,
-                    label=style.MAP_LABELS['streams'], title=_title(f"Stream Count ({label})", redshift), path=save_path,
-                    text=text)
+    style.slice_map(stream_slice, box_size, slice_dim, 'streams', save_path, redshift=redshift, run=run, norm=norm)
 
 
-def plot_density_comparison(dens_slice, stream_slice, slice_dim, box_size,
-                            redshift=None, save_path=None, label="PS-DTFE"):
-    dens_slice = np.asarray(dens_slice).T
-    stream_slice = np.asarray(stream_slice).T
-    if not (dens_slice > 0).any():
-        return
-    rule = style.norm_streams(stream_slice)
-    cmap_str, norm_str = rule if rule is not None else (style.MAP_CMAPS['streams_single'], None)
-    panels = [dict(data=dens_slice, cmap=style.MAP_CMAPS['density'], floor=True, title=f"{label} Density",
-                   norm=style.norm_log_range(dens_slice, config.DENSITY_MAP_RANGE), label=style.MAP_LABELS['density']),
-              dict(data=stream_slice, cmap=cmap_str, floor=True, title="Stream Count", label=style.MAP_LABELS['streams'],
-                   norm=norm_str, vmin=0.0, vmax=max(float(stream_slice.max()), 1.0))]
-    style.slice_row(panels, box_size, slice_dim, path=save_path, figsize=(16, 7),
-                    suptitle=_title(f"PS-DTFE: {SLICE_PLANES[slice_dim]['name']}", redshift))
-
-def plot_scalar_log(fslice, slice_dim, box_size, title, cbar_label, redshift=None, save_path=None):
+def plot_scalar_log(fslice, slice_dim, box_size, field, redshift=None, save_path=None, run="PS-DTFE"):
     """Log-scale slice plot for positive scalar fields (dispersion trace, tensor magnitude, |v|)."""
     fslice = np.asarray(fslice).T
     positive = fslice[fslice > 0]
@@ -95,8 +75,7 @@ def plot_scalar_log(fslice, slice_dim, box_size, title, cbar_label, redshift=Non
         print(f"    Warning: no positive values in slice (dim={slice_dim})")
         return
     norm = style.norm_log_range(fslice, (float(np.percentile(positive, 1)), float(fslice.max())))
-    style.slice_map(fslice, box_size, slice_dim, cmap=style.MAP_CMAPS['velDisp'], norm=norm, figsize=(10, 8.5),
-                    label=cbar_label, title=_title(title, redshift), path=save_path)
+    style.slice_map(fslice, box_size, slice_dim, field, save_path, redshift=redshift, run=run, norm=norm)
 
 
 # ---------------------------------------------------------------- point-evaluated maps
@@ -127,10 +106,8 @@ def main():
     if PROCESS_POINTEVAL and method == "ps":
         prefix = args.prefix or "ps_output"
         pointeval.render_fields(pointeval.Output(snap_dir, "ps", prefix.rstrip(".") + "."), out_base, label=label)
-        # (BEFORE the house style: plot_pointeval.py draws these too)
     if args.pointeval_only:
         return
-    style.apply()                                   # the house style for the grid maps (serif, SHOW_TITLES, DPI)
     z, box = t["@redshift"], t["@box_mpc"]
 
     fields = set(t["@fields"])
@@ -158,26 +135,17 @@ def main():
             return t[f"{stem}_{slice_dim}"]
 
         if 'density' in fields:
-            plot_density(sl('density'), slice_dim, box, z, path('density'), label=label)
+            plot_density(sl('density'), slice_dim, box, z, path('density'), label)
         if 'streams' in fields:
-            plot_streams(sl('streams'), slice_dim, box, z, path('streams'), label=label,
-                         text=f"max={t[f'@streams_slice_max_{slice_dim}']:.2f}, "
-                              f"multi-stream={t[f'@streams_slice_multi_percent_{slice_dim}']:.1f}%")
+            plot_streams(sl('streams'), slice_dim, box, z, path('streams'), label)
+            print(f"    streams in the slice: max={t[f'@streams_slice_max_{slice_dim}']:.2f}, "
+                  f"multi-stream={t[f'@streams_slice_multi_percent_{slice_dim}']:.1f}%")
         if 'dispersion' in fields:
-            plot_scalar_log(sl('velDisp'), slice_dim, box,
-                            f"{label} Velocity Dispersion", r"Tr $\sigma^2$  [(km/s)$^2$]",
-                            z, path('velDisp'))
+            plot_scalar_log(sl('velDisp'), slice_dim, box, 'dispersion', z, path('velDisp'), label)
         if 'dispersion_tensor' in fields:
-            plot_scalar_log(sl('velDispMag'), slice_dim, box,
-                            f"{label} Dispersion Tensor", r"$|\sigma^2|$  [(km/s)$^2$]",
-                            z, path('velDispTensor'))
+            plot_scalar_log(sl('velDispMag'), slice_dim, box, 'dispersion_tensor', z, path('velDispTensor'), label)
         if 'velmag' in fields:
-            plot_scalar_log(sl('velMag'), slice_dim, box,
-                            f"{label} Velocity Magnitude", r"$|v|$  [km/s]",
-                            z, path('velMag'))
-        if 'density' in fields and 'streams' in fields:
-            plot_density_comparison(sl('density'), sl('streams'), slice_dim,
-                                    box, z, path('comparison'), label=label)
+            plot_scalar_log(sl('velMag'), slice_dim, box, 'speed', z, path('velMag'), label)
 
     print(f"Done -> {out_base}")
 

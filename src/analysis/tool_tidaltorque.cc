@@ -620,6 +620,11 @@ int run_tidal_torque(int argc, char** argv) {
 
         // ---- the Lagrangian patches
         const theory::Cosmo cosmo = theory::snapshot_cosmology(snapdir.generic_string());
+        if (!cosmo.lambda()) {
+            say("lamina tidal-torque: this snapshot's dark energy is not a cosmological constant; the growth here is for "
+                "Lambda only");
+            return 1;
+        }
         const Linear lin{cosmo};
         const double h_ic = lin.hubble(a_ic), f_ic = lin.rate(a_ic);
         const double k_ttt = a_ic * a_ic * h_ic * f_ic;

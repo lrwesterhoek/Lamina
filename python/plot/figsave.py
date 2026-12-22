@@ -36,7 +36,7 @@ DEFAULTS = {
     "margins": "tight",         # "tight" (matplotlib's 0.1 in), "pad" (the padding below) or "none"
     "pad": 0.1,                 # inches, for "pad"
     "font_scale": 1.0,
-    "serif": False,             # serif text with Computer Modern maths: the figure scripts' style (dtfelib.figures)
+    "serif": False,             # serif text with Computer Modern maths
     "transparent": False,
     "title": True,
     "panel_titles": True,       # the figure grid: each panel's title (or its inside label when merged)
@@ -72,8 +72,8 @@ PRESET_SHORT = {"standard": "Standard", "publication": "Publication", "bare": "B
 PRESET_TIPS = {
     "standard": "What Save image and Save figure always wrote: title, axes in Mpc, colour bar, arrows and void "
                 "outlines as on screen, PNG at 200 dpi, cropped tight",
-    "publication": "Everything on, as a vector PDF (the text stays text, editable) in the figure scripts' serif "
-                   "style; a PNG or TIFF chosen in the file dialog gets 300 dpi",
+    "publication": "Everything on, as a vector PDF (the text stays text, editable) with serif text; a PNG "
+                   "or TIFF chosen in the file dialog gets 300 dpi",
     "bare": "Only the map and the contour lines it shows: no frame, axes, title, colour bar, arrows or outlines; one "
             "data pixel per image pixel, the colours and range as on screen",
     "slide": "Everything on with fonts 1.8 times larger, for a projector",
@@ -263,7 +263,7 @@ def rc(opts: dict, fmt: str = "png") -> dict:
     s = float(opts.get("font_scale", 1.0))
     if s != 1.0:
         d["font.size"] = float(matplotlib.rcParams["font.size"]) * s
-    if opts.get("serif"):                   # the figure scripts' look (dtfelib.figures.apply)
+    if opts.get("serif"):
         d["font.family"] = "serif"
         d["mathtext.fontset"] = "cm"
     if fmt == "pdf":

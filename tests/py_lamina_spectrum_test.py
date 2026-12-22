@@ -365,8 +365,8 @@ def t_script():
                        capture_output=True, text=True, timeout=300, cwd=REPO)
     assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
     npz = sorted(out.glob("pk_*.npz"))
-    png = sorted(out.glob("pk_*.png"))
-    assert len(npz) == 1 and len(png) == 1, (p.stdout, list(out.iterdir()))
+    figs = sorted(f.stem.rsplit("_", 1)[1] for f in out.glob("pk_*.png"))
+    assert len(npz) == 1 and figs == ["growth", "ratio", "spectrum"], (p.stdout, list(out.iterdir()))
     a = np.load(npz[0])
     assert sorted(a["methods"].tolist()) == ["dtfe", "ps"], a["methods"]
     from dtfelib import spectra

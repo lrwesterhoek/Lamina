@@ -7,9 +7,7 @@ import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from pathlib import Path
 
 import numpy as np
-import matplotlib.pyplot as plt
 
-from dtfelib.figures import save_figure
 from dtfelib.cli import make_parser
 from dtfelib import config
 from dtfelib import figures as style
@@ -21,71 +19,35 @@ OUTPUT_DIR = config.figures_path('tidal')
 
 N_PERM = config.CORRELATION_N_PERMUTATIONS
 
-COMBOS = {
-    'major_t3': dict(
-        label=r'$|\cos\theta|$ (void major axis, tidal stretching axis)',
-        color='darkgreen'),
-    'minor_t1': dict(
-        label=r'$|\cos\theta|$ (void minor axis, strongest compression)',
-        color='darkred'),
-}
+# the pairs of axes: (the void's, the tidal field's)
+COMBOS = {'major_t3': ('longest axis', 'stretching axis'), 'minor_t1': ('shortest axis', 'axis of strongest compression')}
 
 
 def plot_alignment_histogram(t, combo, redshift, snapshot, output_dir):
-    info = COMBOS[combo]
-    mean, lo, hi = t[f'@mean_{combo}'], t[f'@null_lo_{combo}'], t[f'@null_hi_{combo}']
-    edges = t['cos_edges']
-    fig, ax = plt.subplots(figsize=style.FIGSIZE['single'])
-    ax.hist(edges[:-1], bins=edges, weights=t[f'cos_hist_{combo}'], alpha=0.75,
-            color=info['color'], edgecolor='black', linewidth=1.0)
-    ax.axhline(1.0, color='black', linestyle='--', alpha=0.5, linewidth=1.5,
-               label='Isotropic (flat)')
-    mean_label = rf'$\langle|\cos\theta|\rangle$ = {mean:.3f}'
-    if config.SHOW_NULL_BANDS:
-        mean_label += f' (null: {lo:.3f}-{hi:.3f})'
-    ax.axvline(mean, color='orange', linestyle='-', linewidth=2.5,
-               label=mean_label)
-    ax.set_xlabel(info['label'])
-    ax.set_ylabel('Probability Density')
-    ax.set_xlim(0, 1)
-    ax.grid(alpha=0.25, linestyle=':', linewidth=1.0)
-    ax.legend(framealpha=0.9, loc='upper left')
-    plt.tight_layout()
-    save_figure(
-        fig, output_dir / f'alignment_{combo}_snap{snapshot}'
-                          f'_z{redshift:.2f}.png',
-        bbox_inches='tight', facecolor='white')
-    plt.close(fig)
+    of_void, of_tide = COMBOS[combo]
+    fig, ax = style.line_figure()
+    style.bars(ax, t['cos_edges'], t[f'cos_hist_{combo}'])
+    style.level(ax, 1, label='no preference')
+    ax.axvline(t[f'@mean_{combo}'], color=style.COLORS[1], lw=1.8, label=f"mean {t[f'@mean_{combo}']:.3f}")
+    ax.set(xlabel=f"|cos θ|, θ from the tidal {of_tide}", ylabel='probability density', xlim=(0, 1))
+    style.legend(ax)
+    style.title(ax, f"the voids' {of_void} and the tidal field", style.at_redshift(redshift))
+    style.save_figure(fig, output_dir / f'alignment_{combo}_snap{snapshot}_z{redshift:.2f}.png')
 
 
 def plot_alignment_evolution(rows, combo):
-    info = COMBOS[combo]
-    fig, ax = plt.subplots(figsize=style.FIGSIZE['single'])
-    x = 1.0 + np.array([r['z'] for r in rows])
-    mean = [r[combo]['mean'] for r in rows]
-    lo = [r[combo]['lo'] for r in rows]
-    hi = [r[combo]['hi'] for r in rows]
-
+    of_void, of_tide = COMBOS[combo]
+    fig, ax = style.line_figure()
+    z = np.array([r['z'] for r in rows])
     if config.SHOW_NULL_BANDS:
-        ax.fill_between(x, lo, hi, color='0.55', alpha=0.35, lw=0,
-                        label='95% permutation null')
-    ax.plot(x, mean, 'o-', lw=2.5, color=info['color'], label='Measured')
-    ax.axhline(0.5, color='black', linestyle='--', alpha=0.4, linewidth=1.2)
-
-    ax.set_xscale('log')
-    ax.set_xticks([1, 2, 3, 6, 11, 21])
-    ax.set_xticklabels(['0', '1', '2', '5', '10', '20'])
-    ax.invert_xaxis()
-    ax.set_xlabel('Redshift $z$')
-    ax.set_ylabel(info['label'].replace(
-        r'$|\cos\theta|$', r'$\langle|\cos\theta|\rangle$'))
-    ax.grid(alpha=0.25, linestyle=':', linewidth=1.0)
-    ax.legend(framealpha=0.9)
-    plt.tight_layout()
-    save_figure(
-        fig, Path(OUTPUT_DIR) / f'tidal_alignment_evolution_{combo}.png',
-        bbox_inches='tight', facecolor='white')
-    plt.close(fig)
+        style.chance_band(ax, 1 + z, [r[combo]['lo'] for r in rows], [r[combo]['hi'] for r in rows])
+    style.line(ax, 1 + z, [r[combo]['mean'] for r in rows], label='voids')
+    style.level(ax, 0.5)
+    style.redshift_axis(ax, z)
+    ax.set_ylabel(f"mean |cos θ|, θ from the tidal {of_tide}")
+    style.legend(ax)
+    style.title(ax, f"the voids' {of_void} and the tidal field")
+    style.save_figure(fig, Path(OUTPUT_DIR) / f'tidal_alignment_evolution_{combo}.png')
 
 
 def analyze_snapshot(snapshot, redshift, output_root, sim, method, prefix=None, data_root=None):

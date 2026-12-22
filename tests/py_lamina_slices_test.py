@@ -295,7 +295,7 @@ def t_ps_raw_fields():
     assert p.returncode == 0, p.stdout[-2000:] + p.stderr[-2000:]
     assert f"multi-stream={t['@streams_multi_percent']:.2f}%" in p.stdout, p.stdout[-1500:]
     pngs = sorted(q.name for q in (TMP / "psfig").rglob("*.png"))
-    assert len(pngs) == 18, pngs
+    assert len(pngs) == 15, pngs
 
 
 for name, fn in (("standard DTFE, float32: density (smoothed or not), velocity, divergence, shear to the last bit", t_dtfe_float32),

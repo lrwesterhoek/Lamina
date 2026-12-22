@@ -9,8 +9,13 @@ seed check, without either program (they are separate installs).
   * speed options: --pm-factor, --timesplit, --rcut, --accuracy (fast, high, loose) in Config.sh/param.txt; ztarget and the LPT order in
     monofonic.conf; --code swift's params.yml/outputs.txt/run_twin.sh; --swift-ics on a mock IC file (twice);
     their refusals; a SWIFT snapshot's header (3-vector BoxSize) read by the Custom job's sidecar.
+  * the future: output redshifts below 0 (Gadget-4's TimeMax, SWIFT's a_end); --code pm follows a plane wave past z = 0
+    and --continue goes on from the last snapshot as one straight run does.
+  * --invert (the mirror universe): DoInversion, twin.json, the seed check's sign, a folder of its own, ICs of the other
+    sign refused.
   * --code pm: a plane wave against the Zel'dovich solution, the box edge, and a run stopped at a time limit after every
-    step (restart files, --continue) against the same run in one go; the battery warning (a stand-in pmset).
+    step (restart files, --continue) against the same run in one go, also when that run had itself gone on from a
+    snapshot; the battery warning (a stand-in pmset).
   * seed check: --check against a 'TNG' file whose particles carry the same displacement field (a glass, in its own
     units) passes; against an unrelated field it stops with exit 1.
 Usage:  python3 tests/py_lamina_twin_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy)"""
@@ -306,6 +311,62 @@ for tag, extra in (("pmw", ()), ("pmw0", ("--pm-offset", "0"))):
         check(f"--code pm --pm-offset 0: the plane wave grows too slowly, as found (x {gx:.4f}, v {gv:.4f})",
               a1 == 1.0 and 0.94 < gx < 0.99 and 0.90 < gv < 0.98, log[-400:])
 
+# the future: outputs below z = 0 (a > 1). The same plane wave to a = 2 and 5 in one run, and again with a stop at z = 0
+# and --continue: the steps, the mesh offsets and the snapshot numbers go on as in the straight run
+def snap_of(tag, i):
+    with h5py.File(TMP / tag / f"output/snapshot_{i:03d}.hdf5", "r") as f:
+        p = f["PartType1"]
+        o = np.argsort(p["ParticleIDs"][...])
+        h = f["Header"].attrs
+        return (p["Coordinates"][...].astype(float)[o], p["Velocities"][...].astype(float)[o],
+                float(np.atleast_1d(h["Time"])[0]), float(np.atleast_1d(h["Redshift"])[0]))
+
+
+pmf = ("--sim", "custom", "--box", str(L), "--seed", "1", "--particles", str(n), "--zstart", "49", "--code", "pm")
+for tag in ("pmf", "pmc"):
+    (TMP / tag / "ics").mkdir(parents=True, exist_ok=True)
+    (TMP / tag / "ics/ics.hdf5").write_bytes((TMP / "pmw/ics/ics.hdf5").read_bytes())
+rc, log = twin(TMP / "pmf", *pmf, "--redshifts", "0,-0.5,-0.8", "--reuse-ics", "--pm-steps", "40")
+rc1, log1 = twin(TMP / "pmc", *pmf, "--redshifts", "0", "--reuse-ics", "--pm-steps", "40")
+js0 = json.loads((TMP / "pmc/twin.json").read_text())
+rc2, log2 = twin(TMP / "pmc", *pmf, "--redshifts=0,-0.5,-0.8", "--continue")
+check("--code pm: runs past z = 0, straight and continued from the z = 0 snapshot", rc == 0 and rc1 == 0 and rc2 == 0,
+      log[-300:] + log1[-300:] + log2[-300:])
+if rc == rc1 == rc2 == 0:
+    for i, a_want in ((1, 2.0), (2, 5.0)):
+        x, w, a1, z1 = snap_of("pmf", i)
+        d1, g1 = growth(a1)
+        sx = x[:, 0] - q[:, 0]
+        sx -= L * np.round(sx / L)
+        gx = first(sx) / first(d1 / d0 * s0[:, 0])
+        gv = first(w[:, 0] * a1**1.5 / 100) / first(g1 / d0 * s0[:, 0])
+        check(f"--code pm: the plane wave at a = {a1:g} (z = {z1:g}) grows as the Zel'dovich solution (x {gx:.4f}, v {gv:.4f})",
+              abs(a1 - a_want) < 1e-9 and abs(z1 - (1 / a_want - 1)) < 1e-9 and abs(gx - 1) < 0.005 and abs(gv - 1) < 0.005)
+        xc, wc, ac, _ = snap_of("pmc", i)
+        dx = xc - x
+        dx -= L * np.round(dx / L)
+        check(f"--continue: snapshot_{i:03d} as the straight run's (x off by {np.abs(dx).max():.2g} Mpc/h, v by "
+              f"{np.abs(wc - w).max() / np.abs(w).max():.1e})",
+              ac == a1 and np.abs(dx).max() < 5e-5 and np.abs(wc - w).max() < 1e-3 * np.abs(w).max())
+    js1 = json.loads((TMP / "pmc/twin.json").read_text())
+    check("--continue: the twin's own steps (40, from twin.json), its snapshot_000 kept, twin.json lists every output",
+          "of 40" not in log2 and js1["pm_steps"] == 40 and np.allclose(js1["redshifts"], [0, -0.5, -0.8])
+          and {k: v for k, v in js1.items() if k != "redshifts"} == {k: v for k, v in js0.items() if k != "redshifts"}
+          and len(list((TMP / "pmc/output").glob("snapshot_*.hdf5"))) == 3, str(js1))
+rc, log = twin(TMP / "pmc", *pmf, "--redshifts=0,-0.5", "--continue")
+check("--continue with no output after the last snapshot is refused", rc != 0 and "no output redshift after" in log, log[-300:])
+rc, log = twin(TMP / "pmc", *(a if a != str(n) else "16" for a in pmf), "--redshifts=-0.9", "--continue")
+check("--continue with another particle count is refused", rc != 0 and "not of this twin" in log, log[-300:])
+rc, log = twin(TMP / "pmz", *small, "--code", "pm", "--redshifts", "0,-1")
+check("--redshifts -1 (an infinite scale factor) is refused", rc != 0, log[-300:])
+rc, log = twin(TMP / "pmz", *small, "--code", "pm", "--redshifts", "")
+check("--redshifts without a redshift is refused", rc > 0 and "--redshifts takes one or more" in log, f"exit {rc}: {log[-300:]}")
+rc, log = twin(TMP / "g4f", *small, "--redshifts", "0,-0.5")
+par = (TMP / "g4f/gadget4/param.txt").read_text() if rc == 0 else ""
+rc2, log2 = twin(TMP / "swf", *small, "--redshifts", "0,-0.5", "--code", "swift")
+yml = (TMP / "swf/swift/params.yml").read_text() if rc2 == 0 else ""
+check("--redshifts 0,-0.5: Gadget-4's TimeMax and SWIFT's a_end are 2",
+      "\nTimeMax 2\n" in par and "\n  a_end: 2\n" in yml, log[-300:] + log2[-300:])
 # stopping and going on: each 'job' has time for one step (300 s of the time left are kept back), so a run of 12 steps
 # takes a chain of jobs, and its three outputs must be those of a run in one go (to rounding: the threads add up in
 # another order each time)
@@ -353,7 +414,31 @@ check(f"--code pm: a chain of {jobs} jobs gives the snapshots of a run in one go
 check("--code pm: the finished chain leaves no restart file; twin.json as first written",
       not (TMP / "pmr/pm/restart.hdf5").exists() and (TMP / "pmr/twin.json").read_text() == settings)
 rc, log = twin(TMP / "pmr", *pmc, "--continue")
-check("refused: --continue without a restart file", rc == 1 and "no restart files" in log, log[-300:])
+check("refused: --continue of a finished run", rc == 1 and "no output redshift after the last snapshot" in log, log[-300:])
+rc, log = twin(TMP / "pmr0", *pmc, "--continue")
+check("refused: --continue with nothing to go on from", rc == 1 and "no restart file, and no snapshot" in log, log[-300:])
+# the same when the stopped run had gone on from a snapshot: past z = 0 in a chain of jobs, against the straight run pmf
+if (TMP / "pmc/output/snapshot_000.hdf5").exists():
+    (TMP / "pmd/output").mkdir(parents=True, exist_ok=True)
+    (TMP / "pmd/ics").mkdir(parents=True, exist_ok=True)
+    (TMP / "pmd/ics/ics.hdf5").write_bytes((TMP / "pmw/ics/ics.hdf5").read_bytes())
+    (TMP / "pmd/output/snapshot_000.hdf5").write_bytes((TMP / "pmc/output/snapshot_000.hdf5").read_bytes())
+    (TMP / "pmd/twin.json").write_text((TMP / "pmc/twin.json").read_text())
+    rc, jobs = 75, 0
+    while rc == 75 and jobs < 120:
+        rc, log = twin(TMP / "pmd", *pmf, "--redshifts=0,-0.5,-0.8", "--continue", env=short)
+        jobs += 1
+    off = []
+    for i in (1, 2):
+        if rc == 0:
+            (x, w, a1, _), (xc, wc, ac, _) = snap_of("pmf", i), snap_of("pmd", i)
+            dx = xc - x
+            dx -= L * np.round(dx / L)
+            off.append((np.abs(dx).max(), np.abs(wc - w).max() / np.abs(w).max(), ac == a1))
+    check(f"--continue from a snapshot, stopped after every step: a chain of {jobs} jobs gives the straight run's future (x "
+          f"within {max([o[0] for o in off] or [9]):.1e} Mpc/h, v within {max([o[1] for o in off] or [9]):.1e})",
+          jobs > 30 and len(off) == 2 and all(o[0] < 5e-5 and o[1] < 1e-3 and o[2] for o in off)
+          and len(list((TMP / "pmd/output").glob("snapshot_*.hdf5"))) == 3, log[-500:])
 
 # on the battery: a warning before a run (pmset is macOS's; a stand-in here), none on the charger
 (TMP / "bin").mkdir(exist_ok=True)
@@ -433,5 +518,41 @@ rc, log = twin(TMP / "same", *common, "--check", str(TMP / "tng_same.hdf5"))
 check("seed check: the same field passes (exit 0)", rc == 0, log[-400:])
 rc, log = twin(TMP / "other", *common, "--check", str(TMP / "tng_other.hdf5"))
 check("seed check: another field stops (exit 1)", rc == 1, log[-400:])
+
+# ---- the mirror universe (--invert) ----
+for tag in ("mirror", "mirror_bad"):
+    (TMP / tag / "ics").mkdir(parents=True)
+soft = 0.1 * psi                 # (small displacements, as real ICs': the densities are then opposites)
+write(TMP / "mirror/ics/ics.hdf5", displaced(lat, -soft), box)
+write(TMP / "mirror_bad/ics/ics.hdf5", displaced(lat, soft), box)
+write(TMP / "tng_soft.hdf5", displaced(np.stack(np.meshgrid(*[np.arange(m)] * 3, indexing="ij"), -1).reshape(-1, 3) * box / m, soft), box)
+rc, log = twin(TMP / "mirror", *common, "--invert", "--check", str(TMP / "tng_soft.hdf5"))
+mc = conf(TMP / "mirror/ics/monofonic.conf")
+js = json.loads((TMP / "mirror/twin.json").read_text())
+check("--invert: monofonIC's DoInversion on, twin.json says inverted, and the seed check passes for the field with "
+      "its sign flipped", rc == 0 and mc.get("DoInversion") == "yes" and js.get("inverted") is True, log[-400:] + str(mc))
+rc, log = twin(TMP / "mirror_bad", *common, "--invert", "--check", str(TMP / "tng_soft.hdf5"))
+check("--invert: the seed check stops for a field that is not flipped (exit 1)", rc == 1, log[-400:])
+js = json.loads((TMP / "same/twin.json").read_text())
+check("without --invert: DoInversion off, twin.json says not inverted",
+      conf(TMP / "same/ics/monofonic.conf").get("DoInversion") == "no" and js.get("inverted") is False, str(js))
+before = (TMP / "same/twin.json").read_bytes()
+rc, log = twin(TMP / "same", *common, "--invert")
+rc2, log2 = twin(TMP / "mirror", *common)
+check("a twin and its mirror are refused in one folder, which stays as it was",
+      rc == 1 and rc2 == 1 and "folder of its own" in log and "folder of its own" in log2
+      and (TMP / "same/twin.json").read_bytes() == before, log[-300:] + log2[-300:])
+for tag, flag in (("said_no", 0), ("said_yes", 1)):      # monofonIC writes its DoInversion into the IC file
+    (TMP / tag / "ics").mkdir(parents=True)
+    write(TMP / tag / "ics/ics.hdf5", displaced(lat, psi), box)
+    with h5py.File(TMP / tag / "ics/ics.hdf5", "a") as f:
+        f.create_group("ICs_parameters").attrs["Mode inversion"] = flag
+rc, log = twin(TMP / "said_no", *common, "--invert")
+rc2, log2 = twin(TMP / "said_yes", *common)
+check("--reuse-ics refuses ICs made with the other sign (monofonIC's record in the file)",
+      rc == 1 and rc2 == 1 and "uninverted" in log and "--invert" in log2, log[-300:] + log2[-300:])
+rc, log = twin(TMP / "said_yes2", *small, "--code", "pm", "--invert")
+check("--invert: run_twin.sh carries it to the particle-mesh run",
+      rc == 0 and "'--invert'" in (TMP / "said_yes2/run_twin.sh").read_text(), log[-300:])
 
 sys.exit(summary())

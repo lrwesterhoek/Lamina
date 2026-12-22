@@ -1,0 +1,284 @@
+"""lamina basins (src/analysis/tool_basins.cc) against a NumPy reference.
+A random displacement field moves a 32^3 lattice of particles; its larger and smaller amplitudes are the later and the
+earlier snapshots, a cloud-in-cell grid each. Checked for every snapshot: the basins (steepest descent of the smoothed
+contrast), each void's heir, who lives on in it, the shares and volumes, the core's volume change, shift and contrast, the
+classes and their counts; the same table from 1 and 4 threads and from particles in another order; the reference
+snapshot in the middle; the numbers of the figures (ages, surroundings, shares by size and surroundings, the maps' slab)
+and plot_void_basins.py drawing them; particles missing from a snapshot; the refusals.
+Usage:  python3 tests/py_lamina_basins_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy, scipy)"""
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+from _harness import REPO, check_ok as check, setup, summary
+
+TMP = Path(setup("lamina_basins_", paths=("tests",)))
+LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
+if not LAMINA.exists():
+    print(f"SKIP: {LAMINA} not built")
+    sys.exit(0)
+try:
+    import h5py
+    import numpy as np
+    from scipy.ndimage import gaussian_filter
+except ImportError as e:
+    print(f"SKIP: needs h5py, numpy and scipy ({e})")
+    sys.exit(0)
+
+N, G, BOX = 32, 64, 64.0          # particles and cells per axis, Mpc
+SIGMA, CORE = 4.0, 1.5            # smoothing length in Mpc (4 cells), the core in smoothing lengths
+OM, HUB = 0.31, 0.68
+rng = np.random.default_rng(7)
+
+
+def displacement():
+    """a curl-free random field with a red spectrum, unit rms per axis"""
+    k = 2 * np.pi * np.fft.fftfreq(N)
+    kz = 2 * np.pi * np.fft.rfftfreq(N)
+    K = np.stack(np.meshgrid(k, k, kz, indexing="ij"))
+    k2 = (K**2).sum(0)
+    k2[0, 0, 0] = 1
+    phi = np.fft.rfftn(rng.normal(size=(N, N, N))) * k2**-1.6 * np.exp(-k2 * 2.0)
+    phi[0, 0, 0] = 0
+    s = np.stack([np.fft.irfftn(1j * K[a] * phi, (N, N, N), (0, 1, 2)) for a in range(3)], -1).reshape(-1, 3)
+    return s / s.std()
+
+
+def cic(x):
+    u = x / BOX * G - 0.5
+    i = np.floor(u).astype(int)
+    f = u - i
+    rho = np.zeros((G, G, G))
+    for c in range(8):
+        b = [(c >> d) & 1 for d in range(3)]
+        w = np.prod([f[:, d] if b[d] else 1 - f[:, d] for d in range(3)], axis=0)
+        np.add.at(rho, tuple((i[:, d] + b[d]) % G for d in range(3)), w)
+    return (rho / rho.mean()).astype(np.float32)
+
+
+lattice = (np.stack(np.meshgrid(*[np.arange(N)] * 3, indexing="ij"), -1).reshape(-1, 3) + 0.5) * BOX / N
+psi = displacement()
+SNAPS = {"010": (0.5, 1.2), "020": (1.0, 2.2), "030": (2.0, 3.2), "040": (4.0, 4.4)}   # snapshot: scale factor, rms displacement
+POS = {s: np.mod(lattice + amp * psi, BOX) for s, (_, amp) in SNAPS.items()}
+
+
+def write(root, order=None, drop=None):
+    for s, (a, _) in SNAPS.items():
+        d = root / f"snapdir_{s}"
+        d.mkdir(parents=True, exist_ok=True)
+        ids = np.arange(N**3, dtype=np.uint32) + 1
+        o = np.arange(N**3) if order is None else order(s)
+        if drop and s == drop:
+            o = o[:-1000]
+        with h5py.File(d / f"combined_{s}.hdf5", "w") as f:
+            h = f.create_group("Header")
+            h.attrs["BoxSize"], h.attrs["Time"], h.attrs["Redshift"] = BOX * 1000, a, 1 / a - 1
+            h.attrs["Omega0"], h.attrs["OmegaLambda"], h.attrs["HubbleParam"] = OM, 1 - OM, HUB
+            g = f.create_group("PartType1")
+            g["Coordinates"] = POS[s][o] * 1000                                       # kpc, as TNG's
+            g["ParticleIDs"] = ids[o]
+        cic(POS[s]).tofile(d / "ps_output.a_den")
+        (d / "ps_output.gui.json").write_text(json.dumps({"dim": 3, "periodic": True, "box_mpc": [0.0, BOX] * 3}))
+    return [str(root / f"snapdir_{s}") for s in SNAPS]
+
+
+def run(paths, out, *args, sigma=SIGMA, core=CORE):
+    p = subprocess.run([str(LAMINA), "basins", *paths, "-o", str(out), "--smooth-mpc", str(sigma), "--core", str(core), *args],
+                       capture_output=True, text=True)
+    return p.returncode, p.stderr
+
+
+def table(path):
+    with h5py.File(path) as f:
+        return {k: f[k][...] for k in f}, {k: f.attrs[k] for k in f.attrs}
+
+
+# ---- the reference: every step written out in float64 ----
+def basins(s, sigma):
+    rho = np.fromfile(TMP / f"a/snapdir_{s}/ps_output.a_den", np.float32).reshape(G, G, G).astype(float)
+    d = gaussian_filter(rho / rho.mean() - 1, sigma / (BOX / G), mode="wrap")
+    best, to = d.copy(), np.arange(G**3).reshape(d.shape)
+    idx = to.copy()
+    for i in (-1, 0, 1):
+        for j in (-1, 0, 1):
+            for k in (-1, 0, 1):
+                nb = np.roll(d, (i, j, k), (0, 1, 2))
+                m = nb < best
+                best[m], to[m] = nb[m], np.roll(idx, (i, j, k), (0, 1, 2))[m]
+    to = to.ravel()
+    while not np.array_equal(to[to], to):
+        to = to[to]
+    roots, lab = np.unique(to, return_inverse=True)
+    return d, roots, lab.reshape(-1)
+
+
+def cell(x):
+    c = np.minimum((x / BOX * G).astype(int), G - 1)
+    return (c[:, 0] * G + c[:, 1]) * G + c[:, 2]
+
+
+def reference(ref, sigma=SIGMA, core_radius=CORE):
+    d0, r0, l0 = basins(ref, sigma)
+    nv = len(r0)
+    cen = (np.stack(np.unravel_index(r0, (G,) * 3), 1) + 0.5) * BOX / G
+    own = l0[cell(POS[ref])]
+    rel = POS[ref] - cen[own]
+    rel -= BOX * np.round(rel / BOX)
+    core = (rel**2).sum(1) <= (core_radius * sigma) ** 2
+    nc = np.bincount(own[core], minlength=nv)
+    out = {}
+
+    def moments(s):
+        e = POS[s] - cen[own]
+        e -= BOX * np.round(e / BOX)
+        m = np.stack([e[core & (own == v)].mean(0) if nc[v] else np.full(3, np.nan) for v in range(nv)])
+        det = np.array([np.linalg.det(np.cov(e[core & (own == v)].T, bias=True)) if nc[v] > 1 else 0. for v in range(nv)])
+        return m, det
+
+    det0 = moments(ref)[1]
+    for s in SNAPS:
+        d, r, lab = basins(s, sigma)
+        there = lab[cell(POS[s])]
+        pair, matter = np.zeros((nv, len(r)), int), np.zeros((nv, len(r)), int)
+        np.add.at(matter, (own, there), 1)
+        np.add.at(pair, (own[core], there[core]), 1)
+        heir = np.where(nc > 0, pair.argmax(1), -1)
+        given = matter[np.arange(nv), heir]
+        into = np.array([-1 if heir[v] < 0 else max((w for w in range(nv) if heir[w] == heir[v]), key=lambda w: (given[w], -w))
+                         for v in range(nv)])
+        m, det = moments(s)
+        with np.errstate(all="ignore"):
+            cv = np.where((det0 > 0) & (nc >= 10), np.sqrt(np.maximum(det, 0) / det0), np.nan)
+        ratio = np.where(heir >= 0, np.bincount(lab, minlength=len(r))[heir] / np.bincount(l0, minlength=nv), np.nan)
+        at = np.array([d.ravel()[cell(np.mod(cen[v] + m[v], BOX)[None])[0]] if nc[v] else np.nan for v in range(nv)])
+        later = SNAPS[s][0] > SNAPS[ref][0]
+        cls = np.array([4 if heir[v] < 0 else 3 if later and (cv[v] < 1 or at[v] >= 0) else 2 if into[v] != v else 0 if ratio[v] >= 1 else 1
+                        for v in range(nv)])
+        if s == ref:
+            cls = np.where(heir < 0, 4, np.where(d0.ravel()[r0] >= 0, 3, 0))
+        out[s] = dict(heir=heir, lives_in=into, volume_ratio=ratio, core_volume=cv, core_delta=at, cls=cls,
+                      core_share=np.where(nc > 0, pair.max(1) / np.maximum(nc, 1), np.nan),
+                      matter_share=np.where(heir >= 0, given / np.bincount(own, minlength=nv), np.nan),
+                      core_shift_mpc=np.linalg.norm(m, axis=1))
+    return dict(n=nv, pos=cen, delta=d0.ravel()[r0], n_core=nc, volume=np.bincount(l0) * (BOX / G) ** 3), out
+
+
+def figure_numbers(t, at, ref, sigma):
+    """What the figures show: the ages, the density around each void, the shares by size and by that, the slab of the maps.
+    The names of those that differ."""
+    bad = []
+
+    def test(name, ok):
+        if not ok:
+            bad.append(name)
+
+    a = np.array([v[0] for v in SNAPS.values()])
+    age = 2 / 3 * 977.7922 / (100 * HUB) / np.sqrt(1 - OM) * np.arcsinh(np.sqrt((1 - OM) / OM * a**3))
+    test("age_gyr", np.allclose(t["age_gyr"], age, rtol=2e-3))
+    rho = np.fromfile(TMP / f"a/snapdir_{ref}/ps_output.a_den", np.float32).reshape(G, G, G).astype(float)
+    k = np.fft.fftfreq(G) * 2 * np.pi
+    k2 = k[:, None, None] ** 2 + k[None, :, None] ** 2 + k[None, None, :] ** 2
+    wide = np.fft.ifftn(np.fft.fftn(rho / rho.mean() - 1) * np.exp(-0.5 * k2 * (3 * sigma / (BOX / G)) ** 2)).real
+    at_minimum = tuple(np.floor(t["pos_mpc"] / BOX * G).astype(int).T)
+    test("surroundings", np.allclose(t["surroundings"], wide[at_minimum], atol=1e-4) and at["surroundings_mpc"] == 3 * sigma)
+    radius = np.cbrt(3 * t["volume_mpc3"] / (4 * np.pi))
+    voids = t["delta"] < 0
+    test("radius_mpc", np.allclose(t["radius_mpc"], radius) and at["n_voids"] == voids.sum())
+
+    def shares(c):
+        return [(c == 2).mean(), (c == 3).mean(), np.isin(c, (2, 3)).mean()]
+    for by, x in (("size", radius[voids]), ("surroundings", t["surroundings"][voids])):
+        edges = t[f"{by}_bin_edges"]
+        nb = len(edges) - 1
+        test(f"{by} edges", nb == np.clip(voids.sum() // 20, 1, 6) and np.allclose(edges, np.quantile(x, np.linspace(0, 1, nb + 1))))
+        b = np.clip(np.searchsorted(edges, x, side="right") - 1, 0, nb - 1)
+        n = np.bincount(b, minlength=nb)
+        test(f"{by} bins", np.array_equal(t[f"{by}_bin_count"], n)
+             and np.allclose(t[f"{by}_bin_median"], [np.median(x[b == j]) for j in range(nb)]))
+        for s in range(len(SNAPS)):
+            c = t[f"snap{s}_cls"][voids]
+            want = np.array([shares(c[b == j]) for j in range(nb)])
+            err = np.sqrt(np.maximum(want * (1 - want), np.where(want > 0, 0.25 / n[:, None], 0)) / n[:, None])
+            test(f"snap{s} by {by}", np.allclose(t[f"snap{s}_share_by_{by}"], want) and np.allclose(t[f"snap{s}_share_by_{by}_err"], err))
+    test("the share of all", np.allclose(t["snap3_share"], [shares(t["snap3_cls"][voids])]))
+    # the slab: two smoothing lengths deep, where most of the voids that are gone at the last snapshot had their minimum
+    x0, depth = at["map_position_mpc"], at["map_depth_mpc"]
+    gone = t["pos_mpc"][voids & np.isin(t["snap3_cls"], (2, 3)), 0]
+
+    def held(x):
+        d = gone - x
+        return (abs(d - BOX * np.round(d / BOX)) < depth / 2).sum()
+    test("the slab", depth == 2 * sigma and held(x0) == max(held(x) for x in np.arange(depth / 2, BOX, depth / 2)) > 0)
+    first = int(np.floor((x0 - depth / 2) / BOX * G + 1e-9))
+    for s, name in enumerate(SNAPS):
+        g = np.fromfile(TMP / f"a/snapdir_{name}/ps_output.a_den", np.float32).reshape(G, G, G).astype(float)
+        slab = g[np.arange(first, first + round(depth / BOX * G)) % G].mean(0) / g.mean()
+        test(f"snap{s}_map", np.allclose(t[f"snap{s}_map"], slab, rtol=1e-5))
+    plane = basins(ref, sigma)[2].reshape(G, G, G)[min(G - 1, int(x0 / BOX * G))]
+    alike = (t["map_basin"] == plane).mean()                 # (without the crumbs)
+    test(f"map_basin ({alike:.2f})", alike > 0.8 and set(np.unique(t["map_basin"])) <= {-1, *np.unique(plane)})
+    return bad
+
+
+paths = write(TMP / "a")
+rc, log = run(paths, TMP / "a.h5", "--threads", "4")
+check("lamina basins on four snapshots exits 0", rc == 0, log[-600:])
+if rc == 0:
+    seen = np.zeros(5, int)
+    for ref, tab, sigma, core in (("010", "a.h5", SIGMA, CORE), ("020", "a2.h5", SIGMA, CORE), ("010", "a3.h5", 2.0, 1.0)):
+        if tab != "a.h5":
+            rc, log = run(paths, TMP / tab, "--ref-snap", ref, sigma=sigma, core=core)
+        t, at = table(TMP / tab)
+        want, snaps = reference(ref, sigma, core)
+        check(f"--ref-snap {ref}, {sigma:g} Mpc: {want['n']} basins, their places, depths, volumes and core particles",
+              len(t["delta"]) == want["n"] and np.allclose(t["pos_mpc"], want["pos"]) and np.allclose(t["delta"], want["delta"], atol=2e-6)
+              and np.allclose(t["volume_mpc3"], want["volume"]) and np.array_equal(t["n_core"], want["n_core"]) and at["ref"] == list(SNAPS).index(ref),
+              f"{len(t['delta'])} {want['n']}")
+        bad = figure_numbers(t, at, ref, sigma)
+        check("  what the figures show: ages, surroundings, shares by size and by surroundings, the slab of the maps", not bad, str(bad))
+        for i, s in enumerate(SNAPS):
+            got = {k: t[f"snap{i}_{k}"] for k in snaps[s]}
+            bad = [k for k, v in snaps[s].items() if not (np.array_equal(got[k], v) if v.dtype.kind == "i" else
+                                                          np.allclose(got[k], v, rtol=2e-5, atol=5e-6, equal_nan=True))]
+            under = want["delta"] < 0
+            cc = np.bincount(snaps[s]["cls"][under], minlength=5)
+            seen += cc
+            check(f"  {ref} -> {s}: heirs, who lives on, shares, volumes, cores and classes (counts {cc.tolist()})",
+                  not bad and np.array_equal(t[f"snap{i}_class_counts"], cc), str(bad))
+    check(f"the test field has voids of every class ({seen.tolist()})", (seen[:4] > 0).all())
+    t, _ = table(TMP / "a.h5")
+    merged = [int((t[f"snap{i}_cls"] == 2).sum()) for i in range(4)]
+    check(f"the test field has merging voids, more with time ({merged})", merged[0] == 0 and merged[3] >= merged[1] > 0)
+
+    p = subprocess.run([sys.executable, str(REPO / "python/plot/plot_void_basins.py"), "--table", str(TMP / "a.h5"), "--beside-table",
+                        str(TMP / "a3.h5"), "--labels", "one", "the other", "--out", str(TMP / "figs")], capture_output=True, text=True,
+                       env=dict(os.environ, MPLBACKEND="Agg"))
+    drawn = {f.name for f in (TMP / "figs").glob("*.p*")}
+    want = {f"{n}.{e}" for n in ("voids_gone_over_time", "voids_gone_by_size", "voids_merged_or_crushed", "voids_that_will_go")
+            for e in ("png", "pdf")}
+    check("plot_void_basins.py draws the tables, each figure as a PNG and a PDF", p.returncode == 0 and want <= drawn,
+          p.stderr[-600:] + str(sorted(drawn)))
+
+    def same(a, b):
+        x, y = table(a)[0], table(b)[0]
+        return x.keys() == y.keys() and all(np.array_equal(x[k], y[k], equal_nan=x[k].dtype.kind == "f") for k in x)
+
+    rc, log = run(paths, TMP / "one.h5", "--threads", "1", "--chunk", "5000")
+    check("one thread and small chunks: the same table, byte for byte", rc == 0 and same(TMP / "a.h5", TMP / "one.h5"), log[-300:])
+    shuffled = write(TMP / "b", order=lambda s: np.random.default_rng(int(s)).permutation(N**3))
+    rc, log = run(shuffled, TMP / "b.h5")
+    check("particles in another order in every file (as TNG's): the same table", rc == 0 and same(TMP / "a.h5", TMP / "b.h5"), log[-300:])
+    short = write(TMP / "c", drop="010")
+    rc, log = run(short, TMP / "c.h5")
+    check("particles absent from the reference snapshot are left out and said", rc == 0 and "1000 particles are not in snapshot 010" in log, log[-400:])
+    rc, log = run(paths, TMP / "x.h5", "--ref-snap", "050")
+    check("refused: a --ref-snap that is none of the outputs", rc == 1 and "none of the outputs" in log, log)
+    rc, log = run(paths[:1], TMP / "x.h5")
+    check("refused: one output", rc == 2, log)
+    (TMP / "b/snapdir_020/combined_020.hdf5").unlink()
+    rc, log = run(shuffled, TMP / "x.h5")
+    check("refused: no merged particle file", rc == 1 and "lamina merge" in log and not (TMP / "x.h5").exists(), log)
+
+sys.exit(summary())

@@ -5,9 +5,7 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
-import matplotlib.pyplot as plt
 
-from dtfelib.figures import save_figure
 from dtfelib.cli import make_parser
 from dtfelib.cli import snapshot_series
 from dtfelib import config
@@ -24,12 +22,12 @@ N_PERM = config.CORRELATION_N_PERMUTATIONS
 BAND_LO, BAND_HI = config.CORRELATION_BAND_PERCENTILES
 SMOOTH_SIGMA_EVAL = 2.0
 
-# the four statistics of 'lamina correlation': table name, colour, label, y label, null level
+# the four statistics of 'lamina correlation': table name, what it says, y label, the value for no correlation
 STATS = (
-    ('ellipticity_correlation', 'green', 'Ellipticity (BBKS $e$)', r'$\rho(r)$', 0.0),
-    ('prolateness_correlation', 'purple', 'Prolateness (BBKS $p$)', r'$\rho(r)$', 0.0),
-    ('marked_M_ellipticity', 'darkorange', 'Marked correlation (BBKS $e$)', r'$M(r)$', 1.0),
-    ('orientation_correlation', 'red', 'Orientation', r'$\xi_{\mathrm{orient}}(r)$', 0.0),
+    ('ellipticity_correlation', "correlation of the voids' ellipticity", 'ρ(r) of e', 0.0),
+    ('prolateness_correlation', "correlation of the voids' prolateness", 'ρ(r) of p', 0.0),
+    ('marked_M_ellipticity', "void pairs marked by their ellipticity", 'marked correlation M(r)', 1.0),
+    ('orientation_correlation', "alignment of the voids with each other", 'ξ(r) of the longest axes', 0.0),
 )
 
 
@@ -63,35 +61,16 @@ def significant_ranges(r, curve, lo, hi):
     return ranges
 
 
-def plot_panel(r, curve, lo, hi, color, label, ylabel, null_level, ylim,
-               output_path):
-    fig, ax = plt.subplots(figsize=style.FIGSIZE['single'])
-
+def plot_panel(r, curve, lo, hi, name, ylabel, null_level, ylim, redshift, output_path):
+    fig, ax = style.line_figure()
     if config.SHOW_NULL_BANDS:
-        ax.fill_between(r, lo, hi, color='0.55', alpha=0.35, lw=0,
-                        label='95\\% null band' if plt.rcParams['text.usetex']
-                        else '95% null band')
-    ax.plot(r, curve, '-', color=color, linewidth=2.5, label=label, alpha=0.9)
-
-    valid = np.where(np.isfinite(curve))[0]
-    if len(valid):
-        step = max(1, len(valid) // 15)
-        pts = valid[::step]
-        ax.scatter(r[pts], curve[pts], c=color, s=40, marker='o',
-                   edgecolor='white', linewidth=1.2, alpha=0.9, zorder=5)
-
-    ax.axhline(y=null_level, color='black', linestyle='--', alpha=0.4,
-               linewidth=1.2)
-    ax.set_xlabel('Distance [Mpc]')
-    ax.set_ylabel(ylabel)
-    ax.grid(True, alpha=0.25, linestyle=':', linewidth=1.0)
-    ax.legend(framealpha=0.9)
-    ax.set_xlim(0.0, config.correlation_max_sep())
-    ax.set_ylim(*ylim)
-
-    plt.tight_layout()
-    save_figure(fig, output_path, bbox_inches='tight', facecolor='white')
-    plt.close(fig)
+        style.chance_band(ax, r, lo, hi)
+    style.line(ax, r, curve, label='voids', marker=None)
+    style.level(ax, null_level)
+    ax.set(xlabel='distance between two voids [Mpc]', ylabel=ylabel, xlim=(0, config.correlation_max_sep()), ylim=ylim)
+    style.legend(ax)
+    style.title(ax, name, style.at_redshift(redshift))
+    style.save_figure(fig, output_path)
 
 
 def process_snapshot(snapshot, redshift, args):
@@ -132,11 +111,11 @@ def process_snapshot(snapshot, redshift, args):
         ylim_m = (1.0 - config.CORRELATION_M_YLIM,
                   1.0 + config.CORRELATION_M_YLIM)
         results = {}
-        for stem, color, label, ylabel, null_level in STATS:
+        for stem, name, ylabel, null_level in STATS:
             curve, lo, hi = t[stem], t[stem + '_lo'], t[stem + '_hi']
             results[stem] = (curve, lo, hi, null_level)
-            plot_panel(r_eval, curve, lo, hi, color, label, ylabel, null_level,
-                       ylim_m if stem == 'marked_M_ellipticity' else ylim_sym,
+            plot_panel(r_eval, curve, lo, hi, name, ylabel, null_level,
+                       ylim_m if stem == 'marked_M_ellipticity' else ylim_sym, redshift,
                        output_dir / f'{stem}_snap{snapshot}_z{redshift:.2f}.png')
 
         lines = [

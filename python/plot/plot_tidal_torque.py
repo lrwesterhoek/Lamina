@@ -10,12 +10,10 @@ import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 from pathlib import Path
 
 import numpy as np
-import matplotlib.pyplot as plt
 
 from dtfelib import config, lamina
 from dtfelib import figures as style
 from dtfelib.cli import make_parser, add_snaps_arg, add_out_arg, add_list_arg, use_data_root
-from dtfelib.figures import save_figure
 
 OUTPUT_DIR = Path(config.figures_path("tidal_torque"))
 
@@ -26,9 +24,10 @@ FLAGS = tuple(DEFAULTS)
 # Porciani, Dekel & Hoffman (2002, MNRAS 332, 325), method 1 (top-hat at R_L): |j_TTT| / |j_IC| at the initial time,
 # mean 0.95, median 0.83; the final spin's direction about 50 degrees off on average; linear growth to about t0 / 3
 PDH_RATIO_MEAN, PDH_RATIO_MEDIAN, PDH_ANGLE, PDH_T_LIN = 0.95, 0.83, 50.0, 1.0 / 3.0
-PAIRS = (("cos_ttt_ic", "angle_ttt_ic", "TTT vs initial", "tab:blue"),
-         ("cos_ttt_final", "angle_ttt_final", "TTT vs final", "tab:red"),
-         ("cos_ic_final", "angle_ic_final", "initial vs final", "tab:green"))
+PAIRS = (("cos_ttt_ic", "angle_ttt_ic", "predicted and initial spin", "predicted_initial", style.COLORS[0]),
+         ("cos_ttt_final", "angle_ttt_final", "predicted and final spin", "predicted_final", style.COLORS[1]),
+         ("cos_ic_final", "angle_ic_final", "initial and final spin", "initial_final", style.COLORS[2]))
+PDH = "Porciani et al. (2002)"
 
 
 def lamina_args(args) -> list:
@@ -54,203 +53,124 @@ def lamina_args(args) -> list:
 
 # ---------------------------------------------------------------------------------------------------------- labels
 
-def _mass(m: float) -> str:
-    e = int(np.floor(np.log10(m)))
-    c = round(m / 10 ** e, 6)
-    if c >= 10:                                        # 1e12 read back as 9.999999e11
-        c, e = c / 10, e + 1
-    return f"10^{{{e}}}" if abs(c - 1) < 1e-6 else f"{c:.2g}\\times10^{{{e}}}"
-
-
-def mass_labels(t) -> list:
-    e = np.asarray(t["mass_edges"], float)
-    out = [f"${_mass(lo)}$–${_mass(hi)}\\,M_\\odot$" for lo, hi in zip(e[:-1], e[1:])]
-    return out + [f"$\\geq{_mass(e[-1])}\\,M_\\odot$", "all halos"]
-
-
 def _names(t, key):
     return [x.decode() if isinstance(x, bytes) else str(x) for x in t[key]]
 
 
-def _colors(n):
-    return plt.cm.viridis(np.linspace(0.1, 0.85, max(n - 1, 1))).tolist()[:n - 1] + ["black"]
-
-
 def _rows(t):
-    """The rows with statistics (enough halos), their labels and colours."""
-    ml = mass_labels(t)
-    colors = _colors(len(ml))
-    cnt = np.asarray(t["count"])
-    ok = [r for r in range(len(ml)) if np.isfinite(t["stat"][r, 0, 0])]
-    return ok, ml, colors, cnt
-
-
-def _step(ax, edges, h, **kw):
-    ax.stairs(h, edges, **kw)
-
-
-def _t_snap_label(t) -> str:
-    z = float(t["@redshift"])
-    return "$t_0$" if abs(z) < 1e-6 else f"$t(z={z:.2g})$"
+    """The rows with statistics (enough halos), every row's label and colour."""
+    labels = style.mass_labels(t["mass_edges"])
+    return [r for r in range(len(labels)) if np.isfinite(t["stat"][r, 0, 0])], labels, style.bin_colours(len(labels))
 
 
 # ---------------------------------------------------------------------------------------------------------- figures
 
-def plot_alignment(t, title, path):
-    """The distributions of the three cosines per mass bin, and the mean angles per mass bin with bootstrap bands."""
-    rows, ml, colors, cnt = _rows(t)
+def plot_alignment(t, where, path):
+    """'<path>_<predicted_initial|predicted_final|initial_final>.png': the distribution of each cosine per mass bin;
+    '<path>_angles.png': the mean angles per mass bin with their bootstrap errors."""
+    rows, labels, colors = _rows(t)
     if not rows:
         return False
     names = _names(t, "stat_names")
-    edges = np.asarray(t["cos_edges"], float)
-    fig, axes = plt.subplots(2, 2, figsize=(11, 8.5))
-    for p, (ax, (key, _, lab, _)) in enumerate(zip(axes.ravel()[:3], PAIRS)):
+    for p, (_cos, _angle, pair, name, _color) in enumerate(PAIRS):
+        fig, ax = style.line_figure()
         for r in rows:
-            _step(ax, edges, t["hist_cos"][r, p], color=colors[r], lw=1.8 if r == len(ml) - 1 else 1.1,
-                  label=f"{ml[r]} ({int(cnt[r])})")
-        ax.axhline(0.5, color="gray", lw=0.7, ls=":", label="random directions")
-        ax.set_xlabel(f"cos angle, {lab}")
-        ax.set_ylabel("halos (density)")
-        ax.set_xlim(-1, 1)
-        ax.grid(alpha=0.3)
-        if p == 0:
-            ax.legend(fontsize=7, loc="upper left")
-    ax = axes[1, 1]
-    xs = np.arange(len(rows), dtype=float)
-    for j, (_, akey, lab, c) in enumerate(PAIRS):
-        s = names.index(akey)
-        v = np.array([t["stat"][r, s] for r in rows])
-        err = np.abs(np.stack([v[:, 0] - v[:, 1], v[:, 2] - v[:, 0]]))
-        err = np.where(np.isfinite(err), err, 0.0)
-        ax.errorbar(xs + (j - 1) * 0.12, v[:, 0], yerr=err, fmt="o", ms=5, capsize=2, color=c, label=lab)
-    ax.axhline(90.0, color="gray", lw=0.7, ls=":", label="random (90°)")
-    ax.axhline(PDH_ANGLE, color="tab:red", lw=0.8, ls="--", label="Porciani et al. 2002: TTT vs final at $z=0$")
-    ax.set_xticks(xs)
-    ax.set_xticklabels([ml[r].replace("–", "–\n") for r in rows], fontsize=7)
-    ax.set_ylabel("mean angle (degrees)")
-    ax.set_ylim(0, 115)
-    ax.legend(fontsize=7, loc="upper left", framealpha=0.6)
-    ax.grid(alpha=0.3)
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
+            ax.stairs(t["hist_cos"][r, p], np.asarray(t["cos_edges"], float), color=colors[r], lw=1.8, label=labels[r])
+        style.level(ax, 0.5, "random directions")
+        ax.set(xlabel=f"cos of the angle between the {pair}", ylabel="probability density", xlim=(-1, 1))
+        ax.legend(loc="upper left")
+        style.title(ax, "tidal torques", *where)
+        style.save_figure(fig, style.part(path, name))
+    fig, ax = style.line_figure()
+    for j, (_cos, angle, pair, _name, color) in enumerate(PAIRS):
+        v = np.array([t["stat"][r, names.index(angle)] for r in rows])
+        style.line(ax, np.arange(len(rows)) + (j - 1) * 0.12, v[:, 0], err=[v[:, 0] - v[:, 1], v[:, 2] - v[:, 0]], color=color, ls="", label=pair)
+    style.level(ax, 90, "random directions")
+    ax.axhline(PDH_ANGLE, color=PAIRS[1][4], lw=1.2, ls=":", zorder=1, label=f"predicted and final, {PDH}")
+    style.categories(ax, [labels[r] for r in rows], "halo mass")
+    ax.set(ylabel="mean angle [°]", ylim=(0, 140), yticks=range(0, 121, 30))
+    style.finish(fig, ax, style.part(path, "angles"), "tidal torques", *where)
     return True
 
 
-def plot_amplitude(t, title, path):
-    """|j_TTT| / |j_IC| per mass bin beside Porciani et al.'s, and the time linear growth must run to reach the final
-    spin (from j_IC and from j_TTT)."""
-    rows, ml, colors, cnt = _rows(t)
+def plot_amplitude(t, where, path):
+    """'<path>_size.png': |j_TTT| / |j_IC| per mass bin beside Porciani et al.'s median; '<path>_growth_time.png': the time
+    linear growth must run to reach the final spin (from j_IC and from j_TTT), all halos. The medians go to the log."""
+    rows, labels, colors = _rows(t)
     if not rows:
         return False
     names = _names(t, "stat_names")
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.6))
-    re = np.asarray(t["log_ratio_edges"], float)
+    fig, ax = style.line_figure()
     for r in rows:
-        _step(a1, 10 ** re, t["hist_log_ratio"][r], color=colors[r], lw=1.8 if r == len(ml) - 1 else 1.1,
-              label=f"{ml[r]}: median {t['stat'][r, names.index('ratio_ttt_ic'), 0]:.2f}")
-    a1.axvline(PDH_RATIO_MEDIAN, color="tab:red", lw=0.8, ls="--",
-               label=f"Porciani et al. 2002: median {PDH_RATIO_MEDIAN}, mean {PDH_RATIO_MEAN}")
-    a1.axvline(1.0, color="gray", lw=0.7, ls=":")
-    a1.set_xscale("log")
-    a1.set_xlabel(r"$|j_{\rm TTT}| / |j_{\rm IC}|$ (initial time)")
-    a1.set_ylabel(r"halos (density in $\log_{10}$)")
-    a1.legend(fontsize=7)
-    a1.grid(alpha=0.3)
-    te = np.asarray(t["t_lin_edges"], float)
-    last = len(ml) - 1
-    if np.isfinite(t["hist_t_lin"][last]).any():
-        _step(a2, te, t["hist_t_lin"][last, 1], color="tab:red", lw=1.6,
-              label=f"from $j_{{\\rm TTT}}$: median {t['stat'][last, names.index('t_lin_ttt'), 0]:.2f}")
-        _step(a2, te, t["hist_t_lin"][last, 0], color="tab:blue", lw=1.6,
-              label=f"from $j_{{\\rm IC}}$: median {t['stat'][last, names.index('t_lin_ic'), 0]:.2f}")
-    if abs(float(t["@redshift"])) < 0.05:
-        a2.axvline(PDH_T_LIN, color="tab:red", lw=0.8, ls="--", label="Porciani et al. 2002: about $t_0/3$")
-    a2.axvline(1.0, color="gray", lw=0.7, ls=":")
-    a2.set_xlabel(f"linear growth reaches the final spin at $t$ / {_t_snap_label(t)}")
-    a2.set_ylabel("halos (density), all")
-    a2.legend(fontsize=7)
-    a2.grid(alpha=0.3)
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
+        ax.stairs(t["hist_log_ratio"][r], 10 ** np.asarray(t["log_ratio_edges"], float), color=colors[r], lw=1.8, label=labels[r])
+    print("    median predicted / initial spin: " + ", ".join(f"{t['stat'][r, names.index('ratio_ttt_ic'), 0]:.2f}" for r in rows)
+          + f" per mass bin (Porciani et al. 2002: {PDH_RATIO_MEDIAN}, mean {PDH_RATIO_MEAN})")
+    style.level(ax, x=PDH_RATIO_MEDIAN, label=f"median of {PDH}")
+    ax.set_xscale("log")
+    style.log_ticks(ax.xaxis)
+    ax.set(xlabel="predicted spin / initial spin", ylabel="probability density")
+    style.finish(fig, ax, style.part(path, "size"), "tidal torques", *where)
+
+    hist = np.asarray(t["hist_t_lin"][-1], float)
+    if np.isfinite(hist).any():
+        fig, ax = style.line_figure()
+        for i, key, label, color in ((1, "t_lin_ttt", "from the predicted spin", style.COLORS[0]), (0, "t_lin_ic", "from the initial spin", style.COLORS[1])):
+            ax.stairs(hist[i], np.asarray(t["t_lin_edges"], float), color=color, lw=1.8, label=label)
+            print(f"    linear growth reaches the final spin {label} at a median {t['stat'][-1, names.index(key), 0]:.2f} of the time")
+        if abs(float(t["@redshift"])) < 0.05:
+            style.level(ax, x=PDH_T_LIN, label=PDH)
+        ax.set(xlabel="time when linear growth reaches the final spin / time of the output", ylabel="probability density")
+        style.finish(fig, ax, style.part(path, "growth_time"), "tidal torques", *where)
     return True
 
 
-def plot_scales(t, title, path):
-    """The median cosines and amplitude ratio against the smoothing radius in units of R_L, per mass bin."""
-    rows, ml, colors, cnt = _rows(t)
+def plot_scales(t, where, path):
+    """Against the smoothing radius in units of R_L, per mass bin: '<path>_<initial|final|size>.png', the median cosines of
+    the predicted with the initial and final spin and the median amplitude ratio."""
+    rows, labels, colors = _rows(t)
     f = np.asarray(t["scan_factors"], float)
     if not rows or len(f) < 2:
         return False
-    fig, axes = plt.subplots(1, 3, figsize=(13, 4.3))
-    labels = ("median cos, TTT vs initial", "median cos, TTT vs final", r"median $|j_{\rm TTT}| / |j_{\rm IC}|$")
-    for w, ax in enumerate(axes):
+    for w, (name, ylabel) in enumerate((("initial", "median cos of predicted and initial spin"), ("final", "median cos of predicted and final spin"),
+                                        ("size", "median predicted spin / initial spin"))):
+        fig, ax = style.line_figure()
         for r in rows:
-            v = t["scan_stat"][r, :, w]
-            ok = np.isfinite(v[:, 0])
-            if not ok.any():
-                continue
-            ax.plot(f[ok], v[ok, 0], "o-", ms=3.5, color=colors[r], lw=1.6 if r == len(ml) - 1 else 1.0,
-                    label=ml[r])
-            b = ok & np.isfinite(v[:, 1]) & np.isfinite(v[:, 2])
-            if b.any():
-                ax.fill_between(f[b], v[b, 1], v[b, 2], color=colors[r], alpha=0.15, lw=0)
-        ax.axvline(float(t["@smooth_factor"]), color="gray", lw=0.7, ls=":")
-        if w == 2:
-            ax.axhline(1.0, color="gray", lw=0.7, ls=":")
+            v = np.asarray(t["scan_stat"][r, :, w], float)
+            if np.isfinite(v[:, 0]).any():
+                style.line(ax, f, v[:, 0], color=colors[r], label=labels[r], band=(v[:, 1], v[:, 2]))
+        style.level(ax, x=float(t["@smooth_factor"]))
         ax.set_xscale("log")
-        ax.set_xticks(f)
-        ax.set_xticklabels([f"{v:g}" for v in f])
+        ax.set_xticks(f, [f"{v:g}" for v in f])
         ax.minorticks_off()
-        ax.set_xlabel("top-hat radius / $R_L$")
-        ax.set_ylabel(labels[w])
-        ax.grid(alpha=0.3)
-    axes[0].legend(fontsize=7)
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
+        ax.set(xlabel="smoothing radius / radius of the halo's matter at the start", ylabel=ylabel)
+        style.finish(fig, ax, style.part(path, name), "tidal torques", *where)
     return True
 
 
-def plot_axes(t, title, path):
-    """The median |cos| between the inertia tensor's axes and the tidal tensor's (all halos), and the cosine of the
-    predicted and final spins against halo mass."""
-    rows, ml, colors, cnt = _rows(t)
-    if not rows:
+def plot_axes(t, where, path):
+    """'<path>_tensors.png': the median |cos| between the inertia tensor's axes and the tidal tensor's (all halos);
+    '<path>_halos.png': the cosine of the predicted and final spins of every halo against its mass."""
+    if not _rows(t)[0]:
         return False
-    last = len(ml) - 1
-    fig, (a1, a2) = plt.subplots(1, 2, figsize=(11, 4.6))
-    m = np.asarray(t["axes_cos_median"][last], float)
-    im = a1.imshow(m, vmin=0, vmax=1, cmap="magma")
-    for i in range(3):
-        for j in range(3):
-            if np.isfinite(m[i, j]):
-                a1.text(j, i, f"{m[i, j]:.2f}", ha="center", va="center", color="white" if m[i, j] < 0.6 else "black")
-    a1.set_xticks(range(3))
-    a1.set_xticklabels([r"$e_1$ (fastest collapse)", "$e_2$", "$e_3$ (slowest)"], fontsize=8)
-    a1.set_yticks(range(3))
-    a1.set_yticklabels(["major", "intermediate", "minor"], fontsize=8)
-    a1.set_xlabel("tidal tensor's axes")
-    a1.set_ylabel("Lagrangian inertia tensor's axes")
-    a1.set_title("median |cos| (random: 0.5)", fontsize=10)
-    fig.colorbar(im, ax=a1)
+    fig, ax = style.map_figure()
+    m = np.asarray(t["axes_cos_median"][-1], float)
+    shown = ax.imshow(m, vmin=0, vmax=1, cmap="magma")
+    for i, j in zip(*np.nonzero(np.isfinite(m))):
+        ax.text(j, i, f"{m[i, j]:.2f}", ha="center", va="center", color="white" if m[i, j] < 0.6 else "black")
+    ax.set_xticks(range(3), ["fastest", "intermediate", "slowest"])
+    ax.set_yticks(range(3), ["long", "intermediate", "short"], rotation=90, va="center")
+    ax.set(xlabel="axis of the tides, by collapse", ylabel="axis of the halo's matter at the start")
+    fig.colorbar(shown, ax=ax, label="median |cos| of the angle (random: 0.5)", fraction=0.046, pad=0.04)
+    style.title(ax, "tidal torques", *where)
+    style.save_figure(fig, style.part(path, "tensors"))
+
     ok = t["halo_usable"].astype(bool) & np.isfinite(t["cos_ttt_final"])
-    a2.scatter(t["halo_mass_msun"][ok], t["cos_ttt_final"][ok], s=5, alpha=0.4, color="tab:red", label="TTT vs final")
-    a2.scatter(t["halo_mass_msun"][ok], t["cos_ttt_ic"][ok], s=5, alpha=0.4, color="tab:blue", label="TTT vs initial")
-    a2.axhline(0, color="gray", lw=0.7, ls=":")
-    a2.set_xscale("log")
-    a2.set_xlabel(f"halo mass ({t['@mass']}) [$M_\\odot$]")
-    a2.set_ylabel("cos angle")
-    a2.legend(fontsize=7, markerscale=2)
-    a2.grid(alpha=0.3)
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
+    fig, ax = style.line_figure()
+    ax.scatter(t["halo_mass_msun"][ok], t["cos_ttt_final"][ok], s=6, alpha=0.5, lw=0, color=style.COLORS[1])
+    style.level(ax, 0)
+    ax.set_xscale("log")
+    ax.set(xlabel="halo mass [$M_⊙$]", ylabel="cos of the angle between predicted and final spin", ylim=(-1.02, 1.02))
+    style.finish(fig, ax, style.part(path, "halos"), "tidal torques", *where)
     return True
 
 
@@ -266,13 +186,14 @@ def summary(t) -> str:
             f"{s[names.index('t_lin_ttt'), 0]:.2f} (TTT)")
 
 
-def draw(t, base, title) -> list:
-    """The figures of one table at '<base>_<suffix>.png'; the suffixes drawn."""
+def draw(t, base, sim) -> list:
+    """The figures of one table at '<base>_<suffix>_<name>.png'; the suffixes drawn."""
     base = Path(base)
     base.parent.mkdir(parents=True, exist_ok=True)
+    where = (sim, style.at_redshift(float(t["@redshift"])))
     return [suffix for suffix, fn in (("alignment", plot_alignment), ("amplitude", plot_amplitude),
                                       ("scales", plot_scales), ("axes", plot_axes))
-            if fn(t, title, Path(f"{base}_{suffix}.png"))]
+            if fn(t, where, Path(f"{base}_{suffix}.png"))]
 
 
 # ---------------------------------------------------------------------------------------------------------- main
@@ -322,8 +243,7 @@ def main(argv=None):
         kind = f"{t['@halos']}_{t['@tidal_from']}"
         base = out_dir / f"tidal_torque_{kind}_z{z:.2f}"
         work.replace(f"{base}.h5")
-        title = f"{args.sim}  z = {z:.2f}  ({int(t['@n_usable'])} {t['@halos']}, ICs z = {float(t['@z_ic']):.0f})"
-        drawn = draw(t, base, title)
+        drawn = draw(t, base, args.sim)
         print(f"    {summary(t)}")
         print(f"    -> {base}.h5 and {', '.join(drawn) or 'no'} figures")
         written.append(base)

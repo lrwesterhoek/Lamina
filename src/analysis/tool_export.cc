@@ -228,7 +228,7 @@ std::vector<Prov> provenance(const OutputInput& in, const CatalogueResult& cr, c
     num("cut_min_axis_cells", s.min_axis_cells);
     num("cut_max_axis_sigma", s.max_axis_sigma);
     num("cut_max_axis_box_frac", s.max_axis_box_frac);
-    str("void_gate", o.gate);
+    str("void_gate", void_gate(o));
     num("r_v_step_sigma", s.rv_step_sigma);
     num("r_v_max_sigma", s.rv_max_sigma);
     ent("r_v_dirs", s.rv_dirs);

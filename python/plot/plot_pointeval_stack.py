@@ -1,6 +1,6 @@
 """Render a STACK ('lamina stack', point or exact): one slice, the plane through the stack across the
-slices, a thick-slab mean of a range of slices, or a movie that flies through every slice. Styled like the
-'--sample-points' maps (dtfelib.pointeval: the same colour maps and ranges), at the stack's native resolution.
+slices, a thick-slab mean of a range of slices, or a movie that flies through every slice. Drawn like the
+'--sample-points' maps (dtfelib.pointeval: the same colours and ranges), at the stack's native resolution.
 
     python3 plot/plot_pointeval_stack.py STACK --slice 255                      # one slice, every stored field
     python3 plot/plot_pointeval_stack.py STACK --at 37.5 --fields density       # the slice nearest 37.5 along the axis
@@ -25,6 +25,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 import numpy as np  # noqa: E402
 
+from dtfelib import figures as style  # noqa: E402
 from dtfelib import pointeval as PE  # noqa: E402
 from dtfelib import lamina  # noqa: E402
 from dtfelib.cli import new_parser  # noqa: E402
@@ -32,13 +33,14 @@ from dtfelib.cli import new_parser  # noqa: E402
 MOVIE_SAMPLE = 16          # slices the movie's fixed colour range is taken from
 
 
-def style(name: str):
-    """(title, colormap, norm kind, colorbar label, lift) for a stack field, as dtfelib.pointeval draws it."""
-    if name == "caustic":
-        return "Fold caustics", "gray_r", "fold", "on a fold (both parities)", 0.0
-    title, cmap, kind, label = PE.STYLES[name]
-    lift = 0.0 if (name in PE.NULL_AT_BOTTOM or kind == "signed") else PE.CMAP_LIFT
-    return title, cmap, kind, label, lift
+STYLES = {**PE.STYLES, "caustic": ("caustic", "fold")}
+
+style.apply()
+
+
+def heading(name: str) -> str:
+    """The field's name over its map."""
+    return style.MAP_LABELS[STYLES[name][0]].split(" [")[0]
 
 
 class Stack:
@@ -77,40 +79,23 @@ class Stack:
 
 
 def norm_for(name: str, sample: np.ndarray):
-    title, cmap_name, kind, label, lift = style(name)
-    if kind == "fold":
-        import matplotlib.colors as colors
-        cmap = plt.get_cmap(cmap_name)
-        return cmap, colors.Normalize(vmin=0.0, vmax=1.0)
-    return PE.norm_and_cmap(kind, cmap_name, sample, lift=lift)
+    kind = STYLES[name][1]
+    return plt.Normalize(0, 1) if kind == "fold" else PE.colour_norm(kind, sample)
 
 
-def draw(data, extent, name, title, xlabel, ylabel, path, cmap=None, norm=None, dpi_px=None):
-    """One map at native resolution (dpi so the data area gets one output pixel per sample)."""
-    ttl, cmap_name, kind, cb_label, lift = style(name)
-    if cmap is None:
-        cmap, norm = norm_for(name, data)
-    w_in = 8.0
-    h_in = max(3.0, min(12.0, w_in * (extent[3] - extent[2]) / max(extent[1] - extent[0], 1e-9) + 1.0))
-    fig, ax = plt.subplots(figsize=(w_in, h_in))
-    im = ax.imshow(data, origin="lower", extent=extent, cmap=cmap, norm=norm, interpolation="nearest", aspect="equal")
-    ax.set_title(title, fontsize=PE.TITLE_FONTSIZE)
-    ax.set_xlabel(xlabel, fontsize=PE.LABEL_FONTSIZE)
-    ax.set_ylabel(ylabel, fontsize=PE.LABEL_FONTSIZE)
-    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-    cbar.set_label(cb_label, fontsize=PE.LABEL_FONTSIZE)
-    fig.tight_layout()
-    ax_w_in = ax.get_position().width * fig.get_size_inches()[0]
-    dpi = max(PE.MIN_DPI, int(np.ceil((dpi_px or data.shape[1]) / max(ax_w_in, 1e-6))))
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(path, dpi=dpi, bbox_inches="tight")
-    plt.close(fig)
+def draw(data, extent, name, where, xlabel, ylabel, path):
+    """One map at native resolution (dpi so the data area gets one output pixel per sample); 'where' and more: its title."""
+    fig, ax = style.map_figure((extent[3] - extent[2]) / max(extent[1] - extent[0], 1e-9))
+    style.field_image(ax, data, extent, STYLES[name][0], norm_for(name, data), interpolation="nearest")
+    ax.set(xlabel=xlabel, ylabel=ylabel)
+    style.title(ax, heading(name), *where)
+    style.save_figure(fig, path, PE.native_dpi(ax, data.shape[1]))
     print(f"  wrote {path}  ({data.shape[1]} x {data.shape[0]} samples)")
 
 
-def zlabel(st: Stack) -> str:
-    z = f"redshift {st.redshift:.2f}" if st.redshift is not None else ""
-    return f"{z}, exact cell averages" if st.method == "exact" else z
+def about(st: Stack) -> tuple:
+    """The title's last parts: the redshift, and what the values are where they are cell averages."""
+    return style.at_redshift(st.redshift), "exact cell averages" if st.method == "exact" else ""
 
 
 def main(argv=None) -> int:
@@ -156,17 +141,16 @@ def main(argv=None) -> int:
         s = st.side
         if key == "v":
             pos = s["v0"] + frac * (s["v1"] - s["v0"])
-            extent, xl, tag = [s["u0"], s["u1"], s["w0"], s["w1"]], f"{u.upper()} [Mpc]", f"{v}{pos:.2f}"
+            extent, xl, across = [s["u0"], s["u1"], s["w0"], s["w1"]], f"{u} [Mpc]", v
         else:
             pos = s["u0"] + frac * (s["u1"] - s["u0"])
-            extent, xl, tag = [s["v0"], s["v1"], s["w0"], s["w1"]], f"{v.upper()} [Mpc]", f"{u}{pos:.2f}"
+            extent, xl, across = [s["v0"], s["v1"], s["w0"], s["w1"]], f"{v} [Mpc]", u
         if not done.all():
             print(f"  note: {int((~done).sum())} of {st.slices} slices are not written yet; they show as the floor colour")
         t = st.maps("--cut", f"{key}={frac!r}", "--fields", *names)
         for n in names:
-            data = np.asarray(t[n])
-            draw(data, extent, n, f"PS-DTFE {style(n)[0]} ({tag.replace(u, u + ' = ').replace(v, v + ' = ')}, {zlabel(st)})",
-                 xl, f"{w.upper()} [Mpc]", out / f"stack_{n}_cut_{tag}.png")
+            draw(np.asarray(t[n]), extent, n, (f"{across} = {pos:.2f} Mpc", *about(st)), xl, f"{w} [Mpc]",
+                 out / f"stack_{n}_cut_{across}{pos:.2f}.png")
         return 0
 
     if args.project is not None:
@@ -174,12 +158,11 @@ def main(argv=None) -> int:
         if not (0 <= k0 < k1 <= st.slices):
             sys.exit(f"--project needs 0 <= K0 < K1 <= {st.slices}")
         c = st.coords
-        span = f"{w} {c[k0]:.2f}..{c[k1 - 1]:.2f}"
+        span = f"mean over {w} = {c[k0]:.2f} – {c[k1 - 1]:.2f} Mpc"
         t = st.maps("--mean", k0, k1, "--fields", *names)
         for n in names:
-            data = np.asarray(t[n])
-            draw(data, st.extent, n, f"PS-DTFE {style(n)[0]} (mean of slices {k0}..{k1 - 1}, {span}, {zlabel(st)})",
-                 f"{u.upper()} [Mpc]", f"{v.upper()} [Mpc]", out / f"stack_{n}_project_{k0}_{k1}.png")
+            draw(np.asarray(t[n]), st.extent, n, (span, *about(st)), f"{u} [Mpc]", f"{v} [Mpc]",
+                 out / f"stack_{n}_project_{k0}_{k1}.png")
         return 0
 
     k = st.index_of(args.at) if args.at is not None else (st.slices // 2 if args.slice is None else args.slice)
@@ -189,9 +172,8 @@ def main(argv=None) -> int:
         sys.exit(f"slice {k} is not written yet ({int(done.sum())} of {st.slices} are)")
     t = st.maps("--slice", k, "--fields", *names)
     for n in names:
-        data = np.asarray(t[f"{n}_{k}"])
-        draw(data, st.extent, n, f"PS-DTFE {style(n)[0]} ({w} = {st.coords[k]:.3f} Mpc, {zlabel(st)})",
-             f"{u.upper()} [Mpc]", f"{v.upper()} [Mpc]", out / f"stack_{n}_slice{k:04d}.png")
+        draw(np.asarray(t[f"{n}_{k}"]), st.extent, n, (f"{w} = {st.coords[k]:.2f} Mpc", *about(st)), f"{u} [Mpc]", f"{v} [Mpc]",
+             out / f"stack_{n}_slice{k:04d}.png")
     return 0
 
 
@@ -224,23 +206,19 @@ def movie(st: Stack, names, out: Path, args) -> int:
                 tb = st.maps("--slice", *batch, "--fields", n)
                 cache.update({kk: np.asarray(tb[f"{n}_{kk}"]) for kk in batch})
             return cache[k]
-        cmap, norm = norm_for(n, sample)
+        norm = norm_for(n, sample)
         h_px = int(args.movie_px)
         fig = plt.figure(figsize=(h_px / 100 * 1.15, h_px / 100), dpi=100)
         ax = fig.add_axes([0.06, 0.07, 0.78, 0.86])
-        first = frame_data(ks[0])
-        im = ax.imshow(first, origin="lower", extent=st.extent, cmap=cmap, norm=norm, interpolation="antialiased")
-        ax.set_xlabel(f"{u.upper()} [Mpc]")
-        ax.set_ylabel(f"{v.upper()} [Mpc]")
         cax = fig.add_axes([0.86, 0.07, 0.025, 0.86])
-        fig.colorbar(im, cax=cax).set_label(style(n)[3])
-        ttl = ax.set_title("")
+        im = style.field_image(ax, frame_data(ks[0]), st.extent, STYLES[n][0], norm, cax=cax)
+        ax.set(xlabel=f"{u} [Mpc]", ylabel=f"{v} [Mpc]")
 
         def frame(i):
             k = ks[i]
-            im.set_data(frame_data(k))
-            ttl.set_text(f"PS-DTFE {style(n)[0]}  {w} = {st.coords[k]:7.3f} Mpc  ({zlabel(st)})")
-            return im, ttl
+            im.set_data(style.drawn_values(frame_data(k), norm))
+            style.title(ax, heading(n), f"{w} = {st.coords[k]:7.3f} Mpc", *about(st))
+            return im,
 
         anim = animation.FuncAnimation(fig, frame, frames=len(ks), blit=False)
         path = out / f"stack_{n}_movie.{ext}"

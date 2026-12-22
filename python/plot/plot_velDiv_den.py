@@ -8,9 +8,6 @@ import tempfile
 from pathlib import Path
 
 import numpy as np
-import matplotlib.pyplot as plt
-import matplotlib.colors as colors
-from dtfelib.figures import save_figure
 from dtfelib import lamina
 from dtfelib.cli import make_parser, snapdir_path, add_ps_gradient_arg
 from dtfelib.cli import snapshot_series, run_series, report_series
@@ -21,8 +18,6 @@ style.apply()
 
 OUTPUT_DIR = config.figures_path('veldiv')
 
-AXIS_UNITS = config.AXIS_UNITS
-VELOCITY_UNITS = config.VELOCITY_UNITS
 LINEAR_REGIME_RANGE = (-0.5, 1.0)
 
 SAMPLE_SIZE = 100000
@@ -54,124 +49,32 @@ def veldiv_table(snapdir, redshift, args, work):
     return t, dtype
 
 
-def setup_symmetric_normalizations(delta_slice, velDiv_slice, residual_slice):
-    delta_norm = style.norm_signed_linear(data=delta_slice)
-    velDiv_norm = style.norm_signed_linear(data=velDiv_slice)
-    residual_norm = colors.Normalize(vmin=velDiv_norm.vmin, vmax=velDiv_norm.vmax)
-    return delta_norm, velDiv_norm, residual_norm
+def plot_slices(t, d, box_size, redshift, plane_dir):
+    """The middle slice of the density contrast, the divergence and what the linear fit leaves of it, each file a map; the
+    last two share one colour range."""
+    plane = SLICE_PLANES[d]['name']
+    delta, divergence, residual = (t[f'{k}_slice{d}'].T for k in ('delta', 'divergence', 'residual'))
+    style.slice_map(delta, box_size, d, 'delta', plane_dir / f"density_contrast_{plane}_z{redshift:.2f}.png",
+                    norm=style.norm_signed_linear(data=delta), redshift=redshift)
+    norm = style.norm_signed_linear(data=divergence)
+    style.slice_map(divergence, box_size, d, 'divergence', plane_dir / f"velocity_divergence_{plane}_z{redshift:.2f}.png",
+                    norm=norm, redshift=redshift)
+    style.slice_map(residual, box_size, d, 'divergence', plane_dir / f"residual_field_{plane}_z{redshift:.2f}.png",
+                    norm=norm, redshift=redshift, name="velocity divergence, linear fit taken off", label="∇·v − slope × δ [km/s/Mpc]")
 
-def create_density_plot(delta_slice, slice_dim, box_size, delta_norm, redshift, output_path):
-    fig, ax = plt.subplots(1, 1, figsize=(8, 7))
 
-    im = ax.imshow(delta_slice.T, origin='lower', cmap=style.CMAP['delta_raw'], norm=delta_norm,
-                   extent=[0, box_size, 0, box_size])
+def create_linear_fit_plot(delta_sample, velDiv_sample, slope_reg, slope_theory, delta_range, redshift, output_path):
+    fig, ax = style.line_figure()
+    ax.scatter(delta_sample, velDiv_sample, s=1, color='0.75', linewidths=0, rasterized=True)
+    x = np.array(delta_range)
+    ax.plot(x, slope_reg * x, lw=1.8, label=f"linear fit, slope {slope_reg:.1f}")
+    ax.plot(x, slope_theory * x, "--", lw=1.8, label=f"linear theory, slope {slope_theory:.1f}")
+    top = max(abs(slope_reg), abs(slope_theory)) * max(abs(x)) * 1.5
+    ax.set(xlabel=style.MAP_LABELS['delta'], ylabel=style.MAP_LABELS['divergence'], xlim=delta_range, ylim=(-top, top))
+    style.legend(ax)
+    style.title(ax, "velocity divergence against density", style.at_redshift(redshift))
+    style.save_figure(fig, output_path / f"linear_fit_z{redshift:.2f}.png")
 
-    plane_info = SLICE_PLANES[slice_dim]
-    title = "Density Contrast δ"
-    if redshift is not None:
-        title += f" (z={redshift:.2f})"
-    style.set_title(ax, title, fontsize=14)
-    ax.set_xlabel(f"{plane_info['axis_labels'][0]} [{AXIS_UNITS}]")
-    ax.set_ylabel(f"{plane_info['axis_labels'][1]} [{AXIS_UNITS}]")
-
-    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04,
-                        ticks=style.norm_ticks(delta_norm))
-    cbar.set_label("δ")
-
-    ax.set_aspect('equal')
-    plt.tight_layout()
-
-    plane_name = plane_info['name']
-    filepath = output_path / f"density_contrast_{plane_name}_z{redshift:.2f}.png"
-    save_figure(fig, filepath, bbox_inches='tight', facecolor='white')
-    plt.close(fig)
-
-def create_velocity_divergence_plot(velDiv_slice, slice_dim, box_size, velDiv_norm, redshift, output_path):
-    fig, ax = plt.subplots(1, 1, figsize=(8, 7))
-
-    im = ax.imshow(velDiv_slice.T, origin='lower', cmap=style.CMAP['divergence'], norm=velDiv_norm,
-                   extent=[0, box_size, 0, box_size])
-
-    plane_info = SLICE_PLANES[slice_dim]
-    title = "Velocity Divergence"
-    if redshift is not None:
-        title += f" (z={redshift:.2f})"
-    style.set_title(ax, title, fontsize=14)
-    ax.set_xlabel(f"{plane_info['axis_labels'][0]} [{AXIS_UNITS}]")
-    ax.set_ylabel(f"{plane_info['axis_labels'][1]} [{AXIS_UNITS}]")
-
-    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04,
-                        ticks=style.norm_ticks(velDiv_norm))
-    cbar.set_label(f"{VELOCITY_UNITS}/{AXIS_UNITS}")
-
-    ax.set_aspect('equal')
-    plt.tight_layout()
-
-    plane_name = plane_info['name']
-    filepath = output_path / f"velocity_divergence_{plane_name}_z{redshift:.2f}.png"
-    save_figure(fig, filepath, bbox_inches='tight', facecolor='white')
-    plt.close(fig)
-
-def create_linear_fit_plot(delta_sample, velDiv_sample, slope_reg, slope_theory, 
-                          delta_range, redshift, output_path):
-    fig, ax = plt.subplots(1, 1, figsize=(8, 6))
-    
-    ax.scatter(delta_sample, velDiv_sample, s=1, alpha=0.5, color='lightblue')
-    
-    delta_min, delta_max = delta_range
-    x_fit = np.linspace(delta_min, delta_max, 100)
-    
-    ax.plot(x_fit, slope_reg * x_fit, color="red", linewidth=2, 
-            label=f"Linear Fit: {slope_reg:.2f}")
-    
-    ax.plot(x_fit, slope_theory * x_fit, color="green", linestyle="--", linewidth=2, 
-            label=f"Theory: {slope_theory:.2f}")
-    
-    ax.set_xlabel("Density Contrast δ")
-    ax.set_ylabel("Velocity Divergence (km/s/Mpc)")
-    
-    title = "Velocity Divergence vs Density Contrast δ"
-    if redshift is not None:
-        title += f" (z={redshift:.2f})"
-    style.set_title(ax, title, fontsize=14)
-    
-    ax.set_xlim([delta_min, delta_max])
-    
-    y_range = max(abs(slope_reg * delta_max), abs(slope_theory * delta_max)) * 1.5
-    ax.set_ylim([-y_range, y_range])
-    
-    ax.legend()
-    ax.grid(True, linestyle='--', alpha=0.7)
-    
-    plt.tight_layout()
-    filepath = output_path / f"linear_fit_z{redshift:.2f}.png"
-    save_figure(fig, filepath, bbox_inches='tight', facecolor='white')
-    plt.close(fig)
-
-def create_residual_plot(residual_slice, slice_dim, box_size, residual_norm, redshift, output_path):
-    fig, ax = plt.subplots(1, 1, figsize=(8, 7))
-
-    im = ax.imshow(residual_slice.T, origin='lower', cmap=style.CMAP['divergence'], norm=residual_norm,
-                   extent=[0, box_size, 0, box_size])
-
-    plane_info = SLICE_PLANES[slice_dim]
-    title = "Residual Field (∇·v - slope×δ)"
-    if redshift is not None:
-        title += f" (z={redshift:.2f})"
-    style.set_title(ax, title, fontsize=14)
-    ax.set_xlabel(f"{plane_info['axis_labels'][0]} [{AXIS_UNITS}]")
-    ax.set_ylabel(f"{plane_info['axis_labels'][1]} [{AXIS_UNITS}]")
-
-    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-    cbar.set_label(f"{VELOCITY_UNITS}/{AXIS_UNITS}")
-
-    ax.set_aspect('equal')
-    plt.tight_layout()
-
-    plane_name = plane_info['name']
-    filepath = output_path / f"residual_field_{plane_name}_z{redshift:.2f}.png"
-    save_figure(fig, filepath, bbox_inches='tight', facecolor='white')
-    plt.close(fig)
 
 def process_snapshot(snapshot, redshift, args):
     print(f"\nProcessing snapshot {snapshot} (z={redshift:.2f})")
@@ -214,21 +117,8 @@ def process_snapshot(snapshot, redshift, args):
         print("Creating plots for all planes")
         for slice_dim in SLICE_PLANES_TO_PLOT:
             plane_name = SLICE_PLANES[slice_dim]['name']
-            plane_dir = output_path / plane_name
-
             print(f"  Creating {plane_name} visualizations...")
-
-            delta_slice = t[f'delta_slice{slice_dim}']
-            velDiv_slice = t[f'divergence_slice{slice_dim}']
-            residual_slice = t[f'residual_slice{slice_dim}']
-
-            delta_norm, velDiv_norm, residual_norm = setup_symmetric_normalizations(
-                delta_slice, velDiv_slice, residual_slice
-            )
-
-            create_density_plot(delta_slice, slice_dim, box_size, delta_norm, redshift, plane_dir)
-            create_velocity_divergence_plot(velDiv_slice, slice_dim, box_size, velDiv_norm, redshift, plane_dir)
-            create_residual_plot(residual_slice, slice_dim, box_size, residual_norm, redshift, plane_dir)
+            plot_slices(t, slice_dim, box_size, redshift, output_path / plane_name)
 
         create_linear_fit_plot(delta_sample, velDiv_sample, slope_reg, slope_theory,
                              LINEAR_REGIME_RANGE, redshift, output_path)
@@ -296,39 +186,23 @@ def create_evolution_summary(results):
         pearson_rs = np.array(pearson_rs)[sorted_idx]
         residual_rmss = np.array(residual_rmss)[sorted_idx]
 
-        zp1 = 1.0 + redshifts
+        fig, ax = style.line_figure()
+        style.line(ax, 1 + redshifts, measured_slopes, label='measured')
+        style.line(ax, 1 + redshifts, theoretical_slopes, label='linear theory', ls="--", marker=None)
+        style.redshift_axis(ax, redshifts)
+        ax.set_ylabel('slope of ∇·v against δ [km/s/Mpc]')
+        style.legend(ax)
+        style.title(ax, "velocity divergence against density")
+        style.save_figure(fig, output_path / 'slope_evolution.png')
 
-        def _zaxis(ax):
-            ax.set_xscale('log')
-            ax.set_xticks([1, 2, 3, 6, 11, 21])
-            ax.set_xticklabels(['0', '1', '2', '5', '10', '20'])
-            ax.invert_xaxis()
-            ax.set_xlabel('Redshift $z$')
-
-        fig, ax1 = plt.subplots(figsize=style.FIGSIZE['single'])
-        ax1.plot(zp1, theoretical_slopes, 'g--', label='Theory', linewidth=2)
-        ax1.plot(zp1, measured_slopes, 'ro-', label='Measured', markersize=4)
-        _zaxis(ax1)
-        ax1.set_ylabel('Slope (km/s/Mpc)')
-        style.set_title(ax1, 'Evolution of Velocity Divergence-Density Slope')
-        ax1.legend()
-        ax1.grid(True, alpha=0.3)
-        plt.tight_layout()
-        save_figure(fig, output_path / 'slope_evolution.png',
-                    bbox_inches='tight')
-        plt.close(fig)
-
-        fig, ax2 = plt.subplots(figsize=style.FIGSIZE['single'])
-        ax2.plot(zp1, differences, 'bo-', markersize=4)
-        ax2.axhline(y=0, color='k', linestyle='--', alpha=0.5)
-        _zaxis(ax2)
-        ax2.set_ylabel('Difference from Theory (%)')
-        style.set_title(ax2, 'Relative Difference: (Measured - Theory) / Theory × 100%')
-        ax2.grid(True, alpha=0.3)
-        plt.tight_layout()
-        save_figure(fig, output_path / 'slope_deviation_evolution.png',
-                    bbox_inches='tight')
-        plt.close(fig)
+        fig, ax = style.line_figure()
+        style.line(ax, 1 + redshifts, differences / 100)
+        style.level(ax, 0)
+        style.redshift_axis(ax, redshifts)
+        style.percent(ax.yaxis)
+        ax.set_ylabel('slope, difference from linear theory')
+        style.title(ax, "velocity divergence against density")
+        style.save_figure(fig, output_path / 'slope_deviation_evolution.png')
 
         evolution_data_file = output_path / 'evolution_data.txt'
         with open(evolution_data_file, 'w') as f:

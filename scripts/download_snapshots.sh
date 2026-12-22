@@ -45,7 +45,19 @@ MODE="snapshot"                   # 'snapshot' or 'groupcat' (-c)
 # short default list from config.sh with the full redshift ladder.
 SNAPSHOTS=(1 2 3 4 5 8 13 17 21 25 33 40 50 67 72 78 84 91 99)
 
-# The key travels in a header: https only. Every failed fetch is counted and the exit status says so.
+# The key travels in a header: https only. wget reads that header from a file only this user can read, not from its
+# arguments, which every program on the machine can list (ps). --config replaces the user's own wgetrc: copied first.
+WGET_CONFIG=""
+trap '[ -n "${WGET_CONFIG}" ] && rm -f "${WGET_CONFIG}"' EXIT
+write_wget_config() {       # -> 1 when the file could not be written
+    WGET_CONFIG="$(mktemp "${TMPDIR:-/tmp}/lamina-wget.XXXXXX")" || return 1      # mktemp: mode 600
+    {
+        cat "${WGETRC:-${HOME}/.wgetrc}" 2>/dev/null && echo ""
+        printf 'header = API-Key: %s\n' "${API_KEY}"
+    } > "${WGET_CONFIG}"
+}
+
+# Every failed fetch is counted and the exit status says so.
 errors=0
 finish() {
     echo ""
@@ -121,14 +133,14 @@ fetched_none() {            # <dir> <glob>
 # plain http) and fetch exactly those links.
 fetch_listing() {           # <listing URL, no query> <dest dir>  -> 1 when the listing or a chunk failed
     local listing urls
-    listing="$(wget -q -O - --https-only --header="API-Key: ${API_KEY}" "$1?format=json")" || return 1
+    listing="$(wget --config="${WGET_CONFIG}" -q -O - --https-only "$1?format=json")" || return 1
     urls="$(printf '%s\n' "${listing}" | grep -o '"https\{0,1\}://[^"]*\.hdf5"' | tr -d '"' | sed 's|^http://|https://|')"
     [ -n "${urls}" ] || return 0            # nothing listed: fetched_none names it
     # the data host sometimes answers a chunk with a 403: try the list up to three times; -nc skips chunks already here.
     local try
     for try in 1 2 3; do
-        printf '%s\n' "${urls}" | wget -nc -nv --https-only --content-disposition \
-            --header="API-Key: ${API_KEY}" -P "$2" -i - && return 0
+        printf '%s\n' "${urls}" | wget --config="${WGET_CONFIG}" -nc -nv --https-only --content-disposition \
+            -P "$2" -i - && return 0
         [ "${try}" -lt 3 ] && echo "  a chunk failed; trying the listing again (attempt $((try + 1)) of 3)"
     done
     return 1
@@ -141,7 +153,8 @@ usage() {
     echo "  -i, --ics        download the initial conditions ics.hdf5 (whole simulation; snapshot list"
     echo "      ignored; '-Dark' is stripped for the API call -- ICs are served under the"
     echo "      baryonic run's name only)"
-    echo "  API key: -k/--api-key, TNG_API_KEY env, or ~/.tng_api_key file (recommended)."
+    echo "  API key: ~/.tng_api_key file (recommended), TNG_API_KEY env, or -k/--api-key (other programs on this"
+    echo "      machine can see it there while the download runs)."
 }
 
 # ---- Parse arguments ------------------------------------------------------
@@ -163,6 +176,7 @@ if [ -z "${API_KEY}" ]; then
     usage
     exit 1
 fi
+write_wget_config || { echo "Error: could not write wget's settings file in ${TMPDIR:-/tmp}." >&2; exit 1; }
 [ -z "${DATA_DIR}" ] && DATA_DIR="$(sim_dir "${SIMULATION}")"
 
 echo "Downloading TNG ${MODE} files..."
@@ -186,8 +200,7 @@ if [ "${MODE}" = "ics" ]; then
     echo "Downloading ics.hdf5 -> ${DATA_DIR} ..."
     mkdir -p "${DATA_DIR}"
     prune_incomplete "${DATA_DIR}" "ics.hdf5" || kept_error "ics.hdf5"
-    if wget -nc -nv --https-only --content-disposition \
-            --header="API-Key: ${API_KEY}" \
+    if wget --config="${WGET_CONFIG}" -nc -nv --https-only --content-disposition \
             -P "${DATA_DIR}" \
             "https://www.tng-project.org/api/${ICS_SIM}/files/ics.hdf5"; then
         echo "  ics.hdf5 downloaded successfully"

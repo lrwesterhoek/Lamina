@@ -8,9 +8,6 @@ import json
 from pathlib import Path
 
 import numpy as np
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 from matplotlib.colors import ListedColormap
 
 from dtfelib import lamina, settings
@@ -19,7 +16,7 @@ from dtfelib.cli import add_snaps_arg, add_out_arg
 from dtfelib import figures as style
 
 OUTPUT_DIR = Path(config.figures_path("caustic_skeleton"))
-CLASS_COLORS = ["#f2f2f2", "#d9e6f2", "#f2b134", "#e4572e", "#7b1e3b"]   # none, k=0, k=1, k=2, k=3
+CLASS_COLORS = ["white", *style.shades(4)[::-1]]                     # none, k=0, k=1, k=2, k=3
 CUMULATIVE = ("sheet", "line", "node")
 
 
@@ -128,57 +125,54 @@ def voids_of(t: dict):
             "shells": np.asarray(t["shells"], float)}
 
 
-def plot_skeleton(t, summ, voids, title, path):
-    """The class map of the middle z slice with the fold outlined, the components' sizes by rank, and per void the
-    shell fold fraction against the nearest sheet (with the random spheres' band)."""
-    ncol = 3 if voids is not None else 2
-    fig, axes = plt.subplots(1, ncol, figsize=(5.2 * ncol, 4.6))
-    ax = axes[0]
-    mid = int(t["@slice_index"])
-    im = ax.imshow(np.asarray(t["class_slice"]).T, origin="lower", cmap=ListedColormap(CLASS_COLORS), vmin=-0.5, vmax=4.5,
-                   interpolation="nearest")
-    ax.contour(np.asarray(t["fold_slice"]).T.astype(float), levels=[0.5], colors="k", linewidths=0.4)
-    cb = fig.colorbar(im, ax=ax, ticks=range(5), fraction=0.046)
-    cb.set_ticklabels(["none", "k=0", "k=1 wall", "k=2 filament", "k=3 node"])
-    ax.set_xlabel("x [cells]"); ax.set_ylabel("y [cells]")
-    style.set_title(ax, f"collapse class, slice z = {mid} (fold outlined)")
-    ax = axes[1]
-    for name, color in (("sheet", "#f2b134"), ("line", "#e4572e"), ("node", "#7b1e3b")):
+def plot_skeleton(t, summ, voids, sim, path):
+    """'<path>_map.png': the collapse classes of the middle z slice; '<path>_components.png': the components' sizes by rank;
+    '<path>_voids.png', with --per-void: the shell fold fraction against the nearest sheet, with the random spheres'
+    medians (mean +- std over the draws)."""
+    where = (sim, style.at_redshift(float(t["@redshift"])))
+    fig, ax = style.map_figure()
+    cells = np.asarray(t["class_slice"]).T
+    box = cells.shape[0] * summ["cell_mpc"]
+    im = ax.imshow(cells, origin="lower", cmap=ListedColormap(CLASS_COLORS), vmin=-0.5, vmax=4.5, extent=(0, box, 0, box), interpolation="nearest")
+    fig.colorbar(im, ax=ax, ticks=range(5)).set_ticklabels(["none", "k = 0", "wall", "filament", "node"])
+    style.slice_axes(ax, 2, box)
+    style.title(ax, "caustic skeleton", *where)
+    style.save_figure(fig, style.part(path, "map"))
+
+    fig, ax = style.line_figure()
+    for name, label, color in (("sheet", "walls", CLASS_COLORS[2]), ("line", "filaments", CLASS_COLORS[3]), ("node", "nodes", CLASS_COLORS[4])):
         sizes = np.asarray(summ["components"][name]["top_cells"], dtype=float)
         if sizes.size:
-            ax.plot(np.arange(1, len(sizes) + 1), sizes, "o-", color=color, label=f"{name} ({summ['components'][name]['n']} components)")
-    ax.set_xscale("log"); ax.set_yscale("log")
-    ax.set_xlabel("component rank"); ax.set_ylabel("size [cells]")
-    ax.grid(alpha=0.3, which="both"); ax.legend(fontsize=8)
-    style.set_title(ax, "the largest components")
-    if voids is not None:
-        ax = axes[2]
-        ok = np.isfinite(voids["dist_reff"])
-        ax.scatter(voids["fold"], voids["dist_reff"][ok] if ok.all() else np.where(ok, voids["dist_reff"], np.nan), s=8, alpha=0.6, color="#1f5fa8")
-        rl = r"$R_v$" if voids.get("radius") == "r_v" else r"$R_{\rm eff}$"
-        sh_ = voids.get("shells", np.array([1.0, 1.3]))
-        ax.set_xlabel(f"fold fraction of the {sh_[0]:g}-{sh_[-1]:g} {rl} shells")
-        ax.set_ylabel(f"distance to the nearest sheet [{rl}]")
-        null = summ.get("null")
-        if null:                                    # the random spheres' median, mean +- std over the draws
-            mf, md = null["metrics"]["fold"], null["metrics"]["dist_r"]
-            if _finite(mf["null_mean"]) and _finite(mf["null_std"]):
-                ax.axvspan(mf["null_mean"] - mf["null_std"], mf["null_mean"] + mf["null_std"], color="0.5", alpha=0.25,
-                           label="random spheres: median fold, mean $\\pm$ std")
-            if _finite(md["null_mean"]) and _finite(md["null_std"]):
-                ax.axhspan(md["null_mean"] - md["null_std"], md["null_mean"] + md["null_std"], color="tab:orange",
-                           alpha=0.2, label="random spheres: median distance")
-            ax.legend(fontsize=7)
-        ax.grid(alpha=0.3)
-        # 'distinct' from what was applied (summ['voids']), not from the radius, which would title --keep-overlaps
-        # under r_v 'distinct' and the distinct r_eff sample not
-        distinct = bool(summ.get("voids", {}).get("distinct", False))
-        style.set_title(ax, f"{len(voids['fold'])} {'distinct ' if distinct else ''}well-resolved voids "
-                            f"({int((~ok).sum())} beyond the cut-out)")
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    style.save_figure(fig, path)
-    plt.close(fig)
+            style.line(ax, np.arange(1, len(sizes) + 1), sizes * summ["cell_mpc"] ** 3, color=color, label=label)
+    ax.set_xscale("log")
+    ax.set_yscale("log")
+    style.log_ticks(ax.xaxis)
+    ax.set(xlabel="rank by size", ylabel="volume of the connected piece [Mpc³]")
+    style.finish(fig, ax, style.part(path, "components"), "caustic skeleton", *where)
+    if voids is None:
+        return
+    ok = np.isfinite(voids["dist_reff"])
+    if not ok.any():
+        print("    no void has a wall within the cut-out: no figure of the voids")
+        style.remove_figure(style.part(path, "voids"))
+        return
+    radius = "$R_v$" if voids.get("radius") == "r_v" else "$R_\\mathrm{eff}$"
+    shells = voids.get("shells", np.array([1.0, 1.3]))
+    fig, ax = style.line_figure()
+    ax.scatter(voids["fold"][ok], voids["dist_reff"][ok], s=10, alpha=0.7, lw=0, color=style.COLORS[0], label="one void")
+    if not ok.all():
+        print(f"    {int((~ok).sum())} of {len(ok)} voids have no wall within the cut-out: not on the figure")
+    null = summ.get("null")
+    if null:
+        fold, dist = null["metrics"]["fold"], null["metrics"]["dist_r"]
+        if all(_finite(m[k]) for m in (fold, dist) for k in ("null_mean", "null_std")):
+            ax.errorbar(fold["null_mean"], dist["null_mean"], xerr=fold["null_std"], yerr=dist["null_std"], fmt="o", ms=8,
+                        color=style.COLORS[1], label="median of random spheres")
+        if _finite(fold["void"]) and _finite(dist["void"]):
+            ax.plot(fold["void"], dist["void"], "o", ms=8, color=style.INK, label="median of the voids")
+    ax.set(xlabel=f"folded share of the shell at {shells[0]:g} – {shells[-1]:g} {radius}", ylabel=f"distance to the nearest wall / {radius}")
+    style.percent(ax.xaxis)
+    style.finish(fig, ax, style.part(path, "voids"), "walls around the voids", *where)
 
 
 def caustic_snapshots(sim, data_root, method, prefix):
@@ -302,7 +296,8 @@ def main():
             np.savez_compressed(f"{base}_voids.npz", **voids)
         else:                                       # no --per-void, or they failed: an earlier run's file is not this set's
             Path(f"{base}_voids.npz").unlink(missing_ok=True)
-        plot_skeleton(t, summ, voids, title, Path(f"{base}.png"))
+            style.remove_figure(f"{base}_voids.png")
+        plot_skeleton(t, summ, voids, args.sim, Path(f"{base}.png"))
         print(summary_text(summ, title))
         written.append(base)
     print(f"\n{len(written)} snapshot(s) under {out_dir}" + (f"; failed: {failed}" if failed else ""))

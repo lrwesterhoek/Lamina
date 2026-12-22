@@ -7,7 +7,7 @@ pipeline's products.voids(): on a synthetic snapshot folder (lognormal density, 
     float32 transform's rounding (lamina's default rules take it in double);
   * reused while grid and settings match (the path read from either progress line), and another smoothing
     (sigma_cells, as plot_smoothing_comparison asks) gives pipeline.build_void_catalog's minima at that smoothing;
-  * LAMINA_VOID_GATE=none reaches lamina as --gate none (its own file);
+  * LAMINA_VOID_GATE=ellipsoid reaches lamina as --gate ellipsoid (its own file);
   * plot_contour_filter's per-snapshot numbers come out of the lamina catalogue; a snapshot without grids is skipped.
 The field table ('lamina fields', dtfelib.lamina.fields_of) against the Python products it replaces:
   * the critical points (pipeline.find_critical_points): the same cells and values, the contrast's mean and spread
@@ -146,17 +146,18 @@ def t_other_smoothing():
     assert abs(float(cat["@sigma_cells"]) - 2.0) < 1e-12 if "@sigma_cells" in cat else True
 
 
-def t_gate_none():
+def t_gate():
     need_lamina()
     from dtfelib import lamina, config
-    config.VOID_GATE = "none"                # what LAMINA_VOID_GATE=none sets
+    config.VOID_GATE = "ellipsoid"           # what LAMINA_VOID_GATE=ellipsoid sets
     try:
-        seen = []
-        cat = lamina.voids_of(products(), say=seen.append)
+        seen_gated = []
+        gated = lamina.voids_of(products(), say=seen_gated.append)
     finally:
-        config.VOID_GATE = "ellipsoid"
-    assert any("gatenone" in s for s in seen), seen
-    gated = lamina.voids_of(products(), say=quiet)
+        config.VOID_GATE = "none"
+    seen = []
+    cat = lamina.voids_of(products(), say=seen.append)
+    assert any("gatenone" in s for s in seen) and not any("gatenone" in s for s in seen_gated), (seen, seen_gated)
     assert np.array_equal(cat["coords"], gated["coords"])
     assert not (gated["well_resolved"] & ~cat["well_resolved"]).any(), "the ungated set lost a resolved void"
 
@@ -303,7 +304,7 @@ for name, fn in (("voids_of reads lamina's catalogue as the Python catalogue's d
                  ("the same minima, contrasts and flags as products.voids(); eigenvalues to rounding", t_as_python),
                  ("reused while grid and settings match; the file named by either progress line", t_reuse_and_paths),
                  ("another smoothing (plot_smoothing_comparison) gives build_void_catalog's minima", t_other_smoothing),
-                 ("LAMINA_VOID_GATE=none reaches lamina as --gate none", t_gate_none),
+                 ("LAMINA_VOID_GATE=ellipsoid reaches lamina as --gate ellipsoid", t_gate),
                  ("plot_contour_filter's numbers from the lamina catalogue; no grids: skipped", t_script_numbers),
                  ("lamina fields: the critical points, eigenvalue slices, contrast and potential slices and the "
                   "potential's maxima of the Python products, to rounding", t_fields_as_python),

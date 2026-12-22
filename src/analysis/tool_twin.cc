@@ -12,6 +12,8 @@
 // In a Slurm job the run takes the job's CPUs, memory, MPI tasks and nodes, starts Gadget-4 with srun, and stops it
 // with restart files before the job's time limit (exit 75); '--continue' resumes it in the next job.
 // --check <TNG ICs>: the cross-correlation of the twin's initial density with TNG's own, per |k| band.
+// --invert: the mirror universe, the same random field with its sign flipped (Pontzen et al. 2016): every void of the
+// twin starts as a proto-cluster there and every cluster as a proto-void; 'lamina anti-halos' compares the two.
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -22,6 +24,7 @@
 #include <iostream>
 #include <iterator>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <tuple>
@@ -40,6 +43,7 @@
 
 #include "batch_job.h"
 #include "cli.h"
+#include "expansion.h"
 #include "groupcat.h"
 #include "h5util.h"
 #include "proc.h"
@@ -122,8 +126,9 @@ std::vector<double> cic_density(const std::string& file, int ng) {
     return rho;
 }
 
-// r(k) = Re<d1 d2*> / sqrt(<|d1|^2><|d2|^2>) over bands of |k| (fundamental modes); returns the 3-4 k_f band's r.
-double seed_check(const std::string& twin_ics, const std::string& tng_ics, int ng) {
+// r(k) = Re<d1 d2*> / sqrt(<|d1|^2><|d2|^2>) over bands of |k| (fundamental modes); returns the 3-4 k_f band's r
+// (a mirror universe's, --invert, is -1 where the twin's is 1: times -1 then).
+double seed_check(const std::string& twin_ics, const std::string& tng_ics, int ng, bool inverted) {
     say("seed check: the twin's initial density against TNG's own (cloud-in-cell, " + std::to_string(ng) + "^3)");
     std::vector<double> a = cic_density(twin_ics, ng), b = cic_density(tng_ics, ng);
     const int nz = ng / 2 + 1;
@@ -159,8 +164,19 @@ double seed_check(const std::string& twin_ics, const std::string& tng_ics, int n
         std::snprintf(line, sizeof line, "  |k| = %2d-%2d k_f (%7ld modes): r = %+.3f", bd[0], std::min(bd[1], ng / 2), modes, r);
         say(line);
     }
-    say(r34 > 0.9 ? "  the same perturbations as TNG's" : "  NOT the same perturbations as TNG's (seed, box or an odd particle count?)");
+    if (inverted) r34 = -r34;
+    say(r34 > 0.9 ? (inverted ? "  TNG's perturbations with the sign flipped (--invert)" : "  the same perturbations as TNG's")
+                  : std::string("  NOT ") + (inverted ? "TNG's perturbations with the sign flipped" : "the same perturbations as TNG's") +
+                        " (seed, box or an odd particle count?)");
     return r34;
+}
+
+// Whether an IC file holds the inverted field: monofonIC writes its DoInversion setting into the file. nullopt when
+// the file does not say (not monofonIC's).
+std::optional<bool> ics_inverted(const std::string& file) {
+    const auto v = h5_attr(file, "ICs_parameters", "Mode inversion");
+    if (!v || v->empty()) return std::nullopt;
+    return v->at(0) != 0.;
 }
 
 // What `lamina twin` starts from unless told otherwise, and why (measured on 64^3 and 128^3 twins at the TNG300
@@ -325,6 +341,40 @@ std::string shell_join(const std::vector<std::string>& words) {
     return s;
 }
 
+// The last snapshot in a twin's output folder ('--code pm --continue'): its file, number and scale factor
+struct LastSnapshot {
+    fs::path file;
+    int number = -1;
+    double a = 0.;
+};
+LastSnapshot last_snapshot(const fs::path& output, double box, double n3, double om, double ol, const DarkEnergy& de) {
+    LastSnapshot l;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(output, ec)) {
+        const std::string n = e.path().filename().string();
+        int k = -1, end = 0;
+        if (std::sscanf(n.c_str(), "snapshot_%d.hdf5%n", &k, &end) == 1 && end == int(n.size()) && k > l.number)
+            l.number = k, l.file = e.path();
+    }
+    if (l.number < 0) throw std::runtime_error("no restart file, and no snapshot in " + output.string() + ", to continue from");
+    h5::Id f = h5::open_file(l.file.string());
+    h5::Id hdr = h5::open_group(f, "Header");
+    l.a = h5::attr_doubles(hdr, "Time").at(0);
+    const double b = h5::attr_doubles(hdr, "BoxSize").at(0);
+    const double n = double(h5::shape_of(h5::open_dataset(f, "PartType1/Coordinates")).rows());
+    if (std::abs(b / box - 1.) > 1e-5 || n != n3)
+        throw std::runtime_error(l.file.string() + " is not of this twin (its box is " + std::to_string(b) + " with " +
+                                 std::to_string(int64_t(n)) + " particles): give the options the twin was made with");
+    if (h5::has_attr(hdr, "Omega0") && std::abs(h5::attr_doubles(hdr, "Omega0").at(0) - om) > 1e-4)
+        throw std::runtime_error(l.file.string() + " has another Omega_m than this run");
+    auto get = [&](const char* k, double none) { return h5::has_attr(hdr, k) ? h5::attr_doubles(hdr, k).at(0) : none; };
+    if (std::abs(get("OmegaLambda", ol) - ol) > 1e-4 || std::abs(get("DarkEnergyW0", -1.) - de.w0) > 1e-9 ||
+        std::abs(get("DarkEnergyWa", 0.) - de.wa) > 1e-9)
+        throw std::runtime_error(l.file.string() + " was made with other dark energy than this run: give the --w0 and --wa "
+                                 "or --no-dark-energy it was made with");
+    return l;
+}
+
 // Gadget-4 checks its run time after each step and stops at 0.85 x TimeLimitCPU (writing restart files): set so that
 // it stops 'reserve' seconds before the job ends (default 2% of the time left, at least 20 minutes, for the step
 // under way and the restart files); 1e9 outside a job with a limit
@@ -395,7 +445,9 @@ int run_twin(int argc, char** argv) {
     int particles = 0, lpt = 0, ranks = 0, ng = 64, threads = 0, pm_steps = 80;
     double pm_a_lin = 0.1, pm_filter_a = 0.1, pm_offset = -1.;
     int pm_meshes = 0;
-    bool write_only = false, ics_only = false, reuse_ics = false;
+    DarkEnergy de;
+    bool no_dark_energy = false;
+    bool write_only = false, ics_only = false, reuse_ics = false, invert = false;
     po::options_description opts(
         "lamina twin <folder> [--sim TNG300|TNG100|TNG50] [--particles N] [--redshifts LIST | --redshifts-of DIR]\n\n"
         "A twin of a TNG box started from a cubic lattice, for PS-DTFE's curved cells (TNG itself starts from a glass): "
@@ -407,16 +459,27 @@ int run_twin(int argc, char** argv) {
         ("box", po::value(&box), "the box in Mpc/h (with --sim custom)")
         ("seed", po::value(&seed), "the GenIC seed (with --sim custom)")
         ("particles", po::value(&particles), "particles per axis, EVEN (default: the -3 run's, rounded to even: 624, 456, 540)")
-        ("redshifts", po::value(&redshifts), "output redshifts, comma separated (default 0)")
+        ("redshifts", po::value(&redshifts), "output redshifts, comma separated (default 0); below 0 the future: "
+                                             "z = -0.5 is a = 2, 11 billion years from now (--redshifts=-0.5,-0.667)")
         ("redshifts-of", po::value(&sim_dir), "take the output redshifts from a simulation folder's snapshots on disk")
         ("snaps", po::value(&snaps), "with --redshifts-of: only these snapshot numbers (comma separated)")
         ("zstart", po::value(&zstart), kZstartHelp)
         ("lpt", po::value(&lpt), "monofonIC's LPT order, 1 to 3 (default 3 from z <= 100, else 2; TNG's ICs are order 1, same random field)")
+        ("invert", po::bool_switch(&invert), "the mirror universe: the same random field with its sign flipped, so voids start as "
+                                             "proto-clusters and clusters as proto-voids (in a folder of its own; 'lamina "
+                                             "anti-halos' matches the two)")
         ("transfer", po::value(&transfer), "monofonIC's transfer plugin: CLASS (default) or eisenstein")
         ("softening", po::value(&soft), "comoving softening in mean particle spacings (default 1/40; 1/20 with --accuracy loose)")
         ("code", po::value(&code), "the N-body code: gadget4 (default), swift, or pm (built in: a particle-mesh run with "
                                    "FastPM's step factors, tens of steps; halo interiors softer than a tree code's)")
-        ("pm-steps", po::value(&pm_steps), "with --code pm: the steps from the ICs to z = 0 (default 80)")
+        ("w0", po::value(&de.w0), "the dark energy's equation of state today, w(a) = w0 + wa (1 - a) (default -1, the "
+                                  "cosmological constant); with --code pm or swift. The initial conditions stay the "
+                                  "Lambda twin's, so sigma_8 today changes with it")
+        ("wa", po::value(&de.wa), "how the equation of state changes with the scale factor (default 0)")
+        ("no-dark-energy", po::bool_switch(&no_dark_energy), "with --code pm: no dark energy (nor curvature in its place): "
+                                                             "the same matter in an Einstein-de Sitter universe")
+        ("pm-steps", po::value(&pm_steps), "with --code pm: the steps from the ICs to z = 0 (default 80); past z = 0 "
+                                           "as long in log a as the last of them")
         ("pm-factor", po::value(&pm_arg), kPmFactorHelp)
         ("timesplit", po::value(&timesplit), kTimesplitHelp)
         ("rcut", po::value(&rcut), kRcutHelp)
@@ -435,7 +498,9 @@ int run_twin(int argc, char** argv) {
         ("memory-gb", po::value(&memory_arg), "the memory to plan for in GB, all nodes together (default: this machine's, "
                                               "or the Slurm job's): for settings written on a cluster's login node")
         ("continue", po::bool_switch(&resume), "go on with a Gadget-4 or --code pm run that stopped (a time limit, a power "
-                                               "cut, Ctrl-C) from its restart files; the settings already written are kept")
+                                               "cut, Ctrl-C) from its restart files; the settings already written are kept. "
+                                               "--code pm without a restart file: from the last snapshot in output/ to the "
+                                               "--redshifts after it")
         ("restart-minutes", po::value(&restart_minutes), "with --code pm: minutes between restart files (default 30; 24 "
                                                          "bytes a particle in pm/, removed at the end; 0: only at a "
                                                          "batch job's time limit)")
@@ -504,6 +569,14 @@ int run_twin(int argc, char** argv) {
             for (const char* o : {"pm-steps", "restart-minutes"})
                 if (vm.count(o)) throw std::runtime_error(std::string("--") + o + " goes with --code pm");
         }
+        if (no_dark_energy && !de.lambda()) throw std::runtime_error("--no-dark-energy goes without --w0 and --wa");
+        if (no_dark_energy && code != "pm") throw std::runtime_error("--no-dark-energy goes with --code pm");
+        if (!de.lambda() && code == "gadget4")
+            throw std::runtime_error("--w0 and --wa go with --code pm or swift (Gadget-4 has the cosmological constant only)");
+        if (!(de.w0 >= -3. && de.w0 <= -1. / 3) || !(de.w0 + de.wa >= -5. && de.w0 + de.wa <= -0.4))
+            throw std::runtime_error("--w0 takes -3 to -1/3, and w0 + wa -5 to -0.4 (above it the dark energy would already "
+                                     "slow the growth before the start, which the initial conditions leave out)");
+        const double omega_de = no_dark_energy ? 0. : kOl;
         if (timesplit != "on" && timesplit != "off") throw std::runtime_error("--timesplit takes on or off");
         if (pm_arg != "auto") {
             try {
@@ -538,8 +611,8 @@ int run_twin(int argc, char** argv) {
         // the particle-mesh run's restart file: --continue takes its settings, and refuses other ones given with it
         const fs::path pm_restart = fs::absolute(folder) / "pm" / "restart.hdf5";
         PmRestart at;
-        if (code == "pm" && resume) {
-            if (!fs::exists(pm_restart)) throw std::runtime_error("no restart files (" + pm_restart.string() + ") to continue from");
+        const bool stopped = code == "pm" && resume && fs::exists(pm_restart);   // else --continue: from the last snapshot
+        if (stopped) {
             at = read_pm_restart(pm_restart);
             auto other = [&](const std::string& what) {
                 return std::runtime_error(pm_restart.string() + " is of a run with other settings: " + what +
@@ -554,6 +627,9 @@ int run_twin(int argc, char** argv) {
                                                    std::tuple{"pm-filter-a", pm_filter_a, at.a_filter},
                                                    std::tuple{"pm-offset", pm_offset, at.offset}})
                 if (vm.count(name) && std::abs(given - had) > 1e-9) throw other(std::string("--") + name + " " + std::to_string(had));
+            if (std::abs(at.omega_l - omega_de) > 1e-9 || at.de.w0 != de.w0 || at.de.wa != de.wa)
+                throw other("the dark energy (--w0 " + std::to_string(at.de.w0) + " --wa " + std::to_string(at.de.wa) +
+                            (at.omega_l > 0 ? ")" : " --no-dark-energy)"));
             pm_steps = at.steps, pm_a_lin = at.a_lin, pm_filter_a = at.a_filter, pm_offset = at.offset;
         } else if (code == "pm" && !write_only && !ics_only && fs::exists(pm_restart)) {
             throw std::runtime_error("a stopped run's restart file is there (" + pm_restart.string() + "): --continue goes on "
@@ -561,7 +637,7 @@ int run_twin(int argc, char** argv) {
         }
         const fs::path ranks_file = fs::absolute(folder) / "gadget4" / "ranks";
         int ranks_before = 0;
-        if (resume) {
+        if (resume && code == "gadget4") {
             std::ifstream rf(ranks_file);
             rf >> ranks_before;
         }
@@ -586,12 +662,17 @@ int run_twin(int argc, char** argv) {
             if (zs.empty()) throw std::runtime_error("no snapshot redshifts found in " + sim_dir);
         } else {
             zs = parse_list(redshifts);
+            if (zs.empty()) throw std::runtime_error("--redshifts takes one or more redshifts, comma separated");
         }
         for (double z : zs)
-            if (z < 0 || z >= zstart) throw std::runtime_error("output redshifts must lie in [0, zstart)");
+            if (!(z >= -0.99 && z < zstart))
+                throw std::runtime_error("output redshifts must lie in [-0.99, zstart): below 0 is the future (a = 1 / (1 + z))");
         std::sort(zs.begin(), zs.end(), std::greater<double>());
         zs.erase(std::unique(zs.begin(), zs.end()), zs.end());
-        if (code == "pm" && resume) {
+        if (stopped) {
+            // (a stopped run that had itself gone on from a snapshot has the outputs after it)
+            if (at.first_output > 0)
+                zs.erase(std::remove_if(zs.begin(), zs.end(), [&](double z) { return 1. / (1. + z) <= at.a_start * (1. + 1e-6); }), zs.end());
             std::vector<double> had;   // the stopped run's outputs, high z to low
             for (double a : at.out_a) had.push_back(1. / a - 1.);
             std::sort(had.begin(), had.end(), std::greater<double>());
@@ -603,12 +684,47 @@ int run_twin(int argc, char** argv) {
         }
 
         const fs::path root = fs::absolute(folder);
+        // --code pm --continue: from the last snapshot to the redshifts after it, with the steps and the mesh of the
+        // run that made it (twin.json) unless given
+        LastSnapshot last;
+        std::optional<json::value> twin_json;
+        if (stopped && at.first_output > 0) {   // the stopped run had gone on from this snapshot
+            char name[64];
+            std::snprintf(name, sizeof name, "snapshot_%03d.hdf5", at.first_output - 1);
+            last.file = root / "output" / name, last.number = at.first_output - 1, last.a = at.a_start;
+            zstart = 1. / at.a_ics - 1.;
+            if (!fs::exists(last.file)) throw std::runtime_error("the run in " + pm_restart.string() + " began at " + last.file.string() + ", which is gone");
+            twin_json = read_json_file((root / "twin.json").string());
+        } else if (resume && code == "pm" && !stopped) {
+            twin_json = read_json_file((root / "twin.json").string());
+            if (const json::object* t = twin_json ? twin_json->if_object() : nullptr) {
+                if (const json::value* v = t->if_contains("zstart"); v && !vm.count("zstart")) zstart = v->to_number<double>();
+                if (const json::value* v = t->if_contains("pm_steps"); v && !vm.count("pm-steps")) pm_steps = v->to_number<int>();
+                if (const json::value* v = t->if_contains("pm_factor"); v && !vm.count("pm-factor") && t->contains("pm_steps"))
+                    pm_factor = v->to_number<double>(), pm_arg = "the twin's";
+                if (const json::value* v = t->if_contains("seed"); v && v->to_number<int64_t>() != seed)
+                    throw std::runtime_error("the twin in " + root.string() + " has seed " + std::to_string(v->to_number<int64_t>()) +
+                                             ": give the options it was made with");
+            }
+            last = last_snapshot(root / "output", box, double(particles) * particles * particles, kOm, omega_de, de);
+            zs.erase(std::remove_if(zs.begin(), zs.end(), [&](double z) { return 1. / (1. + z) <= last.a * (1. + 1e-6); }), zs.end());
+            if (zs.empty())
+                throw std::runtime_error("no output redshift after the last snapshot, " + last.file.string() + " (z = " +
+                                         std::to_string(1. / last.a - 1.) + "): give later ones with --redshifts");
+        }
         if (resume && code == "gadget4" && !fs::is_directory(root / "output" / "restartfiles"))
             throw std::runtime_error("no restart files in " + (root / "output" / "restartfiles").string() + " to continue from");
         // the settings are written once: a run that continues keeps them (Gadget-4 was compiled with its Config.sh)
         auto put = [&](const fs::path& p, const std::string& text) {
             if (!resume) write_file(p, text);
         };
+        // a twin and its mirror each keep a folder of their own: the second would overwrite the first's ICs and snapshots
+        if (const auto old = read_json_file((root / "twin.json").string()); old && old->is_object()) {
+            const auto* o = old->as_object().if_contains("inverted");
+            if ((o && o->is_bool() && o->as_bool()) != invert)
+                throw std::runtime_error(root.string() + " holds " + (invert ? "a twin that is not inverted" : "an inverted twin (--invert)") +
+                                         ": give the " + (invert ? "mirror" : "twin") + " a folder of its own");
+        }
         fs::create_directories(root / "ics");
         fs::create_directories(root / code);
         fs::create_directories(root / "output");
@@ -626,7 +742,7 @@ int run_twin(int argc, char** argv) {
             auto fits = [&](double fct, int meshes) {
                 return ram <= 0 || pm_memory_gb(n3, pm_mesh_size(fct, particles), meshes) <= 0.6 * ram;
             };
-            if (resume) {
+            if (stopped) {
                 pm_factor = double(at.mesh) / particles;
             } else if (pm_arg == "auto") {
                 pm_factor = 1.;
@@ -652,9 +768,9 @@ int run_twin(int argc, char** argv) {
         auto f6 = [&](double v) { std::snprintf(num, sizeof num, "%.6g", v); return std::string(num); };
 
         std::ostringstream conf;
-        conf << "# written by lamina twin: " << sim << " on a " << particles << "^3 lattice\n"
-             << "[setup]\nGridRes = " << particles << "\nBoxLength = " << f6(box) << "\nzstart = " << f6(zstart)
-             << "\nLPTorder = " << lpt << "\nDoBaryons = no\nDoBaryonVrel = no\nDoFixing = no\nDoInversion = no\nParticleLoad = sc\n\n"
+        conf << "# written by lamina twin: " << sim << " on a " << particles << "^3 lattice"
+             << (invert ? ", the initial field's sign flipped (--invert)" : "") << "\n[setup]\nGridRes = " << particles << "\nBoxLength = " << f6(box) << "\nzstart = " << f6(zstart)
+             << "\nLPTorder = " << lpt << "\nDoBaryons = no\nDoBaryonVrel = no\nDoFixing = no\nDoInversion = " << (invert ? "yes" : "no") << "\nParticleLoad = sc\n\n"
              << "[cosmology]\nParameterSet = none\nOmega_m = " << kOm << "\nOmega_b = " << kOb << "\nOmega_L = " << kOl
              << "\nH0 = " << 100 * kH << "\nn_s = " << kNs << "\nsigma_8 = " << kS8
              << "\nTcmb = 2.7255\nm_nu1 = 0.0\nN_ur = 3.046\nZeroRadiation = true\ntransfer = " << transfer << "\n"
@@ -689,7 +805,7 @@ int run_twin(int argc, char** argv) {
                 << "InitCondFile ics/ics\nOutputDir output"
                 << "\nSnapshotFileBase snapshot\nOutputListFilename gadget4/outputs.txt"
                 << "\nICFormat 3\nSnapFormat 3\nTimeLimitCPU 1e9\nCpuTimeBetRestartFile 7200\nMaxMemSize " << maxmem << "\n"
-                << "TimeBegin " << f6(1. / (1. + zstart)) << "\nTimeMax 1.0\nComovingIntegrationOn 1\n"
+                << "TimeBegin " << f6(1. / (1. + zstart)) << "\nTimeMax " << (zs.back() < 0 ? f6(1. / (1. + zs.back())) : "1.0") << "\nComovingIntegrationOn 1\n"
                 << "Omega0 " << kOm << "\nOmegaLambda " << kOl << "\nOmegaBaryon " << kOb << "\nHubbleParam " << kH << "\nHubble 100.0\n"
                 << "BoxSize " << f6(box) << "\nOutputListOn 1\nTimeBetSnapshot 0\nTimeOfFirstSnapshot 0\nTimeBetStatistics 0.05\n"
                 << "NumFilesPerSnapshot 1\nMaxFilesWithConcurrentIO 1\nErrTolIntAccuracy " << tol->int_acc << "\nCourantFac 0.3\n"
@@ -753,7 +869,8 @@ int run_twin(int argc, char** argv) {
               << "InternalUnitSystem:\n  UnitMass_in_cgs: 1.98841e43\n  UnitLength_in_cgs: 3.08567758e24\n"
               << "  UnitVelocity_in_cgs: 1e5\n  UnitCurrent_in_cgs: 1\n  UnitTemp_in_cgs: 1\n"
               << "Cosmology:\n  Omega_cdm: " << kOm - kOb << "\n  Omega_b: " << kOb << "\n  Omega_lambda: " << kOl
-              << "\n  h: " << kH << "\n  a_begin: " << f6(1. / (1. + zstart)) << "\n  a_end: 1.0\n"
+              << (de.lambda() ? std::string() : "\n  w_0: " + f6(de.w0) + "\n  w_a: " + f6(de.wa))
+              << "\n  h: " << kH << "\n  a_begin: " << f6(1. / (1. + zstart)) << "\n  a_end: " << (zs.back() < 0 ? f6(1. / (1. + zs.back())) : "1.0") << "\n"
               << "TimeIntegration:\n  dt_min: 1e-10\n  dt_max: " << tol->max_step << "\n"
               << "Gravity:\n  eta: " << tol->int_acc << "\n  MAC: adaptive\n  theta_cr: 0.7\n  epsilon_fmm: " << tol->fmm_eps
               << "\n  comoving_DM_softening: " << f6(eps / kH) << "\n  max_physical_DM_softening: " << f6(eps / kH)
@@ -773,17 +890,25 @@ int run_twin(int argc, char** argv) {
                       " params.yml > run.log 2>&1)\n";
         }
 
+        // the twin with other dark energy starts from the Lambda twin's initial conditions (its 'sigma_8' is theirs):
+        // the clustering it reaches
+        const bool lambda_twin = de.lambda() && !no_dark_energy;
+        const double d_lambda = growth_d(1., kOm, kOl);
+        const double s8_today = kS8 * growth_d(1., kOm, omega_de, de) / d_lambda;
+
         std::ostringstream js;
         js << "{\n  \"made_by\": \"lamina twin\",\n  \"sim\": \"" << sim << "\",\n  \"box_mpc_h\": " << f6(box)
            << ",\n  \"seed\": " << seed << ",\n  \"particles\": " << particles << ",\n  \"zstart\": " << f6(zstart)
-           << ",\n  \"lpt_order\": " << lpt << ",\n  \"transfer\": \"" << transfer << "\",\n  \"code\": \"" << code
+           << ",\n  \"inverted\": " << (invert ? "true" : "false") << ",\n  \"lpt_order\": " << lpt << ",\n  \"transfer\": \"" << transfer << "\",\n  \"code\": \"" << code
            << "\",\n  \"pm_mesh\": " << pm << ",\n  \"pm_factor\": " << f6(pm_factor) << ",\n  \"rcut\": " << f6(rcut)
            << ",\n  \"timesplit\": \"" << (code == "swift" ? "on" : timesplit) << "\",\n  \"accuracy\": \"" << accuracy << "\",\n  \"softening\": " << f6(soft) << ",\n"
            << (code == "pm" ? "  \"pm_steps\": " + std::to_string(pm_steps) + ",\n  \"pm_meshes\": " + std::to_string(pm_meshes) +
                                   ",\n  \"pm_filter_a\": " + f6(pm_filter_a) +
                                   ",\n  \"pm_offset\": " + f6(pm_offset) + ",\n" : std::string())
-           << "  \"cosmology\": {\"Omega_m\": " << kOm << ", \"Omega_b\": " << kOb << ", \"Omega_L\": " << kOl
-           << ", \"h\": " << kH << ", \"sigma_8\": " << kS8 << ", \"n_s\": " << kNs << "},\n"
+           << "  \"cosmology\": {\"Omega_m\": " << kOm << ", \"Omega_b\": " << kOb << ", \"Omega_L\": " << omega_de
+           << ", \"h\": " << kH << ", \"sigma_8\": " << kS8 << ", \"n_s\": " << kNs
+           << (lambda_twin ? std::string() : ", \"w0\": " + f6(de.w0) + ", \"wa\": " + f6(de.wa) +
+                                                 ", \"sigma_8_run\": " + f6(s8_today)) << "},\n"
            << "  \"lattice\": {\"ids\": \"(i n + j) n + k\", \"tiles\": 1},\n  \"length_unit\": \"Mpc/h\",\n"
            << "  \"redshifts\": [";
         for (size_t i = 0; i < zs.size(); ++i) js << (i ? ", " : "") << f6(zs[i]);
@@ -798,12 +923,23 @@ int run_twin(int argc, char** argv) {
         put(root / "run_twin.sh", sh.str());
         if (!resume) fs::permissions(root / "run_twin.sh", fs::perms::owner_exec, fs::perm_options::add);
 
-        say("lamina twin: " + sim + " (box " + f6(box) + " Mpc/h, seed " + std::to_string(seed) + ") on a " +
+        say("lamina twin: " + std::string(invert ? "the mirror universe of " : "") + sim + " (box " + f6(box) + " Mpc/h, seed " + std::to_string(seed) + ") on a " +
             std::to_string(particles) + "^3 lattice, spacing " + f6(spacing) + " Mpc/h, " + std::to_string(zs.size()) +
-            " outputs from z = " + f6(zs.front()) + " to " + f6(zs.back()) + "; from z = " + f6(zstart) + " (LPT order " +
-            std::to_string(lpt) + "), " + code + ", PM mesh " + std::to_string(pm) + "^3 (" + f6(pm_factor) +
+            " outputs from z = " + f6(zs.front()) + " to " + f6(zs.back()) + "; from " +
+            (last.number >= 0 ? last.file.filename().string() + " (z = " + f6(1. / last.a - 1.) + "), "
+                              : "z = " + f6(zstart) + " (LPT order " + std::to_string(lpt) + "), ") + code + ", PM mesh " + std::to_string(pm) + "^3 (" + f6(pm_factor) +
             " x particles" + (pm_arg == "auto" ? ", auto" : "") + "), " +
             (code == "pm" ? std::to_string(pm_steps) + " steps" : accuracy + " accuracy") + "; settings in " + root.string());
+        if (!lambda_twin) {
+            say("  dark energy: " + (no_dark_energy ? "none (the matter alone, H today " + f6(100 * kH * std::sqrt(kOm)) + " km/s/Mpc)"
+                                                    : "w0 = " + f6(de.w0) + ", wa = " + f6(de.wa)) +
+                "; the initial conditions are the Lambda twin's, so sigma_8 at z = 0 is " + f6(s8_today) + " instead of " + f6(kS8));
+            for (double z : zs) {   // the Lambda twin's epoch with the same linear growth, to compare at equal clustering
+                const double al = lambda_a_of_growth(growth_d(1. / (1. + z), kOm, omega_de, de), kOm);
+                say("  z = " + f6(z) + ": as much linear growth as the Lambda twin at " +
+                    (al > 0 ? "z = " + f6(1. / al - 1.) : std::string("no time (it never grows this far)")));
+            }
+        }
         auto g3 = [&](double v) { std::snprintf(num, sizeof num, "%.3g", v); return std::string(num); };
         say("  memory: about " + g3(need_gb) + " GB (at most " + g3(mem.worst) + ")" +
             (ram > 0 ? " of " + std::string(ram_whose) + g3(ram) + " GB" : "") + "; disk: about " +
@@ -811,6 +947,9 @@ int run_twin(int argc, char** argv) {
             (code == "pm" && restart_minutes > 0 ? ", and " + g3(24e-9 * n3) + " GB for a restart file every " +
                                                        g3(restart_minutes) + " min (twice that while one is replaced)"
                                                  : std::string()));
+        if (code == "pm" && zs.back() < -0.67)
+            say("  NOTE: haloes keep their physical size, so past a = 3 (z = -0.67) they shrink below the mesh, whose cells "
+                "grow with the box, and dissolve slowly: read the voids there, not the haloes");
         if (code == "gadget4")
             say("  Gadget-4: " + std::to_string(ranks) + " MPI ranks" + (nodes > 1 ? " on " + std::to_string(nodes) + " nodes" : "") +
                 (listeners ? " (" + std::to_string(listeners) + " listener ranks a node)" : "") + ", started with '" +
@@ -888,13 +1027,16 @@ int run_twin(int argc, char** argv) {
         }
         fs::current_path(root);
         if (resume)
-            say("  continuing from " + (code == "pm" ? pm_restart : root / "output" / "restartfiles").string());
+            say("  continuing from " + (code != "pm" ? root / "output" / "restartfiles" : stopped ? pm_restart : last.file).string());
         else if (reuse_ics && fs::exists(ics))
             say("  keeping " + ics.string());
         else
             run_logged({monofonic, (root / "ics" / "monofonic.conf").string()}, root / "ics" / "monofonic.log", "monofonIC");
         if (!resume && !fs::exists(ics)) throw std::runtime_error("monofonIC wrote no " + ics.string());
-        if (!resume && !check.empty() && seed_check(ics.string(), check, ng) <= 0.9)
+        if (const auto inv = ics_inverted(ics.string()); !resume && inv && *inv != invert)
+            throw std::runtime_error(ics.string() + " holds the " + (*inv ? "inverted" : "uninverted") + " field: run without --reuse-ics" +
+                                     (*inv ? ", or with --invert" : ""));
+        if (!resume && !check.empty() && seed_check(ics.string(), check, ng, invert) <= 0.9)
             throw std::runtime_error("the twin's initial field does not match TNG's: the N-body run not started");
         if (code == "swift" && !resume) add_swift_fields(ics.string());
         if (ics_only) return 0;
@@ -939,7 +1081,9 @@ int run_twin(int argc, char** argv) {
             PmRun pr;
             pr.ics = ics;
             pr.outdir = root / "output";
-            pr.omega_m = kOm, pr.omega_l = kOl;
+            pr.omega_m = kOm, pr.omega_l = omega_de;
+            pr.de = de;
+            if (!lambda_twin) pr.sigma8 = s8_today;
             pr.mesh = pm;
             pr.steps = pm_steps;
             pr.a_lin = pm_a_lin;
@@ -948,11 +1092,26 @@ int run_twin(int argc, char** argv) {
             pr.offset = pm_offset;
             for (double z : zs) pr.out_a.push_back(1. / (1. + z));
             std::sort(pr.out_a.begin(), pr.out_a.end());
-            if (resume) pr.out_a = at.out_a;
+            if (stopped) pr.out_a = at.out_a;
             pr.threads = threads;
+            if (last.number >= 0) {
+                pr.start = last.file;
+                pr.a_ics = 1. / (1. + zstart);
+                pr.first_output = last.number + 1;
+                if (json::object* t = twin_json ? twin_json->if_object() : nullptr) {   // the outputs of both runs
+                    std::vector<double> all_z = zs;
+                    if (const json::value* v = t->if_contains("redshifts"); v && v->is_array())
+                        for (const json::value& z : v->as_array())
+                            if (1. / (1. + z.to_number<double>()) <= last.a * (1. + 1e-6)) all_z.push_back(z.to_number<double>());
+                    std::sort(all_z.begin(), all_z.end(), std::greater<double>());
+                    (*t)["redshifts"] = json::array(all_z.begin(), all_z.end());
+                    if (const json::value* v = t->if_contains("code"); v && *v != "pm") (*t)["continued_with"] = "pm";
+                    write_file(root / "twin.json", py_json_dumps(*twin_json, 2) + "\n");
+                }
+            }
             pr.restart_file = pm_restart;
             pr.restart_every = 60. * restart_minutes;
-            pr.resume = resume;
+            pr.resume = stopped;
             // stop with a restart file before the batch job's time limit
             if (const double left = batch_job::seconds_left(); left > 0) {
                 const double reserve = time_reserve > 0 ? 60. * time_reserve : std::max(300., 0.02 * left);

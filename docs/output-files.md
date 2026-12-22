@@ -37,6 +37,16 @@ units, which run writes it, and how its coarse copy is made. A run's own list co
 | `.a_stream_n`, `.a_stream_rec` | With `--ps-cell-streams K`: each cell's stream count (uint32) and its streams' records (float32 x 5: ρ_s/ρ̄, volume fraction, vx vy vz; at most K a cell) |
 | `.a_cellStreams`, `.a_cellStreamsMajor`, `.a_stream1Den`, `.a_stream2Den`, `.a_stream1Share` | With `--ps-cell-streams`: the per-stream maps Explore shows (docs/running.md#per-stream-maps) |
 
+How much of the volume is multi-stream: an averaged count (`.a_streams`) is the cell's volume-weighted mean, 1 + 2f
+where a fold of three streams fills a share f of the cell. Count the cells with 2 or more: at least about half of such a
+cell lies in a fold, and the share hardly moves with the cell size. The cells above 1 are those a fold reaches at all,
+which is a statement about the grid as much as about the sheet. On a 64^3-particle box at z = 0, with cells of 1, 1/2
+and 1/4 particle spacing, 41%, 28% and 20% of the cells were above 1 but 10.8%, 10.6% and 10.6% at 2 or more. At
+z = 2, where the folds are thinner than a cell, that share still grew from 2.0% to 2.5%. The mean of the count over the
+box does not depend on the cells at all (1.084 there with all three), so use it to compare grids or redshifts.
+`./lamina convergence <output> --pair <other output>` writes both shares for the box and inside each void, for two
+PS-DTFE outputs of one snapshot (such as Delaunay against curved cells), beside the matched voids' sizes and shapes.
+
 `--ps-no-stream-average` and `--ps-no-mass-flux` leave the face gradient's extra grids out and lower the run's
 memory peak (in a periodic box the mean-flow grids stay the same to the byte). `--ps-no-diagnostics` leaves out
 `.hidden_streams`, `.tetTouch` and `.caustic` (4 B per cell less at the peak, 8 B in a window run, which writes
@@ -86,9 +96,9 @@ and `coarse<L>/<prefix>.coarse.json` instead: these are still read, and removed 
 ## The void catalogue
 
 After a run that wrote the density, the drivers run `./lamina voids <output root>` (`VOIDS=0`: not; see
-[building.md](building.md) for `make lamina`). It writes `<output root>.voids.h5` (`_avg<k>` in the name when the grid
-was averaged in k^3-cell blocks to fit in memory): the minima of the density contrast smoothed at 10 cells of a 512^3
-grid of the box, under `voids/` (cell `coords`, `positions_mpc`, Hessian `eigenvalues` (from double-precision
+[building.md](building.md) for `make lamina`). It writes `<output root>.voids_gatenone.h5` (`_avg<k>` in the name when
+the grid was averaged in k^3-cell blocks to fit in memory): the minima of the density contrast smoothed at 10 cells of a
+512^3 grid of the box, under `voids/` (cell `coords`, `positions_mpc`, Hessian `eigenvalues` (from double-precision
 transforms; `--python`: float32, as Python), `semi_axes` and `r_eff_mpc` at half the depth, `r_v_cells` where the
 shell-mean contrast first rises through 0, `r_v_delta08_cells` where the enclosed contrast rises through -0.8
 (`raw08_r_cells` on the raw density), `well_resolved`, `distinct`), and under `extrema/` the other fields' own: the
@@ -96,8 +106,14 @@ velocity divergence's and the potential's maxima and the single-stream regions. 
 attributes of the file; a run that changes the grids makes `./lamina voids` build it again, and `--python` writes the
 Python pipeline's catalogue. `--smoothing fourier` applies the same truncated Gaussian kernel in Fourier space (periodic
 boxes; the double-precision result rounded once, where the default float32 passes round at every pass; `_fourier` in
-the name, `smoothing` among the attributes); the default, `real`, is the Python pipeline's. Explore draws both, and the figure scripts take their voids from it (the void
-statistics through the `lamina` tables, the shape and field scripts through `dtfelib.lamina.voids_of`).
+the name, `smoothing` among the attributes); the default, `real`, is the Python pipeline's. `well_resolved` marks the
+underdense minima whose curvature semi-axes, 2/√|eigenvalue|, are at least a cell long and within a factor of 10 of one
+another, whatever the void's size. `--gate ellipsoid`, the default until 22 December 2026, also leaves out those with a
+semi-axis over 10 smoothing lengths or half the box, which are the largest voids (TNG300-3 at z = 0, 5.9 Mpc: 400
+distinct voids, 573 without that limit). Its file is `<output root>.voids.h5`, so catalogues from before stay as they
+are, and neither gate's file is read for the other. Explore draws both smoothings, and the figure scripts take their
+voids from it (the void statistics through the `lamina` tables, the shape and field scripts through
+`dtfelib.lamina.voids_of`).
 
 Where the grids' folder is not writable, and for every catalogue the app builds (Explore's outlines, the Runs tab's
 *Build void catalogue*, the Plots tab's *Void catalogue build*), the file goes in lamina's cache instead
@@ -136,6 +152,8 @@ the critical points' height pdf, fit and cdf, eigenvalue percentiles, tidal alig
 `./lamina shapes` (`plot_contour_filter`, `plot_shape_filter`, `plot_smoothing_comparison`: shape statistics,
 KDEs, contour levels, Gaussian fits, the GRF theory curves), `./lamina slices` (`plot_DTFE`, `plot_PS_DTFE`: the
 middle slices, arrows and their statistics), `./lamina skeleton` (`plot_caustic_skeleton`),
+`./lamina basins`, `./lamina convergence --pair` and `./lamina anti-halos` (`plot_void_basins`, `plot_void_pairs`,
+`plot_anti_halos`: these keep their table beside the figures),
 `./lamina pointmaps plane|stack` (`plot_pointeval*`: point-evaluated planes, a stack's slices and slab means), and
 `./lamina redshifts` (a simulation's snapshot -> redshift table, each snapshot folder's own header redshift and the
 box; `dtfelib.config` reads the box of a simulation it does not list and checks the ladder through it).

@@ -8,8 +8,6 @@ import math
 from pathlib import Path
 
 import numpy as np
-import matplotlib.pyplot as plt
-from dtfelib.figures import save_figure
 from dtfelib import config
 from dtfelib import figures as style
 from dtfelib import settings
@@ -21,47 +19,21 @@ style.apply()
 
 OUTPUT_DIR = config.figures_path('eigenvalues')
 
-AXIS_UNITS = config.AXIS_UNITS
-
 SLICE_PLANES_TO_PLOT = [0, 1, 2]
-
-
-
 SLICE_PLANES = config.SLICE_PLANES
 
+# file name -> (the slice in 'lamina fields', its name)
+FIELDS = {'lambda1': ('lambda1', 'smallest eigenvalue λ₁'), 'lambda2': ('lambda2', 'middle eigenvalue λ₂'),
+          'lambda3': ('lambda3', 'largest eigenvalue λ₃'), 'trace': ('trace', 'trace ∇²δ'),
+          'determinant': ('det', 'determinant λ₁λ₂λ₃')}
 
-def visualize_eigenvalue_slice(eigenvalue_slice, field_name, slice_dim, box_size, redshift=None,
-                               save_path=None, colormap=style.CMAP['divergence'], sim=None):
-    extent = [0, box_size, 0, box_size]
 
-    norm = style.norm_signed_log(
-        data=eigenvalue_slice, field='eigenvalue',
-        vmax=settings.series_vmax('eigenvalue', eigenvalue_slice, sim=sim))   # this simulation's series limits
+def visualize_eigenvalue_slice(eigenvalue_slice, name, slice_dim, box_size, save_path, redshift=None, sim=None):
+    """A slice of an eigenvalue of the density's Hessian, on this simulation's series limits."""
+    norm = style.norm_signed_log(field='eigenvalue', vmax=settings.series_vmax('eigenvalue', eigenvalue_slice, sim=sim))
+    style.slice_map(eigenvalue_slice.T, box_size, slice_dim, 'eigenvalue', save_path, norm=norm, redshift=redshift,
+                    name=f"{name} of the density's Hessian", label=name)
 
-    fig, ax = plt.subplots(figsize=(8, 7))
-    im = ax.imshow(eigenvalue_slice.T, origin='lower', cmap=colormap,
-                    norm=norm, extent=extent)
-
-    plane_info = SLICE_PLANES[slice_dim]
-    title = field_name
-    if redshift is not None:
-        title += f' (z={redshift:.2f})'
-
-    style.set_title(ax, title, fontsize=14)
-    ax.set_xlabel(f"{plane_info['axis_labels'][0]} [{AXIS_UNITS}]")
-    ax.set_ylabel(f"{plane_info['axis_labels'][1]} [{AXIS_UNITS}]")
-
-    cbar = fig.colorbar(im, ax=ax, fraction=0.046, pad=0.04)
-    cbar.set_label(field_name)
-
-    ax.set_aspect('equal')
-    plt.tight_layout()
-
-    if save_path:
-        save_figure(fig, save_path, bbox_inches='tight')
-        plt.close(fig)
-    else:
-        plt.show()
 
 def process_snapshot(snapshot, redshift, sim, method, prefix=None, data_root=None):
 
@@ -93,36 +65,9 @@ def process_snapshot(snapshot, redshift, sim, method, prefix=None, data_root=Non
 
             print(f"  Creating {plane_name} visualizations...")
 
-            es = eig_slices[slice_dim]
-            lambda1_slice = es['lambda1']
-            lambda2_slice = es['lambda2']
-            lambda3_slice = es['lambda3']
-            derived_fields = {'trace': es['trace'], 'determinant': es['det']}
-
-            visualize_eigenvalue_slice(
-                lambda1_slice, "λ₁ (Smallest Eigenvalue)", slice_dim, box_size, redshift=redshift, sim=sim,
-                save_path=plane_dir / f"lambda1_{plane_name}_z{redshift:.2f}.png"
-            )
-
-            visualize_eigenvalue_slice(
-                lambda2_slice, "λ₂ (Middle Eigenvalue)", slice_dim, box_size, redshift=redshift, sim=sim,
-                save_path=plane_dir / f"lambda2_{plane_name}_z{redshift:.2f}.png"
-            )
-
-            visualize_eigenvalue_slice(
-                lambda3_slice, "λ₃ (Largest Eigenvalue)", slice_dim, box_size, redshift=redshift, sim=sim,
-                save_path=plane_dir / f"lambda3_{plane_name}_z{redshift:.2f}.png"
-            )
-
-            visualize_eigenvalue_slice(
-                derived_fields['trace'], "Trace (∇²δ)", slice_dim, box_size, redshift=redshift, sim=sim,
-                save_path=plane_dir / f"trace_{plane_name}_z{redshift:.2f}.png"
-            )
-
-            visualize_eigenvalue_slice(
-                derived_fields['determinant'], "Determinant", slice_dim, box_size, redshift=redshift, sim=sim,
-                save_path=plane_dir / f"determinant_{plane_name}_z{redshift:.2f}.png"
-            )
+            for stem, (key, name) in FIELDS.items():
+                visualize_eigenvalue_slice(eig_slices[slice_dim][key], name, slice_dim, box_size, redshift=redshift, sim=sim,
+                                           save_path=plane_dir / f"{stem}_{plane_name}_z{redshift:.2f}.png")
 
         return stats_row
 
@@ -141,28 +86,17 @@ def create_evolution_summary(rows):
         return
     print("\nCreating evolution summary")
     rows.sort(key=lambda r: -r['z'])
-    zp1 = np.array([1.0 + r['z'] for r in rows])
+    z = np.array([r['z'] for r in rows])
 
-    fig, ax = plt.subplots(figsize=style.FIGSIZE['single'])
-    for k, fmt, label in (('lambda1', 'ro-', 'λ₁ (smallest)'),
-                          ('lambda2', 'go-', 'λ₂ (middle)'),
-                          ('lambda3', 'bo-', 'λ₃ (largest)')):
-        ax.plot(zp1, [r[k] for r in rows], fmt, label=label, markersize=4)
+    fig, ax = style.line_figure()
+    for k, label in (('lambda1', 'smallest λ₁'), ('lambda2', 'middle λ₂'), ('lambda3', 'largest λ₃')):
+        style.line(ax, 1 + z, [r[k] for r in rows], label=label)
     ax.set_yscale('log')
-    ax.set_xscale('log')
-    ax.set_xticks([1, 2, 3, 6, 11, 21])
-    ax.set_xticklabels(['0', '1', '2', '5', '10', '20'])
-    ax.invert_xaxis()
-    ax.set_xlabel('Redshift $z$')
-    ax.set_ylabel('Robust eigenvalue amplitude $|\\lambda|_{p99.5}$')
-    style.set_title(ax, 'Evolution of Hessian Eigenvalue Amplitudes')
-    ax.legend()
-    ax.grid(True, alpha=0.3)
-    plt.tight_layout()
-    save_figure(
-        fig, Path(OUTPUT_DIR) / 'eigenvalue_amplitude_evolution.png',
-        bbox_inches='tight')
-    plt.close(fig)
+    style.redshift_axis(ax, z)
+    ax.set_ylabel('99.5th percentile of |λ|')
+    style.legend(ax)
+    style.title(ax, "eigenvalues of the density's Hessian")
+    style.save_figure(fig, Path(OUTPUT_DIR) / 'eigenvalue_amplitude_evolution.png')
 
     header = (f"{'z':>7} {'snap':>5} {'|l1|p99.5':>12} {'|l2|p99.5':>12} "
               f"{'|l3|p99.5':>12}")

@@ -8,12 +8,12 @@ after a run, the outputs `ps_output.*` (PS-DTFE) or `output.*` (standard DTFE) b
 
 ## Download and merge
 
-`scripts/download_snapshots.sh` fetches the raw chunks with a TNG API key (`-k KEY`,
-`TNG_API_KEY` or a file `~/.tng_api_key`); without snapshot numbers it fetches a ladder of 19 snapshots, and `-c`
+`scripts/download_snapshots.sh` fetches the raw chunks with a TNG API key (the file `~/.tng_api_key`, which the app's
+Setup writes, `TNG_API_KEY` or `-k KEY`); without snapshot numbers it fetches a ladder of 19 snapshots, and `-c`
 (`--groupcats`), `-t` (`--trees`) and `-i` (`--ics`) fetch the group catalogues, the merger trees and the initial
-conditions. `./lamina merge` merges the chunks into one h-free file per snapshot (`--ics` writes
-`combined_ics.hdf5`, the initial positions PS-DTFE reads; `--add-fields` adds the per-particle datasets to an older
-file; `--verify` compares a file with its chunks; `--delete-chunks` removes chunks only after they verify).
+conditions. `./lamina merge` merges the chunks into one h-free file per snapshot (`--ics` writes `combined_ics.hdf5`,
+the initial positions PS-DTFE reads; `--add-fields` adds the per-particle datasets to an older file; `--verify`
+compares a file with its chunks; `--delete-chunks` removes chunks only after they verify).
 
 ```bash
 LAMINA_SIM=TNG100-3-Dark scripts/download_snapshots.sh 50 99
@@ -104,7 +104,7 @@ The drivers read these environment variables; the command-line options win where
 | `MEAN_FIELD_EXTRA` | Both drivers: the optional fields written after a run beside the default four, none by default; space- or comma-separated, or `all` (`./lamina meanfield --extra`, each its own grid in the run's precision): `potential` φ ((km/s)², `.a_phi`, from ∇²φ = 3/2 Ω_m H₀² δ / a), `qcriterion` (`.a_velQ`), `helicity` v·(∇×v) (`.a_velHelicity`), `helmholtz` (the velocity's curl-free and rotational parts `.a_velCurlFree`, `.a_velRot`), `tidal` ∂ᵢ∂ⱼ∇⁻²δ (`.a_tidal`, 6 components), `acceleration` −∇φ (`.a_accel`), `velocity_linear` −aHf∇∇⁻²δ (km/s, `.a_velLin`), `momentum` ρ/ρ̄ v (`.a_momentum`), `density_gradient` ∇δ (1/Mpc, `.a_denGrad`); Explore lists each one written. The run deposits `momentum` and `density_gradient` itself, as exact cell averages (FIELDS gains `momentum_a` / `densityGradient_a` with `--exact-extras-cpu-only`), where its exact deposit runs on the CPU (PS-DTFE's density gradient also needs the face gradient); a GPU deposit, a sampled one or a snapshot already up to date without them leaves them to `lamina meanfield`, from the grids (and taking them out of `MEAN_FIELD_EXTRA` later does not run the snapshot again) | (none) |
 | `COARSE_GRIDS` | PS-DTFE: after a run of 512³ or more, write the grids' 512³ and 256³ coarse copies (`./lamina coarse`, `<snapdir>/coarse512/`, `coarse256/`) that Explore previews from; `0` = not | 1 |
 | `BRICK_GRIDS` | Both drivers: after a run of 512³ or more, fast-read copies of the density and velocity grids (`./lamina bricks`, `<snapdir>/bricks/<prefix>.<suffix>`: 32³ bricks, so Explore reads any x, y or z plane in a fraction of a second; about 16 GB at 1024³ in float32), not where they would leave less than 100 GB of their disk free (the run's log says so); `all` = every grid file, `0` = not | 1 |
-| `VOIDS` | after a run that wrote the density, its void catalogue beside the grids (`./lamina voids`, when built: `<prefix>.voids.h5`, the density's minima and the other fields' extrema, which Explore reads); `0` = not | 1 |
+| `VOIDS` | after a run that wrote the density, its void catalogue beside the grids (`./lamina voids`, when built: `<prefix>.voids_gatenone.h5`, the density's minima and the other fields' extrema, which Explore reads); `0` = not | 1 |
 | `KEEP_TESSELLATION` | after a run, the tessellation Explore's zoom and point values load, built where the launcher looks for it (`./lamina explore keep-tessellation`: not when it is there already or when it would leave less than 100 GB of its disk free); `0` = not (the Grids tab's *Keep each snapshot's tessellation* tick) | 1 |
 | `PS_MERGE` | PS-DTFE: `--ps-merge`, `index-order` or `completion-order`, always passed | `index-order` |
 | `PS_LAGRANGIAN_INPUT` | PS-DTFE: the initial-positions file, passed when it exists | `combined_ics.hdf5` of the sim |
@@ -284,7 +284,116 @@ density: PS-DTFE curved cells, rms relative difference smoothed over 1 Mpc/h; Fo
 - Memory: 36 bytes a particle plus 4 bytes a mesh cell per mesh (two meshes when they fit: 4 transforms a step
   instead of 6). The 624^3 twin: 3x mesh (1872^3) with one mesh, 35.6 GB, 61 s a step on a Mac's 10 cores (83% in
   the transforms); 2x with two meshes, 24.9 GB, 14 s a step.
-- Checks: a plane wave on a 32^3 lattice follows the Zel'dovich solution to z = 0 within 0.3% in its growth.
+- Checks: a plane wave on a 32^3 lattice follows the Zel'dovich solution to z = 0 within 0.3% in its growth, and on to
+  a = 5.
+
+#### Past today, and continuing a run
+
+Output redshifts below 0 lie in the future: z = 1/a - 1, so -0.5 is a = 2 (11 billion years from now) and -0.8 is
+a = 5 (27 billion years). With `--continue`, `--code pm` goes on from the last snapshot in `output/` to the redshifts
+after it, with the steps of the run that made it, so a finished twin gets its future without starting over (a run that
+was stopped goes on from its restart file instead, see `--restart-minutes`):
+
+```
+./lamina twin /path/to/twin300 --sim TNG300 --code pm --continue --redshifts=-0.333333,-0.5,-0.666667
+```
+
+- After z = 0 the steps are uniform in log a, as long as the last step before it (`--pm-steps` 80: 76 steps to a = 3).
+  The new snapshots take the next numbers, and `twin.json` lists the outputs of both runs.
+- Growth stops: dark energy leaves the linear fluctuations 26% larger at a = 2, 33% at a = 3 and at most 40% ever.
+- Haloes keep their physical size while the box grows, so in comoving units they shrink as 1/a, and the mesh does not:
+  past a = 3 a halo falls below the mesh cells and dissolves slowly. Voids are far larger than the mesh.
+- Gadget-4 and SWIFT take redshifts below 0 too (`TimeMax`, `a_end`).
+- For the voids 80 steps to z = 0 are enough: a 128^3 TNG300-like twin gone on to a = 2, 3 and 5 at 80 and 320 steps has
+  the same density to 0.03% at 1 Mpc/h, and 4x mesh cells instead of 3x change it by 0.1% (40 steps: 0.6%).
+
+#### Which voids survive: `lamina basins`
+
+`lamina basins` follows the voids of one snapshot into others by their particles, forwards or backwards in time:
+
+```
+./lamina basins /path/to/grids/snapdir_{008,009,010} -o basins.h5 --ref-snap 008 --smooth-mpc 5
+```
+
+- A void is a watershed basin of the density smoothed at `--smooth-mpc` whose minimum is underdense. Its core is the
+  particles within one smoothing length of the minimum (`--core`), and its heir in another snapshot is the basin that
+  holds most of them.
+- Of the voids with the same heir, the one that brings it the most matter lives on (it grows or shrinks, by the comoving
+  volume of the basin); the others merged into it. A void is crushed when the density where its core went is no longer
+  below the mean, or its core matter fills less volume than before.
+- The outputs are snapshot folders (`combined_NNN.hdf5` and a density grid of any size). TNG's own snapshots work as well
+  as a twin's: the particles are matched by ID, in any order in the files.
+- `lamina fate` answers the same question for the void catalogue's spheres, which overlap at z = 0; the basins do not.
+- The table also has the age of the universe at each snapshot, the shares of the voids that merged or were crushed (all,
+  and in bins of the void's size and of the density contrast around it at three smoothing lengths, with binomial errors)
+  and the same slab of the density at every snapshot. `python3 python/plot/plot_void_basins.py --table basins.h5 --out
+  figures` draws them, one figure per question; without `--table` it makes the table too (`--sim`, `--snaps`).
+
+### Other dark energy: `--w0`, `--wa`, `--no-dark-energy`
+
+A twin can start from the same initial conditions and expand differently: `--w0` and `--wa` set the dark energy's
+equation of state, w(a) = w0 + wa (1 - a) (with `--code pm` or `swift`), and `--no-dark-energy` leaves it out, with no
+curvature in its place (`--code pm`): an Einstein-de Sitter universe with the same matter, whose H today is 37.6
+km/s/Mpc.
+
+```bash
+./lamina twin /path/to/twin300-w07 --sim TNG300 --redshifts 1,0.5,0 --code pm --w0 -0.7
+```
+
+- Omega_m, h, the box and the initial conditions stay the Lambda twin's (copy or link its `ics/ics.hdf5` and pass
+  `--reuse-ics`), so every void and halo has its counterpart, and the clustering today differs: `lamina twin` prints
+  the run's own sigma_8 (w0 = -0.7: 0.731; w0 = -1.3: 0.865; no dark energy: 1.040; w0 = -0.803, wa = -0.72, the fit
+  to DESI, CMB and supernova data of DES-Dovekie: 0.818) and writes it in `twin.json` (`sigma_8_run`).
+- For each output it prints the redshift at which the Lambda twin has the same linear growth: comparing there separates
+  what dark energy does through the amount of clustering from what it does beyond it.
+- Dark energy acts through the expansion rate and the growth factors only (it does not cluster itself), and radiation
+  is left out as in the Lambda runs. `w0 + wa` stops at -0.4: above it dark energy would slow the growth before the start.
+- The snapshot headers carry `DarkEnergyW0`, `DarkEnergyWa`, `Sigma8` and, without dark energy, `OmegaCurvature` = 0; the
+  void profiles, `population`, `spectrum`, `veldiv`, the mean-field tools and Explore's flow lines take H(z), the growth
+  and sigma_8 from them. `tidal-torque` refuses such a snapshot; Halofit stays the w = -1 fit.
+
+### A mirror universe: `--invert` and `lamina anti-halos`
+
+`--invert` makes the twin's mirror: the same random field with its sign flipped (monofonIC's `DoInversion`; Pontzen et
+al. 2016), so every void starts as the overdensity that collapses into a cluster, and every cluster as a void. Give it
+the twin's own options and a folder of its own; `--check` then expects the opposite of TNG's field, and `--reuse-ics`
+refuses initial conditions of the other sign.
+
+```bash
+./lamina twin /path/to/twin300 --sim TNG300 --code pm --redshifts 9,3,1,0
+./lamina twin /path/to/mirror300 --sim TNG300 --code pm --redshifts 9,3,1,0 --invert
+./lamina anti-halos /path/to/twin300 /path/to/mirror300 -o anti_halos.h5 [--voids twin300/grids/z0.voids_gatenone.h5]
+python3 python/plot/plot_anti_halos.py --twin /path/to/twin300 --mirror /path/to/mirror300 --out figures
+```
+
+- `anti-halos` finds the mirror's friends-of-friends haloes (`--link 0.2`, `--min-particles 100`) and follows the same
+  particles (the same lattice sites) into the twin, where they fill a void: the anti-halo. Its volume is the part of the
+  box nearer to its particles than to any other, sampled at one random point in each cell of a grid (`--grid`, the
+  particles per axis). Swap the two folders to get the twin's clusters and the mirror's voids. The two are compared
+  at the last time that both have, so a twin that went on past z = 0 can stay as it is.
+- Shapes are the ellipsoids with the same second moments as the anti-halo's region, the halo's particles and the
+  Lagrangian patch (the particles' lattice sites), for haloes of `--shape-particles` (300) or more. `|cos|` between two
+  axes has a median of 0.5 for unrelated directions.
+- From the twin's earliest snapshot (z >= 3) the tool fits the strain of each patch: the direction in which it first
+  expands most in the twin is the one in which the mirror first contracts most. In a 256^3 pair with TNG300's seed the
+  void's long axis and the halo's short axis both follow it (median `|cos|` 0.83 to 0.94), so a void and the cluster of
+  the same matter are elongated at right angles.
+- The other snapshots of the two folders at the same redshifts give the same particles' history (volume, axes, turning;
+  `--no-history` skips it) and the correlation of the two density fields per wave number: -1 while the growth is linear.
+  Two runs that do not anticorrelate at the largest scales are refused.
+- `--voids` (a catalogue of the twin's density grid: `lamina voids <grids> --box-mpc 302.63 --periodic`) finds the
+  anti-halo that holds each void's minimum, beside the volume the anti-haloes fill (random points), and the share of the
+  anti-haloes of each mass that hold a minimum and a catalogued void. It also gives the anti-halo that shares most with
+  the sphere of R_v (Jaccard index, matched when each is the other's best and above `--min-jaccard 0.2`), beside the
+  same catalogue moved at random `--n-random` times.
+- Two warnings from that pair (z = 0, the catalogue's 5.9 Mpc smoothing): the ellipsoid's directions match the
+  anti-halo's only for voids larger than about 2.5 smoothing lengths (for smaller ones the long axis points across it),
+  and a catalogue made with `--gate ellipsoid` leaves out most of the largest voids (of the anti-haloes above 4e14 Msun
+  96% hold an underdense minimum, 29% a void of that catalogue): the default gate keeps them.
+- A halo's collapse at a linear contrast of 1.686 makes its anti-halo a spherical void of 0.32 times the mean density
+  and 1.47 times its Lagrangian radius: the dashed lines in the figures.
+- Memory: both runs' positions, a label a grid point, and two meshes of the particles per axis (`--mesh`) for the
+  correlation; history snapshots are read one pair at a time.
 
 ## Slice stacks
 
@@ -295,8 +404,8 @@ slice to the query server (the composite server with its tessellation cache and 
 once it is on the disk, so a stopped run continues where it was. `--estimate` prints the points, disk and memory first;
 `--max-slices 3` times a few slices and prints the ETA. `dtfelib.pointstack.PointStack` reads a stack (slices, the plane
 across them, thick-slab means) and `python/plot/plot_pointeval_stack.py` draws them or a fly-through movie. A finished
-stack with a density gets its void catalogue at the end (`voids.h5` in the stack folder, `./lamina voids`; `--no-voids`
-skips it).
+stack with a density gets its void catalogue at the end (`voids_gatenone.h5` in the stack folder, `./lamina voids`;
+`--no-voids` skips it).
 
 `--method exact` stores each pixel's exact cell average instead (the Exact deposit of the `_a` grids over a virtual
 `nu x nv x slices` grid, so the slabs tile the volume): PS-DTFE runs `--slices-per-run` slices at a time with

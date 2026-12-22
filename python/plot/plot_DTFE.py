@@ -8,13 +8,12 @@ from pathlib import Path
 import tempfile
 
 import numpy as np
-import matplotlib.pyplot as plt
 
 from dtfelib import lamina
 from dtfelib.cli import make_parser, sim_dir, snapdir_path, add_ps_gradient_arg
 from dtfelib import figures as style
 
-style.apply()                                   # the house style (serif, SHOW_TITLES, DPI)
+style.apply()
 
 OUTPUT_DIR = Path(config.LOCAL_FIGURES_ROOT) / "dtfe"   # not figures_path("dtfe"): ANALYSIS_DIRS maps that key to the legacy dtfe_analysis/
 
@@ -29,56 +28,42 @@ PROCESS_DIVERGENCE = True
 PROCESS_SHEAR = True
 
 VELOCITY_QUIVER_STEP = 8
-SLICE_PLANES = config.SLICE_PLANES              # (the maps' axis labels, DPI and units are config's: one copy)
+SLICE_PLANES = config.SLICE_PLANES
 
 
-_title = style.z_title                          # 'text (z=..)': the map titles (SHOW_TITLES)
-
-# the velocity components in each slice's plane (extract_velocity_slice's): x = 0, y = 1, z = 2
-_IN_PLANE = {0: (1, 2), 1: (0, 2), 2: (0, 1)}
-
-
-def plot_density(dens_slice, slice_dim, box_size, redshift=None, save_path=None):
+def plot_density(dens_slice, slice_dim, box_size, redshift=None, save_path=None, run="DTFE"):
     """dens_slice: the middle slice as stored (rho/rho_bar), drawn transposed."""
     dens_slice = np.asarray(dens_slice).T
     if not (dens_slice > 0).any():                  # as plot_PS_DTFE: the fixed range alone would draw a flat floor
         print(f"  density: no positive value in this slice, map skipped ({save_path})")
         return
-    norm = style.norm_log_range(dens_slice, config.DENSITY_MAP_RANGE)      # the fixed range, else the slice's own
-    style.slice_map(dens_slice, box_size, slice_dim, cmap=style.MAP_CMAPS['density'], norm=norm, floor=True,
-                    label=style.MAP_LABELS['density'], title=_title("DTFE Density", redshift), path=save_path)
+    style.slice_map(dens_slice, box_size, slice_dim, 'density', save_path, redshift=redshift, run=run,
+                    norm=style.norm_log_range(dens_slice, config.DENSITY_MAP_RANGE))      # the fixed range, else the slice's own
 
-def plot_velocity(t, slice_dim, box_size, redshift=None, save_path=None):
+
+def plot_velocity(t, slice_dim, box_size, redshift=None, save_path=None, run="DTFE"):
     """The velocity slice as arrows, each the MEAN in-plane velocity of a block of cells drawn at the block's centre
     (lamina slices --quiver-step: every cell counts, density-weighted where the run deposited mass-weighted velocities),
     coloured by length, half the 95th percentile of the lengths per unit of the axes."""
     d = slice_dim
     U_q, V_q, mag = t[f"quiver_u_{d}"], t[f"quiver_v_{d}"], t[f"quiver_mag_{d}"]
     X_q, Y_q = np.meshgrid(t[f"quiver_x_{d}"], t[f"quiver_y_{d}"], indexing='xy')
-    scale = t[f"@quiver_scale_{d}"]
-
-    fig, ax = plt.subplots(figsize=(8, 7))
-    Q = ax.quiver(
-        X_q, Y_q, U_q, V_q, mag,
-        angles='xy', scale_units='xy', scale=scale,
-        pivot='middle', cmap=style.MAP_CMAPS['velocity'], alpha=0.8, width=0.003
-    )
+    fig, ax = style.map_figure()
+    arrows = ax.quiver(X_q, Y_q, U_q, V_q, mag, angles='xy', scale_units='xy', scale=t[f"@quiver_scale_{d}"], pivot='middle',
+                       cmap=style.MAP_CMAPS.get('speed', 'viridis'), width=0.003)
+    fig.colorbar(arrows, ax=ax, label=style.MAP_LABELS['speed'])
     style.slice_axes(ax, slice_dim, box_size)
-    style.set_title(ax, _title("DTFE Velocity", redshift))
-    cbar = fig.colorbar(Q, ax=ax, fraction=0.046, pad=0.04)
-    cbar.set_label(f"velocity [{config.VELOCITY_UNITS}]")
-    fig.tight_layout()
-    if save_path:
-        style.save_figure(fig, save_path, bbox_inches='tight')
-    plt.close(fig)
+    style.title(ax, "velocity in the slice", run, style.at_redshift(redshift))
+    style.save_figure(fig, save_path)
 
-def plot_divergence(div_slice, slice_dim, box_size, redshift=None, save_path=None):
+
+def plot_divergence(div_slice, slice_dim, box_size, redshift=None, save_path=None, run="DTFE"):
     div_slice = np.asarray(div_slice).T
-    style.slice_map(div_slice, box_size, slice_dim, cmap=style.MAP_CMAPS['divergence'],
-                    norm=style.norm_symmetric(div_slice),                   # centred on 0: white = no divergence
-                    label=style.MAP_LABELS['divergence'], title=_title("DTFE Velocity Divergence", redshift), path=save_path)
+    style.slice_map(div_slice, box_size, slice_dim, 'divergence', save_path, redshift=redshift, run=run,
+                    norm=style.norm_symmetric(div_slice))                   # centred on 0: white = no divergence
 
-def plot_shear(shear_slice, slice_dim, box_size, redshift=None, save_path=None):
+
+def plot_shear(shear_slice, slice_dim, box_size, redshift=None, save_path=None, run="DTFE"):
     """shear_slice: the shear's magnitude sqrt(sum_ij s_ij^2) in the middle slice (lamina slices: the traceless
     tensor's 5 stored components, s_zz = -(s_xx + s_yy))."""
     shear_slice = np.asarray(shear_slice).T
@@ -86,8 +71,7 @@ def plot_shear(shear_slice, slice_dim, box_size, redshift=None, save_path=None):
     if norm is None:                                                        # an empty slice crashed on the min of nothing
         print(f"  shear: no positive value in this slice, map skipped ({save_path})")
         return
-    style.slice_map(shear_slice, box_size, slice_dim, cmap=style.MAP_CMAPS['shear'], norm=norm,
-                    label=style.MAP_LABELS['shear'], title=_title("DTFE Velocity Shear", redshift), path=save_path)
+    style.slice_map(shear_slice, box_size, slice_dim, 'shear', save_path, redshift=redshift, run=run, norm=norm)
 
 
 def wanted_fields():
@@ -133,6 +117,7 @@ def process_snapshot(args, snap):
         print(f"  velocity arrows: {t['@velocity_weighting']}-weighted block means of {VELOCITY_QUIVER_STEP}^2 cells "
               f"({t['@velocity_weighting_why']})")
 
+    run = "PS-DTFE" if t["@method"] == "ps" else "DTFE"
     output_base = OUTPUT_DIR / f"snapshot_{snap:03d}_z{redshift:.2f}"
 
     for slice_dim in SLICE_PLANES_TO_PLOT:
@@ -144,19 +129,19 @@ def process_snapshot(args, snap):
         try:
             if 'density' in fields:
                 save_path = plane_dir / f"density_{plane_name}_z{redshift:.2f}.png"
-                plot_density(t[f"density_{slice_dim}"], slice_dim, box_size, redshift, save_path)
+                plot_density(t[f"density_{slice_dim}"], slice_dim, box_size, redshift, save_path, run)
 
             if 'velocity' in fields:
                 save_path = plane_dir / f"velocity_{plane_name}_z{redshift:.2f}.png"
-                plot_velocity(t, slice_dim, box_size, redshift, save_path)
+                plot_velocity(t, slice_dim, box_size, redshift, save_path, run)
 
             if 'divergence' in fields:
                 save_path = plane_dir / f"divergence_{plane_name}_z{redshift:.2f}.png"
-                plot_divergence(t[f"divergence_{slice_dim}"], slice_dim, box_size, redshift, save_path)
+                plot_divergence(t[f"divergence_{slice_dim}"], slice_dim, box_size, redshift, save_path, run)
 
             if 'shear' in fields:
                 save_path = plane_dir / f"shear_{plane_name}_z{redshift:.2f}.png"
-                plot_shear(t[f"shear_{slice_dim}"], slice_dim, box_size, redshift, save_path)
+                plot_shear(t[f"shear_{slice_dim}"], slice_dim, box_size, redshift, save_path, run)
 
         except Exception as e:
             print(f"  Error: Failed to create plots for {plane_name}: {e}")

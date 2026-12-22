@@ -719,7 +719,7 @@ int run_track(int argc, char** argv) {
     tw.attr("sample", "distinct, deep, well-resolved voids with an R_v, the deepest first");
     tw.attr("n_sample", int64_t(n_sample));
     tw.attr("rules", o.python ? "python" : "default");
-    tw.attr("gate", o.gate);
+    tw.attr("gate", void_gate(o));
     tw.attr("size_rule", cat0.settings.size_rule);
     tw.attr("catalogue", ref.catalogue);
     tw.attr("box_mpc", box);

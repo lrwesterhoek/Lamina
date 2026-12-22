@@ -297,7 +297,8 @@ def t_script():
     finally:
         (config.BOX_SIZE, config.FIELD_RESOLUTION, config.CELL_SIZE, config.SMOOTHING_SIGMA_CELLS,
          config.SMOOTHING_SIGMA_MPC, config.FOOTPRINT_SIZE) = saved
-    assert (out / "fate_census.png").stat().st_size > 10000
+    drawn = {f.stem for f in out.glob("*.png")}
+    assert drawn == {f"fate_census_{k}" for k in ("counts", "survival", "by_size", "by_depth")} == {f.stem for f in out.glob("*.pdf")}, drawn
     z = np.load(out / "fate_census.npz")
     assert z["snap_a"].tolist() == [33, 50] and z["snap_b"].tolist() == [50, 67] and z["direct_snaps"].tolist() == [33, 67]
     # the same run by hand: the script's numbers are the table's

@@ -11,7 +11,6 @@ from pathlib import Path
 import numpy as np
 import matplotlib
 matplotlib.use("Agg")
-import matplotlib.pyplot as plt
 
 from dtfelib import config
 from dtfelib import lamina, names, settings
@@ -94,123 +93,79 @@ def fit_rows(t: dict, snap: int) -> list:
     return rows
 
 
-def _z_colors(zs):
-    """A colour per redshift on log10(1 + z) (most snapshots are at low z) and the mappable for its colour bar."""
-    lz = np.log10(1.0 + np.asarray(zs, dtype=np.float64))
-    norm = matplotlib.colors.Normalize(lz.min(), lz.max() if lz.max() > lz.min() else lz.min() + 1.0)
-    cmap = plt.get_cmap("plasma_r")
-    return [cmap(norm(v)) for v in lz], matplotlib.cm.ScalarMappable(norm=norm, cmap=cmap)
+def plot_evolution(ev: dict, sim: str, path: Path, rv_text: str, min_count: int) -> None:
+    """Four figures, '<path>_<name>.png': the stacked density and outflow of each redshift, and against redshift the share of
+    the voids with one stream and the outflow over linear theory's."""
+    snaps = [s for s in sorted(ev, key=lambda s: -ev[s]["z"]) if ev[s]["count"] >= min_count]
+    z = np.array([ev[s]["z"] for s in snaps])
+    for k, name, ylabel, ref in (("density", "density", style.MAP_LABELS["density"], 1.0),
+                                 ("v_r", "outflow", "outflow velocity / ($aHR_v$)", 0.0)):
+        have = [s for s in snaps if k in ev[s]["stack"]]
+        if have or k == "density":
+            fig, ax = style.line_figure()
+            for s, (color, label) in zip(have, style.by_redshift(ax, [ev[s]["z"] for s in have]) if have else ()):
+                st = ev[s]["stack"][k]
+                style.line(ax, ev[s]["bins"], st["mean"][0], color=color, label=label, marker=None, band=(st["lo"][0], st["hi"][0]))
+                if k == "v_r":
+                    ax.plot(ev[s]["bins"], ev[s]["v_lin"], "--", color=color, lw=1.2)
+            if k == "v_r":
+                style.dashed(ax, "linear theory")
+                ax.legend()
+            style.legend(ax)
+            if not have:
+                style.nothing(ax, f"no snapshot with {min_count} voids of {rv_text}")
+            style.level(ax, ref)
+            style.level(ax, x=1)
+            ax.set(xlabel="distance from the centre r/$R_v$", ylabel=ylabel)
+            style.title(ax, f"{name} around voids of {rv_text}", sim)
+            style.save_figure(fig, style.part(path, k))
 
-
-def plot_evolution(ev: dict, title: str, path: Path, rv_label: str, min_count: int) -> None:
-    snaps = [s for s in sorted(ev, key=lambda s: -ev[s]["z"])]
-    zs = [ev[s]["z"] for s in snaps]
-    colors, sm = _z_colors(zs)
-    fig, axes = plt.subplots(2, 2, figsize=(11.5, 8.6))
-    (ax_d, ax_v), (ax_s, ax_r) = axes
-    drawn = 0
-    for c, s in zip(colors, snaps):
-        e = ev[s]
-        if e["count"] < min_count:
+    box = np.array([ev[s]["single_box"] for s in snaps], dtype=float)
+    for key, name, ylabel, xs, inside in (
+            ("interior", "single_stream", "share of the volume with one stream", (0.5, 1.0), "inside {} $R_v$"),
+            ("ratio", "against_linear", "outflow velocity / linear theory's", RATIO_X, "at {} $R_v$")):
+        if not any(ev[s].get(key) for s in snaps):
             continue
-        drawn += 1
-        st, x = e["stack"], e["bins"]
-        lab = f"z = {e['z']:.2f} (n = {e['count']})"
-        ax_d.plot(x, st["density"]["mean"][0], color=c, lw=1.4, label=lab)
-        ax_d.fill_between(x, st["density"]["lo"][0], st["density"]["hi"][0], color=c, alpha=0.18, lw=0)
-        if "v_r" in st:
-            ax_v.plot(x, st["v_r"]["mean"][0], color=c, lw=1.4)
-            ax_v.fill_between(x, st["v_r"]["lo"][0], st["v_r"]["hi"][0], color=c, alpha=0.18, lw=0)
-            ax_v.plot(x, e["v_lin"], "--", color=c, lw=1.0)
-    for ax, ylab, ref in ((ax_d, r"$\rho / \bar\rho$", 1.0),
-                          (ax_v, r"$v_r \,/\, (a H R_v)$", 0.0)):
-        ax.axhline(ref, color="gray", lw=0.7, ls=":")
-        ax.axvline(1.0, color="gray", lw=0.7, ls=":")
-        ax.set_xlabel(r"$r / R_v$")
-        ax.set_ylabel(ylab)
-        ax.grid(alpha=0.3)
-    ax_v.text(0.03, 0.03, r"positive = outflow; dashed: linear theory $-\frac{1}{3} f\, x\, \Delta(<x)$ from the stacked density",
-              transform=ax_v.transAxes, fontsize=7, color="0.3")
-    if drawn:
-        ax_d.legend(fontsize=7, title=rv_label, title_fontsize=7, loc="upper left")
-    else:
-        ax_d.text(0.5, 0.5, f"no snapshot with {min_count} voids in {rv_label}", transform=ax_d.transAxes,
-                  ha="center", color="0.4")
-    # (c) the interior single-stream fraction against 1 + z
-    for xv, mk, c in ((0.5, "o", "tab:blue"), (1.0, "s", "tab:orange")):
-        pts = [(1 + ev[s]["z"],) + ev[s]["interior"][xv] for s in snaps if xv in ev[s].get("interior", {})]
-        if pts:
-            p = np.array(pts)
-            ax_s.plot(p[:, 0], p[:, 1], mk + "-", color=c, ms=4, label=f"$r < {xv:g}\\,R_v$")
-            ax_s.fill_between(p[:, 0], p[:, 2], p[:, 3], color=c, alpha=0.2, lw=0)
-    box = [(1 + ev[s]["z"], ev[s]["single_box"]) for s in snaps if np.isfinite(ev[s]["single_box"])]
-    if box:
-        b = np.array(box)
-        ax_s.plot(b[:, 0], b[:, 1], "k--", lw=1.0, label="whole box")
-        ax_s.legend(fontsize=8)
-    else:
-        ax_s.text(0.5, 0.5, "no stream-count grid (phase-space DTFE only)", transform=ax_s.transAxes, ha="center",
-                  color="0.4", fontsize=8)
-    ax_s.set_ylabel("single-stream volume fraction")
-    ax_s.set_ylim(-0.02, 1.02)
-    # (d) v_r / v_lin at fixed r / R_v
-    for xv, mk, c in zip(RATIO_X, ("o", "s"), ("tab:green", "tab:red")):
-        pts = [(1 + ev[s]["z"],) + ev[s]["ratio"][xv] for s in snaps if xv in ev[s].get("ratio", {})]
-        if pts:
-            p = np.array(pts)
-            ax_r.plot(p[:, 0], p[:, 1], mk + "-", color=c, ms=4, label=f"$r = {xv:g}\\,R_v$")
-            ax_r.fill_between(p[:, 0], p[:, 2], p[:, 3], color=c, alpha=0.2, lw=0)
-            ax_r.legend(fontsize=8)
-    ax_r.axhline(1.0, color="gray", lw=0.7, ls=":")
-    ax_r.set_ylabel(r"$v_r / v_{\rm lin}$")
-    for ax in (ax_s, ax_r):
-        ax.set_xscale("log")
-        ax.set_xlabel("1 + z")
-        ax.grid(alpha=0.3, which="both")
-    cb = fig.colorbar(sm, ax=[ax_d, ax_v], pad=0.01, fraction=0.03)
-    cb.set_ticks(np.log10(1.0 + np.asarray(sorted(set(zs)))))
-    cb.set_ticklabels([f"{z:.2g}" if z >= 0.005 else "0" for z in sorted(set(zs))])   # z = 0 is 2e-16 in the header
-    cb.set_label("z")
-    style.set_suptitle(fig, title)
-    style.save_figure(fig, path, bbox_inches="tight")
-    plt.close(fig)
+        fig, ax = style.line_figure()
+        for xv in xs:
+            pts = [(ev[s]["z"], *ev[s][key][xv]) for s in snaps if xv in ev[s].get(key, {})]
+            if pts:
+                p = np.array(pts)
+                style.line(ax, 1 + p[:, 0], p[:, 1], band=(p[:, 2], p[:, 3]), label=inside.format(f"{xv:g}"))
+        if key == "interior":
+            if np.isfinite(box).any():
+                style.line(ax, 1 + z, box, color=style.MUTED, ls="--", marker=None, label="the whole box")
+            style.percent(ax.yaxis)
+        else:
+            style.level(ax, 1)
+        style.redshift_axis(ax, z)
+        ax.set_ylabel(ylabel)
+        ax.legend()
+        style.title(ax, f"voids of {rv_text}", sim)
+        style.save_figure(fig, style.part(path, name))
 
 
-def plot_fits(rows: list, edges: list, sigma_mpc: float, title: str, path: Path) -> None:
-    labels = {"delta_c": r"$\delta_c$", "r_s": r"$r_s / R_v$", "alpha": r"$\alpha$", "beta": r"$\beta$"}
+def plot_fits(rows: list, edges: list, sim: str, path: Path) -> None:
+    """A figure per parameter of the profile fit, '<path>_<parameter>.png', a line per R_v bin. A fit with a parameter on its
+    bound or an error above its value is in the table, not drawn."""
+    labels = {"delta_c": "central contrast $δ_c$", "r_s": "scale radius $r_s/R_v$", "alpha": "inner slope α", "beta": "outer slope β"}
     nbin = len(edges) - 1
-    colors = plt.cm.viridis(np.linspace(0.1, 0.9, max(nbin, 1)))
-    fig, axes = plt.subplots(2, 2, figsize=(10, 7.5), sharex=True)
-    any_ok = False
-    for i in range(nbin):
-        sel = sorted((r for r in rows if r["bin"] == i and r["constrained"]), key=lambda r: r["z"])
-        if not sel:
-            continue
-        any_ok = True
-        zp1 = np.array([1 + r["z"] for r in sel])
-        lab = f"$R_v$ {edges[i] / sigma_mpc:.3g}-{edges[i + 1] / sigma_mpc:.3g}$\\sigma$ ({edges[i]:.3g}-{edges[i + 1]:.3g} Mpc)"
-        for ax, k in zip(axes.flat, names.HSW_PARAMS):
-            ax.errorbar(zp1 * (1 + 0.012 * (i - nbin / 2)), [r["params"][k] for r in sel],
-                        yerr=[r["errors"][k] for r in sel], fmt="o-", ms=4, lw=1.2, capsize=2, color=colors[i],
-                        label=lab)
-    for ax, k in zip(axes.flat, names.HSW_PARAMS):
+    drawn = [r for r in rows if r["constrained"]]
+    for k in names.HSW_PARAMS:
+        fig, ax = style.line_figure()
+        for i, color in enumerate(style.shades(nbin)):
+            sel = sorted((r for r in drawn if r["bin"] == i), key=lambda r: r["z"])
+            if sel:
+                style.line(ax, [1 + r["z"] for r in sel], [r["params"][k] for r in sel], color=color,
+                           err=[r["errors"][k] for r in sel], label=f"$R_v$ = {edges[i]:.3g} – {edges[i + 1]:.3g} Mpc")
+        if drawn:
+            style.redshift_axis(ax, [r["z"] for r in drawn])
+            ax.legend()
+        else:
+            style.nothing(ax, "no constrained fit")
         ax.set_ylabel(labels[k])
-        ax.set_xscale("log")
-        ax.grid(alpha=0.3, which="both")
-    for ax in axes[1]:
-        ax.set_xlabel("1 + z")
-    if any_ok:
-        axes[0, 0].legend(fontsize=7)
-    else:
-        axes[0, 0].text(0.5, 0.5, "no constrained fit", transform=axes[0, 0].transAxes, ha="center", color="0.4")
-    n_left = sum(r["ok"] and not r["constrained"] for r in rows)
-    if n_left:                  # a parameter on its bound or an error above its value: in the table, not drawn
-        axes[1, 1].text(0.02, 0.02, f"{n_left} fit(s) with a parameter at its bound or unconstrained: table only",
-                        transform=axes[1, 1].transAxes, fontsize=7, color="0.3")
-    style.set_suptitle(fig, title)
-    fig.tight_layout()
-    style.save_figure(fig, path)
-    plt.close(fig)
+        style.title(ax, "profile fit of Hamaus et al. (2014)", sim)
+        style.save_figure(fig, style.part(path, k))
 
 
 def _json_safe(o):
@@ -370,9 +325,8 @@ def main(argv=None):
     ev = {s: evolution_entry(t, args.min_count) for s, t in sorted(per.items())}
     rows = [r for s, t in sorted(per.items()) for r in fit_rows(t, s)]
     out_dir.mkdir(parents=True, exist_ok=True)
-    plot_evolution(ev, f"{args.sim}  {method}  {what} voids, r / R_v across z", out_dir / f"profile_evolution{tag}.png",
-                   rv_label, args.min_count)
-    plot_fits(rows, edges, sigma, f"{args.sim}  {method}  HSW 2014 fits per R_v bin", out_dir / f"profile_fits{tag}.png")
+    plot_evolution(ev, args.sim, out_dir / f"profile_evolution{tag}.png", f"{rv_mpc[0]:.3g} – {rv_mpc[1]:.3g} Mpc", args.min_count)
+    plot_fits(rows, edges, args.sim, out_dir / f"profile_fits{tag}.png")
     meta = {"sim": args.sim, "method": method, "what": what, "sample": args.sample, "distinct": not args.keep_overlaps,
             "definition": str(next(iter(per.values()))["@definition"]), "sigma_mpc": sigma,
             "edges_mpc": edges, "rv_range_sigma": rv_sig, "rv_range_mpc": list(rv_mpc), "rv_label": rv_label,

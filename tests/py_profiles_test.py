@@ -209,8 +209,10 @@ def t_script_synthetic():
         code, text = run(common)
         assert code == 0, (code, text[-800:])
         names = sorted(q.name for q in out.iterdir())
-        assert names == ["per_snapshot", "profile_evolution.npz", "profile_evolution.png", "profile_fits.json",
-                         "profile_fits.png", "profile_fits.txt"], names
+        figures = [f"profile_evolution_{k}" for k in ("density", "against_linear", "v_r", "single_stream")]
+        figures += [f"profile_fits_{k}" for k in ("delta_c", "r_s", "alpha", "beta")]
+        assert names == sorted([f"{f}.{e}" for f in figures for e in ("pdf", "png")]
+                               + ["per_snapshot", "profile_evolution.npz", "profile_fits.json", "profile_fits.txt"]), names
         assert sorted(q.name for q in (out / "per_snapshot").iterdir()) == ["profiles_050.h5", "profiles_099.h5"], \
             sorted(q.name for q in (out / "per_snapshot").iterdir())
         from dtfelib import lamina as _lam

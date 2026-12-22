@@ -3,7 +3,7 @@
 synthetic lognormal field:
   * --python rebuilds the Python catalogue: minima, contrast, flags, the three R_v, the raw-density radii, distinct and
     the potential maxima identical; eigenvalues to float32-FFT rounding;
-  * the default rules: the same gate on underdense minima only, half-depth semi-axes, the first ridge past R_v, the
+  * the default rules: the same gate without its largest-axis clause, on underdense minima only, half-depth semi-axes, the first ridge past R_v, the
     Hessian in double precision (also on an odd grid);
   * the catalogue file is reused, --json carries the Explore keys, --cache-dir writes nothing beside the data,
     2D grids and regions with edges build.
@@ -137,7 +137,16 @@ def t_default_rules():
     # the gate: today's (curvature lengths), on underdense minima only
     over = py["well_resolved"].astype(bool) & (py["delta_values"] >= 0)
     assert over.any(), "the test field has no resolved overdense minimum (the dip is gone)"
-    same("well_resolved", cat["well_resolved"], py["well_resolved"].astype(bool) & (py["delta_values"] < 0))
+    lamina("--gate", "ellipsoid", out=TMP / "ell.h5")
+    ell, _, _ = read_h5(TMP / "ell.h5")
+    same("well_resolved, --gate ellipsoid", ell["well_resolved"], py["well_resolved"].astype(bool) & (py["delta_values"] < 0))
+    # the default gate: the same without the largest-axis clause, so voids of any size
+    curv = 2.0 * (BOX / N) / np.sqrt(np.abs(cat["eigenvalues"]) + 1e-12)
+    want = (curv.min(axis=1) >= BOX / N) & (curv.max(axis=1) <= 10.0 * curv.min(axis=1)) & (cat["delta_values"] < 0)
+    same("well_resolved", cat["well_resolved"], want)
+    more = cat["well_resolved"].astype(bool) & ~ell["well_resolved"].astype(bool)
+    assert more.any() and not (ell["well_resolved"].astype(bool) & ~cat["well_resolved"].astype(bool)).any(), more.sum()
+    assert (curv.max(axis=1)[more] > min(10 * SIGMA * BOX / N, BOX / 2)).all(), "a void the size limit does not explain"
     # the semi-axes: where delta + lambda x^2 / 2 reaches delta / 2 (as Explore draws them), largest first
     wr = cat["well_resolved"].astype(bool)
     lam = np.sort(np.abs(cat["eigenvalues"]) + 1e-12, axis=1)
@@ -239,7 +248,7 @@ def t_cache_dir():
     """--cache-dir (the app's): the catalogue goes there, nothing beside the data; one beside the data that
     matches (a run's own build) is read, not built again; and a plain run reads the app's before building."""
     cache = TMP / "cache"
-    near = Path(str(GRID.parent / GRID.name.split(".")[0]) + ".voids_s3Mpc.h5")
+    near = Path(str(GRID.parent / GRID.name.split(".")[0]) + ".voids_s3Mpc_gatenone.h5")
     for f in GRID.parent.glob("*.voids*.h5"):
         f.unlink()
     p = lamina("--cache-dir", str(cache))
@@ -280,6 +289,14 @@ def t_status():
     lamina("--cache-dir", str(cache))
     s = state()
     assert s["state"] == "cached" and Path(s["file"]).parent == cache, s
+    # the same file for a box of another size is no match (a grid without a sidecar has the box it is told)
+    one = TMP / "one box.h5"
+    lamina(out=one)
+    for box, want in ((BOX, "cached"), (2 * BOX, "stale")):
+        p = subprocess.run([str(LAMINA), "voids", str(GRID), "--box-mpc", str(box), "--smooth-cells", str(SIGMA), "--footprint",
+                            str(FOOTPRINT), "-o", str(one), "--status"], capture_output=True, text=True, timeout=120)
+        s = json.loads(p.stdout)
+        assert s["state"] == want and (want == "cached" or "another box" in s["why"]), f"box {box}: {s}"
     before = GRID.read_bytes()
     try:
         GRID.write_bytes(before[::-1])          # the grid rewritten: another version
@@ -290,6 +307,30 @@ def t_status():
     bad = TMP / "nothing" / "output.a_den"
     s = state(grid=bad)
     assert s["state"] == "error" and s["why"], s
+
+
+def t_gate():
+    """The two gates' catalogues are two files, neither takes the other's: one of the old default (the ellipsoid gate,
+    untagged) beside the grids stays as it is, and under the new name it is built again; --python keeps its own gate."""
+    root = str(GRID.parent / GRID.name.split(".")[0])
+    old, new = Path(root + ".voids_s3Mpc.h5"), Path(root + ".voids_s3Mpc_gatenone.h5")
+    for f in (*GRID.parent.glob("*.voids*.h5"), *(Path(os.environ["LAMINA_CACHE_DIR"]) / "voids").glob("*.h5")):
+        f.unlink()
+    lamina("--gate", "ellipsoid")
+    assert old.is_file() and not new.exists(), sorted(x.name for x in GRID.parent.iterdir())
+    before = old.read_bytes()
+    p = lamina()
+    assert new.is_file() and "(cached)" not in p.stderr and old.read_bytes() == before, p.stderr[-300:]
+    n_old, n_new = (int(read_h5(f)[0]["well_resolved"].sum()) for f in (old, new))
+    assert n_new > n_old, (n_new, n_old)
+    new.write_bytes(before)                          # the ellipsoid gate's voids under the default's name
+    p = lamina()
+    assert "(cached)" not in p.stderr and int(read_h5(new)[0]["well_resolved"].sum()) == n_new, p.stderr[-300:]
+    assert "(cached)" in lamina("--gate", "ellipsoid").stderr and "(cached)" in lamina("--gate", "none").stderr
+    lamina("--python")
+    assert Path(root + ".voids_s3Mpc_py.h5").is_file(), sorted(x.name for x in GRID.parent.iterdir())
+    p = subprocess.run([str(LAMINA), "voids", str(GRID), "--box-mpc", str(BOX), "--gate", "loose"], capture_output=True, text=True)
+    assert p.returncode != 0 and "--gate must be none or ellipsoid" in p.stderr, (p.returncode, p.stderr[-300:])
 
 
 def t_two_d_and_region():
@@ -352,6 +393,7 @@ if __name__ == "__main__":
                      ("an odd grid: the Hessian at the minima is still the float64 one", t_odd_grid),
                      ("catalogue reused, --json for Explore", t_reuse_and_json),
                      ("--cache-dir keeps the catalogue off the data, reads a matching one there; a plain run reads the app's", t_cache_dir),
+                     ("the two gates: two files, never one for the other; --python's own", t_gate),
                      ("--status: absent, cached, stale after a rewrite, error; builds nothing", t_status),
                      ("2D grids and regions with edges", t_two_d_and_region),
                      ("--smoothing fourier: the double-precision smoothing rounded once, its own catalogue", t_fourier_smoothing)):
