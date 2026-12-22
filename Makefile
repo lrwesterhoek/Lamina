@@ -53,17 +53,18 @@ ifeq ($(PLATFORM),macos)
     # Try different compiler locations
     CC := $(shell which $(BREW_PREFIX)/opt/llvm/bin/clang++ 2>/dev/null || which clang++ 2>/dev/null || which g++ 2>/dev/null || echo "clang++")
 else ifeq ($(PLATFORM),linux)
-    # Linux - try to auto-detect common package manager installations
-    GSL_PATH   = $(shell pkg-config --variable=prefix gsl 2>/dev/null || echo "/usr")
-    BOOST_PATH = /usr
-    CGAL_PATH  = /usr
-    MPFR_PATH  = /usr
-    HDF5_PATH  = /usr
-    GMP_PATH = /usr
-    FFTW_PATH = /usr
+    # Linux: a cluster's EasyBuild or EESSI modules (module load ...) give each library's prefix as EBROOT<NAME>;
+    # without them the system's packages in /usr (see scripts/cluster/ and docs/cluster.md)
+    GSL_PATH   = $(or $(EBROOTGSL),$(shell pkg-config --variable=prefix gsl 2>/dev/null || echo "/usr"))
+    BOOST_PATH = $(or $(EBROOTBOOST),/usr)
+    CGAL_PATH  = $(or $(EBROOTCGAL),/usr)
+    MPFR_PATH  = $(or $(EBROOTMPFR),/usr)
+    HDF5_PATH  = $(or $(EBROOTHDF5),/usr)
+    GMP_PATH   = $(or $(EBROOTGMP),/usr)
+    FFTW_PATH  = $(or $(EBROOTFFTW),/usr)
     # Debian/Ubuntu keep the serial HDF5 headers in /usr/include/hdf5/serial, off the default path.
-    HDF5_EXTRA_INC := $(firstword $(wildcard /usr/include/hdf5/serial))
-    HDF5_EXTRA_LIB := $(firstword $(wildcard /usr/lib/*/hdf5/serial))
+    HDF5_EXTRA_INC := $(if $(EBROOTHDF5),,$(firstword $(wildcard /usr/include/hdf5/serial)))
+    HDF5_EXTRA_LIB := $(if $(EBROOTHDF5),,$(firstword $(wildcard /usr/lib/*/hdf5/serial)))
     CC := $(shell which g++ 2>/dev/null || which clang++ 2>/dev/null || echo "g++")
 else ifeq ($(PLATFORM),windows)
     # MSYS2 (pacman -S mingw-w64-ucrt-x86_64-{toolchain,cgal,boost,hdf5,fftw,gsl,qt6-base,qt6-shadertools,libdeflate}):
@@ -243,33 +244,36 @@ SRC = ./src
 # system folders (a Linux /usr/include): an explicit -isystem there moves them ahead of libstdc++'s headers,
 # whose '#include_next <math.h>' then fails under GCC
 sysinc = $(if $(filter /usr/include /usr/local/include $(if $(MINGW_PREFIX),$(MINGW_PREFIX)/include),$(abspath $(strip $(1)))),,-isystem $(strip $(1)))
+# -L for a prefix's libraries: lib, and lib64 where a module stack keeps them there; none for /usr, whose libraries
+# the linker finds anyway (an explicit -L/usr/lib would put the system's copies ahead of a module's)
+syslib = $(if $(filter /usr,$(abspath $(strip $(1)))),,-L$(strip $(1))/lib $(if $(filter linux,$(PLATFORM)),$(if $(wildcard $(strip $(1))/lib64),-L$(strip $(1))/lib64)))
 INCLUDES =
 LIBRARIES =
 
 # Library path setup
 ifneq ($(strip $(GSL_PATH)),)
     INCLUDES += $(call sysinc,$(strip $(GSL_PATH))/include)
-    LIBRARIES += -L$(strip $(GSL_PATH))/lib
+    LIBRARIES += $(call syslib,$(GSL_PATH))
 endif
 ifneq ($(strip $(BOOST_PATH)),)
     INCLUDES += $(call sysinc,$(strip $(BOOST_PATH))/include)
-    LIBRARIES += -L$(strip $(BOOST_PATH))/lib
+    LIBRARIES += $(call syslib,$(BOOST_PATH))
 endif
 ifneq ($(strip $(CGAL_PATH)),)
     INCLUDES += $(call sysinc,$(strip $(CGAL_PATH))/include)
-    LIBRARIES += -L$(strip $(CGAL_PATH))/lib
+    LIBRARIES += $(call syslib,$(CGAL_PATH))
 endif
 ifneq ($(strip $(GMP_PATH)),)
     INCLUDES += $(call sysinc,$(strip $(GMP_PATH))/include)
-    LIBRARIES += -L$(strip $(GMP_PATH))/lib
+    LIBRARIES += $(call syslib,$(GMP_PATH))
 endif
 ifneq ($(strip $(MPFR_PATH)),)
     INCLUDES += $(call sysinc,$(strip $(MPFR_PATH))/include)
-    LIBRARIES += -L$(strip $(MPFR_PATH))/lib
+    LIBRARIES += $(call syslib,$(MPFR_PATH))
 endif
 ifneq ($(strip $(HDF5_PATH)),)
     INCLUDES += $(call sysinc,$(strip $(HDF5_PATH))/include)
-    LIBRARIES += -L$(strip $(HDF5_PATH))/lib   # -lhdf5/-lhdf5_cpp added once via HDF5_LIBS (avoid duplicate-library linker warning)
+    LIBRARIES += $(call syslib,$(HDF5_PATH))   # -lhdf5/-lhdf5_cpp added once via HDF5_LIBS (avoid duplicate-library linker warning)
     ifneq ($(strip $(HDF5_EXTRA_INC)),)
         INCLUDES += $(call sysinc,$(HDF5_EXTRA_INC))
     endif
@@ -281,7 +285,7 @@ ifneq ($(strip $(HDF5_PATH)),)
 endif
 ifneq ($(strip $(FFTW_PATH)),)
     INCLUDES += $(call sysinc,$(strip $(FFTW_PATH))/include)
-    LIBRARIES += -L$(strip $(FFTW_PATH))/lib
+    LIBRARIES += $(call syslib,$(FFTW_PATH))
 endif
 
 # Compiler flags (same for both platforms)
@@ -329,6 +333,17 @@ BASE_LIBS = -lboost_thread$(BOOST_SFX) -lboost_filesystem$(BOOST_SFX) -lboost_pr
 # FFTW's threads: their own libraries, or (a Windows build made --with-combined-threads) inside libfftw3[f]
 FFTW_THREADS_LIBS := $(if $(and $(filter windows,$(PLATFORM)),$(if $(wildcard $(FFTW_PATH)/lib/libfftw3f_threads*),,1)),,-lfftw3f_threads -lfftw3_threads)
 HDF5_LIBS = -lhdf5 -lhdf5_cpp
+# An HDF5 built for MPI (the only one some cluster stacks have: EESSI's and EasyBuild's foss HDF5) includes mpi.h in
+# hdf5.h and needs libmpi: take MPI's folders from Open MPI's compiler wrapper, or its module. Lamina itself does not
+# use MPI.
+HDF5_PARALLEL := $(if $(filter linux,$(PLATFORM)),$(if $(shell grep -s -l 'define H5_HAVE_PARALLEL 1' $(HDF5_PATH)/include/H5pubconf.h $(HDF5_EXTRA_INC)/H5pubconf.h),1,0),0)
+ifeq ($(HDF5_PARALLEL),1)
+    MPI_INC_DIRS := $(or $(shell mpicc --showme:incdirs 2>/dev/null),$(if $(EBROOTOPENMPI),$(EBROOTOPENMPI)/include),$(if $(EBROOTMPICH),$(EBROOTMPICH)/include))
+    MPI_LIB_DIRS := $(or $(shell mpicc --showme:libdirs 2>/dev/null),$(if $(EBROOTOPENMPI),$(EBROOTOPENMPI)/lib),$(if $(EBROOTMPICH),$(EBROOTMPICH)/lib))
+    INCLUDES  += $(foreach d,$(MPI_INC_DIRS),$(call sysinc,$(d))) -DOMPI_SKIP_MPICXX -DMPICH_SKIP_MPICXX
+    LIBRARIES += $(foreach d,$(MPI_LIB_DIRS),-L$(d))
+    HDF5_LIBS += -lmpi
+endif
 # zlib: the tessellation cache deflates its body (CGAL_triangulation/tessellation_cache.h).
 BASE_LIBS += -lz
 
@@ -341,7 +356,7 @@ ifeq ($(PLATFORM),macos)
 else ifeq ($(PLATFORM),windows)
     LIBDEFLATE_PATH := $(or $(LIBDEFLATE_PATH_OVERRIDE),$(WIN_PREFIX))
 else
-    LIBDEFLATE_PATH := $(or $(LIBDEFLATE_PATH_OVERRIDE),/usr)
+    LIBDEFLATE_PATH := $(or $(LIBDEFLATE_PATH_OVERRIDE),$(EBROOTLIBDEFLATE),/usr)
 endif
 HAVE_LIBDEFLATE := 0
 ifeq ($(LIBDEFLATE),1)
@@ -356,7 +371,7 @@ ifeq ($(HAVE_LIBDEFLATE),1)
     OPTIONS_COMMON += -DDTFE_HAVE_LIBDEFLATE
     ifneq ($(LIBDEFLATE_PATH),/usr)
         INCLUDES  += $(call sysinc,$(LIBDEFLATE_PATH)/include)
-        BASE_LIBS += -L$(LIBDEFLATE_PATH)/lib
+        BASE_LIBS += $(call syslib,$(LIBDEFLATE_PATH))
     endif
     BASE_LIBS += -ldeflate
 endif
@@ -370,7 +385,7 @@ ifeq ($(PLATFORM),macos)
 else ifeq ($(PLATFORM),windows)
     TBB_PATH := $(or $(TBB_PATH_OVERRIDE),$(WIN_PREFIX))
 else
-    TBB_PATH := $(or $(TBB_PATH_OVERRIDE),/usr)
+    TBB_PATH := $(or $(TBB_PATH_OVERRIDE),$(EBROOTTBB),/usr)
 endif
 TBB_PS := 0
 # (oneTBB built by CMake for Windows names its import library tbb12)
@@ -386,7 +401,7 @@ endif
 ifeq ($(TBB_PS),1)
     OPTIONS_PS   += -DPARALLEL_TRIANGULATION -DCGAL_LINKED_WITH_TBB
     INCLUDES     += $(call sysinc,$(TBB_PATH)/include)
-    PS_TBB_LIBS  := -L$(TBB_PATH)/lib $(TBB_LIB) -ltbbmalloc
+    PS_TBB_LIBS  := $(call syslib,$(TBB_PATH)) $(TBB_LIB) -ltbbmalloc
     TBB_BUILD_ARG := $(if $(filter 1,$(TBB)),TBB=1,)
 else
     PS_TBB_LIBS  :=
@@ -399,7 +414,7 @@ TBB_STD ?= $(TBB_PS)
 ifeq ($(TBB_STD),1)
     OPTIONS      += -DPARALLEL_TRIANGULATION -DCGAL_LINKED_WITH_TBB
     INCLUDES     += $(call sysinc,$(TBB_PATH)/include)
-    STD_TBB_LIBS := -L$(TBB_PATH)/lib $(TBB_LIB) -ltbbmalloc
+    STD_TBB_LIBS := $(call syslib,$(TBB_PATH)) $(TBB_LIB) -ltbbmalloc
 else
     STD_TBB_LIBS :=
 endif
@@ -625,14 +640,14 @@ library-build: set_directories set_directories_2 copy_headers $(LIBRARY_OBJS) $(
 # C++20, separate from the DTFE objects. -ffp-contract=off with every compiler: the smoothing and the sums keep
 # numpy/scipy's own rounding, so 'lamina voids --python' rebuilds the Python pipeline's catalogues.
 LAMINA_OBJ_DIR = ./o_lamina
-LAMINA_NAMES = lamina_main voids extrema spectral catalogue_io grid_input json_impl util fieldset pointstack tool_coarse bricks tool_bricks disk_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos halo_env halo_branches splashback tool_haloassembly tool_phasehalos tool_tidaltorque tool_satellites tool_slices tool_export tool_run runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_job critical tool_critical jobrun jobqueue launcher_text jobs_find jobs_setup explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_view3d tess_cache tool_explore tool_twin tool_streams
+LAMINA_NAMES = lamina_main voids extrema spectral catalogue_io grid_input json_impl util fieldset pointstack tool_coarse bricks tool_bricks disk_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos halo_env halo_branches splashback tool_haloassembly tool_phasehalos tool_tidaltorque tool_satellites tool_slices tool_export tool_run runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_job critical tool_critical jobrun jobqueue launcher_text jobs_find jobs_setup explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_view3d tess_cache tool_explore tool_twin twin_pm tool_streams
 LAMINA_OBJS = $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(LAMINA_NAMES)))
 LAMINA_OPENMP = $(if $(filter macos,$(PLATFORM)),-fopenmp=libomp,-fopenmp)
 LAMINA_FLAGS = $(if $(filter debug,$(BUILD_MODE)),-O0 -g3,-O3 -DNDEBUG) -std=c++20 $(LAMINA_OPENMP) -ffp-contract=off \
                -Wall -Wno-sign-compare -MMD -MP $(ARCH_FLAGS) $(DEBUG_FLAGS) $(EXTRA_FLAGS) $(MACOS_ISYSROOT) $(WIN_DEFS)
 # (Boost.JSON from 1.87 formats numbers with Boost.Charconv, a library of its own: MSYS2's Boost)
 BOOST_CHARCONV = $(if $(filter windows,$(PLATFORM)),$(if $(wildcard $(BOOST_PATH)/lib/libboost_charconv$(BOOST_SFX).*),-lboost_charconv$(BOOST_SFX)))
-LAMINA_LIBS = $(LIBRARIES) -lhdf5 -lboost_program_options$(BOOST_SFX) $(BOOST_CHARCONV) $(filter -lfftw3f_threads,$(FFTW_THREADS_LIBS)) -lfftw3f $(filter -lfftw3_threads,$(FFTW_THREADS_LIBS)) -lfftw3 -lgsl -lgslcblas -lm
+LAMINA_LIBS = $(LIBRARIES) -lhdf5 $(filter -lmpi,$(HDF5_LIBS)) -lboost_program_options$(BOOST_SFX) $(BOOST_CHARCONV) $(filter -lfftw3f_threads,$(FFTW_THREADS_LIBS)) -lfftw3f $(filter -lfftw3_threads,$(FFTW_THREADS_LIBS)) -lfftw3 -lgsl -lgslcblas -lm
 # Windows: lamina and lamina-app link the POSIX shims and the manifest too
 LAMINA_WIN_OBJS = $(if $(filter windows,$(PLATFORM)),$(LAMINA_OBJ_DIR)/win_compat$(OBJ_EXT) $(LAMINA_OBJ_DIR)/lamina_res$(OBJ_EXT))
 LAMINA_LIBS += $(WIN_LIBS)

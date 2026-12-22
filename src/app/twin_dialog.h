@@ -1,7 +1,7 @@
 // The Grids tab's Lattice twin of a TNG box... (on a file of one's own, beside the Cells row): 'lamina twin' made
-// from a form. A twin is a TNG box rebuilt from its own GenIC seed on a cubic lattice by monofonIC and evolved by
-// Gadget-4 (both separate programs), whose snapshots PS-DTFE's curved cells can run on (TNG itself starts from a
-// glass). The dialog writes the settings, hands the run to the run panel (its log, Stop and the queue), and puts a
+// from a form. A twin is a TNG box rebuilt from its own GenIC seed on a cubic lattice by monofonIC (a separate
+// program) and evolved by lamina's own particle-mesh code (hours) or Gadget-4 (days; also separate), whose snapshots
+// PS-DTFE's curved cells can run on (TNG itself starts from a glass). The dialog writes the settings, hands the run to the run panel (its log, Stop and the queue), and puts a
 // finished twin's snapshot on the Grids tab with curved cells.
 #pragma once
 #include <functional>
@@ -23,6 +23,7 @@ namespace lamina::app {
 
 struct TwinSettings {
     std::string sim = "TNG300", folder, redshifts = "0", check, monofonic = "monofonIC", gadget = "Gadget4";
+    std::string code = "pm";   // pm (lamina's particle-mesh run) or gadget4
     int particles = 624;
     bool ics_only = false;
     std::vector<std::string> argv(const std::string& lamina) const;   // lamina twin <folder> ...
@@ -47,7 +48,7 @@ private:
     void refresh();
 
     std::string data_root_;
-    QComboBox* sim_;
+    QComboBox *sim_, *code_;
     QSpinBox* particles_;
     QLineEdit *redshifts_, *folder_, *check_, *monofonic_, *gadget_;
     QCheckBox* ics_only_;

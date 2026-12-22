@@ -16,7 +16,7 @@ import re
 import subprocess
 from pathlib import Path
 
-from _harness import REPO, Skip, check, setup, summary
+from _harness import REPO, Skip, check, plain_machine_env, setup, summary
 
 TMP = Path(setup("lamina_plotjob_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -91,7 +91,7 @@ def lamina_job(specs):
         raise Skip(f"{LAMINA} is not built")
     pr = subprocess.run([str(LAMINA), "job", "plots", "--python", rs.PYTHON, "--now", NOW],
                         input=json.dumps(specs), capture_output=True, text=True, timeout=120,
-                        env={**os.environ, "LAMINA_REPO": str(REPO)})
+                        env={**plain_machine_env(), "LAMINA_REPO": str(REPO)})
     assert pr.returncode == 0, pr.stderr
     return json.loads(pr.stdout)
 
@@ -130,7 +130,7 @@ def t_table():
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built")
     pr = subprocess.run([str(LAMINA), "job", "figure-sets"], capture_output=True, text=True, timeout=60,
-                        env={**os.environ, "LAMINA_REPO": str(REPO)})
+                        env={**plain_machine_env(), "LAMINA_REPO": str(REPO)})
     assert pr.returncode == 0 and json.loads(pr.stdout) == have, pr.stderr
 
 

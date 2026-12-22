@@ -2642,10 +2642,14 @@ void User_options::applyMethodFieldRules()
 void User_options::applyRunMode()
 {
 #ifdef OPEN_MP
-    int const N0 = std::max( 1, omp_get_max_threads() );
+    int const runtimeN = std::max( 1, omp_get_max_threads() );
 #else
-    int const N0 = std::max( 1, int( std::thread::hardware_concurrency() ) );
+    int const runtimeN = std::max( 1, int( std::thread::hardware_concurrency() ) );
 #endif
+    // a batch job's or container's CPUs (Slurm, the affinity mask, a cgroup quota) bound N0 unless OMP_NUM_THREADS
+    // names the count: more threads than CPUs would only take turns on them
+    int const limitN = machine_limits::usable_cpus( runtimeN );
+    int const N0 = Env::text( "OMP_NUM_THREADS" ).empty() ? std::min( runtimeN, limitN ) : runtimeN;
     int perf = 0;   // the performance cores (triangulation.cpp parallelInsertCores reads them the same way)
 #ifdef __APPLE__
     size_t sz = sizeof(perf);
@@ -2653,7 +2657,8 @@ void User_options::applyRunMode()
         perf = 0;
 #endif
     int budget = N0;
-    this->coreBudgetNote = "";
+    this->coreBudgetNote = N0 < runtimeN ? "limited: this job's " + std::to_string( N0 ) + " of " +
+                                               std::to_string( runtimeN ) + " CPUs" : std::string();
     this->coreBudgetOwn = N0;
     std::string const ompThreads = Env::text( "OMP_NUM_THREADS" );
     if ( not ompThreads.empty() )
@@ -2672,8 +2677,9 @@ void User_options::applyRunMode()
     RunModeState &state = runModeState();
     state.mode = this->runMode;
     state.ompDefault = N0;
+    state.runtimeDefault = runtimeN;
     state.coreBudget = budget;
-    state.budgetLowered = budget < N0;
+    state.budgetLowered = budget < runtimeN;
     state.gpuTargetSec = performance ? 0.25 : 0.05;
     state.psItemCap = performance ? size_t(4000000) : size_t(500000);
     this->coreBudget = budget;

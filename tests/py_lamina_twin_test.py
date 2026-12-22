@@ -4,9 +4,13 @@ seed check, without either program (they are separate installs).
     the lattice load), Gadget-4's outputs.txt (ascending scale factors), param.txt and Config.sh, and twin.json with
     the PS-DTFE flags; TNG100/TNG50 presets; --sim custom.
   * refusals: an odd particle count, an unknown --sim, --sim custom without --box/--seed.
-  * speed options: --pm-factor, --timesplit, --rcut, --accuracy in Config.sh/param.txt; ztarget and the LPT order in
+  * paths: param.txt / params.yml name files relative to the twin folder (Gadget-4 cuts a value at a space); a folder
+    with a space; the warning when open programs leave too little memory free (LAMINA_FREE_GB fakes it).
+  * speed options: --pm-factor, --timesplit, --rcut, --accuracy (fast, high, loose) in Config.sh/param.txt; ztarget and the LPT order in
     monofonic.conf; --code swift's params.yml/outputs.txt/run_twin.sh; --swift-ics on a mock IC file (twice);
     their refusals; a SWIFT snapshot's header (3-vector BoxSize) read by the Custom job's sidecar.
+  * --code pm: a plane wave against the Zel'dovich solution, the box edge, and a run stopped at a time limit after every
+    step (restart files, --continue) against the same run in one go; the battery warning (a stand-in pmset).
   * seed check: --check against a 'TNG' file whose particles carry the same displacement field (a glass, in its own
     units) passes; against an unrelated field it stops with exit 1.
 Usage:  python3 tests/py_lamina_twin_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy)"""
@@ -32,8 +36,11 @@ except ImportError as e:
     sys.exit(0)
 
 
-def twin(folder, *args):
-    p = subprocess.run([str(LAMINA), "twin", str(folder), *args], capture_output=True, text=True)
+def twin(folder, *args, env=None):
+    # (outside any batch job, as on a laptop: inside one the run would start with srun; see py_lamina_cluster_test.py)
+    base = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
+    p = subprocess.run([str(LAMINA), "twin", str(folder), *args], capture_output=True, text=True,
+                       env={**base, **(env or {})})
     return p.returncode, p.stdout + p.stderr
 
 
@@ -60,6 +67,22 @@ check("Gadget-4 outputs: ascending scale factors of z = 3, 1, 0", np.allclose(a,
 par = (TMP / "t300/gadget4/param.txt").read_text()
 check("Gadget-4 param: the ICs, h, Omega0, box", "ics/ics" in par and "0.6774" in par and "0.3089" in par
       and "205" in par, par[:300])
+
+
+def g4_values(text):
+    """Gadget-4's reading of a param.txt: the first two whitespace-separated words of each non-comment line"""
+    out = {}
+    for line in text.splitlines():
+        w = line.split()
+        if len(w) >= 2 and w[0][0] not in "%#":
+            out[w[0]] = (w[1], len(w))
+    return out
+
+
+pv = g4_values(par)
+check("Gadget-4 param: paths relative to the twin folder (Gadget-4 keeps a value only up to its first space)",
+      pv.get("InitCondFile") == ("ics/ics", 2) and pv.get("OutputDir") == ("output", 2)
+      and pv.get("OutputListFilename") == ("gadget4/outputs.txt", 2), str(pv)[:400])
 cfg = (TMP / "t300/gadget4/Config.sh").read_text()
 js = json.loads((TMP / "t300/twin.json").read_text())
 check("Gadget-4 Config.sh: periodic TreePM, the time split, RCUT 4.5, an even PM mesh of 1, 1.5 or 2 x 624 (auto: "
@@ -111,8 +134,28 @@ check("--timesplit off --rcut 0 --pm-factor 1: TREEPM_NOTIMESPLIT + ActivePartFr
       and "PMGRID=64" in cfg, cfg)
 check("--accuracy high: ErrTolForceAcc 0.001", "ErrTolForceAcc 0.001\n" in par, par[:400])
 mc = conf(TMP / "g_off/ics/monofonic.conf")
+rc, log = twin(TMP / "loose", *small, "--accuracy", "loose")
+par = (TMP / "loose/gadget4/param.txt").read_text() if rc == 0 else log
+check("--accuracy loose: ErrTolForceAcc 0.02, ErrTolIntAccuracy 0.07, MaxSizeTimestep 0.08, softening 1/20 spacing",
+      "ErrTolForceAcc 0.02\n" in par and "ErrTolIntAccuracy 0.07\n" in par and "MaxSizeTimestep 0.08\n" in par
+      and json.loads((TMP / "loose/twin.json").read_text()).get("softening") == 0.05, par[:400])
+rc, log = twin(TMP / "loose2", *small, "--accuracy", "loose", "--softening", "0.025")
+check("--accuracy loose keeps a --softening given", rc == 0
+      and json.loads((TMP / "loose2/twin.json").read_text()).get("softening") == 0.025, log[-300:])
+rc, log = twin(TMP / "loose3", *small, "--accuracy", "loose", "--code", "swift")
+check("--accuracy loose is refused with SWIFT", rc != 0 and "Gadget-4" in log, log[-200:])
 check("monofonIC: ztarget = 0 (CLASS + Gadget HDF5 output stops without it); LPT 2 from z = 127",
       mc.get("ztarget") == "0" and mc.get("LPTorder") == "2", str(mc))
+rc, log = twin(TMP / "with space" / "tw", *small)
+pv = g4_values((TMP / "with space/tw/gadget4/param.txt").read_text()) if rc == 0 else {}
+sh = (TMP / "with space/tw/run_twin.sh").read_text() if rc == 0 else ""
+check("a twin folder with a space: every Gadget-4 value is one word; run_twin.sh changes into the quoted folder",
+      rc == 0 and pv and all(n == 2 for _, n in pv.values()) and f"cd '{TMP / 'with space/tw'}'" in sh,
+      log[-300:] + str(pv)[:300] + sh[:300])
+rc, log = twin(TMP / "lowfree", *small, env={"LAMINA_FREE_GB": "0.1"})
+rc2, log2 = twin(TMP / "highfree", *small, env={"LAMINA_FREE_GB": "100"})
+check("a warning when open programs leave less memory free than the run needs, none when enough is free",
+      rc == 0 and "only about 0.1 GB is free now" in log and rc2 == 0 and "is free now" not in log2, log[-300:] + log2[-200:])
 rc, log = twin(TMP / "z49", *small, "--zstart", "49")
 mc = conf(TMP / "z49/ics/monofonic.conf")
 check("--zstart 49: LPT 3 by default", rc == 0 and float(mc.get("zstart", 0)) == 49 and mc.get("LPTorder") == "3",
@@ -122,8 +165,9 @@ y = (TMP / "sw/swift/params.yml").read_text() if (TMP / "sw/swift/params.yml").e
 check("--code swift: params.yml with the mesh (1.5 x 64 = 96), epsilon_fmm 0.003, eta 0.035, a_begin 1/128",
       rc == 0 and "mesh_side_length: 96" in y and "epsilon_fmm: 0.003" in y and "eta: 0.035" in y
       and "a_begin: 0.0078125" in y, log[-300:] + y)
-check("--code swift: snapshots in Mpc/h to <folder>/output, ICs cleaned of h and a^1/2",
-      "subdir: " + str(TMP / "sw/output") in y and "cleanup_h_factors: 1" in y and "cleanup_velocity_factors: 1" in y
+check("--code swift: snapshots in Mpc/h to <folder>/output (paths relative to <folder>/swift), ICs cleaned of h "
+      "and a^1/2",
+      "subdir: ../output\n" in y and "output_list: outputs.txt\n" in y and "file_name: ../ics/ics.hdf5\n" in y and "cleanup_h_factors: 1" in y and "cleanup_velocity_factors: 1" in y
       and "UnitLength_in_cgs: 4.555" in y, y)
 zl = [l for l in (TMP / "sw/swift/outputs.txt").read_text().splitlines() if l and not l.startswith("#")]
 check("--code swift: outputs.txt lists z = 1, 0", [float(z) for z in zl] == [1.0, 0.0], str(zl))
@@ -177,6 +221,174 @@ p = subprocess.run([str(LAMINA), "job", "custom", "--python", sys.executable, "-
 side = json.loads(p.stdout)[0].get("sidecar", {}) if p.returncode == 0 else {}
 check("a SWIFT snapshot's 3-vector BoxSize reaches the Custom job's settings sidecar (the box Explore reads)",
       side.get("box_mpc") == [0.0, 21.0] * 3 and side.get("redshift") == 0.0, p.stderr[-300:] + str(side)[:300])
+
+# ---- --code pm: settings, refusals, and a plane wave that must follow the Zel'dovich solution ----
+rc, log = twin(TMP / "pm", *small, "--code", "pm", "--redshifts", "1,0")
+js = json.loads((TMP / "pm/twin.json").read_text()) if rc == 0 else {}
+sh = (TMP / "pm/run_twin.sh").read_text() if rc == 0 else ""
+check("--code pm: a whole-number mesh (3 x 64 here), 80 steps, run_twin.sh runs lamina twin again on the folder",
+      rc == 0 and js.get("code") == "pm" and js.get("pm_mesh") == 192 and js.get("pm_steps") == 80
+      and " twin . " in sh and "--reuse-ics" in sh and "--write-only" not in sh, log[-300:] + sh[-300:])
+for args, why in ((("--pm-factor", "1.5"), "a mesh of 1.5 x"), (("--timesplit", "on"), "--timesplit"),
+                  (("--accuracy", "fast"), "--accuracy"), (("--pm-steps", "1"), "1 step")):
+    rc, log = twin(TMP / "pm_bad", *small, "--code", "pm", *args)
+    check(f"--code pm refuses {why}", rc != 0, log[-200:])
+rc, log = twin(TMP / "pm_bad2", *small, "--pm-steps", "20")
+check("--pm-steps without --code pm is refused", rc != 0, log[-200:])
+
+
+def growth(a, om=0.3089, ol=0.6911):
+    """D(a) (D ~ a early) and g_p = a^3 E dD/da of flat LCDM, as twin_pm.cc (the integral in u = a^2.5)"""
+    def e(x):
+        return np.sqrt(om / x**3 + ol)
+    u = np.linspace(0., a**2.5, 200001)
+    xx = np.maximum(u, 1e-30)**0.4
+    f = np.where(u > 0, 0.4 * np.maximum(u, 1e-30)**-0.6 / (xx * e(xx))**3, 0.4 * om**-1.5)
+    integral = np.trapezoid(f, u)
+    d = 2.5 * om * e(a) * integral
+    dd = 2.5 * om * (-1.5 * om / a**4 / e(a) * integral + e(a) / (a * e(a))**3)
+    return d, a**3 * e(a) * dd
+
+
+# a plane wave along x on a 32^3 lattice from z = 49: before shell crossing the Zel'dovich motion is exact, and the
+# particle-mesh run with FastPM's factors must follow it, x = q + D(a)/D(a0) s0 and v = g_p(a) s0 / D(a0). With the
+# mesh fixed on the lattice sites (--pm-offset 0) the cloud-in-cell weights of a site that moved less than a cell
+# slow the wave's growth after a = 0.1 (3% in x, 6% in v here), so the default moves the mesh each step.
+n, L, a0, amp = 32, 100.0, 0.02, 0.01   # 0.4 Mpc/h at z = 0: an eighth of the spacing
+q = np.stack(np.meshgrid(*[np.arange(n) * L / n] * 3, indexing="ij"), -1).reshape(-1, 3)
+s0 = np.zeros_like(q)
+s0[:, 0] = amp * np.sin(2 * np.pi * q[:, 0] / L)
+d0, g0 = growth(a0)
+for tag, extra in (("pmw", ()), ("pmw0", ("--pm-offset", "0"))):
+    (TMP / tag / "ics").mkdir(parents=True, exist_ok=True)
+    with h5py.File(TMP / tag / "ics/ics.hdf5", "w") as f:
+        h = f.create_group("Header")
+        h.attrs["BoxSize"] = L
+        h.attrs["Time"] = a0
+        h.attrs["Redshift"] = 1 / a0 - 1
+        h.attrs["NumPart_ThisFile"] = np.array([0, n**3, 0, 0, 0, 0], np.uint64)
+        h.attrs["NumPart_Total"] = np.array([0, n**3, 0, 0, 0, 0], np.uint64)
+        h.attrs["MassTable"] = np.array([0, 1.0, 0, 0, 0, 0])
+        h.attrs["NumFilesPerSnapshot"] = 1
+        g = f.create_group("PartType1")
+        g["Coordinates"] = np.mod(q + s0, L).astype(np.float32)
+        g["Velocities"] = (100 * a0**-1.5 * g0 / d0 * s0).astype(np.float32)   # w = v / sqrt(a) = 100 p / a^1.5
+        g["ParticleIDs"] = np.arange(n**3, dtype=np.uint32)
+    rc, log = twin(TMP / tag, "--sim", "custom", "--box", str(L), "--seed", "1", "--particles", str(n), "--zstart", "49",
+                   "--redshifts", "0", "--code", "pm", "--reuse-ics", *extra)
+    snap = TMP / tag / "output/snapshot_000.hdf5"
+    if rc != 0 or not snap.exists():
+        check(f"--code pm: the plane-wave run ({tag})", False, log[-600:])
+        continue
+    with h5py.File(snap, "r") as f:
+        xf = f["PartType1/Coordinates"][...]
+        x = xf.astype(float)
+        w = f["PartType1/Velocities"][...].astype(float)
+        ids = f["PartType1/ParticleIDs"][...]
+        a1 = float(np.atleast_1d(f["Header"].attrs["Time"])[0])
+    o = np.argsort(ids)
+    d1, g1 = growth(a1)
+    sx = x[o, 0] - q[:, 0]
+    sx -= L * np.round(sx / L)
+    want = d1 / d0 * s0[:, 0]
+    vx = w[o, 0] * a1**1.5 / 100
+    vwant = g1 / d0 * s0[:, 0]
+    first = lambda y: np.abs(np.fft.rfft(y.reshape(n, n, n)[:, 0, 0])[1])
+    gx, gv = first(sx) / first(want), first(vx) / first(vwant)
+    check(f"--code pm ({tag}): every float32 coordinate inside [0, box) (min {xf.min():.6g}, max {xf.max():.9g})",
+          xf.min() >= 0 and xf.max() < np.float32(L))
+    if not extra:
+        err_x = np.abs(sx - want).max() / np.abs(want).max()
+        check(f"--code pm: a plane wave grows as the Zel'dovich solution to z = 0 (growth x {gx:.4f}, v {gv:.4f}; x "
+              f"off by {err_x:.2%} of the amplitude at worst; D grew {d1 / d0:.1f}x)",
+              a1 == 1.0 and abs(gx - 1) < 0.005 and abs(gv - 1) < 0.005 and err_x < 0.02, log[-400:])
+    else:
+        check(f"--code pm --pm-offset 0: the plane wave grows too slowly, as found (x {gx:.4f}, v {gv:.4f})",
+              a1 == 1.0 and 0.94 < gx < 0.99 and 0.90 < gv < 0.98, log[-400:])
+
+# stopping and going on: each 'job' has time for one step (300 s of the time left are kept back), so a run of 12 steps
+# takes a chain of jobs, and its three outputs must be those of a run in one go (to rounding: the threads add up in
+# another order each time)
+pmc = ("--sim", "custom", "--box", str(L), "--seed", "1", "--particles", str(n), "--zstart", "49", "--code", "pm",
+       "--pm-steps", "12", "--redshifts", "5,1,0")
+for tag in ("pmr1", "pmr"):
+    (TMP / tag / "ics").mkdir(parents=True, exist_ok=True)
+    (TMP / tag / "ics/ics.hdf5").write_bytes((TMP / "pmw/ics/ics.hdf5").read_bytes())
+rc1, log1 = twin(TMP / "pmr1", *pmc, "--reuse-ics", "--restart-minutes", "0.000001")
+check("--code pm --restart-minutes: a restart file after every step here, none left when the run is done",
+      rc1 == 0 and log1.count("restart file after step") >= 10 and not (TMP / "pmr1/pm/restart.hdf5").exists(), log1[-500:])
+short = {"LAMINA_JOB_SECONDS_LEFT": "300"}
+rc, log = twin(TMP / "pmr", *pmc, "--reuse-ics", env=short)
+check("--code pm at a time limit: exit 75, a restart file, how to go on", rc == 75 and "--continue" in log
+      and (TMP / "pmr/pm/restart.hdf5").exists() and "restart file after step 1 " in log, log[-500:])
+settings = (TMP / "pmr/twin.json").read_text()
+for args, why, word in ((("--reuse-ics",), "a new run over a stopped one", "--continue goes on"),
+                        (("--continue", "--pm-steps", "14"), "--continue with other steps", "--pm-steps 12"),
+                        (("--continue", "--pm-factor", "2"), "--continue with another mesh", "--pm-factor 3"),
+                        (("--continue", "--redshifts", "0"), "--continue with other outputs", "output redshifts")):
+    base = [a for a in pmc]
+    for o in ("--pm-steps", "--redshifts"):
+        if o in args:
+            del base[base.index(o):base.index(o) + 2]
+    rc, log = twin(TMP / "pmr", *base, *args)
+    check(f"refused: {why}", rc == 1 and word in log, log[-300:])
+jobs = 1
+rc = 75
+while rc == 75 and jobs < 30:   # (--continue takes the steps and outputs from the restart file)
+    rc, log = twin(TMP / "pmr", *pmc[:pmc.index("--pm-steps")], "--continue", env=short)
+    jobs += 1
+off = []
+if rc == 0 and rc1 == 0:
+    for k in range(3):
+        with h5py.File(TMP / f"pmr1/output/snapshot_00{k}.hdf5") as f1, h5py.File(TMP / f"pmr/output/snapshot_00{k}.hdf5") as f2:
+            dx = f1["PartType1/Coordinates"][...].astype(float) - f2["PartType1/Coordinates"][...]
+            dx -= L * np.round(dx / L)
+            v1, v2 = f1["PartType1/Velocities"][...], f2["PartType1/Velocities"][...]
+            off.append((np.abs(dx).max(), np.abs(v1 - v2).max() / np.abs(v1).max(),
+                        f1["Header"].attrs["Time"] == f2["Header"].attrs["Time"],
+                        np.array_equal(f1["PartType1/ParticleIDs"][...], f2["PartType1/ParticleIDs"][...])))
+check(f"--code pm: a chain of {jobs} jobs gives the snapshots of a run in one go (x within "
+      f"{max([o[0] for o in off] or [9]):.1e} Mpc/h, v within {max([o[1] for o in off] or [9]):.1e})",
+      jobs > 8 and len(off) == 3 and all(o[0] < 5e-5 and o[1] < 1e-3 and o[2] and o[3] for o in off), log[-500:])
+check("--code pm: the finished chain leaves no restart file; twin.json as first written",
+      not (TMP / "pmr/pm/restart.hdf5").exists() and (TMP / "pmr/twin.json").read_text() == settings)
+rc, log = twin(TMP / "pmr", *pmc, "--continue")
+check("refused: --continue without a restart file", rc == 1 and "no restart files" in log, log[-300:])
+
+# on the battery: a warning before a run (pmset is macOS's; a stand-in here), none on the charger
+(TMP / "bin").mkdir(exist_ok=True)
+for src, want in (("Battery Power", True), ("AC Power", False)):
+    (TMP / "bin/pmset").write_text(f"#!/bin/sh\necho \"Now drawing from '{src}'\"\n")
+    (TMP / "bin/pmset").chmod(0o755)
+    rc, log = twin(TMP / "pmr", *pmc, "--reuse-ics", env={"PATH": f"{TMP / 'bin'}:{os.environ.get('PATH', '')}"})
+    check(f"a run on '{src}': {'a' if want else 'no'} warning about the charger", rc == 0
+          and ("runs on its battery" in log) == want, log[:500])
+
+# the box edge: a lattice shifted by a spacing less 1e-6 Mpc/h (ICs in double) stays put (no forces on a uniform
+# lattice), so its last planes sit just below the box, where float32 rounds up to the box size itself: written as 0
+(TMP / "pme/ics").mkdir(parents=True, exist_ok=True)
+with h5py.File(TMP / "pme/ics/ics.hdf5", "w") as f:
+    h = f.create_group("Header")
+    for k, v in (("BoxSize", L), ("Time", a0), ("Redshift", 1 / a0 - 1), ("NumFilesPerSnapshot", 1)):
+        h.attrs[k] = v
+    h.attrs["NumPart_ThisFile"] = h.attrs["NumPart_Total"] = np.array([0, n**3, 0, 0, 0, 0], np.uint64)
+    h.attrs["MassTable"] = np.array([0, 1.0, 0, 0, 0, 0])
+    g = f.create_group("PartType1")
+    g["Coordinates"] = np.mod(q + (L / n - 1e-6), L)                       # float64
+    g["Velocities"] = np.zeros((n**3, 3), np.float32)
+    g["ParticleIDs"] = np.arange(n**3, dtype=np.uint32)
+rc, log = twin(TMP / "pme", "--sim", "custom", "--box", str(L), "--seed", "1", "--particles", str(n), "--zstart", "49",
+               "--redshifts", "0", "--code", "pm", "--pm-steps", "2", "--reuse-ics")
+snap = TMP / "pme/output/snapshot_000.hdf5"
+if rc == 0 and snap.exists():
+    with h5py.File(snap, "r") as f:
+        xf = f["PartType1/Coordinates"][...]
+    near = int((xf.astype(float) > L - 1e-3).sum())
+    check(f"--code pm: coordinates just below the box are written inside it (max {xf.max():.9g}, {near} within "
+          f"1e-3 of the edge, {int((xf == np.float32(L)).sum())} at the box size)",
+          xf.min() >= 0 and xf.max() < np.float32(L) and int((xf == 0).sum()) >= n * n, log[-300:])
+else:
+    check("--code pm: the box-edge run", False, log[-600:])
 
 # ---- seed check ----
 box, nf, n = 50.0, 32, 32

@@ -1472,10 +1472,11 @@ int dump_twin(MainWindow& w, const std::string& path) {
         return true;
     };
     dlg.use_snapshot = [&](const std::string& snap, const std::string& out) { w.job_tabs()->use_twin_snapshot(snap, out); };
-    if (str("sim", s)) {
-        auto* c = dlg.findChild<QComboBox*>("sim");
-        c->setCurrentIndex(c->findData(QString::fromStdString(s)));
-    }
+    for (const char* k : {"sim", "code"})
+        if (str(k, s)) {
+            auto* c = dlg.findChild<QComboBox*>(k);
+            c->setCurrentIndex(c->findData(QString::fromStdString(s)));
+        }
     if (const json::value* v = req.if_contains("particles"); v && v->is_number())
         dlg.findChild<QSpinBox*>("particles")->setValue(int(v->to_number<int64_t>()));
     for (const char* k : {"redshifts", "folder", "check", "monofonic", "gadget"})

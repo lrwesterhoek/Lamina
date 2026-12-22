@@ -384,6 +384,7 @@ def t_twin():
     assert a[:3] == ["lamina", "twin", str(TMP / "twin")], a
     assert a[a.index("--sim") + 1] == "TNG100" and a[a.index("--particles") + 1] == "122", a   # odd -> even
     assert a[a.index("--redshifts") + 1] == "0,1" and "--ics-only" in a, a
+    assert a[a.index("--code") + 1] == "pm", a                                # the particle-mesh run by default
     assert a[a.index("--check") + 1] == str(ics), a
     b = {x["text"]: x["enabled"] for x in d["buttons"]}
     assert b["Write the settings"] and not b["Run in the run panel"], b      # no monofonIC on this PATH
@@ -393,6 +394,22 @@ def t_twin():
     assert j["steps"][1]["argv"][1:] == a[1:] and j["steps"][1]["tee"] == str(TMP / "twin" / "twin.runlog"), j
     labels = [w.get("text") for w in widgets(d["dialog"], "label")]
     assert any("monofonIC NOT found" in (t or "") for t in labels), labels
+    # Gadget-4: no --code (its default), the Gadget-4 program asked for; the particle-mesh run does not need it
+    g = dump_twin({"data_root": str(root), "sim": "TNG100", "folder": str(TMP / "twin"), "code": "gadget4",
+                   "gadget": "/nowhere/Gadget4"})
+    assert "--code" not in g["argv"] and g["argv"][g["argv"].index("--gadget4") + 1] == "/nowhere/Gadget4", g["argv"]
+    assert g["job"]["spec"]["code"] == "gadget4", g["job"]
+    glabels = [w.get("text") or "" for w in widgets(g["dialog"], "label")]
+    assert any("Gadget-4 NOT found" in t for t in glabels), glabels
+    # a particle-mesh run that stopped left pm/restart.hdf5: the run panel's job goes on with it, the settings' command not
+    stopped = TMP / "twin-stopped"
+    (stopped / "pm").mkdir(parents=True)
+    (stopped / "pm/restart.hdf5").write_bytes(b"")
+    r = dump_twin({"sim": "TNG100", "folder": str(stopped), "code": "pm", "run": True})
+    assert r["job"]["steps"][1]["argv"][-1] == "--continue" and "--continue" not in r["argv"], r
+    p = dump_twin({"data_root": str(root), "sim": "TNG100", "folder": str(TMP / "twin"), "gadget": "/nowhere/Gadget4"})
+    assert "--gadget4" not in p["argv"] and p["job"]["spec"]["code"] == "pm", p["argv"]
+    assert any("Gadget-4 not needed" in (w.get("text") or "") for w in widgets(p["dialog"], "label")), p["dialog"]
     # the presets: the -3 run's count, even, per simulation
     for sim, n in (("TNG300", 624), ("TNG50", 540)):
         a = dump_twin({"sim": sim})["argv"]

@@ -43,7 +43,7 @@ RUN_TOOL = "src/analysis/tool_run.cc"              # lamina run: the drivers' kn
 NOT_KNOBS = {"HOME", "PWD", "TMPDIR"}                # the system's variables lamina run reads: no driver knob
 SKIP_PARTS = {"tmp", "cache", "__pycache__", "figures", "reference"}
 CODE = ("src/**/*.cc", "src/**/*.cpp", "src/**/*.h", "src/**/*.hpp", "src/**/*.metal", "scripts/**/*.sh",
-        "python/**/*.py", "Makefile", "metal/**/*.cpp")
+        "scripts/**/*.sbatch", "python/**/*.py", "Makefile", "metal/**/*.cpp")
 TESTS = ("tests/**/*.py", "tests/**/*.sh")
 
 # a flag: '--' right after a non-word character and right before a letter. A document may use ' -- ' as a dash,
@@ -55,7 +55,8 @@ LAMINA_RE = re.compile(r"\bLAMINA_[A-Z0-9_]*[A-Z0-9]\b")
 # on purpose: its 'redshiftSpace=' line is in every tessellation cache and globals record, whose text a later run
 # compares verbatim
 # other programs' options the docs name: pip's, the AppImage runtime's, Apple's notarytool
-FOREIGN = {"--install", "--system-site-packages", "--appimage-extract-and-run", "--wait"}
+FOREIGN = {"--install", "--system-site-packages", "--appimage-extract-and-run", "--wait",
+           "--ntasks", "--cpus-per-task", "--mpi"}   # (the last three: Slurm's sbatch and srun, in docs/cluster.md)
 KEPT_CAMEL = {"redshiftSpace"}
 CPP = (".cc", ".cpp", ".h", ".hpp", ".metal")
 
@@ -102,7 +103,7 @@ def code_lines(name, text):
     if name.endswith(CPP):
         return re.sub(r"^\s*(?://|/\*|\*).*$", "", text, flags=re.M)
     text = re.sub(r"^\s*#.*$", "", text, flags=re.M)
-    return re.sub(r"[ \t]#(?![!{])[^\n]*", "", text) if name.endswith((".sh", ".py")) else text
+    return re.sub(r"[ \t]#(?![!{])[^\n]*", "", text) if name.endswith((".sh", ".sbatch", ".py")) else text
 
 
 # a script's case arm: words separated by '|' and closed by ')' -- '--grid)', '-h|--help)'
@@ -142,7 +143,7 @@ def declared_flags(texts):
             flags.update(re.findall(r'\bstrcmp\(\s*argv\[\w+\]\s*,\s*"(--[A-Za-z][\w-]*)"\s*\)\s*==\s*0', code))
         elif name.endswith("app/app_main.cc"):            # lamina-app's own parser: 'a == "--setup"'
             flags.update(re.findall(r'\ba == "(--[A-Za-z][\w-]*)"', code))
-        elif name.endswith(".sh"):
+        elif name.endswith((".sh", ".sbatch")):
             flags |= shell_arms(code)
         elif name.endswith(".py"):
             q = r"""["'](--[A-Za-z][\w-]*)["']"""
@@ -163,7 +164,7 @@ def env_reads(texts):
     q = r"""["']([A-Za-z_]\w*)["']"""
     for name, text in texts:
         code = code_lines(name, text)
-        if name.endswith(".sh"):
+        if name.endswith((".sh", ".sbatch")):
             names.update(re.findall(r"\$\{?([A-Za-z_]\w*)", code))
         elif name.endswith(".py"):
             names.update(re.findall(r"\benviron\.get\(\s*" + q, code))

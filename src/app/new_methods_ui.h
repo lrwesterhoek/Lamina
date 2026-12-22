@@ -33,8 +33,8 @@ inline constexpr const char* kSubdivideTip =
 
 inline constexpr const char* kTwinText = "Lattice twin of a TNG box…";
 inline constexpr const char* kTwinTip =
-    "A TNG box rebuilt from its own seed on a cubic lattice (monofonIC) and evolved with Gadget-4 (lamina twin): its "
-    "snapshots take curved cells";
+    "A TNG box rebuilt from its own seed on a cubic lattice (monofonIC) and evolved by lamina's particle-mesh code "
+    "or Gadget-4 (lamina twin): its snapshots take curved cells";
 
 inline constexpr Choice kSites[] = {
     {"from the initial positions", "positions",

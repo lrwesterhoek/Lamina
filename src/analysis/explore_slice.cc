@@ -506,7 +506,7 @@ int64_t cache_bytes() {
         if (end && end != e) return int64_t(gb * 1e9);
     }
     const long page = ::sysconf(_SC_PAGESIZE), pages = ::sysconf(_SC_PHYS_PAGES);
-    const double ram = page > 0 && pages > 0 ? double(page) * double(pages) : 8e9;
+    const double ram = page > 0 && pages > 0 ? physical_memory_bytes() : 8e9;
     return int64_t(std::max(0.5 * ram, 1.5e9));     // half the memory (Luuk, 16 Dec: memory for speed is fine)
 }
 const int64_t kCacheBytes = cache_bytes();
@@ -2499,7 +2499,7 @@ void gauss3d(std::vector<float>& cube, int64_t n0, int64_t n1, int64_t n2, doubl
             fwd = fftwf_plan_dft_r2c_1d(int(M), probe, pspec, FFTW_ESTIMATE);
             inv = fftwf_plan_dft_c2r_1d(int(M), pspec, probe, FFTW_ESTIMATE);
         }
-        const unsigned nt = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+        const unsigned nt = unsigned(std::min(16, usable_threads()));
         const int64_t per = (lines + nt - 1) / nt;
         std::vector<std::thread> pool;
         for (unsigned t = 0; t < nt; t++) {

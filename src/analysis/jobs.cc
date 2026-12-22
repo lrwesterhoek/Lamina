@@ -192,7 +192,7 @@ bool tbb_built(const std::string& precision, int dim) {
 double machine_ram_gb() {
     const long page = ::sysconf(_SC_PAGESIZE), pages = ::sysconf(_SC_PHYS_PAGES);
     if (page <= 0 || pages <= 0) return 0.0;
-    return double(page) * double(pages) / 1e9;
+    return physical_memory_bytes() / 1e9;   // (or a batch job's or container's smaller limit)
 }
 bool root_ok(const std::string& data_root) { return !py_strip(data_root).empty() && is_dir(expanded(data_root)); }
 
@@ -958,12 +958,21 @@ std::string export_script(const std::vector<Step>& steps_in, const std::string& 
     lines.push_back("# " + title);
     lines.push_back("# exported by Lamina on " + now_text + ": " + std::to_string(steps.size()) + " command" +
                     (steps.size() != 1 ? "s" : "") + ", run in order from the repository root");
-    lines.push_back("# (on another machine: fix REPO and the data paths first)");
-    lines.push_back("REPO=" + q(places().repo));
-    lines.push_back("cd \"$REPO\" || exit 1");
     if (slurm) {
-        lines.push_back("export OMP_NUM_THREADS=\"${SLURM_CPUS_PER_TASK:-1}\"   # the binaries use OpenMP");
+        // on the cluster: its own checkout (LAMINA_REPO), its modules (scripts/cluster/env.sh), and the job's own CPUs
+        // and memory, which the programs read from Slurm and the job's cgroup themselves (no OMP_NUM_THREADS)
+        lines.push_back("# (on the cluster: set LAMINA_REPO to Lamina's folder there, or fix REPO, and fix the data paths;");
+        lines.push_back("# docs/cluster.md)");
+        lines.push_back("REPO=${LAMINA_REPO:-" + q(places().repo) + "}");
+        lines.push_back("cd \"$REPO\" || exit 1");
+        lines.push_back("# the cluster's compilers and libraries, as the build had them (EESSI, or LAMINA_MODULES)");
+        lines.push_back("if type module >/dev/null 2>&1 && [ -f scripts/cluster/env.sh ]; then . scripts/cluster/env.sh || exit 1; fi");
+        lines.push_back("./lamina resources   # the CPUs, memory and time this job gives: the programs take them themselves");
         lines.push_back("# machine use: performance on the cluster (the launcher's choice is for this machine)");
+    } else {
+        lines.push_back("# (on another machine: fix REPO and the data paths first)");
+        lines.push_back("REPO=" + q(places().repo));
+        lines.push_back("cd \"$REPO\" || exit 1");
     }
     lines.push_back("set -o pipefail");
     lines.push_back("failed=0");

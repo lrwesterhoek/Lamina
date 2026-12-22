@@ -100,7 +100,7 @@ std::string find_analysis_python() {
 }
 
 std::vector<std::string> build_command(bool double_pair, int dim) {
-    unsigned n = std::thread::hardware_concurrency();
+    unsigned n = unsigned(usable_threads());   // (a cluster login node or job: its own CPUs)
     std::vector<std::string> cmd = {"make", "DTFE", "PS-DTFE"};
     if (!double_pair && dim == 3) cmd.emplace_back("lamina");
     cmd.push_back("-j" + std::to_string(n ? n : 4));

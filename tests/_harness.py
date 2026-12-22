@@ -211,6 +211,15 @@ def check(name, fn, missing=(), data_backed=False, required=False, crash_traceba
             print("".join("        " + line for line in traceback.format_exc().splitlines(True)[-6:]), end="")
 
 
+def plain_machine_env(env=None):
+    """os.environ (or env) as on a machine outside any batch job or container limit: no SLURM_* variables, and lamina's
+    cgroup reader pointed at nothing. For tests that compare lamina's memory and CPU numbers with a Python reference
+    that reads the physical RAM (tests/reference/gui/runspec.py knows no job or cgroup limit; src/machine_limits.h)."""
+    out = {k: v for k, v in (os.environ if env is None else env).items() if not k.startswith("SLURM_")}
+    out.update({"LAMINA_CGROUP_ROOT": "/nonexistent-lamina-cgroups", "LAMINA_PROC_SELF_CGROUP": os.devnull})
+    return out
+
+
 def check_ok(name, ok, detail="", windows=None):
     """The launcher suites' check of a value: PASS / FAIL by 'ok', the detail shown on a failure only; windows: as
     check's (a SKIP there, saying why)."""

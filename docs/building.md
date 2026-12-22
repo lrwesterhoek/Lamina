@@ -14,6 +14,7 @@ It installs missing dependencies, builds both programs with the best backend for
 Silicon, else the CPU), rebuilds any double-precision or 2D pair already built, installs `dtfelib` and sets up the
 launcher. A failed compile keeps the previous programs. Its flags (`--cpu`, `--double`, `--jobs N`, `--no-deps`,
 `--no-python`, `--no-gui` for a cluster, `--no-app`, `--docker`) are explained by `./scripts/install.sh --help`.
+On a cluster without root, build with the cluster's modules instead: `scripts/cluster/build.sh` ([cluster.md](cluster.md)).
 
 ## Dependencies by hand
 

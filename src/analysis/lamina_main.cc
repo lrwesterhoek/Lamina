@@ -9,12 +9,15 @@
 #include <functional>
 #include <iostream>
 #include <string>
+#include <thread>
 #include "../posix_compat.h"
 
 #include <boost/json.hpp>
 #include <boost/program_options.hpp>
 #include <omp.h>
 
+#include "../machine_limits.h"
+#include "batch_job.h"
 #include "catalogue_io.h"
 #include "extrema.h"
 #include "grid_input.h"
@@ -163,8 +166,75 @@ int run_voids(int argc, char** argv) {
 
 }  // namespace
 
+namespace {
+// lamina resources: what this machine, container or batch job gives the programs (CPUs, memory, MPI tasks, time),
+// and where each number comes from. For job logs and for checking a cluster setup.
+int run_resources(int argc, char** argv) {
+    const bool json = argc > 1 && std::string(argv[1]) == "--json";
+    if (argc > 1 && !json) {
+        std::cout << "lamina resources [--json]\n\nThe CPUs and memory this machine, container or batch job gives "
+                     "the programs (Lamina follows the smallest limit), and a Slurm job's tasks, nodes and time left."
+                  << std::endl;
+        return std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h" ? 0 : 2;
+    }
+    const auto l = machine_limits::limits(int(std::thread::hardware_concurrency()));
+    const double phys = double(sysconf(_SC_PHYS_PAGES)) * double(sysconf(_SC_PAGE_SIZE));
+    const double mem = lamina::physical_memory_bytes(), avail = lamina::available_memory_bytes();
+    const double left = lamina::batch_job::seconds_left();
+    boost::json::object o{{"cpus", l.cpus},
+                          {"cpus_from", l.cpus_by},
+                          {"hardware_threads", l.hardware},
+                          {"affinity_cpus", l.affinity},
+                          {"cgroup_cpu_quota", l.quota},
+                          {"slurm_cpus", l.slurm_cpus},
+                          {"openmp_threads", omp_get_max_threads()},
+                          {"memory_bytes", mem},
+                          {"physical_memory_bytes", phys},
+                          {"cgroup_memory_bytes", l.cgroup_memory},
+                          {"slurm_memory_bytes", l.slurm_memory},
+                          {"available_bytes", avail},
+                          {"cgroup", l.cgroup_version ? "v" + std::to_string(l.cgroup_version) + " " + l.cgroup_dir : std::string()},
+                          {"slurm_job", lamina::batch_job::env("SLURM_JOB_ID")},
+                          {"slurm_nodes", lamina::batch_job::nodes()},
+                          {"slurm_tasks", lamina::batch_job::tasks()},
+                          {"seconds_left", left}};
+    if (json) {
+        std::cout << boost::json::serialize(o) << std::endl;
+        return 0;
+    }
+    char b[512];
+    auto gb = [](double v) {
+        char t[32];
+        std::snprintf(t, sizeof t, v > 0 ? "%.1f GB" : "-", v / 1e9);
+        return std::string(t);
+    };
+    auto count = [](double v) {
+        char t[32];
+        std::snprintf(t, sizeof t, v > 0 ? "%g" : "-", v);
+        return std::string(t);
+    };
+    std::snprintf(b, sizeof b, "CPUs: %d (from %s; hardware threads %d, affinity %s, cgroup quota %s, Slurm %s); OpenMP threads %d",
+                  l.cpus, l.cpus_by.c_str(), l.hardware, count(l.affinity).c_str(), count(l.quota).c_str(),
+                  count(l.slurm_cpus).c_str(), omp_get_max_threads());
+    std::cout << b << "\n";
+    std::cout << "memory: " << gb(mem) << " (physical " << gb(phys) << ", cgroup " << gb(l.cgroup_memory) << ", Slurm "
+              << gb(l.slurm_memory) << "); available now " << gb(avail) << "\n";
+    if (lamina::batch_job::in_slurm())
+        std::cout << "Slurm job " << lamina::batch_job::env("SLURM_JOB_ID") << ": " << lamina::batch_job::nodes() << " node(s), "
+                  << lamina::batch_job::tasks() << " task(s), "
+                  << (left > 0 ? std::to_string(int(left / 60)) + " min left" : std::string("time left unknown")) << "\n";
+    return 0;
+}
+}  // namespace
+
 int main(int argc, char** argv) {
     lamina::background_process_qos();      // (the app's searches ahead: before OpenMP starts its threads)
+    // OpenMP's default is the CPUs this process may run on, which misses a container's CPU quota: take the smaller
+    // (on this thread, which runs the tools' parallel loops; OMP_NUM_THREADS, when set, is kept)
+    if (!std::getenv("OMP_NUM_THREADS")) {
+        const int n = lamina::usable_threads();
+        if (n < omp_get_max_threads()) omp_set_num_threads(n);
+    }
     const std::string usage =
         "usage: lamina <command> [options]\n\ncommands:\n"
         "  voids      the void catalogue and field extrema of an output\n"
@@ -212,7 +282,8 @@ int main(int argc, char** argv) {
         "  job        a launcher job worked out from its settings: checks, commands, steps (so far: grids)\n"
         "  explore    the Explore tab's data side: the runs with grids and what their grids are\n"
         "  streams    the per-stream maps of a --ps-cell-streams output (stream counts, the heaviest streams' densities)\n"
-        "  twin       a lattice-start twin of a TNG box (monofonIC + Gadget-4), for PS-DTFE's curved cells\n\n"
+        "  twin       a lattice-start twin of a TNG box (monofonIC + Gadget-4), for PS-DTFE's curved cells\n"
+        "  resources  the CPUs, memory, MPI tasks and time this machine or batch job gives (for job logs)\n\n"
         "'lamina <command> --help' describes one.";
     if (argc < 2) {
         std::cerr << usage << std::endl;
@@ -265,6 +336,7 @@ int main(int argc, char** argv) {
     if (cmd == "explore") return run_explore(argc - 1, argv + 1);
     if (cmd == "streams") return run_streams(argc - 1, argv + 1);
     if (cmd == "twin") return run_twin(argc - 1, argv + 1);
+    if (cmd == "resources") return run_resources(argc - 1, argv + 1);
     if (cmd == "-h" || cmd == "--help" || cmd == "help") {
         std::cout << usage << std::endl;
         return 0;

@@ -17,7 +17,7 @@ import subprocess
 import time
 from pathlib import Path
 
-from _harness import REPO, Skip, check, setup, summary
+from _harness import REPO, Skip, check, plain_machine_env, setup, summary
 
 TMP = Path(setup("lamina_pjob_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
@@ -108,7 +108,7 @@ def lamina_job(specs):
         raise Skip(f"{LAMINA} is not built")
     pr = subprocess.run([str(LAMINA), "job", "pipeline", "--python", rs.PYTHON, "--now", NOW],
                         input=json.dumps(specs), capture_output=True, text=True, timeout=120,
-                        env={**os.environ, "LAMINA_REPO": str(REPO)})
+                        env={**plain_machine_env(), "LAMINA_REPO": str(REPO)})
     assert pr.returncode == 0, pr.stderr
     return json.loads(pr.stdout)
 

@@ -240,7 +240,7 @@ std::string field(const std::map<std::string, std::string>& fl, const char* k) {
 double machine_ram_bytes() {
     const long pages = ::sysconf(_SC_PHYS_PAGES), size = ::sysconf(_SC_PAGE_SIZE);
     if (pages <= 0 || size <= 0) return 16.0 * double(1ull << 30);
-    return double(pages) * double(size);
+    return physical_memory_bytes();   // (or a batch job's or container's smaller limit)
 }
 
 std::optional<ServerCost> server_cost(const std::string& snapshot, bool phase_space, double ram_bytes) {

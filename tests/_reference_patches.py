@@ -282,7 +282,7 @@ NEW_METHODS = {
     "subdivide_suffix": " sub-cubes per spacing",
     "subdivide_tip": "Lattice cells are cut this many times per particle spacing into straight tetrahedra (--ps-subdivide; 2 by default, 4 checks convergence)",
     "twin_text": "Lattice twin of a TNG box…",
-    "twin_tip": "A TNG box rebuilt from its own seed on a cubic lattice (monofonIC) and evolved with Gadget-4 (lamina twin): its snapshots take curved cells",
+    "twin_tip": "A TNG box rebuilt from its own seed on a cubic lattice (monofonIC) and evolved by lamina's particle-mesh code or Gadget-4 (lamina twin): its snapshots take curved cells",
     "sites": [
         ("from the initial positions", "positions",
          "Each particle's site is the lattice site nearest its initial position, which must lie within 0.45 spacings of it: an initial-conditions snapshot at high redshift"),

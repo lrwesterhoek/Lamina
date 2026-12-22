@@ -29,6 +29,7 @@ Every `LAMINA_` variable was called `DTFE_` before 16 Dec 2026; the old name is 
 | `OMP_NUM_THREADS` | the thread count, which the run mode keeps | the run mode's |
 | `MallocLargeCache` | macOS: `1` keeps the allocator's cache of freed blocks | off |
 | `SLURM_JOB_ID`, `PBS_JOBID` | set: the run mode defaults to `performance` | unset |
+| `SLURM_CPUS_ON_NODE`, `SLURM_MEM_PER_NODE`, `SLURM_MEM_PER_CPU` | in a Slurm job: the CPUs and memory the programs take at most (with the affinity mask and the job's cgroup limits, the smallest; `./lamina resources` shows them) | the machine's |
 | `TMPDIR` | the rescue folder, and the merge spills without `--scratch-dir` | `/tmp` |
 | `NO_COLOR`, `CLICOLOR_FORCE` | no colours; colours through a pipe too | colours on a terminal |
 

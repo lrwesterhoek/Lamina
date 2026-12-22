@@ -1,4 +1,5 @@
 #include "pointstack.h"
+#include "../machine_limits.h"
 
 #include <algorithm>
 #include <chrono>
@@ -354,7 +355,7 @@ std::vector<std::pair<std::string, double>> write_columns(const std::string& pat
             }
             // (k, nv, nu, c) -> (nu, k, nv, c), the slices in threads
             blk.resize(raw.size());
-            const int nt = int(std::max<int64_t>(1, std::min<int64_t>({8, int64_t(std::thread::hardware_concurrency()), k})));
+            const int nt = int(std::max<int64_t>(1, std::min<int64_t>({8, int64_t(machine_limits::usable_cpus(int(std::thread::hardware_concurrency()))), k})));
             std::vector<std::thread> pool;
             for (int t = 0; t < nt; t++)
                 pool.emplace_back([&, t] {

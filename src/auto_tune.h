@@ -46,6 +46,7 @@
 #include "user_options.h"
 #include "particle_data.h"
 #include "env_knobs.h"
+#include "machine_limits.h"
 #include "run_mode.h"
 
 
@@ -53,7 +54,8 @@
 // and the partition memory gate waits while the free memory minus this is below one partition's need
 constexpr double kAutoTuneHeadroom = 4.e9;
 
-// Physical RAM in bytes (LAMINA_RAM_GB env overrides; 8 GB fallback if the query fails).
+// Physical RAM in bytes, or the smaller memory a batch job or container allows (machine_limits.h: a Slurm job's
+// --mem, a cgroup limit); LAMINA_RAM_GB env overrides; 8 GB fallback if the query fails.
 inline double autoTunePhysicalRAM()
 {
     if ( double const v = Env::real( "LAMINA_RAM_GB", 0. ); v > 0. )
@@ -62,12 +64,12 @@ inline double autoTunePhysicalRAM()
     int64_t mem = 0;
     size_t len = sizeof(mem);
     if ( sysctlbyname("hw.memsize", &mem, &len, NULL, 0)==0 and mem>0 )
-        return double(mem);
+        return machine_limits::memory_limit_bytes( double(mem) );   // (a Slurm job's limit)
 #else
     long pages = sysconf(_SC_PHYS_PAGES);
     long pageSize = sysconf(_SC_PAGE_SIZE);
     if ( pages>0 and pageSize>0 )
-        return double(pages) * double(pageSize);
+        return machine_limits::memory_limit_bytes( double(pages) * double(pageSize) );   // (a job's or container's limit)
 #endif
     return 8.e9;
 }
@@ -83,7 +85,7 @@ inline double psDepositThreadBytes()
 // Bytes free for NEW allocations right now (what every program, this one included, leaves free);
 // < 0 when the OS cannot tell. LAMINA_FREE_GB overrides it (tests).
 //   macOS: RAM minus Activity Monitor's "Memory Used" (app memory = anonymous - purgeable,
-//          + wired + compressed); Linux: MemAvailable; Windows: the available physical memory (standby
+//          + wired + compressed); Linux: MemAvailable, at most a cgroup limit less its use; Windows: the available physical memory (standby
 //          pages count as free there too). File cache counts as free: it is dropped.
 inline double autoTuneSystemFree(double *ownBytes = nullptr)
 {
@@ -132,7 +134,8 @@ inline double autoTuneSystemFree(double *ownBytes = nullptr)
         std::fclose(f);
     }
     if ( ownBytes ) *ownBytes = ownKB * 1024.;
-    return availKB < 0. ? -1. : availKB * 1024.;
+    // inside a job's or container's memory limit: at most the limit less what its programs use
+    return machine_limits::limited_available_bytes( availKB < 0. ? -1. : availKB * 1024. );
 #endif
 }
 

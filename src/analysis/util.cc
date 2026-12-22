@@ -1,5 +1,6 @@
 #include "util.h"
 #include "../env_knobs.h"
+#include "../machine_limits.h"
 
 #include <algorithm>
 #include <cctype>
@@ -17,6 +18,7 @@
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
 #ifdef __APPLE__
 #include <pthread/qos.h>
 #endif
@@ -537,17 +539,24 @@ double available_memory_bytes() {
     std::string key;
     double kb;
     std::string unit;
+    double avail = -1.0;
     while (f >> key >> kb >> unit)
-        if (key == "MemAvailable:") return kb * 1024.0;
-    return 0.0;
+        if (key == "MemAvailable:") {
+            avail = kb * 1024.0;
+            break;
+        }
+    // inside a batch job's or container's memory limit: at most the limit less what its programs use
+    return std::max(0.0, machine_limits::limited_available_bytes(avail));
 #endif
 }
 
 double physical_memory_bytes() {
     const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
-    if (pages > 0 && page > 0) return double(pages) * double(page);
+    if (pages > 0 && page > 0) return machine_limits::memory_limit_bytes(double(pages) * double(page));
     return 16e9;
 }
+
+int usable_threads() { return machine_limits::usable_cpus(int(std::max(1u, std::thread::hardware_concurrency()))); }
 
 double disk_free_bytes(const std::string& path) {
     struct statvfs s {};

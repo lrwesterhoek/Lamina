@@ -9,6 +9,8 @@
 // <folder>/gadget4/param.txt, outputs.txt, Config.sh (the compile options the run needs)
 // <folder>/output/snapshot_NNN.hdf5 (Gadget-4's snapshots, one per redshift asked for)
 // <folder>/run_twin.sh          the commands, to run by hand
+// In a Slurm job the run takes the job's CPUs, memory, MPI tasks and nodes, starts Gadget-4 with srun, and stops it
+// with restart files before the job's time limit (exit 75); '--continue' resumes it in the next job.
 // --check <TNG ICs>: the cross-correlation of the twin's initial density with TNG's own, per |k| band.
 #include <algorithm>
 #include <cmath>
@@ -18,23 +20,32 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <memory>
 #include <sstream>
 #include <string>
-#include <thread>
+#include <tuple>
 #include <vector>
 
 #include <fftw3.h>
 #if defined(__APPLE__)
+#include <cerrno>
+#include <fcntl.h>
+#include <sys/mman.h>
 #include <sys/sysctl.h>
+#include <unistd.h>
 #elif !defined(_WIN32)
 #include <unistd.h>
 #endif
 
+#include "batch_job.h"
 #include "cli.h"
 #include "groupcat.h"
 #include "h5util.h"
 #include "proc.h"
 #include "tools.h"
+#include "twin_pm.h"
+#include "util.h"
 
 namespace lamina {
 
@@ -172,8 +183,9 @@ constexpr const char* kRcutHelp =
     "the short-range force cut in mesh cells, 3 to 8 (default 4.5; 0: the code's own, 7.0 in Gadget-4)";
 constexpr const char* kAccuracyDefault = "fast";
 constexpr const char* kAccuracyHelp =
-    "force and timestep tolerances: fast (default), standard (Gadget-4's usual values, the old setting) or high (see "
-    "docs/tng.md: fast ran 2x faster than standard at 64^3 with the same distance from high)";
+    "force and timestep tolerances: fast (default), standard (Gadget-4's usual values, the old setting), high, or loose "
+    "(Gadget-4 only: 2.2x faster than fast at 128^3, 1.4x its distance from high; see docs/tng.md)";
+constexpr double kSoftDefault = 1. / 40, kSoftLoose = 1. / 20;   // comoving, in mean particle spacings
 constexpr const char* kRanksHelp =
     "MPI ranks for Gadget-4 (default: the performance cores on a Mac, else the hardware threads; 10 ranks on a Mac's "
     "8 + 2 cores ran 29% slower than 8)";
@@ -186,7 +198,9 @@ struct Tolerances {
 };
 constexpr Tolerances kTolerances[] = {{"standard", 0.005, 0.025, 0.025, 0.001},
                                       {"fast", 0.01, 0.035, 0.04, 0.003},
-                                      {"high", 0.001, 0.01, 0.01, 0.0003}};
+                                      {"high", 0.001, 0.01, 0.01, 0.0003},
+                                      // with kSoftLoose (measured with Gadget-4 only, so no SWIFT value)
+                                      {"loose", 0.02, 0.07, 0.08, 0.}};
 
 // MPI ranks for Gadget-4 when not given: on Apple silicon the performance cores (Gadget-4 shares the work out evenly,
 // so a rank on an efficiency core holds the others up), else the hardware threads
@@ -219,19 +233,125 @@ MemoryEstimate memory_gb(double n3, int pm, int ranks) {
 [[maybe_unused]] constexpr const char* kOmpiShmemNote =
     "# Open MPI on macOS: Gadget-4's memory pool in RAM, not in a file on the disk";
 
+// Open MPI's 'posix' shared memory names its segments /open_mpi.0000 .. /open_mpi.0127 and gives up when all 128 are
+// taken (exit 16 at the start: "shmem: posix: file name search - max attempts exceeded"). A run that is killed keeps
+// its names until the computer restarts (seen on the Mac: all 128, 16 MB each), so count the free ones before a run.
+// LAMINA_OMPI_SHM_PREFIX (tests) counts other names, and on Linux (where Open MPI does not use 'posix' unless told)
+// turns the check on.
+constexpr int kOmpiPosixNames = 128;
+int ompi_posix_names_free(const std::string& prefix) {
+    int free_names = 0;
+    for (int i = 0; i < kOmpiPosixNames; ++i) {
+        char name[96];
+        std::snprintf(name, sizeof name, "%s%04d", prefix.c_str(), i);
+#if defined(__APPLE__)
+        const int fd = shm_open(name, O_RDONLY, 0);
+        if (fd >= 0)
+            close(fd);
+        else if (errno != EACCES)   // only a name that exists counts as taken
+            ++free_names;
+#elif defined(__linux__)
+        std::error_code ec;
+        if (!fs::exists(fs::path("/dev/shm") / (name + 1), ec)) ++free_names;
+#else
+        ++free_names;
+#endif
+    }
+    return free_names;
+}
+constexpr const char* kOmpiShmExhausted = "file name search - max attempts exceeded";
+
 // the PM mesh: even, at least 8 cells
 int pm_mesh(double factor, int particles) { return std::max(8, 2 * int(std::lround(factor * particles / 2.))); }
 
-double physical_ram_gb() {
-#if defined(__APPLE__)
-    int64_t mem = 0;
-    size_t len = sizeof mem;
-    if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0 && mem > 0) return double(mem) / 1e9;
-#elif !defined(_WIN32)
-    const long pages = sysconf(_SC_PHYS_PAGES), page = sysconf(_SC_PAGE_SIZE);
-    if (pages > 0 && page > 0) return double(pages) * double(page) / 1e9;
+// A long run on a Mac: no sleep while this program works (caffeinate follows its pid; a closed lid still sleeps), and a
+// word when it runs on the battery. pmset and caffeinate are macOS's own programs: elsewhere there are none, nothing is done.
+void mind_the_power() {
+    if (!which("pmset").empty()) {
+        const auto batt = run_capture({"pmset", "-g", "batt"}, 10.);
+        if (batt && batt->find("'Battery Power'") != std::string::npos)
+            say("  WARNING: this computer runs on its battery: plug the charger in, or a long run ends with it");
+    }
+#if !defined(_WIN32)
+    if (const std::string exe = which("caffeinate"); !exe.empty()) {
+        try {
+            static std::unique_ptr<Child> awake;   // (it ends with this program)
+            ChildSpec spec;
+            spec.argv = {exe, "-i", "-m", "-w", std::to_string(getpid())};
+            awake = std::make_unique<Child>(spec);
+        } catch (const std::exception&) {
+        }
+    }
 #endif
-    return 0.;
+}
+
+// this machine's memory, or the smaller limit of the batch job or container this runs in
+double physical_ram_gb() { return physical_memory_bytes() / 1e9; }
+
+// Gadget-4's exit when it stopped at its time limit (TimeLimitCPU) with restart files written: resume with --continue
+constexpr int kExitTimeLimit = 75;
+
+// How Gadget-4's ranks are started: 'auto' takes srun inside a Slurm job (the clusters' way: it places the job's
+// tasks on its nodes) and mpirun elsewhere; another command gets '-n <ranks>' unless it holds {ranks}
+std::vector<std::string> mpi_launch(const std::string& launcher, int ranks) {
+    const std::string n = std::to_string(ranks);
+    std::string l = launcher;
+    if (l == "auto") l = batch_job::in_slurm() && !which("srun").empty() ? "srun" : "mpirun";
+    if (l == "mpirun") return {"mpirun", "-np", n};
+    if (l == "srun") return {"srun", "-n", n};
+    std::vector<std::string> words;
+    std::istringstream ss(l);
+    bool placed = false;
+    for (std::string w; ss >> w;) {
+        for (size_t at; (at = w.find("{ranks}")) != std::string::npos; placed = true) w.replace(at, 7, n);
+        words.push_back(w);
+    }
+    if (words.empty()) throw std::runtime_error("--launcher is empty");
+    if (!placed) words.insert(words.end(), {"-n", n});
+    return words;
+}
+
+std::string shell_quote(const std::string& a) {
+    if (!a.empty() && a.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-./=:+,{}") == std::string::npos)
+        return a;
+    std::string q = "'";
+    for (char c : a) q += c == '\'' ? std::string("'\\''") : std::string(1, c);
+    return q + "'";
+}
+
+std::string shell_join(const std::vector<std::string>& words) {
+    std::string s;
+    for (const auto& w : words) s += (s.empty() ? "" : " ") + shell_quote(w);
+    return s;
+}
+
+// Gadget-4 checks its run time after each step and stops at 0.85 x TimeLimitCPU (writing restart files): set so that
+// it stops 'reserve' seconds before the job ends (default 2% of the time left, at least 20 minutes, for the step
+// under way and the restart files); 1e9 outside a job with a limit
+double time_limit_cpu(double left, double reserve) {
+    if (left <= 0) return 1e9;
+    if (reserve <= 0) reserve = std::max(1200., 0.02 * left);
+    return std::max(300., (left - reserve) / 0.85);
+}
+
+void set_param(const fs::path& file, const std::string& key, const std::string& value) {
+    std::ifstream in(file);
+    if (!in) throw std::runtime_error("cannot read " + file.string());
+    std::string out, line;
+    bool done = false;
+    while (std::getline(in, line)) {
+        std::istringstream ls(line);
+        std::string k;
+        ls >> k;
+        if (k == key) {
+            line = key + " " + value;
+            done = true;
+        }
+        out += line + "\n";
+    }
+    if (!done) out += key + " " + value + "\n";
+    in.close();
+    write_file(file, out);
 }
 
 // macOS ships Apple's Swift compiler as /usr/bin/swift: never start that as the simulation code
@@ -265,10 +385,16 @@ void add_swift_fields(const std::string& file) {
 int run_twin(int argc, char** argv) {
     std::string folder, sim = "TNG300", redshifts = "0", sim_dir, snaps, monofonic = "monofonIC", gadget = "Gadget4",
                 swift = "swift", code = "gadget4", check, transfer = "CLASS", accuracy = kAccuracyDefault,
-                timesplit = kTimesplitDefault, swift_ics, pm_arg = kPmFactorDefault;
-    double box = 0., zstart = kZstartDefault, soft = 1. / 40, pm_factor = 0., rcut = kRcutDefault;
+                timesplit = kTimesplitDefault, swift_ics, pm_arg = kPmFactorDefault, launcher = "auto";
+    double restart_minutes = 30.;
+    double box = 0., zstart = kZstartDefault, soft = kSoftDefault, pm_factor = 0., rcut = kRcutDefault, memory_arg = 0.,
+           time_reserve = 0.;
+    int nodes = 0;
+    bool resume = false;
     long seed = 0;
-    int particles = 0, lpt = 0, ranks = 0, ng = 64, threads = 0;
+    int particles = 0, lpt = 0, ranks = 0, ng = 64, threads = 0, pm_steps = 80;
+    double pm_a_lin = 0.1, pm_filter_a = 0.1, pm_offset = -1.;
+    int pm_meshes = 0;
     bool write_only = false, ics_only = false, reuse_ics = false;
     po::options_description opts(
         "lamina twin <folder> [--sim TNG300|TNG100|TNG50] [--particles N] [--redshifts LIST | --redshifts-of DIR]\n\n"
@@ -287,8 +413,10 @@ int run_twin(int argc, char** argv) {
         ("zstart", po::value(&zstart), kZstartHelp)
         ("lpt", po::value(&lpt), "monofonIC's LPT order, 1 to 3 (default 3 from z <= 100, else 2; TNG's ICs are order 1, same random field)")
         ("transfer", po::value(&transfer), "monofonIC's transfer plugin: CLASS (default) or eisenstein")
-        ("softening", po::value(&soft), "comoving softening in mean particle spacings (default 1/40)")
-        ("code", po::value(&code), "the N-body code: gadget4 (default) or swift")
+        ("softening", po::value(&soft), "comoving softening in mean particle spacings (default 1/40; 1/20 with --accuracy loose)")
+        ("code", po::value(&code), "the N-body code: gadget4 (default), swift, or pm (built in: a particle-mesh run with "
+                                   "FastPM's step factors, tens of steps; halo interiors softer than a tree code's)")
+        ("pm-steps", po::value(&pm_steps), "with --code pm: the steps from the ICs to z = 0 (default 80)")
         ("pm-factor", po::value(&pm_arg), kPmFactorHelp)
         ("timesplit", po::value(&timesplit), kTimesplitHelp)
         ("rcut", po::value(&rcut), kRcutHelp)
@@ -297,7 +425,20 @@ int run_twin(int argc, char** argv) {
         ("gadget4", po::value(&gadget), "the Gadget-4 program, built with gadget4/Config.sh (default 'Gadget4' in PATH)")
         ("swift", po::value(&swift), "the SWIFT program (built with FFTW and GSL; default 'swift' in PATH, not Apple's compiler)")
         ("ranks", po::value(&ranks), kRanksHelp)
-        ("threads", po::value(&threads), "monofonIC's (and SWIFT's) threads (default: the hardware threads)")
+        ("threads", po::value(&threads), "monofonIC's (and SWIFT's and --code pm's) threads (default: the CPUs this "
+                                         "machine or batch job gives)")
+        ("launcher", po::value(&launcher), "how Gadget-4's MPI ranks start: auto (default: srun in a Slurm job, else "
+                                           "mpirun), mpirun, srun, or a command ('-n <ranks>' added unless it holds {ranks})")
+        ("nodes", po::value(&nodes), "the nodes Gadget-4 runs on (default: the Slurm job's, else 1): the memory planned "
+                                     "is theirs together, and above 64 ranks a node Config.sh gets the listener ranks "
+                                     "Gadget-4 then needs")
+        ("memory-gb", po::value(&memory_arg), "the memory to plan for in GB, all nodes together (default: this machine's, "
+                                              "or the Slurm job's): for settings written on a cluster's login node")
+        ("continue", po::bool_switch(&resume), "go on with a Gadget-4 or --code pm run that stopped (a time limit, a power "
+                                               "cut, Ctrl-C) from its restart files; the settings already written are kept")
+        ("restart-minutes", po::value(&restart_minutes), "with --code pm: minutes between restart files (default 30; 24 "
+                                                         "bytes a particle in pm/, removed at the end; 0: only at a "
+                                                         "batch job's time limit)")
         ("check", po::value(&check), "TNG's own IC file: check the twin's initial field against it (cross-correlation)")
         ("check-grid", po::value(&ng), "the check's grid (default 64)")
         ("ics-only", po::bool_switch(&ics_only), "make (and check) the initial conditions, do not run the N-body code")
@@ -306,7 +447,15 @@ int run_twin(int argc, char** argv) {
         ("swift-ics", po::value(&swift_ics), "add what SWIFT needs (PartType1/Masses, NumPart_Total_HighWord) to this "
                                              "Gadget HDF5 IC file and stop (run_twin.sh does it for --code swift)");
     po::options_description hidden;
-    hidden.add_options()("path", po::value(&folder));
+    hidden.add_options()("path", po::value(&folder))
+        ("pm-a-lin", po::value(&pm_a_lin), "with --code pm: steps uniform in log a before this scale factor, in a after")
+        ("pm-filter-a", po::value(&pm_filter_a), "with --code pm: forces from the lattice's Nyquist cube only before this a")
+        ("pm-meshes", po::value(&pm_meshes), "with --code pm: 2 (faster) or 1 (half the mesh memory); default by memory")
+        ("time-reserve", po::value(&time_reserve), "minutes before a Slurm job's end at which the run is to have stopped "
+                                                   "(default 2% of the time left, at least 20 with Gadget-4, 5 with --code pm)")
+        ("pm-offset", po::value(&pm_offset), "with --code pm: the mesh's offset from the particle lattice, in mesh cells "
+                                             "(0: lattice sites on mesh nodes; 0.5: at cell centres; -1, the default: a new quasi-random "
+                                             "offset each step)");
     po::positional_options_description pos;
     pos.add("path", 1);
     po::options_description all;
@@ -344,7 +493,17 @@ int run_twin(int argc, char** argv) {
             throw std::runtime_error("--particles must be even (monofonIC's NGENIC field matches TNG's only at even sizes)");
         if (!lpt) lpt = zstart <= 100. ? 3 : 2;
         if (lpt < 1 || lpt > 3) throw std::runtime_error("--lpt takes 1, 2 or 3");
-        if (code != "gadget4" && code != "swift") throw std::runtime_error("--code takes gadget4 or swift");
+        if (code != "gadget4" && code != "swift" && code != "pm") throw std::runtime_error("--code takes gadget4, swift or pm");
+        if (code == "pm") {
+            for (const char* o : {"timesplit", "rcut", "ranks", "accuracy"})
+                if (vm.count(o)) throw std::runtime_error(std::string("--") + o + " is not for --code pm (its accuracy: --pm-steps, --pm-factor)");
+            if (pm_steps < 2 || pm_steps > 10000) throw std::runtime_error("--pm-steps takes 2 to 10000");
+            if (!(pm_a_lin > 0. && pm_a_lin <= 1.)) throw std::runtime_error("--pm-a-lin takes a scale factor in (0, 1]");
+            if (!(restart_minutes >= 0.)) throw std::runtime_error("--restart-minutes takes 0 or more");
+        } else {
+            for (const char* o : {"pm-steps", "restart-minutes"})
+                if (vm.count(o)) throw std::runtime_error(std::string("--") + o + " goes with --code pm");
+        }
         if (timesplit != "on" && timesplit != "off") throw std::runtime_error("--timesplit takes on or off");
         if (pm_arg != "auto") {
             try {
@@ -355,17 +514,67 @@ int run_twin(int argc, char** argv) {
                 pm_factor = 0.;
             }
             if (!(pm_factor >= 0.5 && pm_factor <= 4.)) throw std::runtime_error("--pm-factor takes 0.5 to 4, or auto");
+            if (code == "pm" && pm_factor != std::round(pm_factor))
+                throw std::runtime_error("--pm-factor with --code pm takes 1, 2, 3 or 4 (whole mesh cells per particle spacing)");
         }
         if (rcut != 0. && !(rcut >= 3. && rcut <= 8.)) throw std::runtime_error("--rcut takes 3 to 8 mesh cells (0: the code's default)");
         const Tolerances* tol = nullptr;
         for (const auto& t : kTolerances)
             if (accuracy == t.name) tol = &t;
-        if (!tol) throw std::runtime_error("--accuracy takes standard, fast or high");
+        if (!tol) throw std::runtime_error("--accuracy takes fast, standard, high or loose");
+        if (accuracy == "loose") {
+            if (code == "swift") throw std::runtime_error("--accuracy loose is for Gadget-4 (not measured with SWIFT)");
+            if (!vm.count("softening")) soft = kSoftLoose;
+        }
         if (code == "swift" && vm.count("timesplit")) throw std::runtime_error("--timesplit is a Gadget-4 option (SWIFT always splits)");
         if (code == "swift" && vm.count("ranks")) throw std::runtime_error("--ranks is for Gadget-4 (MPI); SWIFT takes --threads");
-        const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-        if (!ranks) ranks = default_ranks(int(hw));
-        if (!threads) threads = int(hw);
+        // the CPUs, MPI tasks and nodes of this machine or batch job
+        const int cpus = usable_threads();
+        if (vm.count("nodes") && nodes < 1) throw std::runtime_error("--nodes takes 1 or more");
+        if (code != "gadget4" && vm.count("nodes")) throw std::runtime_error("--nodes is for --code gadget4 (MPI)");
+        if (!nodes) nodes = code == "gadget4" ? batch_job::nodes() : 1;
+        if (vm.count("memory-gb") && !(memory_arg > 0)) throw std::runtime_error("--memory-gb takes a size in GB");
+        if (resume && code == "swift") throw std::runtime_error("--continue is for --code gadget4 and pm (SWIFT: its own --restart)");
+        // the particle-mesh run's restart file: --continue takes its settings, and refuses other ones given with it
+        const fs::path pm_restart = fs::absolute(folder) / "pm" / "restart.hdf5";
+        PmRestart at;
+        if (code == "pm" && resume) {
+            if (!fs::exists(pm_restart)) throw std::runtime_error("no restart files (" + pm_restart.string() + ") to continue from");
+            at = read_pm_restart(pm_restart);
+            auto other = [&](const std::string& what) {
+                return std::runtime_error(pm_restart.string() + " is of a run with other settings: " + what +
+                                          " (delete it to start over)");
+            };
+            if (at.n != particles || std::abs(at.box - box) > 1e-6 * box)
+                throw other(std::to_string(at.n) + "^3 particles in " + std::to_string(at.box) + " Mpc/h (--sim, --particles, --box)");
+            if (vm.count("pm-steps") && pm_steps != at.steps) throw other("--pm-steps " + std::to_string(at.steps));
+            if (pm_arg != "auto" && pm_mesh_size(pm_factor, particles) != at.mesh)
+                throw other("--pm-factor " + std::to_string(at.mesh / particles));
+            for (const auto& [name, given, had] : {std::tuple{"pm-a-lin", pm_a_lin, at.a_lin},
+                                                   std::tuple{"pm-filter-a", pm_filter_a, at.a_filter},
+                                                   std::tuple{"pm-offset", pm_offset, at.offset}})
+                if (vm.count(name) && std::abs(given - had) > 1e-9) throw other(std::string("--") + name + " " + std::to_string(had));
+            pm_steps = at.steps, pm_a_lin = at.a_lin, pm_filter_a = at.a_filter, pm_offset = at.offset;
+        } else if (code == "pm" && !write_only && !ics_only && fs::exists(pm_restart)) {
+            throw std::runtime_error("a stopped run's restart file is there (" + pm_restart.string() + "): --continue goes on "
+                                     "from it; delete it to start over");
+        }
+        const fs::path ranks_file = fs::absolute(folder) / "gadget4" / "ranks";
+        int ranks_before = 0;
+        if (resume) {
+            std::ifstream rf(ranks_file);
+            rf >> ranks_before;
+        }
+        if (!ranks) ranks = ranks_before > 0 ? ranks_before : batch_job::tasks() > 0 ? batch_job::tasks() : default_ranks(cpus);
+        if (!threads) threads = cpus;
+        if (resume && ranks_before > 0 && ranks != ranks_before)
+            throw std::runtime_error("the restart files were written by " + std::to_string(ranks_before) +
+                                     " ranks: Gadget-4 resumes only with the same number (--ranks " +
+                                     std::to_string(ranks_before) + ")");
+        const int ranks_per_node = (ranks + nodes - 1) / nodes;
+        // Gadget-4 shares memory between at most 64 ranks; on more nodes than one, a node with more ranks is split
+        // into islands of at most 64, each with its own listener rank (a single node needs none)
+        const int listeners = nodes > 1 && ranks_per_node > 64 ? (ranks_per_node + 63) / 64 : 0;
 
         // the output redshifts, high to low
         std::vector<double> zs;
@@ -382,17 +591,54 @@ int run_twin(int argc, char** argv) {
             if (z < 0 || z >= zstart) throw std::runtime_error("output redshifts must lie in [0, zstart)");
         std::sort(zs.begin(), zs.end(), std::greater<double>());
         zs.erase(std::unique(zs.begin(), zs.end()), zs.end());
+        if (code == "pm" && resume) {
+            std::vector<double> had;   // the stopped run's outputs, high z to low
+            for (double a : at.out_a) had.push_back(1. / a - 1.);
+            std::sort(had.begin(), had.end(), std::greater<double>());
+            bool same = had.size() == zs.size();
+            for (size_t i = 0; same && i < zs.size(); ++i) same = std::abs(had[i] - zs[i]) < 1e-6 * (1. + had[i]);
+            if ((vm.count("redshifts") || vm.count("redshifts-of")) && !same)
+                throw std::runtime_error(pm_restart.string() + " is of a run with other output redshifts (delete it to start over)");
+            zs = had;
+        }
 
         const fs::path root = fs::absolute(folder);
+        if (resume && code == "gadget4" && !fs::is_directory(root / "output" / "restartfiles"))
+            throw std::runtime_error("no restart files in " + (root / "output" / "restartfiles").string() + " to continue from");
+        // the settings are written once: a run that continues keeps them (Gadget-4 was compiled with its Config.sh)
+        auto put = [&](const fs::path& p, const std::string& text) {
+            if (!resume) write_file(p, text);
+        };
         fs::create_directories(root / "ics");
         fs::create_directories(root / code);
         fs::create_directories(root / "output");
         const fs::path ics = root / "ics" / "ics.hdf5";
         const double spacing = box / particles;
         const double n3 = double(particles) * particles * particles;
-        const double ram = physical_ram_gb();
+        // the memory planned for: given, or this machine's (a batch job's limit on this node, times its nodes)
+        const double ram = memory_arg > 0 ? memory_arg : physical_ram_gb() * nodes;
+        const char* ram_whose = memory_arg > 0 ? "the " : batch_job::in_slurm() ? (nodes > 1 ? "this job's nodes' " : "this job's ")
+                                                                                : "this machine's ";
         const int mem_ranks = code == "gadget4" ? ranks : 1;
-        if (pm_arg == "auto") {
+        if (code == "pm") {
+            // the particle-mesh run: 3x the particles per axis if it fits in 60% of the memory (with two meshes, else
+            // one), else 2x, else 1x (the 624^3 TNG300 twin on a 64 GB Mac: 3x with one mesh, about 35 GB)
+            auto fits = [&](double fct, int meshes) {
+                return ram <= 0 || pm_memory_gb(n3, pm_mesh_size(fct, particles), meshes) <= 0.6 * ram;
+            };
+            if (resume) {
+                pm_factor = double(at.mesh) / particles;
+            } else if (pm_arg == "auto") {
+                pm_factor = 1.;
+                for (double fct : {3., 2.})
+                    if (fits(fct, pm_meshes ? pm_meshes : 1)) {
+                        pm_factor = fct;
+                        break;
+                    }
+            }
+            if (pm_meshes != 0 && pm_meshes != 1 && pm_meshes != 2) throw std::runtime_error("--pm-meshes takes 1 or 2");
+            if (!pm_meshes) pm_meshes = fits(pm_factor, 2) ? 2 : 1;
+        } else if (pm_arg == "auto") {
             // 2x when even the worst case leaves a quarter of the memory free, 1.5x when the likely use does at least
             // 15%, else 1x. (The 624^3 TNG300 twin on a 64 GB Mac: 1.5x.)
             pm_factor = 1.;
@@ -401,7 +647,7 @@ int run_twin(int argc, char** argv) {
             else if (ram > 0 && memory_gb(n3, pm_mesh(1.5, particles), mem_ranks).likely <= 0.85 * ram)
                 pm_factor = 1.5;
         }
-        const int pm = pm_mesh(pm_factor, particles);
+        const int pm = code == "pm" ? pm_mesh_size(pm_factor, particles) : pm_mesh(pm_factor, particles);
         char num[64];
         auto f6 = [&](double v) { std::snprintf(num, sizeof num, "%.6g", v); return std::string(num); };
 
@@ -418,23 +664,30 @@ int run_twin(int argc, char** argv) {
              << "[random]\ngenerator = NGENIC\nseed = " << seed << "\n\n[execution]\nNumThreads = " << threads << "\n\n"
              << "[output]\nformat = gadget_hdf5\nfilename = " << ics.string() << "\nUseLongids = "
              << (n3 >= 4294967295. ? "true" : "false") << "\n";
-        write_file(root / "ics" / "monofonic.conf", conf.str());
+        put(root / "ics" / "monofonic.conf", conf.str());
 
         const double eps = soft * spacing;
-        const MemoryEstimate mem = memory_gb(n3, pm, mem_ranks);
+        const MemoryEstimate mem = code == "pm" ? MemoryEstimate{pm_memory_gb(n3, pm, pm_meshes), pm_memory_gb(n3, pm, pm_meshes)}
+                                                : memory_gb(n3, pm, mem_ranks);
         const double need_gb = mem.likely;
         std::string runline;
+        const std::vector<std::string> launch = code == "gadget4" ? mpi_launch(launcher, ranks) : std::vector<std::string>();
+        const std::string launch_text = shell_join(launch);
         if (code == "gadget4") {
             std::ostringstream outs;
             for (double z : zs) outs << f6(1. / (1. + z)) << "\n";   // z descending = ascending a, as Gadget-4 reads them
-            write_file(root / "gadget4" / "outputs.txt", outs.str());
+            put(root / "gadget4" / "outputs.txt", outs.str());
             // Gadget-4's MaxMemSize is per rank (MB), reserved at the start (pages are used only when touched): the
             // worst-case estimate without the fixed part, with 30% headroom, at least 2000
             const long maxmem = std::max(2000L, long(1.3 * (mem.worst - 0.35 * mem_ranks) * 1e3 / ranks));
             std::ostringstream par;
+            // paths relative to the twin folder, where run_twin.sh and lamina twin start Gadget-4: its parameter
+            // reader keeps a value only up to the first space, so absolute paths broke in folders like "Samsung T7"
             par << "% written by lamina twin: Gadget-4, dark matter only, units Mpc/h (monofonIC's)\n"
-                << "InitCondFile " << (root / "ics" / "ics").string() << "\nOutputDir " << (root / "output").string()
-                << "\nSnapshotFileBase snapshot\nOutputListFilename " << (root / "gadget4" / "outputs.txt").string()
+                << "% paths are relative to the twin folder: start Gadget-4 there (continue a stopped run with\n"
+                << "% '" << launch_text << " Gadget4 gadget4/param.txt 1', or 'lamina twin <folder> --continue')\n"
+                << "InitCondFile ics/ics\nOutputDir output"
+                << "\nSnapshotFileBase snapshot\nOutputListFilename gadget4/outputs.txt"
                 << "\nICFormat 3\nSnapFormat 3\nTimeLimitCPU 1e9\nCpuTimeBetRestartFile 7200\nMaxMemSize " << maxmem << "\n"
                 << "TimeBegin " << f6(1. / (1. + zstart)) << "\nTimeMax 1.0\nComovingIntegrationOn 1\n"
                 << "Omega0 " << kOm << "\nOmegaLambda " << kOl << "\nOmegaBaryon " << kOb << "\nHubbleParam " << kH << "\nHubble 100.0\n"
@@ -447,27 +700,52 @@ int run_twin(int argc, char** argv) {
                 << "GravityConstantInternal 0\nSofteningComovingClass0 " << f6(eps) << "\nSofteningMaxPhysClass0 " << f6(eps) << "\n";
             for (int t = 0; t < 6; ++t) par << "SofteningClassOfPartType" << t << " 0\n";
             par << "ArtBulkViscConst 1.0\nMinEgySpec 0\nInitGasTemp 0\n";
-            write_file(root / "gadget4" / "param.txt", par.str());
-            write_file(root / "gadget4" / "Config.sh",
+            put(root / "gadget4" / "param.txt", par.str());
+            put(root / "gadget4" / "Config.sh",
                        "# Gadget-4 compile options for lamina twin runs (copy over Gadget-4's Config.sh, then make)\n"
                        "PERIODIC\nSELFGRAVITY\nNTYPES=6\nNSOFTCLASSES=1\nPMGRID=" + std::to_string(pm) + "\n" +
                        (rcut > 0 ? "RCUT=" + f6(rcut) + "\n" : "") +
                        // off: the long-range (mesh) force on the largest step and the short-range tree force on each
                        // particle's own step; on: both summed every step (the tree takes the whole force on small steps)
                        (timesplit == "off" ? "TREEPM_NOTIMESPLIT\n" : "") + "RANDOMIZE_DOMAINCENTER\n" +
+                       (listeners ? "# " + std::to_string(ranks_per_node) + " ranks a node on " + std::to_string(nodes) +
+                                        " nodes: islands of at most 64 ranks, one listener each\nNUMBER_OF_MPI_LISTENERS_PER_NODE=" +
+                                        std::to_string(listeners) + "\n"
+                                  : std::string()) +
                        std::string(n3 >= 4294967295. ? "IDS_64BIT\n" : "") +
                        "# Gadget-4 writes each output at the nearest point of its largest-timestep grid (a = 0.5 came out as\n"
                        "# 0.496): read the snapshot's Header/Time. Uncomment for outputs at the exact times (not tested here):\n"
                        "#OUTPUT_NON_SYNCHRONIZED_ALLOWED\n");
-            runline = "mpirun -np " + std::to_string(ranks) + " '" + gadget + "' gadget4/param.txt > gadget4/run.log 2>&1\n";
+            runline = launch_text + " " + shell_quote(gadget) + " gadget4/param.txt > gadget4/run.log 2>&1\n"
+                      "# to continue a run stopped at a time limit: " + launch_text + " " + shell_quote(gadget) +
+                      " gadget4/param.txt 1\n";
 #if defined(__APPLE__)
             runline = std::string(kOmpiShmemNote) + "\nexport OMPI_MCA_shmem=\"${OMPI_MCA_shmem:-posix}\"\n" + runline;
 #endif
+        } else if (code == "pm") {
+            // built in: the same command again, keeping the ICs run_twin.sh has just made (from the twin folder)
+            auto quote = [](const std::string& a) {
+                std::string q = "'";
+                for (char c : a) q += c == '\'' ? std::string("'\\''") : std::string(1, c);
+                return q + "'";
+            };
+            runline = quote(self_exe_path()) + " twin";
+            bool folder_done = false;
+            for (int i = 1; i < argc; ++i) {
+                const std::string a = argv[i];
+                if (a == "--write-only" || a == "--ics-only" || a == "--reuse-ics") continue;
+                if (a == "--check" || a == "--check-grid") { ++i; continue; }
+                if (a.rfind("--check=", 0) == 0 || a.rfind("--check-grid=", 0) == 0) continue;
+                if (!folder_done && a == folder) { runline += " ."; folder_done = true; continue; }
+                runline += " " + quote(a);
+            }
+            runline += " --reuse-ics > pm/twin.log 2>&1\n# to go on with a stopped run: the same command with --continue for "
+                       "--reuse-ics\n";
         } else {
             std::ostringstream outs;
             outs << "# Redshift\n";
             for (double z : zs) outs << f6(z) << "\n";
-            write_file(root / "swift" / "outputs.txt", outs.str());
+            put(root / "swift" / "outputs.txt", outs.str());
             // internal units h-free (SWIFT's convention: cleanup_h_factors converts monofonIC's Mpc/h ICs); snapshots
             // in Mpc/h and 1e10 Msun/h like Gadget-4's, so the PS-DTFE flags are the same
             std::ostringstream y;
@@ -480,16 +758,17 @@ int run_twin(int argc, char** argv) {
               << "Gravity:\n  eta: " << tol->int_acc << "\n  MAC: adaptive\n  theta_cr: 0.7\n  epsilon_fmm: " << tol->fmm_eps
               << "\n  comoving_DM_softening: " << f6(eps / kH) << "\n  max_physical_DM_softening: " << f6(eps / kH)
               << "\n  mesh_side_length: " << pm << "\n" << (rcut > 0 ? "  r_cut_max: " + f6(rcut) + "\n" : "")
-              << "Snapshots:\n  subdir: " << (root / "output").string() << "\n  basename: snapshot\n  output_list_on: 1\n"
-              << "  output_list: " << (root / "swift" / "outputs.txt").string() << "\n"
+              // paths relative to <folder>/swift, where SWIFT runs (as in param.txt for Gadget-4)
+              << "Snapshots:\n  subdir: ../output\n  basename: snapshot\n  output_list_on: 1\n"
+              << "  output_list: outputs.txt\n"
               << "  UnitMass_in_cgs: " << f6(1.98841e43 / kH) << "\n  UnitLength_in_cgs: " << f6(3.08567758e24 / kH)
               << "\n  UnitVelocity_in_cgs: 1e5\n  UnitCurrent_in_cgs: 1\n  UnitTemp_in_cgs: 1\n"
               << "Statistics:\n  delta_time: 1.05\n  scale_factor_first: " << f6(1.001 / (1. + zstart)) << "\n"
               << "Scheduler:\n  max_top_level_cells: " << std::max(4, std::min(16, particles / 8)) << "\n"
               << "Restarts:\n  delta_hours: 2.0\n"
-              << "InitialConditions:\n  file_name: " << ics.string() << "\n  periodic: 1\n  cleanup_h_factors: 1\n"
+              << "InitialConditions:\n  file_name: ../ics/ics.hdf5\n  periodic: 1\n  cleanup_h_factors: 1\n"
               << "  cleanup_velocity_factors: 1\n";
-            write_file(root / "swift" / "params.yml", y.str());
+            put(root / "swift" / "params.yml", y.str());
             runline = "(cd swift && '" + swift + "' --cosmology --self-gravity --threads=" + std::to_string(threads) +
                       " params.yml > run.log 2>&1)\n";
         }
@@ -499,34 +778,88 @@ int run_twin(int argc, char** argv) {
            << ",\n  \"seed\": " << seed << ",\n  \"particles\": " << particles << ",\n  \"zstart\": " << f6(zstart)
            << ",\n  \"lpt_order\": " << lpt << ",\n  \"transfer\": \"" << transfer << "\",\n  \"code\": \"" << code
            << "\",\n  \"pm_mesh\": " << pm << ",\n  \"pm_factor\": " << f6(pm_factor) << ",\n  \"rcut\": " << f6(rcut)
-           << ",\n  \"timesplit\": \"" << (code == "swift" ? "on" : timesplit) << "\",\n  \"accuracy\": \"" << accuracy << "\",\n"
+           << ",\n  \"timesplit\": \"" << (code == "swift" ? "on" : timesplit) << "\",\n  \"accuracy\": \"" << accuracy << "\",\n  \"softening\": " << f6(soft) << ",\n"
+           << (code == "pm" ? "  \"pm_steps\": " + std::to_string(pm_steps) + ",\n  \"pm_meshes\": " + std::to_string(pm_meshes) +
+                                  ",\n  \"pm_filter_a\": " + f6(pm_filter_a) +
+                                  ",\n  \"pm_offset\": " + f6(pm_offset) + ",\n" : std::string())
            << "  \"cosmology\": {\"Omega_m\": " << kOm << ", \"Omega_b\": " << kOb << ", \"Omega_L\": " << kOl
            << ", \"h\": " << kH << ", \"sigma_8\": " << kS8 << ", \"n_s\": " << kNs << "},\n"
            << "  \"lattice\": {\"ids\": \"(i n + j) n + k\", \"tiles\": 1},\n  \"length_unit\": \"Mpc/h\",\n"
            << "  \"redshifts\": [";
         for (size_t i = 0; i < zs.size(); ++i) js << (i ? ", " : "") << f6(zs[i]);
-        js << "],\n  \"ps_dtfe\": \"--mpc-unit 1 --ps-elements quadratic --ps-lattice-ids --ps-lagrangian-input ics/ics.hdf5\"\n}\n";
-        write_file(root / "twin.json", js.str());
+        js << "],\n  \"ps_dtfe\": \"--periodic --mpc-unit 1 --ps-elements quadratic --ps-lattice-ids --ps-lagrangian-input ics/ics.hdf5\"\n}\n";
+        put(root / "twin.json", js.str());
 
         std::ostringstream sh;
         sh << "#!/usr/bin/env bash\n# written by lamina twin\nset -e\ncd '" << root.string() << "'\n"
            << "'" << monofonic << "' ics/monofonic.conf > ics/monofonic.log 2>&1\n";
         if (code == "swift") sh << "'" << self_exe_path() << "' twin --swift-ics ics/ics.hdf5   # SWIFT reads per-particle masses\n";
         sh << runline;
-        write_file(root / "run_twin.sh", sh.str());
-        fs::permissions(root / "run_twin.sh", fs::perms::owner_exec, fs::perm_options::add);
+        put(root / "run_twin.sh", sh.str());
+        if (!resume) fs::permissions(root / "run_twin.sh", fs::perms::owner_exec, fs::perm_options::add);
 
         say("lamina twin: " + sim + " (box " + f6(box) + " Mpc/h, seed " + std::to_string(seed) + ") on a " +
             std::to_string(particles) + "^3 lattice, spacing " + f6(spacing) + " Mpc/h, " + std::to_string(zs.size()) +
             " outputs from z = " + f6(zs.front()) + " to " + f6(zs.back()) + "; from z = " + f6(zstart) + " (LPT order " +
             std::to_string(lpt) + "), " + code + ", PM mesh " + std::to_string(pm) + "^3 (" + f6(pm_factor) +
-            " x particles" + (pm_arg == "auto" ? ", auto" : "") + "), " + accuracy + " accuracy; settings in " + root.string());
+            " x particles" + (pm_arg == "auto" ? ", auto" : "") + "), " +
+            (code == "pm" ? std::to_string(pm_steps) + " steps" : accuracy + " accuracy") + "; settings in " + root.string());
         auto g3 = [&](double v) { std::snprintf(num, sizeof num, "%.3g", v); return std::string(num); };
         say("  memory: about " + g3(need_gb) + " GB (at most " + g3(mem.worst) + ")" +
-            (ram > 0 ? " of this machine's " + g3(ram) + " GB" : "") + "; disk: about " + g3(32e-9 * n3) + " GB a snapshot");
+            (ram > 0 ? " of " + std::string(ram_whose) + g3(ram) + " GB" : "") + "; disk: about " +
+            g3((code == "pm" ? 28e-9 : 32e-9) * n3) + " GB a snapshot" +
+            (code == "pm" && restart_minutes > 0 ? ", and " + g3(24e-9 * n3) + " GB for a restart file every " +
+                                                       g3(restart_minutes) + " min (twice that while one is replaced)"
+                                                 : std::string()));
+        if (code == "gadget4")
+            say("  Gadget-4: " + std::to_string(ranks) + " MPI ranks" + (nodes > 1 ? " on " + std::to_string(nodes) + " nodes" : "") +
+                (listeners ? " (" + std::to_string(listeners) + " listener ranks a node)" : "") + ", started with '" +
+                launch_text + "'");
+        if (code == "gadget4" && ranks > cpus * nodes)
+            say("  WARNING: " + std::to_string(ranks) + " ranks on " + std::to_string(cpus * nodes) +
+                " CPUs: Gadget-4 slows down a lot when ranks share CPUs");
+        if (code == "gadget4" && batch_job::tasks() > 0 && ranks > batch_job::tasks())
+            say("  WARNING: this job has " + std::to_string(batch_job::tasks()) + " MPI tasks (--ntasks): srun starts no more");
         if (ram > 0 && need_gb > 0.9 * ram)
-            say("  WARNING: that is more than this machine's memory: lower --particles or --pm-factor");
+            say(std::string("  WARNING: that is more than ") + ram_whose + "memory: lower --particles or --pm-factor" +
+                (batch_job::in_slurm() && memory_arg <= 0 ? ", or ask the job for more (--mem)" : ""));
+        else if (const double avail = nodes == 1 && memory_arg <= 0 ? available_memory_bytes() / 1e9 : 0.; avail > 0 && need_gb > avail)
+            // the open programs' memory would go to compressed memory and swap (on the system disk) for the whole run
+            say("  WARNING: only about " + g3(avail) + " GB is free now (open programs hold the rest): quit them before "
+                "the run, or it will swap");
         if (write_only) return 0;
+        if (!ics_only) mind_the_power();
+
+        if (code == "gadget4" && !ics_only) {   // Open MPI's shared memory for Gadget-4 (kOmpiShmemNote)
+            const char* shm_prefix = std::getenv("LAMINA_OMPI_SHM_PREFIX");
+            const bool test_prefix = shm_prefix && *shm_prefix;
+#if defined(__APPLE__)
+            const bool posix_shm = !std::getenv("OMPI_MCA_shmem");   // a value already set is kept
+#else
+            const bool posix_shm = test_prefix && !std::getenv("OMPI_MCA_shmem");
+#endif
+            if (posix_shm) {
+                const int free_names = ompi_posix_names_free(test_prefix ? shm_prefix : "/open_mpi.");
+                std::string shm = "posix";
+                if (free_names < ranks + 8) {   // a segment for each rank and a few for the shared windows
+                    const char* tmpdir = std::getenv("TMPDIR");
+                    std::error_code ec;
+                    const fs::path tmp = tmpdir && *tmpdir ? fs::path(tmpdir) : fs::temp_directory_path(ec);
+                    const double disk_gb = double(fs::space(tmp, ec).available) / 1e9;
+                    const std::string why = "Open MPI has only " + std::to_string(free_names) + " of its " +
+                                            std::to_string(kOmpiPosixNames) + " shared-memory names free (runs that "
+                                            "were stopped keep theirs until the computer restarts)";
+                    if (ec || disk_gb < 1.5 * need_gb + 10.)
+                        throw std::runtime_error(why + ": restart the computer, or set OMPI_MCA_shmem=mmap to keep "
+                                                 "Gadget-4's memory in a file in " + tmp.string() + " (about " +
+                                                 g3(need_gb) + " GB; " + g3(disk_gb) + " GB free there)");
+                    shm = "mmap";
+                    say("  " + why + ": Gadget-4's memory goes in a file in " + tmp.string() + " instead (about " +
+                        g3(need_gb) + " GB of its " + g3(disk_gb) + " GB free). Restart the computer to free them.");
+                }
+                setenv("OMPI_MCA_shmem", shm.c_str(), 1);
+            }
+        }
 
         auto run_logged = [&](std::vector<std::string> argv, const fs::path& log, const std::string& what) {
             const std::string exe = argv[0].find('/') == std::string::npos ? which(argv[0]) : argv[0];
@@ -554,21 +887,89 @@ int run_twin(int argc, char** argv) {
                 throw std::runtime_error("'" + swift_exe + "' is Apple's Swift compiler, not the SWIFT simulation code: pass --swift PATH");
         }
         fs::current_path(root);
-        if (reuse_ics && fs::exists(ics))
+        if (resume)
+            say("  continuing from " + (code == "pm" ? pm_restart : root / "output" / "restartfiles").string());
+        else if (reuse_ics && fs::exists(ics))
             say("  keeping " + ics.string());
         else
             run_logged({monofonic, (root / "ics" / "monofonic.conf").string()}, root / "ics" / "monofonic.log", "monofonIC");
-        if (!fs::exists(ics)) throw std::runtime_error("monofonIC wrote no " + ics.string());
-        if (!check.empty() && seed_check(ics.string(), check, ng) <= 0.9)
+        if (!resume && !fs::exists(ics)) throw std::runtime_error("monofonIC wrote no " + ics.string());
+        if (!resume && !check.empty() && seed_check(ics.string(), check, ng) <= 0.9)
             throw std::runtime_error("the twin's initial field does not match TNG's: the N-body run not started");
-        if (code == "swift") add_swift_fields(ics.string());
+        if (code == "swift" && !resume) add_swift_fields(ics.string());
         if (ics_only) return 0;
         if (code == "gadget4") {
-#if defined(__APPLE__)
-            setenv("OMPI_MCA_shmem", "posix", 0);   // (kOmpiShmemNote; a value already set is kept)
-#endif
-            run_logged({"mpirun", "-np", std::to_string(ranks), gadget, (root / "gadget4" / "param.txt").string()},
-                       root / "gadget4" / "run.log", "Gadget-4");
+            // stop with restart files before the batch job's time limit (Gadget-4 re-reads TimeLimitCPU on a restart)
+            const double left = batch_job::seconds_left();
+            const double limit = time_limit_cpu(left, 60. * time_reserve);
+            char lim[32];
+            std::snprintf(lim, sizeof lim, "%.0f", limit);
+            set_param(root / "gadget4" / "param.txt", "TimeLimitCPU", lim);
+            if (left > 0)
+                say("  the job ends in " + g3(left / 3600.) + " h: Gadget-4 stops after " + g3(0.85 * limit / 3600.) +
+                    " h with restart files ('lamina twin " + folder + " --continue' resumes it)");
+            std::error_code ec;
+            const fs::path cont = root / "output" / "cont";   // Gadget-4's mark of a stop at the time limit
+            fs::remove(cont, ec);
+            write_file(ranks_file, std::to_string(ranks) + "\n");
+            std::vector<std::string> cmd = launch;
+            cmd.push_back(gadget);
+            cmd.push_back((root / "gadget4" / "param.txt").string());
+            if (resume) cmd.push_back("1");
+            fs::path log = root / "gadget4" / "run.log";
+            for (int k = 1; resume; ++k)   // each continuation its own log: run-continue-1.log, -2, ...
+                if (!fs::exists(log = root / "gadget4" / ("run-continue-" + std::to_string(k) + ".log"))) break;
+            try {
+                run_logged(cmd, log, "Gadget-4");
+            } catch (const std::runtime_error& e) {
+                std::ifstream in(log);
+                const std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+                if (text.find(kOmpiShmExhausted) == std::string::npos) throw;
+                throw std::runtime_error(std::string(e.what()) + ": Open MPI found no free shared-memory name (runs "
+                                         "that were stopped keep theirs until the computer restarts): restart it, or "
+                                         "run with OMPI_MCA_shmem=mmap");
+            }
+            if (fs::exists(cont)) {
+                say("lamina twin: Gadget-4 stopped at the time limit with restart files; continue with 'lamina twin " +
+                    folder + " --continue' (same options)");
+                return kExitTimeLimit;
+            }
+        }
+        else if (code == "pm") {
+            PmRun pr;
+            pr.ics = ics;
+            pr.outdir = root / "output";
+            pr.omega_m = kOm, pr.omega_l = kOl;
+            pr.mesh = pm;
+            pr.steps = pm_steps;
+            pr.a_lin = pm_a_lin;
+            pr.meshes = pm_meshes;
+            pr.a_filter = pm_filter_a;
+            pr.offset = pm_offset;
+            for (double z : zs) pr.out_a.push_back(1. / (1. + z));
+            std::sort(pr.out_a.begin(), pr.out_a.end());
+            if (resume) pr.out_a = at.out_a;
+            pr.threads = threads;
+            pr.restart_file = pm_restart;
+            pr.restart_every = 60. * restart_minutes;
+            pr.resume = resume;
+            // stop with a restart file before the batch job's time limit
+            if (const double left = batch_job::seconds_left(); left > 0) {
+                const double reserve = time_reserve > 0 ? 60. * time_reserve : std::max(300., 0.02 * left);
+                pr.stop_after = std::max(1e-3, left - reserve);   // (one step at least)
+                say("  the job ends in " + g3(left / 3600.) + " h: a run that is not done by then stops with a restart file "
+                    "('lamina twin " + folder + " --continue' goes on with it)");
+            }
+            std::ofstream log(root / "pm" / "run.log", std::ios::app);
+            const bool finished = run_pm(pr, [&](const std::string& line) {
+                say(line);
+                log << line << std::endl;
+            });
+            if (!finished) {
+                say("lamina twin: stopped at the time limit with a restart file; continue with 'lamina twin " + folder +
+                    " --code pm --continue' (same options)");
+                return kExitTimeLimit;
+            }
         }
         else {
             fs::current_path(root / "swift");

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <cstddef>
 #include <thread>
+#include "machine_limits.h"
 #ifdef OPEN_MP
 #include <omp.h>
 #endif
@@ -22,9 +23,11 @@ inline char const *runModeName(RunMode m)
 struct RunModeState
 {
     RunMode mode = RunMode::Performance;
-    int ompDefault = 0;              // N0: the OpenMP default at start-up (hardware_concurrency without OpenMP)
+    int ompDefault = 0;              // N0: the threads at start-up: the OpenMP default (hardware_concurrency without OpenMP),
+                                     // at most the CPUs a batch job or container allows (machine_limits.h)
+    int runtimeDefault = 0;          // the OpenMP runtime's own default (> ompDefault where those limits are lower)
     int coreBudget = 0;              // the threads the mode allows
-    bool budgetLowered = false;      // coreBudget < ompDefault: only then do the helpers below differ from the unlimited values
+    bool budgetLowered = false;      // coreBudget < runtimeDefault: only then do the helpers below differ from the unlimited values
     double gpuTargetSec = 0.25;      // the GPU deposit's buffer target (gpu_metal_retry.h gpuPace)
     size_t psItemCap = 4000000;      // PS-DTFE's exact items per GPU buffer (ps_metal_host.cc)
 };
@@ -35,10 +38,11 @@ inline RunModeState &runModeState()
     return s;
 }
 
-// std::thread::hardware_concurrency(), at least 1, capped by a lowered budget
+// std::thread::hardware_concurrency(), at least 1, at most the CPUs a batch job or container allows, capped by a
+// lowered budget
 inline int dtfeHardwareThreads()
 {
-    int const hw = std::max( 1, int( std::thread::hardware_concurrency() ) );
+    int const hw = machine_limits::usable_cpus( std::max( 1, int( std::thread::hardware_concurrency() ) ) );
     RunModeState const &r = runModeState();
     return r.budgetLowered ? std::max( 1, std::min( hw, r.coreBudget ) ) : hw;
 }

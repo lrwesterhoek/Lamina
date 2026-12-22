@@ -91,20 +91,27 @@ std::vector<std::string> TwinSettings::argv(const std::string& lamina) const {
                                   std::to_string(particles), "--redshifts", redshifts};
     if (!check.empty()) a.insert(a.end(), {"--check", runlog::expand_user(check)});
     if (ics_only) a.push_back("--ics-only");
+    if (code == "pm") a.insert(a.end(), {"--code", "pm"});
     if (!monofonic.empty() && monofonic != "monofonIC") a.insert(a.end(), {"--monofonic", runlog::expand_user(monofonic)});
-    if (!gadget.empty() && gadget != "Gadget4") a.insert(a.end(), {"--gadget4", runlog::expand_user(gadget)});
+    if (code == "gadget4" && !gadget.empty() && gadget != "Gadget4")
+        a.insert(a.end(), {"--gadget4", runlog::expand_user(gadget)});
     return a;
 }
 
 JobToRun twin_job(const TwinSettings& t, const std::string& lamina) {
     JobToRun job;
     const std::string folder = runlog::expand_user(t.folder);
+    std::vector<std::string> argv = t.argv(lamina);
+    // a stopped particle-mesh run left its restart file: go on with it (lamina twin refuses other settings then)
+    const bool resume = t.code == "pm" && !t.ics_only && std::filesystem::exists(folder + "/pm/restart.hdf5");
+    if (resume) argv.push_back("--continue");
     job.steps.push_back(jobs::Step{"create the twin's folder", {"mkdir", "-p", folder}, jobs::Env{}, "", ""});
     job.steps.push_back(jobs::Step{"lamina twin " + t.sim + " on a " + std::to_string(t.particles) + "\xC2\xB3 lattice" +
-                                       (t.ics_only ? " (initial conditions)" : ""),
-                                   t.argv(lamina), jobs::Env{}, folder + "/twin.runlog", ""});
+                                       (t.ics_only ? " (initial conditions)" : resume ? " (going on with a stopped run)" : ""),
+                                   argv, jobs::Env{}, folder + "/twin.runlog", ""});
     job.kind = "twin";
-    job.spec = json::object{{"sim", t.sim}, {"particles", t.particles}, {"folder", folder}, {"redshifts", t.redshifts}};
+    job.spec = json::object{{"sim", t.sim}, {"particles", t.particles}, {"folder", folder}, {"redshifts", t.redshifts},
+                            {"code", t.code}};
     return job;
 }
 
@@ -113,9 +120,9 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : QDialog(
     auto* col = new QVBoxLayout(this);
     auto* intro = new QLabel(
         "Curved cells need a simulation that started on a cubic lattice; TNG started from a glass. A twin rebuilds a "
-        "TNG box's initial perturbations from its own seed on a lattice (monofonIC) and evolves them to the redshifts "
-        "you ask for (Gadget-4). Both are separate programs: install them first. TNG300's own initial field is matched "
-        "on large scales (cross-correlation 1.00), at an even particle count only.");
+        "TNG box's initial perturbations from its own seed on a lattice (monofonIC, a separate program: install it "
+        "first) and evolves them to the redshifts you ask for. TNG300's own initial field is matched on large scales "
+        "(cross-correlation 1.00), at an even particle count only.");
     intro->setWordWrap(true);
     col->addWidget(intro);
     auto* f = new QFormLayout;
@@ -138,10 +145,19 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : QDialog(
         refresh();
     });
     f->addRow("Lattice", particles_);
+    code_ = new QComboBox;
+    code_->setObjectName("code");
+    code_->addItem("lamina's particle-mesh code (624\xC2\xB3 in about 1.5 hours on a 64 GB Mac)", QString("pm"));
+    code_->addItem("Gadget-4 (6 to 10 days at 624\xC2\xB3; a separate program)", QString("gadget4"));
+    code_->setToolTip("The particle-mesh code (--code pm) came within 0.8% of a high-accuracy Gadget-4 run in the density "
+                      "smoothed over 1 Mpc/h and within 0.1 points in the multi-stream volume; halo centres are softer "
+                      "and 9% of the smallest haloes are missing. Gadget-4 (TreePM) resolves the haloes");
+    connect(code_, &QComboBox::currentIndexChanged, this, [this](int) { refresh(); });
+    f->addRow("Evolve with", code_);
     redshifts_ = new QLineEdit("0");
     redshifts_->setObjectName("redshifts");
     redshifts_->setPlaceholderText("comma separated, e.g. 0,0.5,1,2");
-    redshifts_->setToolTip("The redshifts Gadget-4 writes a snapshot at");
+    redshifts_->setToolTip("The redshifts the run writes a snapshot at");
     connect(redshifts_, &QLineEdit::textChanged, this, [this](const QString&) { refresh(); });
     f->addRow("Output redshifts", redshifts_);
     folder_ = new QLineEdit;
@@ -160,7 +176,7 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : QDialog(
     check_ = new QLineEdit;
     check_->setObjectName("check");
     check_->setPlaceholderText("optional: TNG's own initial conditions, to check the twin's field against");
-    check_->setToolTip("Before Gadget-4 starts, the twin's initial density is cross-correlated with these, band by band "
+    check_->setToolTip("Before the run starts, the twin's initial density is cross-correlated with these, band by band "
                        "in |k|; below 0.9 on large scales the run stops");
     f->addRow("Check against", with_browse(check_, [this] {
                   const QString p = QFileDialog::getOpenFileName(this, "TNG's initial conditions", check_->text(),
@@ -183,18 +199,18 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : QDialog(
     programs_->setObjectName("programs");
     programs_->setWordWrap(true);
     f->addRow("", programs_);
-    ics_only_ = new QCheckBox("Initial conditions only (and the check): no Gadget-4 run");
+    ics_only_ = new QCheckBox("Initial conditions only (and the check): no N-body run");
     ics_only_->setObjectName("ics_only");
     connect(ics_only_, &QCheckBox::toggled, this, [this](bool) { refresh(); });
     f->addRow("", ics_only_);
     col->addLayout(f);
     auto* buttons = new QHBoxLayout;
     write_ = new QPushButton("Write the settings");
-    write_->setToolTip("Writes twin.json, the monofonIC and Gadget-4 settings and run_twin.sh into the folder, and runs "
+    write_->setToolTip("Writes twin.json, the monofonIC and N-body settings and run_twin.sh into the folder, and runs "
                        "nothing");
     connect(write_, &QPushButton::clicked, this, [this](bool) { write_settings(); });
     run_ = new QPushButton("Run in the run panel");
-    run_->setToolTip("lamina twin in the run panel: monofonIC, the check, then Gadget-4 (its log, Stop)");
+    run_->setToolTip("lamina twin in the run panel: monofonIC, the check, then the N-body run (its log, Stop)");
     connect(run_, &QPushButton::clicked, this, [this](bool) {
         if (start_job && start_job(twin_job(settings(), jobs::places().repo + "/lamina"))) accept();
         else result_->setText("The run panel is busy: try again when its job has finished.");
@@ -246,6 +262,7 @@ TwinSettings TwinDialog::settings() const {
     t.monofonic = trimmed(monofonic_);
     t.gadget = trimmed(gadget_);
     t.ics_only = ics_only_->isChecked();
+    t.code = ss(code_->currentData().toString());
     return t;
 }
 
@@ -256,15 +273,19 @@ void TwinDialog::refresh() {
         if (p.find('/') != std::string::npos) return fs::exists(runlog::expand_user(p));
         return !which(p).empty();
     };
+    const bool need_gadget = t.code == "gadget4" && !t.ics_only;
     const bool mono = found(t.monofonic), gad = found(t.gadget), mpi = !which("mpirun").empty();
     std::string words = std::string(mono ? "monofonIC found" : "monofonIC NOT found") + ", " +
-                        (t.ics_only ? "Gadget-4 not needed" : gad ? "Gadget-4 found" : "Gadget-4 NOT found") +
-                        (t.ics_only || mpi ? "" : ", mpirun NOT found") + ".";
-    if (!mono || (!t.ics_only && (!gad || !mpi)))
-        words += " Install them (monofonIC: bitbucket.org/ohahn/monofonic; Gadget-4: wwwmpa.mpa-garching.mpg.de/gadget4, "
-                 "built with the twin's gadget4/Config.sh), or give their paths.";
+                        (!need_gadget ? "Gadget-4 not needed" : gad ? "Gadget-4 found" : "Gadget-4 NOT found") +
+                        (!need_gadget || mpi ? "" : ", mpirun NOT found") + ".";
+    if (!mono)
+        words += " Install monofonIC (bitbucket.org/ohahn/monofonic), or give its path.";
+    if (need_gadget && (!gad || !mpi))
+        words += " Install Gadget-4 (wwwmpa.mpa-garching.mpg.de/gadget4, built with the twin's gadget4/Config.sh) and "
+                 "Open MPI, or give its path.";
     programs_->setText(qs(words));
-    run_->setEnabled(!t.folder.empty() && mono && (t.ics_only || (gad && mpi)));
+    gadget_->setEnabled(t.code == "gadget4");
+    run_->setEnabled(!t.folder.empty() && mono && (!need_gadget || (gad && mpi)));
     write_->setEnabled(!t.folder.empty());
     use_->setEnabled(!twin_snapshots(t.folder).empty() && static_cast<bool>(use_snapshot));
 }

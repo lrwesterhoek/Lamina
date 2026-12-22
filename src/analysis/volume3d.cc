@@ -1,5 +1,6 @@
 // volume3d.py (and volume_gl.py's data side) in C++: see volume3d.h.
 #include "volume3d.h"
+#include "../machine_limits.h"
 
 #include "meanfield.h"
 
@@ -147,7 +148,7 @@ int64_t volumes_bytes_locked() {
 }  // namespace
 
 int workers() {
-    const unsigned c = std::thread::hardware_concurrency();
+    const unsigned c = unsigned(machine_limits::usable_cpus(int(std::thread::hardware_concurrency())));
     return std::max(2, std::min(8, int(c ? c : 4) - 2));
 }
 

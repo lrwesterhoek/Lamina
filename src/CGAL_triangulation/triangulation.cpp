@@ -569,7 +569,8 @@ void delaunayTriangulation(DT *dt,
     // copies per count in flight (auto_tune.cc parInsertBytes), so an insert that is sequential at that concurrency
     // stays sequential to the loop's end. (Standard DTFE always shares among the builds left: a team starts together.)
     int const concurrency = dtfeTriangulationConcurrency.load();
-    int const hardware = pinnedOverMode ? std::max( 1, int( std::thread::hardware_concurrency() ) ) : dtfeHardwareThreads();
+    int const hardware = pinnedOverMode ? machine_limits::usable_cpus( int( std::thread::hardware_concurrency() ) )
+                                        : dtfeHardwareThreads();
 #ifdef PHASE_SPACE
     bool const keepShare = concurrency > 0 && hardware / concurrency < 2;
 #else

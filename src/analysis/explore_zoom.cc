@@ -574,7 +574,7 @@ constexpr double kEstLatticeSPerParticle = 6e-8, kEstLatticeSpanSPerParticle = 2
 
 // the threads a '--run-mode balanced' run takes (run_mode.h runModeCoreBudget): the performance cores less a quarter
 int balanced_threads() {
-    int n0 = std::max(1, int(std::thread::hardware_concurrency()));
+    int n0 = usable_threads();
     int base = n0;
 #ifdef __APPLE__
     int perf = 0;

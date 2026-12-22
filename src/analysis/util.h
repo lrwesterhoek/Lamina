@@ -90,7 +90,8 @@ std::string fmt_g(double v, int digits = 6);             // printf %.<digits>g
 std::string now_text();                                  // 2026-12-15 01:02:03 (local)
 
 double available_memory_bytes();                         // what the other programs leave free now (0: unknown)
-double physical_memory_bytes();
+double physical_memory_bytes();                          // physical memory, or a batch job's or container's smaller limit
+int usable_threads();   // the hardware threads, at most the CPUs a batch job or container allows (machine_limits.h)
 double disk_free_bytes(const std::string& path);         // free bytes of the file system holding 'path'
 
 // HDF5: an attribute of a group of a file (all its values as double; nullopt when absent or unreadable), without

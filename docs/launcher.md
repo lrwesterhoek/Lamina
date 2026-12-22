@@ -20,7 +20,7 @@ start asks for the data folder, builds the programs if needed and offers a demo 
 Quality (Exact or Fast), under PS-DTFE's Exact on a GPU build the Exact deposit (Speed: the CPU and the GPU together;
 Accuracy: the CPU alone), the Grid (a button per usual size, 512 to 4096, or any size) and the Machine use (Gentle,
 Balanced or Performance) and shows the commands its choices stand for, which it can export as a bash script or a
-SLURM job. The Grids tab's *Output* writes the run scripts' *Grid files* or a *Slice stack*: the same grid's *Exact cell
+SLURM job ([cluster.md](cluster.md#jobs-from-the-app)). The Grids tab's *Output* writes the run scripts' *Grid files* or a *Slice stack*: the same grid's *Exact cell
 averages* a few slices at a time (`./lamina stack --method exact --grid N` into `<snapdir>/exact_stack_z<N>x<N>/`), or
 its *Point values* at the pixel centres from the snapshot's tessellation (`--method point`, into
 `<snapdir>/pointeval_stack_z<N>x<N>/`), so a 4096^3 field needs a few GB of memory, with its own fields (density, stream
@@ -39,9 +39,10 @@ caustics, in a window too, but no sample points; per-stream values need Exact, t
 and a window on a large grid), and these runs stay on the CPU. Explore then lists the per-stream maps as fields
 (streams in the cell, those covering ≥5% of it, the two heaviest streams' densities, the heaviest one's share).
 *Lattice twin of a TNG box...* beside the Cells row opens `./lamina twin` as a form
-([tng.md](tng.md#a-lattice-twin-for-curved-cells)): the simulation (its seed and even particle count), the output
-redshifts, the folder, TNG's own initial conditions to check against (found under the data folder when there),
-the monofonIC and Gadget-4 programs (it says whether it finds them). *Write the settings* writes the files only,
+([tng.md](tng.md#a-lattice-twin-for-curved-cells)): the simulation (its seed and even particle count), the N-body
+code (lamina's particle-mesh code by default, hours; or Gadget-4, days), the output redshifts, the folder, TNG's own
+initial conditions to check against (found under the data folder when there), the monofonIC and Gadget-4 programs
+(it says whether it finds them). *Write the settings* writes the files only,
 *Run in the run panel* runs it there (its log, Stop and the queue), and *Use its last snapshot on the Grids tab* sets
 the tab for curved cells on the twin's newest snapshot, with the lattice sites from the IDs and its initial
 conditions beside it.

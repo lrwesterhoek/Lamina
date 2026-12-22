@@ -629,7 +629,7 @@ inline bool autoTuneParallelInsert(User_options const &u, double const padded, i
     bool const pinSet = Env::isSet( "LAMINA_TRIANGULATION_THREADS" );
     if ( not ( u.psParallelTriangulation or pinSet ) or pinned == 1 ) return false;
     int const hardware = ( pinned > 0 and runModeState().budgetLowered )
-                         ? std::max( 1, int( std::thread::hardware_concurrency() ) ) : dtfeHardwareThreads();
+                         ? machine_limits::usable_cpus( int( std::thread::hardware_concurrency() ) ) : dtfeHardwareThreads();
     return hardware / std::max( 1, builds ) >= 2
            and ( u.parallelTriangulationForced or pinSet
                  or padded >= double( User_options::parallelInsertMinPoints ) );
