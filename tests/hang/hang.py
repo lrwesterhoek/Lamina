@@ -7,6 +7,7 @@ CDB = (glob.glob("C:/Program Files*/Windows Kits/10/Debuggers/x64/cdb.exe") or [
 SYM = "srv*C:\\sym*https://msdl.microsoft.com/download/symbols"
 NOWIN = 0x08000000
 left = {}
+bad = [0]
 
 
 def stacks(pid, why, most=2):
@@ -38,7 +39,7 @@ def loop(exe, arg, pair, rounds, label):
     hung = n = 0
     slow = 0.0
     for _ in range(rounds):
-        ps = [subprocess.Popen([exe, arg], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, creationflags=NOWIN)
+        ps = [subprocess.Popen([exe, arg], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL, creationflags=NOWIN)
               for _ in range(pair)]
         t = time.time()
         for p in ps:
@@ -50,10 +51,10 @@ def loop(exe, arg, pair, rounds, label):
                 hung += 1
                 stacks(p.pid, label)
                 p.kill()
-            p.stdout.close()
             p.wait()
         if hung > 25:
             break
+    bad[0] += hung
     print(f"RATE {label} {arg} x{pair}: {hung} of {n} did not end, slowest that did {slow:.2f} s", flush=True)
 
 
@@ -65,3 +66,4 @@ for exe in sys.argv[1:]:
     for pair, rounds in ((1, 100), (2, 150), (4, 50)):
         loop(exe, "--version", pair, rounds, name)
     loop(exe, "--help", 2, 30, name)
+sys.exit(bad[0] > 0)
