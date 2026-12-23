@@ -574,7 +574,8 @@ def t_app():
     assert all(w in d["labels"]["needs"] for w in ("/Om_p/4/snapdir_002", "/Om_p/4/snapdir_004", "/Om_p/4/ICs")), d["labels"]
     d = window(set="BSQ", run="1")
     assert "numbers its snapshots differently" in d["labels"]["needs"] and not d["buttons"]["Copy as commands"], d["labels"]
-    assert d["labels"]["needs"].endswith("into " + str(into / "BSQ" / "1")), d["labels"]
+    there = (into / "BSQ" / "1").as_posix()            # as Globus names it: '/D/x' for Windows' 'D:/x'
+    assert d["labels"]["needs"].endswith("into " + (f"/{there[0]}{there[2:]}" if os.name == "nt" else there)), d["labels"]
     d = window(data_root="")
     assert "Choose the folder to download into first" in d["labels"]["needs"] and not d["buttons"]["Copy as commands"], d["labels"]
     d = window(set="fiducial_HR", ics=True, **{f"snapdir_00{i}": True for i in range(5)}, grab=str(root / "window.png"))
