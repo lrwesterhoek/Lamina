@@ -40,8 +40,8 @@ jobs:
         run: |
           sed -i 's/^        std::thread(stop_listener).detach();/        if (!std::getenv("LAMINA_NO_LISTENER")) std::thread(stop_listener).detach();/' src/win_compat.cc
           grep -n LAMINA_NO_LISTENER src/win_compat.cc
-          make DTFE PS-DTFE lamina ARCH_FLAGS="$ARCH_FLAGS" -j"$(nproc)" 2>&1 | grep -v "^ccache\|^g++" | tail -5
-          make lamina-app ARCH_FLAGS="$ARCH_FLAGS" -j"$(nproc)" 2>&1 | grep -v "^ccache\|^g++" | tail -5
+          make DTFE PS-DTFE lamina ARCH_FLAGS="$ARCH_FLAGS" -j"$(nproc)" > make.log 2>&1 || { tail -20 make.log; exit 1; }
+          make lamina-app ARCH_FLAGS="$ARCH_FLAGS" -j"$(nproc)" > make.log 2>&1 || { tail -20 make.log; exit 1; }
           ls -la *.exe; ccache -s | head -8
           for b in PS-DTFE DTFE; do echo "== $b"; objdump -p $b.exe | grep "DLL Name"; done
           python -c "import shutil; [shutil.copy2(b + '.exe', b) for b in ('DTFE', 'PS-DTFE', 'lamina', 'lamina-app')]"
