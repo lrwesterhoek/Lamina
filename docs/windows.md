@@ -59,5 +59,6 @@ WIN_PREFIX=<the libraries' prefix>` cross-builds the command-line programs (how 
 
 The Windows code is `src/posix_compat.h` (what each source includes in place of the POSIX headers: on Linux and
 macOS the system's own) and `src/win_compat.cc` (processes, stop events, memory mapping, file locks, disk space,
-memory size), with `src/win/` holding the programs' manifest (UTF-8, long paths, high-DPI). The GitHub workflow
-`.github/workflows/windows.yml` builds, packs the zip and runs the tests on a Windows runner.
+memory size), with `src/win/` holding the programs' manifest (UTF-8, long paths, high-DPI). The release workflow
+(`.github/workflows/release.yml`) builds and packs the zip on GitHub's Windows runner, starts every program from it and runs the
+demo; the tests are run by hand, `bash tests/ci_suite.sh build core` in the UCRT64 shell.

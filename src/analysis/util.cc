@@ -427,12 +427,18 @@ void write_text(const std::string& path, const std::string& text) {
 void write_text_atomic(const std::string& path, const std::string& text, const std::string& tmp_suffix) {
     const std::string tmp = path + "." + tmp_suffix;
     write_text(tmp, text);
-    std::error_code ec;
-    fs::rename(tmp, path, ec);
-    if (ec) {
+    try {
+        put_in_place(tmp, path);
+    } catch (...) {
+        std::error_code ec;
         fs::remove(tmp, ec);
-        throw std::runtime_error("cannot put " + path + " in place");
+        throw;
     }
+}
+
+void put_in_place(const std::string& tmp, const std::string& path) {
+    if (lamina_rename(tmp.c_str(), path.c_str()) != 0)
+        throw std::runtime_error("cannot put " + path + " in place: " + std::strerror(errno));
 }
 
 double json_num(const json::value& v) {
@@ -564,6 +570,13 @@ double disk_free_bytes(const std::string& path) {
     return double(s.f_bavail) * double(s.f_frsize);
 }
 
+std::string nearest_folder(const std::string& path) {
+    std::error_code ec;
+    std::filesystem::path p = std::filesystem::absolute(path, ec);
+    while (!std::filesystem::is_directory(p, ec) && p != p.parent_path()) p = p.parent_path();
+    return p.string();
+}
+
 H5Quiet::H5Quiet() {
     H5E_auto2_t fn;
     H5Eget_auto2(H5E_DEFAULT, &fn, &data_);
@@ -628,6 +641,9 @@ std::string py_path(const std::string& p) {
         if (!part.empty() && part != ".") out += (out.empty() ? "" : "/") + part;
         i = j + 1;
     }
+#ifdef _WIN32
+    if (out.size() == 2 && out[1] == ':' && p.size() > 2) out += '/';     // ('D:/', a drive's root, stays one)
+#endif
     if (lead.empty()) return out.empty() ? "." : out;
     return lead + out;
 }

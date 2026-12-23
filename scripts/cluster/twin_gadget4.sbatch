@@ -36,7 +36,7 @@ more=()
 if [ -d "$twin/output/restartfiles" ] && [ -f "$twin/gadget4/ranks" ]; then
     more+=(--continue)                                  # a later job: from Gadget-4's restart files
 else
-    "$REPO/lamina" twin "$twin" "$@" --write-only || exit 1
+    "$REPO/lamina" twin "$twin" "$@" --write-only --reuse-ics || exit 1   # (over the snapshots of a job without restart files)
     [ -f "$twin/ics/ics.hdf5" ] && more+=(--reuse-ics)   # (made by an earlier job that stopped before Gadget-4)
 fi
 "$REPO/scripts/cluster/build.sh" gadget4 "$twin/gadget4/Config.sh" || exit 1

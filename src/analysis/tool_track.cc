@@ -30,6 +30,7 @@
 
 #include <omp.h>
 
+#include "../posix_compat.h"
 #include "spectral.h"
 #include "cli.h"
 #include "groupcat.h"

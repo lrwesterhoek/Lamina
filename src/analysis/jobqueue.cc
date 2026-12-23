@@ -13,13 +13,17 @@ namespace lamina::jobqueue {
 namespace jb = jobs;
 
 bool known_kind(const std::string& kind) {
-    if (kind == "voids" || kind == "columns" || kind == "meanfield" || kind == "copies") return true;
+    if (kind == "voids" || kind == "columns" || kind == "meanfield" || kind == "copies" || simjobs::sim_kind(kind)) return true;
     for (const char* k : kKinds)
         if (kind == k) return true;
     return false;
 }
 
-bool heavy_kind(const std::string& kind) { return kind == "grids" || kind == "pipeline" || kind == "custom"; }
+namespace {
+bool run_kind(const std::string& kind) { return kind == "grids" || kind == "pipeline" || kind == "custom"; }    // (they have Advanced settings)
+}  // namespace
+
+bool heavy_kind(const std::string& kind) { return run_kind(kind) || kind == "twin" || kind == "zoom"; }
 
 Built Built::of(const std::string& kind, const json::object& spec) {
     Built b;
@@ -33,6 +37,7 @@ Built Built::of(const std::string& kind, const json::object& spec) {
     else if (kind == "columns") b.columns_ = ColumnsJob::from_dict(spec);
     else if (kind == "meanfield") b.meanfield_ = MeanFieldJob::from_dict(spec);
     else if (kind == "copies") b.copies_ = CopiesJob::from_dict(spec);
+    else if (simjobs::sim_kind(kind)) b.sim_ = simjobs::from_dict(kind, spec);
     else throw std::invalid_argument("unknown job kind '" + kind + "'");
     return b;
 }
@@ -46,6 +51,7 @@ std::vector<jb::Step> Built::steps() const {
     if (columns_) return columns_->steps();
     if (meanfield_) return meanfield_->steps();
     if (copies_) return copies_->steps();
+    if (sim_) return sim_->steps();
     return plots_->steps();
 }
 
@@ -58,6 +64,7 @@ jb::Problems Built::problems() const {
     if (columns_) return columns_->problems();
     if (meanfield_) return meanfield_->problems();
     if (copies_) return copies_->problems();
+    if (sim_) return sim_->problems();
     return plots_->problems();
 }
 
@@ -70,6 +77,7 @@ std::string Built::summary() const {
     if (columns_) return columns_->summary();
     if (meanfield_) return meanfield_->summary();
     if (copies_) return copies_->summary();
+    if (sim_) return sim_->summary();
     return plots_->summary();
 }
 
@@ -80,6 +88,7 @@ json::object Built::to_dict() const {
     if (columns_) return columns_->to_dict();
     if (meanfield_) return meanfield_->to_dict();
     if (copies_) return copies_->to_dict();
+    if (sim_) return sim_->to_dict();
     return plots_->to_dict();
 }
 
@@ -293,7 +302,7 @@ namespace {
 std::vector<std::string> fields_of(const std::string& kind) {
     std::vector<std::string> out;
     for (const auto& kv : Built::of(kind, json::object{}).to_dict()) out.emplace_back(kv.key());
-    if (heavy_kind(kind)) out.emplace_back("advanced");
+    if (run_kind(kind)) out.emplace_back("advanced");
     // the keys a dict holds only when set (left out at their defaults, so the default's dict is as before)
     if (kind == "grids" || kind == "pipeline") out.insert(out.end(), {"keep_tess", "brick_grids", "mean_field_grids", "mean_field_extra", "stream_twins",
                                                                      "density_weighted"});

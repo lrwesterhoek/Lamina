@@ -3,7 +3,7 @@
 # DTFE.exe / PS-DTFE.exe and their double and 2D pairs, the scripts, the figure scripts and, with --python, a Python
 # for them) on Windows 10 or 11 without installing anything: unzip, open the Lamina folder, double-click
 # lamina-app.exe. Run it in an MSYS2 UCRT64 shell (docs/windows.md: the packages it needs); the release workflow
-# (.github/workflows/release.yml) and the windows workflow run it on GitHub's windows-2022 runner.
+# (.github/workflows/release.yml) runs it on GitHub's windows-2022 runner.
 #
 #   scripts/package/windows_zip.sh [--version V] [--python DIR] [--out DIR] [--no-build]
 #
@@ -131,7 +131,10 @@ if [ -n "$PYRT" ]; then
     R="$WORK/smoke"; mkdir -p "$R"
     PYB="$PKG/python-runtime/python.exe"
     E=(env -i HOME="$R" PATH="$SYS/System32:$SYS" SYSTEMROOT="${SYSTEMROOT:-C:\\Windows}" PYTHONNOUSERSITE=1)
+    # (the figure scripts find the programs beside them, and lamina answers one)
     "${E[@]}" "$PYB" -c "import numpy, scipy, h5py, matplotlib.pyplot" \
+        && "${E[@]}" "$PYB" -c "import sys; sys.path.insert(0, sys.argv[1]); from dtfelib import estimator, lamina
+lamina.run('voids', '--help'); print(lamina.program('PS-DTFE'), estimator.find_binary())" "$(cygpath -w "$PKG/python")" > "$R/figures.log" 2>&1 \
         && "${E[@]}" "$PKG/lamina.exe" demo-snapshot \
             --out "$(cygpath -w "$R/cw16.hdf5")" --n 16 --box 100 --amplitude-factor 1.5 --crossed-waves >/dev/null \
         && "${E[@]}" "$PKG/PS-DTFE.exe" "$R/cw16.hdf5" "$R/demo" --grid 16 --input-format 105 \

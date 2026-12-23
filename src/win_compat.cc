@@ -31,7 +31,6 @@
 #include <mutex>
 #include <vector>
 #include <string>
-#include <thread>
 
 namespace {
 
@@ -59,7 +58,8 @@ void set_errno_from_win(DWORD e) {
     switch (e) {
         case ERROR_FILE_NOT_FOUND:
         case ERROR_PATH_NOT_FOUND: errno = ENOENT; break;
-        case ERROR_ACCESS_DENIED: errno = EACCES; break;
+        case ERROR_ACCESS_DENIED:
+        case ERROR_SHARING_VIOLATION: errno = EACCES; break;
         case ERROR_INVALID_HANDLE: errno = EBADF; break;
         case ERROR_NOT_ENOUGH_MEMORY:
         case ERROR_OUTOFMEMORY: errno = ENOMEM; break;
@@ -100,19 +100,26 @@ void run_handler(int sig) {
     h(sig);
 }
 
-void stop_listener() {
-    const int sigs[3] = {SIGINT, SIGTERM, SIGHUP};
-    HANDLE ev[3];
-    const unsigned long pid = GetCurrentProcessId();
-    for (int i = 0; i < 3; i++) {
-        ev[i] = CreateEventW(nullptr, FALSE, FALSE, sig_event_name(sigs[i], pid).c_str());
-        if (!ev[i]) return;
-    }
+// Waits for a stop signal of another Lamina program. A plain Windows thread, not a std::thread, that does nothing but wait: a very
+// short run (--version) can end while the thread is still starting, and Windows then kills it; a std::thread was at that moment
+// registering itself with winpthreads, whose lock it left behind, and the end of the program (libgomp) waited for that lock forever.
+HANDLE g_stop_event[3];
+const int g_stop_sig[3] = {SIGINT, SIGTERM, SIGHUP};
+
+DWORD WINAPI stop_listener(LPVOID) {
     for (;;) {
-        const DWORD r = WaitForMultipleObjects(3, ev, FALSE, INFINITE);
-        if (r >= WAIT_OBJECT_0 && r < WAIT_OBJECT_0 + 3) run_handler(sigs[r - WAIT_OBJECT_0]);
-        else return;
+        const DWORD r = WaitForMultipleObjects(3, g_stop_event, FALSE, INFINITE);
+        if (r < WAIT_OBJECT_0 + 3) run_handler(g_stop_sig[r - WAIT_OBJECT_0]);
+        else return 0;
     }
+}
+
+void start_stop_listener() {
+    for (int i = 0; i < 3; i++) {
+        g_stop_event[i] = CreateEventW(nullptr, FALSE, FALSE, sig_event_name(g_stop_sig[i], GetCurrentProcessId()).c_str());
+        if (!g_stop_event[i]) return;
+    }
+    if (HANDLE t = CreateThread(nullptr, 0, stop_listener, nullptr, 0, nullptr)) CloseHandle(t);
 }
 
 struct WinStart {
@@ -145,7 +152,7 @@ struct WinStart {
                 _wputenv_s(L"HOME", h.c_str());
             }
         }
-        std::thread(stop_listener).detach();
+        start_stop_listener();
     }
 };
 WinStart g_win_start __attribute__((init_priority(101)));

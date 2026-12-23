@@ -114,6 +114,7 @@ public:
 
 private:
     void consume(const std::vector<std::string>& lines);
+    void simulation_progress(const std::string& line);
     void close_tee(std::optional<int64_t> code);
     std::optional<double> job_left(double t) const;
 
@@ -127,6 +128,7 @@ private:
     Panel panel_;
     std::string buffer_, job_text_, summary_;
     bool stopping_ = false;
+    int64_t box_ = 0, boxes_ = 0;                // of a set of boxes
     int64_t snaps_started_ = 0, snaps_ok_ = 0, dl_files_ = 0, dl_bytes_ = 0, problems_ = 0;
     std::FILE* tee_ = nullptr;
     std::string tee_path_, last_log_path_;

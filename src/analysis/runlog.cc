@@ -18,9 +18,9 @@
 #include <locale>
 #include <map>
 #include <mutex>
+#include <regex>
 #ifndef _WIN32
 #include <poll.h>
-#include <regex>
 #endif
 #include <set>
 #include <sstream>
@@ -340,7 +340,7 @@ std::string parent_of(const std::string& p) {   // pathlib's parent of a normali
     const auto k = p.rfind('/');
     if (k == std::string::npos) return ".";
     if (k == 0) return "/";
-    return p.substr(0, k);
+    return lamina_folder(p.substr(0, k + 1));
 }
 
 std::string join(const std::string& a, const std::string& b) {
@@ -944,7 +944,7 @@ json::object RunRecord::settings() const {
     return d;
 }
 
-std::string RunRecord::checkpoint_dir() const { return parent_of(path) + "/" + prefix + kCheckpointSuffix; }
+std::string RunRecord::checkpoint_dir() const { return lamina_in(parent_of(path), prefix + kCheckpointSuffix); }
 
 std::vector<std::string> RunRecord::log_files() const {
     std::vector<std::string> out;

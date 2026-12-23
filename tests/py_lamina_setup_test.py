@@ -149,7 +149,30 @@ def t_setup(qa):
     return f"{len(cases())} cases, all pages equal"
 
 
+def t_programs_end():
+    """Very short runs, four at a time: on Windows some never ended (killed at the start of a thread that held winpthreads' lock)."""
+    names = [b for b in ("DTFE", "PS-DTFE") if (REPO / b).is_file()]
+    if not names:
+        raise Skip("DTFE and PS-DTFE are not built")
+    stuck = 0
+    for i in range(50):
+        ps = [subprocess.Popen([str(REPO / names[k % len(names)]), "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                               stdin=subprocess.DEVNULL) for k in range(4)]
+        for p in ps:
+            try:
+                assert p.wait(timeout=20) == 0, p.returncode
+            except subprocess.TimeoutExpired:
+                stuck += 1
+                p.kill()
+                p.wait()
+        if stuck > 3:
+            break
+    assert not stuck, f"{stuck} of {4 * (i + 1)} runs of --version did not end"
+    return f"{4 * (i + 1)} runs of --version, all ended"
+
+
 def main():
+    check("a very short run of DTFE and PS-DTFE always ends", t_programs_end)
     if not APP.is_file():
         raise Skip("./lamina-app is not built (make lamina-app)")
     from PySide6.QtWidgets import QApplication

@@ -268,7 +268,7 @@ void put(const std::string& path, F&& body, const Check& check = {}) {
         if (!f.close()) stop("cannot finish " + partial + ": " + h5::error_text());
         full_flush_path(partial);
         if (check) check(partial);
-        fs::rename(partial, path);
+        put_in_place(partial, path);
     } catch (...) {
         fs::remove(partial, ec);
         throw;
@@ -832,11 +832,19 @@ int convert_run(Run r, const Options& o) {
 
     if (o.delete_source) {
         full_flush_path(root);
-        for (const auto& f : read) fs::remove(f);
-        say("  deleted the " + std::to_string(read.size()) + " downloaded files they were made from");
+        std::string stayed;
+        size_t gone = 0;
+        for (const auto& f : read) {
+            std::error_code ec;
+            fs::remove(f, ec);
+            if (ec) stayed += "\n    " + f;
+            else ++gone;
+        }
+        say("  deleted " + (stayed.empty() ? "the " + std::to_string(gone) : std::to_string(gone) + " of the " + std::to_string(read.size())) + " downloaded files they were made from" +
+            (stayed.empty() ? "" : "; these stayed (open in another program?), delete them by hand:" + stayed));
     }
     const std::string last = snap3(as.rbegin()->first);
-    say("Next, with LAMINA_DATA_ROOT=" + quijote::shell_quoted(py_path(o.out)) + ":\n  scripts/run_ps_dtfe.sh -s " + sim + " " + last + "\n  ./lamina voids " +
+    say("Next, with LAMINA_DATA_ROOT=" + quijote::shell_quoted(py_path(o.out)) + ":\n  ./lamina run ps -s " + sim + " " + last + "\n  ./lamina voids " +
         quijote::shell_quoted(root + "/snapdir_" + last + "/ps_output") + " --smooth-mpc " + num(std::max(6.0, std::ceil(2 * h.box / h.h / 1e3 / std::cbrt(double(h.total)))), 3) +
         (lat && lat->plain() ? "\n(curved cells: PS-DTFE --ps-elements quadratic --ps-lattice-ids --ps-lattice-tiles " + std::to_string(lat->tiles) + ")" : ""));
     return 0;
@@ -886,13 +894,19 @@ int get(const std::string& run, const Options& o, std::string into, bool ics, bo
     say("Quijote " + cosmology + "/" + realization + ", about " + num(d.gb, 2) + " GB (an estimate; the initial conditions (--with-ics) are not needed). On Globus:" + what +
         "\n\nIn a browser: sign in (Google, ORCID or your university), have Globus Connect Personal running on this computer\n"
         "(globus.org/globus-connect-personal; an external disk must be ticked under its Preferences > Access), open\n  " + d.url +
-        "\nand transfer the folders into\n  " + d.into);
+        "\nand transfer the folders into\n  " + quijote::globus_path(d.into));
     if (!d.folders.empty()) {
         std::string c;
         for (const auto& l : d.commands) c += "\n  " + l;
-        say("\nOr with Globus' own program (pip install globus-cli, then once: globus login):" + c);
+#ifdef _WIN32
+        const char* where = ", in PowerShell";
+#else
+        const char* where = "";
+#endif
+        say(std::string("\nOr with Globus' own program") + where + " (pip install globus-cli, then once: globus login):" + c);
     }
-    say("\nThen:\n  ./lamina quijote " + quijote::shell_quoted(d.into));
+    const char* root = std::getenv("LAMINA_DATA_ROOT");
+    say("\nThen:\n  ./lamina quijote " + quijote::shell_quoted(d.into) + (o.out.empty() || (root && o.out == root) ? "" : " -o " + quijote::shell_quoted(py_path(o.out))));
     return 0;
 }
 

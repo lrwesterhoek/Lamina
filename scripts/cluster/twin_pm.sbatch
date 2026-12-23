@@ -28,6 +28,8 @@ TOOLS="${LAMINA_TOOLS:-$HOME/lamina-tools}"
 more=()
 if [ -f "$twin/pm/restart.hdf5" ]; then
     case " $* " in *" --continue "*) ;; *) more+=(--continue) ;; esac   # a later job, or a run that was cut off
+elif compgen -G "$twin/output/snapshot_*.hdf5" > /dev/null; then
+    case " $* " in *" --continue "*) ;; *) more+=(--continue) ;; esac   # (cut off before its first restart file: from its last snapshot)
 elif [ -f "$twin/ics/ics.hdf5" ]; then
     more+=(--reuse-ics)
 fi

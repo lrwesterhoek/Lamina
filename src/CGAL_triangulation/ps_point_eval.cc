@@ -272,7 +272,7 @@ static void readSamplePoints(std::string const &filename, std::vector<double> &p
         points.resize( fileSize / sizeof(double) );
         file.clear();
         file.seekg( 0, std::ios::beg );
-        file.read( reinterpret_cast<char *>(points.data()), fileSize );
+        lamina_read( file, points.data(), size_t( fileSize ) );
         if ( not file )
             throwError( "Failed reading the binary '--sample-points' file '", filename, "'." );
     }
@@ -1365,7 +1365,7 @@ void psPointEvalWriteOutputs(User_options const &userOptions)
         }
         if ( not f.is_open() )
             throwError( "Cannot open the point-evaluation output file '", name, "'." );
-        f.write( reinterpret_cast<char const *>(data), bytes );
+        lamina_write( f, data, size_t( bytes ) );
         if ( not f )
             throwError( "Failed writing the point-evaluation output file '", name, "'." );
         MESSAGE::Message m( userOptions.verboseLevel );

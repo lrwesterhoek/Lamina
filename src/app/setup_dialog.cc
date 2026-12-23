@@ -227,6 +227,7 @@ QWidget* SetupDialog::build_programs_page() {
     build_log_ = new QPlainTextEdit;
     build_log_->setReadOnly(true);
     build_log_->setMaximumBlockCount(4000);
+    follow_end(build_log_);
     pv->addWidget(build_log_, 1);
     // an installed app (scripts/package: no Makefile beside the programs) cannot build them: they came with it
     if (!std::filesystem::exists(jobs::places().repo + "/Makefile")) {

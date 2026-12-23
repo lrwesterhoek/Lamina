@@ -22,7 +22,25 @@ step_report() {
     local l
     for l in ${STEP_LOG[@]+"${STEP_LOG[@]}"}; do echo "$l"; done
 }
-trap step_report EXIT
+# Windows: the Python suites look for the programs without .exe. Copies, only while the suites run: Lamina would start an old one for
+# the program that a later make built (by Python: cp and rm take one name for the other there)
+WIN_NAMES=0
+win_names() {   # make | drop
+    on_windows || return 0
+    [ "$1" = make ] || [ "$WIN_NAMES" = 1 ] || return 0
+    WIN_NAMES=1
+    "$PY" - "$1" <<'PY'
+import glob, os, shutil, sys
+for f in glob.glob("*DTFE*.exe") + glob.glob("lamina*.exe"):
+    to = f[:-4]
+    if sys.argv[1] == "drop":
+        if to in os.listdir("."):
+            os.remove(to)
+    elif to not in os.listdir(".") or os.stat(to).st_mtime_ns != os.stat(f).st_mtime_ns:
+        shutil.copy2(f, to)
+PY
+}
+trap 'step_report; win_names drop || true' EXIT
 if [ "${CI_KEEP_GOING:-0}" = 1 ]; then
     set +e -E
     step_failed() {   # a stage's step once, whatever number of its commands fail
@@ -219,7 +237,7 @@ stage_core() {
     step "the run panel from lamina (lamina job progress == runspec.parse_progress; the Qt app's run panel == the launcher's: log, texts, bar, banner, run-log files; the run queue, the demo's settings sidecar == the launcher's)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_jobrun_test.py
     step "the job tabs from lamina-app (lamina job texts == presets.py: wrapping, help tooltips, presets; the Qt app's five job tabs, data panel, Advanced groups, memory check, Load settings, Figures tab and menus == the launcher's, widget by widget; the figures' export)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_tabs_test.py
     step "the Setup dialog from lamina-app (every page, build and cache-move commands, the demo job, the analysis Python == setup_wizard.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_setup_test.py
-    step "the newer PS-DTFE methods in the app (curved cells, lattice sites, per-stream values and their maps, flat tetrahedra: job commands and checks, Grids tab rows, a run through the job's call, Explore drawing the maps, the Lattice twin and Zoom dialogs)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_new_methods_app_test.py
+    step "the newer PS-DTFE methods in the app (curved cells, lattice sites, per-stream values and their maps, flat tetrahedra: job commands and checks, Grids tab rows, a run through the job's call, Explore drawing the maps, the New simulation and Zoom windows, their runs in the run panel and the queue)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_new_methods_app_test.py
     step "the Explore tab's data side from lamina (lamina explore fields|outputs == grids.py: the runs with grids, their files, dimension, box, fields, labels)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_data_test.py
     step "the Explore tab's drawing from lamina (lamina explore view == grids.py: colour tables, log scales, ranges, colours, 2D smoothing, ticks)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_view_test.py
     step "the Explore map's planes from lamina (lamina explore slice == grids.py: every field, component, axis, mean field from the velocity, fold flag, smoothing, arrows)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_slice_test.py
@@ -303,8 +321,9 @@ STAGE=""
 for s in "$@"; do
     STAGE="$s"
     case "$s" in
-        build|core|double|2d|oldpy|variants) "stage_$s" ;;
-        all) STAGE=build; stage_build; STAGE=core; stage_core; STAGE=double; stage_double; STAGE=2d; stage_2d ;;
+        build) stage_build ;;
+        core|double|2d|oldpy|variants) win_names make; "stage_$s" ;;
+        all) STAGE=build; stage_build; win_names make; STAGE=core; stage_core; STAGE=double; stage_double; STAGE=2d; stage_2d ;;
         *) echo "unknown stage '$s' (build core double 2d oldpy variants all)"; exit 2 ;;
     esac
 done

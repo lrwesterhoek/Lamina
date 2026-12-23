@@ -184,8 +184,9 @@ softer halo centres, [below](#fast-twins---code-pm); or tree and mesh, `--code t
     --check /path/to/data/TNG300/TNG300-3-Dark/ics/combined_ics.hdf5
 ```
 
-- The app's Grids tab opens the same as a form: *Lattice twin of a TNG box...* beside its Cells row (a snapshot file
-  of your own; [launcher.md](launcher.md#the-app)).
+- The app has the same as a window: *Twin of a TNG Box…* in its Simulations menu
+  ([launcher.md](launcher.md#simulations-of-your-own)).
+- `--plan` says the memory and the disk the run needs and writes nothing.
 - The particle count must be even (default 624, 456 or 540 per axis, the -3 runs' rounded up or down to even):
   monofonIC's NGENIC generator reproduces N-GenIC's field only on an even grid (odd ones had 13 to 28% less
   power than TNG at 5 to 16 fundamental modes). On TNG300 with 624^3 the field
@@ -193,6 +194,11 @@ softer halo centres, [below](#fast-twins---code-pm); or tree and mesh, `--code t
   seed + 1 gave about 0.
 - `--check` compares the twin's initial density with TNG's own IC file and stops (exit 1) when they do not match on
   the largest scales. `--ics-only` stops after the initial conditions, `--reuse-ics` keeps them.
+- A folder that holds a twin's snapshots is refused, except with `--continue` (a run that stopped), with `--reuse-ics`
+  (the same twin once more; its snapshots are kept as `snapshot_NNN.hdf5.earlier` until the new run is done) and with
+  `--ics-only` (its own initial conditions again, for example for a zoom after they were deleted; its settings and
+  snapshots stay). So is a folder in which a twin, a zoom or a set of boxes is running at that moment, also one that
+  `run_twin.sh` started: two programs would write the same files.
 - `gadget4/param.txt` and `swift/params.yml` name their files relative to the twin folder (Gadget-4 reads a value
   only up to its first space, so absolute paths broke in folders like `/Volumes/Samsung T7/...`): start the codes from
   there, as `run_twin.sh` and `lamina twin` do. A stopped Gadget-4 run continues from its restart files (every 2 hours,
@@ -352,7 +358,7 @@ not public, so its clusters are not in it.
 | `--particles` | A particle | Mesh on a 64 GB Mac | Solver | Disk: initial conditions, each snapshot | PS-DTFE, 1024^3 |
 | --- | --- | --- | --- | --- | --- |
 | 624 (default) | 1.6e11 Msun | 3x | 33 GB, about 25 minutes (estimated) | 3 GB, 3 GB | 45 GB |
-| 910 | 5.3e10 Msun | 2x | 44 GB, 28 minutes | 9.4 GB (30 while they are made), 9.4 GB | 48 GB |
+| 910 | 5.3e10 Msun | 2x | 44 GB, 28 minutes | 9.4 GB (30 while they are made), 9.4 GB | 48 GB, 33 minutes |
 
 ```
 ./lamina twin /path/to/gpc910 --sim Gpc --particles 910 --redshifts 1,0
@@ -472,7 +478,7 @@ errors from the scatter between the boxes:
 - `combined/zZ_sS.h5` holds each redshift's and smoothing length's combined tables
   ([output-files.md](output-files.md#box-sets)); `--combine` makes them again from the boxes that are done. The Plots
   tab's *Voids of a box set* draws them, or `python/plot/plot_box_set.py --set /path/to/set`.
-- The app's twin dialog makes a set when its *Boxes* row says more than one.
+- The app has the same as a window: *Set of Boxes…* in its Simulations menu.
 
 ### Other dark energy: `--w0`, `--wa`, `--no-dark-energy`
 

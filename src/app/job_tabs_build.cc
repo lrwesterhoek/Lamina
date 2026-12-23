@@ -27,6 +27,7 @@
 #include "mean_field_extras.h"
 #include "new_methods_ui.h"
 #include "quijote_dialog.h"
+#include "twin_dialog.h"
 #include "widgets.h"
 
 namespace lamina::app {
@@ -119,7 +120,12 @@ QWidget* JobTabs::build_data_tab() {
     connect(quijote, &QPushButton::clicked, this, [this](bool) {
         if (run_quijote) run_quijote();
     });
-    f->addRow("Not from TNG", button_row({quijote}));
+    auto* fresh = new QPushButton(qs(kNewSimText));
+    set_tip(fresh, kNewSimTip);
+    connect(fresh, &QPushButton::clicked, this, [this](bool) {
+        if (run_twin) run_twin();
+    });
+    f->addRow("Not from TNG", button_row({fresh, quijote}));
     col->addWidget(g);
 
     g = new QGroupBox("Snapshots");
@@ -703,7 +709,7 @@ QWidget* JobTabs::build_own_tab() {
 }
 
 // The cells and per-stream values (new_methods_ui.h), under the halo release in the file page's phase-space group:
-// the Cells row (with the subdivision and the Lattice twin button), the lattice sites, the per-stream values with
+// the Cells row (with the subdivision and the New simulation button), the lattice sites, the per-stream values with
 // their cap, the flat tetrahedra
 void JobTabs::new_method_rows(QFormLayout* f) {
     namespace nm = newmethods;
@@ -729,8 +735,8 @@ void JobTabs::new_method_rows(QFormLayout* f) {
     };
     o_cells_ = combo(nm::kCells, nm::kCellsTip, nm::kCellsMore);
     o_subdiv_ = spin(1, 16, 2, nm::kSubdivideSuffix, nm::kSubdivideTip);
-    o_twin_ = new QPushButton(qs(nm::kTwinText));
-    set_tip(o_twin_, nm::kTwinTip);
+    o_twin_ = new QPushButton(qs(kNewSimText));
+    set_tip(o_twin_, kNewSimTip);
     connect(o_twin_, &QPushButton::clicked, this, [this](bool) {
         if (run_twin) run_twin();
     });

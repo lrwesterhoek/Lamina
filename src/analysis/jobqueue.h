@@ -9,14 +9,15 @@
 #include <vector>
 
 #include "jobs.h"
+#include "sim_jobs.h"
 
 namespace lamina::jobqueue {
 
 namespace json = boost::json;
 
 inline const char* const kKinds[] = {"data", "grids", "pipeline", "plots", "custom"};   // JOB_KINDS
-bool known_kind(const std::string& kind);         // JOB_KINDS, and the app's own voids kind
-bool heavy_kind(const std::string& kind);         // HEAVY_KINDS: never started next to another DTFE run
+bool known_kind(const std::string& kind);         // JOB_KINDS, and the app's own: voids, columns, ..., the simulations (sim_jobs.h)
+bool heavy_kind(const std::string& kind);         // HEAVY_KINDS and the simulations: never started next to another DTFE run
 
 // The Runs tab's 'Build void catalogue' (the Qt app only): lamina voids on one run's density grid, its catalogue in the
 // analysis cache's lamina folder, where Explore reads it (the launcher queues a Plots job of the Python pipeline's
@@ -86,6 +87,7 @@ public:
     const ColumnsJob* columns() const { return columns_ ? &*columns_ : nullptr; }
     const MeanFieldJob* meanfield() const { return meanfield_ ? &*meanfield_ : nullptr; }
     const CopiesJob* copies() const { return copies_ ? &*copies_ : nullptr; }
+    const simjobs::SimJob* sim() const { return sim_.get(); }             // twin, zoom, quijote
 
 private:
     std::string kind_;
@@ -96,6 +98,7 @@ private:
     std::optional<ColumnsJob> columns_;
     std::optional<MeanFieldJob> meanfield_;
     std::optional<CopiesJob> copies_;
+    std::shared_ptr<const simjobs::SimJob> sim_;
 };
 
 struct QueuedJob {

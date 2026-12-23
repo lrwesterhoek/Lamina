@@ -23,7 +23,7 @@ namespace
     std::atomic<bool> g_enabled{false};
     std::size_t       g_threshold = ~std::size_t(0);
     char              g_dir[1024] = {0};
-    std::atomic<long> g_liveBytes{0};
+    std::atomic<std::int64_t> g_liveBytes{0};
     std::atomic<long> g_totalAllocs{0};
 
     // Registry of live scratch mappings: a fixed slot table, linear scan, never allocates; if full, the allocation
@@ -147,7 +147,7 @@ namespace
                     if ( i + 1 > g_slotHigh.load(std::memory_order_relaxed) )
                         g_slotHigh.store(i + 1, std::memory_order_release);
                     g_slots[i].p.store(p, std::memory_order_release);   // publish last
-                    g_liveBytes  += long(mapSz);
+                    g_liveBytes  += std::int64_t(mapSz);
                     g_totalAllocs += 1;
                     return p;
                 }
@@ -220,7 +220,7 @@ namespace
 #else
                 ::munmap( p, g_slots[i].sz );
 #endif
-                g_liveBytes -= long(g_slots[i].sz);
+                g_liveBytes -= std::int64_t(g_slots[i].sz);
                 g_slots[i].p.store(nullptr, std::memory_order_release);
                 g_slots[i].sz = 0;
                 return true;
@@ -280,11 +280,11 @@ namespace ScratchAlloc
         g_enabled.store( true, std::memory_order_release );
         return true;
     }
-    long scratchLiveBytes()   { return g_liveBytes.load(); }
+    std::int64_t scratchLiveBytes()   { return g_liveBytes.load(); }
 #if defined(__APPLE__)
-    long scratchUnwrittenBytes() { return g_liveBytes.load(); }
+    std::int64_t scratchUnwrittenBytes() { return g_liveBytes.load(); }
 #else
-    long scratchUnwrittenBytes() { return 0; }
+    std::int64_t scratchUnwrittenBytes() { return 0; }
 #endif
     long scratchTotalAllocs() { return g_totalAllocs.load(); }
     long scratchZeroFillMoves() { return g_zeroFillMoves.load(); }

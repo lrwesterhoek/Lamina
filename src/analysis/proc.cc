@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include "../posix_compat.h"
 #ifndef _WIN32
 #include <poll.h>
@@ -288,7 +289,10 @@ std::string which(const std::string& name) {
 #ifdef _WIN32
     return spawn_resolve(name, true);                   // %PATH% (';'), '.exe' added
 #else
-    if (name.find('/') != std::string::npos) return access(name.c_str(), X_OK) == 0 ? name : "";
+    if (name.find('/') != std::string::npos) {
+        struct stat st {};
+        return stat(name.c_str(), &st) == 0 && S_ISREG(st.st_mode) && access(name.c_str(), X_OK) == 0 ? name : "";
+    }
     const char* path = std::getenv("PATH");
     std::string p = path ? path : "/usr/bin:/bin";
     size_t i = 0;
@@ -321,6 +325,14 @@ std::string self_exe_path() {
     buf[n] = 0;
     return buf;
 #endif
+}
+
+bool in_appimage() {
+    const char* dir = std::getenv("APPDIR");
+    if (!std::getenv("APPIMAGE") || !dir || !*dir) return false;
+    std::error_code ec;
+    const std::string top = std::filesystem::canonical(dir, ec).generic_string() + "/";
+    return !ec && self_exe_path().rfind(top, 0) == 0;
 }
 
 std::optional<std::string> run_capture(const std::vector<std::string>& argv, double timeout, bool any_exit) {

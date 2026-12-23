@@ -25,6 +25,8 @@
 #include <string>
 #include <vector>
 
+#include "posix_compat.h"
+
 namespace cellstreammaps {
 
 // the maps' file suffixes, in the order written (the field table's suffixes after '.a_')
@@ -42,9 +44,9 @@ struct Result {
 namespace detail {
 inline long long fileSize(std::FILE *f)
 {
-    if ( std::fseek( f, 0, SEEK_END ) != 0 ) return -1;
-    long long const n = std::ftell( f );
-    std::fseek( f, 0, SEEK_SET );
+    if ( ::fseeko( f, 0, SEEK_END ) != 0 ) return -1;      // (fseek's long has 32 bits on Windows)
+    long long const n = ::ftello( f );
+    ::fseeko( f, 0, SEEK_SET );
     return n;
 }
 struct File {
@@ -203,7 +205,7 @@ Result write(std::string const &root, uint64_t cap = 0, double floor = kFloor, s
     for (int m = 0; m < kMaps; ++m)
         if ( !out[m].close() ) return fail( "cannot write '" + partial[m] + "': " + std::strerror( errno ) );
     for (int m = 0; m < kMaps; ++m)
-        if ( std::rename( partial[m].c_str(), names[m].c_str() ) != 0 )
+        if ( lamina_rename( partial[m].c_str(), names[m].c_str() ) != 0 )
             return fail( "cannot rename '" + partial[m] + "': " + std::strerror( errno ) );
     r.ok = true;
     return r;

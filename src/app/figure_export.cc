@@ -1,6 +1,8 @@
 // Export from the Figures tab (figure_export.h).
 #include "figure_export.h"
 
+#include "../posix_compat.h"
+
 #include <algorithm>
 #include <cctype>
 #include <chrono>
@@ -73,8 +75,8 @@ void make(const std::string& figure, const fs::path& to, bool replace, ExportRes
         ok = !img.isNull() && img.save(QString::fromStdString(part.generic_string()));
     }
     ec.clear();
-    if (ok) fs::rename(part, to, ec);
-    if (!ok || ec) {
+    ok = ok && lamina_rename(part.string().c_str(), to.string().c_str()) == 0;
+    if (!ok) {
         std::error_code gone;
         fs::remove(part, gone);
         out.failed.push_back(to.generic_string());

@@ -73,6 +73,9 @@ private:
 // The full path of a program in $PATH ('' when none), and of this program itself.
 std::string which(const std::string& name);
 std::string self_exe_path();
+// This program is the one inside Lamina's AppImage, whose folder is gone once the app closes (APPIMAGE alone does not say so:
+// every program started from another AppImage, a terminal or an editor, has it too)
+bool in_appimage();
 // stdout of a short command (stderr dropped); nullopt when it cannot run, fails or takes longer than 'timeout' s.
 // any_exit: its stdout whatever its exit status (Python's subprocess.run(...).stdout).
 std::optional<std::string> run_capture(const std::vector<std::string>& argv, double timeout, bool any_exit = false);

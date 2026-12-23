@@ -41,7 +41,7 @@ inline std::string outputStageDirOf(std::string const &path)
     size_t const slash = path.find_last_of( '/' );
     if ( slash == std::string::npos ) return ".";
     if ( slash == 0 ) return "/";
-    return path.substr( 0, slash );
+    return lamina_folder( path.substr( 0, slash + 1 ) );
 }
 
 inline std::string outputStageBaseOf(std::string const &path)
@@ -113,7 +113,7 @@ inline int outputStageCleanStale(std::string const &outputFilename)
 // the rescue folder: $TMPDIR/dtfe-rescue/<parent folder>_<output name> (another '-<pid>' when it exists)
 inline std::string outputStageMakeRescueDir(std::string const &outputFilename)
 {
-    std::string root = Env::text( "TMPDIR", "/tmp" );
+    std::string root = lamina_temp_folder();
     while ( root.size() > 1 and root.back() == '/' ) root.pop_back();
     root += "/dtfe-rescue";
     ::mkdir( root.c_str(), 0755 );

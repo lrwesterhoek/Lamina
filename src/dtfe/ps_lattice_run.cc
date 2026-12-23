@@ -8,9 +8,15 @@
    Lagrange interpolant of the displacement and the velocity: 'quadratic' is Hahn & Angulo's (2016) tri-quadratic
    element on the particles we have, 'lattice-linear' the same lattice cut into straight tetrahedra (a check of this
    code path against the Delaunay one). An element is cut into m^3 sub-cubes per lattice cube ('--ps-subdivide m'), each
-   into the 6 tetrahedra of its Kuhn (Freudenthal) split, and every one goes through the exact clip of the Delaunay
-   path (exact_proj.h): the cell volumes of the straight sub-tetrahedra, so a cell's mass is exact for this
-   piecewise-straight approximation of the curved element, and converges to the curved element's as m grows.
+   into the 6 tetrahedra of its Kuhn (Freudenthal) split, and the grid gets the exact integrals of these straight
+   sub-tetrahedra over its cells: a cell's mass is exact for this piecewise-straight approximation of the curved
+   element, and converges to the curved element's as m grows.
+
+   Two ways to those integrals. The density, the stream count, the velocity and its gradient come from the tetrahedra's
+   FACES, each cut into the cells once for the two tetrahedra on it (exact_faces.h; groups of 2 x 2 x 4 elements at a time,
+   so only the faces on a group's outside are cut twice): 3.8 times faster than the exact clip of the Delaunay path
+   (exact_proj.h), which takes the tetrahedra one by one and stays for what needs every piece of them (the per-stream
+   records, the dispersion, the caustics), for refined folds and for the few tetrahedra that are all but flat.
 
    Folds ('--ps-fold-levels L'): where the six sub-tetrahedra of a sub-cube disagree on the sign of their Jacobian, the
    sheet folds over inside it; that sub-cube is cut into 8 again, its new points from the curved element, up to L more
@@ -33,6 +39,7 @@
 #if NO_DIM==3
 
 #include "../CGAL_triangulation/exact_proj.h"
+#include "../CGAL_triangulation/exact_faces.h"
 #include "../run_progress.h"
 #include "../ps_lattice_cache.h"
 #include "../ps_lattice_plan.h"
@@ -128,12 +135,20 @@ struct SRec
     float mass, vol, mv[3];   // its mass and volume in the cell, mass x velocity
 };
 
+// a point of a sub-cube: Eulerian position and velocity
+struct Pt { double x[3], v[3]; };
+
 // one thread's state: counters, and (per-stream) the records of the element being cut and of the slab
 struct Sink
 {
     long long nTets = 0, nRefined = 0, nFlat = 0, nPieces = 0, nOneCell = 0, nDone = 0;
     uint64_t key = 0;                 // the current sub-cube's index (<< 1), the orientation bit added per tet
     std::vector<SRec> elem, slab;
+    // the shared faces' route: the block's cells, its points in cells from its corner, its tetrahedra's coefficients
+    std::vector<Pt> pts;
+    exactFaces::Block block;
+    std::vector<exactFaces::Point> pt;
+    std::vector<exactFaces::Coef> coef;
 };
 
 // the site of an unwrapped node, its wrapped indices into 'idx'
@@ -205,9 +220,6 @@ struct Element
     }
 };
 
-// a point of a sub-cube: Eulerian position and velocity
-struct Pt { double x[3], v[3]; };
-
 // the 6 Kuhn tetrahedra of a cube, as corner bit masks (bit d = +1 along axis d), and their Lagrangian orientation
 static int const KUHN[6][4] = { {0, 1, 3, 7}, {0, 1, 5, 7}, {0, 2, 3, 7}, {0, 2, 6, 7}, {0, 4, 5, 7}, {0, 4, 6, 7} };
 
@@ -231,76 +243,86 @@ inline std::array<int,6> kuhnLagSign()
     return s;
 }
 
+// The clip finds a tetrahedron's volume to some 1e-16 / (width x height), in cells (or in its lengths, if it is longer than a
+// cell). One with less than kThin for that product, or lower than kFlat, is made wider and higher, or its mass would drown in
+// the rounding: a flat one by some kFlat, one pressed into a line or a point by up to kLine
+double const kThin = 1e-8, kFlat = 1e-7, kLine = 1e-4;
+
 // one straight sub-tetrahedron into the window's sums
 inline void depositTet(Run &R, Sink &K, Pt const *P[4], double const mass, int const lagSign)
 {
     double e[3][3];
     for (int v = 1; v <= 3; ++v)
         for (int d = 0; d < 3; ++d) e[v-1][d] = P[v]->x[d] - P[0]->x[d];
-    double det = det3( e[0], e[1], e[2] );
+    double const det = det3( e[0], e[1], e[2] );
     ++K.nTets;
-    double scale = 0.;
-    for (int v = 0; v < 3; ++v) scale = std::max( scale, e[v][0]*e[v][0] + e[v][1]*e[v][1] + e[v][2]*e[v][2] );
-    scale = scale * std::sqrt( scale );
-    // the frame: vertex 0; positively oriented for the sweep (1 and 2 swapped when the tet is folded)
-    int ord[4] = { 0, 1, 2, 3 };
-    if ( det < 0. ) { ord[1] = 2; ord[2] = 1; }
-    double p[4][3];
-    for (int v = 0; v < 4; ++v)
-        for (int d = 0; d < 3; ++d) p[v][d] = P[ord[v]]->x[d] - P[0]->x[d];
-    double absDet = std::fabs( det );
-    bool flat = false;
-    // a sub-tetrahedron squashed flat (as --ps-flat-tets): stretched along its normal to the tolerance, its mass kept
-    double const tol = 1e-9 * scale;
-    if ( absDet < tol )
+    double L2 = 0.;
+    int longest = 0;                                 // its longest edge from vertex 0
+    for (int v = 0; v < 3; ++v)
     {
-        if ( !( scale > 0. ) ) return;
-        double nrm[3] = { 0., 0., 0. }, best = -1.;
-        for (int a = 0; a < 3; ++a)
-        {
-            int const b = ( a + 1 ) % 3;
-            double const c[3] = { e[a][1]*e[b][2] - e[a][2]*e[b][1], e[a][2]*e[b][0] - e[a][0]*e[b][2], e[a][0]*e[b][1] - e[a][1]*e[b][0] };
-            double const c2 = c[0]*c[0] + c[1]*c[1] + c[2]*c[2];
-            if ( c2 > best ) { best = c2; nrm[0] = c[0]; nrm[1] = c[1]; nrm[2] = c[2]; }
-        }
-        if ( !( best > 0. ) ) return;
-        for (int d = 0; d < 3; ++d) nrm[d] /= std::sqrt( best );
-        double cen[3] = { 0., 0., 0. };
-        for (int v = 0; v < 4; ++v) for (int d = 0; d < 3; ++d) cen[d] += p[v][d] * 0.25;
-        double hgt[4];
-        for (int v = 0; v < 4; ++v)
-        {
-            hgt[v] = 0.;
-            for (int d = 0; d < 3; ++d) hgt[v] += ( p[v][d] - cen[d] ) * nrm[d];
-        }
-        // the heights' pattern scaled (or, exactly flat, a tent on vertex 0) until |det| = 2 tol
-        if ( absDet > 0. )
-        {
-            double const s = 2. * tol / absDet;
-            for (int v = 0; v < 4; ++v) for (int d = 0; d < 3; ++d) p[v][d] += ( s - 1. ) * hgt[v] * nrm[d];
-        }
+        double const l2 = e[v][0]*e[v][0] + e[v][1]*e[v][1] + e[v][2]*e[v][2];
+        if ( l2 > L2 ) { L2 = l2; longest = v; }
+    }
+    double const L = std::sqrt( L2 );
+    bool const flat = std::fabs( det ) <= 1e-9 * L2 * L;           // (its velocity gradient means nothing)
+    double const unit = std::max( L, std::max( R.dx[0], std::max( R.dx[1], R.dx[2] ) ) ), least = kLine * unit;
+    double det1 = det;
+    if ( !( std::fabs( det ) >= kFlat * unit * unit * L ) || !( L > 0. ) )
+    {
+        if ( !( L >= least ) )                       // all but a point: whole into its first vertex's cell
+            for (int d = 0; d < 3; ++d)
+            {
+                double const at = ( P[0]->x[d] - R.g0[d] ) / R.dx[d];
+                for (int v = 0; v < 3; ++v) e[v][d] = 0.;
+                e[d][d] = ( at - std::floor( at ) < 0.5 ? kLine : -kLine ) * R.dx[d];
+            }
         else
         {
-            double area2 = best;   // |e_a x e_b|^2 of the largest pair: 2x the face area, squared
-            double const lift = 2. * tol / std::sqrt( area2 );
-            for (int d = 0; d < 3; ++d) p[0][d] += lift * nrm[d];
+            // the longest edge and the vertex farthest from its line: the base
+            double const *const u = e[longest];
+            double off[3][3], far2 = -1.;
+            int b = 0;
+            for (int v = 0; v < 3; ++v)
+            {
+                if ( v == longest ) continue;
+                double const t = ( e[v][0]*u[0] + e[v][1]*u[1] + e[v][2]*u[2] ) / L2;
+                for (int d = 0; d < 3; ++d) off[v][d] = e[v][d] - t * u[d];
+                double const o2 = off[v][0]*off[v][0] + off[v][1]*off[v][1] + off[v][2]*off[v][2];
+                if ( o2 > far2 ) { far2 = o2; b = v; }
+            }
+            double wide = std::sqrt( far2 );
+            if ( wide < least )
+            {   // pressed into a line: that vertex away from it, on the side where it is (any side, where that is but rounding)
+                double w[3] = { off[b][0], off[b][1], off[b][2] }, w2 = far2;
+                if ( !( wide > 1e-6 * least ) )
+                {
+                    int ax = 0;
+                    for (int d = 1; d < 3; ++d) if ( std::fabs( u[d] ) < std::fabs( u[ax] ) ) ax = d;
+                    w2 = 0.;
+                    for (int d = 0; d < 3; ++d) { w[d] = ( d == ax ? 1. : 0. ) - u[ax] * u[d] / L2; w2 += w[d] * w[d]; }
+                }
+                for (int d = 0; d < 3; ++d) e[b][d] += least / std::sqrt( w2 ) * w[d] - off[b][d];
+                wide = least;
+            }
+            // the last vertex away from the base's plane, as far as it takes
+            int const c = 3 - longest - b;
+            double nrm[3] = { u[1]*e[b][2] - u[2]*e[b][1], u[2]*e[b][0] - u[0]*e[b][2], u[0]*e[b][1] - u[1]*e[b][0] };
+            double const area = std::sqrt( nrm[0]*nrm[0] + nrm[1]*nrm[1] + nrm[2]*nrm[2] );
+            for (int d = 0; d < 3; ++d) nrm[d] /= area;
+            double const high = e[c][0]*nrm[0] + e[c][1]*nrm[1] + e[c][2]*nrm[2], want = unit * std::max( kThin * unit / wide, kFlat );
+            if ( std::fabs( high ) < want )
+                for (int d = 0; d < 3; ++d) e[c][d] += ( ( high < 0. ? -want : want ) - high ) * nrm[d];
         }
-        double f[3][3];
-        for (int v = 1; v <= 3; ++v) for (int d = 0; d < 3; ++d) f[v-1][d] = p[v][d] - p[0][d];
-        double const d2 = det3( f[0], f[1], f[2] );
-        if ( d2 < 0. )
-        {   // keep the sweep's positive orientation
-            for (int d = 0; d < 3; ++d) std::swap( p[1][d], p[2][d] );
-            std::swap( ord[1], ord[2] );
-        }
-        double g[3][3];
-        for (int v = 1; v <= 3; ++v) for (int d = 0; d < 3; ++d) g[v-1][d] = p[v][d] - p[0][d];
-        absDet = std::fabs( det3( g[0], g[1], g[2] ) );
-        if ( !( absDet > 0. ) ) return;
-        ++K.nFlat;
-        flat = true;
-        // (the frame stays P[0]'s: p[0] may now sit off its origin, which the sweep and the weights below allow)
+        det1 = det3( e[0], e[1], e[2] );
+        K.nFlat += det1 != det;
     }
+    // the frame: vertex 0; positively oriented for the sweep (1 and 2 swapped when the tet is folded)
+    int ord[4] = { 0, 1, 2, 3 };
+    if ( det1 < 0. ) { ord[1] = 2; ord[2] = 1; }
+    double p[4][3] = { { 0., 0., 0. } };
+    for (int v = 1; v < 4; ++v)
+        for (int d = 0; d < 3; ++d) p[v][d] = e[ord[v]-1][d];
+    double const absDet = std::fabs( det1 );
     double const vol = absDet / 6.;
     // edge matrix rows in the sweep frame and its inverse (barycentric weights of a piece's centroid)
     double Er[3][3];
@@ -360,7 +382,7 @@ inline void depositTet(Run &R, Sink &K, Pt const *P[4], double const mass, int c
         ++K.nPieces;
         atomicAdd( R.den + c, pv * massPerVol );
         atomicAdd( R.wv + c, pv );
-        for (int j = 0; j < 3; ++j) atomicAdd( R.mv + 3*c + j, pv * vb[j] );
+        if ( R.mv ) for (int j = 0; j < 3; ++j) atomicAdd( R.mv + 3*c + j, pv * vb[j] );
         if ( R.grad ) for (int i = 0; i < 3; ++i) for (int j = 0; j < 3; ++j) atomicAdd( R.grad + 9*c + 3*j + i, pv * G[i][j] );
         if ( R.dS )
         {   // the piece's mass times its velocity's second moment: the mean's square and G^T cov G (the linear profile's spread)
@@ -518,10 +540,220 @@ void subCube(Run &R, Sink &K, Element const &E, Pt const *C[8], double const u0[
     }
 }
 
-// one element into the window: its sub-lattice of points, then every sub-cube
-void element(Run &R, Sink &K, long const ei, long const ej, long const ek, std::array<int,6> const &lagSign)
+// A box of sub-cubes (a[d] .. b[d] - 1 of the points' sub-lattice, strides s1, s2) into the window, each face cut once
+// (exact_faces.h). It is halved until its cells and its sub-cubes fit the scratch (at most 8 and 3 MB a thread); a single
+// sub-cube with too many cells goes tetrahedron by tetrahedron
+double const kBlockCells = 32768., kBlockCubes = 4096.;
+
+template <exactFaces::Sums S>
+void cubes(Run &R, Sink &K, Pt const *pts, int const s1, int const s2, int const a[3], int const b[3], double const mass,
+           std::array<int,6> const &lagSign)
 {
-    Element E;
+    using namespace exactFaces;
+    int const np[3] = { b[0] - a[0] + 1, b[1] - a[1] + 1, b[2] - a[2] + 1 }, nc[3] = { np[0] - 1, np[1] - 1, np[2] - 1 };
+    double const nSub = double( nc[0] ) * nc[1] * nc[2];
+    auto halve = [&]()
+    {
+        int d = 0;
+        for (int e = 1; e < 3; ++e) if ( nc[e] > nc[d] ) d = e;
+        int m0[3] = { a[0], a[1], a[2] }, m1[3] = { b[0], b[1], b[2] };
+        m1[d] = m0[d] = a[d] + nc[d] / 2;
+        cubes<S>( R, K, pts, s1, s2, a, m1, mass, lagSign );
+        cubes<S>( R, K, pts, s1, s2, m0, b, mass, lagSign );
+    };
+    if ( nSub > kBlockCubes ) { halve(); return; }
+    size_t const nPts = size_t( np[0] ) * np[1] * np[2];
+    if ( K.pt.size() < nPts ) K.pt.resize( nPts );
+    Point *const q = K.pt.data();
+    double mn[3] = { 1e300, 1e300, 1e300 }, mx[3] = { -1e300, -1e300, -1e300 };
+    size_t at = 0;
+    for (int i = 0; i < np[0]; ++i)
+        for (int j = 0; j < np[1]; ++j)
+            for (int k = 0; k < np[2]; ++k, ++at)
+            {
+                Pt const &P = pts[ ( size_t( a[0] + i ) * s1 + ( a[1] + j ) ) * s2 + ( a[2] + k ) ];
+                for (int d = 0; d < 3; ++d)
+                {
+                    double const x = ( P.x[d] - R.g0[d] ) / R.dx[d];
+                    q[at].x[d] = x; q[at].v[d] = P.v[d];
+                    mn[d] = std::min( mn[d], x ); mx[d] = std::max( mx[d], x );
+                }
+            }
+    long lo[3];
+    int n[3];
+    for (int d = 0; d < 3; ++d)
+    {   // (the last cell from the shifted coordinate, as the points' below: x - lo may round up onto the next plane)
+        lo[d] = long( std::floor( mn[d] ) );
+        n[d] = int( mx[d] - double( lo[d] ) ) + 1;
+    }
+    if ( double( n[0] ) * n[1] * n[2] > kBlockCells )
+    {
+        if ( nSub > 1. ) halve();
+        else
+        {
+            Pt const *C[8];
+            for (int c = 0; c < 8; ++c)
+                C[c] = &pts[ ( size_t( a[0] + ( c & 1 ) ) * s1 + ( a[1] + ( ( c >> 1 ) & 1 ) ) ) * s2 + ( a[2] + ( ( c >> 2 ) & 1 ) ) ];
+            for (int t = 0; t < 6; ++t)
+            {
+                Pt const *P[4] = { C[KUHN[t][0]], C[KUHN[t][1]], C[KUHN[t][2]], C[KUHN[t][3]] };
+                depositTet( R, K, P, mass, lagSign[t] );
+            }
+        }
+        return;
+    }
+    Block &B = K.block;
+    B.shape( n[0], n[1], n[2], S );
+    auto place = [&](int const d, long const raw) -> int
+    {
+        long const g = long( R.G[d] );
+        long w = ( raw - R.W0[d] ) % g; if ( w < 0 ) w += g;
+        if ( w >= R.WN[d] ) return -1;
+        if ( d == 0 ) return w < long( R.s0 ) || w >= long( R.s1 ) ? -1 : int( w - long( R.s0 ) );
+        return int( w );
+    };
+    bool any[3] = { false, false, false };
+    for (int i = 0; i < n[0]; ++i) any[0] |= ( B.li[i] = place( 0, lo[0] + i ) ) >= 0;
+    for (int j = 0; j < n[1]; ++j) any[1] |= ( B.lj[j] = place( 1, lo[1] + j ) ) >= 0;
+    B.kBot = n[2]; B.kTop = -1;
+    for (int k = 0; k < n[2]; ++k)
+        if ( ( B.lk[k] = place( 2, lo[2] + k ) ) >= 0 ) { any[2] = true; B.kBot = std::min( B.kBot, k ); B.kTop = k; }
+    bool const inside = any[0] && any[1] && any[2];
+    if ( !inside )
+    {   // (depositTet moves the vertices of a tetrahedron without a thickness, perhaps over a plane into the window)
+        double unit = std::max( R.dx[0], std::max( R.dx[1], R.dx[2] ) );
+        for (int d = 0; d < 3; ++d) unit = std::max( unit, ( mx[d] - mn[d] ) * R.dx[d] );
+        for (int d = 0; d < 3; ++d)
+        {
+            double const by = 2. * kLine * unit / R.dx[d];
+            if ( !any[d] && place( d, long( std::floor( mn[d] - by ) ) ) < 0 && place( d, long( std::floor( mx[d] + by ) ) ) < 0 ) return;
+        }
+    }
+    for (size_t p = 0; p < nPts; ++p)
+        for (int d = 0; d < 3; ++d) { q[p].x[d] -= double( lo[d] ); q[p].c[d] = int( q[p].x[d] ); }
+    // the tetrahedra: their coefficients (0 for those thinner than a millionth of their length or of a cell, and for all that
+    // depositTet makes thicker: they go one by one)
+    double const dxMax = std::max( R.dx[0], std::max( R.dx[1], R.dx[2] ) ), thin = kFlat * dxMax * dxMax * dxMax / R.cellVol;
+    int const p1 = np[1] * np[2], p2 = np[2];
+    int const corner[8] = { 0, p1, p2, p1 + p2, 1, p1 + 1, p2 + 1, p1 + p2 + 1 };
+    size_t const nCubes = size_t( nc[0] ) * nc[1] * nc[2];
+    if ( K.coef.size() < 6 * nCubes ) K.coef.resize( 6 * nCubes );
+    Coef *const Q = K.coef.data();
+    size_t cu = 0;
+    for (int i = 0; i < nc[0]; ++i)
+        for (int j = 0; j < nc[1]; ++j)
+            for (int k = 0; k < nc[2]; ++k, ++cu)
+            {
+                Point const *const o = q + ( size_t(i) * np[1] + j ) * np[2] + k;
+                for (int t = 0; t < 6; ++t)
+                {
+                    Point const *V[4];
+                    for (int v = 0; v < 4; ++v) V[v] = o + corner[ KUHN[t][v] ];
+                    double e[3][3], w[3][3];
+                    for (int v = 0; v < 3; ++v)
+                        for (int d = 0; d < 3; ++d) { e[v][d] = V[v+1]->x[d] - V[0]->x[d]; w[v][d] = V[v+1]->v[d] - V[0]->v[d]; }
+                    double const X[3][3] = {
+                        { e[1][1]*e[2][2] - e[1][2]*e[2][1], e[1][2]*e[2][0] - e[1][0]*e[2][2], e[1][0]*e[2][1] - e[1][1]*e[2][0] },
+                        { e[2][1]*e[0][2] - e[2][2]*e[0][1], e[2][2]*e[0][0] - e[2][0]*e[0][2], e[2][0]*e[0][1] - e[2][1]*e[0][0] },
+                        { e[0][1]*e[1][2] - e[0][2]*e[1][1], e[0][2]*e[1][0] - e[0][0]*e[1][2], e[0][0]*e[1][1] - e[0][1]*e[1][0] } };
+                    double const det = e[0][0] * X[0][0] + e[0][1] * X[0][1] + e[0][2] * X[0][2];
+                    double L2 = 0.;
+                    for (int v = 0; v < 3; ++v) L2 = std::max( L2, e[v][0]*e[v][0] + e[v][1]*e[v][1] + e[v][2]*e[v][2] );
+                    double *const c = Q[6*cu + t].q;
+                    double const L = std::sqrt( L2 ), L1 = std::max( 1., L );
+                    if ( !( std::fabs( det ) > L * L1 * std::max( 1e-6 * L, thin * L1 ) ) )
+                    {
+                        for (int z = 0; z < NQ; ++z) c[z] = 0.;
+                        Pt const *const O = &pts[ ( size_t( a[0] + i ) * s1 + ( a[1] + j ) ) * s2 + ( a[2] + k ) ];
+                        Pt const *P[4];
+                        for (int v = 0; v < 4; ++v)
+                        {
+                            int const m = KUHN[t][v];
+                            P[v] = O + ( size_t( m & 1 ) * s1 + ( ( m >> 1 ) & 1 ) ) * s2 + ( ( m >> 2 ) & 1 );
+                        }
+                        depositTet( R, K, P, mass, lagSign[t] );
+                        continue;
+                    }
+                    ++K.nTets;
+                    double const sg = det > 0. ? 1. : -1., f = 1. / std::fabs( det );
+                    c[0] = 6. * mass / det; c[1] = sg;
+                    if ( S == SUM_DENSITY ) continue;
+                    for (int d = 0; d < 3; ++d)
+                        for (int v = 0; v < 3; ++v) c[5 + 3*d + v] = ( X[0][d] * w[0][v] + X[1][d] * w[1][v] + X[2][d] * w[2][v] ) * f;
+                    for (int v = 0; v < 3; ++v)
+                        c[2+v] = sg * V[0]->v[v] - V[0]->x[0] * c[5+v] - V[0]->x[1] * c[8+v] - V[0]->x[2] * c[11+v];
+                }
+            }
+    if ( !inside ) return;
+    // the faces, each with the coefficients' jump across it: a face opposite its tetrahedron's vertex 0 or 2 looks outward in
+    // the order given, one opposite 1 or 3 inward (where the determinant is positive; the coefficients carry its sign)
+    auto one = [&](Coef const &p, double const s, Coef const &r, double const u, Point const &A, Point const &Bp, Point const &Cp)
+    {
+        double const w = s * p.q[1] + u * r.q[1];
+        if ( w == 0. && p.q[1] == 0. ) return;                // (both went one by one)
+        double G[9];
+        if ( S == SUM_GRADIENT ) for (int z = 0; z < 9; ++z) G[z] = s * p.q[5+z] + u * r.q[5+z];
+        if ( w == 0. )
+        {   // between two tetrahedra of one stream
+            double C[4] = { s * p.q[0] + u * r.q[0] };
+            if ( S != SUM_DENSITY ) for (int z = 0; z < 3; ++z) C[1+z] = s * p.q[11+z] + u * r.q[11+z];
+            face<S, true>( B, A, Bp, Cp, C, G );
+            return;
+        }
+        double C[NQ];
+        for (int z = 0; z < ( S == SUM_DENSITY ? 2 : int( NQ ) ); ++z) C[z] = s * p.q[z] + u * r.q[z];
+        face<S, false>( B, A, Bp, Cp, C, G );
+    };
+    static Coef const none = {};
+    int const cs[3] = { nc[1] * nc[2], nc[2], 1 };
+    cu = 0;
+    for (int i = 0; i < nc[0]; ++i)
+        for (int j = 0; j < nc[1]; ++j)
+            for (int k = 0; k < nc[2]; ++k, ++cu)
+            {
+                Point const *const o = q + ( size_t(i) * np[1] + j ) * np[2] + k;
+                Point const *V[8];
+                for (int c = 0; c < 8; ++c) V[c] = o + corner[c];
+                Coef const *const T = Q + 6*cu;
+                // the six inside, on the cube's diagonal
+                one( T[0], -1., T[2], -1., *V[0], *V[3], *V[7] );
+                one( T[1], -1., T[4], -1., *V[0], *V[5], *V[7] );
+                one( T[3], -1., T[5], -1., *V[0], *V[6], *V[7] );
+                one( T[0], 1., T[1], 1., *V[0], *V[1], *V[7] );
+                one( T[2], 1., T[3], 1., *V[0], *V[2], *V[7] );
+                one( T[4], 1., T[5], 1., *V[0], *V[4], *V[7] );
+                // the lower sides, with the neighbour's upper ones
+                Coef const *N = i ? T - 6*cs[0] : nullptr;
+                one( T[3], -1., N ? N[0] : none, 1., *V[0], *V[2], *V[6] );
+                one( T[5], -1., N ? N[1] : none, 1., *V[0], *V[4], *V[6] );
+                N = j ? T - 6*cs[1] : nullptr;
+                one( T[1], -1., N ? N[2] : none, 1., *V[0], *V[1], *V[5] );
+                one( T[4], -1., N ? N[3] : none, 1., *V[0], *V[4], *V[5] );
+                N = k ? T - 6*cs[2] : nullptr;
+                one( T[0], -1., N ? N[4] : none, 1., *V[0], *V[1], *V[3] );
+                one( T[2], -1., N ? N[5] : none, 1., *V[0], *V[2], *V[3] );
+                // the upper sides at the box's end
+                if ( i + 1 == nc[0] ) { one( T[0], 1., none, 0., *V[1], *V[3], *V[7] ); one( T[1], 1., none, 0., *V[1], *V[5], *V[7] ); }
+                if ( j + 1 == nc[1] ) { one( T[2], 1., none, 0., *V[2], *V[3], *V[7] ); one( T[3], 1., none, 0., *V[2], *V[6], *V[7] ); }
+                if ( k + 1 == nc[2] ) { one( T[4], 1., none, 0., *V[4], *V[5], *V[7] ); one( T[5], 1., none, 0., *V[4], *V[6], *V[7] ); }
+            }
+    size_t const ny = size_t( R.WN[1] ), nz = size_t( R.WN[2] );
+    flush<S>( B, [&](int const x, int const y, int const z, double const d, double const w, double const v[3], double const g[9])
+    {
+        size_t const c = ( size_t( x ) * ny + size_t( y ) ) * nz + size_t( z );
+        ++K.nPieces;
+        atomicAdd( R.den + c, d );
+        atomicAdd( R.wv + c, w * R.cellVol );
+        if ( S != SUM_DENSITY ) for (int j = 0; j < 3; ++j) atomicAdd( R.mv + 3*c + j, v[j] * R.cellVol );
+        if ( S == SUM_GRADIENT )        // (g[3i + j] = d v_j / d x_i, x in cells)
+            for (int i = 0; i < 3; ++i)
+                for (int j = 0; j < 3; ++j) atomicAdd( R.grad + 9*c + 3*j + i, g[3*i + j] * ( R.cellVol / R.dx[i] ) );
+    } );
+}
+
+// an element's nodes, and its sub-lattice of points into pts[i][j][k] (strides s1, s2; m a spacing)
+void points(Run const &R, long const ei, long const ej, long const ek, Element &E, Pt *const pts, size_t const s1, size_t const s2)
+{
     long const eIdx[3] = { ei, ej, ek };
     for (int d = 0; d < 3; ++d) { E.o[d] = R.eStart[eIdx[d]]; E.len[d] = R.eLen[eIdx[d]]; }
     for (int a = 0; a <= E.len[0]; ++a)
@@ -538,8 +770,7 @@ void element(Run &R, Sink &K, long const ei, long const ej, long const ek, std::
             }
     int const m = R.m;
     int const n0 = E.len[0] * m + 1, n1 = E.len[1] * m + 1, n2 = E.len[2] * m + 1;
-    std::vector<Pt> pts( size_t(n0) * n1 * n2 );
-    // the sub-lattice points through the separable weights
+    // through the separable weights
     std::vector<double> w0( size_t(n0) * 4 ), w1( size_t(n1) * 4 ), w2( size_t(n2) * 4 );
     for (int i = 0; i < n0; ++i) lagrangeWeights( E.len[0], double(i) / m, &w0[4*i] );
     for (int i = 0; i < n1; ++i) lagrangeWeights( E.len[1], double(i) / m, &w1[4*i] );
@@ -575,7 +806,7 @@ void element(Run &R, Sink &K, long const ei, long const ej, long const ek, std::
                     double const *b = &B[ ( ( size_t(a) * n1 + j ) * n2 + k ) * 6 ];
                     for (int q = 0; q < 6; ++q) s[q] += w0[4*i + a] * b[q];
                 }
-                Pt &P = pts[ ( size_t(i) * n1 + j ) * n2 + k ];
+                Pt &P = pts[ ( size_t(i) * s1 + j ) * s2 + k ];
                 double const u[3] = { double(i) / m, double(j) / m, double(k) / m };
                 for (int d = 0; d < 3; ++d)
                 {
@@ -583,6 +814,38 @@ void element(Run &R, Sink &K, long const ei, long const ej, long const ek, std::
                     P.v[d] = s[3+d];
                 }
             }
+}
+
+// a box of elements [g0, g1) into the window, every face inside it cut once
+void patch(Run &R, Sink &K, long const g0[3], long const g1[3], std::array<int,6> const &lagSign)
+{
+    int const m = R.m;
+    int n[3];
+    for (int d = 0; d < 3; ++d) n[d] = ( R.eStart[g1[d] - 1] + R.eLen[g1[d] - 1] - R.eStart[g0[d]] ) * m;
+    size_t const s1 = size_t( n[1] ) + 1, s2 = size_t( n[2] ) + 1, all = ( size_t( n[0] ) + 1 ) * s1 * s2;
+    if ( K.pts.size() < all ) K.pts.resize( all );
+    Element E;
+    for (long i = g0[0]; i < g1[0]; ++i)
+        for (long j = g0[1]; j < g1[1]; ++j)
+            for (long k = g0[2]; k < g1[2]; ++k)
+                points( R, i, j, k, E, &K.pts[ ( size_t( R.eStart[i] - R.eStart[g0[0]] ) * m * s1 + ( R.eStart[j] - R.eStart[g0[1]] ) * m ) * s2
+                                                + ( R.eStart[k] - R.eStart[g0[2]] ) * m ], s1, s2 );
+    int const a[3] = { 0, 0, 0 };
+    double const du = 1. / m;
+    double const mass = R.tetMassUnit * du * du * du / 6.;
+    if ( R.grad ) cubes<exactFaces::SUM_GRADIENT>( R, K, K.pts.data(), s1, s2, a, n, mass, lagSign );
+    else if ( R.mv ) cubes<exactFaces::SUM_VELOCITY>( R, K, K.pts.data(), s1, s2, a, n, mass, lagSign );
+    else cubes<exactFaces::SUM_DENSITY>( R, K, K.pts.data(), s1, s2, a, n, mass, lagSign );
+}
+
+// one element into the window, sub-cube by sub-cube
+void element(Run &R, Sink &K, long const ei, long const ej, long const ek, std::array<int,6> const &lagSign)
+{
+    Element E;
+    int const m = R.m;
+    int const n0 = R.eLen[ei] * m + 1, n1 = R.eLen[ej] * m + 1, n2 = R.eLen[ek] * m + 1;
+    std::vector<Pt> pts( size_t(n0) * n1 * n2 );
+    points( R, ei, ej, ek, E, pts.data(), n1, n2 );
     double const du = 1. / m;
     for (int i = 0; i + 1 < n0; ++i)
         for (int j = 0; j + 1 < n1; ++j)
@@ -847,10 +1110,18 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
         message << "PS-DTFE lattice run: the window of " << R.WN[0] << "x" << R.WN[1] << "x" << R.WN[2] << " cells at ("
                 << R.W0[0] << ", " << R.W0[1] << ", " << R.W0[2] << ") of the " << R.G[0] << "x" << R.G[1] << "x" << R.G[2]
                 << " grid\n" << MESSAGE::Flush;
-    // the x span of every group of kGroup elements along z (which slabs need it). With a window, only the elements that
-    // reach it on all three axes, listed one by one (a zoom's few thousand)
-    long const kGroup = windowed ? 1 : 8, nG = ( nE + kGroup - 1 ) / kGroup;
-    size_t const nEl = size_t(nE) * nE * nE, nGroups = size_t(nE) * nE * nG;
+    // the elements go in groups, boxes of gs[0] x gs[1] x gs[2] of them: the x span of every group (which slabs need it).
+    // With a window, only the elements that reach it on all three axes, listed one by one (a zoom's few thousand); one by one
+    // at a fine cut too, where few faces lie on an element's outside
+    bool const single = windowed || R.m > kLatticeGroupMaxCut;
+    long const gs[3] = { single ? 1 : kLatticeGroup[0], single ? 1 : kLatticeGroup[1], single ? 1 : kLatticeGroup[2] };
+    long const ng[3] = { ( nE + gs[0] - 1 ) / gs[0], ( nE + gs[1] - 1 ) / gs[1], ( nE + gs[2] - 1 ) / gs[2] };
+    size_t const nEl = size_t(nE) * nE * nE, nGroups = size_t(ng[0]) * ng[1] * ng[2];
+    // a group's elements, [lo, hi) an axis
+    auto groupBox = [&]( size_t const g, long lo[3], long hi[3] ) {
+        long const at[3] = { long( g / ( size_t(ng[1]) * ng[2] ) ), long( ( g / ng[2] ) % ng[1] ), long( g % ng[2] ) };
+        for (int d = 0; d < 3; ++d) { lo[d] = at[d] * gs[d]; hi[d] = std::min( nE, lo[d] + gs[d] ); }
+    };
     auto const tSpans = std::chrono::steady_clock::now();
     struct Span { uint64_t g; int32_t lo, hi; };      // a window's: the group and its raw x cells [lo, hi)
     std::vector<Span> list;
@@ -879,14 +1150,16 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
         #pragma omp parallel for schedule(static)
         for (long g = 0; g < long(nGroups); ++g)
         {
-            long a = LONG_MAX, b = LONG_MIN;
-            for (long k = ( g % nG ) * kGroup; k < std::min( nE, ( g % nG + 1 ) * kGroup ); ++k)
-            {
-                long const ix[3] = { g / ( nE * nG ), ( g / nG ) % nE, k };
-                long lo[3], hi[3];
-                elementSpans( R, ix, lo, hi );
-                a = std::min( a, lo[0] ); b = std::max( b, hi[0] );
-            }
+            long a = LONG_MAX, b = LONG_MIN, e0[3], e1[3], ix[3];
+            groupBox( size_t(g), e0, e1 );
+            for (ix[0] = e0[0]; ix[0] < e1[0]; ++ix[0])
+                for (ix[1] = e0[1]; ix[1] < e1[1]; ++ix[1])
+                    for (ix[2] = e0[2]; ix[2] < e1[2]; ++ix[2])
+                    {
+                        long lo[3], hi[3];
+                        elementSpans( R, ix, lo, hi );
+                        a = std::min( a, lo[0] ); b = std::max( b, hi[0] );
+                    }
             spLo[g] = int32_t( a ); spHi[g] = int32_t( b );
         }
     }
@@ -899,7 +1172,7 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
     bool const wantGrad = af.velocity_gradient || af.velocity_divergence || af.velocity_shear || af.velocity_vorticity;
     bool const wantDisp = af.velocity_dispersion;
     bool const wantCaus = userOptions.psCaustics;
-    // the slab: its 5 double sums a cell (+9 gradient, +10 dispersion, +1 caustic word; with per-stream records room for
+    // the slab: its 2 double sums a cell (+3 velocity, +9 gradient, +10 dispersion, +1 caustic word; with per-stream records room for
     // ~16 cube pieces a cell, sorted twice) over as many x layers as the memory left takes
     static_assert( sizeof(SRec) == size_t( kLatticeSRecBytes ), "ps_lattice_plan.h kLatticeSRecBytes" );
     PSLatticePlan const plan = psLatticePlan( userOptions, double( N ), R.pos.empty() ? 36. : 24., fromList,
@@ -917,16 +1190,20 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
         warning << "This run needs more memory than the machine has (" << autoTunePhysicalRAM() / 1e9 << " GB): fewer fields, a coarser "
                 << "'--grid', or '--scratch-dir' (the full grids in files on a fast disk).\n" << MESSAGE::EndWarning;
     }
-    SlabArray<double> const den( layers * plane ), wv( layers * plane ), mv( 3 * layers * plane ), grad( wantGrad ? 9 * layers * plane : 0 ),
+    bool const wantVel = af.velocity;
+    SlabArray<double> const den( layers * plane ), wv( layers * plane ), mv( wantVel || wantGrad ? 3 * layers * plane : 0 ),
+                            grad( wantGrad ? 9 * layers * plane : 0 ),
                             dW( wantDisp ? layers * plane : 0 ), dM( wantDisp ? 3 * layers * plane : 0 ), dS( wantDisp ? 6 * layers * plane : 0 );
     SlabArray<uint32_t> const caus( wantCaus ? layers * plane : 0 );
-    bool const wantVel = af.velocity;
     aQuantities->density.assign( nCells, Real(0.) );
     aQuantities->stream_count.assign( nCells, Real(0.) );
     if ( wantVel ) aQuantities->velocity.assign( nCells, Pvector<Real,noVelComp>() );
     if ( wantGrad ) aQuantities->velocity_gradient.assign( nCells, Pvector<Real,noGradComp>::zero() );
     if ( wantDisp ) aQuantities->velocity_dispersion.assign( nCells, Pvector<Real,noDispComp>::zero() );
     if ( wantCaus ) aQuantities->caustic_bits.assign( nCells, Real(0.) );
+    // each face cut once (exact_faces.h), where the sums are the density's, the volume's, the velocity's and its gradient's;
+    // the records, the dispersion, the caustics and refined folds take the elements tetrahedron by tetrahedron
+    bool const sharedFaces = R.foldLevels == 0 && !streams && !wantDisp && !wantCaus && !Env::isSet( "LAMINA_TEST_LATTICE_TETS" );
     auto const lagSign = kuhnLagSign();
     int const nThreads = std::max( 1, omp_get_max_threads() );
     std::vector<Sink> sinks( nThreads );
@@ -982,8 +1259,9 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
         ++nSlabs;
         R.s0 = s0; R.s1 = std::min( nx, s0 + layers );
         size_t const cells = ( R.s1 - R.s0 ) * plane;
-        if ( s0 > 0 ) { den.clear( cells ); wv.clear( cells ); mv.clear( 3 * cells ); }
-        R.den = den.data(); R.wv = wv.data(); R.mv = mv.data();
+        if ( s0 > 0 ) { den.clear( cells ); wv.clear( cells ); }
+        R.den = den.data(); R.wv = wv.data();
+        if ( wantVel || wantGrad ) { if ( s0 > 0 ) mv.clear( 3 * cells ); R.mv = mv.data(); }
         if ( wantGrad ) { if ( s0 > 0 ) grad.clear( 9 * cells ); R.grad = grad.data(); }
         if ( wantDisp )
         {
@@ -996,20 +1274,25 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
         #pragma omp parallel for schedule(dynamic, 4)
         for (long i = 0; i < long(nList); ++i)
         {
-            // does the group reach the slab (any periodic image), and each of its elements?
+            // does the group reach the slab (any periodic image)?
             if ( !reaches( i, s0 ) ) continue;
-            long const g = windowed ? long( list[ size_t(i) ].g ) : i;
-            for (long k = ( g % nG ) * kGroup; k < std::min( nE, ( g % nG + 1 ) * kGroup ); ++k)
-            {
-                long const ix[3] = { g / ( nE * nG ), ( g / nG ) % nE, k };
-                if ( !windowed && !oneSlab )
-                {
-                    long lo[3], hi[3];
-                    elementSpans( R, ix, lo, hi );
-                    if ( !spanReaches( lo[0], hi[0], x0, x1, Gx ) ) continue;
-                }
-                element( R, sinks[ omp_get_thread_num() ], ix[0], ix[1], ix[2], lagSign );
-            }
+            long e0[3], e1[3], ix[3];
+            groupBox( windowed ? size_t( list[ size_t(i) ].g ) : size_t( i ), e0, e1 );
+            Sink &K = sinks[ omp_get_thread_num() ];
+            if ( sharedFaces ) patch( R, K, e0, e1, lagSign );
+            else
+                for (ix[0] = e0[0]; ix[0] < e1[0]; ++ix[0])
+                    for (ix[1] = e0[1]; ix[1] < e1[1]; ++ix[1])
+                        for (ix[2] = e0[2]; ix[2] < e1[2]; ++ix[2])
+                        {
+                            if ( !windowed && !oneSlab )      // (and this element?)
+                            {
+                                long lo[3], hi[3];
+                                elementSpans( R, ix, lo, hi );
+                                if ( !spanReaches( lo[0], hi[0], x0, x1, Gx ) ) continue;
+                            }
+                            element( R, K, ix[0], ix[1], ix[2], lagSign );
+                        }
             // (counted 64 at a time: one shared counter per group could hold the threads up)
             if ( ++sinks[ omp_get_thread_num() ].nDone % 64 == 0 ) { elDone.fetch_add( 64, std::memory_order_relaxed ); report( nSlabs - 1 ); }
         }
@@ -1151,8 +1434,10 @@ static void psLatticeRun(DTFE_State &state, User_options &userOptions, Quantitie
     for (size_t g = 0; g < aQuantities->density.size(); ++g) massSum += double( aQuantities->density[g] );
     double const secs = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count();
     message << "PS-DTFE lattice run: " << nTets << " straight sub-tetrahedra (" << nRefined
-            << " sub-cubes refined at folds, " << nFlat << " flat ones thickened), " << nPieces
-            << " cell pieces (" << nOneCell << " sub-tetrahedra within one cell), " << nSlabs << " x slab(s) of " << layers
+            << " sub-cubes refined at folds, " << nFlat << " flat ones thickened), ";
+    if ( sharedFaces ) message << "each face cut once, " << nPieces << " sums into cells, ";
+    else message << nPieces << " cell pieces (" << nOneCell << " sub-tetrahedra within one cell), ";
+    message << nSlabs << " x slab(s) of " << layers
             << " layers; mean rho/rho_bar "
             << massSum / double( aQuantities->density.size() ) << "; " << secs << " s\n" << MESSAGE::Flush;
     if ( streams )

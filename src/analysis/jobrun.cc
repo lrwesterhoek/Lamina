@@ -497,6 +497,41 @@ void Run::output(std::string_view raw) {
     consume(lines);
 }
 
+// The lines of lamina's own N-body runs (twin_pm.cc, treepm_run.cc) and of a set of boxes (tool_box_set.cc):
+//   '  pm: step 12 of 80, a = 0.0183 (z = 53.7), 5 s so far, about 103 s left'
+//   '  tree: step 12, z = 1.2, ... 45% of ln a'
+//   'lamina box-set: box 3 of 8 (seed 1003)', 'lamina box-set: seed 1003, z = 0.00: the voids at 5.91 Mpc'
+void Run::simulation_progress(const std::string& line) {
+    long long at = 0, of = 0;
+    double a = 0, so_far = 0, left = 0;
+    char z[24] = "";
+    const std::string box = boxes_ ? "box " + std::to_string(box_) + "/" + std::to_string(boxes_) + ", " : "";
+    if (std::sscanf(line.c_str(), "  pm: step %lld of %lld, a = %lf (z = %23[^)]), %lf s so far, about %lf s left", &at, &of, &a, z, &so_far, &left) == 6) {
+        bar_format("step %v/%m");
+        bar_range(0, of);
+        bar_value(at);
+        panel_.snap_label = box + "z = " + z;
+        panel_.eta = at < of ? (boxes_ ? "this run ~" : "~") + took_text(left) + " left" : "";
+    } else if (std::sscanf(line.c_str(), "  tree: step %lld, z = %23[^,],", &at, z) == 2) {
+        const size_t e = line.rfind("% of ln a"), b = e == std::string::npos ? e : line.rfind(' ', e);
+        if (b == std::string::npos) return;
+        bar_format("%p% of the way (in ln a)");      // (the later steps take longer: no time left is said)
+        bar_range(0, 100);
+        bar_value(std::atoll(line.c_str() + b));
+        panel_.snap_label = box + "z = " + z;
+        panel_.eta.clear();
+    } else if (std::sscanf(line.c_str(), "lamina box-set: box %lld of %lld (", &at, &of) == 2) {
+        box_ = at, boxes_ = of;
+        panel_.snap_label = "box " + std::to_string(at) + "/" + std::to_string(of);
+        bar_range(0, 0);
+        panel_.eta.clear();
+    } else if (boxes_ && std::sscanf(line.c_str(), "lamina box-set: seed %lld, z = %23[^:]:", &at, z) == 2) {
+        panel_.snap_label = box + "z = " + z + (line.find(": the voids") != std::string::npos ? ": voids" : ": density");
+        bar_range(0, 0);
+        panel_.eta.clear();
+    }
+}
+
 void Run::consume(const std::vector<std::string>& lines) {
     std::vector<std::string> keep;
     for (const std::string& line_in : lines) {
@@ -540,6 +575,7 @@ void Run::consume(const std::vector<std::string>& lines) {
             bar_range(0, info.chunk->second);
             bar_value(info.chunk->first);
         }
+        simulation_progress(line_in);
         problems_ += info.problem;
         if (info.snapshot_finished) snaps_ok_++;
         const size_t pc = line_in.find("processing complete:");
@@ -581,13 +617,12 @@ void Run::close_tee(std::optional<int64_t> code) {
     tee_path_.clear();
     const std::string dest = *code == 0 ? final_path : final_path + ".failed";
     std::error_code ec;
-    fs::rename(final_path + ".partial", dest, ec);
-    if (!ec) {
+    if (lamina_rename((final_path + ".partial").c_str(), dest.c_str()) == 0) {
         if (*code == 0) fs::remove(final_path + ".failed", ec);
         last_log_path_ = dest;
     } else {
         append_log("!! the run log could not be renamed to " + fs::path(dest).filename().generic_string() + " (" +
-                   os_error(ec.value(), final_path + ".partial") + ")");
+                   os_error(errno, final_path + ".partial") + ")");
     }
     if (log_path_changed) log_path_changed();
 }
@@ -631,6 +666,7 @@ Finish Run::finish() {
     job_t0_.reset();
     step_t0_.reset();
     panel_.clock = f.took.empty() ? "" : "took " + f.took;
+    if (py_strip(panel_.eta).ends_with(" left")) panel_.eta.clear();     // (a simulation's: none is left)
     if (stopping_) panel_.status = "Stopped";
     else if (ok == n && problems_)
         panel_.status = "Finished, but " + std::to_string(problems_) + " line" + plural(problems_) +

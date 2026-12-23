@@ -72,6 +72,9 @@ json::value parse_json(std::string_view text, boost::system::error_code& ec);
 // Write 'text' to 'path' through '<path>.<tmp_suffix>' and a rename (the old file stays until the new one is whole).
 void write_text_atomic(const std::string& path, const std::string& text, const std::string& tmp_suffix = "partial");
 void write_text(const std::string& path, const std::string& text);
+// Rename the finished file 'tmp' to 'path', over an older one there; on Windows tried again for a second while another
+// program (a virus scanner, say) holds one of them. Throws with the file's name and why.
+void put_in_place(const std::string& tmp, const std::string& path);
 std::string read_text(const std::string& path);           // '' when it cannot be read
 // A number of a JSON value (int or double); throws when it is neither.
 double json_num(const json::value& v);
@@ -93,6 +96,7 @@ double available_memory_bytes();                         // what the other progr
 double physical_memory_bytes();                          // physical memory, or a batch job's or container's smaller limit
 int usable_threads();   // the hardware threads, at most the CPUs a batch job or container allows (machine_limits.h)
 double disk_free_bytes(const std::string& path);         // free bytes of the file system holding 'path'
+std::string nearest_folder(const std::string& path);     // 'path', or the nearest folder above it that is there
 
 // HDF5: an attribute of a group of a file (all its values as double; nullopt when absent or unreadable), without
 // HDF5's error printing.

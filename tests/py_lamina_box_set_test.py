@@ -59,6 +59,8 @@ def h5(path):
 rc, log = box_set("--boxes", "3", "--plan")
 check("--plan: says the set, its memory and disk, and runs nothing", rc == 0 and "3 boxes of 70 Mpc/h" in log and "disk:" in log
       and "memory: the particles" in log and not list(SET.glob("box-*")), log[-600:])
+rc, log = box_set("--boxes", "1", "--particles", "2048", "--grid", "4096", "--plan", base=without("--particles", "--grid"))
+check("--plan: more than the machine's memory is said", rc == 0 and "1 box of 70 Mpc/h" in log and "WARNING: that is more than this machine's memory" in log, log[-600:])
 room = [float(box_set("--boxes", "3", "--particles", "624", "--plan", *a, base=without("--particles"))[1].split("one box needs ")[1].split()[0])
         for a in ((), ("--restart-minutes", "0"))]
 check("--restart-minutes 0: a box needs less room on the disk", room[1] < 0.8 * room[0], str(room))

@@ -302,9 +302,7 @@ std::optional<double> header_particles(const std::string& file) {
 
 // a folder as the outputs' roots name it: absolute paths stay as given but for doubled and trailing slashes
 std::string clean_path(const std::string& p) {
-    std::string s = fs::path(p).lexically_normal().generic_string();
-    while (s.size() > 1 && s.back() == '/') s.pop_back();
-    return s;
+    return lamina_folder(fs::path(p).lexically_normal().generic_string());
 }
 
 std::optional<std::pair<int64_t, int>> grid_shape_size(int64_t size, int ncomp, int dim) {
@@ -1164,7 +1162,7 @@ private:
     }
 
     void custom(const Hit& h) {
-        const std::string key = h.dir + "/" + h.prefix;
+        const std::string key = lamina_in(h.dir, h.prefix);
         if (!seen_.insert(key).second) return;
         const json::object s = explore::sidecar(key).value_or(json::object{});
         auto o = std::make_shared<OutputSet>(key, custom_box(s), custom_redshift(s),
@@ -1174,9 +1172,9 @@ private:
 
     void simulation(const Hit& h, const std::string& top) {
         // grids of the user's own snapshots: in the data root itself or in its folder for them
-        const std::string mine = top + "/" + kCustomFolder;
+        const std::string mine = lamina_in(top, kCustomFolder);
         if (!h.marked && !h.snapdir && (h.level == 0 || h.dir == mine || h.dir.rfind(mine + "/", 0) == 0)) return custom(h);
-        const std::string key = h.dir + "/" + h.prefix, folder = name_of(h.dir);
+        const std::string key = lamina_in(h.dir, h.prefix), folder = name_of(h.dir);
         if (!seen_.insert(key).second) return;
         const auto run = run_at(h.run);
         const auto side = explore::sidecar(key);

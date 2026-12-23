@@ -15,7 +15,7 @@ inline constexpr Choice kCells[] = {
      "The particles' Delaunay tetrahedra in Lagrangian space: any start, a glass such as TNG's too (the default)"},
     {"Curved cells on the particle lattice", "quadratic",
      "Tri-quadratic cells through 27 particles of a cubic-lattice start, cut into straight tetrahedra: as accurate as "
-     "straight cells on 2 to 3 times the particles. The start must be a lattice, which TNG's is not (see Lattice twin)"},
+     "straight cells on 2 to 3 times the particles. The start must be a lattice, which TNG's is not (New simulation makes one that is)"},
     {"Straight cells on the particle lattice", "lattice-linear",
      "The lattice cut into straight tetrahedra: the lattice path's check against the Delaunay cells"},
 };
@@ -30,11 +30,6 @@ inline constexpr const char* kSubdivideSuffix = " sub-cubes per spacing";
 inline constexpr const char* kSubdivideTip =
     "Lattice cells are cut this many times per particle spacing into straight tetrahedra (--ps-subdivide; 2 by "
     "default, 4 checks convergence)";
-
-inline constexpr const char* kTwinText = "Lattice twin of a TNG box…";
-inline constexpr const char* kTwinTip =
-    "A TNG box rebuilt from its own seed on a cubic lattice (monofonIC) and evolved by lamina's particle-mesh code "
-    "or Gadget-4 (lamina twin): its snapshots take curved cells";
 
 inline constexpr Choice kSites[] = {
     {"from the initial positions", "positions",

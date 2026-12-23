@@ -51,6 +51,12 @@ constexpr double kIcsBytes = 68., kSnapshotBytes = 56., kRestartBytes = 56.;   /
 
 std::string gn(double v, int digits = 4) { return fmt_g(v, digits); }
 
+// a number of particles in two digits, written out: 36000
+std::string round_count(double n) {
+    const double unit = std::pow(10., std::max(0., std::floor(std::log10(std::max(n, 1.))) - 1.));
+    return std::to_string(std::llround(n / unit) * std::llround(unit));
+}
+
 // "1.02e15" for a mass in 1e10 Msun/h, in Msun
 std::string msun(double m, double h) {
     char b[32];
@@ -582,7 +588,8 @@ int run_zoom(int argc, char** argv) {
         if (o.threads > 0) omp_set_num_threads(o.threads);
         else omp_set_num_threads(usable_threads());
         fftw_threads(omp_get_max_threads());
-        const fs::path root = fs::absolute(o.folder).lexically_normal();
+        auto folder = [](const std::string& p) { return fs::path(lamina_folder(fs::absolute(p).lexically_normal().generic_string())); };
+        const fs::path root = folder(o.folder);
 
         // ---- a zoom's own folder
         if (fs::exists(root / "zoom.json")) {
@@ -603,6 +610,7 @@ int run_zoom(int argc, char** argv) {
                 throw std::runtime_error("the run in " + root.string() + " is done: all its snapshots are there");
             if (!stopped && had) say("lamina zoom: no restart file in " + (root / "tree").string() + ": the run starts again from its initial conditions");
             if (!fs::exists(root / "ics" / "ics.hdf5")) throw std::runtime_error("no ics/ics.hdf5 in " + root.string());
+            const runs::FolderHold hold(root.string(), "lamina zoom");
             return evolve(root, j->as_object(), o, stopped);
         }
         if (o.resume || o.report) throw std::runtime_error("no zoom.json in " + root.string() + ": --continue and --report take a zoom's folder");
@@ -632,6 +640,8 @@ int run_zoom(int argc, char** argv) {
             if (o.as_json) {
                 json::object out;
                 out["snapshot"] = snapshot.string();
+                const double z = 1. / time_of(snapshot) - 1.;
+                out["redshift"] = std::abs(z) < 1e-6 ? 0. : z;
                 out["h"] = hubble;
                 json::array a;
                 for (const SoHalo& h : l) a.push_back(halo_json(h, hubble));
@@ -709,17 +719,19 @@ int run_zoom(int argc, char** argv) {
             if (!tiles.type[k].empty())
                 kinds += (kinds.empty() ? "" : ", ") + std::to_string(tiles.type[k].size()) + (k == 1 ? " fine" : k < 5 ? " of " + gn(std::pow(double(tiles.side[k]), 3)) + " times their mass" : " larger still");
         say("  particles: " + kinds + "; the finest " + msun(hm, hubble) + " Msun" +
-            (cluster ? ", about " + gn(cluster->m200 / hm, 2) + " of them inside R200c" : std::string()) + ", softening " + gn(1e3 * o.soft * p.spacing() / o.refine / hubble, 3) + " kpc");
+            (cluster ? ", about " + round_count(cluster->m200 / hm) + " of them inside R200c" : std::string()) + ", softening " + gn(1e3 * o.soft * p.spacing() / o.refine / hubble, 3) + " kpc");
         const double gb = treepm_memory_gb(np, mesh), ram = physical_memory_bytes() / 1e9, ics_gb = zoom_ics_memory_gb(p.n, region, levels, np);
-        say("  memory: about " + gn(ics_gb, 2) + " GB for the initial conditions, " + gn(gb, 2) + " GB for the run" + (ram > 0. ? " of this computer's " + gn(ram, 3) : std::string()) + "; a snapshot takes " + gn(1e-9 * np * kSnapshotBytes, 2) + " GB");
-        if (ram > 0. && std::max(gb, ics_gb) > 0.9 * ram) say("  WARNING: that is more than this computer has: a smaller --refine or --trace");
+        say("  memory: about " + gn(ics_gb, 2) + " GB for the initial conditions, " + gn(gb, 2) + " GB for the run" + (ram > 0. ? ", of this machine's " + gn(ram, 3) + " GB" : std::string()) + "; a snapshot takes " + gn(1e-9 * np * kSnapshotBytes, 2) + " GB");
+        if (ram > 0. && std::max(gb, ics_gb) > 0.9 * ram) say("  WARNING: that is more than this machine's memory: a smaller --refine or --trace");
         if (o.write_only) return 0;
 
         // ---- the folder
         const std::string name = rank ? "halo" + std::to_string(rank) : "x" + gn(centre[0]) + "_y" + gn(centre[1]) + "_z" + gn(centre[2]);
         const fs::path dir = o.out.empty() ? fs::path(root.string() + "-zoom-" + name + "-" + std::to_string(o.refine) + "x")
-                                           : fs::absolute(o.out).lexically_normal();
+                                           : folder(o.out);
         if (dir == root) throw std::runtime_error("the zoom needs a folder of its own");
+        std::optional<runs::FolderHold> hold;
+        if (fs::is_directory(dir)) hold.emplace(dir.string(), "lamina zoom");       // (a run that is going there is no stopped one)
         if (fs::exists(dir / "output") && !snapshots_in(dir / "output").empty())
             throw std::runtime_error(dir.string() + " holds a zoom's snapshots already: another folder with -o, or delete it");
         if (fs::exists(dir / "tree" / "restart.hdf5"))
@@ -735,6 +747,7 @@ int run_zoom(int argc, char** argv) {
         }
         fs::create_directories(dir / "ics");
         fs::create_directories(dir / "output");
+        if (!hold) hold.emplace(dir.string(), "lamina zoom");
         const double need = 1e-9 * np * (kIcsBytes + kSnapshotBytes * double(zs.size()) + (o.code == "tree" ? 2. * kRestartBytes : 0.));
         if (const double room = disk_free_bytes(dir.string()) / 1e9; room > 0. && room < need)
             throw std::runtime_error("the disk of " + dir.string() + " has " + gn(room, 3) + " GB free; the zoom takes about " + gn(need, 3));

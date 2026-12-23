@@ -41,6 +41,8 @@ struct PSLatticePlan
 };
 
 constexpr double kLatticeSRecBytes = 40.;   // psLattice::SRec
+constexpr long kLatticeGroup[3] = { 2, 2, 4 };   // the elements a thread takes at a time (each group's x span is kept) ...
+constexpr int kLatticeGroupMaxCut = 4;           // ... and one by one above this '--ps-subdivide'
 
 // 'siteBytes' a site (24: the file's own float32 values, 36: displacements in double); 'fromList': a particle list
 // first; 'spanBytes': the elements' spans, where they are known (else worked out)
@@ -76,8 +78,9 @@ inline PSLatticePlan psLatticePlan(User_options const &u, double const N, double
             if ( u.psWindowDims[d] > 0 ) share *= std::min( 1., double( u.psWindowDims[d] ) / double( u.gridSize[d] ) + 4. / nE );
         P.spans = 16. * nE * nE * nE * share;
     }
-    else P.spans = nE * nE * std::ceil( nE / 8. ) * 8.;
-    double const sums = 5. + ( grad ? 9. : 0. ) + ( a.velocity_dispersion ? 10. : 0. );
+    else if ( u.psSubdivide > kLatticeGroupMaxCut ) P.spans = 8. * nE * nE * nE;
+    else P.spans = 8. * std::ceil( nE / kLatticeGroup[0] ) * std::ceil( nE / kLatticeGroup[1] ) * std::ceil( nE / kLatticeGroup[2] );
+    double const sums = 2. + ( a.velocity or grad ? 3. : 0. ) + ( grad ? 9. : 0. ) + ( a.velocity_dispersion ? 10. : 0. );
     P.perLayer = plane * ( sums * 8. + ( u.psCaustics ? 4. : 0. ) + ( u.psCellStreams > 0 ? 32. * kLatticeSRecBytes : 0. ) );
     double const ram = autoTunePhysicalRAM();
     P.budget = 0.7 * ram;

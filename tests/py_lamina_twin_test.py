@@ -22,7 +22,9 @@ seed check, without either program (they are separate installs).
 Usage:  python3 tests/py_lamina_twin_test.py      (exit 0 = pass; needs ./lamina, h5py, numpy)"""
 import json
 import os
+import shutil
 import subprocess
+import time
 from pathlib import Path
 
 import sys
@@ -43,10 +45,10 @@ except ImportError as e:
     sys.exit(0)
 
 
-def twin(folder, *args, env=None):
+def twin(folder, *args, env=None, cwd=None):
     # (outside any batch job, as on a laptop: inside one the run would start with srun; see py_lamina_cluster_test.py)
     base = {k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}
-    p = subprocess.run([str(LAMINA), "twin", str(folder), *args], capture_output=True, text=True,
+    p = subprocess.run([str(LAMINA), "twin", str(folder), *args], capture_output=True, text=True, cwd=cwd,
                        env={**base, **(env or {})})
     return p.returncode, p.stdout + p.stderr
 
@@ -359,9 +361,9 @@ check("--reuse-ics leaves the ICs as they are", (TMP / "pmw/ics/ics.hdf5").read_
 # from the seed, with a stand-in for monofonIC: its ICs made compact in their place, and run_twin.sh by hand
 if sys.platform != "win32":
     seed = ("--sim", "custom", "--box", "70", "--seed", "3", "--particles", "24", "--redshifts", "0", "--code", "pm", "--pm-steps",
-            "5", "--monofonic", str(stand_in(TMP / "monofonIC")))
-    one = twin(TMP / "icc", *seed, "--ics-only")
-    full = twin(TMP / "icf", *seed, "--ics-only", "--full-snapshots")
+            "5", "--monofonic", "./" + stand_in(TMP / "monofonIC").name)   # (from TMP, not from the twin's folder)
+    one = twin("icc", *seed, "--ics-only", cwd=TMP)
+    full = twin(TMP / "icf", *seed, "--ics-only", "--full-snapshots", cwd=TMP)
     if one[0] == full[0] == 0:
         with h5py.File(TMP / "icc/ics/ics.hdf5") as fa, h5py.File(TMP / "icf/ics/ics.hdf5") as fb:
             ga, gb = fa["PartType1"], fb["PartType1"]
@@ -379,11 +381,34 @@ if sys.platform != "win32":
         check("... with nothing left beside them", not list((TMP / "icc/ics").glob("*.part")))
     else:
         check("the ICs from a stand-in for monofonIC", False, one[1][-300:] + full[1][-300:])
-    rc, log = twin(TMP / "script", *seed, "--write-only")
-    p = subprocess.run(["bash", str(TMP / "script/run_twin.sh")], capture_output=True, text=True,
-                       env={k: v for k, v in os.environ.items() if not k.startswith("SLURM_")})
-    check("run_twin.sh runs a particle-mesh twin through and ends well", rc == 0 and p.returncode == 0
-          and (TMP / "script/output/snapshot_000.hdf5").exists(), p.stdout + p.stderr)
+    # its redshifts from another run's folder; twice, as the first time writes the script anew
+    of = ("sims/X/snapdir_004", "sims/X/snapdir_099")
+    for d, z in zip(of, (1.0, 0.0)):
+        (TMP / d).mkdir(parents=True)
+        with h5py.File(TMP / d / f"combined_{d[-3:]}.hdf5", "w") as f:
+            f.create_group("Header").attrs.update({"Redshift": z, "Time": 1 / (1 + z)})
+    rc, log = twin("script", *(a for a in seed if a not in ("--redshifts", "0")), "--redshifts-of", "sims/X", "--write-only", cwd=TMP)
+    again = []
+    for _ in range(2):
+        shutil.rmtree(TMP / "script/output", ignore_errors=True)
+        again.append(subprocess.run(["bash", str(TMP / "script/run_twin.sh")], capture_output=True, text=True, cwd="/",
+                                    env={k: v for k, v in os.environ.items() if not k.startswith("SLURM_")}))
+    check("run_twin.sh runs a particle-mesh twin through and ends well, twice, with relative paths given", rc == 0
+          and [p.returncode for p in again] == [0, 0] and (TMP / "script/output/snapshot_001.hdf5").exists(), log[-300:] + str(again)[-600:])
+    # from an AppImage: this lamina is gone once the app closes, so the script takes another one, or says so at once
+    image = {"APPIMAGE": "/x/Lamina.AppImage", "APPDIR": str(LAMINA.resolve().parent)}
+    rc, log = twin(TMP / "image", *seed, "--write-only", env=image, cwd=TMP)
+    said = {}
+    for key, env in (("none", {}), ("wrong", {"LAMINA": "./no-such"}), ("own", {"LAMINA": "./" + LAMINA.name})):
+        p = subprocess.run(["bash", str(TMP / "image/run_twin.sh")], capture_output=True, text=True, cwd=LAMINA.parent,
+                           env={**{k: v for k, v in os.environ.items() if not k.startswith("SLURM_") and k != "LAMINA"}, **env})
+        said[key] = (p.returncode, p.stderr[-200:], (TMP / "image/ics/ics.hdf5").exists())
+    check("run_twin.sh written from an AppImage: runs with LAMINA=<program>, without it stops before anything is made", rc == 0
+          and said["none"][0] != 0 and "set LAMINA" in said["none"][1] and not said["none"][2] and said["wrong"][0] != 0 and "is no program" in said["wrong"][1]
+          and not said["wrong"][2] and said["own"][0] == 0 and (TMP / "image/output/snapshot_000.hdf5").exists(), str(said) + log[-300:])
+    (TMP / "other image").mkdir()
+    rc, log = twin(TMP / "terminal", *seed, "--write-only", env={**image, "APPDIR": str(TMP / "other image")}, cwd=TMP)
+    check("... but not when only the terminal is an AppImage", rc == 0 and str(LAMINA.resolve()) in (TMP / "terminal/run_twin.sh").read_text(), log[-300:])
 
 # the future: outputs below z = 0 (a > 1). The same plane wave to a = 2 and 5 in one run, and again with a stop at z = 0
 # and --continue: the steps, the mesh offsets and the snapshot numbers go on as in the straight run
@@ -433,6 +458,89 @@ if rc == rc1 == rc2 == 0:
           and len(list((TMP / "pmc/output").glob("snapshot_*.hdf5"))) == 3, str(js1))
 rc, log = twin(TMP / "pmc", *pmf, "--redshifts=0,-0.5", "--continue")
 check("--continue with no output after the last snapshot is refused", rc != 0 and "no output redshift after" in log, log[-300:])
+shutil.copytree(TMP / "pmc", TMP / "again")
+# a finished run: its snapshots are not written over, its own initial conditions can be made again (--ics-only), and
+# only the same ones
+rc, log = twin(TMP / "again", *pmf, "--redshifts=0")
+check("a new run in the folder of a finished one is refused", rc != 0 and "holds a twin's snapshots already" in log and "--reuse-ics" in log, log[-300:])
+before = {f: (TMP / "again" / f).read_bytes() for f in ("twin.json", "output/snapshot_000.hdf5")}
+if sys.platform != "win32":
+    mono = ("--monofonic", str(stand_in(TMP / "monofonIC")))
+    (TMP / "again/ics/ics.hdf5").unlink()
+    rc, log = twin(TMP / "again", *pmf, "--redshifts=0", "--ics-only", *mono)
+    check("--ics-only on a finished run: its initial conditions made again, settings and snapshots left as they are",
+          rc == 0 and (TMP / "again/ics/ics.hdf5").exists() and all((TMP / "again" / f).read_bytes() == b for f, b in before.items()), log[-300:])
+    rc, log = twin(TMP / "again", *(a if a != "1" else "2" for a in pmf), "--ics-only", *mono)
+    check("--ics-only on a finished run with another seed is refused", rc != 0 and "a run of another twin" in log
+          and (TMP / "again/twin.json").read_bytes() == before["twin.json"], log[-300:])
+    rc, log = twin(TMP / "again", *pmf, "--redshifts=0", "--ics-only", "--reuse-ics", *mono)
+    check("... and with --reuse-ics (for a --check): the settings stay too", rc == 0 and (TMP / "again/twin.json").read_bytes() == before["twin.json"], log[-300:])
+    # a run that stopped before its first snapshot has settings of its own too; and the file of --check is where the user is
+    shutil.copytree(TMP / "again", TMP / "begun", ignore=shutil.ignore_patterns("snapshot_*"))
+    (TMP / "begun/pm/restart.hdf5").write_bytes(b"")
+    rc, log = twin(TMP / "begun", *pmf, "--ics-only", "--reuse-ics", "--check", os.path.relpath(TMP / "again/ics/ics.hdf5"), "--check-grid", "16")
+    check("--ics-only on a run that stopped, with a relative --check: its settings stay", rc == 0 and (TMP / "begun/twin.json").read_bytes() == before["twin.json"], log[-300:])
+# --reuse-ics over a finished run: the same twin only, and its snapshots are out of the way of a run that is cut off
+had = {f.name: f.read_bytes() for f in (TMP / "again/output").glob("snapshot_*.hdf5")}
+rc, log = twin(TMP / "again", *(a if a != "1" else "1000001" for a in pmf), "--redshifts=0", "--reuse-ics")
+check("--reuse-ics with another seed over a finished run is refused", rc != 0 and "a run of another twin" in log, log[-300:])
+rc, log = twin(TMP / "again", *pmf, "--redshifts=0", "--reuse-ics", "--pm-steps", "10", "--restart-minutes", "0.000001", env={"LAMINA_JOB_SECONDS_LEFT": "300"})
+check("--reuse-ics over a finished run that is cut off: the earlier snapshots are kept under another name", rc == 75 and len(had) == 3
+      and {f.name: f.read_bytes() for f in (TMP / "again/output").iterdir()} == {k + ".earlier": v for k, v in had.items()}, log[-300:])
+rc, log = twin(TMP / "again", *pmf, "--continue")
+check("... and go once the new run is done", rc == 0 and [f.name for f in (TMP / "again/output").iterdir()] == ["snapshot_000.hdf5"], log[-300:])
+# a redshift of more than six digits: --continue knows the snapshot it has, also from a twin.json that rounds it
+long_z = "10.9756433,0"
+rc, log = twin(TMP / "again", *pmf, "--redshifts", long_z, "--reuse-ics", "--pm-steps", "10")
+check("twin.json keeps the redshifts as they were given", rc == 0 and json.loads((TMP / "again/twin.json").read_text())["redshifts"] == [10.9756433, 0], log[-300:])
+for given in (long_z, "10.9756,0"):
+    for f in (TMP / "again/output").glob("snapshot_00[1-9].hdf5"):
+        f.unlink()
+    rc, log = twin(TMP / "again", *pmf, f"--redshifts={given}", "--continue")
+    check(f"--continue after a snapshot at z = 10.9756433, asked for {given}: only the one after it",
+          rc == 0 and len(list((TMP / "again/output").glob("snapshot_*.hdf5"))) == 2 and len(json.loads((TMP / "again/twin.json").read_text())["redshifts"]) == 2, log[-300:])
+# one program at a time in a folder: a second one is refused while the first goes on
+going = subprocess.Popen([str(LAMINA), "twin", str(TMP / "again"), *pmf, "--reuse-ics", "--pm-steps", "4000", "--restart-minutes", "0.001"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+for _ in range(600):
+    if (TMP / "again/pm/restart.hdf5").exists() or going.poll() is not None:
+        break
+    time.sleep(0.05)
+for args in (("--continue",), ("--reuse-ics",), ("--write-only",), ("--plan",)):
+    rc, log = twin(TMP / "again", *pmf, *args)
+    check(f"{args[0]} in the folder of a run that is going: refused", rc != 0 and "is running in" in log and (sys.platform == "win32" or f"lamina twin, process {going.pid}" in log), log[-300:])
+going.kill()
+going.wait()
+rc, log = twin(TMP / "again", *pmf, "--reuse-ics")
+check("a run that was killed leaves its folder free (and its restart file)", rc != 0 and "--continue goes on" in log, log[-300:])
+# dark energy of more digits than a twin.json has: the stopped run goes on with its own
+(TMP / "digits/ics").mkdir(parents=True)
+shutil.copy(TMP / "again/ics/ics.hdf5", TMP / "digits/ics/ics.hdf5")
+rc, log = twin(TMP / "digits", *pmf, "--w0=-0.83333333333", "--reuse-ics", "--pm-steps", "8", "--restart-minutes", "0.000001", env={"LAMINA_JOB_SECONDS_LEFT": "300"})
+rc2, log2 = twin(TMP / "digits", *pmf, "--w0=-0.833333", "--continue")
+check("--continue with w0 = -0.833333 of a run with -0.83333333333", rc == 75 and rc2 == 0 and (TMP / "digits/output/snapshot_000.hdf5").exists(), log[-300:] + log2[-300:])
+# run_twin.sh starts Gadget-4 itself: its folder is held as long as that goes
+if sys.platform != "win32":
+    for name, does in (("mpirun", 'shift 2; exec "$@"'), ("Gadget4", 'echo "$@" >> started; exec sleep 60')):
+        (TMP / "stand-in").mkdir(exist_ok=True)
+        (TMP / "stand-in" / name).write_text(f"#!/bin/sh\n{does}\n")
+        (TMP / "stand-in" / name).chmod(0o755)
+    held = [*small[:-1], "--code", "gadget4", "--ranks", "2", "--monofonic", str(TMP / "monofonIC"), "--gadget4", str(TMP / "stand-in/Gadget4")]
+    path = {"PATH": f"{TMP / 'stand-in'}:{os.environ['PATH']}"}
+    rc, log = twin(TMP / "held", *held, "--write-only", env=path)
+    going = subprocess.Popen(["bash", str(TMP / "held/run_twin.sh")], env={**os.environ, **path}, start_new_session=True)
+    for _ in range(600):
+        if (TMP / "held/started").exists() or going.poll() is not None:
+            break
+        time.sleep(0.05)
+    rc2, log2 = twin(TMP / "held", *held, "--reuse-ics", env=path)
+    again = subprocess.run(["bash", str(TMP / "held/run_twin.sh")], env={**os.environ, **path}, capture_output=True, text=True, timeout=60)
+    check("run_twin.sh of a Gadget-4 twin: no second run while Gadget-4 goes, from lamina or the script", rc == 0 and rc2 != 0 and "(run_twin.sh, process" in log2
+          and again.returncode != 0 and (TMP / "held/started").read_text() == "gadget4/param.txt\n", log[-300:] + log2[-300:])
+    os.killpg(going.pid, 9)
+    going.wait()
+    rc, log = twin(TMP / "held", *held, "--plan", env=path)
+    check("... and free again when it has ended", rc == 0, log[-300:])
 rc, log = twin(TMP / "pmc", *(a if a != str(n) else "16" for a in pmf), "--redshifts=-0.9", "--continue")
 check("--continue with another particle count is refused", rc != 0 and "not of this twin" in log, log[-300:])
 rc, log = twin(TMP / "pmz", *small, "--code", "pm", "--redshifts", "0,-1")
@@ -523,7 +631,7 @@ if (TMP / "pmc/output/snapshot_000.hdf5").exists():
 for src, want in (("Battery Power", True), ("AC Power", False)):
     (TMP / "bin/pmset").write_text(f"#!/bin/sh\necho \"Now drawing from '{src}'\"\n")
     (TMP / "bin/pmset").chmod(0o755)
-    rc, log = twin(TMP / "pmr", *pmc, "--reuse-ics", env={"PATH": f"{TMP / 'bin'}:{os.environ.get('PATH', '')}"})
+    rc, log = twin(TMP / "pmr", *pmc, "--reuse-ics", env={"PATH": os.pathsep.join([str(TMP / "bin"), os.environ.get("PATH", "")])})
     check(f"a run on '{src}': {'a' if want else 'no'} warning about the charger", rc == 0
           and ("runs on its battery" in log) == want, log[:500])
 

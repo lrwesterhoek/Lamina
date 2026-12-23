@@ -2073,7 +2073,7 @@ void ExploreControls::build() {
     info_ = new QLabel;
     info_->setWordWrap(true);
     info_->setStyleSheet("color: gray");
-    auto* all = new QPushButton(QString::fromUtf8("All Runs…"));
+    auto* all = new QPushButton(QString::fromUtf8("All runs…"));
     all->setObjectName("all_runs");
     all->setToolTip("A table of every run with grids: sort it by box, particles, redshift, grid size, method or date, "
                     "filter it, and show one here");

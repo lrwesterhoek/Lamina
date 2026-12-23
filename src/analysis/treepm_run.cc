@@ -95,7 +95,7 @@ TreeRestart read_tree_restart(const fs::path& file) {
     h5::Id f = h5::open_file(file.string());
     h5::Id g = h5::open_group(f, "Run");
     if (h5::attr_ints(g, "Version").at(0) != kVersion || !h5::has_attr(g, "TreeSolver"))
-        throw std::runtime_error(file.string() + ": another version's restart file");
+        throw std::runtime_error(file.generic_string() + ": another version's restart file");
     TreeRestart r;
     r.particles = h5::attr_ints(g, "Particles").at(0);
     r.mesh = int(h5::attr_ints(g, "Mesh").at(0));
@@ -338,7 +338,7 @@ bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>&
             }
             on_disk(of, tmp);
         }
-        fs::rename(tmp, file);
+        put_in_place(tmp.string(), file.string());
         say("  tree: wrote " + file.string() + " (z = " + fmt("%.4g", 1. / a - 1.) + ")");
     };
 
@@ -392,7 +392,7 @@ bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>&
             throw;
         }
         sync_file(tmp);
-        fs::rename(tmp, r.restart_file);
+        put_in_place(tmp.string(), fs::path(r.restart_file).string());
         write_s = seconds() - t;
         say("  tree: restart file at z = " + fmt("%.4g", std::exp(-lna) - 1.) + " (" + fmt("%.1f", write_s) + " s)");
     };

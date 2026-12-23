@@ -307,7 +307,7 @@ int run_critical(int argc, char** argv) {
                 std::ofstream f(tmp, std::ios::binary);
                 f << o;
             }
-            fs::rename(tmp, keep);
+            put_in_place(tmp.string(), keep.string());
         }
         progress("write");
         std::cout << o << std::flush;

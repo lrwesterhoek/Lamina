@@ -71,8 +71,7 @@ std::vector<std::string> split_lines(const std::string& s) {
 }
 
 std::string make_workdir() {
-    const char* t = std::getenv("TMPDIR");
-    std::string tmpl = std::string(t && *t ? t : "/tmp");
+    std::string tmpl = lamina_temp_folder();
     while (tmpl.size() > 1 && tmpl.back() == '/') tmpl.pop_back();
     tmpl += "/dtfe-serve-XXXXXXXX";
     std::vector<char> buf(tmpl.begin(), tmpl.end());

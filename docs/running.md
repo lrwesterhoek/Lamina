@@ -53,7 +53,7 @@ no cell differed by more than 4 parts in a million. The pass's sums take 32 byte
 simulations started from a cubic lattice (N-GenIC-style initial conditions). It cannot run on glass starts: TNG's
 z = 127 positions (TNG50-3, TNG100-3, TNG300-3 checked) are a glass, so TNG runs keep the Delaunay tessellation. Every block of 2 x 2 x 2 lattice spacings is one curved
 cell through its 27 particles (Hahn & Angulo 2016's tri-quadratic element), cut into straight tetrahedra
-(`--ps-subdivide m`, default 2, per spacing and axis) that go through the same exact cell clip. The mass stays
+(`--ps-subdivide m`, default 2, per spacing and axis) whose exact cell averages fill the grid. The mass stays
 exact. On test boxes it is as accurate as linear cells on 2 to 3 times the particles. The rms per-cell density
 error was 0.36 against 0.50 for the Delaunay run on a strongly multi-stream Zel'dovich box, 0.08 against 0.19 on a
 smoother one, and 0.019 against 0.147 on crossed sine waves.
@@ -76,12 +76,19 @@ took about 20% longer on 256^3 CAMELS particles.
   into the general particle list (132 bytes a particle at its peak), and the grids are the same: a 910^3 box takes 48 GB
   of a 64 GB machine with 1024^3 grids of the density and velocity (41 with the thinnest slabs), instead of 100.
   `LAMINA_LATTICE_DIRECT=0` goes back to the list.
+- Two neighbouring tetrahedra share a face, and a run that writes no more than the density, the stream count, the velocity
+  and its gradient (with the divergence, shear and vorticity) cuts each face into the grid once for both. That is 3.8
+  times faster than cutting tetrahedron by tetrahedron (on a Mac with an M1 Max, 6 threads: a 910^3 box on a 1024^3 grid
+  in 33 minutes instead of 2 h 8, 128^3 particles on a 144^3 grid in 5.4 s instead of 21.1), with the same grids: a
+  millionth apart at most in single precision, 1e-9 in double. `dispersion_a`, `--ps-caustics`, `--ps-cell-streams`
+  and `--ps-fold-levels` still go tetrahedron by tetrahedron.
 - `--grid-window` works as on the Delaunay path (wrapping across the box edge): only the elements that reach the
   window are cut, and the window holds the full run's cells. With no tessellation to build or load this is fast: a
   4 x 4 Mpc/h window one cell thick of a 96^3-particle box took 0.4 s, against 36 s for the whole 96^3 grid. On
   CAMELS 512^3 (a Mac, 20 Dec) a 128^3-cell window wrapping across the box edge took 54 s and held the full run's
   cells; a 5 x 5 Mpc/h patch one cell thick took 11-19 s, nearly all of it reading the snapshot and placing the
-  particles (the cut itself 0.3 s). The zoom's gradient and dispersion add about 40% to the cut.
+  particles (the cut itself 0.3 s). These times are for the cut tetrahedron by tetrahedron, which Explore's zooms still take
+  for their dispersion and folds.
 - With `--tessellation-cache DIR` the run keeps the placed lattice there (`lattice_<key>.bin`: each site's
   position and velocity in float, 24 bytes a particle, 3.2 GB for 512^3; 36 bytes, with the displacement in double, when
   the snapshot's positions are float64 or the particles did not come straight from it), keyed by the snapshot (its
@@ -106,8 +113,8 @@ took about 20% longer on 256^3 CAMELS particles.
   A zoom simulation of one of its clusters ([`lamina zoom`](tng.md#zoom-simulations-lamina-zoom)) has particles of
   several sizes and takes the straight cells.
 - `--ps-fold-levels L` (default 0) halves a sub-cube again where a fold crosses it. On the tests this closed only
-  about 20% of the gap to the curved cell's own limit for 1.7 to 4 times the time; a higher `--ps-subdivide` gains
-  more for the same time. On a smooth Zel'dovich box it changed nothing.
+  about 20% of the gap to the curved cell's own limit, and a run with it goes tetrahedron by tetrahedron, 6 to 30 times
+  slower; a higher `--ps-subdivide` gains more for far less time. On a smooth Zel'dovich box it changed nothing.
 - Quadratic or cubic: measured against a 64 times finer sampling of the same smooth (band-limited) Zel'dovich map,
   48^3 particles on a 48^3 grid, the rms per-cell density error was 0.12 for straight cells, 0.072 / 0.065 for
   quadratic ones at 2 / 4 sub-cubes per spacing and 0.058 / 0.057 for cubic ones, at the same time. On a toy N-body
@@ -119,10 +126,8 @@ took about 20% longer on 256^3 CAMELS particles.
   redshift.
 - What was tried and left out, with the numbers: refining only where the cell bends (adaptive subdivision) was no
   faster for the same error, because the per-cell error is the same share of the density from voids to halos, and
-  mixed sub-cube sizes leave cracks that count as extra streams; sharing the face integrals between neighbouring
-  sub-tetrahedra saved 11% at 2 sub-cubes per spacing but cost 3% at 4. A sub-tetrahedron inside one grid cell skips
-  the clip (13% faster at 4 sub-cubes per spacing, the same grids). A GPU deposit was not built: on the Mac the GPU
-  path for Delaunay cells already ran slower than this CPU clip.
+  mixed sub-cube sizes leave cracks that count as extra streams. A GPU deposit was not built: on the Mac the GPU
+  path for Delaunay cells already ran slower than the CPU's clip, and the GPU has no double precision.
 - `--ps-cell-streams K` writes each cell's streams: `<root>.a_stream_n` (uint32 per cell: how many streams) and
   `<root>.a_stream_rec` (per stream, cell by cell, heaviest first: float32 rho_s/rho_bar, the fraction of the cell it
   covers, and its mass-weighted vx vy vz). Past K streams the K-th record holds the rest. A stream is the pieces of

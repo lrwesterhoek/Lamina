@@ -791,7 +791,7 @@
    "title": "Voids of a box set",
    "script": "plot/plot_box_set.py",
    "per": "sim",
-   "about": "The voids of many boxes with different seeds together (lamina box-set, or the lattice twin form with more than one box): how many there are of each size, how far one box alone is off, and the density and the outflow around them, with errors from the scatter between the boxes. One figure per question, each as a PNG and a PDF.",
+   "about": "The voids of many boxes with different seeds together (lamina box-set, or a set of boxes from the New simulation window): how many there are of each size, how far one box alone is off, and the density and the outflow around them, with errors from the scatter between the boxes. One figure per question, each as a PNG and a PDF.",
    "output": "box_set/<set>",
    "common": false,
    "opts": [

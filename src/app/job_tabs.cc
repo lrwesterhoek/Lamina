@@ -531,6 +531,20 @@ void JobTabs::use_simulation(const std::string& sim) {
     changed();
 }
 
+void JobTabs::use_box_set(const std::string& folder) {
+    read_widgets();
+    plots.sets = {"boxset"};
+    if (!plots.options.is_object()) plots.options = json::object();
+    json::value& of_set = plots.options.as_object()["boxset"];
+    if (!of_set.is_object()) of_set = json::object();
+    of_set.as_object()["folder"] = folder;
+    load_into_widgets();
+    for (int i = 0; i < fig_list_->count(); i++)      // (its row, so that its options, the folder among them, are the ones shown)
+        if (fig_list_->item(i)->data(Qt::UserRole).toString() == "boxset") fig_list_->setCurrentRow(i);
+    set_current_tab(PLOTS);
+    changed();
+}
+
 void JobTabs::set_data_root(const std::string& root) {
     root_edit_->setText(qs(root));
     root_changed();

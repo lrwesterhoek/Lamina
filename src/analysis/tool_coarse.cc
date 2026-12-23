@@ -449,7 +449,7 @@ std::string write_output(const std::string& root_in, const std::vector<int>& lev
         }
         for (auto& o : outs) {
             const std::string final = o.path.substr(0, o.path.size() - std::string(".partial").size());
-            fs::rename(o.path, final);
+            put_in_place(o.path, final);
             json::object rec;
             rec["size"] = st.size;
             rec["mtime_ns"] = st.mtime_ns;

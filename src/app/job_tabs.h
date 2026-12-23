@@ -105,11 +105,12 @@ public:
     std::function<void()> on_save;                     // the jobs changed: keep them
     std::function<void()> run_setup;                   // Setup...
     std::function<void(int)> run_setup_page;           // Setup at a page (a banner's Build the programs: page 1)
-    std::function<void()> run_twin;                    // the file page's Lattice twin of a TNG box... (twin_dialog.cc)
+    std::function<void()> run_twin;                    // New simulation..., on the Data tab and beside the Cells row (twin_dialog.cc)
     void use_twin_snapshot(const std::string& snapshot, const std::string& output_dir);   // ... its snapshots here
     bool use_zoom(const std::string& folder);          // ... a zoom's last snapshot, around its cluster (zoom_dialog.cc)
     std::function<void()> run_quijote;                 // the Data tab's Quijote box... (quijote_dialog.cc)
     void use_simulation(const std::string& sim);       // the Grids page on a simulation of the data root, its last snapshot
+    void use_box_set(const std::string& folder);       // the Plots tab on the voids of a set of boxes
     std::function<std::vector<std::string>()> custom_output_dirs;
     std::function<void(bool)> on_advanced_switched;    // the Advanced switch changed (the menu item follows)
     std::function<void()> on_refreshed;                // after each refresh (the Run menu follows the buttons)

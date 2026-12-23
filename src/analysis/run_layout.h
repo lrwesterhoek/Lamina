@@ -20,7 +20,8 @@ namespace json = boost::json;
 
 // the kinds of simulation, in the order the menus list them
 enum class Kind { tng, twin, gpc, zoom, box_set, quijote, other, custom, opened };
-const char* kind_title(Kind k);                 // "TNG", "Twins", "1 Gpc boxes", ...
+const char* kind_title(Kind k);                 // "TNG", "Twins", "1 Gpc boxes", ... (a heading)
+const char* kind_name(Kind k);                  // "TNG", "Twin", "1 Gpc box", ... (of one run)
 const char* kind_key(Kind k);                   // "tng", "twin", "gpc", ... (lamina runs list --json)
 
 // One simulation: a folder with snapshots or grids in it.
@@ -52,6 +53,27 @@ std::optional<int> own_number(const Run& r, int number);     // the run's own sn
 std::string snapshot_file(const Run& r, int own);            // <folder>/output/snapshot_NNN.hdf5
 std::vector<int> snapshots_there(const Run& r);              // the own numbers of the snapshot files on disk
 std::string snapdir(const Run& r, int own);                  // <folder>/snapdir_NNN
+
+// A set of boxes (lamina box-set): one box's table of a kind (population, profiles, voids) at redshift z and smoothing
+// 'sigma' (Mpc), and whether the box in 'dir' has them all
+std::string box_table(const std::string& dir, double z, double sigma, const std::string& what);
+bool box_done(const std::string& dir, const std::vector<double>& redshifts, const std::vector<double>& smooth_mpc);
+
+// A run's folder while a program writes the run into it: lamina twin, zoom and box-set hold a lock on '<folder>/.running',
+// which the system lets go of however they end. Where the file system has no locks the run goes ahead without one.
+class FolderHold {
+public:
+    FolderHold(const std::string& folder, const std::string& program);     // throws std::runtime_error: another one has it
+    ~FolderHold();
+    FolderHold(const FolderHold&) = delete;
+    FolderHold& operator=(const FolderHold&) = delete;
+
+private:
+    std::string path_;
+    int fd_ = -1;
+};
+std::string running_in(const std::string& folder);           // "lamina twin, process 1234"; '' nothing runs there
+void refuse_running(const std::string& folder);              // throws as FolderHold does, and holds nothing
 
 // the settings sidecar of a run's grids made with 'flags' (its own when empty), as the app's Grids tab writes one:
 // lengths in Mpc, the snapshot, the initial conditions and the cells

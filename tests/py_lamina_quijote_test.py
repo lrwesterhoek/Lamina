@@ -392,7 +392,7 @@ def t_options():
     # --delete-source: what was read and no more
     (Path(a) / "snapdir_004/notes.txt").write_text("mine")
     quijote(a, "-o", root / "del", "--snapshots", "4", "--delete-source")
-    left = sorted(str(p.relative_to(a)) for p in Path(a).rglob("*") if p.is_file())
+    left = sorted(p.relative_to(a).as_posix() for p in Path(a).rglob("*") if p.is_file())
     assert left == ["snapdir_000/" + f"snap_000.{i}.hdf5" for i in range(8)] + \
         ["snapdir_003/" + f"snap_003.{i}.hdf5" for i in range(8)] + ["snapdir_004/notes.txt"], left
     assert (sim(root / "del", "s8_p-7") / "snapdir_099/combined_099.hdf5").is_file()
@@ -403,11 +403,13 @@ def t_get():
     assert j["folders"] == ["/Snapshots/fiducial/0/snapdir_004/"] and j["into"] == "/x y/Quijote/fiducial/0"
     assert 1.4 < j["gigabytes"] < 1.6 and j["url"].startswith("https://app.globus.org/file-manager?origin_id=" + j["collection"])
     assert j["url"].endswith("&origin_path=%2FSnapshots%2Ffiducial%2F0%2F")
-    assert j["commands"][-1].endswith("\"$HERE\":'/x y/Quijote/fiducial/0/snapdir_004/'"), j["commands"]
+    end = '"${HERE}:/x y/Quijote/fiducial/0/snapdir_004/"' if os.name == "nt" else "\"$HERE\":'/x y/Quijote/fiducial/0/snapdir_004/'"
+    assert j["commands"][-1].endswith(end), j["commands"]
     j = json.loads(quijote("--get", "Mnu_p/3", "--snapshots", "0,4", "--with-ics", "--json"))
     assert [f.split("/")[-2] for f in j["folders"]] == ["snapdir_000", "snapdir_004", "ICs"]
     out = quijote("--get", "fiducial_HR/5", "-o", "/data")
     assert "/data/Quijote/download/fiducial_HR/5" in out and "Globus Connect Personal" in out, out
+    assert "./lamina quijote '/data/Quijote/download/fiducial_HR/5' -o '/data'" in out, out        # (the line after it works as it is)
     out = quijote("--get", "BSQ/1", "--with-ics", "--snapshots", "10")
     assert "/Snapshots/BSQ/1/ICs/" in out and "the snapshots you want of /Snapshots/BSQ/1/" in out, out
     refuse("no set 'nonsense'", "--get", "nonsense/0")
@@ -533,7 +535,7 @@ def t_end_to_end():
         out = root / k
         quijote(folder, "-o", out, *extra)
         env = {"LAMINA_DATA_ROOT": str(out), "PYTHON": sys.executable}
-        run("bash", REPO / "scripts/run_ps_dtfe.sh", "-s", "Quijote-fiducial-0", "-g", "48", "99", env=env, timeout=300)
+        run(shutil.which("bash") or "bash", REPO / "scripts/run_ps_dtfe.sh", "-s", "Quijote-fiducial-0", "-g", "48", "99", env=env, timeout=300)
         s = sim(out, "fiducial-0") / "snapdir_099"
         grids = s / "ps_output"
         data[k] = np.fromfile(f"{grids}.a_den", "f4")
@@ -567,39 +569,47 @@ def t_app():
         return json.loads(p.stdout)
     d = window()
     into = data / "Quijote" / "download"
-    assert d["download"]["into"] == str(into / "fiducial" / "0") and "snapdir_004: about 1.5 GB" in d["labels"]["needs"], d["labels"]
-    assert not d["buttons"]["Set it up in the run panel"] and not d["buttons"]["Use it on the Grids tab"], d["buttons"]
-    d = window(set="Om_p", run="4", snapdir_002=True, ics=True)
-    assert all(w in d["labels"]["needs"] for w in ("/Om_p/4/snapdir_002", "/Om_p/4/snapdir_004", "/Om_p/4/ICs")), d["labels"]
-    d = window(set="BSQ", run="1")
-    assert "numbers its snapshots differently" in d["labels"]["needs"] and not d["buttons"]["Copy as commands"], d["labels"]
-    assert d["labels"]["needs"].endswith("into " + str(into / "BSQ" / "1")), d["labels"]
+    def on(d, name):
+        b = d["window"]["buttons"][name]
+        return b["enabled"] and not b["hidden"]
+    assert d["download"]["into"] == str(into / "fiducial" / "0") and "snapdir_004: about 1.5 GB" in d["window"]["needs"], d["window"]
+    assert not on(d, "run") and not on(d, "queue") and not on(d, "use") and "No snapshot of this box has been downloaded" in d["window"]["line"], d["window"]
+    d = window(run_no="")                                              # no half paths without a number
+    assert d["window"]["needs"] == "Give the box's number first." and not on(d, "copy") and not on(d, "run"), d["window"]
+    d = window(set="Om_p", run_no="4", snapdir_002=True, ics=True)
+    assert all(w in d["window"]["needs"] for w in ("/Om_p/4/snapdir_002", "/Om_p/4/snapdir_004", "/Om_p/4/ICs")), d["window"]
+    d = window(set="BSQ", run_no="1")
+    assert "numbers its snapshots differently" in d["window"]["needs"] and not on(d, "copy"), d["window"]
+    there = (into / "BSQ" / "1").as_posix()            # as Globus names it: '/D/x' for Windows' 'D:/x'
+    assert d["window"]["needs"].endswith("into " + (f"/{there[0]}{there[2:]}" if os.name == "nt" else there)), d["window"]
     d = window(data_root="")
-    assert "Choose the folder to download into first" in d["labels"]["needs"] and not d["buttons"]["Copy as commands"], d["labels"]
+    assert "Choose the folder to download into first" in d["window"]["needs"] and not on(d, "copy"), d["window"]
     d = window(set="fiducial_HR", ics=True, **{f"snapdir_00{i}": True for i in range(5)}, grab=str(root / "window.png"))
-    assert "64 GB" in d["labels"]["needs"] and not d["cut"], d          # the window grows with its text
+    assert "64 GB" in d["window"]["needs"] and not d["cut"], d          # the window grows with its text
     Q.make(into, "Om_p", "4", n=8, blosc=False, snaps=(2, 4), omega_m=0.3275)
-    d = window(set="Om_p", run="4", set_up=True)
-    assert "snapdir_004 (8 files" in d["labels"]["found"] and d["job"]["kind"] == "quijote", d["labels"]
+    d = window(set="Om_p", run_no="4", run=True)
+    assert "snapdir_004 (8 files" in d["found"] and d["job"]["kind"] == "quijote", d["window"]
+    assert d["job"]["summary"] == "Set up Quijote-Om_p-4" and not d["job"]["problems"], d["job"]
     for st in d["job"]["steps"]:                                    # the run panel's steps, run here
         run(*st["argv"])
-    d = window(set="Om_p", run="4", use=True)
-    assert "is set up in" in d["labels"]["result"] and d["use"]["spec"]["sim"] == "Quijote-Om_p-4", d["labels"]
+    d = window(set="Om_p", run_no="4", use=True)
+    assert "is set up in" in d["window"]["line"] and d["use"]["spec"]["sim"] == "Quijote-Om_p-4", d["window"]
     assert d["use"]["spec"]["snapshots"] == [99] and d["use"]["spec"]["data_root"] == str(data), d["use"]
     # what has arrived is set up, whatever is ticked (the ticks go back to z = 0 with each window); a folder that is a link
     Q.make(root / "disk", "h_p", "2", n=8, blosc=False, ics=False, snaps=(2,), h=0.6911)
     (into / "h_p").mkdir()
     (root / "disk/h_p").rename(root / "disk/elsewhere")
-    (into / "h_p" / "2").symlink_to(root / "disk/elsewhere/2")
-    d = window(set="h_p", run="2", set_up=True)
+    if os.name == "nt": (root / "disk/elsewhere/2").rename(into / "h_p" / "2")      # (links need a right of their own there)
+    else: (into / "h_p" / "2").symlink_to(root / "disk/elsewhere/2")
+    d = window(set="h_p", run_no="2", run=True)
     box = sim(data, "h_p-2")
     for st in d["job"]["steps"]:
         run(*st["argv"])
     assert [p.name for p in box.glob("snapdir_*")] == ["snapdir_050"], list(box.iterdir())
     # one that stopped half way is not set up
     (box / "quijote.json").unlink()
-    d = window(set="h_p", run="2")
-    assert "has not finished" in d["labels"]["result"] and not d["buttons"]["Use it on the Grids tab"], d["labels"]
+    d = window(set="h_p", run_no="2")
+    assert "has not finished" in d["window"]["line"] and not on(d, "use"), d["window"]
     # the Data tab does not ask TNG's API for it
     p = subprocess.run([str(LAMINA), "job", "data"], capture_output=True, text=True, timeout=60, env={**os.environ, "LAMINA_REPO": str(REPO)},
                        input=json.dumps([{"data_root": str(data), "sim": "Quijote-Om_p-4", "snapshots": [67], "download_snapshots": True}]))

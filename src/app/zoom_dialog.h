@@ -1,58 +1,61 @@
-// The twin dialog's "Zoom in on a cluster...": 'lamina zoom' made from a form. It lists a finished twin's clusters
-// ('lamina zoom <twin> --list --json', in the background), says what a zoom of the chosen one takes ('--write-only') and
-// hands the run to the run panel, and a finished zoom to the Grids tab, set for the density around the cluster.
+// The Zoom in on a cluster window: 'lamina zoom' made from a form, on a finished twin or 1 Gpc box (twin_dialog.h). It lists the
+// box's clusters ('lamina zoom <run> --list --json', in the background; at once when they have been searched before), says what a
+// zoom on the chosen one needs ('--write-only', which traces its matter back) and hands a finished zoom to the Grids tab,
+// set for the density around the cluster. Opened from the Simulations menu and the New simulation window.
 #pragma once
 #include <functional>
+#include <memory>
 #include <string>
-#include <vector>
 
-#include <QDialog>
-
-#include "run_panel.h"
+#include "sim_window.h"
 
 class QComboBox;
-class QLabel;
-class QLineEdit;
-class QProcess;
-class QPushButton;
 class QTableWidget;
 
 namespace lamina::app {
 
-struct ZoomSettings {
-    std::string twin, folder, redshifts = "0";
-    int halo = 1, refine = 4;
-    std::vector<std::string> argv(const std::string& lamina) const;    // lamina zoom <twin> --halo ...
-};
-std::string zoom_folder_default(const std::string& twin, int halo, int refine);   // lamina zoom's own, beside the twin: <twin>-zoom-halo1-4x
-JobToRun zoom_job(const ZoomSettings& z, const std::string& lamina);              // goes on with a run that stopped
-
-class ZoomDialog : public QDialog {
+class ZoomDialog : public SimWindow {
 public:
-    ZoomDialog(QWidget* parent, const std::string& twin);
+    ZoomDialog(QWidget* parent, const std::string& data_root, const std::string& twin = "");
     ~ZoomDialog() override;
 
-    std::function<bool(JobToRun)> start_job;       // the run panel's start
     std::function<void(const std::string&)> use_zoom;      // a finished zoom's folder, to the Grids tab
     std::function<void(bool)> searching;           // a cluster search starts / has ended (it needs memory)
-    ZoomSettings settings() const;
+    void choose_twin(const std::string& folder);
+    simjobs::ZoomSettings settings() const;
     void find_clusters();                          // in the background; the table when it is done
     void estimate();
-    void wait();                                   // for the tests: until the background program has ended
+
+    std::shared_ptr<simjobs::SimJob> job() const override { return std::make_shared<simjobs::ZoomSettings>(settings()); }
+    void set_data_root(const std::string& root) override;
+    void runs_changed() override;
+    void wait() override { ask_->wait(); }
 
 private:
-    void refresh();
-    void run(const std::vector<std::string>& args, bool list);
-    void ended(int code, bool list);
+    Found found(const simjobs::SimJob& job) const override;
+    void update_rows() override;
+    void fill_twins(const std::string& keep);
+    void twin_changed();
+    void default_folder();
     void show_clusters(const std::string& text);
+    void end_search();
+    void drop_estimate();                          // of another cluster or refinement
+    std::string twin() const;
+    std::string snapshot_now() const;              // the file its clusters are in, with its stamp
 
-    QLineEdit *twin_, *folder_, *redshifts_;
-    QComboBox* refine_;
+    std::string data_root_;
+    QComboBox *twin_, *refine_;
+    QLineEdit *folder_, *redshifts_;
     QTableWidget* table_;
-    QLabel* result_;
-    QPushButton *find_, *estimate_, *run_, *use_;
-    QProcess* proc_ = nullptr;
-    bool folder_edited_ = false;
+    QLabel *table_note_;
+    RowText* needs_;
+    QPushButton *find_, *estimate_, *use_, *draw_;
+    Ask* ask_;
+    bool folder_edited_ = false, filling_ = false, searching_ = false, estimating_ = false;
+    bool runs_changed_ = false;                    // while lamina was asked something: the list is made again after that
+    int snapshot_ = -1;                            // the one the table's clusters are counted in, by number
+    std::string listed_;                           // snapshot_now() of the table
+    QString at_z_, said_;                          // its redshift; why there is no table
 };
 
 }  // namespace lamina::app

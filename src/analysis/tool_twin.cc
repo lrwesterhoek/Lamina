@@ -19,6 +19,7 @@
 #include <cstdlib>
 #include <complex>
 #include <cstdio>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -48,6 +49,7 @@
 #include "h5util.h"
 #include "keep_awake.h"
 #include "proc.h"
+#include "run_layout.h"
 #include "tools.h"
 #include "treepm.h"
 #include "twin_pm.h"
@@ -61,6 +63,36 @@ namespace fs = std::filesystem;
 void say(const std::string& s) { std::cerr << s << std::endl; }
 
 // TNG's cosmology (Planck 2015)
+constexpr double kSameOutput = 1e-5;       // relative, in the scale factor: twin.json used to keep six digits of a redshift
+bool snapshot_name(const fs::path& p) { return p.filename().string().rfind("snapshot_", 0) == 0 && p.extension() == ".hdf5"; }
+
+// --reuse-ics over an earlier run of the same twin: its snapshots (and Gadget-4's restart files) are out of the way while
+// the new run goes, since one that is cut off would look finished with them among its own; they go once it is done
+const std::string kEarlier = ".earlier";
+void set_aside(const fs::path& output, const std::function<void(const std::string&)>& say) {
+    std::error_code ec;
+    std::vector<fs::path> old;
+    int snapshots = 0;
+    for (const auto& e : fs::directory_iterator(output, ec))
+        if (snapshot_name(e.path())) old.push_back(e.path()), ++snapshots;
+        else if (e.path().filename() == "restartfiles") old.push_back(e.path());
+    for (const fs::path& p : old) {
+        const fs::path to = p.string() + kEarlier;
+        if (fs::exists(to)) fs::remove_all(p);             // (of a second run that was cut off)
+        else fs::rename(p, to);
+    }
+    if (snapshots) say("  the earlier run's snapshots are kept as output/snapshot_NNN.hdf5" + kEarlier + " until this run is done, then deleted");
+}
+void drop_earlier(const fs::path& output) {
+    std::error_code ec;
+    std::vector<fs::path> old;
+    for (const auto& e : fs::directory_iterator(output, ec))
+        if (snapshot_name(e.path().stem()) || e.path().stem() == "restartfiles")
+            if (e.path().extension() == kEarlier) old.push_back(e.path());
+    for (const fs::path& p : old) fs::remove_all(p, ec);
+}
+
+bool same_dark_energy(const DarkEnergy& a, const DarkEnergy& b) { return std::abs(a.w0 - b.w0) < 1e-5 && std::abs(a.wa - b.wa) < 1e-5; }
 constexpr double kOm = 0.3089, kOb = 0.0486, kOl = 0.6911, kH = 0.6774, kS8 = 0.8159, kNs = 0.9667;
 
 std::vector<double> parse_list(const std::string& s) {
@@ -68,7 +100,18 @@ std::vector<double> parse_list(const std::string& s) {
     std::stringstream ss(s);
     std::string t;
     while (std::getline(ss, t, ','))
-        if (!t.empty()) v.push_back(std::stod(t));
+        if (t.find_first_not_of(" \t") != std::string::npos) {
+            // (the whole word: "0;1" is not z = 0)
+            size_t used = 0;
+            double x = 0.;
+            try {
+                x = std::stod(t, &used);
+            } catch (const std::exception&) {
+                used = 0;
+            }
+            if (!used || t.find_first_not_of(" \t", used) != std::string::npos) throw std::runtime_error("'" + t + "' is not a number: give the numbers with commas in between");
+            v.push_back(x);
+        }
     return v;
 }
 
@@ -406,7 +449,20 @@ void add_swift_fields(const std::string& file) {
 }
 }  // namespace
 
+// 'lamina twin <folder> --hold COMMAND...' (run_twin.sh): the command in this program's place, with the folder held for as
+// long as it goes, as lamina's own runs hold theirs
+static int run_held(const std::string& folder, char** command) {
+    try {
+        const runs::FolderHold hold(folder, "run_twin.sh");
+        ::execvp(command[0], command);
+        throw std::runtime_error(std::string(command[0]) + " did not start: " + std::strerror(errno));
+    } catch (const std::exception& e) {
+        return say(std::string("lamina twin: ") + e.what()), 1;
+    }
+}
+
 int run_twin(int argc, char** argv) {
+    if (argc > 3 && std::string(argv[2]) == "--hold") return run_held(argv[1], argv + 3);
     std::string folder, sim = "TNG300", redshifts = "0", sim_dir, snaps, monofonic = "monofonIC", gadget = "Gadget4",
                 swift = "swift", code = "gadget4", check, transfer = "CLASS", accuracy = kAccuracyDefault,
                 timesplit = kTimesplitDefault, swift_ics, pm_arg = kPmFactorDefault, launcher = "auto";
@@ -421,7 +477,7 @@ int run_twin(int argc, char** argv) {
     double pm_a_lin = 0.1, pm_filter_a = 0.1, pm_offset = -1.;
     DarkEnergy de;
     bool no_dark_energy = false;
-    bool write_only = false, ics_only = false, reuse_ics = false, invert = false;
+    bool write_only = false, ics_only = false, reuse_ics = false, invert = false, plan = false;
     po::options_description opts(
         "lamina twin <folder> [--sim TNG300|TNG100|TNG50|Gpc] [--particles N] [--redshifts LIST | --redshifts-of DIR]\n\n"
         "A twin of a TNG box started from a cubic lattice, for PS-DTFE's curved cells (TNG itself starts from a glass): "
@@ -490,6 +546,7 @@ int run_twin(int argc, char** argv) {
         ("ics-only", po::bool_switch(&ics_only), "make (and check) the initial conditions, do not run the N-body code")
         ("reuse-ics", po::bool_switch(&reuse_ics), "keep an existing ics/ics.hdf5 instead of running monofonIC again")
         ("write-only", po::bool_switch(&write_only), "write the settings and run_twin.sh only")
+        ("plan", po::bool_switch(&plan), "say what the run needs (memory, disk) and stop: nothing is written")
         ("swift-ics", po::value(&swift_ics), "add what SWIFT needs (PartType1/Masses, NumPart_Total_HighWord) to this "
                                              "Gadget HDF5 IC file and stop (run_twin.sh does it for --code swift)");
     po::options_description hidden;
@@ -539,6 +596,11 @@ int run_twin(int argc, char** argv) {
             if (!vm.count("seed")) seed = p->seed;
             if (!particles) particles = p->particles;
         }
+        // (run_twin.sh and the steps below start them from the twin's folder)
+        for (std::string* p : {&monofonic, &gadget, &swift})
+            if (fs::path(*p).has_parent_path()) *p = fs::absolute(*p).generic_string();
+        for (std::string* p : {&check, &sim_dir})                      // (the run goes on in the twin's folder)
+            if (!p->empty()) *p = fs::absolute(*p).generic_string();
         if (particles < 8 || particles % 2)
             throw std::runtime_error("--particles must be even (monofonIC's NGENIC field matches TNG's only at even sizes)");
         if (!lpt) lpt = zstart <= 100. ? 3 : 2;
@@ -602,6 +664,10 @@ int run_twin(int argc, char** argv) {
         if (!nodes) nodes = code == "gadget4" ? batch_job::nodes() : 1;
         if (vm.count("memory-gb") && !(memory_arg > 0)) throw std::runtime_error("--memory-gb takes a size in GB");
         if (resume && code == "swift") throw std::runtime_error("--continue is for --code gadget4, pm and tree (SWIFT: its own --restart)");
+        // the folder is this run's own while it goes (a restart file of a run that is still going is no stopped run's)
+        std::optional<runs::FolderHold> hold;
+        if (std::error_code ec; plan) runs::refuse_running(folder);
+        else if (fs::is_directory(folder, ec)) hold.emplace(folder, "lamina twin");
         // the particle-mesh run's restart file: --continue takes its settings, and refuses other ones given with it
         const fs::path pm_restart = fs::absolute(folder) / "pm" / "restart.hdf5";
         PmRestart at;
@@ -621,10 +687,11 @@ int run_twin(int argc, char** argv) {
                                                    std::tuple{"pm-filter-a", pm_filter_a, at.a_filter},
                                                    std::tuple{"pm-offset", pm_offset, at.offset}})
                 if (vm.count(name) && std::abs(given - had) > 1e-9) throw other(std::string("--") + name + " " + std::to_string(had));
-            if (std::abs(at.omega_l - omega_de) > 1e-9 || at.de.w0 != de.w0 || at.de.wa != de.wa)
+            if (std::abs(at.omega_l - omega_de) > 1e-9 || !same_dark_energy(at.de, de))
                 throw other("the dark energy (--w0 " + std::to_string(at.de.w0) + " --wa " + std::to_string(at.de.wa) +
                             (at.omega_l > 0 ? ")" : " --no-dark-energy)"));
             pm_steps = at.steps, pm_a_lin = at.a_lin, pm_filter_a = at.a_filter, pm_offset = at.offset;
+            de = at.de;                      // (twin.json has it rounded)
         } else if (code == "pm" && !write_only && !ics_only && fs::exists(pm_restart)) {
             throw std::runtime_error("a stopped run's restart file is there (" + pm_restart.string() + "): --continue goes on "
                                      "from it; delete it to start over");
@@ -641,10 +708,11 @@ int run_twin(int argc, char** argv) {
                 throw std::runtime_error(tree_restart.string() + " is of a run with other settings (delete it to start over)");
             if (vm.count("accuracy") && (tree_at.alpha != tol->force_acc || tree_at.eta != tol->int_acc || tree_at.max_step != tol->max_step))
                 throw std::runtime_error(tree_restart.string() + " is of a run with another --accuracy (delete it to start over)");
-            if (std::abs(tree_at.omega_l - omega_de) > 1e-9 || tree_at.de.w0 != de.w0 || tree_at.de.wa != de.wa)
+            if (std::abs(tree_at.omega_l - omega_de) > 1e-9 || !same_dark_energy(tree_at.de, de))
                 throw std::runtime_error(tree_restart.string() + " is of a run with other dark energy (--w0 " + std::to_string(tree_at.de.w0) + " --wa " +
                                          std::to_string(tree_at.de.wa) + (tree_at.omega_l > 0. ? ")" : " --no-dark-energy)"));
             soft = tree_at.softening;
+            de = tree_at.de;
         } else if (code == "tree" && !write_only && !ics_only && fs::exists(tree_restart)) {
             throw std::runtime_error("a stopped run's restart file is there (" + tree_restart.string() + "): --continue goes on from it; delete it to start over");
         }
@@ -685,12 +753,12 @@ int run_twin(int argc, char** argv) {
         if (stopped) {
             // (a stopped run that had itself gone on from a snapshot has the outputs after it)
             if (at.first_output > 0)
-                zs.erase(std::remove_if(zs.begin(), zs.end(), [&](double z) { return 1. / (1. + z) <= at.a_start * (1. + 1e-6); }), zs.end());
+                zs.erase(std::remove_if(zs.begin(), zs.end(), [&](double z) { return 1. / (1. + z) <= at.a_start * (1. + kSameOutput); }), zs.end());
             std::vector<double> had;   // the stopped run's outputs, high z to low
             for (double a : at.out_a) had.push_back(1. / a - 1.);
             std::sort(had.begin(), had.end(), std::greater<double>());
             bool same = had.size() == zs.size();
-            for (size_t i = 0; same && i < zs.size(); ++i) same = std::abs(had[i] - zs[i]) < 1e-6 * (1. + had[i]);
+            for (size_t i = 0; same && i < zs.size(); ++i) same = std::abs(had[i] - zs[i]) < kSameOutput * (1. + had[i]);
             if ((vm.count("redshifts") || vm.count("redshifts-of")) && !same)
                 throw std::runtime_error(pm_restart.string() + " is of a run with other output redshifts (delete it to start over)");
             zs = had;
@@ -701,7 +769,7 @@ int run_twin(int argc, char** argv) {
             for (double a : tree_at.out_a) had.push_back(1. / a - 1.);
             std::sort(had.begin(), had.end(), std::greater<double>());
             bool same = had.size() == zs.size();
-            for (size_t i = 0; same && i < zs.size(); ++i) same = std::abs(had[i] - zs[i]) < 1e-6 * (1. + had[i]);
+            for (size_t i = 0; same && i < zs.size(); ++i) same = std::abs(had[i] - zs[i]) < kSameOutput * (1. + had[i]);
             if ((vm.count("redshifts") || vm.count("redshifts-of")) && !same)
                 throw std::runtime_error(tree_restart.string() + " is of a run with other output redshifts (delete it to start over)");
             zs = had;
@@ -731,7 +799,7 @@ int run_twin(int argc, char** argv) {
                                              ": give the options it was made with");
             }
             last = last_snapshot(root / "output", box, double(particles) * particles * particles, kOm, omega_de, de);
-            zs.erase(std::remove_if(zs.begin(), zs.end(), [&](double z) { return 1. / (1. + z) <= last.a * (1. + 1e-6); }), zs.end());
+            zs.erase(std::remove_if(zs.begin(), zs.end(), [&](double z) { return 1. / (1. + z) <= last.a * (1. + kSameOutput); }), zs.end());
             if (zs.empty())
                 throw std::runtime_error("no output redshift after the last snapshot, " + last.file.string() + " (z = " +
                                          std::to_string(1. / last.a - 1.) + "): give later ones with --redshifts");
@@ -744,8 +812,9 @@ int run_twin(int argc, char** argv) {
         if (resume && code == "gadget4" && !fs::is_directory(root / "output" / "restartfiles"))
             throw std::runtime_error("no restart files in " + (root / "output" / "restartfiles").string() + " to continue from");
         // the settings are written once: a run that continues keeps them (Gadget-4 was compiled with its Config.sh)
+        bool keep_settings = false;
         auto put = [&](const fs::path& p, const std::string& text) {
-            if (!resume) write_file(p, text);
+            if (!resume && !plan && !keep_settings) write_file(p, text);
         };
         // a twin and its mirror each keep a folder of their own: the second would overwrite the first's ICs and snapshots
         if (const auto old = read_json_file((root / "twin.json").string()); old && old->is_object()) {
@@ -754,9 +823,33 @@ int run_twin(int argc, char** argv) {
                 throw std::runtime_error(root.string() + " holds " + (invert ? "a twin that is not inverted" : "an inverted twin (--invert)") +
                                          ": give the " + (invert ? "mirror" : "twin") + " a folder of its own");
         }
-        fs::create_directories(root / "ics");
-        fs::create_directories(root / code);
-        fs::create_directories(root / "output");
+        // (as lamina zoom: a finished run is not written over, unless --reuse-ics asks for the same twin once more)
+        std::string there;
+        if (std::error_code ec; !resume && !plan && fs::is_directory(root / "output", ec))
+            for (const auto& e : fs::directory_iterator(root / "output", ec))
+                if (snapshot_name(e.path())) there = e.path().filename().string();
+        if (!there.empty() && !ics_only && !reuse_ics)
+            throw std::runtime_error(root.string() + " holds a twin's snapshots already (output/" + there + "): give the new one another folder, or delete them" +
+                                     (code == "pm" || (code == "gadget4" && fs::is_directory(root / "output" / "restartfiles")) ? "; --continue goes on with a run that stopped" : "") +
+                                     "; --reuse-ics runs it again from its own initial conditions and replaces them");
+        const bool stopped_one = fs::exists(pm_restart) || fs::exists(tree_restart) || fs::is_directory(root / "output" / "restartfiles");
+        if (!resume && !plan && (!there.empty() || (ics_only && stopped_one))) {       // the same twin only
+            const auto own = read_json_file((root / "twin.json").string());
+            const json::object* t = own ? own->if_object() : nullptr;
+            auto same = [&](const char* k, double v, double digits = 0) {
+                const json::value* had = t ? t->if_contains(k) : nullptr;
+                return had && had->is_number() && std::abs(had->to_number<double>() - v) <= digits * std::abs(v);
+            };
+            const json::value* tr = t ? t->if_contains("transfer") : nullptr;
+            if ((t || ics_only) && !(same("box_mpc_h", box, 1e-5) && same("seed", double(seed)) && same("particles", particles) && same("zstart", zstart, 1e-5) && same("lpt_order", lpt) &&
+                                     (!tr || *tr == json::string(transfer))))
+                throw std::runtime_error(root.string() + " holds a run of another twin (twin.json): give the options it was made with (--sim, --box, --seed, "
+                                         "--particles, --zstart, --lpt, --transfer), or another folder");
+            keep_settings = ics_only;          // (its own initial conditions once more: its settings stay as they are)
+        }
+        if (!plan && !hold) fs::create_directories(root), hold.emplace(root.string(), "lamina twin");
+        if (!plan)
+            for (const std::string& d : {std::string("ics"), keep_settings ? std::string("ics") : code, std::string("output")}) fs::create_directories(root / d);
         const fs::path ics = root / "ics" / "ics.hdf5";
         const double spacing = box / particles;
         const double n3 = double(particles) * particles * particles;
@@ -792,6 +885,7 @@ int run_twin(int argc, char** argv) {
             throw std::runtime_error("--code tree needs a finer mesh than " + std::to_string(pm) + "^3 (at least 25 a side): more --particles or a larger --pm-factor");
         char num[64];
         auto f6 = [&](double v) { std::snprintf(num, sizeof num, "%.6g", v); return std::string(num); };
+        auto f9 = [&](double v) { std::snprintf(num, sizeof num, "%.9g", v); return std::string(num); };   // (what --continue is given again)
 
         std::ostringstream conf;
         conf << "# written by lamina twin: " << sim << " on a " << particles << "^3 lattice"
@@ -806,7 +900,7 @@ int run_twin(int argc, char** argv) {
              << "[random]\ngenerator = NGENIC\nseed = " << seed << "\n\n[execution]\nNumThreads = " << threads << "\n\n"
              << "[output]\nformat = gadget_hdf5\nfilename = " << ics.string() << "\nUseLongids = "
              << (n3 >= 4294967295. ? "true" : "false") << "\n";
-        put(root / "ics" / "monofonic.conf", conf.str());
+        if (!resume && !plan) write_file(root / "ics" / "monofonic.conf", conf.str());
 
         const double eps = soft * spacing;
         const MemoryEstimate mem = code == "pm"   ? MemoryEstimate{pm_memory_gb(n3, pm, threads), pm_memory_gb(n3, pm, threads)}
@@ -814,6 +908,8 @@ int run_twin(int argc, char** argv) {
                                                 : memory_gb(n3, pm, mem_ranks);
         const double need_gb = mem.likely;
         std::string runline;
+        // (run_twin.sh from an AppImage: this program's path there is gone once the app closes)
+        const std::string own = in_appimage() ? "\"$LAMINA\"" : "";
         const std::vector<std::string> launch = code == "gadget4" ? mpi_launch(launcher, ranks) : std::vector<std::string>();
         const std::string launch_text = shell_join(launch);
         if (code == "gadget4") {
@@ -859,7 +955,7 @@ int run_twin(int argc, char** argv) {
                        "# Gadget-4 writes each output at the nearest point of its largest-timestep grid (a = 0.5 came out as\n"
                        "# 0.496): read the snapshot's Header/Time. Uncomment for outputs at the exact times (not tested here):\n"
                        "#OUTPUT_NON_SYNCHRONIZED_ALLOWED\n");
-            runline = launch_text + " " + shell_quote(gadget) + " gadget4/param.txt > gadget4/run.log 2>&1\n"
+            runline = "\"${hold[@]}\" " + launch_text + " " + shell_quote(gadget) + " gadget4/param.txt > gadget4/run.log 2>&1\n"
                       "# to continue a run stopped at a time limit: " + launch_text + " " + shell_quote(gadget) +
                       " gadget4/param.txt 1\n";
 #if defined(__APPLE__)
@@ -872,7 +968,7 @@ int run_twin(int argc, char** argv) {
                 for (char c : a) q += c == '\'' ? std::string("'\\''") : std::string(1, c);
                 return q + "'";
             };
-            runline = quote(self_exe_path()) + " twin";
+            runline = (own.empty() ? quote(self_exe_path()) : own) + " twin";
             bool folder_done = false;
             for (int i = 1; i < argc; ++i) {
                 const std::string a = argv[i];
@@ -880,6 +976,14 @@ int run_twin(int argc, char** argv) {
                 if (a == "--check" || a == "--check-grid") { ++i; continue; }
                 if (a.rfind("--check=", 0) == 0 || a.rfind("--check-grid=", 0) == 0) continue;
                 if (!folder_done && a == folder) { runline += " ."; folder_done = true; continue; }
+                bool path = false;                   // (as they are from any folder: this command starts in the twin's own)
+                for (const auto& [name, value] : {std::pair<std::string, const std::string&>{"--monofonic", monofonic}, {"--redshifts-of", sim_dir}})
+                    if (a == name || a.rfind(name + "=", 0) == 0) {
+                        runline += " " + quote(name) + " " + quote(value);
+                        i += a == name;
+                        path = true;
+                    }
+                if (path) continue;
                 runline += " " + quote(a);
             }
             runline += " --reuse-ics > " + code + "/twin.log 2>&1\n# to go on with a stopped run: the same command with --continue for "
@@ -913,7 +1017,7 @@ int run_twin(int argc, char** argv) {
               << "InitialConditions:\n  file_name: ../ics/ics.hdf5\n  periodic: 1\n  cleanup_h_factors: 1\n"
               << "  cleanup_velocity_factors: 1\n";
             put(root / "swift" / "params.yml", y.str());
-            runline = "(cd swift && '" + swift + "' --cosmology --self-gravity --threads=" + std::to_string(threads) +
+            runline = "(cd swift && \"${hold[@]}\" '" + swift + "' --cosmology --self-gravity --threads=" + std::to_string(threads) +
                       " params.yml > run.log 2>&1)\n";
         }
 
@@ -935,22 +1039,29 @@ int run_twin(int argc, char** argv) {
                                   (full_snapshots ? "false" : "true") + ",\n" : std::string())
            << "  \"cosmology\": {\"Omega_m\": " << kOm << ", \"Omega_b\": " << kOb << ", \"Omega_L\": " << omega_de
            << ", \"h\": " << kH << ", \"sigma_8\": " << kS8 << ", \"n_s\": " << kNs
-           << (lambda_twin ? std::string() : ", \"w0\": " + f6(de.w0) + ", \"wa\": " + f6(de.wa) +
+           << (lambda_twin ? std::string() : ", \"w0\": " + f9(de.w0) + ", \"wa\": " + f9(de.wa) +
                                                  ", \"sigma_8_run\": " + f6(s8_today)) << "},\n"
            << "  \"lattice\": {\"ids\": \"(i n + j) n + k\", \"tiles\": 1},\n  \"length_unit\": \"Mpc/h\",\n"
            << "  \"redshifts\": [";
-        for (size_t i = 0; i < zs.size(); ++i) js << (i ? ", " : "") << f6(zs[i]);
+        for (size_t i = 0; i < zs.size(); ++i) js << (i ? ", " : "") << f9(zs[i]);
         js << "],\n  \"ps_dtfe\": \"--periodic --mpc-unit 1 --ps-elements quadratic --ps-lattice-ids --ps-lagrangian-input ics/ics.hdf5\"\n}\n";
         put(root / "twin.json", js.str());
 
         std::ostringstream sh;
         // (in braces: bash reads all of it first, and 'lamina twin' writes this file again while it runs)
-        sh << "#!/usr/bin/env bash\n# written by lamina twin\nset -e\n{\ncd '" << root.string() << "'\n"
-           << "'" << monofonic << "' ics/monofonic.conf > ics/monofonic.log 2>&1\n";
-        if (code == "swift") sh << "'" << self_exe_path() << "' twin --swift-ics ics/ics.hdf5   # SWIFT reads per-particle masses\n";
+        sh << "#!/usr/bin/env bash\n# written by lamina twin\nset -e\n{\n";
+        if (!own.empty() && code != "gadget4")          // (before anything is made)
+            sh << ": \"${LAMINA:?set LAMINA to a lamina program outside the AppImage}\"\n"
+                  "LAMINA=$(command -v -- \"$LAMINA\") || { echo 'run_twin.sh: LAMINA is no program' >&2; exit 1; }\n"
+                  "case $LAMINA in /*) ;; *) LAMINA=$PWD/$LAMINA ;; esac\n";
+        sh << "cd '" << root.string() << "'\n'" << monofonic << "' ics/monofonic.conf > ics/monofonic.log 2>&1\n";
+        if (code == "swift") sh << (own.empty() ? "'" + self_exe_path() + "'" : own) << " twin --swift-ics ics/ics.hdf5   # SWIFT reads per-particle masses\n";
+        if (!built_in)                       // (lamina's own codes hold the folder themselves)
+            sh << "hold=(); [ ! -x " << shell_quote(self_exe_path()) << " ] || hold=(" << shell_quote(self_exe_path()) << " twin " << shell_quote(root.string())
+               << " --hold)   # no second run starts in this folder meanwhile\n";
         sh << runline << "exit 0\n}\n";
         put(root / "run_twin.sh", sh.str());
-        if (!resume) fs::permissions(root / "run_twin.sh", fs::perms::owner_exec, fs::perm_options::add);
+        if (!resume && !plan) fs::permissions(root / "run_twin.sh", fs::perms::owner_exec, fs::perm_options::add);
 
         say("lamina twin: " + std::string(invert ? "the mirror universe of " : "") + sim + " (box " + f6(box) + " Mpc/h, seed " + std::to_string(seed) + ") on a " +
             std::to_string(particles) + "^3 lattice, spacing " + f6(spacing) + " Mpc/h, " + std::to_string(zs.size()) +
@@ -958,7 +1069,7 @@ int run_twin(int argc, char** argv) {
             (last.number >= 0 ? last.file.filename().string() + " (z = " + f6(1. / last.a - 1.) + "), "
                               : "z = " + f6(zstart) + " (LPT order " + std::to_string(lpt) + "), ") + code + ", PM mesh " + std::to_string(pm) + "^3 (" + f6(pm_factor) +
             " x particles" + (pm_arg == "auto" ? ", auto" : "") + "), " +
-            (code == "pm" ? std::to_string(pm_steps) + " steps" : accuracy + " accuracy") + "; settings in " + root.string());
+            (code == "pm" ? std::to_string(pm_steps) + " steps" : accuracy + " accuracy") + (plan ? std::string() : "; settings in " + root.string()));
         if (!lambda_twin) {
             say("  dark energy: " + (no_dark_energy ? "none (the matter alone, H today " + f6(100 * kH * std::sqrt(kOm)) + " km/s/Mpc)"
                                                     : "w0 = " + f6(de.w0) + ", wa = " + f6(de.wa)) +
@@ -989,9 +1100,8 @@ int run_twin(int argc, char** argv) {
                                                " (twice that while one is replaced)" : std::string()) +
             "; " + g3(disk_gb) + " GB in all" + (make_ics ? " with the initial conditions" : going_on ? " still to be written" : ""));
         {
-            std::error_code ec;
-            const double free_gb = double(fs::space(root, ec).available) / 1e9;
-            if (!ec && disk_gb > free_gb && !write_only)
+            const double free_gb = disk_free_bytes(nearest_folder(root.string())) / 1e9;
+            if (free_gb > 0. && disk_gb > free_gb && !write_only)
                 say("  WARNING: only " + g3(free_gb) + " GB is free on that disk: " +
                     (going_on ? "make room" : "fewer --redshifts, or another folder"));
         }
@@ -1014,7 +1124,7 @@ int run_twin(int argc, char** argv) {
             // the open programs' memory would go to compressed memory and swap (on the system disk) for the whole run
             say("  WARNING: only about " + g3(avail) + " GB is free now (open programs hold the rest): quit them before "
                 "the run, or it will swap");
-        if (write_only) return 0;
+        if (write_only || plan) return 0;
         if (!ics_only) mind_the_power(say);
 
         if (code == "gadget4" && !ics_only) {   // Open MPI's shared memory for Gadget-4 (kOmpiShmemNote)
@@ -1090,6 +1200,7 @@ int run_twin(int argc, char** argv) {
             throw std::runtime_error("the twin's initial field does not match TNG's: the N-body run not started");
         if (code == "swift" && !resume) add_swift_fields(ics.string());
         if (ics_only) return 0;
+        if (!resume) set_aside(root / "output", say);
         if (code == "gadget4") {
             // stop with restart files before the batch job's time limit (Gadget-4 re-reads TimeLimitCPU on a restart)
             const double left = batch_job::seconds_left();
@@ -1152,7 +1263,7 @@ int run_twin(int argc, char** argv) {
                     std::vector<double> all_z = zs;
                     if (const json::value* v = t->if_contains("redshifts"); v && v->is_array())
                         for (const json::value& z : v->as_array())
-                            if (1. / (1. + z.to_number<double>()) <= last.a * (1. + 1e-6)) all_z.push_back(z.to_number<double>());
+                            if (1. / (1. + z.to_number<double>()) <= last.a * (1. + kSameOutput)) all_z.push_back(z.to_number<double>());
                     std::sort(all_z.begin(), all_z.end(), std::greater<double>());
                     (*t)["redshifts"] = json::array(all_z.begin(), all_z.end());
                     if (const json::value* v = t->if_contains("code"); v && *v != "pm") (*t)["continued_with"] = "pm";
@@ -1220,6 +1331,7 @@ int run_twin(int argc, char** argv) {
             run_logged({swift_exe, "--cosmology", "--self-gravity", "--threads=" + std::to_string(threads), "params.yml"},
                        root / "swift" / "run.log", "SWIFT");
         }
+        drop_earlier(root / "output");
         say("lamina twin: done; snapshots in " + (root / "output").string());
         return 0;
     } catch (const std::exception& e) {

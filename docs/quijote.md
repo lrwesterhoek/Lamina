@@ -5,8 +5,8 @@ simulations of 1000 Mpc/h (1.49 Gpc) boxes: 15000 with the same cosmology and di
 thousands more with other parameters, neutrinos, dark energy, modified gravity or primordial non-Gaussianity. A box is
 larger than TNG-Cluster's parent box (1 Gpc) at a much lower resolution: 512^3 particles of about 1e12 Msun, 2.9 Mpc
 apart. They start on a regular grid, so PS-DTFE runs on them with its Delaunay cells and with its curved ones.
-`./lamina quijote` sets a downloaded box up as a simulation like the TNG ones; the app does the same from the Data
-tab's *Quijote box...*
+`./lamina quijote` sets a downloaded box up as a simulation like the TNG ones; the app does the same with
+*Quijote Box…* in its Simulations menu.
 
 ## Get a box
 

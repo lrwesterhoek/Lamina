@@ -109,7 +109,7 @@ RunsDialog::RunsDialog(QWidget* parent) : QDialog(parent) {
     auto* top = new QHBoxLayout;
     filter_ = new QLineEdit;
     filter_->setClearButtonEnabled(true);
-    filter_->setPlaceholderText("filter: words from any column, e.g. twin 1024 curved");
+    filter_->setPlaceholderText("Filter: words from any column, for example twin 1024 curved");
     top->addWidget(filter_, 1);
     auto* again = new QPushButton("Refresh");
     again->setToolTip("Look for runs again, in the data folder and the output folders of the custom snapshots");
@@ -139,12 +139,16 @@ RunsDialog::RunsDialog(QWidget* parent) : QDialog(parent) {
 #ifdef __APPLE__
     folder_ = new QPushButton("Show in Finder");
 #else
-    folder_ = new QPushButton("Show Folder");
+    folder_ = new QPushButton("Show folder");
 #endif
     folder_->setAutoDefault(false);
     show_ = new QPushButton("Show in Explore");
     show_->setDefault(true);
+    auto* close = new QPushButton("Close");
+    close->setAutoDefault(false);
+    connect(close, &QPushButton::clicked, this, [this](bool) { reject(); });
     row->addWidget(folder_);
+    row->addWidget(close);
     row->addWidget(show_);
     col->addLayout(row);
     connect(filter_, &QLineEdit::textChanged, this, [this] { refilter(); });
@@ -211,7 +215,7 @@ void RunsDialog::set_runs(const RunList& runs_in, const std::string& data_root, 
         const Kind kind = ex::output_kind(o);
         std::array<QString, C_N> text;
         std::array<QVariant, C_N> key;
-        text[C_KIND] = QString::fromUtf8(runs::kind_title(kind));
+        text[C_KIND] = QString::fromUtf8(runs::kind_name(kind));
         key[C_KIND] = r;                         // (the menus' order: by kind, box, particles, redshift, grid)
         text[C_SIM] = qs(o.sim.empty() ? std::filesystem::path(o.dir).filename().generic_string() : ex::output_group(o));
         if (o.box) {

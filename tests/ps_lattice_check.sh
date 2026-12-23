@@ -24,6 +24,12 @@
 #   L10 with '--ps-lattice-ids' the snapshot is read straight onto the lattice (io/lattice_sites.cc): the grids of the
 #       particle-list route (LAMINA_LATTICE_DIRECT=0) from compressed, shuffled, float64, tiled and multi-part files, in a
 #       window, and from the lattice kept by such a run; two particles with one ID are refused
+#   L11 each face cut once (CGAL_triangulation/exact_faces.h) gives the grids of the cut tetrahedron by tetrahedron
+#       (LAMINA_TEST_LATTICE_TETS=1): particles thrown about by several spacings (every cell in many folded streams), a
+#       lattice at rest with its faces on the cells' planes, one moved a whole spacing in x (planes met by rounding only),
+#       sheets pressed flat, into lines and into points (on the cells' planes too), collapsed haloes, every element and cut,
+#       odd sides, cells of three lengths, thin slabs, wrapping windows, sub-cubes larger than the scratch, and any choice
+#       of fields; the mass is exact
 # Usage: tests/ps_lattice_check.sh [--no-build]
 set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -163,6 +169,76 @@ for t in packed wide parts tiles ics win; do
         || { echo "   FAIL L10 ${t}: the wrong route was taken"; DIRECT=1; }
 done
 grep -q 'Lattice cached' "${TMP}/r_kept2.log" || { echo "   FAIL L10 the kept lattice was not read"; DIRECT=1; }
+# L11: hard lattices, each with both cuts (.f: every face once, .t: tetrahedron by tetrahedron)
+"${PY}" - "${SNAP}" "${TMP}" ${BOX} <<'PY'
+import sys, h5py, numpy as np
+src, tmp = sys.argv[1], sys.argv[2]
+def write(name, n, disp, vel, box=float(sys.argv[3])):
+    q = (np.stack(np.meshgrid(*[np.arange(n)] * 3, indexing="ij"), -1).reshape(-1, 3) + 0.5) * box / n
+    with h5py.File(src) as f, h5py.File(f"{tmp}/{name}.hdf5", "w") as g:
+        h = g.create_group("Header")
+        for k, v in f["Header"].attrs.items(): h.attrs[k] = v
+        h.attrs["BoxSize"] = box
+        for a in ("NumPart_ThisFile", "NumPart_Total"):
+            v = f["Header"].attrs[a].copy(); v[1] = n ** 3; h.attrs[a] = v
+        g["PartType1/Coordinates"] = np.mod(q + disp * box / n, box)
+        g["PartType1/InitialCoordinates"] = q
+        g["PartType1/Velocities"] = vel.astype(np.float32)
+        g["PartType1/ParticleIDs"] = np.arange(n ** 3, dtype=np.int64)
+r = np.random.default_rng(5)
+for name, n, far in (("rough8", 8, 1.5), ("rough9", 9, 0.7), ("rough3", 3, 0.4)):
+    write(name, n, far * r.normal(size=(n ** 3, 3)), 300. * r.normal(size=(n ** 3, 3)))
+write("rest", 8, np.zeros((512, 3)), 300. * r.normal(size=(512, 3)))
+flat = 0.8 * r.normal(size=(512, 3)); flat[:, 2] = -(np.arange(512) % 8 % 4) + 1e-7 * r.normal(size=512)     # 4 layers in one plane
+write("flat", 8, flat, 300. * r.normal(size=(512, 3)))
+moved = 0.3 * r.normal(size=(4096, 3)); moved[:, 0] = -1.       # on a grid of 96 a point rounds up onto the cell after its block's last
+write("moved", 16, moved, 300. * r.normal(size=(4096, 3)), 1e5)
+q = np.stack(np.meshgrid(*[np.arange(8) + 0.5] * 3, indexing="ij"), -1).reshape(-1, 3)
+halo = (1e-5 - 1.) * ((q % 4) - 2.) + 0.7                       # each 4^3 particles drawn together to 1e-5 of their size
+write("halo", 8, halo, 300. * r.normal(size=(512, 3)))
+halo = -((q % 4) - 2.)                                           # ... to one point, on the planes of a grid of 16
+write("plane", 8, halo, 300. * r.normal(size=(512, 3)), 1e5)
+line = halo + 1e-4 * r.integers(-1, 2, (512, 3)) * [0., 1., 0.]; line[:, 0] = r.integers(-1, 2, 512)     # ... to lines all but straight
+write("thread", 8, line, 300. * r.normal(size=(512, 3)), 1e5)
+halo[256:, 1] *= 0.5                                             # ... to one point, or to a line
+write("point", 8, halo, 300. * r.normal(size=(512, 3)))
+write("steps", 9, 0.5 * r.integers(-4, 5, (729, 3)), 300. * r.normal(size=(729, 3)))     # half spacings: tetrahedra flat to rounding
+PY
+FACES=0
+pair() {   # pair TAG SNAPSHOT EXTRA...: the two cuts of one run, the log telling them apart
+    local tag=$1 in="${TMP}/$2.hdf5" c; shift 2
+    for c in f t; do
+        env $( [ ${c} = t ] && echo LAMINA_TEST_LATTICE_TETS=1 ) "${BIN}" "${in}" "${TMP}/${tag}.${c}" --periodic --input-format 105 \
+            --mpc-unit 1000 --exact "$@" > "${TMP}/${tag}.${c}.log" 2>&1 \
+            || { echo "FAIL: run ${tag} (${c}) exited non-zero (log ${TMP}/${tag}.${c}.log)"; exit 1; }
+    done
+    grep -q 'each face cut once' "${TMP}/${tag}.f.log" && ! grep -q 'each face cut once' "${TMP}/${tag}.t.log" \
+        || { echo "   FAIL L11 ${tag}: the wrong cut was taken"; FACES=1; }
+}
+ALL=(--field density_a velocity_a gradient_a divergence_a)
+Q=(--ps-elements quadratic); WIN=(--grid-window 0.08 0.13 0.06 0.11 0.09 0.12)
+pair f_rough rough8 "${ALL[@]}" "${Q[@]}" --grid 20
+pair f_vel rough8 --field density_a velocity_a "${Q[@]}" --grid 20
+pair f_den rough8 --field density_a "${Q[@]}" --grid 20
+pair f_grad rough8 --field gradient_a "${Q[@]}" --grid 20
+pair f_odd rough9 "${ALL[@]}" "${Q[@]}" --grid 13 17 40
+pair f_small rough3 "${ALL[@]}" "${Q[@]}" --grid 8
+pair f_line rough9 "${ALL[@]}" --ps-elements lattice-linear --ps-subdivide 1 --grid 16
+pair f_cub rough9 "${ALL[@]}" --ps-elements cubic --ps-subdivide 3 --grid 16
+pair f_rest rest "${ALL[@]}" "${Q[@]}" --grid 16
+pair f_flat flat "${ALL[@]}" "${Q[@]}" --grid 16
+pair f_moved moved "${ALL[@]}" "${Q[@]}" --grid 96
+pair f_halo halo "${ALL[@]}" "${Q[@]}" --grid 24
+pair f_point point "${ALL[@]}" "${Q[@]}" --grid 24
+pair f_plane plane "${ALL[@]}" "${Q[@]}" --ps-subdivide 5 --grid 16
+pair f_thread thread "${ALL[@]}" --ps-elements lattice-linear --ps-subdivide 1 --grid 24
+pair f_steps steps "${ALL[@]}" --ps-elements lattice-linear --grid 18 9 18
+pair f_fine rough8 "${ALL[@]}" "${Q[@]}" --ps-subdivide 5 --grid 20
+pair f_win rough8 "${ALL[@]}" "${Q[@]}" --grid 20 "${WIN[@]}"
+pair f_winfine rough8 --field density_a velocity_a "${Q[@]}" --grid 64 "${WIN[@]}"
+pair f_winden rough8 --field density_a "${Q[@]}" --grid 20 "${WIN[@]}"
+pair f_large rough3 "${ALL[@]}" "${Q[@]}" --ps-subdivide 1 --grid 70
+LAMINA_LATTICE_SLAB_GB=0.0002 pair f_slabs rough8 "${ALL[@]}" "${Q[@]}" --grid 20
 refused() {   # refused LABEL PATTERN ARGS...
     local label=$1 pat=$2; shift 2
     if "${BIN}" "$@" > "${TMP}/refused.log" 2>&1; then echo "   FAIL L6 ${label}: the run went on"; return 1; fi
@@ -216,7 +292,7 @@ refused "--ps-lattice-tiles alone" "goes with '--ps-lattice-ids'" "${SNAP}" "${T
 refused "--partition" "works in x slabs of its own" "${SNAP}" "${TMP}/x" "${COMMON[@]}" \
     --ps-elements quadratic --partition 2 || L6=1
 refused "--face-gradient" "own velocity gradient" "${SNAP}" "${TMP}/x" "${ZOOM[@]}" --ps-elements quadratic --face-gradient || L6=1
-"${PY}" - "${TMP}" ${N} ${BOX} ${AMP} ${G} $(( L6 + L9 + DIRECT )) <<'PY'
+"${PY}" - "${TMP}" ${N} ${BOX} ${AMP} ${G} $(( L6 + L9 + DIRECT + FACES )) <<'PY'
 import sys
 import numpy as np
 tmp, n, box, amp, G, l6 = sys.argv[1], int(sys.argv[2]), float(sys.argv[3]), float(sys.argv[4]), int(sys.argv[5]), int(sys.argv[6])
@@ -320,9 +396,25 @@ d = {t: far(f"r_{t}_d", f"r_{t}_l") for t in ("packed", "wide", "parts", "tiles"
 check("L10 read straight onto the lattice = the particle list's grids", max(d.values()) < 1e-6, ", ".join(f"{k} {v:.0e}" for k, v in d.items()))
 d = {t: far("r_packed_d", f"r_{t}") for t in ("kept1", "kept2", "slabs")}
 check("L10 the lattice kept by such a run, and thin slabs, give the same grids", max(d.values()) < 1e-6, ", ".join(f"{k} {v:.0e}" for k, v in d.items()))
+# L11: each face cut once against tetrahedron by tetrahedron: over the largest value of the field, cell by cell
+def apart(tag):
+    out = {}
+    for f in ("a_den", "a_streams", "a_vel", "a_velGrad", "a_velDiv"):
+        if os.path.exists(f"{tmp}/{tag}.t.{f}"):
+            x, y = grid(f"{tag}.t", f), grid(f"{tag}.f", f)
+            out[f] = np.max(np.abs(x - y)) / np.max(np.abs(x)) if x.size == y.size else 1.
+            if not np.all(np.isfinite(y)): out[f] = np.inf
+    return out
+tags = ("rough", "vel", "den", "grad", "odd", "small", "line", "cub", "rest", "flat", "moved", "halo", "point", "plane", "thread", "steps", "fine",
+        "win", "winfine", "winden", "large", "slabs")
+d = {t: apart(f"f_{t}") for t in tags}
+check("L11 each face cut once = tetrahedron by tetrahedron", max(max(v.values()) for v in d.values()) < (1e-6 if REAL.itemsize == 4 else 1e-9),
+      ", ".join(f"{t} {max(v.values()):.0e}" for t, v in d.items()))
+m = max((abs(grid(f"f_{t}.{c}").mean() - 1.), f"{t}.{c}") for t in tags if t not in ("grad", "win", "winfine", "winden") for c in "ft")
+check("L11 the mass is exact in all of them", m[0] < 2e-6, f"mean rho/rho_bar off by {m[0]:.0e} at most ({m[1]})")
 sys.exit(0 if ok else 1)
 PY
 rc=$?
 echo "------------------------------------------------------------"
-[ ${rc} -eq 0 ] && echo "RESULT: PASS  (lattice elements: mass exact, quadratic beats linear, cell streams consistent, zoom fields and windows, kept lattice)" || echo "RESULT: FAIL"
+[ ${rc} -eq 0 ] && echo "RESULT: PASS  (lattice elements: mass exact, quadratic beats linear, cell streams consistent, zoom fields and windows, kept lattice, shared faces)" || echo "RESULT: FAIL"
 exit ${rc}

@@ -38,25 +38,6 @@ lattice and Exact, and write the density, velocity, its gradient (divergence, sh
 caustics, in a window too, but no sample points; per-stream values need Exact, the density and velocity,
 and a window on a large grid), and these runs stay on the CPU. Explore then lists the per-stream maps as fields
 (streams in the cell, those covering ≥5% of it, the two heaviest streams' densities, the heaviest one's share).
-*Lattice twin of a TNG box...* beside the Cells row opens `./lamina twin` as a form
-([tng.md](tng.md#a-lattice-twin-for-curved-cells)): the simulation (a TNG box, or a 1 Gpc box of 624^3 or 910^3
-particles, with its seed and even particle count), how many boxes (more than one makes a set with different seeds,
-[tng.md](tng.md#many-boxes-lamina-box-set), and the row says what stays on the disk of each), the N-body
-code (lamina's particle-mesh code by default, hours; its tree code, slower; or Gadget-4, days), the output redshifts, the folder, TNG's own
-initial conditions to check against (found under the data folder when there), the monofonIC and Gadget-4 programs
-(it says whether it finds them). *Write the settings* writes the files only,
-*Run in the run panel* runs it there (its log, Stop and the queue), and *Use its last snapshot on the Grids tab* sets
-the tab for curved cells on the twin's newest snapshot, with the lattice sites from the IDs and its initial
-conditions beside it. *Zoom in on a cluster...* there opens `./lamina zoom`
-([tng.md](tng.md#zoom-simulations-lamina-zoom)) on a finished twin: *Find clusters* lists its most massive ones, *What it
-takes* says the particles and the memory for the chosen one at 2, 4 or 8 times the particles per axis, *Run in the run
-panel* runs it (and goes on with one that stopped), and *Use its last snapshot on the Grids tab* sets the tab for
-PS-DTFE in a window around the cluster.
-
-*Quijote box...* on the Data tab is `./lamina quijote` as a form ([quijote.md](quijote.md)): the set, the box and the
-snapshots; the folders to transfer, about how large they are and where they go; *Open on Globus*, where you sign in and
-start the transfer (or *Copy as commands* for Globus' own program). It shows what has arrived in the download folder,
-*Set it up in the run panel* turns that into a simulation in the data root, and *Use it on the Grids tab* picks it there.
 
 The *Figures* tab beside the run panel lists what the last run drew, or every figure (`LAMINA_FIGURES_ROOT`), with a
 preview; a figure saved as a PNG and a PDF is one line. *Export…* saves a copy of the selected figure where you like (of
@@ -64,6 +45,44 @@ several selected ones, into one folder) and *Export all…* every figure in the 
 folder with the subfolders they came from. The box beside them says what the copies are: PNG, PDF or both. A figure
 that was saved as an image only becomes a PDF page that holds the image, which the line below the buttons says. Figures
 already in the folder are replaced only after a yes. The Figures menu has both exports too.
+
+## Simulations of your own
+
+The *Simulations* menu makes new boxes on this computer; the Data tab's *Not from TNG* row and the button beside the
+Cells row open the same windows. A window stays open beside the main one and keeps what you filled in. A line at the
+bottom says what is missing, or what the folder holds already: a run that is finished, one that stopped (*Run* goes on
+with it, with the settings it was started with, or starts it again when nothing of it was kept yet), the settings of a run that has not started, a run that waits in the
+queue or is going, here or in a terminal (it is not started a second time). The rows of the *New simulation* window
+show a run's own settings while its folder is chosen, and yours again with another folder; the Zoom window's line names
+the zoom that is there. *Run* starts it in the run panel, whose bar
+shows how far lamina's own codes are, and for the particle-mesh code the time left; *Add to queue* puts it behind the
+other jobs, with these settings. A finished run's next steps are in the window when you choose its folder, and in the
+run panel until the next job starts.
+
+- *Twin of a TNG Box…* (`./lamina twin`, [tng.md](tng.md#a-lattice-twin-for-curved-cells)): a TNG box from its own
+  seed, started on a cubic lattice, which curved cells need. You choose the box, the particles, the N-body code
+  (lamina's particle-mesh code by default, half an hour at 624^3 on a 64 GB Mac; its tree code, slower; or Gadget-4,
+  days), the snapshots' redshifts and the folder. TNG's own initial conditions to check against are found under the
+  data folder when they are there. *Needs* says the memory and the disk it takes before anything is written
+  (`--plan`), and the window says whether it finds monofonIC, which makes the initial conditions. *Write the settings
+  only* writes the files for a run by hand.
+- *1 Gpc Box…*: a box of TNG-Cluster's size with a seed of its own, of 624^3 particles, or 910^3 for the most that 64
+  GB holds.
+- *Set of Boxes…* (`./lamina box-set`, [tng.md](tng.md#many-boxes-lamina-box-set)): boxes of one size with different
+  seeds, and what stays on the disk of each. The window says how many boxes of a set are done; *Run* makes the rest,
+  and a larger number adds boxes. A smaller choice of what to keep also deletes files of the boxes that are done, which
+  the window says before you run it.
+- *Zoom In on a Cluster…* (`./lamina zoom`, [tng.md](tng.md#zoom-simulations-lamina-zoom)): choose a finished twin or
+  1 Gpc box and one of its most massive clusters (*Find clusters*; they are kept for the next time), and simulate it
+  again with 2, 4 or 8 times the particles per axis. *Work it out* says the particles, the memory and the disk that
+  takes.
+- *Quijote Box…* (`./lamina quijote`, [quijote.md](quijote.md)): choose a set, a box and its snapshots; download the
+  folders it names with *Open on Globus*, where you sign in and start the transfer (or *Copy as commands* for Globus'
+  own program); then *Run* sets what has arrived up as a simulation in the data root.
+
+*Use on the Grids tab* sets the tab for a finished run: a twin's or 1 Gpc box's last snapshot with curved cells and
+the lattice sites from the IDs, a zoom's with a window around the cluster, a Quijote box like a TNG simulation. *Draw
+its figures* makes a finished zoom's density profile and map again, for example of a zoom that ran in a terminal.
 
 ## The analysis
 
@@ -163,7 +182,7 @@ for each kind: TNG, twins, 1 Gpc boxes, cluster zooms, box sets, Quijote and oth
 and opened files. Within a kind the runs are ordered by box, then particles, finest first; the *Output* menu has the finest
 grid first.
 
-*All Runs…* below the menus (Ctrl+Shift+L, in the Explore menu) opens a table with a row for each set of grids: kind,
+*All runs…* below the menus (Ctrl+Shift+L, in the Explore menu) opens a table with a row for each set of grids: kind,
 simulation, box, particles, redshift, snapshot, grid, method, output, size, date and folder. A click on a heading sorts
 it, the line above it filters by words from any column (`twin 1024 curved`), and a double click shows that run in
 Explore. New runs go beside the box they belong to: [where runs go](tng.md#where-runs-go).

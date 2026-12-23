@@ -43,6 +43,7 @@
 #include "explore_save.h"
 #include "../analysis/explore_view.h"
 #include "../analysis/jobs.h"
+#include "../analysis/proc.h"
 
 namespace lamina::app::save {
 
@@ -640,8 +641,8 @@ struct VMetrics {
 };
 VMetrics g_vm[2];
 
-// Where matplotlib's own DejaVu fonts may be: LAMINA_FIGURE_FONTS, the analysis Python's site-packages (its prefix and
-// the real Python's behind a venv), then the user site (pip install --user, or a venv that sees it through
+// Where matplotlib's own DejaVu fonts may be: LAMINA_FIGURE_FONTS, the analysis Python's site-packages (its prefix, on
+// Windows often python.exe's own folder, and the real Python's behind a venv), then the user site (pip install --user, or a venv that sees it through
 // include-system-site-packages): site.getusersitepackages() for macOS framework builds (~/Library/Python/3.X/lib/python),
 // POSIX (~/.local/lib/python3.X) and Windows (%APPDATA%/Python/Python3X), or under $PYTHONUSERBASE.
 std::vector<fs::path> font_dirs() {
@@ -657,10 +658,11 @@ std::vector<fs::path> font_dirs() {
         return out;
     };
     auto site = [&d](const fs::path& sp) { d.push_back(sp / "matplotlib/mpl-data/fonts/ttf"); };
-    const fs::path py = jobs::analysis_python();
-    std::vector<fs::path> prefixes{py.parent_path().parent_path()};
+    fs::path py = jobs::analysis_python();
+    if (!py.has_parent_path()) py = which(py.string());      // (PYTHON=python3: the one on PATH)
+    std::vector<fs::path> prefixes{py.parent_path().parent_path(), py.parent_path()};
     const fs::path real = fs::canonical(py, ec);
-    if (!ec) prefixes.push_back(real.parent_path().parent_path());
+    if (!ec) prefixes.insert(prefixes.end(), {real.parent_path().parent_path(), real.parent_path()});
     for (const auto& prefix : prefixes)
         for (const char* lib : {"lib", "Lib"}) {
             site(prefix / lib / "site-packages");

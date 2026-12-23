@@ -15,6 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
+from .lamina import exe
+
 __all__ = ["Estimator", "PointFields", "find_binary", "STANDARD_PADDING"]
 
 # The standard server's '--padding', in mean particle spacings, when the caller gives none (also the standard
@@ -47,7 +49,7 @@ def find_binary(phase_space: bool = True, precision: str = "single", dim: int = 
     if os.environ.get("LAMINA_BIN_DIR"):
         candidates.append(Path(os.environ["LAMINA_BIN_DIR"]) / name)
     candidates.append(Path(__file__).resolve().parents[2] / name)
-    for c in candidates:
+    for c in map(exe, candidates):
         if c.is_file() and os.access(c, os.X_OK):
             return c
     found = shutil.which(name)

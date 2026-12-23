@@ -3,6 +3,8 @@
 #include <cstdio>
 #include <filesystem>
 
+#include "util.h"
+
 namespace fs = std::filesystem;
 
 namespace lamina {
@@ -102,7 +104,7 @@ void TableWriter::copy_attrs_from(hid_t src) { h5::copy_attrs(src, file_); }
 
 void TableWriter::close() {
     if (!file_.close()) throw h5::Error("Unable to finish " + tmp_ + " (" + h5::error_text() + ")");
-    fs::rename(tmp_, path_);
+    put_in_place(tmp_, path_);
 }
 
 TableReader::TableReader(const std::string& path) : path_(path) {

@@ -790,13 +790,13 @@ std::string write_output(const std::string& root_in, const std::string& stage_di
         if (!den_names.empty())
             item == 8 ? write_density_extras<double>(den, vel, n, box, cosmo, tmp.dir, den_names, partial, t0)
                       : write_density_extras<float>(den, vel, n, box, cosmo, tmp.dir, den_names, partial, t0);
+        for (const auto& nm : names) put_in_place(partial[nm], paths.at(nm));
     } catch (...) {
         for (const auto& [nm, p] : partial) fs::remove(p, ec);
         if (!kept.empty())
             write_mean_field_stamp(vel, box, kept, stamp_density(kept, den), grad_file, from_gradient(kept, false));
         throw;
     }
-    for (const auto& nm : names) fs::rename(partial[nm], paths.at(nm));
     std::vector<std::string> stamped;                     // the defaults' then the extras' order: the new and those kept
     auto listed = [&](const std::string& nm) {
         return std::find(names.begin(), names.end(), nm) != names.end() ||

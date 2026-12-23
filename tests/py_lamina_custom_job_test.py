@@ -281,6 +281,32 @@ def t_demo_snapshot():
                 assert v[...].tobytes() == w[...].tobytes(), (args, k)
 
 
+def t_image_script():
+    """From Lamina's AppImage: its folder is gone once the app closes, so the script names neither it nor its Python (not so when only
+    the terminal is an AppImage, or for a Python of the user's own)."""
+    repo = LAMINA.resolve().parent
+    own, bundled = "/opt/venv/bin/python3", f"{REPO}/python-runtime/bin/python3"
+    custom = {"input_file": str(D / "snap3d.hdf5"), "output_dir": str(OUT)}
+    pipeline = {"sims": ["TNG300-1"], "data_root": "/d", "snapshots": [99]}
+
+    def script(job, spec, at, python):
+        env = {**plain_machine_env(), "LAMINA_REPO": str(REPO), "APPIMAGE": "/x/Any.AppImage", "APPDIR": str(at)}
+        p = subprocess.run([str(LAMINA), "job", job, "--python", python], input=json.dumps([spec]), capture_output=True, text=True, env=env)
+        assert p.returncode == 0, p.stderr
+        return json.loads(p.stdout)[0]["script"]
+
+    image = script("custom", custom, repo, bundled)
+    assert "REPO=${LAMINA_REPO:?" in image and str(REPO) not in image, image
+    assert f"REPO={REPO}" in script("custom", custom, D, bundled)
+    image = script("pipeline", pipeline, repo, bundled)
+    assert str(REPO) not in image and "PYTHON=python3 " in image and " python3 python/plot/" in image, image
+    image = script("pipeline", pipeline, repo, own)
+    assert f"PYTHON={own} " in image and f" {own} python/plot/" in image, image
+    p = subprocess.run(["bash", "-c", image], capture_output=True, text=True, env={"PATH": os.environ["PATH"]})
+    assert p.returncode != 0 and "set LAMINA_REPO" in p.stderr, p.stderr
+    return "asks for LAMINA_REPO"
+
+
 if __name__ == "__main__":
     try:
         make_files()
@@ -290,5 +316,7 @@ if __name__ == "__main__":
     check("the demo snapshot's steps (2D and 3D, the first-run demo)", t_demo)
     check("lamina demo-snapshot writes the test script's particles bit for bit (2D, 3D, seeds, amplitudes)",
           t_demo_snapshot)
+    if sys.platform.startswith("linux"):
+        check("a script exported from the AppImage names no folder of the image", t_image_script)
     check("400 random Custom jobs: settings, checks, program call, env, steps, script, sidecar, Advanced rows", t_random)
     raise SystemExit(summary())

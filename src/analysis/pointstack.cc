@@ -390,7 +390,7 @@ std::vector<std::pair<std::string, double>> write_columns(const std::string& pat
         close(in);
         full_flush(fo);
         close(fo);
-        fs::rename(tmp, final);
+        put_in_place(tmp.string(), final.string());
         json::object rec;
         if (auto r = read_json_file((fs::path(path) / "columns.json").generic_string()); r && r->is_object()) rec = r->as_object();
         if (!rec.contains("format")) rec["format"] = kColumnsFormat;

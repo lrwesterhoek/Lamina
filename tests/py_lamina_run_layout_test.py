@@ -227,7 +227,7 @@ if APP.exists():
               and [r[1] for r in table[:6]] == ["TNG50-3-Dark"] * 6 and table[0][5] == "050", f"{len(table)} {table}")
         row = next(r for r in table if r[1] == "Gpc-910")
         check("  with its kind, box, particles, redshift, snapshot, grid, method and place", row[:9] == [
-            "1 Gpc boxes", "Gpc-910", f"{680 / H:.1f}", "910³", "0.00", "099", "8³", "PS-DTFE", "ps_output"]
+            "1 Gpc box", "Gpc-910", f"{680 / H:.1f}", "910³", "0.00", "099", "8³", "PS-DTFE", "ps_output"]
             and row[11] == "Gpc/Gpc-910/lamina/snapdir_000", str(row))
         some = d[2]["rows"]
         check("  filtered by words of any column and sorted by redshift", some and all("TNG300" in " ".join(r) and "8³" in r[6] for r in some)

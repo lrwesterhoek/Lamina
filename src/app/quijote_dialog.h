@@ -1,21 +1,16 @@
-// The Data tab's Quijote box...: a box of the Quijote simulations (analysis/quijote.h) from Globus to the Grids tab. The
-// window says what to download and into which folder and opens it on Globus (which wants the user's own sign-in); it
-// then hands 'lamina quijote' on the download to the run panel, and puts the box it made on the Grids tab.
+// The Quijote box window: a box of the Quijote simulations (analysis/quijote.h) from Globus to the Grids tab, in three steps:
+// choose it; download it (the window says which folders into which, and opens them on Globus, which wants the user's own
+// sign-in); set it up here with 'lamina quijote', in the run panel. Opened from the Simulations menu and the Data tab.
 #pragma once
 #include <functional>
+#include <memory>
 #include <string>
 #include <vector>
 
-#include <QDialog>
-
-#include "../analysis/quijote.h"
-#include "run_panel.h"
+#include "sim_window.h"
 
 class QCheckBox;
 class QComboBox;
-class QLabel;
-class QLineEdit;
-class QPushButton;
 
 namespace lamina::app {
 
@@ -23,36 +18,28 @@ inline constexpr const char* kQuijoteText = "Quijote box…";
 inline constexpr const char* kQuijoteTip =
     "A 1000 Mpc/h box of the Quijote simulations: what to download from Globus, and its set-up as a simulation here";
 
-struct QuijoteSettings {
-    std::string cosmology = "fiducial", realization = "0", into, data_root;
-    std::vector<int> snaps = {4};                // Quijote's numbers (004: z = 0)
-    bool ics = false, delete_source = false;
-    quijote::Download download() const { return quijote::download(cosmology, realization, snaps, ics, into); }
-    std::string sim() const { return quijote::sim_name(cosmology, realization); }
-};
-JobToRun quijote_job(const QuijoteSettings& q, const std::string& lamina);
-
-class QuijoteDialog : public QDialog {
+class QuijoteDialog : public SimWindow {
 public:
     QuijoteDialog(QWidget* parent, const std::string& data_root);
 
-    std::function<bool(JobToRun)> start_job;                    // the run panel's start
     std::function<void(const std::string&)> use_simulation;    // the Grids tab on this simulation
-    QuijoteSettings settings() const;
+    simjobs::QuijoteSettings settings() const;
 
-protected:
-    bool event(QEvent* e) override;      // back from the browser: is the download there?
+    std::shared_ptr<simjobs::SimJob> job() const override { return std::make_shared<simjobs::QuijoteSettings>(settings()); }
+    void set_data_root(const std::string& root) override;
 
 private:
-    void refresh();
+    Found found(const simjobs::SimJob& job) const override;
+    void update_rows() override;
 
     std::string data_root_;
     QComboBox* set_;
     QLineEdit *run_no_, *into_;
     std::vector<QCheckBox*> snaps_;      // by Quijote's number
     QCheckBox *ics_, *delete_;
-    QLabel *needs_, *found_, *result_;
-    QPushButton *globus_, *copy_, *run_, *use_;
+    QLabel *needs_, *found_, *goes_;
+    QPushButton *globus_, *copy_, *use_;
+    bool into_edited_ = false;
 };
 
 }  // namespace lamina::app

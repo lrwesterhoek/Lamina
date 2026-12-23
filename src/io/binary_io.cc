@@ -61,11 +61,11 @@ void readBinaryFile(std::string filename,
         if constexpr ( sizeof(T) != sizeof(float) )
         {
             std::vector<float> stage( count );
-            inputFile.read( reinterpret_cast<char *>(stage.data()), count * sizeof(float) );
+            lamina_read( inputFile, stage.data(), count * sizeof(float) );
             for (size_t i = 0; i < count; ++i) dest[i] = T( stage[i] );
         }
         else
-            inputFile.read( reinterpret_cast<char *>(dest), count * sizeof(float) );
+            lamina_read( inputFile, dest, count * sizeof(float) );
     };
     readFloat32( positions,  size_t(noParticles) * NO_DIM );
     readFloat32( weights,    size_t(noParticles) );
@@ -121,9 +121,11 @@ void readBinaryFile_StructuredData(std::string filename,
 
 
     // read the full data structure
-    size_t dataSize = noParticles * noElements;
-    float *data = new float[dataSize];
-    inputFile.read( reinterpret_cast<char *>(data), dataSize * sizeof(float) );
+    checkFileOperations( inputFile, "read from" );
+    size_t dataSize = size_t(noParticles) * noElements;
+    std::vector<float> data( dataSize );
+    lamina_read( inputFile, data.data(), dataSize * sizeof(float) );
+    checkFileOperations( inputFile, "read from" );
     inputFile.close();
     message << "Done.\n";
     
@@ -133,7 +135,7 @@ void readBinaryFile_StructuredData(std::string filename,
     if ( thresholdColumn>=0 )
     {
         for (int i=0; i<noParticles; ++i)
-            if ( data[i*noElements+thresholdColumn]>=threshold )
+            if ( data[size_t(i)*noElements+thresholdColumn]>=threshold )
                 ++noFinalPoints;
         message << "After applying the threshold, the program found " << noFinalPoints << " (" << std::setprecision(4) << noFinalPoints*100./noParticles << "%) valid points that will be used for any further computations.\n" << MESSAGE::Flush;
     }
@@ -149,13 +151,13 @@ void readBinaryFile_StructuredData(std::string filename,
     size_t counter = 0;
     for (int i=0; i<noParticles; ++i)
     {
-        if ( thresholdColumn>=0 and data[i*noElements+thresholdColumn]<threshold )  // skip points below threshold
+        if ( thresholdColumn>=0 and data[size_t(i)*noElements+thresholdColumn]<threshold )  // skip points below threshold
             continue;
         
         for (int j=0; j<NO_DIM; ++j)
-            positions[counter*NO_DIM+j] = data[i*noElements+j];
+            positions[counter*NO_DIM+j] = data[size_t(i)*noElements+j];
         if ( readMasses )
-            weights[counter] = data[i*noElements+massColumn];
+            weights[counter] = data[size_t(i)*noElements+massColumn];
         ++counter;
     }
 }

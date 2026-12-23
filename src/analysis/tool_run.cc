@@ -424,7 +424,7 @@ std::string chomp(std::string s) {  // $(...) drops the trailing newlines
     return s;
 }
 std::string temp_file(const std::string& name) {  // mktemp "${TMPDIR:-/tmp}/<name>.XXXXXX"
-    std::string t = envd("TMPDIR", "/tmp") + "/" + name + ".XXXXXX";
+    std::string t = lamina_temp_folder() + "/" + name + ".XXXXXX";
     std::vector<char> b(t.begin(), t.end());
     b.push_back('\0');
     const int fd = mkstemp(b.data());

@@ -23,6 +23,7 @@
 #include <QProgressBar>
 #include <QPushButton>
 #include <QRegularExpression>
+#include <QScrollBar>
 #include <QTabWidget>
 #include <QTextCursor>
 #include <QTextDocument>
@@ -215,7 +216,8 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
 
     banner_ = new QFrame;
     banner_->setFrameShape(QFrame::StyledPanel);
-    banner_->setStyleSheet("QFrame { background: rgba(198, 40, 40, 0.08); }");
+    banner_->setObjectName("banner");       // (its colour for itself only: a label is a QFrame too)
+    banner_->setStyleSheet("QFrame#banner { background: rgba(198, 40, 40, 0.08); }");
     auto* bl = new QVBoxLayout(banner_);
     banner_text_ = new QLabel("");
     banner_text_->setWordWrap(true);
@@ -231,11 +233,20 @@ RunPanel::RunPanel(QWidget* parent) : QWidget(parent) {
     log_->setReadOnly(true);
     log_->setFont(mono());
     log_->setMaximumBlockCount(20000);
+    follow_end(log_);
     results_->addTab(log_, "Log");
     queue_tab_ = build_queue_tab();
     results_->addTab(queue_tab_, "Queue");
     results_->setCornerWidget(build_log_find(), Qt::TopRightCorner);
     v->addWidget(results_, 1);
+}
+
+void follow_end(QPlainTextEdit* log) {
+    // (Qt's own way goes by the last line's place, which Qt 6.4 knows only after it has drawn the text)
+    QScrollBar* bar = log->verticalScrollBar();
+    auto at_end = std::make_shared<bool>(true);
+    QObject::connect(bar, &QScrollBar::valueChanged, log, [bar, at_end](int v) { *at_end = v >= bar->maximum(); });
+    QObject::connect(bar, &QScrollBar::rangeChanged, log, [bar, at_end](int, int last) { if (*at_end) bar->setValue(last); });
 }
 
 RunPanel::~RunPanel() {
@@ -480,29 +491,40 @@ void RunPanel::stop() {
 }
 
 void RunPanel::show_banner(const std::vector<runlog::Diagnosis>& ds) {
+    static const std::map<std::string, const char*> kActionText = {
+        {"check_memory", "Check memory"},           {"scratch", "Set a scratch folder\xE2\x80\xA6"},
+        {"choose_root", "Choose the data folder\xE2\x80\xA6"}, {"open_data", "Open the Data tab"},
+        {"build", "Build the programs\xE2\x80\xA6"}, {"start_over", "Tick Start over"}};
+    if (ds.empty()) {
+        banner_->hide();
+        return;
+    }
+    QStringList parts;
+    std::vector<std::pair<QString, std::function<void()>>> buttons;
+    for (const auto& d : ds) {
+        parts << "<b>" + qs(d.title) + ".</b> " + qs(d.advice);
+        if (auto it = kActionText.find(d.action); it != kActionText.end())
+            buttons.emplace_back(it->second, [this, action = d.action] {
+                if (on_banner_action) on_banner_action(action);
+            });
+    }
+    fill_banner(parts.join("<br>"), buttons, true);
+}
+
+void RunPanel::show_next(const QString& text, const std::vector<std::pair<QString, std::function<void()>>>& steps) { fill_banner(text, steps, false); }
+
+void RunPanel::fill_banner(const QString& text, const std::vector<std::pair<QString, std::function<void()>>>& buttons, bool failure) {
     while (banner_buttons_->count()) {
         QLayoutItem* item = banner_buttons_->takeAt(0);
         if (item->widget()) item->widget()->deleteLater();
         delete item;
     }
-    if (ds.empty()) {
-        banner_->hide();
-        return;
-    }
-    static const std::map<std::string, const char*> kActionText = {
-        {"check_memory", "Check memory"},           {"scratch", "Set a scratch folder\xE2\x80\xA6"},
-        {"choose_root", "Choose the data folder\xE2\x80\xA6"}, {"open_data", "Open the Data tab"},
-        {"build", "Build the programs\xE2\x80\xA6"}, {"start_over", "Tick Start over"}};
-    QStringList parts;
-    for (const auto& d : ds) parts << "<b>" + qs(d.title) + ".</b> " + qs(d.advice);
-    banner_text_->setText(parts.join("<br>"));
-    for (const auto& d : ds) {
-        auto it = kActionText.find(d.action);
-        if (it == kActionText.end()) continue;
-        auto* b = new QPushButton(it->second);
-        const std::string action = d.action;
-        connect(b, &QPushButton::clicked, this, [this, action] {
-            if (on_banner_action) on_banner_action(action);
+    banner_->setStyleSheet(failure ? "QFrame#banner { background: rgba(198, 40, 40, 0.08); }" : "QFrame#banner { background: rgba(46, 125, 50, 0.08); }");
+    banner_text_->setText(text);
+    for (const auto& [name, act] : buttons) {
+        auto* b = new QPushButton(name);
+        connect(b, &QPushButton::clicked, this, [this, act = act] {
+            act();
             banner_->hide();
         });
         banner_buttons_->addWidget(b);
@@ -512,6 +534,27 @@ void RunPanel::show_banner(const std::vector<runlog::Diagnosis>& ds) {
     banner_buttons_->addStretch(1);
     banner_buttons_->addWidget(close);
     banner_->show();
+}
+
+std::string RunPanel::going(const std::string& run_folder) const {
+    auto folder_of = [](const std::string& kind, const json::value& spec) -> std::string {
+        if (!simjobs::sim_kind(kind) || !spec.is_object()) return "";
+        try {
+            return simjobs::from_dict(kind, spec.as_object())->run_folder();
+        } catch (const std::exception&) {
+            return "";
+        }
+    };
+    // (the same folder in other words too: through a link, with '//')
+    auto same = [&run_folder](const std::string& f) {
+        std::error_code a, b;
+        return !f.empty() && (f == run_folder || std::filesystem::weakly_canonical(f, a) == std::filesystem::weakly_canonical(run_folder, b)) && !a && !b;
+    };
+    if (run_folder.empty()) return "";
+    if (running() && same(folder_of(last_job_.kind, last_job_.spec))) return "running";
+    for (const auto& q : queue_)
+        if (q->state == "waiting" && same(folder_of(q->kind, q->spec))) return "waiting";
+    return "";
 }
 
 void RunPanel::notify(const std::string& title, const std::string& text) {
@@ -556,7 +599,7 @@ QWidget* RunPanel::build_queue_tab() {
     row->addStretch(1);
     v->addLayout(row);
     q_stop_on_fail_ = new QCheckBox("Stop the queue when a job fails (later jobs usually need its output)");
-    q_wait_ = new QCheckBox("Before a grids, pipeline or custom-snapshot job, wait while another DTFE / PS-DTFE run is going");
+    q_wait_ = new QCheckBox("Before a grids, pipeline, custom-snapshot or simulation job, wait while another DTFE / PS-DTFE run is going");
     q_notify_ = new QCheckBox("Notify me when a job or the queue finishes (a desktop notification)");
     for (auto* cb : {q_stop_on_fail_, q_wait_, q_notify_}) {
         cb->setChecked(true);

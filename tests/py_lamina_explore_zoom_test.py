@@ -25,6 +25,7 @@ import numpy as np
 from _harness import REPO, Skip, check, setup, summary
 
 TMP = Path(setup("lamina_explore_zoom_", paths=("python", "tests/reference/gui", "tests"), mpl_agg=True))
+os.environ["LAMINA_LATTICE_CACHE_MIN_GB"] = "0"          # (t_lattice: the placed lattice is kept on a nearly full disk too)
 LAMINA = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
 APP = Path(os.environ.get("LAMINA_APP_BIN") or REPO / "lamina-app")
 SIM, SNAP, N = "ZOOM-1-Dark", "099", 24

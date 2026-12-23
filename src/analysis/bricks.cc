@@ -441,7 +441,7 @@ std::string write_bricks(const std::string& root_in, const std::vector<std::stri
             if (auto* s = m.if_contains(kSection); s && s->is_object())
                 if (auto* f = s->as_object().if_contains("files"); f && f->is_object()) f->as_object().erase(j.sfx);
         });
-        fs::rename(part, final);
+        put_in_place(part, final);
         update_manifest(root, [&](json::object& m) {
             json::object sec;
             if (auto* s = m.if_contains(kSection); s && s->is_object()) sec = s->as_object();

@@ -289,7 +289,7 @@ void User_options::addOptions(po::options_description &allOptions,
                     "'--exact': the phase-space cells. 'delaunay' (default): the Delaunay tessellation of the initial "
                     "positions. 'quadratic': the particles' initial LATTICE cut into elements of 2 x 2 x 2 spacings, "
                     "each a curved tri-quadratic cell through its 27 particles (Hahn & Angulo 2016), cut into straight "
-                    "sub-tetrahedra ('--ps-subdivide') for the exact clip, folds inside a cell refined "
+                    "sub-tetrahedra ('--ps-subdivide') that are deposited exactly, folds inside a cell refined "
                     "('--ps-fold-levels'). About as accurate as linear cells on 2-3x the particles. 'cubic': tri-cubic cells "
                     "of 3 x 3 x 3 spacings through 64 particles, closer on smooth (high-redshift) fields, worse per cell "
                     "in collapsed regions. 'lattice-linear': the lattice cut into straight tetrahedra (a check of this path). Needs a periodic box of n^3 "

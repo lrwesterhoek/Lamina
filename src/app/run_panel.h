@@ -7,6 +7,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <QWidget>
@@ -56,6 +57,10 @@ public:
     JobToRun job_to_run(const jobqueue::Built& b) const;  // a job's steps and what the panel shows of it
     const std::string& job_kind() const { return last_job_.kind; }   // the last job started (the banner's actions)
     const JobToRun& last_job() const { return last_job_; }            // ... its kind and settings (no steps)
+    // 'running' or 'waiting' (in the queue): a simulation job (sim_jobs.h) on this run's folder; '' neither
+    std::string going(const std::string& run_folder) const;
+    // what to do with a finished run, in the banner's place until it is dismissed or another job starts
+    void show_next(const QString& text, const std::vector<std::pair<QString, std::function<void()>>>& steps);
 
     // ---- the queue (the Queue tab): jobs frozen as queued, run one after the other
     void enqueue(const jobqueue::Built& b);
@@ -118,6 +123,7 @@ private:
     void finish_job();
     void apply();
     void show_banner(const std::vector<runlog::Diagnosis>& ds);
+    void fill_banner(const QString& text, const std::vector<std::pair<QString, std::function<void()>>>& buttons, bool failure);
     void notify(const std::string& title, const std::string& text);
     QWidget* build_log_find();
     QWidget* build_queue_tab();
@@ -162,5 +168,8 @@ private:
 
 // a process and every process under it, the process first (stopping: deepest first, so walk it backwards)
 std::vector<int64_t> process_tree(int64_t pid);
+
+// a log that is read at its end stays there as lines come in and its height changes; one that is scrolled up stays put
+void follow_end(QPlainTextEdit* log);
 
 }  // namespace lamina::app

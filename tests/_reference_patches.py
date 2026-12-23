@@ -171,7 +171,7 @@ def apply_app(app_module):
         return left
 
     def _build_data_tab(self):
-        # the Quijote box... button under the simulation (src/app/quijote_dialog.h: the same words)
+        # the New simulation... and Quijote box... buttons under the simulation (src/app/twin_dialog.h, quijote_dialog.h: the same words)
         w = data_tab(self)
         from PySide6.QtWidgets import QPushButton
         from app_widgets import button_row
@@ -179,7 +179,10 @@ def apply_app(app_module):
         b = QPushButton("Quijote box…")
         app_tabs.tip(b, "A 1000 Mpc/h box of the Quijote simulations: what to download from Globus, and its set-up as a "
                         "simulation here")
-        w.layout().itemAt(0).widget().layout().addRow("Not from TNG", button_row(b))
+        new = QPushButton("New simulation…")
+        app_tabs.tip(new, "A twin of a TNG box, a 1 Gpc box or a set of boxes of your own, run on this computer from initial conditions on a "
+                          "regular grid, as curved cells need")
+        w.layout().itemAt(0).widget().layout().addRow("Not from TNG", button_row(new, b))
         return w
 
     def _tab_view(self, tab):
@@ -326,7 +329,7 @@ NEW_METHODS = {
         ("Delaunay tetrahedra (any start)", "delaunay",
          "The particles' Delaunay tetrahedra in Lagrangian space: any start, a glass such as TNG's too (the default)"),
         ("Curved cells on the particle lattice", "quadratic",
-         "Tri-quadratic cells through 27 particles of a cubic-lattice start, cut into straight tetrahedra: as accurate as straight cells on 2 to 3 times the particles. The start must be a lattice, which TNG's is not (see Lattice twin)"),
+         "Tri-quadratic cells through 27 particles of a cubic-lattice start, cut into straight tetrahedra: as accurate as straight cells on 2 to 3 times the particles. The start must be a lattice, which TNG's is not (New simulation makes one that is)"),
         ("Straight cells on the particle lattice", "lattice-linear",
          "The lattice cut into straight tetrahedra: the lattice path's check against the Delaunay cells"),
     ],
@@ -334,8 +337,8 @@ NEW_METHODS = {
     "cells_more": "Curved cells need a periodic box of n³ particles that started on a cubic lattice, the Exact deposit and only the density and velocity; they do not take a grid window, sample points, caustics or the halo release. On test boxes they were as accurate as straight cells on 2 to 3 times the particles; on CAMELS (8 times fewer particles) they halved the smoothed density error of straight cells.",
     "subdivide_suffix": " sub-cubes per spacing",
     "subdivide_tip": "Lattice cells are cut this many times per particle spacing into straight tetrahedra (--ps-subdivide; 2 by default, 4 checks convergence)",
-    "twin_text": "Lattice twin of a TNG box…",
-    "twin_tip": "A TNG box rebuilt from its own seed on a cubic lattice (monofonIC) and evolved by lamina's particle-mesh code or Gadget-4 (lamina twin): its snapshots take curved cells",
+    "twin_text": "New simulation…",
+    "twin_tip": "A twin of a TNG box, a 1 Gpc box or a set of boxes of your own, run on this computer from initial conditions on a regular grid, as curved cells need",
     "sites": [
         ("from the initial positions", "positions",
          "Each particle's site is the lattice site nearest its initial position, which must lie within 0.45 spacings of it: an initial-conditions snapshot at high redshift"),

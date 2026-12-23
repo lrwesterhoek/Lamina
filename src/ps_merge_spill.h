@@ -27,7 +27,7 @@
 namespace PSMergeSpill
 {
 
-// where the spill files go: '--scratch-dir' when set (validated at option parsing), else $TMPDIR, else /tmp. 'why' says
+// where the spill files go: '--scratch-dir' when set (validated at option parsing), else $TMPDIR, else /tmp (Windows: %TEMP%). 'why' says
 // why a folder cannot be used ("" = usable). The disk room is checked before every spill (room()); a Linux tmpfs
 // default is refused (it IS memory).
 inline std::string folder(std::string const &scratchDir, std::string &why)
@@ -36,7 +36,7 @@ inline std::string folder(std::string const &scratchDir, std::string &why)
     std::string dir = scratchDir;
     bool const fromScratch = not dir.empty();
     if ( dir.empty() )
-        dir = Env::text( "TMPDIR", "/tmp" );
+        dir = lamina_temp_folder();
     while ( dir.size() > 1 and dir.back() == '/' ) dir.pop_back();
     struct stat st;
     if ( ::stat( dir.c_str(), &st ) != 0 or not S_ISDIR( st.st_mode ) or ::access( dir.c_str(), W_OK ) != 0 )

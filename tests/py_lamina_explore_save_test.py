@@ -25,6 +25,14 @@ N = 16
 BOX = 35.0
 
 
+# the app with no Python at all; matplotlib's DejaVu fonts are the system's on Linux and the user site's on a Mac, and
+# Windows has neither here
+ALONE = {"PYTHON": "/nonexistent/python3"}
+if os.name == "nt":
+    import matplotlib
+    ALONE["LAMINA_FIGURE_FONTS"] = str(Path(matplotlib.get_data_path()) / "fonts/ttf")
+
+
 def native_svg():
     """Whether the app writes .svg itself: built with Qt SVG (the Makefile's LAMINA_HAVE_QTSVG; Homebrew's qt has it,
     Debian/Ubuntu need qt6-svg-dev). Without it an .svg save goes to the Python drawer, so the tests that run with no
@@ -304,7 +312,7 @@ def t_native():
     large as the script's; what it cannot draw goes to the script with the figure's data written for it."""
     out = TMP / "native"
     out.mkdir(exist_ok=True)
-    alone = {"LAMINA_NATIVE_FIGURES": "1", "PYTHON": "/nonexistent/python3"}
+    alone = {"LAMINA_NATIVE_FIGURES": "1", **ALONE}
     svg = native_svg()
     d = steps({"tab": 5},
               {"save": {"path": str(out / "a.png")}},
@@ -345,16 +353,19 @@ def t_native():
     # matplotlib's DejaVu fonts found in Python's user site (pip install --user, or a venv that sees it), the only copy
     # there is: the same figure (no system fonts on Linux through an empty fontconfig; a Mac has no DejaVu of its own)
     import matplotlib
-    home = TMP / "home"
-    ttf = home / "Library/Python/3.99/lib/python/site-packages/matplotlib/mpl-data/fonts/ttf"
-    ttf.mkdir(parents=True, exist_ok=True)
-    for f in ("DejaVuSans.ttf", "DejaVuSerif.ttf"):
-        shutil.copy(Path(matplotlib.get_data_path()) / "fonts/ttf" / f, ttf / f)
+    home, win = TMP / "home", TMP / "winpy"
+    for site in (home / "Library/Python/3.99/lib/python/site-packages", win / "Lib/site-packages"):
+        ttf = site / "matplotlib/mpl-data/fonts/ttf"
+        ttf.mkdir(parents=True, exist_ok=True)
+        for f in ("DejaVuSans.ttf", "DejaVuSerif.ttf"):
+            shutil.copy(Path(matplotlib.get_data_path()) / "fonts/ttf" / f, ttf / f)
     (TMP / "fonts.conf").write_text(f'<?xml version="1.0"?><fontconfig><cachedir>{TMP / "fc"}</cachedir></fontconfig>')
-    u = steps({"tab": 5}, {"save": {"path": str(out / "u.png")}},
-              env=dict(alone, HOME=str(home), FONTCONFIG_FILE=str(TMP / "fonts.conf")))
-    assert u[0]["saved"], u[0]["message"]
-    assert Image.open(out / "u.png").size == (wn, hn), (Image.open(out / "u.png").size, (wn, hn))
+    # and in the analysis Python's own folder when python.exe is at its top (Windows, the installer's Python too)
+    for name, env in (("u", {"HOME": str(home)}), ("winpy", {"HOME": str(TMP / "nobody"), "PYTHON": str(win / "python.exe")})):
+        u = steps({"tab": 5}, {"save": {"path": str(out / f"{name}.png")}},
+                  env={"LAMINA_NATIVE_FIGURES": "1", "PYTHON": ALONE["PYTHON"], "FONTCONFIG_FILE": str(TMP / "fonts.conf"), **env})
+        assert u[0]["saved"], u[0]["message"]
+        assert Image.open(out / f"{name}.png").size == (wn, hn), (name, Image.open(out / f"{name}.png").size, (wn, hn))
     return f"native {wn}x{hn}, script {wp}x{hp}"
 
 
@@ -364,7 +375,7 @@ def t_native_grid():
     resolution and no margins (the screen's pixels), merged panels and a nested zoom; as large as the script's."""
     out = TMP / "native_grid"
     out.mkdir(exist_ok=True)
-    alone = {"PYTHON": "/nonexistent/python3"}
+    alone = ALONE
     svg = native_svg()
     rc = TMP / "mplrc"
     rc.mkdir(exist_ok=True)

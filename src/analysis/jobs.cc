@@ -935,6 +935,15 @@ std::string export_script(const std::vector<Step>& steps_in, const std::string& 
     std::vector<Step> steps = steps_in;
     if (slurm)
         for (auto& st : steps) st = cluster_step(st);
+    // (the AppImage's own folder is gone once the app closes: another Lamina folder, and the machine's Python for the image's)
+    const bool image = in_appimage();
+    const std::string elsewhere = "REPO=${LAMINA_REPO:?set LAMINA_REPO to a Lamina folder outside the AppImage}";
+    if (image)
+        for (auto& st : steps) {
+            auto inside = [](const std::string& p) { return p.rfind(places().repo + "/python-runtime/", 0) == 0; };
+            if (!st.argv.empty() && inside(st.argv[0])) st.argv[0] = "python3";
+            if (const std::string* py = st.env.get("PYTHON"); py && inside(*py)) st.env.set("PYTHON", "python3");
+        }
     std::vector<std::string> lines{"#!/usr/bin/env bash"};
     if (slurm) {
         auto get = [&](const char* k) -> std::string {
@@ -963,15 +972,15 @@ std::string export_script(const std::vector<Step>& steps_in, const std::string& 
         // and memory, which the programs read from Slurm and the job's cgroup themselves (no OMP_NUM_THREADS)
         lines.push_back("# (on the cluster: set LAMINA_REPO to Lamina's folder there, or fix REPO, and fix the data paths;");
         lines.push_back("# docs/cluster.md)");
-        lines.push_back("REPO=${LAMINA_REPO:-" + q(places().repo) + "}");
+        lines.push_back(image ? elsewhere : "REPO=${LAMINA_REPO:-" + q(places().repo) + "}");
         lines.push_back("cd \"$REPO\" || exit 1");
         lines.push_back("# the cluster's compilers and libraries, as the build had them (EESSI, or LAMINA_MODULES)");
         lines.push_back("if type module >/dev/null 2>&1 && [ -f scripts/cluster/env.sh ]; then . scripts/cluster/env.sh || exit 1; fi");
         lines.push_back("./lamina resources   # the CPUs, memory and time this job gives: the programs take them themselves");
         lines.push_back("# machine use: performance on the cluster (the launcher's choice is for this machine)");
     } else {
-        lines.push_back("# (on another machine: fix REPO and the data paths first)");
-        lines.push_back("REPO=" + q(places().repo));
+        lines.push_back(image ? "# (on another machine: fix the data paths first)" : "# (on another machine: fix REPO and the data paths first)");
+        lines.push_back(image ? elsewhere : "REPO=" + q(places().repo));
         lines.push_back("cd \"$REPO\" || exit 1");
     }
     lines.push_back("set -o pipefail");

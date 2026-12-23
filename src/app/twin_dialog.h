@@ -1,69 +1,86 @@
-// The Grids tab's Lattice twin of a TNG box... (on a file of one's own, beside the Cells row): 'lamina twin' made
-// from a form. A twin is a TNG box rebuilt from its own GenIC seed on a cubic lattice by monofonIC (a separate
-// program) and evolved by lamina's own particle-mesh code (hours), its tree code (slower, haloes resolved) or Gadget-4
-// (days; also separate), whose snapshots PS-DTFE's curved cells can run on (TNG itself starts from a glass). The dialog
-// writes the settings, hands the run to the run panel (its log, Stop and the queue), puts a finished twin's snapshot on
-// the Grids tab with curved cells, and opens the zoom simulation of one of its clusters (zoom_dialog.h).
+// The New simulation window: a twin of a TNG box, a 1 Gpc box or a set of boxes, made with 'lamina twin' and 'lamina box-set'.
+// They start from a cubic lattice (monofonIC, a separate program, makes the initial conditions), which PS-DTFE's curved cells
+// need and TNG does not have, and are evolved by lamina's particle-mesh code (hours), its tree code (slower, haloes resolved)
+// or Gadget-4 (days; also separate). The window shows the rows that go with what is made, says what the run needs before it
+// starts, and hands a finished run to the Grids tab and to the zoom window (zoom_dialog.h). Opened from the Simulations menu,
+// the Data tab and beside the Grids tab's Cells row.
 #pragma once
 #include <functional>
+#include <memory>
 #include <string>
-#include <vector>
 
-#include <QDialog>
-
-#include "run_panel.h"
+#include "sim_window.h"
 
 class QCheckBox;
 class QComboBox;
-class QLabel;
-class QLineEdit;
-class QPushButton;
 class QSpinBox;
+class QTimer;
 
 namespace lamina::app {
 
-struct TwinSettings {
-    std::string sim = "TNG300", folder, redshifts = "0", check, monofonic = "monofonIC", gadget = "Gadget4";
-    std::string code = "pm";   // pm (lamina's particle-mesh run), tree (its tree code) or gadget4
-    int particles = 624;
-    int boxes = 1;             // more: a set of boxes of that size with seeds of their own (lamina box-set)
-    std::string keep = "snapshots";   // of a set: what stays of each box ("": the set's own choice, not said again)
-    bool ics_only = false;
-    bool set() const { return boxes > 1; }
-    std::vector<std::string> argv(const std::string& lamina) const;   // lamina twin <folder> ... (box-set for a set)
-};
-int twin_particles_default(const std::string& choice);    // the -3 run's count, rounded to even (lamina twin's presets)
-std::string twin_sim_of(const std::string& choice);       // --sim of a choice in the list ("Gpc-910" is Gpc at 910^3)
-// beside the box it is a twin of: <data root>/TNG300/TNG300-twin-624, Gpc/Gpc-910, a set TNG300/TNG300-box-set-624
-// (run_layout.h; ~/DTFE-output/<name> without a data root)
-std::string twin_folder_default(const std::string& data_root, const std::string& sim, int particles, int boxes = 1);
-std::string twin_ics_guess(const std::string& data_root, const std::string& sim);   // the -3-Dark run's ICs, if found
-std::vector<std::string> twin_snapshots(const std::string& folder);   // <folder>/output/snapshot_*.hdf5, in order
-JobToRun twin_job(const TwinSettings& t, const std::string& lamina);
+class ChoiceRadios;
 
-class TwinDialog : public QDialog {
+inline constexpr const char* kNewSimText = "New simulation…";
+inline constexpr const char* kNewSimTip =
+    "A twin of a TNG box, a 1 Gpc box or a set of boxes of your own, run on this computer from initial conditions on a "
+    "regular grid, as curved cells need";
+
+class TwinDialog : public SimWindow {
 public:
     TwinDialog(QWidget* parent, const std::string& data_root);
 
-    std::function<bool(JobToRun)> start_job;                                      // the run panel's start
     std::function<void(const std::string&, const std::string&)> use_snapshot;    // (snapshot, output folder)
-    std::function<void(const std::string&)> open_zoom;                           // (the finished twin's folder)
-    TwinSettings settings() const;
-    void write_settings();             // lamina twin --write-only, now (its words under the buttons)
+    std::function<void(const std::string&)> open_zoom;                           // (the finished run's folder)
+    std::function<void(const std::string&)> open_plots;                          // (the finished set's folder)
+    void choose(const std::string& what);      // twin, gpc or set; or a box: TNG300, TNG100, TNG50, Gpc, Gpc-910
+    void set_programs(const std::string& monofonic, const std::string& gadget);
+    simjobs::TwinSettings settings() const;
+    void write_settings();                     // lamina twin --write-only, now
+
+    std::shared_ptr<simjobs::SimJob> job() const override { return std::make_shared<simjobs::TwinSettings>(settings()); }
+    void set_data_root(const std::string& root) override;
+    void wait() override;
 
 private:
-    void sim_changed();
-    void refresh();
+    Found found(const simjobs::SimJob& job) const override;
+    void update_rows() override;
+    void before_job() override;
+    void look_again() override;
+    bool refused() const override { return refused_; }
+    void make_changed();
+    void box_changed();
+    void fill_boxes();
+    void show_box(const std::string& sim, double mpc);      // ('custom': a run with a size of its own, as an extra choice)
+    void guess_check();
+    void default_folder();
+    void folder_changed();                     // the settings of a run that is there already come with its folder, and go with it
+    void ask_needs();
+    std::string make() const;
+    std::string sim() const;
 
     std::string data_root_;
+    ChoiceRadios* make_;
+    QLabel *about_, *particles_note_, *monofonic_word_, *gadget_word_;
+    RowText* needs_;
+    QFormLayout* form_;
     QComboBox *sim_, *code_, *keep_;
     QSpinBox *particles_, *boxes_;
     QLineEdit *redshifts_, *folder_, *check_, *monofonic_, *gadget_;
     QCheckBox* ics_only_;
-    QLabel *programs_, *result_, *set_note_;
-    QPushButton *write_, *run_, *use_, *zoom_;
-    bool folder_edited_ = false, keep_edited_ = false, filling_keep_ = false;
-    std::string check_guess_;          // the check file sim_changed filled in
+    QPushButton *use_, *zoom_, *plots_, *write_;
+    Ask *ask_, *write_ask_;
+    QTimer* ask_soon_;
+    struct {
+        int box = 0, boxes = 0, keep = 0, code = 0, check = 0, gadget = 0, ics_only = 0, needs = 0;
+    } rows_;
+    bool folder_edited_ = false, filling_ = false, refused_ = false;
+    std::string check_guess_;                  // the check file box_changed filled in
+    std::string asked_;                        // the settings the needs shown are of
+    std::string kind_;                         // what the folder held when its settings were last looked at (simjobs::folder_kind)
+    struct Own {                               // what the user chose, for a folder with no run in it
+        std::string sim = "TNG300", code = "pm", keep = "snapshots", redshifts = "0";
+        int particles = 624, boxes = 8;
+    } own_;
 };
 
 }  // namespace lamina::app

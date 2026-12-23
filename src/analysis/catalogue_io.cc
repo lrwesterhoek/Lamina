@@ -293,7 +293,7 @@ void write_catalogue(const std::string& path, const VoidCatalogue& cat, const Ca
             if (!x.radius_cells.empty()) write_vec(xg.id, "radius_cells", x.radius_cells);
         }
     }
-    std::filesystem::rename(tmp, path);
+    put_in_place(tmp, path);
 }
 
 bool read_catalogue(const std::string& path, const VoidSettings& want, const CatalogueSource& want_src,

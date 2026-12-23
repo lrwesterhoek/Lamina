@@ -120,7 +120,7 @@ void write_text(const fs::path& p, const std::string& text) {
         fs::remove(tmp, ec);
         throw std::runtime_error("cannot write " + p.string() + " (disk full?)");
     }
-    fs::rename(tmp, p);
+    put_in_place(tmp.string(), p.string());
 }
 
 struct Failed : std::runtime_error {
@@ -181,19 +181,10 @@ public:
     Box(const fs::path& set, long seed, const Setup& s) : seed_(seed), dir_(set / ("box-" + std::to_string(seed))), s_(s) {}
 
     fs::path table(size_t zi, double sigma, const char* what) const {
-        return dir_ / "tables" / (tag(s_.redshifts[zi], sigma) + "_" + what + ".h5");
+        return runs::box_table(dir_.generic_string(), s_.redshifts[zi], sigma, what);
     }
-    bool measured(size_t zi) const {
-        for (double sg : s_.smooth_mpc)
-            for (const char* w : {"population", "profiles", "voids"})
-                if (!fs::exists(table(zi, sg, w))) return false;
-        return true;
-    }
-    bool done() const {
-        for (size_t i = 0; i < s_.redshifts.size(); i++)
-            if (!measured(i)) return false;
-        return true;
-    }
+    bool measured(size_t zi) const { return runs::box_done(dir_.generic_string(), {s_.redshifts[zi]}, s_.smooth_mpc); }
+    bool done() const { return runs::box_done(dir_.generic_string(), s_.redshifts, s_.smooth_mpc); }
 
     // The mesh cells per axis of the box's own run (twin.json), 0: none yet
     int mesh() const {
@@ -278,6 +269,7 @@ public:
         const size_t level = size_t(std::find(kKeep.begin(), kKeep.end(), keep) - kKeep.begin());
         const double before = on_disk_gb();
         std::string what;
+        std::vector<fs::path> open;
         auto drop_name = [&](const char* name) {
             if (what.find(name) == std::string::npos) what += (what.empty() ? "" : ", ") + std::string(name);
         };
@@ -285,14 +277,14 @@ public:
             std::error_code ec;
             if (!fs::exists(fs::symlink_status(p, ec))) return;
             drop_name(name);
-            fs::remove_all(p);
+            remove(p, open);
         };
-        if (level < 3) drop(dir_ / "ics" / "ics.hdf5", "initial conditions"), fs::remove(ics_mark());
+        if (level < 3) drop(dir_ / "ics" / "ics.hdf5", "initial conditions"), remove(ics_mark(), open);
         for (size_t i = 0; i < s_.redshifts.size(); i++) {
             if (level < 2) {
                 std::error_code ec;
                 if (fs::exists(grids(i) / "ps_output.a_den", ec) || fs::exists(grids(i) / "complete", ec)) drop_name("grids");
-                remove_grids(i);
+                remove_grids(i, open);
                 drop(dir_ / "grids" / snapshot(i).stem().string().substr(9), "grids");   // (where sets of Dec 2026 had them)
             }
             if (level < 1) drop(snapshot(i), "snapshots");
@@ -302,9 +294,22 @@ public:
             if (fs::is_directory(dir_ / d, ec) && fs::is_empty(dir_ / d, ec)) fs::remove(dir_ / d, ec);
         if (!what.empty())
             say("lamina box-set: seed " + std::to_string(seed_) + ": removed its " + what + " (" + fmt_g(before - on_disk_gb(), 3) + " GB, --keep " + keep + ")");
+        say_open(open);
     }
 
 private:
+    // a file or folder that goes; one that another program has open stays on Windows, and is named in 'open'
+    static void remove(const fs::path& p, std::vector<fs::path>& open) {
+        std::error_code ec;
+        fs::remove_all(p, ec);
+        if (ec) open.push_back(p);
+    }
+    void say_open(const std::vector<fs::path>& open) const {
+        if (open.empty()) return;
+        say("lamina box-set: seed " + std::to_string(seed_) + ": " + open.front().string() +
+            (open.size() > 1 ? " and " + std::to_string(open.size() - 1) + " more" : std::string()) +
+            " could not be removed (open in another program?): the same command with --keep removes what is left");
+    }
     fs::path ics_mark() const { return dir_ / "ics" / "complete"; }
     // the grids of one output, in the layout of every run (run_layout.h), and what is written about them there
     fs::path grids(size_t i) const { return runs::snapdir(layout(), int(i)); }
@@ -316,7 +321,7 @@ private:
         return r;
     }
     // the set's own files there ('ps_output.*'); grids of another name are not its
-    void remove_grids(size_t i) const {
+    void remove_grids(size_t i, std::vector<fs::path>& open) const {
         const fs::path g = grids(i);
         std::error_code ec;
         std::vector<fs::path> mine;
@@ -324,7 +329,7 @@ private:
             const std::string n = it->path().filename().string();
             if (n.rfind("ps_output.", 0) == 0 || n == "complete") mine.push_back(it->path());
         }
-        for (const auto& f : mine) fs::remove_all(f);
+        for (const auto& f : mine) remove(f, open);
         if (fs::is_directory(g, ec) && fs::is_empty(g, ec)) fs::remove(g, ec);
     }
     fs::path snapshot(size_t i) const {
@@ -391,9 +396,12 @@ private:
             const std::string cat = TableReader(pop.string()).attr_str("catalogue");
             const fs::path tmp = voids.string() + ".part";
             fs::copy_file(cat, tmp, fs::copy_options::overwrite_existing);
-            fs::rename(tmp, voids);
+            put_in_place(tmp.string(), voids.string());
         }
-        if (keep == "tables" || keep == "snapshots") remove_grids(i);      // the largest files, one output at a time
+        if (keep == "tables" || keep == "snapshots") {      // the largest files, one output at a time
+            std::vector<fs::path> open;                    // (clean() tries what is left once more, and says so)
+            remove_grids(i, open);
+        }
     }
 
     long seed_;
@@ -655,13 +663,18 @@ int run_box_set(int argc, char** argv) {
         // the set's settings: kept from its first call (a set is one experiment), or worked out from the options
         Setup s;
         std::vector<long> seeds;
+        const std::string bad = file.string() + " is not a box set's settings, or is damaged: move it away, or give another folder";
         const auto old = read_json_file(file.string());
         if (const json::object* o = old ? old->if_object() : nullptr; o && o->contains("made_by") && o->at("made_by") == "lamina box-set") {
-            s = Setup::from(*o);
-            for (const auto& v : o->at("seeds").as_array()) seeds.push_back(v.to_number<long>());
-            if (const json::value* v = o->if_contains("keep"); v && !vm.count("keep")) keep = json::value_to<std::string>(*v);
+            try {
+                s = Setup::from(*o);
+                for (const auto& v : o->at("seeds").as_array()) seeds.push_back(v.to_number<long>());
+                if (const json::value* v = o->if_contains("keep"); v && !vm.count("keep")) keep = json::value_to<std::string>(*v);
+            } catch (const std::exception&) {              // (a key that is missing or of another type)
+                throw std::runtime_error(bad);
+            }
         } else if (fs::exists(file)) {
-            throw std::runtime_error(file.string() + " is not a box set's settings, or is damaged: move it away, or give another folder");
+            throw std::runtime_error(bad);
         } else if (only_combine) {
             throw std::runtime_error("no " + file.string() + ": no set to combine");
         }
@@ -762,7 +775,7 @@ int run_box_set(int argc, char** argv) {
                                       snap + nz * snap + (keep == "grids" || keep == "all" ? nz : 1.) * grids * 1.1});
         const size_t todo = seeds.size() - finished().size();
         auto g3 = [](double v) { return fmt_g(v, 3); };
-        say("lamina box-set: " + std::to_string(seeds.size()) + " boxes of " + fmt_g(s.box, 6) + " Mpc/h (" + fmt_g(s.box_mpc(), 4) + " Mpc), " +
+        say("lamina box-set: " + std::to_string(seeds.size()) + (seeds.size() == 1 ? " box of " : " boxes of ") + fmt_g(s.box, 6) + " Mpc/h (" + fmt_g(s.box_mpc(), 4) + " Mpc), " +
             std::to_string(s.particles) + "^3 particles each, together the volume of one " +
             fmt_g(s.box_mpc() * std::cbrt(double(seeds.size())), 4) + " Mpc box; " + std::to_string(todo) + " to do");
         say("  disk: " + (left > 0 ? "about " + g3(left) + " GB stays of each box, " + g3(left * double(todo)) + " GB in all" : std::string("only tables stay of each box")) +
@@ -772,23 +785,25 @@ int run_box_set(int argc, char** argv) {
         const double solver = pm_memory_gb(n3, cells_pm, threads > 0 ? threads : usable_threads()), cut = 24.2e-9 * n3 + grids + 1.;   // (ps_lattice_plan.h's least)
         say("  memory: the particles " + g3(solver) + " GB (a " + std::to_string(cells_pm) + "^3 mesh), PS-DTFE at least " + g3(cut) + " GB" +
             (ram > 0 ? ", of this machine's " + g3(ram) + " GB" : std::string()));
-        fs::create_directories(root);
+        if (ram > 0 && std::max(solver, cut) > 0.9 * ram) say("  WARNING: that is more than this machine's memory: lower --particles or --pm-factor");
         auto free_gb = [&] {
-            std::error_code ec;
-            const auto sp = fs::space(root, ec);
-            return ec ? 1e30 : double(sp.available) / 1e9;
+            const double b = disk_free_bytes(nearest_folder(root.string()));
+            return b > 0. ? b / 1e9 : 1e30;
         };
         if (const double f = free_gb(); f - min_free < left * double(todo > 0 ? todo - 1 : 0) + (todo ? most : 0))
             say("  WARNING: " + g3(f) + " GB is free, " + g3(min_free) + " GB of it to be left (--min-free-gb): room for about " +
                 std::to_string(std::max(0L, left > 0 ? long((f - min_free - most) / left) + (f - min_free >= most) : f - min_free >= most ? long(todo) : 0L)) +
                 " more boxes" + (keep == "tables" ? "" : "; --keep tables leaves only a few MB of each"));
         if (plan) return 0;
+        fs::create_directories(root);
+        const runs::FolderHold hold(root.string(), "lamina box-set");
 
         Programs p;
         p.lamina = self_exe_path();
-        p.ps = ps.empty() ? (fs::path(p.lamina).parent_path() / "PS-DTFE").string() : ps;
+        const std::string ps_at = fs::absolute(ps.empty() ? fs::path(p.lamina).parent_path() / "PS-DTFE" : fs::path(ps)).generic_string();
+        p.ps = which(ps_at);   // (Windows: PS-DTFE.exe)
         p.monofonic = monofonic, p.threads = threads, p.restart_minutes = restart_minutes;
-        if (todo && !fs::exists(p.ps)) throw std::runtime_error("no PS-DTFE program at " + p.ps + " (make PS-DTFE, or --ps-dtfe PATH)");
+        if (todo && p.ps.empty()) throw std::runtime_error("no PS-DTFE program at " + ps_at + " (make PS-DTFE, or --ps-dtfe PATH)");
         json::object js = s.to_json();
         js["seeds"] = json::array(seeds.begin(), seeds.end());
         js["keep"] = keep;

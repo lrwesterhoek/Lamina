@@ -427,6 +427,25 @@ print("RESULT: PASS  (standard-DTFE point evaluation: 0/1 coverage, estimator-le
       " agreement with PS-DTFE, exact gradients, partitioned == single triangulation)")
 PY
 
+echo ">> a raw float32 table (--input-format 122): the snapshot's points, whole and cut short ..."
+"${PY}" - "${SNAP_UNI}" "${TMP}/dpe_table.bin" <<'PY'
+import sys
+import h5py
+import numpy as np
+with h5py.File(sys.argv[1]) as f:
+    x = np.concatenate([f["PartType1/Coordinates"][...], f["PartType1/Velocities"][...]], axis=1).astype(np.float32)
+whole = np.int32(len(x)).tobytes() + x.tobytes()
+open(sys.argv[2], "wb").write(whole)
+open(sys.argv[2] + ".cut", "wb").write(whole[:len(whole) // 2])
+PY
+TABLE_ARGS=(--grid 16 --periodic --field density_a --input-format 122 --box 0 "${BOX}" 0 "${BOX}" 0 "${BOX}" --mpc-unit 1)
+"${BIN}" "${TMP}/dpe_table.bin" "${TMP}/dpe_table" "${TABLE_ARGS[@]}" >"${TMP}/dpe_table.log" 2>&1 && [ -s "${TMP}/dpe_table.a_den" ] \
+    || { echo "FAIL: --input-format 122 on a whole table"; tail -5 "${TMP}/dpe_table.log"; exit 1; }
+if "${BIN}" "${TMP}/dpe_table.bin.cut" "${TMP}/dpe_cut" "${TABLE_ARGS[@]}" >"${TMP}/dpe_cut.log" 2>&1; then
+    echo "FAIL: --input-format 122 took a table that is cut short"; exit 1
+fi
+echo "  PASS  a whole table is read, one that is cut short is refused"
+
 echo "============================================================"
 echo " standard-DTFE point-evaluation check PASSED"
 echo "============================================================"
