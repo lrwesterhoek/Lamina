@@ -320,9 +320,11 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
         if ( not store->begin( load, claims, userOptions.verboseLevel ) )
         {
             MESSAGE::Warning warning( userOptions.verboseLevel );
-            warning << "No folder " << ( store->refusal.empty() ? "has room for" : "takes" ) << " the particle store beside the run's other files"
-                    << ( store->refusal.empty() ? "" : " (" + store->refusal + ")" ) << ". The particles are read into memory after all: "
-                    << "expect swapping. '--particle-store DIR' names another folder." << MESSAGE::EndWarning;
+            if ( store->capped ) warning << store->refusal;
+            else warning << "No folder " << ( store->refusal.empty() ? "has room for" : "takes" ) << " the particle store beside the run's other files"
+                         << ( store->refusal.empty() ? "" : " (" + store->refusal + ")" );
+            warning << ". The particles are read into memory after all: expect swapping. "
+                    << ( store->capped ? "A larger setting keeps them on disk." : "'--particle-store DIR' names another folder." ) << MESSAGE::EndWarning;
             psReadLate( userOptions, state.particles );
             if ( store->numbered )
                 for (size_t i=0; i<state.particles.size(); ++i) state.particles[i].particleID() = uint64_t( i ) + 1;

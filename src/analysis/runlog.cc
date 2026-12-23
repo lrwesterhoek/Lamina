@@ -18,9 +18,9 @@
 #include <locale>
 #include <map>
 #include <mutex>
+#include <regex>
 #ifndef _WIN32
 #include <poll.h>
-#include <regex>
 #endif
 #include <set>
 #include <sstream>

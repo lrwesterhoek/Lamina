@@ -413,7 +413,9 @@ was stopped goes on from its restart file instead, see `--restart-minutes`):
 octree the force between particles closer than 3 spacings, and each particle takes time steps of its own. Haloes come
 out as Gadget-4 makes them, down to the softening, and it needs no program besides monofonIC. It is slower than
 `--code pm`, so it is for boxes up to about 300^3 particles, or a box whose clusters matter; `lamina zoom`
-([below](#zoom-simulations-lamina-zoom)) uses the same solver for one cluster of a large box.
+([below](#zoom-simulations-lamina-zoom)) uses the same solver for one cluster of a large box. On Apple silicon the GPU
+makes the tree's forces (`LAMINA_GPU=0`: the processor); they are as accurate as the processor's, and a GPU that fails
+on the way leaves the rest of the run to the processor.
 
 ```bash
 ./lamina twin /path/to/twin50 --sim TNG50 --particles 270 --redshifts 1,0.5,0 --code tree
@@ -436,13 +438,13 @@ multi-stream volume is 40.75% (40.46%; the high-accuracy run: 40.56%).
 
 - `--accuracy fast` (the default), `standard` and `high` are Gadget-4's tolerances above (force error, step size, largest
   step), `--softening` is 1/40 of the particle spacing, and `--pm-factor` takes a mesh of 2x the particles per axis when
-  130 bytes a particle and the mesh (8 bytes a cell) fit in 75% of the memory, else 1.5x or 1x.
+  130 bytes a particle (210 with a GPU) and the mesh (8 bytes a cell) fit in 75% of the memory, else 1.5x or 1x.
 - `--w0`, `--wa`, `--no-dark-energy`, `--invert` and redshifts below 0 are as with `--code pm`; the snapshots are plain, 28
   bytes a particle.
 - The state goes to `tree/restart.hdf5` every 30 minutes (`--restart-minutes`; 56 bytes a particle) and with every output,
   and is removed at the end. After a power cut, a Ctrl-C or a batch job's time limit the same command with `--continue`
   goes on from it, and refuses other settings.
-- The forces of a clustered box differ from the exact ones (an Ewald sum) by 0.05% in the median and 0.4% at the 99th
+- The forces of a clustered box differ from the exact ones (an Ewald sum) by 0.05% in the median and 0.5% at the 99th
   percentile with the `standard` tolerances (`tests/treepm_force_check.sh`).
 
 ### Many boxes: `lamina box-set`
@@ -596,6 +598,10 @@ million particles of 7.5e9 Msun in the region and 2.2 million larger ones, and t
 | `lamina zoom --refine 4` | 1.81e15 | 1.09e15 | 239,682 |
 
 R200c is 2.57 Mpc, the centre lies 0.22 Mpc from the twin's, and the nearest larger particle is at 4.1 R200c.
+
+On a Mac (M1 Max, 64 GB) the heaviest cluster of the 624^3 twin (205 Mpc/h), refined 2x, takes 24 minutes with the GPU and
+3 hours without: 11.6 million particles of 5.6e8 Msun in the region and 4.9 million larger ones, 10,400 substeps. The two
+runs' M200c (1.53e15 Msun, 2.7 million particles) agree to 0.1%, their M500c to 0.2%.
 
 - Clusters come out lighter in a `--code pm` twin than in the zoom, whose centre is not softened by a mesh: the list is right
   for choosing a cluster, and the zoom gives its mass.

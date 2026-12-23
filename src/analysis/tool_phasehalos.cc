@@ -69,7 +69,11 @@ std::vector<float> read_raw(const std::string& path, int64_t n) {
     std::ifstream f(path, std::ios::binary);
     if (!f) throw std::runtime_error("cannot read " + path);
     if (size == cells * 4) {
-        f.read(reinterpret_cast<char*>(out.data()), std::streamsize(cells * 4));
+        for (uintmax_t at = 0; at < cells && f;) {               // (a single read stops at 2 GB on Windows)
+            const uintmax_t take = std::min<uintmax_t>(uintmax_t(1) << 28, cells - at);
+            f.read(reinterpret_cast<char*>(out.data() + at), std::streamsize(take * 4));
+            at += take;
+        }
     } else if (size == cells * 8) {
         std::vector<double> buf(size_t(1) << 22);
         for (uintmax_t at = 0; at < cells;) {

@@ -12,6 +12,7 @@
 #include <omp.h>
 
 #include "h5util.h"
+#include "util.h"
 
 namespace fs = std::filesystem;
 
@@ -751,7 +752,7 @@ ZoomIcsInfo write_zoom_ics(const ZoomParent& p, const ZoomRegion& region, const 
         }
     }
     if (H5Fflush(f, H5F_SCOPE_GLOBAL) < 0 || !f.close()) throw std::runtime_error("cannot write " + tmp.string() + " (is the disk full?)");
-    fs::rename(tmp, how.out);
+    put_in_place(tmp.string(), fs::path(how.out).string());
     return info;
 }
 

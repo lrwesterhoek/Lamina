@@ -6,6 +6,7 @@
 #include <fstream>
 #include <sstream>
 
+#include "../posix_compat.h"
 #include "util.h"
 
 namespace lamina::quijote {
@@ -31,6 +32,11 @@ std::string shell_quoted(const std::string& s) {
     std::string out = "'";
     for (const char c : s) out += c == '\'' ? std::string("'\\''") : std::string(1, c);
     return out + "'";
+}
+
+std::string globus_path(const std::string& folder) {
+    const std::string drive = lamina_drive(folder);
+    return drive.empty() ? folder : "/" + drive.substr(0, 1) + folder.substr(2);
 }
 
 // quijote-simulations.readthedocs.io, "Types" (read 22 December 2026). fiducial_LR is 256^3 in the paper, 512 in that
@@ -115,11 +121,20 @@ Download download(const std::string& cosmology, const std::string& realization, 
         }
     if (ics) d.folders.push_back(base + "ICs/");
     d.url = "https://app.globus.org/file-manager?origin_id=" + std::string(kCollection) + "&origin_path=" + url_quoted(base);
-    d.into = into + "/" + cosmology + "/" + realization;
+    d.into = lamina_slashes(into) + "/" + cosmology + "/" + realization;
+#ifdef _WIN32                    // PowerShell's words
+    d.commands.push_back("$HERE = globus endpoint local-id");
+    auto to = [](const std::string& p) {
+        std::string q;
+        for (const char c : p) q += (c == '$' || c == '`' ? "`" : "") + std::string(1, c);
+        return "\"${HERE}:" + q + "\"";
+    };
+#else
     d.commands.push_back("HERE=\"$(globus endpoint local-id)\"");
+    auto to = [](const std::string& p) { return "\"$HERE\":" + shell_quoted(p); };
+#endif
     for (const auto& f : d.folders)
-        d.commands.push_back("globus transfer --recursive " + std::string(kCollection) + ":" + f + " \"$HERE\":" +
-                             shell_quoted(d.into + "/" + f.substr(base.size())));
+        d.commands.push_back("globus transfer --recursive " + std::string(kCollection) + ":" + f + " " + to(globus_path(d.into) + "/" + f.substr(base.size())));
     const double n = set ? set->n : 512, all = 28 * n * n * n / 1e9;
     const bool nu = cosmology.rfind("Mnu", 0) == 0 || cosmology == "latin_hypercube_nwLH" || cosmology == "SB7";
     d.gb = (nu ? 2 : 1) * all * (double(snaps.size()) / 2.5 + (ics ? 1 : 0));

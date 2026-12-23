@@ -359,7 +359,7 @@ check("--reuse-ics leaves the ICs as they are", (TMP / "pmw/ics/ics.hdf5").read_
 # from the seed, with a stand-in for monofonIC: its ICs made compact in their place, and run_twin.sh by hand
 if sys.platform != "win32":
     seed = ("--sim", "custom", "--box", "70", "--seed", "3", "--particles", "24", "--redshifts", "0", "--code", "pm", "--pm-steps",
-            "5", "--monofonic", str(stand_in(TMP / "monofonIC")))
+            "5", "--monofonic", os.path.relpath(stand_in(TMP / "monofonIC")))   # (from here, not from the twin's folder)
     one = twin(TMP / "icc", *seed, "--ics-only")
     full = twin(TMP / "icf", *seed, "--ics-only", "--full-snapshots")
     if one[0] == full[0] == 0:
@@ -384,6 +384,16 @@ if sys.platform != "win32":
                        env={k: v for k, v in os.environ.items() if not k.startswith("SLURM_")})
     check("run_twin.sh runs a particle-mesh twin through and ends well", rc == 0 and p.returncode == 0
           and (TMP / "script/output/snapshot_000.hdf5").exists(), p.stdout + p.stderr)
+    # from an AppImage: this lamina is gone once the app closes, so the script takes another one, or says so at once
+    rc, log = twin(TMP / "image", *seed, "--write-only", env={"APPIMAGE": "/x/Lamina.AppImage"})
+    said = {}
+    for key, env in (("none", {}), ("own", {"LAMINA": str(LAMINA)})):
+        p = subprocess.run(["bash", str(TMP / "image/run_twin.sh")], capture_output=True, text=True,
+                           env={**{k: v for k, v in os.environ.items() if not k.startswith("SLURM_") and k != "LAMINA"}, **env})
+        said[key] = (p.returncode, p.stderr[-200:], (TMP / "image/ics/ics.hdf5").exists())
+    check("run_twin.sh written from an AppImage: runs with LAMINA=<program>, without it stops before anything is made", rc == 0
+          and said["none"][0] != 0 and "set LAMINA" in said["none"][1] and not said["none"][2] and said["own"][0] == 0
+          and (TMP / "image/output/snapshot_000.hdf5").exists(), str(said) + log[-300:])
 
 # the future: outputs below z = 0 (a > 1). The same plane wave to a = 2 and 5 in one run, and again with a stop at z = 0
 # and --continue: the steps, the mesh offsets and the snapshot numbers go on as in the straight run
@@ -523,7 +533,7 @@ if (TMP / "pmc/output/snapshot_000.hdf5").exists():
 for src, want in (("Battery Power", True), ("AC Power", False)):
     (TMP / "bin/pmset").write_text(f"#!/bin/sh\necho \"Now drawing from '{src}'\"\n")
     (TMP / "bin/pmset").chmod(0o755)
-    rc, log = twin(TMP / "pmr", *pmc, "--reuse-ics", env={"PATH": f"{TMP / 'bin'}:{os.environ.get('PATH', '')}"})
+    rc, log = twin(TMP / "pmr", *pmc, "--reuse-ics", env={"PATH": os.pathsep.join([str(TMP / "bin"), os.environ.get("PATH", "")])})
     check(f"a run on '{src}': {'a' if want else 'no'} warning about the charger", rc == 0
           and ("runs on its battery" in log) == want, log[:500])
 

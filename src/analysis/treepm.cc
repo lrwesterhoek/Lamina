@@ -13,20 +13,29 @@
 #include <chrono>
 #include <cmath>
 #include <cstring>
+#include <functional>
 #include <limits>
 #include <stdexcept>
 
 #include <fftw3.h>
 #include <omp.h>
 
+#include "treepm_gpu_tree.h"
+#include "treepm_tree.h"
+
 namespace lamina {
+
+using namespace treepm;
 
 namespace {
 
 double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
 
 constexpr int kDeg = 10;              // the polynomial for H on [0, w_max]: to 6e-7 of Newton's force at a range of 5 r_s
-constexpr int kKeyBits = 21;          // Morton key bits per axis
+// ... and a GPU's, for H and its two derivatives (a node's quadrupole, a small part of its force): to 2e-4, 1e-3 and 4e-3 of
+// Newton's, a tenth of the opening's error
+constexpr int kGpuDeg[3] = {6, 5, 4};
+constexpr int64_t kShare = 8192;      // particles a thread moves at a time: a Mac's cores run at two speeds
 constexpr size_t kFew = 16;           // particles that share the leaves within their reach
 
 double h_exact(double w) {
@@ -68,60 +77,46 @@ std::vector<double> fit(double w_max, double (*f)(double)) {
     return out;
 }
 
-inline uint64_t spread(uint64_t v) {   // 21 bits, two zeros between each
-    v &= 0x1fffff;
-    v = (v | v << 32) & 0x1f00000000ffffull;
-    v = (v | v << 16) & 0x1f0000ff0000ffull;
-    v = (v | v << 8) & 0x100f00f00f00f00full;
-    v = (v | v << 4) & 0x10c30c30c30c30c3ull;
-    v = (v | v << 2) & 0x1249249249249249ull;
-    return v;
-}
-
-// (key, index) pairs sorted by key: least significant digit first, stable, the same at any thread count
-void radix_sort(std::vector<uint64_t>& key, std::vector<uint32_t>& idx) {
-    const size_t n = key.size();
-    std::vector<uint64_t> k2(n);
-    std::vector<uint32_t> i2(n);
-    constexpr int kBits = 11, kB = 1 << kBits;
-    const int nt = omp_get_max_threads();
-    std::vector<size_t> hist(size_t(nt) * kB);
-    for (int shift = 0; shift < 3 * kKeyBits; shift += kBits) {
-        std::fill(hist.begin(), hist.end(), 0);
-        bool one_digit = false;
-#pragma omp parallel num_threads(nt)
-        {
-            const int t = omp_get_thread_num(), nn = omp_get_num_threads();
-            const size_t lo = n * t / nn, hi = n * (t + 1) / nn;
-            size_t* h = &hist[size_t(t) * kB];
-            for (size_t i = lo; i < hi; ++i) ++h[(key[i] >> shift) & (kB - 1)];
-#pragma omp barrier
-#pragma omp single
-            {
-                size_t sum = 0;
-                for (int d = 0; d < kB; ++d) {
-                    size_t here = 0;
-                    for (int s = 0; s < nn; ++s) {
-                        const size_t c = hist[size_t(s) * kB + d];
-                        hist[size_t(s) * kB + d] = sum + here;
-                        here += c;
-                    }
-                    if (here == n) one_digit = true;
-                    sum += here;
-                }
-            }
-            if (!one_digit)
-                for (size_t i = lo; i < hi; ++i) {
-                    const size_t to = h[(key[i] >> shift) & (kB - 1)]++;
-                    k2[to] = key[i];
-                    i2[to] = idx[i];
-                }
-        }
-        if (!one_digit) {
-            key.swap(k2);
-            idx.swap(i2);
-        }
+// The 'order'-th derivative of H on [0, w_max] as a polynomial of degree 'deg' in t = 2 w / w_max - 1, in powers of t: the
+// one with the least squares of its error in shares of Newton's force (or of its derivative of that order, for a node's
+// quadrupole), which is H's times w^(3/2 + order).
+std::vector<double> short_fit(double w_max, int order, int deg) {
+    constexpr int fine = 24, points = 64;
+    const auto node = [](int j) { return M_PI * (j + 0.5) / points; };   // t = cos of it
+    std::vector<double> c(fine + 3, 0.);   // H's Chebyshev series, then its derivative's
+    for (int k = 0; k <= fine; ++k)
+        for (int j = 0; j < points; ++j) c[size_t(k)] += h_exact(0.5 * w_max * (std::cos(node(j)) + 1.)) * std::cos(k * node(j)) * (k ? 2. : 1.) / points;
+    for (int o = 0; o < order; ++o) {
+        std::vector<double> d(fine + 3, 0.);
+        for (int k = fine; k > 0; --k) d[size_t(k) - 1] = d[size_t(k) + 1] + 2. * k * c[size_t(k)];
+        d[0] *= 0.5;
+        for (double& v : d) v *= 2. / w_max;
+        c = d;
     }
+    // the normal equations for its coefficients in Chebyshev polynomials, by elimination
+    const size_t n = size_t(deg) + 1;
+    std::vector<double> a(n * (n + 1), 0.);
+    for (int j = 0; j < points; ++j) {
+        const double weight = std::pow(0.5 * (std::cos(node(j)) + 1.), 3 + 2 * order);
+        double f = 0.;
+        for (int k = 0; k <= fine; ++k) f += c[size_t(k)] * std::cos(k * node(j));
+        for (size_t p = 0; p < n; ++p)
+            for (size_t q = 0; q <= n; ++q) a[p * (n + 1) + q] += weight * std::cos(double(p) * node(j)) * (q < n ? std::cos(double(q) * node(j)) : f);
+    }
+    for (size_t p = 0; p < n; ++p)
+        for (size_t r = 0; r < n; ++r) {
+            const double by = a[r * (n + 1) + p] / a[p * (n + 1) + p];
+            for (size_t q = p; r != p && q <= n; ++q) a[r * (n + 1) + q] -= by * a[p * (n + 1) + q];
+        }
+    std::vector<double> out(n, 0.), before(n, 0.), now(n, 0.);   // T_{k-1}, T_k in powers
+    now[0] = 1.;
+    for (size_t k = 0; k < n; ++k) {
+        for (size_t i = 0; i < n; ++i) out[i] += a[k * (n + 1) + n] / a[k * (n + 1) + k] * now[i];
+        std::vector<double> next(n, 0.);
+        for (size_t i = 0; i < n; ++i) next[i] = (i ? (k ? 2. : 1.) * now[i - 1] : 0.) - before[i];
+        before = now, now = next;
+    }
+    return out;
 }
 
 template <class T>
@@ -134,74 +129,122 @@ void permute(std::vector<T>& v, const std::vector<uint32_t>& idx, int width) {
     v.swap(out);
 }
 
-// a node of a subtree while it is being built, and the groups found in it
-struct Range {
-    uint32_t first, count, skip;
-    bool leaf;
-};
-struct Builder {
-    const uint64_t* key;
-    int leaf, group;
-    std::vector<Range> nodes;
-    std::vector<std::pair<uint32_t, uint32_t>> groups;
-
-    static int digit(uint64_t k, int level) { return int((k >> (3 * (kKeyBits - 1 - level))) & 7); }
-    // the ends of the octants of [lo, hi) at 'level', skipping levels at which all particles share one
-    static int split(const uint64_t* key, uint32_t lo, uint32_t hi, int level, uint32_t* end) {
-        while (level < kKeyBits && digit(key[lo], level) == digit(key[hi - 1], level)) ++level;
-        if (level == kKeyBits) return level;
-        uint32_t at = lo;
-        for (int d = 0; d < 8; ++d) {
-            uint32_t a = at, b = hi;
-            while (a < b) {
-                const uint32_t mid = a + (b - a) / 2;
-                if (digit(key[mid], level) <= d) a = mid + 1;
-                else b = mid;
-            }
-            end[d] = at = a;
-        }
-        return level;
-    }
-    void add(uint32_t lo, uint32_t hi, int level, bool in_group) {
-        const size_t id = nodes.size();
-        nodes.push_back({lo, hi - lo, 0, true});
-        if (!in_group && hi - lo <= uint32_t(group)) {
-            groups.push_back({lo, hi - lo});
-            in_group = true;
-        }
-        uint32_t end[8];
-        if (hi - lo > uint32_t(leaf) && (level = split(key, lo, hi, level, end)) < kKeyBits) {
-            nodes[id].leaf = false;
-            // octants 0 to 3, or 2 k and 2 k + 1, lie next to each other: one group when it can hold them together
-            bool grouped[8];
-            std::fill(grouped, grouped + 8, in_group);
-            for (int w = 4; w >= 2; w /= 2)
-                for (int d = 0; d < 8; d += w) {
-                    const uint32_t a = d ? end[d - 1] : lo, n = end[d + w - 1] - a;
-                    if (grouped[d] || !n || n > uint32_t(group)) continue;
-                    groups.push_back({a, n});
-                    std::fill(grouped + d, grouped + d + w, true);
-                }
-            for (int d = 0; d < 8; ++d)
-                if (const uint32_t a = d ? end[d - 1] : lo; end[d] > a) add(a, end[d], level + 1, grouped[d]);
-        } else if (!in_group) {   // particles at one place, more than a group holds
-            groups.push_back({lo, hi - lo});
-        }
-        nodes[id].skip = uint32_t(nodes.size());
-    }
-};
-
 inline double wrap_near(double d, double box) { return d - box * std::nearbyint(d / box); }
 
 }  // namespace
 
-TreePm::TreePm(const Params& p) : p_(p) {
+void treepm::radix_sort(uint64_t* key, uint32_t* idx, uint64_t* key2, uint32_t* idx2, size_t n, int bits, int threads) {
+    constexpr int kBits = 11, kB = 1 << kBits;
+    std::vector<size_t> hist(size_t(threads) * kB);
+    uint64_t* const key_out = key;
+    uint32_t* const idx_out = idx;
+    for (int shift = 0; shift < bits; shift += kBits) {
+        const uint64_t mask = (uint64_t(1) << std::min(kBits, bits - shift)) - 1;
+        std::fill(hist.begin(), hist.end(), 0);
+        bool one_digit = false;
+#pragma omp parallel num_threads(threads) if (threads > 1)
+        {
+            const int t = omp_get_thread_num(), nn = omp_get_num_threads();
+            const size_t lo = n * size_t(t) / size_t(nn), hi = n * size_t(t + 1) / size_t(nn);
+            size_t* h = &hist[size_t(t) * kB];
+            for (size_t i = lo; i < hi; ++i) ++h[(key[i] >> shift) & mask];
+#pragma omp barrier
+#pragma omp single
+            {
+                size_t sum = 0;
+                for (size_t d = 0; d < size_t(kB); ++d) {
+                    size_t here = 0;
+                    for (size_t s = 0; s < size_t(nn); ++s) {
+                        const size_t c = hist[s * kB + d];
+                        hist[s * kB + d] = sum + here;
+                        here += c;
+                    }
+                    if (here == n) one_digit = true;
+                    sum += here;
+                }
+            }
+            if (!one_digit)
+                for (size_t i = lo; i < hi; ++i) {
+                    const size_t to = h[(key[i] >> shift) & mask]++;
+                    key2[to] = key[i];
+                    idx2[to] = idx[i];
+                }
+        }
+        if (!one_digit) std::swap(key, key2), std::swap(idx, idx2);
+    }
+    if (key == key_out) return;
+#pragma omp parallel for schedule(static) num_threads(threads) if (threads > 1)
+    for (int64_t i = 0; i < int64_t(n); ++i) key_out[i] = key[i], idx_out[i] = idx[i];
+}
+
+int Builder::split(const uint64_t* key, uint32_t lo, uint32_t hi, int level, uint32_t* end) {
+    while (level < kKeyBits && digit(key[lo], level) == digit(key[hi - 1], level)) ++level;
+    if (level == kKeyBits) return level;
+    uint32_t at = lo;
+    for (int d = 0; d < 8; ++d) {
+        uint32_t a = at, b = hi;
+        while (a < b) {
+            const uint32_t mid = a + (b - a) / 2;
+            if (digit(key[mid], level) <= d) a = mid + 1;
+            else b = mid;
+        }
+        end[d] = at = a;
+    }
+    return level;
+}
+
+void Builder::add(uint32_t lo, uint32_t hi, int level, bool in_group) {
+    const size_t id = nodes.size();
+    nodes.push_back({lo, hi - lo, 0, true});
+    if (!group) in_group = true;
+    if (!in_group && hi - lo <= uint32_t(group)) {
+        groups.push_back({lo, hi - lo});
+        in_group = true;
+    }
+    uint32_t end[8];
+    if (hi - lo > uint32_t(leaf) && (level = split(key, lo, hi, level, end)) < kKeyBits) {
+        nodes[id].leaf = false;
+        // octants 0 to 3, or 2 k and 2 k + 1, lie next to each other: one group when it can hold them together
+        bool grouped[8];
+        std::fill(grouped, grouped + 8, in_group);
+        for (int w = 4; w >= 2; w /= 2)
+            for (int d = 0; d < 8; d += w) {
+                const uint32_t a = d ? end[d - 1] : lo, n = end[d + w - 1] - a;
+                if (grouped[d] || !n || n > uint32_t(group)) continue;
+                groups.push_back({a, n});
+                std::fill(grouped + d, grouped + d + w, true);
+            }
+        for (int d = 0; d < 8; ++d)
+            if (const uint32_t a = d ? end[d - 1] : lo; end[d] > a) add(a, end[d], level + 1, grouped[d]);
+    } else if (!in_group) {   // particles at one place, more than a group holds
+        groups.push_back({lo, hi - lo});
+    }
+    nodes[id].skip = uint32_t(nodes.size());
+}
+
+std::vector<Item> treepm::top_of_tree(const std::vector<uint64_t>& key, size_t most) {
+    std::vector<Item> items;
+    std::function<void(uint32_t, uint32_t, int, int)> descend = [&](uint32_t lo, uint32_t hi, int level, int depth) {
+        const size_t id = items.size();
+        items.push_back({lo, hi, level, depth, false, 0});
+        uint32_t end[8];
+        if (hi - lo > most && (level = Builder::split(key.data(), lo, hi, level, end)) < kKeyBits) {
+            items[id].top = true;
+            for (int d = 0; d < 8; ++d)
+                if (const uint32_t a = d ? end[d - 1] : lo; end[d] > a) descend(a, end[d], level + 1, depth + 1);
+        }
+        items[id].end = items.size();
+    };
+    descend(0, uint32_t(key.size()), 0, 0);
+    return items;
+}
+
+TreePm::TreePm(const Params& p, std::unique_ptr<GravityGpu> gpu) : p_(p) {
     if (!(p.box > 0.) || p.mesh < 8) throw std::runtime_error("the tree solver needs a box and a mesh of at least 8 cells");
     g_ = 1.5 * p.omega_m / (4. * M_PI);
     rs_ = p.asmth * p.box / p.mesh;
     rcut_ = p.rcut * rs_;
     if (rcut_ > 0.25 * p.box) throw std::runtime_error("the tree force reaches over a quarter of the box: take a finer mesh");
-    // H on [0, w_max], then its derivatives with respect to w
     const double w_max = 0.25 * p.rcut * p.rcut;
     std::vector<double> c = fit(w_max, h_exact);
     for (int d = 0; d < 3; ++d) {
@@ -216,6 +259,7 @@ TreePm::TreePm(const Params& p) : p_(p) {
     if (!rho_ || !comp_) throw std::runtime_error("not enough memory for the " + std::to_string(p.mesh) + "^3 mesh");
     fwd_ = fftwf_plan_dft_r2c_3d(p.mesh, p.mesh, p.mesh, rho_, reinterpret_cast<fftwf_complex*>(rho_), FFTW_ESTIMATE);
     inv_ = fftwf_plan_dft_c2r_3d(p.mesh, p.mesh, p.mesh, reinterpret_cast<fftwf_complex*>(rho_), rho_, FFTW_ESTIMATE);
+    if (gpu) gpu_ = std::make_unique<GpuTree>(std::move(gpu), gpu_params(), p.box, p.leaf);
 }
 
 TreePm::~TreePm() {
@@ -229,24 +273,28 @@ TreePm::~TreePm() {
 
 void TreePm::build() {
     const double t0 = now();
+    if (gpu_) gpu_->gather(*this);
     const size_t n = size();
     const double box = p_.box, scale = double(1 << kKeyBits) / box;
     std::vector<uint64_t> key(n);
     std::vector<uint32_t> idx(n);
 #pragma omp parallel for schedule(static)
     for (int64_t i = 0; i < int64_t(n); ++i) {
-        uint64_t k = 0;
-        for (int d = 0; d < 3; ++d) {
+        uint32_t c[3];
+        for (size_t d = 0; d < 3; ++d) {
             double& v = x[3 * size_t(i) + d];
             v -= box * std::floor(v / box);
             if (v >= box) v = 0.;
-            const uint64_t c = std::min<uint64_t>(uint64_t(v * scale), (1u << kKeyBits) - 1);
-            k |= spread(c) << (2 - d);
+            c[d] = cell_of(v, scale);
         }
-        key[size_t(i)] = k;
+        key[size_t(i)] = key_of(c);
         idx[size_t(i)] = uint32_t(i);
     }
-    radix_sort(key, idx);
+    {
+        std::vector<uint64_t> key2(n);
+        std::vector<uint32_t> idx2(n);
+        radix_sort(key.data(), idx.data(), key2.data(), idx2.data(), n, 3 * kKeyBits, omp_get_max_threads());
+    }
     permute(x, idx, 3);
     permute(p, idx, 3);
     permute(m, idx, 1);
@@ -256,28 +304,23 @@ void TreePm::build() {
     permute(as, idx, 3);
     permute(al, idx, 3);
     std::vector<uint32_t>().swap(idx);
-
-    // the top of the tree down to subtrees a thread builds on its own, in depth-first order
-    struct Item {
-        uint32_t lo, hi;
-        int level;
-        bool top;
-        size_t end;   // the item after this one's descendants
-    };
-    std::vector<Item> items;
-    const uint32_t most = uint32_t(std::max<size_t>(size_t(std::max(p_.group, 64)), n / (size_t(omp_get_max_threads()) * 32)));
-    std::function<void(uint32_t, uint32_t, int)> descend = [&](uint32_t lo, uint32_t hi, int level) {
-        const size_t id = items.size();
-        items.push_back({lo, hi, level, false, 0});
-        uint32_t end[8];
-        if (hi - lo > most && (level = Builder::split(key.data(), lo, hi, level, end)) < kKeyBits) {
-            items[id].top = true;
-            for (int d = 0; d < 8; ++d)
-                if (const uint32_t a = d ? end[d - 1] : lo; end[d] > a) descend(a, end[d], level + 1);
+    since_ = 0.;
+    if (gpu_) {
+        try {
+            gpu_->build(*this, key);
+        } catch (const std::exception& e) {
+            lose_gpu(e.what());
         }
-        items[id].end = items.size();
-    };
-    descend(0, uint32_t(n), 0);
+    }
+    if (!gpu_) cpu_build(key);
+    ++stats.builds;
+    stats.t_sort += now() - t0;
+    if (!gpu_) moments();   // (a GPU's follow with the next forces)
+}
+
+void TreePm::cpu_build(const std::vector<uint64_t>& key) {
+    // the top of the tree down to subtrees a thread builds on its own
+    const std::vector<Item> items = top_of_tree(key, std::max<size_t>(size_t(std::max(p_.group, 64)), size() / (size_t(omp_get_max_threads()) * 32)));
     std::vector<Builder> part(items.size());
 #pragma omp parallel for schedule(dynamic, 1)
     for (int64_t k = 0; k < int64_t(items.size()); ++k) {
@@ -312,7 +355,7 @@ void TreePm::build() {
     for (int64_t kk = 0; kk < int64_t(items.size()); ++kk) {
         const size_t k = size_t(kk);
         for (size_t i = 0; i < part[k].nodes.size(); ++i) {
-            const Range& r = part[k].nodes[i];
+            const Builder::Range& r = part[k].nodes[i];
             Node& o = node_[at[k] + i];
             o.skip = at[k] + r.skip;
             o.first = r.first;
@@ -321,15 +364,55 @@ void TreePm::build() {
         for (size_t i = 0; i < part[k].groups.size(); ++i)
             group_list_[gat[k] + i] = {part[k].groups[i].first, part[k].groups[i].second};
     }
-    ++stats.builds;
-    stats.t_sort += now() - t0;
-    moments();
 }
 
 void TreePm::refit() {
     ++stats.refits;
-    moments();
+    if (gpu_) gpu_->refit(*this);
+    else moments();
 }
+
+void TreePm::renew(int first_bin) {
+    if (gpu_) {
+        const double t0 = now(), moved = stats.t_move;
+        try {
+            stats.mended += double(gpu_->renew(*this, first_bin, p_.rebuild)) / double(size());
+        } catch (const std::exception& e) {
+            lose_gpu(e.what());
+            return build();
+        }
+        ++stats.refits;
+        stats.t_sort += now() - t0 - (stats.t_move - moved);
+        return;
+    }
+    int64_t active = 0;
+#pragma omp parallel for schedule(static) reduction(+ : active)
+    for (int64_t i = 0; i < int64_t(size()); ++i) active += bin[size_t(i)] >= first_bin ? 1 : 0;
+    since_ += double(active) / double(size());
+    if (since_ > p_.rebuild) build();
+    else refit();
+}
+
+int TreePm::finish(int first_bin, const std::function<int(const uint32_t*, size_t, size_t)>& f) {
+    const double t0 = now();
+    int top = 0;
+    if (gpu_) {
+        top = gpu_->finish(first_bin, f);
+    } else {
+#pragma omp parallel for schedule(dynamic, 1) reduction(max : top)
+        for (int64_t lo = 0; lo < int64_t(size()); lo += kShare) top = std::max(top, f(nullptr, size_t(lo), std::min(size(), size_t(lo + kShare))));
+    }
+    stats.t_move += now() - t0;
+    return top;
+}
+
+void TreePm::lose_gpu(const std::string& why) {
+    gpu_lost = why;
+    gpu_->gather(*this);
+    gpu_.reset();
+}
+
+const GravityGpu* TreePm::gpu() const { return gpu_ ? &gpu_->gpu() : nullptr; }
 
 void TreePm::node_moments(uint32_t i) {
     Node& o = node_[i];
@@ -527,8 +610,56 @@ void sum_cells(size_t n, const Lists& l, float xi, float yi, float zi, const Pol
 
 }  // namespace
 
-void TreePm::short_forces(int first_bin) {
-    const double t0 = now(), box = p_.box, rc = rcut_;
+void TreePm::begin_short_forces(int first_bin) {
+    double t0 = now();
+    first_bin_ = first_bin;
+    if (gpu_) {
+        try {
+            gpu_->moments(*this);
+            stats.t_moments += now() - t0, t0 = now();
+            gpu_->begin_forces(*this, first_bin);
+        } catch (const std::exception& e) {
+            lose_gpu(e.what());
+            build();
+        }
+    }
+    if (!gpu_) cpu_short_forces(first_bin);
+    stats.t_walk += now() - t0;
+}
+
+void TreePm::end_short_forces() {
+    if (!gpu_) return;
+    const double t0 = now();
+    try {
+        gpu_->end_forces(*this);
+    } catch (const std::exception& e) {
+        lose_gpu(e.what());
+        build();
+        cpu_short_forces(first_bin_);
+    }
+    stats.t_walk += now() - t0;
+}
+
+GravParams TreePm::gpu_params() const {
+    GravParams q{};
+    const double b = 0.5 / rs_, unit = p_.box / 4294967296.;
+    q.unit = float(unit), q.per_unit = float(1. / unit);
+    q.rcut = float(rcut_), q.rc2 = float(rcut_ * rcut_);
+    q.tw = float(2. * b * b / (0.25 * p_.rcut * p_.rcut)), q.b3 = float(b * b * b);
+    q.b5x2 = float(2. * std::pow(b, 5)), q.b7x4 = float(4. * std::pow(b, 7));
+    q.theta2 = float(p_.theta * p_.theta), q.err = float(p_.alpha / g_), q.g = float(g_), q.half_box = float(0.5 * p_.box);
+    if (p_.rcut > 6.) throw std::runtime_error("a GPU's polynomials hold up to a tree force of 6 r_s");
+    static_assert(std::size(q.h0) == kGpuDeg[0] + 1 && std::size(q.h1) == kGpuDeg[1] + 1 && std::size(q.h2) == kGpuDeg[2] + 1);
+    float* const to[3] = {q.h0, q.h1, q.h2};
+    for (int d = 0; d < 3; ++d) {
+        const std::vector<double> c = short_fit(0.25 * p_.rcut * p_.rcut, d, kGpuDeg[d]);
+        std::copy(c.begin(), c.end(), to[d]);
+    }
+    return q;
+}
+
+void TreePm::cpu_short_forces(int first_bin) {
+    const double box = p_.box, rc = rcut_;
     const Poly h0(&poly_[0]), h1(&poly_[kDeg + 1]), h2(&poly_[2 * (kDeg + 1)]);
     const double b = 0.5 / rs_;
     const Split k{float(rc * rc), float(2. * b * b / (0.25 * p_.rcut * p_.rcut)), float(b * b * b), float(2. * std::pow(b, 5)),
@@ -690,7 +821,6 @@ void TreePm::short_forces(int first_bin) {
         }
     }
     stats.targets += targets, stats.pp += pp, stats.pc += pc, stats.opened += opened;
-    stats.t_walk += now() - t0;
 }
 
 // ---------------------------------------------------------------- the mesh

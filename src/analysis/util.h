@@ -72,6 +72,9 @@ json::value parse_json(std::string_view text, boost::system::error_code& ec);
 // Write 'text' to 'path' through '<path>.<tmp_suffix>' and a rename (the old file stays until the new one is whole).
 void write_text_atomic(const std::string& path, const std::string& text, const std::string& tmp_suffix = "partial");
 void write_text(const std::string& path, const std::string& text);
+// Rename the finished file 'tmp' to 'path', over an older one there; on Windows tried again for a second while another
+// program (a virus scanner, say) holds one of them. Throws with the file's name and why.
+void put_in_place(const std::string& tmp, const std::string& path);
 std::string read_text(const std::string& path);           // '' when it cannot be read
 // A number of a JSON value (int or double); throws when it is neither.
 double json_num(const json::value& v);

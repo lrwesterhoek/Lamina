@@ -45,6 +45,8 @@ Download download(const std::string& cosmology, const std::string& realization, 
 std::string download_folder(const std::string& data_root);   // <data root>/Quijote/download
 
 std::string shell_quoted(const std::string& s);              // for a command the user may copy
+// a folder of this computer as Globus names it: '/D/x' for Windows' 'D:/x', unchanged elsewhere
+std::string globus_path(const std::string& folder);
 
 std::string sim_name(const std::string& cosmology, const std::string& realization);   // Quijote-fiducial-0
 // TNG's snapshot number whose redshift is nearest, and that redshift: the numbers Lamina's defaults, figures and labels

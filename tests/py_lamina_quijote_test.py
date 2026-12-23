@@ -392,7 +392,7 @@ def t_options():
     # --delete-source: what was read and no more
     (Path(a) / "snapdir_004/notes.txt").write_text("mine")
     quijote(a, "-o", root / "del", "--snapshots", "4", "--delete-source")
-    left = sorted(str(p.relative_to(a)) for p in Path(a).rglob("*") if p.is_file())
+    left = sorted(p.relative_to(a).as_posix() for p in Path(a).rglob("*") if p.is_file())
     assert left == ["snapdir_000/" + f"snap_000.{i}.hdf5" for i in range(8)] + \
         ["snapdir_003/" + f"snap_003.{i}.hdf5" for i in range(8)] + ["snapdir_004/notes.txt"], left
     assert (sim(root / "del", "s8_p-7") / "snapdir_099/combined_099.hdf5").is_file()
@@ -403,7 +403,8 @@ def t_get():
     assert j["folders"] == ["/Snapshots/fiducial/0/snapdir_004/"] and j["into"] == "/x y/Quijote/fiducial/0"
     assert 1.4 < j["gigabytes"] < 1.6 and j["url"].startswith("https://app.globus.org/file-manager?origin_id=" + j["collection"])
     assert j["url"].endswith("&origin_path=%2FSnapshots%2Ffiducial%2F0%2F")
-    assert j["commands"][-1].endswith("\"$HERE\":'/x y/Quijote/fiducial/0/snapdir_004/'"), j["commands"]
+    end = '"${HERE}:/x y/Quijote/fiducial/0/snapdir_004/"' if os.name == "nt" else "\"$HERE\":'/x y/Quijote/fiducial/0/snapdir_004/'"
+    assert j["commands"][-1].endswith(end), j["commands"]
     j = json.loads(quijote("--get", "Mnu_p/3", "--snapshots", "0,4", "--with-ics", "--json"))
     assert [f.split("/")[-2] for f in j["folders"]] == ["snapdir_000", "snapdir_004", "ICs"]
     out = quijote("--get", "fiducial_HR/5", "-o", "/data")
@@ -533,7 +534,7 @@ def t_end_to_end():
         out = root / k
         quijote(folder, "-o", out, *extra)
         env = {"LAMINA_DATA_ROOT": str(out), "PYTHON": sys.executable}
-        run("bash", REPO / "scripts/run_ps_dtfe.sh", "-s", "Quijote-fiducial-0", "-g", "48", "99", env=env, timeout=300)
+        run(shutil.which("bash") or "bash", REPO / "scripts/run_ps_dtfe.sh", "-s", "Quijote-fiducial-0", "-g", "48", "99", env=env, timeout=300)
         s = sim(out, "fiducial-0") / "snapdir_099"
         grids = s / "ps_output"
         data[k] = np.fromfile(f"{grids}.a_den", "f4")
@@ -590,7 +591,8 @@ def t_app():
     Q.make(root / "disk", "h_p", "2", n=8, blosc=False, ics=False, snaps=(2,), h=0.6911)
     (into / "h_p").mkdir()
     (root / "disk/h_p").rename(root / "disk/elsewhere")
-    (into / "h_p" / "2").symlink_to(root / "disk/elsewhere/2")
+    if os.name == "nt": (root / "disk/elsewhere/2").rename(into / "h_p" / "2")      # (links need a right of their own there)
+    else: (into / "h_p" / "2").symlink_to(root / "disk/elsewhere/2")
     d = window(set="h_p", run="2", set_up=True)
     box = sim(data, "h_p-2")
     for st in d["job"]["steps"]:

@@ -2516,6 +2516,13 @@ void apply_package_env(const std::string& repo) {
         }
         setenv(key.c_str(), val.c_str(), 1);
     }
+#ifdef __APPLE__
+    // an app opened from the Finder has the system's folders only: Homebrew's mpirun and wget, after everything else
+    if (in.is_open()) {
+        const char* path = std::getenv("PATH");
+        setenv("PATH", (std::string(path && *path ? path : "/usr/bin:/bin:/usr/sbin:/sbin") + ":/opt/homebrew/bin:/usr/local/bin").c_str(), 1);
+    }
+#endif
 }
 
 // --draw-figure: a kept figure folder drawn with the app's own drawer (figure_draw.h), the answer as one JSON line

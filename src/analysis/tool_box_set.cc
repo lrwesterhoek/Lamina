@@ -120,7 +120,7 @@ void write_text(const fs::path& p, const std::string& text) {
         fs::remove(tmp, ec);
         throw std::runtime_error("cannot write " + p.string() + " (disk full?)");
     }
-    fs::rename(tmp, p);
+    put_in_place(tmp.string(), p.string());
 }
 
 struct Failed : std::runtime_error {
@@ -278,6 +278,7 @@ public:
         const size_t level = size_t(std::find(kKeep.begin(), kKeep.end(), keep) - kKeep.begin());
         const double before = on_disk_gb();
         std::string what;
+        std::vector<fs::path> open;
         auto drop_name = [&](const char* name) {
             if (what.find(name) == std::string::npos) what += (what.empty() ? "" : ", ") + std::string(name);
         };
@@ -285,14 +286,14 @@ public:
             std::error_code ec;
             if (!fs::exists(fs::symlink_status(p, ec))) return;
             drop_name(name);
-            fs::remove_all(p);
+            remove(p, open);
         };
-        if (level < 3) drop(dir_ / "ics" / "ics.hdf5", "initial conditions"), fs::remove(ics_mark());
+        if (level < 3) drop(dir_ / "ics" / "ics.hdf5", "initial conditions"), remove(ics_mark(), open);
         for (size_t i = 0; i < s_.redshifts.size(); i++) {
             if (level < 2) {
                 std::error_code ec;
                 if (fs::exists(grids(i) / "ps_output.a_den", ec) || fs::exists(grids(i) / "complete", ec)) drop_name("grids");
-                remove_grids(i);
+                remove_grids(i, open);
                 drop(dir_ / "grids" / snapshot(i).stem().string().substr(9), "grids");   // (where sets of Dec 2026 had them)
             }
             if (level < 1) drop(snapshot(i), "snapshots");
@@ -302,9 +303,22 @@ public:
             if (fs::is_directory(dir_ / d, ec) && fs::is_empty(dir_ / d, ec)) fs::remove(dir_ / d, ec);
         if (!what.empty())
             say("lamina box-set: seed " + std::to_string(seed_) + ": removed its " + what + " (" + fmt_g(before - on_disk_gb(), 3) + " GB, --keep " + keep + ")");
+        say_open(open);
     }
 
 private:
+    // a file or folder that goes; one that another program has open stays on Windows, and is named in 'open'
+    static void remove(const fs::path& p, std::vector<fs::path>& open) {
+        std::error_code ec;
+        fs::remove_all(p, ec);
+        if (ec) open.push_back(p);
+    }
+    void say_open(const std::vector<fs::path>& open) const {
+        if (open.empty()) return;
+        say("lamina box-set: seed " + std::to_string(seed_) + ": " + open.front().string() +
+            (open.size() > 1 ? " and " + std::to_string(open.size() - 1) + " more" : std::string()) +
+            " could not be removed (open in another program?): the same command with --keep removes what is left");
+    }
     fs::path ics_mark() const { return dir_ / "ics" / "complete"; }
     // the grids of one output, in the layout of every run (run_layout.h), and what is written about them there
     fs::path grids(size_t i) const { return runs::snapdir(layout(), int(i)); }
@@ -316,7 +330,7 @@ private:
         return r;
     }
     // the set's own files there ('ps_output.*'); grids of another name are not its
-    void remove_grids(size_t i) const {
+    void remove_grids(size_t i, std::vector<fs::path>& open) const {
         const fs::path g = grids(i);
         std::error_code ec;
         std::vector<fs::path> mine;
@@ -324,7 +338,7 @@ private:
             const std::string n = it->path().filename().string();
             if (n.rfind("ps_output.", 0) == 0 || n == "complete") mine.push_back(it->path());
         }
-        for (const auto& f : mine) fs::remove_all(f);
+        for (const auto& f : mine) remove(f, open);
         if (fs::is_directory(g, ec) && fs::is_empty(g, ec)) fs::remove(g, ec);
     }
     fs::path snapshot(size_t i) const {
@@ -391,9 +405,12 @@ private:
             const std::string cat = TableReader(pop.string()).attr_str("catalogue");
             const fs::path tmp = voids.string() + ".part";
             fs::copy_file(cat, tmp, fs::copy_options::overwrite_existing);
-            fs::rename(tmp, voids);
+            put_in_place(tmp.string(), voids.string());
         }
-        if (keep == "tables" || keep == "snapshots") remove_grids(i);      // the largest files, one output at a time
+        if (keep == "tables" || keep == "snapshots") {      // the largest files, one output at a time
+            std::vector<fs::path> open;                    // (clean() tries what is left once more, and says so)
+            remove_grids(i, open);
+        }
     }
 
     long seed_;
@@ -786,9 +803,10 @@ int run_box_set(int argc, char** argv) {
 
         Programs p;
         p.lamina = self_exe_path();
-        p.ps = ps.empty() ? (fs::path(p.lamina).parent_path() / "PS-DTFE").string() : ps;
+        const std::string ps_at = fs::absolute(ps.empty() ? fs::path(p.lamina).parent_path() / "PS-DTFE" : fs::path(ps)).generic_string();
+        p.ps = which(ps_at);   // (Windows: PS-DTFE.exe)
         p.monofonic = monofonic, p.threads = threads, p.restart_minutes = restart_minutes;
-        if (todo && !fs::exists(p.ps)) throw std::runtime_error("no PS-DTFE program at " + p.ps + " (make PS-DTFE, or --ps-dtfe PATH)");
+        if (todo && p.ps.empty()) throw std::runtime_error("no PS-DTFE program at " + ps_at + " (make PS-DTFE, or --ps-dtfe PATH)");
         json::object js = s.to_json();
         js["seeds"] = json::array(seeds.begin(), seeds.end());
         js["keep"] = keep;

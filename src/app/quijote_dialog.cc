@@ -131,7 +131,12 @@ QuijoteDialog::QuijoteDialog(QWidget* parent, const std::string& data_root) : QD
                         "the folder to download into on the other side, and press Start");
     connect(globus_, &QPushButton::clicked, this, [this](bool) { QDesktopServices::openUrl(QUrl(qs(settings().download().url))); });
     copy_ = new QPushButton("Copy as commands");
-    copy_->setToolTip("The same transfer for a terminal with Globus' own program (pip install globus-cli, then once: globus "
+#ifdef _WIN32
+    const char* terminal = "PowerShell";
+#else
+    const char* terminal = "a terminal";
+#endif
+    copy_->setToolTip(QString("The same transfer for ") + terminal + " with Globus' own program (pip install globus-cli, then once: globus "
                       "login)");
     connect(copy_, &QPushButton::clicked, this, [this](bool) {
         QString text;
@@ -199,7 +204,7 @@ void QuijoteDialog::refresh() {
     const bool standard = quijote::standard_snapshots(q.cosmology), named = !q.realization.empty();
     for (auto* cb : snaps_) cb->setEnabled(standard);
     const quijote::Download d = q.download();
-    const std::string into = q.into.empty() ? ". Choose the folder to download into first." : ", into " + d.into;
+    const std::string into = q.into.empty() ? ". Choose the folder to download into first." : ", into " + quijote::globus_path(d.into);
     std::string what;
     for (const auto& folder : d.folders) what += (what.empty() ? "" : ", ") + folder.substr(0, folder.size() - 1);
     if (!standard)

@@ -10,6 +10,7 @@
 #include <set>
 #include <sstream>
 
+#include "../posix_compat.h"
 #include "jobs.h"
 #include "quijote.h"
 #include "runlog.h"
@@ -46,9 +47,7 @@ std::string nnn(int n) {
 }
 std::string absolute(const std::string& p) {
     std::error_code ec;
-    std::string s = fs::absolute(runlog::expand_user(p), ec).lexically_normal().generic_string();
-    while (s.size() > 1 && s.back() == '/') s.pop_back();
-    return s;
+    return lamina_folder(fs::absolute(runlog::expand_user(p), ec).lexically_normal().generic_string());
 }
 
 std::optional<json::object> marker(const fs::path& file) {
@@ -351,7 +350,7 @@ json::object grid_settings(const Run& r, int own, const std::vector<std::string>
         if (const std::string s = value("--ps-subdivide"); all_digits(s)) o["subdivide"] = std::stoll(s);
     }
     std::string ics = r.folder + "/ics/ics.hdf5";       // (or another file given for them: a twin that shares another's)
-    if (const std::string l = value("--ps-lagrangian-input"); !l.empty() && l[0] == '/' && is_file(l)) ics = l;
+    if (const std::string l = lamina_slashes(value("--ps-lagrangian-input")); lamina_is_abs(l) && is_file(l)) ics = l;
     if (is_file(ics) && (r.kind != Kind::zoom || o.contains("elements"))) {
         o["lagrangian"] = "separate";
         o["lagrangian_file"] = ics;
@@ -398,7 +397,7 @@ std::vector<double> cube_window(const std::vector<double>& w, double box, int64_
 std::string new_run_folder(const std::string& data_root, const std::string& family, const std::string& name) {
     const std::string root = data_root.find_first_not_of(" \t") == std::string::npos ? "" : absolute(data_root);
     if (root.empty() || !is_dir(root)) return jobs::custom_out_default() + "/" + name;
-    return root + "/" + family + "/" + name;
+    return lamina_in(root, family) + "/" + name;
 }
 
 std::string grids_folder_of(const std::string& snapshot) {
@@ -434,7 +433,7 @@ std::vector<Found> search(const std::string& top_in, int depth, const std::funct
             if (skipped(name)) continue;
             if (it->is_symlink(e2)) {
                 const std::string real = fs::canonical(it->path(), e2).generic_string();
-                if (e2 || starts(folder + "/", real + "/") || !links.insert(real).second) continue;
+                if (e2 || starts(lamina_in(folder, ""), lamina_in(real, "")) || !links.insert(real).second) continue;
             }
             dirs.push_back(name);
         }
@@ -453,7 +452,7 @@ std::vector<Found> search(const std::string& top_in, int depth, const std::funct
         // (nothing below a snapshot's folder but reduced copies and caches)
         if (level >= depth || (snapdir && level > 0)) return;
         for (const auto& d : dirs)
-            if (run != folder || !solver_folder(d)) into(folder + "/" + d, level + 1, run);
+            if (run != folder || !solver_folder(d)) into(lamina_in(folder, d), level + 1, run);
     };
     into(top, 0, marked_folder(top));
     return out;

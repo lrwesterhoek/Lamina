@@ -340,6 +340,7 @@ inline const struct passwd* getpwnam(const char*) { return nullptr; }   // (~use
 
 #include <clocale>
 #include <cstdio>
+#include <cstdlib>
 #include <string>
 
 // rename(2), which replaces an existing 'to' (Windows: MoveFileExW; the C runtime's rename refuses an existing 'to')
@@ -388,6 +389,25 @@ inline std::string lamina_slashes(std::string p) {
         if (c == '\\') c = '/';
 #endif
     return p;
+}
+
+// the folder for temporary files: $TMPDIR, else /tmp (on Windows %TEMP%)
+inline std::string lamina_temp_folder() {
+    if (const char* t = std::getenv("TMPDIR"); t && *t) return lamina_slashes(t);
+#ifdef _WIN32
+    if (const char* t = std::getenv("TEMP"); t && *t) return lamina_slashes(t);
+#endif
+    return "/tmp";
+}
+
+// a folder without the '/' at its end, which a root keeps: '/', and on Windows 'D:/' ('D:' is the folder last used there)
+inline std::string lamina_folder(std::string p) {
+    while (p.size() > 1 && p.back() == '/' && !(p.size() == 3 && lamina_is_abs(p) && p[1] == ':')) p.pop_back();
+    return p;
+}
+// a name in a folder, with one '/' between them after a root too
+inline std::string lamina_in(const std::string& folder, const std::string& name) {
+    return !folder.empty() && folder.back() == '/' ? folder + name : folder + "/" + name;
 }
 
 // the drive of a Windows path ('C:' of 'C:/x'), empty for any other path and elsewhere

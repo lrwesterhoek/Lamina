@@ -191,9 +191,10 @@ for m in (2, 4):
     p = (d["Masses"][:, None] * d["Velocities"]).sum(0) / (d["Masses"].sum() * np.sqrt((d["Velocities"] ** 2).sum(1).mean()))
     check(f"  no net motion ({np.abs(p).max():.1e} of the rms velocity)", np.abs(p).max() < 0.02)
     if m == 2:
-        rc, _, log = lamina("zoom", twin, "--halo", 1, "--refine", 2, "--ics-only", "-o", TMP / "one", "--threads", 1, *small)
-        e = read(TMP / "one/ics/ics.hdf5", "Coordinates", "ParticleIDs", "Velocities")
-        check("  the same with one thread", rc == 0 and all(np.array_equal(e[k], d[k]) for k in e if k not in ("zoom", "type")), log[-300:])
+        beside = twin.with_name(twin.name + "-zoom-halo1-2x")           # (also for a folder given with a '/' at its end)
+        rc, _, log = lamina("zoom", f"{twin}/", "--halo", 1, "--refine", 2, "--ics-only", "--threads", 1, *small)
+        e = read(beside / "ics/ics.hdf5", "Coordinates", "ParticleIDs", "Velocities")
+        check("  the same with one thread, in a folder of its own beside the parent's", rc == 0 and all(np.array_equal(e[k], d[k]) for k in e if k not in ("zoom", "type")), log[-300:])
         rc, _, log = lamina("zoom", twin, "--halo", 1, "--refine", 2, "--ics-only", "-o", TMP / "seed", "--zoom-seed", 2, *small)
         e = read(TMP / "seed/ics/ics.hdf5", "Coordinates")
         far = d["type"] > 1

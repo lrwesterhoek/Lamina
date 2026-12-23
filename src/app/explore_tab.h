@@ -197,7 +197,7 @@ private:
     void answered(std::vector<double> x, std::shared_ptr<PointFields> f);
     std::shared_ptr<explore::OutputSet> current_output() const;
     std::vector<std::shared_ptr<const explore::OutputSet>> output_list() const;
-    void fill_runs();                             // the table of every run, when it is open
+    void fill_runs(bool opening = false);         // the table of every run, when it is open
     double cell_mpc(const explore::OutputSet& o) const;     // the cell's side (Mpc; 1 without a box: cells)
     std::string gradient() const;
 

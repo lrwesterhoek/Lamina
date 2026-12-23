@@ -84,7 +84,7 @@ std::string twin_ics_guess(const std::string& data_root, const std::string& sim)
         const std::string n = e.path().filename().string();
         if (e.is_regular_file(ec) && n.find("ics") != std::string::npos && n.size() > 5 &&
             n.compare(n.size() - 5, 5, ".hdf5") == 0)
-            found.push_back(e.path().string());
+            found.push_back(e.path().generic_string());
     }
     std::sort(found.begin(), found.end());
     return found.empty() ? "" : found.front();
@@ -98,7 +98,7 @@ std::vector<std::string> twin_snapshots(const std::string& folder) {
     for (const auto& e : fs::directory_iterator(dir, ec)) {
         const std::string n = e.path().filename().string();
         if (e.is_regular_file(ec) && n.rfind("snapshot_", 0) == 0 && n.size() > 5 && n.compare(n.size() - 5, 5, ".hdf5") == 0)
-            out.push_back(e.path().string());
+            out.push_back(e.path().generic_string());
     }
     std::sort(out.begin(), out.end());
     return out;
@@ -405,7 +405,10 @@ void TwinDialog::write_settings() {
         return;
     }
     const QString out = QString::fromUtf8(p.readAllStandardError() + p.readAllStandardOutput()).trimmed();
-    result_->setText(p.exitCode() == 0 && !t.set() ? out + "\nRun it here, or by hand with run_twin.sh in that folder." : out);
+    const bool image = std::getenv("APPIMAGE") && t.code != "gadget4";       // (its own lamina is gone once the app closes)
+    result_->setText(p.exitCode() != 0 || t.set() ? out
+                     : out + "\nRun it here, or by hand with " + (image ? "LAMINA=<a lamina program outside the AppImage> " : "") +
+                           "run_twin.sh in that folder.");
     refresh();
 }
 

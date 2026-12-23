@@ -205,7 +205,7 @@ stage_core() {
     step "the lattice twin from lamina (lamina twin: monofonIC and Gadget-4 settings, refusals, the seed check on mock fields)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_twin_test.py
     step "many boxes as one set (lamina box-set: two and three boxes from a stand-in for monofonIC, the combined tables, --keep, going on, plot_box_set.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_box_set_test.py
     step "Quijote boxes (lamina quijote: compressed HDF5 and binary boxes in Quijote's format, the initial grid from the IDs, refusals; PS-DTFE and DTFE on the downloads; to voids; the app's window)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_quijote_test.py
-    step "the tree solver's forces against an exact Ewald sum"; tests/treepm_force_check.sh
+    step "the tree solver's forces against an exact Ewald sum, and those of its GPU kernels run on the CPU"; tests/treepm_force_check.sh
     step "a cluster zoomed (lamina zoom: the clusters, initial conditions, run, stop and continue, PS-DTFE and DTFE on it)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_zoom_test.py
     step "dark energy other than Lambda in lamina twin --code pm (growth, plane waves, headers, H(z) in the tools)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_dark_energy_test.py
     step "a twin and its mirror universe (lamina anti-halos == a k-d tree and NumPy reference: groups, regions, ellipsoids, correlation, void matches, history; plot_anti_halos.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_anti_halos_test.py

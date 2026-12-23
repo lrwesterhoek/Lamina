@@ -67,12 +67,16 @@ inline std::string seconds(std::chrono::steady_clock::time_point const t0)
     return b;
 }
 
-// the free space the store leaves on its volume, and the most it takes there
+// the free space the store leaves on its volume, and the most its partitions may take there at a time (a round)
 inline double keepFree() { return 1.e9 * std::max( 0., Env::real( "LAMINA_PARTICLE_STORE_KEEP_GB", 20. ) ); }
 inline double mostBytes()
 {
     double const cap = Env::real( "LAMINA_PARTICLE_STORE_GB", 0. );
     return cap > 0. ? cap * 1.e9 : HUGE_VAL;
+}
+inline std::string mostText(double const needed)
+{
+    return "LAMINA_PARTICLE_STORE_GB allows the particle store " + gb( mostBytes() ) + " at a time, where the partitions need at least " + gb( needed );
 }
 
 inline bool sameVolume(std::string const &a, std::string const &b)
@@ -228,6 +232,9 @@ struct PSParticleStore::Impl
     int file = -1;                    // one file, written again each round
     double held = 0.;                 // ... and the bytes it has taken of the disk
     int error = 0;                    // ... and the errno of the last write the disk refused
+    double needed = 0.;               // chooseFolder: the least the partitions take at a time
+    bool roomy = false;               // ... and whether a folder has that
+    bool capped = false;              // LAMINA_PARTICLE_STORE_GB, not the disk, ends the round
     struct Block { uint64_t at; std::vector<uint64_t> start; };   // a block of rows: its place, and each partition's first copy in it
     std::vector<Block> blocks;
     size_t first = 0;                 // the first partition (in 'order') of the round on file
@@ -386,7 +393,9 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
     double share = plan.given.empty() ? 0. : 1.;
     for (size_t const k : plan.given) share /= double( std::max<size_t>( k, 1 ) );
     share = std::max( share, 1. / 8. );
-    double const least = lagBytes + 1.4 * double( N ) * double( I.record() ) * share;
+    double const copies = 1.4 * double( N ) * double( I.record() ) * share, least = lagBytes + copies;
+    bool const tooMany = particlestore::mostBytes() < copies;
+    bool onlyCap = false;   // (a folder has the room, and LAMINA_PARTICLE_STORE_GB does not let the store take it)
     I.named = named;
     if ( not u.scratchDir.empty() )
         I.claims.push_back( { u.scratchDir, ScratchAlloc::scratchLiveBytes() > 0 ? double( ScratchAlloc::scratchUnwrittenBytes() ) : plan.fullGrids, true } );
@@ -409,8 +418,8 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
         if ( why.empty() )
         {
             I.folders.push_back( dir );
-            double const r = std::min( particlestore::room( dir, I.claims, false ), particlestore::mostBytes() );
-            if ( r >= least ) { if ( I.dir.empty() ) I.dir = dir; }
+            double const r = particlestore::room( dir, I.claims, false );
+            if ( r >= least ) { if ( tooMany ) onlyCap = true; else if ( I.dir.empty() ) I.dir = dir; }
             else why = "'" + dir + "' has " + particlestore::gb( r ) + " to spare";
         }
         if ( not why.empty() ) tried += ( tried.empty() ? "" : "; " ) + why;
@@ -418,13 +427,13 @@ bool psOpenParticleStore(User_options *userOptions, double const planned, double
     if ( I.dir.empty() )
     {
         if ( unsure ) return false;   // (over by the headers only: psMoveToStore, which measures the run once the list is read)
-        std::string const need = "the particle store needs a folder with at least " + particlestore::gb( least ) + " beyond the "
-            + particlestore::gb( particlestore::keepFree() ) + " it leaves free (LAMINA_PARTICLE_STORE_KEEP_GB): " + tried;
+        std::string const need = onlyCap ? particlestore::mostText( copies ) : "the particle store needs a folder with at least " + particlestore::gb( least ) + " beyond the "
+              + particlestore::gb( particlestore::keepFree() ) + " it leaves free (LAMINA_PARTICLE_STORE_KEEP_GB): " + tried;
         if ( named ) throwError( "'--particle-store': " + need + "." );
         MESSAGE::Warning warning( userOptions->verboseLevel );
         warning << "The run with its " << particlestore::gb( listBytes ) << " list of particles in memory would peak at ~"
                 << particlestore::gb( plan.predicted ) << ", above the budget of " << particlestore::gb( plan.budget ) << ", and " << need << ". The particles are read into memory "
-                << "after all: expect swapping. '--particle-store DIR' names another folder." << MESSAGE::EndWarning;
+                << "after all: expect swapping. " << ( onlyCap ? "A larger setting keeps them on disk." : "'--particle-store DIR' names another folder." ) << MESSAGE::EndWarning;
         userOptions->psStoreNoRoom = true;
         return false;
     }
@@ -679,6 +688,9 @@ bool PSParticleStore::begin(std::vector<int> const &partitions, std::vector<Clai
         I.folders.erase( std::remove( I.folders.begin(), I.folders.end(), I.dir ), I.folders.end() );   // (it takes less than it says: the next one)
     }
     I.closeAll();
+    capped = I.roomy and not I.error;
+    if ( capped ) refusal = particlestore::mostText( I.needed );
+    if ( I.named and capped ) throwError( "'--particle-store': " + refusal + "." );
     if ( I.named )
         throwError( "'--particle-store': '" + I.dir + "' has too little room for the partitions' particles, even a few partitions at a time, beyond the "
                     + particlestore::gb( particlestore::keepFree() ) + " the store leaves free (LAMINA_PARTICLE_STORE_KEEP_GB)"
@@ -693,17 +705,20 @@ bool PSParticleStore::Impl::chooseFolder()
 {
     double all = 0., largest = 0.;
     for (int const pi : order) { all += bytesOf( pi ); largest = std::max( largest, bytesOf( pi ) ); }
+    needed = std::max( largest, all / 32. );
+    roomy = false;
     for (int const pass : { 0, 1 })
     {
         polite = pass == 0;
         double most = 0.;
         for (std::string const &f : folders)
         {
-            double const r = std::min( particlestore::room( f, claims, polite ), particlestore::mostBytes() );
+            double const free = particlestore::room( f, claims, polite ), r = std::min( free, particlestore::mostBytes() );
+            roomy = roomy or free >= needed;
             if ( r > most ) { most = r; dir = f; }
             if ( r >= all ) { dir = f; return true; }
         }
-        if ( most > 0. and most >= std::max( largest, all / ( polite ? 8. : 32. ) ) ) return true;
+        if ( most > 0. and most >= ( polite ? std::max( largest, all / 8. ) : needed ) ) return true;
     }
     return false;
 }
@@ -721,7 +736,8 @@ bool PSParticleStore::Impl::fill()
     if ( file < 0 ) file = particlestore::makeFile( dir );
     while ( true )
     {
-        double const space = std::min( cap, held + particlestore::room( dir, claims, polite ) );
+        double const disk = held + particlestore::room( dir, claims, polite ), space = std::min( cap, disk );
+        capped = cap < disk and cap >= particlestore::mostBytes();   // (not halved below)
         double expected = 0.;
         size_t to = from;
         while ( to < order.size() and expected + bytesOf( order[to] ) <= space ) expected += bytesOf( order[to++] );
@@ -881,7 +897,8 @@ bool PSParticleStore::Impl::writeRound(size_t const from, size_t const to)
     message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " particle store: " << end / rec << " particle copies of "
             << ( n == order.size() ? "the" : "partitions " + std::to_string( from + 1 ) + "-" + std::to_string( to ) + " of the" ) << " "
             << order.size() << " partitions to compute, " << particlestore::gb( double( end ) ) << " in '" << dir << "', in " << particlestore::seconds( t0 )
-            << ( to == order.size() ? "" : " (the disk holds no more at once; the next ones once these are loaded)" ) << ".\n" << MESSAGE::Flush;
+            << ( to == order.size() ? "" : capped ? " (LAMINA_PARTICLE_STORE_GB allows no more at once; the next ones once these are loaded)"
+                                                  : " (the disk holds no more at once; the next ones once these are loaded)" ) << ".\n" << MESSAGE::Flush;
     return true;
 }
 

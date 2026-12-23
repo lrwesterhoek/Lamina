@@ -7,6 +7,7 @@
 #define SCRATCH_ALLOC_HEADER
 
 #include <cstddef>
+#include <cstdint>
 
 namespace ScratchAlloc
 {
@@ -17,10 +18,10 @@ namespace ScratchAlloc
     bool scratchArm(char const *dir, std::size_t thresholdBytes);
 
     // diagnostics for banners/tests: bytes currently mmap'ed, and mappings served in total
-    long scratchLiveBytes();
+    std::int64_t scratchLiveBytes();
     // ... those whose place on the volume is not taken yet, which statvfs reports as free: all of them on macOS (holes of
     // their files until a merge writes there), none elsewhere (their zero fill goes to the file)
-    long scratchUnwrittenBytes();
+    std::int64_t scratchUnwrittenBytes();
     long scratchTotalAllocs();
 
     // ZERO FILLS: std::vector zero-fills what it allocates, and on a scratch mapping those zeros are WRITES (every page

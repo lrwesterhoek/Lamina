@@ -234,7 +234,7 @@ int run_runs_place(int argc, char** argv) {
             return complain("place", a.target + " is not a snapshot of a run 'lamina twin', 'lamina zoom' or 'lamina box-set' made "
                                                 "(<run>/output/snapshot_NNN.hdf5 beside its twin.json or zoom.json)");
         const auto run = runs::read_run(folder);
-        const std::string root = dir + "/" + a.name, name = file_name(a.target);
+        const std::string root = dir + "/" + a.name, name = file_name(lamina_slashes(a.target));
         if (!a.dry) fs::create_directories(dir);
         if (a.settings && !a.dry) {
             const int own = std::stoi(name.substr(9));
@@ -265,9 +265,9 @@ int run_runs_grids(int argc, char** argv) {
             if (std::find(todo.begin(), todo.end(), n) == todo.end())
                 return complain("grids", "no snapshot " + std::to_string(n) + " in " + folder + "/output");
         if (!a.snapshots.empty()) todo = a.snapshots;
-        const std::string ps = (fs::path(self_exe_path()).parent_path() / "PS-DTFE").generic_string();
-        std::error_code ec;
-        if (!a.dry && !fs::exists(ps, ec)) return complain("grids", "no PS-DTFE program at " + ps + " (make PS-DTFE)");
+        std::string ps = (fs::path(self_exe_path()).parent_path() / "PS-DTFE").generic_string();
+        if (const std::string found = which(ps); !found.empty()) ps = found;     // (Windows: PS-DTFE.exe)
+        else if (!a.dry) return complain("grids", "no PS-DTFE program at " + ps + " (make PS-DTFE)");
         const std::vector<std::string> options = options_of(*run, a.rest);
         int failed = 0;
         for (const int own : todo) {

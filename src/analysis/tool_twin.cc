@@ -539,6 +539,9 @@ int run_twin(int argc, char** argv) {
             if (!vm.count("seed")) seed = p->seed;
             if (!particles) particles = p->particles;
         }
+        // (run_twin.sh and the steps below start them from the twin's folder)
+        for (std::string* p : {&monofonic, &gadget, &swift})
+            if (fs::path(*p).has_parent_path()) *p = fs::absolute(*p).generic_string();
         if (particles < 8 || particles % 2)
             throw std::runtime_error("--particles must be even (monofonIC's NGENIC field matches TNG's only at even sizes)");
         if (!lpt) lpt = zstart <= 100. ? 3 : 2;
@@ -814,6 +817,8 @@ int run_twin(int argc, char** argv) {
                                                 : memory_gb(n3, pm, mem_ranks);
         const double need_gb = mem.likely;
         std::string runline;
+        // (run_twin.sh from an AppImage: this program's path there is gone once the app closes)
+        const std::string own = std::getenv("APPIMAGE") ? "\"${LAMINA:?set LAMINA to a lamina program outside the AppImage}\"" : "";
         const std::vector<std::string> launch = code == "gadget4" ? mpi_launch(launcher, ranks) : std::vector<std::string>();
         const std::string launch_text = shell_join(launch);
         if (code == "gadget4") {
@@ -872,7 +877,7 @@ int run_twin(int argc, char** argv) {
                 for (char c : a) q += c == '\'' ? std::string("'\\''") : std::string(1, c);
                 return q + "'";
             };
-            runline = quote(self_exe_path()) + " twin";
+            runline = (own.empty() ? quote(self_exe_path()) : own) + " twin";
             bool folder_done = false;
             for (int i = 1; i < argc; ++i) {
                 const std::string a = argv[i];
@@ -946,8 +951,8 @@ int run_twin(int argc, char** argv) {
         std::ostringstream sh;
         // (in braces: bash reads all of it first, and 'lamina twin' writes this file again while it runs)
         sh << "#!/usr/bin/env bash\n# written by lamina twin\nset -e\n{\ncd '" << root.string() << "'\n"
-           << "'" << monofonic << "' ics/monofonic.conf > ics/monofonic.log 2>&1\n";
-        if (code == "swift") sh << "'" << self_exe_path() << "' twin --swift-ics ics/ics.hdf5   # SWIFT reads per-particle masses\n";
+           << (own.empty() || code == "gadget4" ? "" : ": " + own + "\n") << "'" << monofonic << "' ics/monofonic.conf > ics/monofonic.log 2>&1\n";
+        if (code == "swift") sh << (own.empty() ? "'" + self_exe_path() + "'" : own) << " twin --swift-ics ics/ics.hdf5   # SWIFT reads per-particle masses\n";
         sh << runline << "exit 0\n}\n";
         put(root / "run_twin.sh", sh.str());
         if (!resume) fs::permissions(root / "run_twin.sh", fs::perms::owner_exec, fs::perm_options::add);

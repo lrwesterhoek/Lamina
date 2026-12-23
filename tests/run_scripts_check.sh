@@ -920,7 +920,7 @@ check_rc "$(has01 "${TMP}/i_urls.log" '^https://www.tng-project.org/api/SIMX/fil
 check_rc "$(lacks "${TMP}/i_urls.log" '^http://')" "... and no plain-http URL is ever requested"
 check_rc "$(has01 "${TMP}/i_urls.log" '^CONF: header = API-Key: dummykey$')" "... and the key travels as a header"
 check_rc "$(lacks "${TMP}/i_urls.log" '^ARGS: .*dummykey')" "... which wget reads from a file: never in its arguments, which every program can list"
-check_rc "$([ "$(grep '^CONF: -' "${TMP}/i_urls.log" | cut -c1-16 | sort -u)" = "CONF: -rw-------" ] && echo 0 || echo 1)" "... a file only the user can read"
+posix_check_rc "MSYS2's folders keep no file permissions" "$([ "$(grep '^CONF: -' "${TMP}/i_urls.log" | cut -c1-16 | sort -u)" = "CONF: -rw-------" ] && echo 0 || echo 1)" "... a file only the user can read"
 check_rc "$(has01 "${TMP}/i_urls.log" '^CONF: user_agent = mine$')" "... that keeps the user's own wget settings"
 i_conf="$(sed -n 's/^CONF: -[^ ]* //p' "${TMP}/i_urls.log" | sort -u)"
 check_rc "$([ -n "${i_conf}" ] && [ ! -e "${i_conf}" ] && echo 0 || echo 1)" "... and that is gone after the run, a failed one too"

@@ -10,9 +10,14 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 
 
+def exe(p: Path) -> Path:
+    """A program's file: on Windows with its '.exe'."""
+    return p.with_name(p.name + ".exe") if os.name == "nt" and not p.is_file() else p
+
+
 def binary() -> Path:
     """The lamina program: $LAMINA_BIN, else the repository's ./lamina. FileNotFoundError when it is not built."""
-    p = Path(os.environ.get("LAMINA_BIN") or REPO / "lamina")
+    p = exe(Path(os.environ.get("LAMINA_BIN") or REPO / "lamina"))
     if not p.is_file():
         raise FileNotFoundError(f"{p} is not built: run 'make lamina' in {REPO}")
     return p
@@ -20,7 +25,7 @@ def binary() -> Path:
 
 def program(name: str) -> Path:
     """Another of the repository's programs (PS-DTFE, DTFE): in $LAMINA_BIN_DIR, else in the repository."""
-    p = Path(os.environ.get("LAMINA_BIN_DIR") or REPO) / name
+    p = exe(Path(os.environ.get("LAMINA_BIN_DIR") or REPO) / name)
     if not p.is_file():
         raise FileNotFoundError(f"{p} is not built: run 'make {name}' in {REPO}")
     return p

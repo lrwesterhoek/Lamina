@@ -260,7 +260,9 @@ private:
     {
         if constexpr ( std::is_same_v<F, T> or ( std::is_integral_v<F> and std::is_integral_v<T> and sizeof(F) == sizeof(T) ) )
         {
-            f_.read( reinterpret_cast<char *>(out), n * int64_t( sizeof(F) ) );
+            int64_t const block = int64_t( 1 ) << 27;       // (a single read stops at 2 GB on Windows)
+            for (int64_t lo = 0; lo < n and f_; lo += block)
+                f_.read( reinterpret_cast<char *>(out + lo), std::min( block, n - lo ) * int64_t( sizeof(F) ) );
             if ( swapped_ ) swap_bytes( out, size_t( n ) );
         }
         else

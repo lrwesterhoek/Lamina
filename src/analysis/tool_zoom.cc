@@ -582,7 +582,8 @@ int run_zoom(int argc, char** argv) {
         if (o.threads > 0) omp_set_num_threads(o.threads);
         else omp_set_num_threads(usable_threads());
         fftw_threads(omp_get_max_threads());
-        const fs::path root = fs::absolute(o.folder).lexically_normal();
+        auto folder = [](const std::string& p) { return fs::path(lamina_folder(fs::absolute(p).lexically_normal().generic_string())); };
+        const fs::path root = folder(o.folder);
 
         // ---- a zoom's own folder
         if (fs::exists(root / "zoom.json")) {
@@ -718,7 +719,7 @@ int run_zoom(int argc, char** argv) {
         // ---- the folder
         const std::string name = rank ? "halo" + std::to_string(rank) : "x" + gn(centre[0]) + "_y" + gn(centre[1]) + "_z" + gn(centre[2]);
         const fs::path dir = o.out.empty() ? fs::path(root.string() + "-zoom-" + name + "-" + std::to_string(o.refine) + "x")
-                                           : fs::absolute(o.out).lexically_normal();
+                                           : folder(o.out);
         if (dir == root) throw std::runtime_error("the zoom needs a folder of its own");
         if (fs::exists(dir / "output") && !snapshots_in(dir / "output").empty())
             throw std::runtime_error(dir.string() + " holds a zoom's snapshots already: another folder with -o, or delete it");

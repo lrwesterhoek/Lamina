@@ -185,7 +185,7 @@ make clean >/dev/null
 # shellcheck disable=SC2086  # GPU_ARG is deliberately word-split ("" or METAL=1)
 make DTFE    $GPU_ARG -j"$JOBS" 2>&1 | tee -a "$BUILD_LOG"
 make PS-DTFE $GPU_ARG -j"$JOBS" 2>&1 | tee -a "$BUILD_LOG"
-# ./lamina (voids, stacks, coarse copies, image planes, merges): CPU only, the same for every backend
+# ./lamina (voids, stacks, coarse copies, image planes, merges): the same for every backend
 make lamina -j"$JOBS" 2>&1 | tee -a "$BUILD_LOG"
 # the double and 2D sets noted above: their own object directories and binary names; inside the trap, so a
 # failure brings the old binaries back

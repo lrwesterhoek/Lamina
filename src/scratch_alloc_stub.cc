@@ -7,8 +7,8 @@
 namespace ScratchAlloc
 {
     bool scratchArm(char const *, std::size_t) { return false; }
-    long scratchLiveBytes()   { return 0; }
-    long scratchUnwrittenBytes() { return 0; }
+    std::int64_t scratchLiveBytes()   { return 0; }
+    std::int64_t scratchUnwrittenBytes() { return 0; }
     long scratchTotalAllocs() { return 0; }
     long scratchZeroFillMoves() { return 0; }
     ZeroFillScope::ZeroFillScope(bool) : on_( false ) {}

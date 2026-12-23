@@ -19,6 +19,8 @@
 #include <QLocale>
 #include <QProcess>
 #include <QPushButton>
+#include <QScreen>
+#include <QScrollBar>
 #include <QStandardItemModel>
 #include <QTableWidget>
 #include <QUrl>
@@ -118,6 +120,7 @@ RunsDialog::RunsDialog(QWidget* parent) : QDialog(parent) {
     QStringList heads;
     for (const char* h : kHeads) heads << h;
     table_->setHorizontalHeaderLabels(heads);
+    table_->horizontalHeaderItem(C_FOLDER)->setTextAlignment(Qt::AlignLeft | Qt::AlignVCenter);     // (the widest column)
     table_->verticalHeader()->setVisible(false);
     table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table_->setSelectionBehavior(QAbstractItemView::SelectRows);
@@ -125,6 +128,7 @@ RunsDialog::RunsDialog(QWidget* parent) : QDialog(parent) {
     table_->setAlternatingRowColors(true);
     table_->setWordWrap(false);
     table_->setShowGrid(false);
+    table_->setTextElideMode(Qt::ElideMiddle);
     table_->horizontalHeader()->setHighlightSections(false);
     table_->horizontalHeader()->setStretchLastSection(true);
     table_->setSortingEnabled(false);
@@ -251,7 +255,7 @@ void RunsDialog::set_runs(const RunList& runs_in, const std::string& data_root, 
     }
     table_->setSortingEnabled(true);
     table_->sortByColumn(by >= 0 ? by : int(C_KIND), by >= 0 ? order : Qt::AscendingOrder);
-    if (first) table_->resizeColumnsToContents();
+    if (first && !rows.empty()) fit_columns();
     table_->clearSelection();
     for (int r = 0; r < table_->rowCount(); r++)
         if (ss(table_->item(r, C_KIND)->data(kRoot).toString()) == keep) {
@@ -260,6 +264,25 @@ void RunsDialog::set_runs(const RunList& runs_in, const std::string& data_root, 
         }
     table_->blockSignals(false);
     refilter();
+}
+
+// every column as wide as its texts, and the window as wide as the columns where the screen has the room; the folder,
+// the longest, gets what is left of that ("TNG300/TNG30…/snapdir_099", whole in its tooltip)
+void RunsDialog::fit_columns() {
+    table_->horizontalHeader()->setStretchLastSection(false);     // (else the last one counts as wide as it is now)
+    table_->resizeColumnsToContents();
+    const int frame = table_->verticalScrollBar()->sizeHint().width() + 2 * table_->frameWidth() +
+                      layout()->contentsMargins().left() + layout()->contentsMargins().right() + 2;
+    const int room = (screen() ? screen()->availableGeometry().width() * 95 / 100 : width()) - frame;
+    int others = 0;
+    for (int c = 0; c < C_FOLDER; c++) {
+        table_->setColumnWidth(c, table_->columnWidth(c) + 10);
+        others += table_->columnWidth(c);
+    }
+    const int folder = std::max(160, std::min({table_->columnWidth(C_FOLDER) + 10, 340, room - others}));
+    table_->setColumnWidth(C_FOLDER, folder);
+    table_->horizontalHeader()->setStretchLastSection(true);
+    resize(std::min(others + folder, room) + frame, height());
 }
 
 void RunsDialog::refilter() {

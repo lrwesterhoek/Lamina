@@ -160,7 +160,7 @@ PmRestart read_pm_restart(const fs::path& file) {
     auto i = [&](const char* k) { return int(h5::attr_ints(g, k).at(0)); };
     auto d = [&](const char* k) { return h5::attr_doubles(g, k).at(0); };
     const int version = i("Version");
-    if (version < 1 || version > kRestartVersion) throw std::runtime_error(file.string() + ": another version's restart file");
+    if (version < 1 || version > kRestartVersion) throw std::runtime_error(file.generic_string() + ": another version's restart file");
     PmRestart r;
     r.n = i("ParticlesPerAxis"), r.mesh = i("Mesh"), r.steps = i("Steps"), r.done = i("StepsDone"), r.total = i("StepsTotal");
     r.box = d("BoxSize"), r.a = d("Time"), r.a_lin = d("LogStepsUntil"), r.a_filter = d("FilterUntil"), r.offset = d("MeshOffset");
@@ -226,7 +226,7 @@ void compact_ics(const fs::path& ics, const std::function<void(const std::string
         throw;
     }
     sync_file(tmp);
-    fs::rename(tmp, ics);
+    put_in_place(tmp.string(), ics.string());
     say("  initial conditions compressed: " + fmt("%.3g", before / 1e9) + " to " + fmt("%.3g", double(fs::file_size(ics, ec)) / 1e9) +
         " GB (" + fmt("%.0f", clock.lap()) + " s)");
 }
@@ -432,7 +432,7 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
             }
             on_disk(of, tmp);
         }
-        fs::rename(tmp, file);
+        put_in_place(tmp.string(), file.string());
         snapshot_s = clock.lap();
         say("  pm: wrote " + file.string() + " (z = " + fmt("%.4g", 1. / a - 1.) + ")");
     };
@@ -493,7 +493,7 @@ bool run_pm(const PmRun& r, const std::function<void(const std::string&)>& say) 
             throw;
         }
         sync_file(tmp);
-        fs::rename(tmp, r.restart_file);
+        put_in_place(tmp.string(), fs::path(r.restart_file).string());
         write_s = c.lap();
         say("  pm: restart file after step " + std::to_string(done) + " (" + fmt("%.3g", kRestartBytes * double(np) / 1e9) +
             " GB, " + fmt("%.1f", write_s) + " s)");

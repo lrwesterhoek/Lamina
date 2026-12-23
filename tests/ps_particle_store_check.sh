@@ -152,18 +152,20 @@ echo "(C) a short disk: rounds"
 P3=(--partition 3 3 3)
 run ref3 many "${FIELDS[@]}" "${P3[@]}" --particle-store off
 LAMINA_PARTICLE_STORE_GB=0.0012 run rounds many "${FIELDS[@]}" "${P3[@]}" --particle-store "${STORE}"
-check_rc "$([ "$(grep -c 'the disk holds no more at once' "${OUT}_rounds.log")" -ge 3 ] && echo 0 || echo 1)" "written in at least three rounds"
+check_rc "$([ "$(grep -c 'LAMINA_PARTICLE_STORE_GB allows no more at once' "${OUT}_rounds.log")" -ge 3 ] && echo 0 || echo 1)" "written in at least three rounds"
 bytes ref3 rounds "the same outputs, three partitions in flight"
 LAMINA_PARTICLE_STORE_GB=0.0012 LAMINA_OVERLAP=1 run ahead many "${FIELDS[@]}" "${P3[@]}" --particle-store "${STORE}" --max-concurrent 1
 said ahead "look-ahead on" "one partition at a time, the next prepared beside it"
 bytes ref3 ahead "the same outputs"
 LAMINA_PARTICLE_STORE_GB=0.0012 run completion many "${FIELDS[@]}" "${P3[@]}" --particle-store "${STORE}" --ps-merge completion-order
-said completion "the disk holds no more at once" "'--ps-merge completion-order' runs to its end in rounds"
+said completion "LAMINA_PARTICLE_STORE_GB allows no more at once" "'--ps-merge completion-order' runs to its end in rounds"
 LAMINA_PARTICLE_STORE_GB=0.0012 LAMINA_PARTICLE_STORE_SAMPLE=500 run sampled many "${FIELDS[@]}" "${P3[@]}" --particle-store "${STORE}"
 said sampled " 498 sampled particles in" "the split planned on one particle in 44"
 bytes ref3 sampled "the same outputs, in rounds"
 LAMINA_PARTICLE_STORE_GB=0.00001 run tiny many "${FIELDS[@]}" "${P3[@]}" --particle-store "${STORE}"
-check_rc "$([ "${RC}" != 0 ] && has "${OUT}_tiny.log" "the particle store needs a folder with at least" && echo 0 || echo 1)" "a disk that does not hold an eighth of it: refused"
+check_rc "$([ "${RC}" != 0 ] && has "${OUT}_tiny.log" "LAMINA_PARTICLE_STORE_GB allows the particle store 1e-05 GB" && echo 0 || echo 1)" "a LAMINA_PARTICLE_STORE_GB that does not hold an eighth of it: refused, and the setting named"
+LAMINA_PARTICLE_STORE_KEEP_GB=1000000 run nodisk many "${FIELDS[@]}" "${P3[@]}" --particle-store "${STORE}"
+check_rc "$([ "${RC}" != 0 ] && has "${OUT}_nodisk.log" "the particle store needs a folder with at least" && echo 0 || echo 1)" "a disk that does not: refused"
 
 echo ""
 echo "(D) other splits and outputs"
@@ -348,6 +350,15 @@ LAMINA_PARTICLE_STORE_KEEP_GB=1000000 small 0.0035 full many "${FIELDS[@]}" --pa
 said full "are read into memory after all" "no room on any disk: a warning, and the list in memory"
 bytes many-memory full "... the same outputs"
 check_rc "$([ "$(grep -c "are read into memory after all" "${OUT}_full.log")" = 1 ] && echo 0 || echo 1)" "... warned of once"
+# ... nor under a LAMINA_PARTICLE_STORE_GB that does not hold an eighth of the particles, or not one partition's: the
+# warning names the setting, but the folder where that has no room either
+for gb in 0.00012 0.0002; do
+    LAMINA_PARTICLE_STORE_GB="${gb}" small 0.0035 capped many "${FIELDS[@]}" --partition 2 2 2
+    said capped "LAMINA_PARTICLE_STORE_GB allows the particle store ${gb} GB at a time" "a setting of ${gb} GB: a warning that names it, and the list in memory"
+    bytes many-memory capped "... the same outputs"
+done
+LAMINA_PARTICLE_STORE_GB=0.00012 LAMINA_PARTICLE_STORE_KEEP_GB=1000000 small 0.0035 capped many "${FIELDS[@]}" --partition 2 2 2
+said capped "the particle store needs a folder with at least" "no room on any disk either: the warning names that"
 # a run resumed with less memory: planned in the checkpoint's split
 if on_windows; then windows_skip "resume" "the test hook kills by a signal"; else
     # (one thread and one partition at a time: 2 x 2 x 2 on every machine)

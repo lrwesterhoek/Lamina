@@ -386,7 +386,7 @@ void JobTabs::use_twin_snapshot(const std::string& snapshot, const std::string& 
     std::error_code ec;
     if (std::filesystem::is_regular_file(ics, ec)) {
         c.lagrangian = "separate";
-        c.lagrangian_file = ics.string();
+        c.lagrangian_file = ics.generic_string();
     }
     std::vector<std::string> kept;
     for (const auto& f : c.fields)

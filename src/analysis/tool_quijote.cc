@@ -268,7 +268,7 @@ void put(const std::string& path, F&& body, const Check& check = {}) {
         if (!f.close()) stop("cannot finish " + partial + ": " + h5::error_text());
         full_flush_path(partial);
         if (check) check(partial);
-        fs::rename(partial, path);
+        put_in_place(partial, path);
     } catch (...) {
         fs::remove(partial, ec);
         throw;
@@ -886,11 +886,16 @@ int get(const std::string& run, const Options& o, std::string into, bool ics, bo
     say("Quijote " + cosmology + "/" + realization + ", about " + num(d.gb, 2) + " GB (an estimate; the initial conditions (--with-ics) are not needed). On Globus:" + what +
         "\n\nIn a browser: sign in (Google, ORCID or your university), have Globus Connect Personal running on this computer\n"
         "(globus.org/globus-connect-personal; an external disk must be ticked under its Preferences > Access), open\n  " + d.url +
-        "\nand transfer the folders into\n  " + d.into);
+        "\nand transfer the folders into\n  " + quijote::globus_path(d.into));
     if (!d.folders.empty()) {
         std::string c;
         for (const auto& l : d.commands) c += "\n  " + l;
-        say("\nOr with Globus' own program (pip install globus-cli, then once: globus login):" + c);
+#ifdef _WIN32
+        const char* where = ", in PowerShell";
+#else
+        const char* where = "";
+#endif
+        say(std::string("\nOr with Globus' own program") + where + " (pip install globus-cli, then once: globus login):" + c);
     }
     say("\nThen:\n  ./lamina quijote " + quijote::shell_quoted(d.into));
     return 0;

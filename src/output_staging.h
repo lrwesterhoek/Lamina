@@ -113,7 +113,7 @@ inline int outputStageCleanStale(std::string const &outputFilename)
 // the rescue folder: $TMPDIR/dtfe-rescue/<parent folder>_<output name> (another '-<pid>' when it exists)
 inline std::string outputStageMakeRescueDir(std::string const &outputFilename)
 {
-    std::string root = Env::text( "TMPDIR", "/tmp" );
+    std::string root = lamina_temp_folder();
     while ( root.size() > 1 and root.back() == '/' ) root.pop_back();
     root += "/dtfe-rescue";
     ::mkdir( root.c_str(), 0755 );

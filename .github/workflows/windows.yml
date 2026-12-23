@@ -1,0 +1,183 @@
+# The Windows build (docs/windows.md): MSYS2's UCRT64 toolchain and libraries on GitHub's Windows runner. Two jobs
+# side by side: package (DTFE.exe / PS-DTFE.exe, lamina.exe and lamina-app.exe built, started, the GPU sums and the
+# 3D view on Direct3D 11 (the runner has no GPU: Windows' WARP software renderer), the zip a Windows user unzips and
+# runs, kept as the run's artifact) and battery (every pair built, then tests/ci_suite.sh core, every failure
+# reported).
+
+name: windows
+
+# Manually, and on a push to the windows branch (the Linux workflow, ci.yml, runs on every branch).
+on:
+  push:
+    branches: ['new/project-thread-g210vm']
+  workflow_dispatch:
+
+# one group per commit: a new push does not cancel the battery of the one before (it runs for hours)
+concurrency:
+  group: ${{ github.workflow }}-${{ github.sha }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    timeout-minutes: 120
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      # the release's processor level (AVX2): what the zip carries
+      ARCH_FLAGS: -march=x86-64-v3 -mtune=generic
+      # Python reads the sources and test files as UTF-8 (Windows' default is the ANSI code page)
+      PYTHONUTF8: "1"
+      # compiler cache between runs (the Windows runner takes ~20 min for a cold build)
+      CC_OVERRIDE: ccache g++
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 800M
+    steps:
+      # the test data keeps LF line ends (bash scripts, reference text)
+      - run: git config --global core.autocrlf false
+        shell: pwsh
+      - uses: actions/checkout@v4
+
+      - name: Compiler cache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-windows-${{ github.job }}-${{ hashFiles('Makefile', 'src/**') }}
+          restore-keys: ccache-windows-${{ github.job }}-
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make git zip diffutils wget ca-certificates coreutils sed grep gawk findutils gzip
+          pacboy: >-
+            gcc:p ccache:p pkgconf:p cgal:p boost:p hdf5:p fftw:p gsl:p gmp:p mpfr:p libdeflate:p tbb:p blosc:p
+            qt6-base:p qt6-shadertools:p vulkan-headers:p uv:p
+            python:p python-numpy:p python-h5py:p python-scipy:p python-matplotlib:p python-psutil:p
+            python-pillow:p pyside6:p
+
+      - name: Build dependencies found
+        run: make deps-check || true
+
+      - name: Build DTFE, PS-DTFE, lamina and lamina-app
+        run: |
+          # -k: every compile error in one run
+          make -k DTFE PS-DTFE lamina lamina-app ARCH_FLAGS="$ARCH_FLAGS" -j"$(nproc)"
+          ls -la *.exe
+
+      - name: The programs start
+        run: |
+          ./DTFE.exe --version
+          ./PS-DTFE.exe --version
+          ./lamina.exe --help | head -20
+          QT_QPA_PLATFORM=offscreen ./lamina-app.exe --help | head -5
+
+      # the tests name the programs as on Linux: MSYS2's bash finds DTFE.exe for ./DTFE, but Python's checks of
+      # REPO / "lamina" need a file of that name (copies, made by Python: MSYS2's cp takes "DTFE" for DTFE.exe)
+      - name: The programs under their Linux names, for the tests
+        run: |
+          python - <<'EOF'
+          import os, shutil, subprocess, time
+          for b in ("DTFE", "PS-DTFE", "DTFE-double", "PS-DTFE-double", "DTFE-2d", "PS-DTFE-2d", "lamina", "lamina-app"):
+              if os.path.exists(b + ".exe"):
+                  shutil.copy2(b + ".exe", b)
+                  # run each copy once: the virus scan of a new program's first start can outlast a test's
+                  # 10 s '--version' (the Setup dialog's programs list)
+                  t = time.time()
+                  if b != "lamina-app":
+                      exe = os.path.abspath(b)
+                      try:
+                          subprocess.run([exe, "--version"], executable=exe, capture_output=True, timeout=300)
+                      except (OSError, subprocess.TimeoutExpired) as e:
+                          print("  first start:", e)
+                  print(f"copied {b}, first start {time.time() - t:.1f} s")
+          EOF
+
+      - name: GPU sums on Direct3D 11 (WARP) against the CPU
+        continue-on-error: true
+        run: python tests/py_lamina_gpu_sums_test.py
+
+      - name: 3D view on Direct3D 11 (WARP)
+        continue-on-error: true
+        run: python tests/py_lamina_volume3d_test.py
+
+      - name: Bundle Python for the zip
+        run: scripts/package/bundle_python.sh "$RUNNER_TEMP/pyrt" 3.12
+
+      - name: Pack the zip (and run the demo from it)
+        run: scripts/package/windows_zip.sh --no-build --version "windows-${GITHUB_SHA::8}" --python "$RUNNER_TEMP/pyrt"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Lamina-windows-x86_64
+          path: dist/*.zip
+          retention-days: 14
+
+  battery:
+    timeout-minutes: 300
+    runs-on: windows-2022
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      # the release's processor level (AVX2): what the zip carries
+      ARCH_FLAGS: -march=x86-64-v3 -mtune=generic
+      # Python reads the sources and test files as UTF-8 (Windows' default is the ANSI code page)
+      PYTHONUTF8: "1"
+      # compiler cache between runs (the Windows runner takes ~20 min for a cold build)
+      CC_OVERRIDE: ccache g++
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 800M
+    steps:
+      # the test data keeps LF line ends (bash scripts, reference text)
+      - run: git config --global core.autocrlf false
+        shell: pwsh
+      - uses: actions/checkout@v4
+
+      - name: Compiler cache
+        uses: actions/cache@v4
+        with:
+          path: .ccache
+          key: ccache-windows-${{ github.job }}-${{ hashFiles('Makefile', 'src/**') }}
+          restore-keys: ccache-windows-${{ github.job }}-
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            make git zip diffutils wget ca-certificates coreutils sed grep gawk findutils gzip
+          pacboy: >-
+            gcc:p ccache:p pkgconf:p cgal:p boost:p hdf5:p fftw:p gsl:p gmp:p mpfr:p libdeflate:p tbb:p blosc:p
+            qt6-base:p qt6-shadertools:p vulkan-headers:p uv:p
+            python:p python-numpy:p python-h5py:p python-scipy:p python-matplotlib:p python-psutil:p
+            python-pillow:p pyside6:p
+
+      - name: Build every pair, lamina and lamina-app
+        run: CI_KEEP_GOING=1 ARCH_FLAGS="$ARCH_FLAGS" tests/ci_suite.sh build
+
+      # the tests name the programs as on Linux: MSYS2's bash finds DTFE.exe for ./DTFE, but Python's checks of
+      # REPO / "lamina" need a file of that name (copies, made by Python: MSYS2's cp takes "DTFE" for DTFE.exe)
+      - name: The programs under their Linux names, for the tests
+        run: |
+          python - <<'EOF'
+          import os, shutil, subprocess, time
+          for b in ("DTFE", "PS-DTFE", "DTFE-double", "PS-DTFE-double", "DTFE-2d", "PS-DTFE-2d", "lamina", "lamina-app"):
+              if os.path.exists(b + ".exe"):
+                  shutil.copy2(b + ".exe", b)
+                  # run each copy once: the virus scan of a new program's first start can outlast a test's
+                  # 10 s '--version' (the Setup dialog's programs list)
+                  t = time.time()
+                  if b != "lamina-app":
+                      exe = os.path.abspath(b)
+                      try:
+                          subprocess.run([exe, "--version"], executable=exe, capture_output=True, timeout=300)
+                      except (OSError, subprocess.TimeoutExpired) as e:
+                          print("  first start:", e)
+                  print(f"copied {b}, first start {time.time() - t:.1f} s")
+          EOF
+
+      - name: CPU battery (every failure reported)
+        run: PYTHON=python CI_KEEP_GOING=1 tests/ci_suite.sh core

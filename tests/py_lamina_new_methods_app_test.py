@@ -349,7 +349,8 @@ def dump_twin(req, env=None):
     p.write_text(json.dumps(req))
     pr = subprocess.run([str(APP), "--dump-twin", str(p)], capture_output=True, text=True, timeout=300,
                         env={**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen", "PYTHON": PYTHON,
-                             "PATH": "/usr/bin:/bin", **(env or {})})
+                             # (no monofonIC; Windows finds the app's libraries through PATH)
+                             "PATH": os.environ["PATH"] if os.name == "nt" else "/usr/bin:/bin", **(env or {})})
     assert pr.returncode == 0, pr.stderr[-800:]
     return json.loads(pr.stdout)
 

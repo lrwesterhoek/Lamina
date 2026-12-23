@@ -41,6 +41,7 @@ public:
 
 private:
     void refilter();
+    void fit_columns();
     void sync_buttons();
     QTableWidget* table_ = nullptr;
     QLineEdit* filter_ = nullptr;

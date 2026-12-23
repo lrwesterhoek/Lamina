@@ -12,7 +12,7 @@ Every `LAMINA_` variable was called `DTFE_` before 16 Dec 2026; the old name is 
 
 | variable | effect | default |
 |---|---|---|
-| `LAMINA_GPU` | the device: `1` as `--gpu`, `0` the CPU, `auto` as unset | the program's pick |
+| `LAMINA_GPU` | the device: `1` as `--gpu`, `0` the CPU, `auto` as unset; `lamina zoom` and `lamina twin --code tree` read it too | the program's pick |
 | `LAMINA_RUN_MODE` | the run mode, as `--run-mode` | `balanced` |
 | `LAMINA_EXACT_AVERAGE` | `1` as `--exact`, `0` as `--sampled` | Exact |
 | `LAMINA_FACE_GRADIENT` | `1` as `--face-gradient`, `0` as `--per-tet-gradient` | the mode's |
@@ -31,7 +31,7 @@ Every `LAMINA_` variable was called `DTFE_` before 16 Dec 2026; the old name is 
 | `MallocLargeCache` | macOS: `1` keeps the allocator's cache of freed blocks | off |
 | `SLURM_JOB_ID`, `PBS_JOBID` | set: the run mode defaults to `performance` | unset |
 | `SLURM_CPUS_ON_NODE`, `SLURM_MEM_PER_NODE`, `SLURM_MEM_PER_CPU` | in a Slurm job: the CPUs and memory the programs take at most (with the affinity mask and the job's cgroup limits, the smallest; `./lamina resources` shows them) | the machine's |
-| `TMPDIR` | the rescue folder, the merge spills without `--scratch-dir`, and the last place an automatic particle store looks for room | `/tmp` |
+| `TMPDIR` | the rescue folder, the merge spills without `--scratch-dir`, and the last place an automatic particle store looks for room | `/tmp`, on Windows `%TEMP%` |
 | `NO_COLOR`, `CLICOLOR_FORCE` | no colours; colours through a pipe too | colours on a terminal |
 
 PS-DTFE's `--grid-window` runs load only the cells within reach of the window from a cached partition;
