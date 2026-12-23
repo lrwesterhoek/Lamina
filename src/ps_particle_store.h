@@ -57,7 +57,8 @@ public:
     bool   numbered = false;               // load() gives IDs 1 .. N in the snapshot's order (set before begin(); all are 0)
     std::vector<Particle_data> sample;     // one particle, as the general reader gives it, of every 'sampleStep'
     size_t sampleStep = 1;
-    std::string refusal;                   // what the disk said to a write 'begin' gave up on (none: "")
+    std::string refusal;                   // what the disk said to a write 'begin' gave up on, or 'capped' (none: "")
+    bool   capped = false;                 // ... it gave up on LAMINA_PARTICLE_STORE_GB, not on the disk
     double openPeak = 0.;                  // the memory the pass took: the table of initial positions, the sample, two blocks
 
     // what else a run puts on its disks beside the store: the bytes 'dir' must keep free for it, or should

@@ -2536,15 +2536,15 @@ RunsDialog* ExploreControls::open_runs() {
         };
         runs_->on_refresh = [this] { refresh_outputs(); };
     }
+    fill_runs(true);                             // (first: the window opens as wide as its table)
     runs_->show();
-    fill_runs();
     runs_->raise();
     runs_->activateWindow();
     return runs_;
 }
 
-void ExploreControls::fill_runs() {
-    if (runs_ && runs_->isVisible())
+void ExploreControls::fill_runs(bool opening) {
+    if (runs_ && (opening || runs_->isVisible()))
         runs_->set_runs(output_list(), lamina::runlog::expand_user(data_root_ ? data_root_() : ""), current_ ? current_->root : "");
 }
 

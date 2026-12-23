@@ -1,0 +1,185 @@
+// Enough of the Metal Shading Language's library to compile metal/treepm.metal as C++ and run it on the CPU: small vector
+// types, the address spaces as nothing, and a SIMD-group's threads as 32 fibers that wait for each other at every simd_
+// call (each must reach the same calls in the same order: checked). For tests only (tests/treepm_gpu_emulated.cc).
+#pragma once
+#include <csetjmp>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <functional>
+#include <memory>
+#include <vector>
+#include <ucontext.h>
+
+#define kernel static
+#define device
+#define constant const
+#define threadgroup static thread_local
+
+namespace metal {
+
+typedef unsigned int uint;
+typedef unsigned short ushort;
+
+template <class T> struct Vec3 {
+    T x, y, z;
+    Vec3() = default;
+    explicit Vec3(T v) : x(v), y(v), z(v) {}
+    Vec3(T a, T b, T c) : x(a), y(b), z(c) {}
+    template <class U> explicit Vec3(const Vec3<U>& v) : x(T(v.x)), y(T(v.y)), z(T(v.z)) {}
+    Vec3& operator+=(const Vec3& o) { return x += o.x, y += o.y, z += o.z, *this; }
+    Vec3& operator/=(T v) { return x /= v, y /= v, z /= v, *this; }
+    friend Vec3 operator+(Vec3 a, const Vec3& b) { return a += b; }
+    friend Vec3 operator-(const Vec3& a, const Vec3& b) { return Vec3(a.x - b.x, a.y - b.y, a.z - b.z); }
+    friend Vec3 operator-(const Vec3& a) { return Vec3(-a.x, -a.y, -a.z); }
+    friend Vec3 operator*(const Vec3& a, const Vec3& b) { return Vec3(a.x * b.x, a.y * b.y, a.z * b.z); }
+    friend Vec3 operator*(const Vec3& a, T v) { return Vec3(a.x * v, a.y * v, a.z * v); }
+    friend Vec3 operator*(T v, const Vec3& a) { return a * v; }
+};
+typedef Vec3<float> float3;
+typedef Vec3<uint> uint3;
+typedef Vec3<int> int3;
+struct float4 {
+    union { struct { float x, y, z, w; }; float3 xyz; };
+    float4() = default;
+    explicit float4(float v) : x(v), y(v), z(v), w(v) {}
+    float4(const float3& v, float m) : x(v.x), y(v.y), z(v.z), w(m) {}
+};
+
+template <class To, class From> To as_type(const From& v) {
+    static_assert(sizeof(To) == sizeof(From), "as_type keeps the size");
+    To out;
+    std::memcpy(static_cast<void*>(&out), &v, sizeof out);
+    return out;
+}
+
+inline float fabs(float v) { return std::fabs(v); }
+inline float sqrt(float v) { return std::sqrt(v); }
+inline float rsqrt(float v) { return 1.f / std::sqrt(v); }
+inline float3 fabs(const float3& v) { return float3(std::fabs(v.x), std::fabs(v.y), std::fabs(v.z)); }
+inline float3 rint(const float3& v) { return float3(std::nearbyint(v.x), std::nearbyint(v.y), std::nearbyint(v.z)); }
+inline float dot(const float3& a, const float3& b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+template <class T> T min(T a, T b) { return b < a ? b : a; }
+template <class T> T max(T a, T b) { return a < b ? b : a; }
+template <class T> Vec3<T> min(const Vec3<T>& a, const Vec3<T>& b) { return Vec3<T>(min(a.x, b.x), min(a.y, b.y), min(a.z, b.z)); }
+template <class T> Vec3<T> max(const Vec3<T>& a, const Vec3<T>& b) { return Vec3<T>(max(a.x, b.x), max(a.y, b.y), max(a.z, b.z)); }
+inline uint ctz(uint v) { return v ? uint(__builtin_ctz(v)) : 32u; }
+inline uint popcount(uint v) { return uint(__builtin_popcount(v)); }
+
+// ---- 32 threads in lockstep: each runs up to a call that needs the others, then the next one does
+class SimdGroup {
+public:
+    static constexpr int kLanes = 32;
+    static SimdGroup& here() {
+        static thread_local SimdGroup g;
+        return g;
+    }
+    // body(lane) for the group's threads
+    void run(const std::function<void(uint)>& body) {
+        body_ = &body;
+        for (int l = 0; l < kLanes; ++l) {
+            calls_[l] = 0;
+            if (!stack_[l]) stack_[l].reset(new char[kStackBytes]);
+            getcontext(&start_[l]);
+            start_[l].uc_stack.ss_sp = stack_[l].get();
+            start_[l].uc_stack.ss_size = kStackBytes;
+            start_[l].uc_link = nullptr;
+            makecontext(&start_[l], reinterpret_cast<void (*)()>(&SimdGroup::enter), 0);
+            started_[l] = false;
+        }
+        done_ = 0;
+        lane_ = 0;
+        if (!_setjmp(home_)) go(0);
+        for (int l = 1; l < kLanes; ++l)
+            if (calls_[l] != calls_[0]) fail("the threads made different numbers of simd_ calls");
+    }
+    int lane() const { return lane_; }
+    // every thread's value of this call
+    template <class T> const T* meet(const T& v, int kind) {
+        static_assert(sizeof(T) <= 16, "");
+        const int me = lane_, call = calls_[me]++, side = call & 1;
+        T* all = reinterpret_cast<T*>(slots_[side]);
+        std::memcpy(static_cast<void*>(&all[me]), &v, sizeof v);
+        if (me == 0) kind_[side] = kind;
+        else if (kind_[side] != kind || calls_[me] != calls_[0]) fail("the threads are at different simd_ calls");
+        next(me);
+        return all;
+    }
+
+private:
+    static constexpr size_t kStackBytes = 64 << 10;
+    alignas(16) char slots_[2][kLanes * 16];
+    int kind_[2] = {0, 0}, calls_[kLanes], lane_ = 0, done_ = 0;
+    bool started_[kLanes];
+    ucontext_t start_[kLanes];
+    jmp_buf at_[kLanes], home_;
+    std::unique_ptr<char[]> stack_[kLanes];
+    const std::function<void(uint)>* body_ = nullptr;
+
+    [[noreturn]] static void fail(const char* what) {
+        std::fprintf(stderr, "metal shim: %s\n", what);
+        std::abort();
+    }
+    [[noreturn]] void go(int l) {
+        lane_ = l;
+        if (started_[l]) _longjmp(at_[l], 1);
+        started_[l] = true;
+        setcontext(&start_[l]);
+        std::abort();
+    }
+    void next(int me) {
+        if (!_setjmp(at_[me])) go((me + 1) % kLanes);
+    }
+    static void enter() {
+        SimdGroup& g = here();
+        const int me = g.lane_;
+        (*g.body_)(uint(me));
+        if (++g.done_ == kLanes) _longjmp(g.home_, 1);
+        g.go((me + 1) % kLanes);
+    }
+};
+
+template <class T> T simd_shuffle(T v, ushort l) {
+    if (l >= SimdGroup::kLanes) std::abort();
+    return SimdGroup::here().meet(v, 1)[l];
+}
+#define LAMINA_SHIM_REDUCE(NAME, KIND, EXPR)                                      \
+    template <class T> T NAME(T v) {                                              \
+        const T* all = SimdGroup::here().meet(v, KIND);                           \
+        T a = all[0];                                                             \
+        for (int l = 1; l < SimdGroup::kLanes; ++l) { const T b = all[l]; a = EXPR; } \
+        return a;                                                                 \
+    }
+LAMINA_SHIM_REDUCE(simd_min, 2, min(a, b))
+LAMINA_SHIM_REDUCE(simd_max, 3, max(a, b))
+LAMINA_SHIM_REDUCE(simd_sum, 4, a + b)
+LAMINA_SHIM_REDUCE(simd_or, 5, a | b)
+#undef LAMINA_SHIM_REDUCE
+struct simd_vote {
+    typedef uint64_t vote_t;
+    vote_t v;
+    explicit operator vote_t() const { return v; }
+};
+inline simd_vote simd_ballot(bool yes) {
+    const bool* all = SimdGroup::here().meet(yes, 8);
+    simd_vote b{0};
+    for (int l = 0; l < SimdGroup::kLanes; ++l) b.v |= uint64_t(all[l]) << l;
+    return b;
+}
+template <class T> T simd_shuffle_rotate_down(T v, ushort by) {   // from the thread by places on
+    SimdGroup& g = SimdGroup::here();
+    return g.meet(v, 9)[(g.lane() + by) % SimdGroup::kLanes];
+}
+template <class T> T simd_prefix_exclusive_sum(T v) {
+    SimdGroup& g = SimdGroup::here();
+    const T* all = g.meet(v, 6);
+    T a = T(0);
+    for (int l = 0; l < g.lane(); ++l) a += all[l];
+    return a;
+}
+enum class mem_flags { mem_none, mem_device, mem_threadgroup };
+inline void simdgroup_barrier(mem_flags) { SimdGroup::here().meet(0, 7); }
+
+}  // namespace metal

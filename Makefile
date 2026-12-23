@@ -540,9 +540,11 @@ TRIANG_HEADERS = $(addprefix CGAL_triangulation/, triangulation_common.h triangu
 # The parts of the three split units, relative to $(SRC): each root (DTFE.cpp, auto_tune.cc,
 # CGAL_triangulation/ps_interpolation.cc) includes its parts in order and is still ONE object; a part is never
 # compiled alone, so no object list may come from a glob. Set here, above the rules, because $(eval) expands NAME.deps where it runs.
-DTFE_PARTS      = $(patsubst $(SRC)/%,%,$(wildcard $(SRC)/dtfe/*.cc))
-AUTO_TUNE_PARTS = $(patsubst $(SRC)/%,%,$(wildcard $(SRC)/auto_tune/*.cc))
-PS_INTERP_PARTS = $(patsubst $(SRC)/%,%,$(wildcard $(SRC)/CGAL_triangulation/ps_interpolation/*.cc))
+# A name with a space (iCloud's copies, "setup 2.cc") comes out of wildcard as two words; the filter drops both.
+parts_in = $(patsubst $(SRC)/%,%,$(filter $(SRC)/$(1)/%.cc,$(wildcard $(SRC)/$(1)/*.cc)))
+DTFE_PARTS      = $(call parts_in,dtfe)
+AUTO_TUNE_PARTS = $(call parts_in,auto_tune)
+PS_INTERP_PARTS = $(call parts_in,CGAL_triangulation/ps_interpolation)
 main.deps                     = main.cpp DTFE.h message.h user_options.h io/io.h interlacing.h
 DTFE.deps                     = DTFE.cpp $(DTFE_PARTS) define.h particle_data.h user_options.h box.h quantities.h subpartition.h interpolations.h kdtree/kdtree2.hpp Pvector.h message.h miscellaneous.h auto_tune.h ps_point_eval.h web_fields.h
 triangulation.deps            = CGAL_triangulation/triangulation.cpp $(TRIANG_HEADERS)
@@ -670,7 +672,7 @@ library-build: set_directories set_directories_2 copy_headers $(LIBRARY_OBJS) $(
 # C++20, separate from the DTFE objects. -ffp-contract=off with every compiler: the smoothing and the sums keep
 # numpy/scipy's own rounding, so 'lamina voids --python' rebuilds the Python pipeline's catalogues.
 LAMINA_OBJ_DIR = ./o_lamina
-LAMINA_NAMES = lamina_main voids extrema spectral catalogue_io grid_input json_impl util fieldset pointstack tool_coarse bricks tool_bricks disk_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate tool_basins tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos halo_env halo_branches splashback tool_haloassembly tool_phasehalos tool_tidaltorque tool_satellites tool_slices tool_export tool_run runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_runs_grids tool_job critical tool_critical jobrun jobqueue launcher_text jobs_find jobs_setup run_layout explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_view3d tess_cache tool_explore tool_twin tool_box_set expansion twin_pm pm_force batch_fft fof tool_antihalos tool_streams quijote tool_quijote treepm treepm_run zoom_ics halo_so tool_zoom
+LAMINA_NAMES = lamina_main voids extrema spectral catalogue_io grid_input json_impl util fieldset pointstack tool_coarse bricks tool_bricks disk_plan manifest tool_manifest tool_field_table tool_columns tool_plane h5util tool_merge tool_demo tool_meanfield tool_meanfield_write tool_compare tool_stack query_client proc npstats void_stats void_source table_io tool_profiles tool_environment theory tool_population tool_shapes tool_fieldstats tool_skeleton tool_pointmaps tool_redshifts figstats tool_convergence tool_fate tool_basins tool_fields tool_correlation tool_phivoids tool_veldiv tool_spectrum tool_shear sublink groupcat tool_track tool_halos halocat tool_voidhalos halo_env halo_branches splashback tool_haloassembly tool_phasehalos tool_tidaltorque tool_satellites tool_slices tool_export tool_run runlog machine jobs jobs_pipeline jobs_custom jobs_data jobs_plot tool_runs tool_runs_grids tool_job critical tool_critical jobrun jobqueue launcher_text jobs_find jobs_setup run_layout explore_data explore_view explore_slice explore_voids explore_contours explore_flow explore_zoom explore_server explore_hires explore_nested view3d volume3d tool_view3d tess_cache tool_explore tool_twin tool_box_set expansion twin_pm pm_force batch_fft fof tool_antihalos tool_streams quijote tool_quijote treepm treepm_gpu treepm_gpu_tree treepm_run zoom_ics halo_so tool_zoom
 LAMINA_OBJS = $(addprefix $(LAMINA_OBJ_DIR)/,$(addsuffix $(OBJ_EXT),$(LAMINA_NAMES)))
 LAMINA_OPENMP = $(if $(filter macos,$(PLATFORM)),-fopenmp=libomp,-fopenmp)
 LAMINA_FLAGS = $(if $(filter debug,$(BUILD_MODE)),-O0 -g3,-O3 -DNDEBUG) -std=c++20 $(LAMINA_OPENMP) -ffp-contract=off \
@@ -695,6 +697,15 @@ $(LAMINA_OBJ_DIR)/h5util$(OBJ_EXT): $(LAMINA_OBJ_DIR)/.blosc_$(HAVE_BLOSC)
 # the tree solver's force sums: fused multiply-adds and vectorised square roots (its results are checked against an
 # exact sum, not bit by bit)
 $(LAMINA_OBJ_DIR)/treepm$(OBJ_EXT): LAMINA_FLAGS += -ffp-contract=fast -fno-math-errno -fno-trapping-math
+# its GPU (Metal on Apple silicon; a machine without gets an object that says so), the kernels embedded as the deposits'
+ifeq ($(PLATFORM)-$(ARCH),macos-arm64)
+ifneq ($(wildcard third_party/metal-cpp/Metal/Metal.hpp),)
+$(eval $(call embed_kernel,$(LAMINA_OBJ_DIR),treepm,TREEPM_MSL,$(SRC)/analysis/treepm_gpu_params.h metal/treepm.metal))
+$(LAMINA_OBJ_DIR)/treepm_gpu$(OBJ_EXT): $(LAMINA_OBJ_DIR)/treepm_msl.h
+$(LAMINA_OBJ_DIR)/treepm_gpu$(OBJ_EXT): LAMINA_FLAGS += -DLAMINA_METAL -isystem third_party/metal-cpp -I $(LAMINA_OBJ_DIR)
+LAMINA_LIBS += -framework Metal -framework Foundation
+endif
+endif
 # the particle-mesh force and its transforms: fused multiply-adds where the CPU has them (nothing there copies NumPy's rounding)
 $(LAMINA_OBJ_DIR)/pm_force$(OBJ_EXT) $(LAMINA_OBJ_DIR)/batch_fft$(OBJ_EXT): LAMINA_FLAGS += -ffp-contract=fast
 

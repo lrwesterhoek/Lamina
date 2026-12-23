@@ -20,8 +20,10 @@
 
 #include <omp.h>
 
+#include "../env_knobs.h"
 #include "h5util.h"
 #include "spectral.h"
+#include "treepm_gpu_tree.h"
 #include "util.h"
 
 namespace fs = std::filesystem;
@@ -44,6 +46,7 @@ std::string fmt(const char* f, double v) {
     std::snprintf(b, sizeof b, f, v);
     return b;
 }
+std::string secs(double t) { return fmt(t < 100. ? "%.1f s" : "%.0f s", t); }
 
 void sync_file(const fs::path& file) {
 #if !defined(_WIN32)
@@ -83,8 +86,9 @@ struct TypeBlock {   // a particle type's place in the initial conditions' order
 
 double treepm_memory_gb(double n, int mesh) {
     const double nm = mesh;
-    // particles 70 bytes, the sort's keys and copies 40, the tree about 20; the mesh and one force component
-    return (130. * n + 4. * nm * nm * (2. * (std::floor(nm / 2.) + 1.) + nm)) / 1e9;
+    // particles 70 bytes, the sort's keys and copies 40, the tree about 20; the GPU's particles, tree, forces and re-sorting 80;
+    // the mesh and one force component
+    return ((gravity_gpu_built() && Env::tristate("LAMINA_GPU") != 0 ? 210. : 130.) * n + 4. * nm * nm * (2. * (std::floor(nm / 2.) + 1.) + nm)) / 1e9;
 }
 
 TreeRestart read_tree_restart(const fs::path& file) {
@@ -102,6 +106,25 @@ TreeRestart read_tree_restart(const fs::path& file) {
         {"DarkEnergyWa", &r.de.wa}, {"ForceAccuracy", &r.alpha}, {"StepAccuracy", &r.eta}, {"MaxStep", &r.max_step}};
     for (const auto& [k, v] : own) *v = h5::attr_doubles(g, k).at(0);
     return r;
+}
+
+// (here, as it always was: treepm.cc is compiled with fused multiply-adds, which would round it otherwise)
+void TreePm::push(int first_bin, const float* kick, double dr) {
+    const double t0 = seconds();
+    if (gpu_) {
+        gpu_->push(*this, first_bin, kick, dr);
+    } else {
+#pragma omp parallel for schedule(guided, kShare)
+        for (int64_t i = 0; i < int64_t(size()); ++i) {
+            const int b = bin[size_t(i)];
+            for (int d = 0; d < 3; ++d) {
+                const size_t c = 3 * size_t(i) + d;
+                if (b >= first_bin) p[c] += as[c] * kick[b];
+                x[c] += p[c] * dr;
+            }
+        }
+    }
+    stats.t_move += seconds() - t0;
 }
 
 bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>& say) {
@@ -135,7 +158,14 @@ bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>&
     if (np >= size_t(4294967295)) throw std::runtime_error("the tree solver takes at most 4.29e9 particles");
     TreePm::Params fp = r.force;
     fp.box = box, fp.omega_m = om;
-    TreePm s(fp);
+    std::unique_ptr<GravityGpu> gpu;
+    if (const int ask = Env::tristate("LAMINA_GPU"); ask != 0) {
+        std::string why;
+        bool broken = false;
+        gpu = open_gravity_gpu(why, broken);
+        if (!gpu && (ask > 0 || broken)) say("  tree: WARNING: the GPU cannot be used (" + why + "): the CPU makes the tree forces");
+    }
+    TreePm s(fp, std::move(gpu));
     s.x.resize(3 * np), s.p.resize(3 * np), s.m.resize(np), s.h.resize(np), s.orig.resize(np);
     s.bin.assign(np, 0);
     s.as.assign(3 * np, 0.f), s.al.assign(3 * np, 0.f);
@@ -209,7 +239,7 @@ bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>&
     say("  tree: " + std::to_string(np) + " particles from z = " + fmt("%.4g", std::exp(-lna) - 1.) + ": " + kinds + "; softening " +
         fmt("%.3g", 1e3 * h_min / kSplineH) + " kpc/h (comoving, the smallest); box " +
         fmt("%.6g", box) + " Mpc/h, mesh " + std::to_string(fp.mesh) + "^3 (tree force within " + fmt("%.3g", fp.rcut * s.r_s()) +
-        " Mpc/h), " + std::to_string(threads) + " threads; read in " + fmt("%.1f", seconds() - began) + " s");
+        " Mpc/h), " + std::to_string(threads) + " threads" + (s.gpu() ? ", tree forces on the GPU (" + s.gpu()->name() + ")" : std::string()) + "; read in " + fmt("%.1f", seconds() - began) + " s");
 
     const auto kick = [&](double u, double v) { return gauss(u, v, [&](double a) { return 1. / (a * expansion_e(a, om, ol, r.de)); }); };
     const auto drift = [&](double u, double v) { return gauss(u, v, [&](double a) { return 1. / (a * a * expansion_e(a, om, ol, r.de)); }); };
@@ -378,10 +408,11 @@ bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>&
     s.short_forces(0);
     if (!r.resume) s.short_forces(0);   // again, now that the size of the force is known
     s.stats = {};
-    const double loop = seconds(), lna0 = lna, lna_end = std::log(r.out_a.back());
+    const double loop = seconds(), lna0 = lna, lna_end = std::log(r.out_a.back()), busy0 = s.gpu() ? s.gpu()->busy : 0.;
+    const int64_t base0 = base_steps, sub0 = sub_steps;   // (of a run that goes on)
     double saved_at = seconds(), longest = 0., said = 0.;
     int bin_top = 0;
-    bool finished = false;
+    bool finished = false, told_lost = false;
     while (true) {
         const double t_base = seconds(), a0 = std::exp(lna), e0 = expansion_e(a0, om, ol, r.de);
         // the base step: at most max_step, at most a quarter of r_s of rms motion, a whole number of them to the output
@@ -409,7 +440,6 @@ bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>&
         const int64_t ticks = int64_t(1) << kMaxBin;
         const double tick = base / double(ticks);
         int64_t at = 0;
-        double forces = 0.;   // since the tree was built, in all the particles
         while (at < ticks) {
             const int64_t len = ticks >> deepest;
             // the first half kick of the steps that start here, by bin
@@ -421,15 +451,7 @@ bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>&
                     k1[size_t(b)] = float(kick(lna + at * tick, lna + (at + 0.5 * double(ticks >> b)) * tick));
                 }
             const double dr = drift(lna + at * tick, lna + (at + len) * tick);
-#pragma omp parallel for schedule(guided, kShare)
-            for (int64_t i = 0; i < int64_t(np); ++i) {
-                const int b = s.bin[size_t(i)];
-                for (int d = 0; d < 3; ++d) {
-                    const size_t c = 3 * size_t(i) + d;
-                    if (b >= low) s.p[c] += s.as[c] * k1[size_t(b)];
-                    s.x[c] += s.p[c] * dr;
-                }
-            }
+            s.push(low, k1.data(), dr);
             at += len;
             ++sub_steps;
             int first = kMaxBin + 1;   // the longest steps that end here
@@ -438,38 +460,36 @@ bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>&
                     first = b;
                     k2[size_t(b)] = float(kick(lna + (at - 0.5 * double(ticks >> b)) * tick, lna + at * tick));
                 }
-            // the tree: new at the end of the base step and after enough forces, else the old one with new moments
-            int64_t active = 0;
-#pragma omp parallel for schedule(guided, kShare) reduction(+ : active)
-            for (int64_t i = 0; i < int64_t(np); ++i) active += s.bin[size_t(i)] >= first ? 1 : 0;
-            const double share = double(active) / double(np);
-            forces += share;
-            if (at == ticks || forces > 0.25) {
-                s.build();
-                forces = 0.;
-            } else {
-                s.refit();
-            }
-            s.short_forces(first);
+            if (at == ticks) s.build();
+            else s.renew(first);
+            s.begin_short_forces(first);
+            if (at == ticks) mesh_force();   // the base step's end: the smooth part anew (while a GPU is at the rest)
+            s.end_short_forces();
             const double a = std::exp(lna + at * tick), e = expansion_e(a, om, ol, r.de);
-            deepest = 0;
-#pragma omp parallel for schedule(guided, kShare) reduction(max : deepest)
-            for (int64_t i = 0; i < int64_t(np); ++i) {
-                int b = s.bin[size_t(i)];
-                if (b >= first) {
-                    for (int d = 0; d < 3; ++d) s.p[3 * size_t(i) + d] += s.as[3 * size_t(i) + d] * k2[size_t(b)];
-                    if (at < ticks) {   // the next step: shorter whenever needed, longer where the longer steps start
-                        const double w = wanted(size_t(i), a, e);
-                        while (b < kMaxBin && base / double(1 << b) > w) ++b;
-                        while (b > first && base / double(1 << (b - 1)) <= w) --b;
-                        s.bin[size_t(i)] = uint8_t(b);
+            deepest = s.finish(first, [&](const uint32_t* which, size_t lo, size_t hi) {
+                int top = 0;
+                for (size_t j = lo; j < hi; ++j) {
+                    const size_t i = which ? which[j] : j;
+                    int b = s.bin[i];
+                    if (b >= first) {
+                        for (size_t d = 0; d < 3; ++d) s.p[3 * i + d] += s.as[3 * i + d] * k2[size_t(b)];
+                        if (at < ticks) {   // the next step: shorter whenever needed, longer where the longer steps start
+                            const double w = wanted(i, a, e);
+                            while (b < kMaxBin && base / double(1 << b) > w) ++b;
+                            while (b > first && base / double(1 << (b - 1)) <= w) --b;
+                            s.bin[i] = uint8_t(b);
+                        }
                     }
+                    top = std::max(top, b);
                 }
-                deepest = std::max(deepest, b);
-            }
+                return top;
+            });
             bin_top = std::max(bin_top, deepest);
         }
-        mesh_force();
+        if (!s.gpu_lost.empty() && !told_lost) {
+            told_lost = true;
+            say("  tree: WARNING: the GPU gave up (" + s.gpu_lost + "): the CPU goes on alone");
+        }
         const float half_long2 = float(kick(lna + 0.5 * base, lna1));
 #pragma omp parallel for schedule(static)
         for (int64_t c = 0; c < int64_t(3 * np); ++c) s.p[size_t(c)] += s.al[size_t(c)] * half_long2;
@@ -481,7 +501,7 @@ bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>&
         if (out || t - said > 20. || base_steps == 1) {
             said = t;
             say("  tree: step " + std::to_string(base_steps) + ", z = " + fmt("%.4g", std::exp(-lna) - 1.) + ", " +
-                std::to_string(sub_steps) + " substeps, shortest 1/" + std::to_string(1 << bin_top) + "; " + fmt("%.0f", t - loop) + " s, " +
+                std::to_string(sub_steps) + " substeps, shortest 1/" + std::to_string(1 << bin_top) + "; " + secs(t - loop) + ", " +
                 fmt("%.3g", s.stats.targets / double(np)) + " forces a particle (" + fmt("%.0f", s.stats.pp / std::max(1., s.stats.targets)) + " + " +
                 fmt("%.0f", s.stats.pc / std::max(1., s.stats.targets)) + " interactions), " +
                 fmt("%.0f", 100. * (lna - lna0) / (lna_end - lna0)) + "% of ln a");
@@ -515,11 +535,14 @@ bool run_treepm(const TreeRun& r, const std::function<void(const std::string&)>&
         fs::remove(r.restart_file.string() + ".part", ec);   // (of a write that a crash cut off)
     }
     const TreePm::Stats& c = s.stats;
+    if (finished && s.gpu())
+        say("  tree: the GPU's groups had " + fmt("%.1f", c.targets / std::max(1., c.groups)) + " of 32 particles, " + fmt("%.3g", c.mended) +
+            " trees' worth of particles were sorted again between the mesh steps; it was busy for " + secs(s.gpu()->busy - busy0));
     if (finished)
-        say("  tree: done in " + fmt("%.0f", seconds() - began) + " s: " + std::to_string(base_steps) + " mesh steps, " + std::to_string(sub_steps) +
-            " substeps, " + fmt("%.3g", c.targets / double(np)) + " forces a particle; tree " + fmt("%.0f", c.t_sort) + " s (" +
-            std::to_string(c.builds) + " built), moments " + fmt("%.0f", c.t_moments) + " s, short-range forces " + fmt("%.0f", c.t_walk) +
-            " s, mesh " + fmt("%.0f", c.t_mesh) + " s");
+        say("  tree: done in " + secs(seconds() - began) + (base0 ? " since the restart: " : ": ") + std::to_string(base_steps - base0) + " mesh steps, " +
+            std::to_string(sub_steps - sub0) + " substeps, " + fmt("%.3g", c.targets / double(np)) + " forces a particle; tree " + secs(c.t_sort) + " (" +
+            std::to_string(c.builds) + " built), moments " + secs(c.t_moments) + ", short-range forces " + secs(c.t_walk) +
+            ", mesh " + secs(c.t_mesh) + ", moving the particles " + secs(c.t_move));
     return finished;
 }
 

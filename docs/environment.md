@@ -12,7 +12,7 @@ Every `LAMINA_` variable was called `DTFE_` before 16 Dec 2026; the old name is 
 
 | variable | effect | default |
 |---|---|---|
-| `LAMINA_GPU` | the device: `1` as `--gpu`, `0` the CPU, `auto` as unset | the program's pick |
+| `LAMINA_GPU` | the device: `1` as `--gpu`, `0` the CPU, `auto` as unset; `lamina zoom` and `lamina twin --code tree` read it too | the program's pick |
 | `LAMINA_RUN_MODE` | the run mode, as `--run-mode` | `balanced` |
 | `LAMINA_EXACT_AVERAGE` | `1` as `--exact`, `0` as `--sampled` | Exact |
 | `LAMINA_FACE_GRADIENT` | `1` as `--face-gradient`, `0` as `--per-tet-gradient` | the mode's |
