@@ -2,6 +2,7 @@
 // written out by hand: every one of them is deterministic (no choice a backtracking engine could undo), so a
 // left-to-right scan finds the match Python's re finds.
 #include "runlog.h"
+#include "run_layout.h"
 
 #include "../posix_compat.h"
 #include <signal.h>
@@ -19,6 +20,7 @@
 #include <mutex>
 #ifndef _WIN32
 #include <poll.h>
+#include <regex>
 #endif
 #include <set>
 #include <sstream>
@@ -1470,47 +1472,33 @@ std::vector<RunRecord> scan_runs(const std::string& root_in, const std::vector<s
             if (s == sfx) p = log, replaced = true;
         if (!replaced) logs.emplace_back(sfx, log);
     };
-    auto snap_of = [](const std::string& dirname) -> std::optional<int64_t> {
-        const auto k = dirname.find('_');
-        if (k == std::string::npos) return std::nullopt;
-        const auto e = dirname.find('_', k + 1);
-        return py_int_text(dirname.substr(k + 1, e == std::string::npos ? std::string::npos : e - k - 1));
+    auto is_log = [](const std::string& name) { return name.find(".runlog") != std::string::npos; };
+    std::map<std::string, std::shared_ptr<runs::Run>> known;
+    // the logs of simulations: the one a folder belongs to and its snapshot (snapdir_NNN)
+    auto simulation = [&](const runs::Found& f) {
+        if (f.dir == f.run) return;              // (the solver's own log: twin.runlog, zoom.runlog)
+        auto& run = known[f.run];
+        if (!run) run = runs::read_run(f.run);
+        std::optional<int64_t> snap;
+        if (f.snapdir) snap = py_int_text(basename_of(f.dir).substr(8));
+        if (snap && run->marked && !run->redshifts.empty())
+            if (const auto own = runs::own_number(*run, int(*snap))) snap = runs::grid_number(*run, *own);
+        for (const auto& name : f.files) add(join(f.dir, name), run->name, snap);
     };
-    const std::string stripped = py_strip(root_in);
-    if (!stripped.empty()) {
-        const std::string root = py_path(expand_user(py_path(root_in)));
-        if (is_dir(root)) {
-            // '*/snapdir_*/*.runlog*', then '*/*/snapdir_*/*.runlog*'
-            auto snapdirs = [&](const std::string& simdir) {
-                for (const auto& sd : list_dir(simdir)) {
-                    if (!starts_with(sd, "snapdir_")) continue;
-                    const std::string sdp = join(simdir, sd);
-                    if (!is_dir(sdp)) continue;
-                    for (const auto& f : list_dir(sdp))
-                        if (f.find(".runlog") != std::string::npos)
-                            add(join(sdp, f), basename_of(simdir), snap_of(sd));
-                }
-            };
-            for (const auto& a : list_dir(root)) {
-                const std::string ap = join(root, a);
-                if (is_dir(ap)) snapdirs(ap);
-            }
-            for (const auto& a : list_dir(root)) {
-                const std::string ap = join(root, a);
-                if (!is_dir(ap)) continue;
-                for (const auto& b : list_dir(ap)) {
-                    const std::string bp = join(ap, b);
-                    if (is_dir(bp)) snapdirs(bp);
-                }
-            }
+    if (!py_strip(root_in).empty()) {
+        auto found = runs::search(root_in, runs::kSearchDepth, is_log);
+        std::stable_sort(found.begin(), found.end(), [](const auto& a, const auto& b) { return a.level < b.level; });
+        for (const auto& f : found)
+            if (f.marked || f.snapdir) simulation(f);
+            else
+                for (const auto& name : f.files) add(join(f.dir, name), "", std::nullopt);
+    }
+    for (const auto& d : extra_dirs)
+        for (const auto& f : runs::search(d, 3, is_log)) {
+            if (f.marked || f.snapdir) simulation(f);
+            else
+                for (const auto& name : f.files) add(join(f.dir, name), "", std::nullopt);
         }
-    }
-    for (const auto& d0 : extra_dirs) {
-        const std::string d = py_path(d0);
-        if (!is_dir(d)) continue;
-        for (const auto& f : list_dir(d))
-            if (f.find(".runlog") != std::string::npos) add(join(d, f), "", std::nullopt);
-    }
     std::vector<RunRecord> out;
     for (const auto& g : groups)
         if (auto r = read_run(g)) out.push_back(std::move(*r));
@@ -1787,6 +1775,25 @@ std::string density_output(const RunRecord& rec) {
         if (ends(name, ".a_den") || ends(name, ".den")) return p;
     }
     return "";
+}
+
+void finish_runlog(const std::string& part, int rc) {
+    if (!is_file(part)) return;
+    const std::string log = part.substr(0, part.size() - std::string(".partial").size());
+    static const std::regex ansi("\x1b\\[[0-9;]*m");
+    {
+        const std::string text = std::regex_replace(read_text(part), ansi, "");
+        std::ofstream o(part + ".tmp", std::ios::binary | std::ios::trunc);
+        o << text;
+        o.close();
+        if (o) lamina_rename((part + ".tmp").c_str(), part.c_str());
+        else std::remove((part + ".tmp").c_str());
+    }
+    if (rc == 0) {
+        if (lamina_rename(part.c_str(), log.c_str()) == 0) std::remove((log + ".failed").c_str());
+    } else {
+        lamina_rename(part.c_str(), (log + ".failed").c_str());
+    }
 }
 
 }  // namespace lamina::runlog

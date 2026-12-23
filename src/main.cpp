@@ -41,6 +41,7 @@
 #include "ps_globals_record.h"
 #include "ps_lattice_cache.h"
 #include "ps_lattice_plan.h"
+#include "ps_particle_store.h"
 #include "run_progress.h"
 #include "output_staging.h"
 #include "output_plan.h"
@@ -179,6 +180,7 @@ try
     // derived globals are recorded beside the cached partitions, start without reading the particles --
     // DTFE() reads them late only if a partition the window needs is not cached (ps_globals_record.h)
     bool particlesDeferred = false;
+    userOptions.psBoxAsGiven = userOptions.boxCoordinates;
 #if defined(PHASE_SPACE) && NO_DIM==3
     userOptions.psGlobalsKey = PSGlobals::key( userOptions );   // before the read changes the box's units
     if ( PSGlobals::eligible( userOptions ) )
@@ -244,8 +246,16 @@ try
         return 0;
     }
 #endif
+#ifdef PHASE_SPACE
+    // a list of particles the memory does not hold stays on disk: each partition's share is loaded as its turn comes
+    // (ps_particle_store.h)
+    if ( not particlesDeferred and psOpenParticleStore( &userOptions ) ) particlesDeferred = true;
+#endif
     if ( not particlesDeferred )
         readInputData( &particles, &samplingCoordinates, &userOptions ); // may also set box dimensions / grid size
+#ifdef PHASE_SPACE
+    if ( not particlesDeferred ) psMoveToStore( &userOptions, &particles );
+#endif
 
 
 

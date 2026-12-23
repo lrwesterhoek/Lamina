@@ -13,6 +13,7 @@ import json
 import math
 import os
 import shutil
+import site
 import subprocess
 import sys
 import time
@@ -286,7 +287,8 @@ def t_app_runs_tab():
         w.table.selectRow(r)
         app.processEvents()
         want.append((cells, w.detail.toPlainText()))
-    env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+    # (an empty home: the app lists what is in ~/DTFE-output too)
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", HOME=str(TMP / "home"), PYTHONUSERBASE=site.getuserbase())
     pr = subprocess.run([str(APP), "--dump-runs", "--root", str(ROOT), "--dir", str(CUSTOM)], capture_output=True,
                         text=True, timeout=120, env=env)
     assert pr.returncode == 0, pr.stderr

@@ -2415,6 +2415,7 @@ std::shared_ptr<const OutputSet> coarse_output(const std::shared_ptr<const Outpu
     if (!vouched.empty()) {
         const std::string root = (fs::path(vouched.begin()->second).parent_path() / o->prefix).generic_string();
         auto c = std::make_shared<OutputSet>(root, o->box, o->redshift, o->title, 3, o->sim, o->snap);
+        c->group = o->group, c->run = o->run, c->implied = o->implied;
         std::set<std::string> keep;
         for (const auto& [k, v] : vouched) keep.insert(fs::path(v).lexically_normal().generic_string());
         std::vector<FieldFile> files;

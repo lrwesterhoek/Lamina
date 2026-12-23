@@ -91,11 +91,11 @@ def one_void(t, labels, out):
 
     for key, color, label in zip(("ref", "pair"), COLORS, labels):
         name = "_".join("".join(c if c.isalnum() else " " for c in label.lower()).split())
-        done.append(style.slice_map(np.asarray(t[f"map_density_{key}"]).T, width, 2, "density", out / f"void_{name}.png", norm=DENSITY,
+        done.append(style.slice_map(np.asarray(t[f"map_density_{key}"]).T, width, 0, "density", out / f"void_{name}.png", norm=DENSITY,
                                     redshift=t["@redshift"], run=label, over=edge("white")))
         if f"map_multi_{key}" in t:
             done.append(style.region_map(t[f"map_multi_{key}"], width, out / f"void_multistream_{name}.png", "several streams", label,
-                                         style.at_redshift(t["@redshift"]), color=color, over=edge(style.MUTED)))
+                                         style.at_redshift(t["@redshift"]), color=color, over=edge(style.MUTED), plane=0))
     return done
 
 

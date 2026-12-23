@@ -46,8 +46,8 @@ def maps(t, out):
     def outlines(ax):
         for h in top:
             style.outline(ax, label == h, box, box / 200)
-    return [style.slice_map(np.asarray(t[key]).T, box, 2, "density", out / f"{name}.png", norm=DENSITY, redshift=t["@redshift"], run=run,
-                            over=outlines)
+    return [style.slice_map(np.asarray(t[key]).T, box, int(t["@map_axis"]), "density", out / f"{name}.png", norm=DENSITY, redshift=t["@redshift"],
+                            run=run, over=outlines)
             for key, name, run in (("map_twin", "universe", ""), ("map_mirror", "inverted_universe", "inverted universe"))]
 
 

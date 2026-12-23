@@ -67,6 +67,7 @@
 #ifdef PHASE_SPACE
 #include "CGAL_triangulation/ps_mass_audit.h"
 #include "ps_merge_spill.h"
+#include "ps_particle_store.h"
 #endif
 #include "io/io.h"
 #include "CGAL_triangulation/ps_deposit_params.h"

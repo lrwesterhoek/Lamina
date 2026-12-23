@@ -43,6 +43,8 @@ namespace po = boost::program_options;
 #include "message.h"
 #include "run_mode.h"
 #include "ps_lattice_sites.h"
+class PSParticleStore;   // ps_particle_store.h
+
 // 'list:', sorted and without repeats; false for anything else than non-negative integers (an empty list is valid: no
 // partition on the GPU)
 inline bool psParseGpuList(std::string const &body, std::vector<int> &out)
@@ -222,6 +224,15 @@ struct User_options
     // main(); the lattice run takes them from here (null: the particle list or the cache file holds them)
     std::shared_ptr<PSLatticeSites> psLatticeSites;
     bool   psAverageDensityFromParticles = false;   // set when the run computed the mean density from its particles
+    // ps_particle_store.h: '--particle-store <auto|off|DIR>', and the store of a run that keeps its particles on disk (null:
+    // the particle list, or the record or cache above)
+    std::string psParticleStoreMode = "auto";
+    std::shared_ptr<PSParticleStore> psParticleStore;
+    bool   psParticlesOnDisk = false;   // the run has (or for '--auto-tune-report' would have) the store
+    bool   psStoreNoRoom = false;       // '--particle-store auto' wanted the store and no folder had room: not asked again
+    bool   tunePlanOnly = false;        // a copy of the options the tuner plans on and nothing runs (psInMemoryPlan)
+    bool   tunePlanSample = false;      // ... with a sample of the particles, not all of them
+    Box    psBoxAsGiven;                // the box as main() found it before any read: a late read starts from it
     bool   periodic;      // true if the particle data is in a periodic box
     bool   periodicInput; // the user's '--periodic' as given, never reset by the partition/padding code (which turns 'periodic' off once the copies exist); the tessellation cache keys on it
     Box    boxCoordinates;// coordinates of the full particle data box
@@ -326,6 +337,7 @@ struct User_options
                           // gradient' line gives
     bool   psNoMassFlux = false;      // --ps-no-mass-flux (PS-DTFE face gradient): no momentum face sums, no '.a_massFluxDiv'
     bool   psNoDiagnostics = false;   // --ps-no-diagnostics: no '.hidden_streams' / '.tetTouch' grids, no '.caustic' file
+    bool   psMap = false;             // --ps-map: the exact density and streams from the tetrahedra's edges (map_sweep.h)
     bool   psTetTouch = false;        // --ps-tet-touch: '.tetTouch' in a whole-box run too (psTetTouchOut)
     // '.tetTouch', the exact deposit's count of the tetrahedra touching each cell (a geometric diagnostic): a --grid-window
     // run writes it unless --ps-no-diagnostics, a whole-box run only with --ps-tet-touch (4 B per cell less at a whole-box
@@ -442,6 +454,9 @@ struct User_options
     double psReserveRecords;    // ... the point stream records it writes as the partitions merge (budgeted), bytes
     double psReserveFirstMerge; // ... the deposit grids the first merge sizes (moment weights, face sums), bytes
     double psBudgetBytes;       // ... the auto-tuner's memory budget (0: none known)
+    double psPlannedPeak = 0.;  // the auto-tuner's predicted peak, bytes (0: no plan)
+    double psPlannedStreams = 0.;    // the streams a sample point was budgeted from all the particles, before they went to disk (0: not)
+    double psFullGrids = 0., psLoopGrids = 0., psScratchLanes = 0.;   // AutoTuneReport's, for what the particle store leaves the run's other files
     double psParkRoom;          // what the memory budget leaves beside the predicted peak with every partition lane whole: the staged ordered merge parks finished partitions in RAM only within it and spills the rest (HUGE_VAL = no budget known)
     double psLookAheadRoom;     // what the memory budget leaves beside the grids, particles and ONE partition (budget - fixed - perPartition): the look-ahead runs only when it holds no more (HUGE_VAL = no budget known)
     bool   psDeferNormalization; // PS-DTFE partition path: keep fields as weighted moments (no per-partition normalize) so they sum linearly and normalize once afterwards
@@ -504,7 +519,7 @@ private:
                                                                           // default route ("" where it is)
     bool gpuPathRuns(po::variables_map const &vm) const; // whether this run's grid work has a GPU path (the
                                                          // program's pick of the device, checkGpuOptions)
-    void checkDirectoryOptions();                        // '--scratch-dir', '--tessellation-cache'
+    void checkDirectoryOptions();                        // '--scratch-dir', '--particle-store', '--tessellation-cache'
     void checkPointEvalOptions(po::variables_map &vm);   // '--sample-points', '--serve' and their companions
     void checkPsDepositOptions(po::variables_map &vm);   // PS-DTFE only: caustics, alpha shape, deposit variants
     void readPartitionOptions(po::variables_map &vm);    // '--partition', '--partition-index', the merge order

@@ -43,6 +43,7 @@
 #include "../analysis/jobqueue.h"
 #include "../analysis/jobs_detail.h"
 #include "../analysis/launcher_text.h"
+#include "../analysis/run_layout.h"
 #include "../analysis/util.h"
 #include "run_panel.h"
 #include "widgets.h"
@@ -451,6 +452,7 @@ void JobTabs::tab_view(int tab) {
 void JobTabs::own_file_changed() {
     const std::string f = ss(o_file_->text().trimmed());
     if (f.empty() || f == own_last_file_) return;
+    const std::string before = own_last_file_;
     own_last_file_ = f;
     std::string suffix = ss(QFileInfo(qs(jobs::detail::name_of(f))).suffix().toLower());
     // pathlib's suffix: the part from the last dot of the name ('' for a name with none or a leading dot only)
@@ -464,6 +466,16 @@ void JobTabs::own_file_changed() {
     if (guess) o_type_->setCurrentIndex(std::max(o_type_->findData(qlonglong(*guess)), 0));
     const auto dim = guess ? jobs::snapshot_dim(jobs::detail::expanded(f), *guess) : std::nullopt;
     if (dim) o_dim_->setCurrentIndex(std::max(o_dim_->findData(*dim), 0));
+    // the output folder follows the file while nobody chose one: the snapshot's own run, else the data root's folder for
+    // custom snapshots, where Explore looks
+    const std::string root = data_root_text();
+    const std::string mine = jobs::root_ok(root) ? jobs::detail::join(jobs::detail::expanded(root), "Custom") : jobs::custom_out_default();
+    const std::string typed = ss(o_outdir_->text().trimmed()), out = jobs::detail::expanded(typed);
+    if (typed.empty() || out == jobs::custom_out_default() || out == mine ||
+        (!before.empty() && out == runs::grids_folder_of(jobs::detail::expanded(before)))) {
+        const std::string run = runs::grids_folder_of(jobs::detail::expanded(f));
+        o_outdir_->setText(qs(run.empty() ? mine : run));
+    }
     changed();
 }
 

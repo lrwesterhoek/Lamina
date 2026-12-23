@@ -497,6 +497,18 @@ void User_options::addOptions(po::options_description &allOptions,
                     "directory must be on a local, non-synced volume with room for the grids (iCloud paths are refused); "
                     "LAMINA_SCRATCH_MIN_GB changes the 1 GB threshold. PS-DTFE also spills partitions waiting for their merge "
                     "here (see '--ps-merge').")
+#ifdef PHASE_SPACE
+            ("particle-store", po::value<std::string>(&(this->psParticleStoreMode))->default_value("auto"), "PS-DTFE, periodic partitioned runs of a Gadget HDF5 snapshot: keep the particles on disk and load each partition's "
+                    "share when its turn comes, instead of holding all of them (72 bytes each) in memory to the last partition. "
+                    "One of:\n"
+                    "  auto = \twhen the particles in memory would take the run past its memory budget (see '--partition'; the "
+                    "DEFAULT), in '--scratch-dir', else beside the output, else in the system temporary folder.\n"
+                    "  off = \tnever.\n"
+                    "  DIR = \talways, in this folder: local, non-synced and fast (iCloud paths are refused).\n"
+                    "It takes 80 to 95 bytes of disk a particle, or less in rounds when the disk is short, and leaves 20 GB of the "
+                    "volume free (LAMINA_PARTICLE_STORE_KEEP_GB). The files vanish even if the run crashes. The grids of a given "
+                    "split are byte-identical either way; the automatic split can differ, since the memory left for it does.")
+#endif
             ("list-outputs", po::bool_switch(&(this->listOutputs)), "both binaries: print the files this run would write, one 'OUTPUT-PLAN <bytes> <file suffix> <values per cell> <cells> sure|maybe' line each and an 'OUTPUT-PLAN-TOTAL <bytes> <files>' line, and exit before reading the input (the drivers' disk check). 'maybe': written only when the data calls for it ('.causticClass'), or of a size only the run knows (the per-stream point files).")
             ("auto-tune-report", po::bool_switch(&(this->autoTuneReport)), "both binaries: read the input, run the memory auto-tuner as a real run with the same flags would, print "
                     "one line 'AUTO-TUNE-REPORT partition=.. mc=.. predicted_gb=.. budget_gb=.. ... over_budget=0|1' and "
@@ -507,8 +519,8 @@ void User_options::addOptions(po::options_description &allOptions,
                     "'--scratch-dir' when given), which a run saves as partitions merge and removes once its outputs are in "
                     "place. It skips the partitions done and computes the rest. It refuses, naming what differs, when the "
                     "options, the inputs, the build, the device or the partition split differ; '--max-concurrent', "
-                    "'--run-mode', '--gpu-share', '--ps-merge', '--no-overlap', '--verbose', '--scratch-dir' and "
-                    "'--tessellation-cache' may change. The grids are byte-identical to an uninterrupted run that merged in "
+                    "'--run-mode', '--gpu-share', '--ps-merge', '--no-overlap', '--verbose', '--scratch-dir', "
+                    "'--particle-store' and '--tessellation-cache' may change. The grids are byte-identical to an uninterrupted run that merged in "
                     "index order. LAMINA_CHECKPOINT=0 writes no checkpoints; '--interlace' runs are not checkpointed.")
             ("ps-merge", po::value<std::string>(), "PS-DTFE, partitioned runs: how the partitions' grids are added into the result, one of:\n"
                     "  index-order = \tin partition index order, whatever order they finish in, so two identical runs give "
@@ -699,6 +711,13 @@ void User_options::addOptions(po::options_description &allOptions,
                     "flight), the tetrahedron-touch count '.tetTouch' that a '--grid-window' run writes (4 B per cell more) "
                     "and the fold-caustic flag file '.caustic' ('.causticClass' holds it). Every other output is unchanged. "
                     "The slice stacks' windowed runs ('lamina stack --method exact') pass it.")
+            ("ps-map", po::bool_switch(&(this->psMap)), "PS-DTFE (3D, on the CPU, 'density_a' alone): the exact deposit made quickly for a "
+                    "fine map of a small region, such as a cluster ('--grid-window'). The numbers are those of '--exact' to "
+                    "rounding (1e-7 of a cell), but come from the tetrahedra's edges instead of cell by cell: the time goes "
+                    "with a tetrahedron's width in cells, not with the number of cells in it, 5 to 20 times less where tens "
+                    "of thousands of streams overlap. A map along z costs the least with a few cells in depth ('--grid N N "
+                    "M' with a small M). Takes 32 B per cell of the pass's grid while it deposits. Implies '--exact' and "
+                    "'--ps-no-diagnostics'.")
             ("ps-tet-touch", po::bool_switch(&(this->psTetTouch)), "PS-DTFE with the exact deposit: also write the "
                     "tetrahedron-touch count '.tetTouch' in a whole-box run (4 B per cell at the run's peak). A '--grid-window' "
                     "run writes it without this; every other output is the same either way. Ignored, with a "
@@ -888,6 +907,7 @@ void User_options::shortHelp( char *progName )
             ("partition", po::value<std::string>(), "split into this many partitions per axis (default: the auto-tuner plans the split for 60% of the RAM or LAMINA_MEM_BUDGET_GB, capped by the free memory).")
             ("max-concurrent", po::value<std::string>(), "at most this many partitions in flight (default: the auto-tuner's).")
             ("scratch-dir", po::value<std::string>(), "keep the full-size grids in memory-mapped files in this local folder.")
+            ("particle-store", po::value<std::string>(), "auto (the default: when the memory budget asks for it), off, or a local folder: keep the particles on disk and load each partition's share.")
             ("auto-tune-report", "print the auto-tuner's plan as one 'AUTO-TUNE-REPORT' line and exit.")
             ("list-outputs", "print the files the run would write ('OUTPUT-PLAN' lines) and exit.")
             ("resume", "continue a killed partitioned run from its checkpoint ('<output>.runlog.checkpoint'; with --scratch-dir, in that folder).")
@@ -1162,7 +1182,8 @@ void User_options::printOptions()
     // it runs; the sampled one where an '_a' field of the PS-DTFE method asks for it
     if ( this->psExactDeposit )
         message << "\t grid deposit           : EXACT tetrahedron-cell intersection moments (" << this->averageModeSource << "; "
-                << ( this->psUseMetal ? "z-sweep on the GPU"
+                << ( this->psMap ? "from the tetrahedra's edges, map_sweep.h"
+                     : this->psUseMetal ? "z-sweep on the GPU"
                      : ( NO_DIM == 3 && Env::integer( "LAMINA_TEST_EXACT_R3D", 0 ) == 0 )
                        ? "cell volumes and moments from the faces in projection, exact_proj.h"
                        : "r3d clipping" ) << "; count "
@@ -1550,6 +1571,10 @@ void User_options::resolveAverageMode(po::variables_map &vm)
 {
     if ( this->exactFlag and this->sampledFlag )
         throwError( "'--exact' and '--sampled' exclude each other: the '_a' cell averages are integrated exactly or sampled." );
+#ifdef PHASE_SPACE
+    if ( this->psMap and this->sampledFlag )
+        throwError( "'--ps-map' is an exact deposit: drop '--sampled'." );
+#endif
     int const pin = Env::tristate( "LAMINA_EXACT_AVERAGE" );   // 1 = as '--exact', 0 = as '--sampled', -1 = unset or auto
     bool const otherMethod = vm.count("ngp") or vm.count("cic") or vm.count("tsc") or vm.count("pcs") or vm.count("sph") or vm.count("voronoi");
     Field a = this->aField;   // the '_a' fields the run computes
@@ -1565,7 +1590,7 @@ void User_options::resolveAverageMode(po::variables_map &vm)
     // '--subsamples' has a default_value (1), so only .defaulted() tells a given one
     bool const countGiven = vm.count("subsamples") and not vm["subsamples"].defaulted();
     if ( this->sampledFlag ) source = "--sampled";
-    else if ( this->exactFlag ) { exact = true; source = "--exact"; }
+    else if ( this->exactFlag or this->psMap ) { exact = true; source = this->exactFlag ? "--exact" : "--ps-map"; }
     else if ( pin == 1 ) { exact = true; source = "--exact from LAMINA_EXACT_AVERAGE=1"; }
     else if ( pin == 0 ) source = "--sampled from LAMINA_EXACT_AVERAGE=0";
     else if ( countGiven ) source = "a --subsamples count was given; --exact deposits every tetrahedron exactly";
@@ -1884,6 +1909,13 @@ void User_options::checkGpuOptions(po::variables_map &vm)
             warning << this->deviceSource << " asks for the GPU, but '--ps-cell-streams' takes the CPU deposit's pieces: "
                     << "this run deposits on the CPU.\n" << MESSAGE::EndWarning;
         }
+        if ( gpu and this->psMap )   // (its sums are the CPU deposit's)
+        {
+            gpu = false;
+            MESSAGE::Warning warning( this->verboseLevel );
+            warning << this->deviceSource << " asks for the GPU, but '--ps-map' runs on the CPU: this run deposits on the CPU.\n"
+                    << MESSAGE::EndWarning;
+        }
         this->psUseMetal = gpu;
 #else
         this->useMetal = gpu;
@@ -1996,7 +2028,7 @@ void User_options::checkGpuOptions(po::variables_map &vm)
 }
 
 
-// Checks the '--scratch-dir' and '--tessellation-cache' directories.
+// Checks the '--scratch-dir', '--particle-store' and '--tessellation-cache' directories.
 void User_options::checkDirectoryOptions()
 {
     // --scratch-dir (both binaries): out-of-core backing for the full-grid accumulators.
@@ -2011,6 +2043,17 @@ void User_options::checkDirectoryOptions()
         struct stat st;
         if ( ::stat(this->scratchDir.c_str(), &st) != 0 or not S_ISDIR(st.st_mode) )
             throwError( "'--scratch-dir ", this->scratchDir, "' is not an existing directory. Create it first (it must be on a local, non-synced volume with enough free space for the full-resolution grids)." );
+    }
+
+    // --particle-store DIR (PS-DTFE): the particles by partition (ps_particle_store.h), the same volume rules
+    if ( this->psParticleStoreMode != "auto" and this->psParticleStoreMode != "off" )
+    {
+        std::string const &dir = this->psParticleStoreMode;
+        if ( dir.find("Mobile Documents") != std::string::npos or dir.find("com~apple~CloudDocs") != std::string::npos )
+            throwError( "'--particle-store ", dir, "' points into iCloud Drive. The particles run to a hundred GB and must stay on a LOCAL, non-synced volume." );
+        struct stat st;
+        if ( ::stat(dir.c_str(), &st) != 0 or not S_ISDIR(st.st_mode) )
+            throwError( "'--particle-store ", dir, "' is neither 'auto' nor 'off' nor an existing directory. Create the directory first." );
     }
 
     // --tessellation-cache (both binaries): reusable on-disk tessellation. Same volume rules as
@@ -2192,6 +2235,25 @@ void User_options::checkPsDepositOptions(po::variables_map &vm)
             if ( this->psServe or not this->psSamplePointsFile.empty() )
                 throwError( "'--ps-cell-streams' writes grid files: it does not go with '--serve' or '--sample-points'." );
         }
+    }
+
+    // the exact deposit from the edges (--ps-map, map_sweep.h): density and streams of the Delaunay tetrahedra, 3D
+    if ( this->psMap )
+    {
+        if ( NO_DIM != 3 )
+            throwError( "'--ps-map' is 3D only." );
+        if ( sizeof(Real) != sizeof(float) )
+            throwError( "'--ps-map' needs the single-precision build (make without DOUBLE)." );
+        Field others = this->aField;
+        others.density = false;
+        if ( not this->aField.density or others.selected() or others.triangulation or this->uField.selected()
+             or this->uField.triangulation )
+            throwError( "'--ps-map' makes the density alone: '--field density_a'." );
+        if ( this->psElements != "delaunay" or this->psCellStreams > 0 or this->psCaustics or this->psCausticCusps
+             or vm.count("ps-halo-release") or this->psServe or not this->psSamplePointsFile.empty() )
+            throwError( "'--ps-map' cannot be combined with '--ps-elements', '--ps-cell-streams', '--ps-caustics', "
+                        "'--ps-caustic-cusps', '--ps-halo-release', '--serve' or '--sample-points'." );
+        this->psNoDiagnostics = true;   // (no cell is visited one by one, so none can be flagged)
     }
 
     // exact conservative deposit (--exact) options: resolved already, the default only with the PS-DTFE method, so
@@ -3086,10 +3148,8 @@ void User_options::computePsWindow()
         {
             // a periodic box: a window beyond the box edge WRAPS (lo+dims may exceed the grid, as for
             // a partition straddling the seam) -- the sub-grid mapping and the writers wrap it back
-            if ( hi - lo > n_ ) hi = lo + n_;
-            lo = ((lo % n_) + n_) % n_;
-            this->psWindowLo[d] = size_t(lo);
-            this->psWindowDims[d] = size_t(hi - lo);
+            this->psWindowDims[d] = size_t( std::min( hi - lo, n_ ) );
+            this->psWindowLo[d] = size_t( ((lo % n_) + n_) % n_ );
         }
         else
         {

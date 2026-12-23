@@ -30,6 +30,23 @@ instead, thickened along its own normal to twice that tolerance, so its whole ma
 counts them. A few hundred of a few million tetrahedra are this flat; without `--ps-vertex-mass` they held 0.08% of
 the mass on a crossed-waves test box.
 
+## A fine map of a cluster
+
+In a cluster's core tens of thousands of streams overlap, each made of tetrahedra as wide as the core. On a fine grid
+the exact deposit then spends its time on the cells inside them: hours for a map of 1024 x 1024 cells. `--ps-map`
+(PS-DTFE, 3D, on the CPU, `density_a` with its `.a_streams` alone) gives the same grids to float rounding from the
+tetrahedra's edges, and visits only the cells under those. Its time goes with a tetrahedron's width in cells and with
+the layers along z that it reaches, not with the number of cells in it. So make a map along z on a few cells in depth:
+
+```bash
+./PS-DTFE snapshot_000.hdf5 map --mpc-unit 1 --periodic --field density_a --ps-map \
+    --grid 25000 25000 50 --grid-window 40 48 45 53 144 152
+```
+
+On a zoomed cluster with streams up to 11,800 a cell (2.8 million tetrahedra in the window, 4 cloud cores) the deposit
+of a window of 1025 x 1025 cells took 30 s with 3 cells in depth and 90 s with 43, against 505 s for `--exact` with 43;
+no cell differed by more than 4 parts in a million. The pass's sums take 32 bytes a cell while it runs.
+
 ## Curved cells on the particle lattice
 
 `--ps-elements quadratic` replaces PS-DTFE's Delaunay tessellation with the particles' own starting lattice, for
@@ -222,6 +239,20 @@ peak is the memory they use.
 **Out of core.** `--scratch-dir DIR` backs every allocation of 1 GB or more, in practice the full-size grids, with
 memory-mapped files on a local disk, so a grid larger than the RAM runs with bit-identical results. DIR must be on a
 local, non-synced volume.
+
+**Particles on disk.** A partitioned PS-DTFE run works on a few partitions at a time, but a list of all the particles, 72
+bytes each, would stay in memory beside them: 54 GB for the 910³ of TNG100-2, 141 GB for the 1250³ of TNG300-2. When the
+run would go over the memory budget with that list, PS-DTFE keeps the particles on disk instead and loads each partition's
+share as its turn comes (`--particle-store auto`, the default; the run says so). The grids of a given split are
+byte-identical to those of a run with the list in memory; the automatic split itself can differ, because without the list
+more memory is left for the partitions, and because it may go beyond 6 an axis, to 12 for the largest sets, where only that
+fits. It takes 80 to 95 bytes a particle (165 GB for TNG300-2) in the `--scratch-dir`,
+else the output's folder, else `$TMPDIR`: the first with room for all of it beside the run's scratch grids and checkpoint.
+It leaves 20 GB free there (`LAMINA_PARTICLE_STORE_KEEP_GB`); with less room it writes the partitions in rounds, each of
+which reads the snapshot once more. The files have no name in the folder, so they are gone when the run ends, however it
+ends. `--particle-store DIR` always uses the store, in DIR (a local, non-synced volume); `off` never does.
+It serves periodic runs of a Gadget HDF5 snapshot on more than one partition; lattice runs, `--interlace`,
+scalar fields and `--serve` read the particles into memory as before.
 
 **Tessellation cache.** `--tessellation-cache DIR` writes the tessellation and its vertex densities once; later runs
 on the same inputs load them, whatever their grid, fields or sample points. Any change that would alter them is a

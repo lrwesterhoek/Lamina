@@ -58,6 +58,7 @@
 #include "explore_critical_ui.h"
 #include "explore_flow_ui.h"
 #include "explore_grid_ui.h"
+#include "explore_runs.h"
 #include "figure_draw.h"
 #include "explore_voids_ui.h"
 #include "explore_zoom_ui.h"
@@ -2037,8 +2038,9 @@ void ExploreControls::build() {
     sim_ = new QComboBox;
     sim_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     sim_->setMinimumContentsLength(16);
-    sim_->setToolTip("The simulation whose outputs to show; the custom snapshots and the files opened by hand have "
-                     "entries of their own");
+    sim_->setToolTip("The simulation whose outputs to show, by kind (TNG, twins, 1 Gpc boxes, cluster zooms, box sets, "
+                     "Quijote), then box and particles, finest first; the custom snapshots and the files opened by hand "
+                     "have entries of their own");
     auto* refresh = new QToolButton;
     refresh->setText(QString::fromUtf8("↻"));
     refresh->setToolTip("Look for outputs again");
@@ -2064,13 +2066,22 @@ void ExploreControls::build() {
     snap_->setToolTip("The snapshot, by redshift (earliest first, today last); a custom run by its name");
     of->addRow("Redshift", snap_);
     prefix_ = new QComboBox;
-    prefix_->setToolTip("This snapshot has several outputs (their file prefixes): which one to show");
+    prefix_->setToolTip("This snapshot has several outputs (their file prefixes, the finest grid first): which one to "
+                        "show");
     of->addRow("Output", prefix_);
     of->setRowVisible(prefix_, false);
     info_ = new QLabel;
     info_->setWordWrap(true);
     info_->setStyleSheet("color: gray");
-    of->addRow("", info_);
+    auto* all = new QPushButton(QString::fromUtf8("All Runs…"));
+    all->setObjectName("all_runs");
+    all->setToolTip("A table of every run with grids: sort it by box, particles, redshift, grid size, method or date, "
+                    "filter it, and show one here");
+    connect(all, &QPushButton::clicked, this, [this] { open_runs(); });
+    auto* irow = new QHBoxLayout;
+    irow->addWidget(info_, 1);
+    irow->addWidget(all, 0, Qt::AlignTop);
+    of->addRow("", irow);
     col->addWidget(og);
     connect(sim_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
         if (!building_) rebuild_snaps();
@@ -2424,6 +2435,7 @@ void ExploreControls::refresh_outputs(const std::string& select) {
     if (grid_->shown()) grid_->leave();      // the map comes back below (or the empty state): not a stale picture
     rebuild_sims();
     grid_->sync_rows();
+    fill_runs();
     if (outputs_.empty()) {
         current_.reset();
         info_->setText("No grids yet: run the demo (Setup) or a Grids job first.");
@@ -2431,12 +2443,7 @@ void ExploreControls::refresh_outputs(const std::string& select) {
         view_->colorbar->clear();
         return;
     }
-    if (keep.empty() || !select_root(keep)) {
-        building_ = true;
-        sim_->setCurrentIndex(0);
-        building_ = false;
-        rebuild_snaps();
-    }
+    if (keep.empty() || !select_root(keep)) rebuild_snaps();      // (the simulation shown last, else the first)
 }
 
 namespace {
@@ -2444,48 +2451,43 @@ std::string group_of(const ex::OutputSet& o) { return ex::output_group(o); }
 bool by_run(const std::string& grp) { return grp == ex::kGroupCustom || grp == ex::kGroupOpened; }
 }  // namespace
 
+std::vector<std::shared_ptr<const ex::OutputSet>> ExploreControls::output_list() const {
+    std::vector<std::shared_ptr<const ex::OutputSet>> all;
+    for (const auto& [t, o] : outputs_) all.push_back(o);
+    return all;
+}
+
 void ExploreControls::rebuild_sims() {
     building_ = true;
-    const QString keep = sim_->currentText();
+    const std::string keep = ss(sim_->currentData().toString());
     sim_->clear();
-    std::vector<std::string> sims;
-    std::set<std::string> groups;
-    for (const auto& [t, o] : outputs_) {
-        if (o->sim.empty()) groups.insert(group_of(*o));
-        else if (std::find(sims.begin(), sims.end(), o->sim) == sims.end()) sims.push_back(o->sim);
-    }
-    std::sort(sims.begin(), sims.end(), ex::sim_less);
-    for (const auto& s : sims) sim_->addItem(qs(s), qs(s));
-    for (const char* g : {ex::kGroupCustom, ex::kGroupOpened})
-        if (groups.count(g)) sim_->addItem(g, g);
-    const int i = sim_->findText(keep);
-    sim_->setCurrentIndex(i >= 0 ? i : 0);
+    fill_simulations(sim_, output_list(), keep);
     building_ = false;
 }
+
+namespace {
+// the Redshift menu's key of an output: its place among the run's snapshots, else (custom, opened) the output itself
+QString moment_key(const ex::OutputSet& o) { return qs(o.sim.empty() ? o.root : ex::output_moment(o)); }
+}  // namespace
 
 void ExploreControls::rebuild_snaps() {
     building_ = true;
     const std::string grp = ss(sim_->currentData().toString());
     const QVariant keep = snap_->currentData();
     snap_->clear();
-    std::map<int64_t, std::shared_ptr<ex::OutputSet>> by_snap;
-    std::vector<std::shared_ptr<ex::OutputSet>> custom;
-    for (const auto& [t, o] : outputs_) {
-        if (group_of(*o) != grp) continue;
-        if (o->sim.empty()) custom.push_back(o);
-        else by_snap.emplace(o->snap.value_or(-1), o);
-    }
-    if (by_run(grp)) {
-        std::sort(custom.begin(), custom.end(), [](const auto& a, const auto& b) { return a->root < b->root; });
-        for (const auto& o : custom) snap_->addItem(qs(o->prefix + "  (" + o->dir + ")"), qs(o->root));
-    } else {
-        for (const auto& [k, o] : by_snap) {
-            char z[64] = "";
-            if (o->redshift) std::snprintf(z, sizeof z, "z = %.2f   ·   ", *o->redshift);
-            char s[32];
-            std::snprintf(s, sizeof s, k >= 0 ? "snapshot %03lld" : "snapshot ?", (long long)k);
-            snap_->addItem(qs(std::string(z) + s), QVariant::fromValue(qlonglong(k)));
+    std::map<QString, std::shared_ptr<ex::OutputSet>> first;        // (by number or redshift: the earliest first)
+    for (const auto& [t, o] : outputs_)
+        if (group_of(*o) == grp) first.emplace(moment_key(*o), o);
+    for (const auto& [k, o] : first) {
+        if (by_run(grp)) {
+            snap_->addItem(qs(o->prefix + "  (" + o->dir + ")"), k);
+            continue;
         }
+        char z[64] = "", s[32];
+        if (o->redshift) std::snprintf(z, sizeof z, "z = %.2f   ·   ", *o->redshift);
+        std::snprintf(s, sizeof s, "snapshot %03lld", (long long)o->snap.value_or(0));
+        snap_->addItem(qs(z + (o->snap ? std::string(s) : std::filesystem::path(o->dir).filename().generic_string())), k);
+        snap_->setItemData(snap_->count() - 1, qs(o->dir), Qt::ToolTipRole);
     }
     const int i = keep.isValid() ? snap_->findData(keep) : -1;
     snap_->setCurrentIndex(i >= 0 ? i : snap_->count() - 1);
@@ -2497,28 +2499,53 @@ void ExploreControls::rebuild_prefixes() {
     building_ = true;
     const std::string grp = ss(sim_->currentData().toString());
     std::vector<std::shared_ptr<ex::OutputSet>> outs;
-    for (const auto& [t, o] : outputs_) {
-        if (group_of(*o) != grp) continue;
-        if (by_run(grp)) {
-            if (o->root == ss(snap_->currentData().toString())) outs.push_back(o);
-        } else if (QVariant::fromValue(qlonglong(o->snap.value_or(-1))) == snap_->currentData()) {
-            outs.push_back(o);
-        }
-    }
+    for (const auto& [t, o] : outputs_)
+        if (group_of(*o) == grp && moment_key(*o) == snap_->currentData().toString()) outs.push_back(o);
+    std::stable_sort(outs.begin(), outs.end(), [](const auto& a, const auto& b) { return ex::output_less(*a, *b); });
     prefix_->clear();
-    for (const auto& o : outs) prefix_->addItem(qs(o->prefix), qs(o->root));
+    for (const auto& o : outs) {
+        // (one name in two folders of the run, a coarse and a fine set say: with the folder)
+        const auto same = std::count_if(outs.begin(), outs.end(), [&](const auto& x) { return x->prefix == o->prefix; });
+        const std::string dir = std::filesystem::path(o->dir).lexically_relative(o->run ? o->run->folder : o->dir).generic_string();
+        prefix_->addItem(qs(o->prefix + (same > 1 ? "  (" + (dir.empty() || dir == "." ? o->dir : dir) + ")" : "")), qs(o->root));
+        prefix_->setItemData(prefix_->count() - 1, qs(std::to_string(o->n) + (o->dim == 2 ? "²" : "³") + " grid, " +
+                                                      ex::method_label(*o) + "\n" + o->root + ".*"), Qt::ToolTipRole);
+    }
     auto* form = qobject_cast<QFormLayout*>(prefix_->parentWidget()->layout());
     if (form) form->setRowVisible(prefix_, outs.size() > 1);
     int pick = -1;
-    for (int i = 0; i < int(outs.size()); i++)
-        if (outs[size_t(i)]->prefix == pref_prefix_) pick = i;
-    if (pick < 0)
+    auto prefer = [&](auto good) {
         for (int i = 0; i < int(outs.size()) && pick < 0; i++)
-            if (outs[size_t(i)]->prefix.rfind("ps", 0) == 0) pick = i;
+            if (good(*outs[size_t(i)])) pick = i;
+    };
+    prefer([&](const ex::OutputSet& o) { return o.root == pref_root_; });
+    prefer([&](const ex::OutputSet& o) { return o.prefix == pref_prefix_; });
+    prefer([&](const ex::OutputSet& o) { return o.prefix.rfind("ps", 0) == 0; });
     if (pick < 0 && !outs.empty()) pick = 0;
     prefix_->setCurrentIndex(pick);
     building_ = false;
     if (pick >= 0) show_output(outs[size_t(pick)]);
+}
+
+RunsDialog* ExploreControls::open_runs() {
+    if (!runs_) {
+        runs_ = new RunsDialog(this);
+        runs_->on_show = [this](const std::string& root) {
+            if (grid_->shown()) grid_->leave();
+            if (!select_root(root)) refresh_outputs(root);
+        };
+        runs_->on_refresh = [this] { refresh_outputs(); };
+    }
+    runs_->show();
+    fill_runs();
+    runs_->raise();
+    runs_->activateWindow();
+    return runs_;
+}
+
+void ExploreControls::fill_runs() {
+    if (runs_ && runs_->isVisible())
+        runs_->set_runs(output_list(), lamina::runlog::expand_user(data_root_ ? data_root_() : ""), current_ ? current_->root : "");
 }
 
 bool ExploreControls::select_root(const std::string& root) {
@@ -2529,12 +2556,13 @@ bool ExploreControls::select_root(const std::string& root) {
         building_ = false;
         rebuild_snaps();
         building_ = true;
-        const int s = o->sim.empty() ? snap_->findData(qs(o->root))
-                                     : snap_->findData(QVariant::fromValue(qlonglong(o->snap.value_or(-1))));
+        const int s = snap_->findData(moment_key(*o));
         if (s >= 0) snap_->setCurrentIndex(s);
         building_ = false;
         pref_prefix_ = o->prefix;
+        pref_root_ = o->root;                    // (this one, whatever else its snapshot has of the name)
         rebuild_prefixes();
+        pref_root_.clear();
         return true;
     }
     return false;
@@ -2582,6 +2610,7 @@ bool ExploreControls::open_path(const std::string& path) {
     if (added) {
         rebuild_sims();
         grid_->sync_rows();       // the figure grid's menus list them too (as after a refresh)
+        fill_runs();
     }
     if (grid_->shown()) grid_->leave();
     return select_root(first);
@@ -2743,6 +2772,7 @@ void ExploreControls::show_output(std::shared_ptr<ex::OutputSet> o) {
         return std::string(b);
     }() : std::string("box unknown");
     std::string text = std::to_string(o->n) + (o->dim == 2 ? "² grid (2D)" : "³ grid") + " · " + box;
+    if (o->run && o->run->particles > 0) text += " · " + std::to_string(o->run->particles) + "³ particles";
     if (o->redshift) {
         char z[32];
         std::snprintf(z, sizeof z, " · z = %.2f", *o->redshift);
@@ -3960,8 +3990,18 @@ json::object ExploreControls::dump() const {
     d["outputs"] = int64_t(outputs_.size());
     d["output"] = current_ ? json::value(current_->root) : json::value(nullptr);
     json::array groups;                           // the first menu's entries (simulations, then the groups)
-    for (int i = 0; i < sim_->count(); i++) groups.emplace_back(ss(sim_->itemData(i).toString()));
+    json::array menu;                             // ... with their kinds' headings, as the menu shows them
+    for (int i = 0; i < sim_->count(); i++) {
+        if (sim_->itemData(i).isValid()) groups.emplace_back(ss(sim_->itemData(i).toString()));
+        menu.emplace_back((sim_->itemData(i).isValid() ? "" : "# ") + ss(sim_->itemText(i)));
+    }
     d["groups"] = groups;
+    d["simulation_menu"] = menu;
+    json::array snaps, prefixes;                  // the other two menus' entries
+    for (int i = 0; i < snap_->count(); i++) snaps.emplace_back(ss(snap_->itemText(i)));
+    for (int i = 0; i < prefix_->count(); i++) prefixes.emplace_back(ss(prefix_->itemText(i)));
+    d["snapshot_menu"] = snaps;
+    d["output_menu"] = prefixes;
     d["group"] = ss(sim_->currentData().toString());
     d["output_title"] = current_ ? json::value(current_->title) : json::value(nullptr);
     const FullLoader::Job* j = loader_ ? loader_->running() : nullptr;

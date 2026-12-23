@@ -281,6 +281,11 @@ namespace ScratchAlloc
         return true;
     }
     long scratchLiveBytes()   { return g_liveBytes.load(); }
+#if defined(__APPLE__)
+    long scratchUnwrittenBytes() { return g_liveBytes.load(); }
+#else
+    long scratchUnwrittenBytes() { return 0; }
+#endif
     long scratchTotalAllocs() { return g_totalAllocs.load(); }
     long scratchZeroFillMoves() { return g_zeroFillMoves.load(); }
 

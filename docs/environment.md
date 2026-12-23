@@ -23,6 +23,7 @@ Every `LAMINA_` variable was called `DTFE_` before 16 Dec 2026; the old name is 
 | `LAMINA_MERGE_STAGE_GB`, `LAMINA_MERGE_SPILL` | PS-DTFE: a cap on the parked partitions in GB; `1` spills them all to disk, `0` none | the free-memory rule |
 | `LAMINA_SPILL_MIN_GB` | the free space a spill leaves on its disk, in GB | 16, 2 in a scratch dir |
 | `LAMINA_SCRATCH_MIN_GB` | the smallest allocation `--scratch-dir` backs with a file, in GB | 1 |
+| `LAMINA_PARTICLE_STORE_KEEP_GB` | PS-DTFE: the free space the particle store (`--particle-store`) leaves on its disk, in GB | 20 |
 | `LAMINA_CHECKPOINT`, `LAMINA_PROGRESS` | `0` writes no partition checkpoints; no progress file | on |
 | `LAMINA_OUTPUT_WAIT` | seconds to wait for a missing output folder before the rescue copy | 300 |
 | `LAMINA_SERVE_BUDGET_GB` | composite `--serve`: the memory for the resident partitions, in GB | the auto-tuner's |
@@ -30,7 +31,7 @@ Every `LAMINA_` variable was called `DTFE_` before 16 Dec 2026; the old name is 
 | `MallocLargeCache` | macOS: `1` keeps the allocator's cache of freed blocks | off |
 | `SLURM_JOB_ID`, `PBS_JOBID` | set: the run mode defaults to `performance` | unset |
 | `SLURM_CPUS_ON_NODE`, `SLURM_MEM_PER_NODE`, `SLURM_MEM_PER_CPU` | in a Slurm job: the CPUs and memory the programs take at most (with the affinity mask and the job's cgroup limits, the smallest; `./lamina resources` shows them) | the machine's |
-| `TMPDIR` | the rescue folder, and the merge spills without `--scratch-dir` | `/tmp` |
+| `TMPDIR` | the rescue folder, the merge spills without `--scratch-dir`, and the last place an automatic particle store looks for room | `/tmp` |
 | `NO_COLOR`, `CLICOLOR_FORCE` | no colours; colours through a pipe too | colours on a terminal |
 
 PS-DTFE's `--grid-window` runs load only the cells within reach of the window from a cached partition;

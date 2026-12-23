@@ -60,7 +60,8 @@ sbatch -p regular scripts/cluster/twin_pm.sbatch /scratch/$USER/twin624-pm --sim
   many threads, under an hour for the 624^3 TNG300 twin on a big node. A run that does not finish in the job's time stops
   with a restart file (exit 75) and the next job goes on from it, as with Gadget-4.
 - `scripts/cluster/grids.sbatch <twin> -g 1024 ...` runs PS-DTFE on each of the twin's snapshots with the flags in
-  `twin.json` (curved cells), into `<twin>/grids/`, and skips snapshots that have them.
+  `twin.json` (curved cells), into `<twin>/snapdir_NNN/` where Explore finds them
+  ([tng.md](tng.md#where-runs-go)), and skips snapshots that have them (`./lamina runs grids`).
 
 What `lamina twin` does in a Slurm job:
 

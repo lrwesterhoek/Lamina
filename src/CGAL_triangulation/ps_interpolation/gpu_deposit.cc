@@ -190,6 +190,7 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
             size_t nDegInv = 0;
             size_t nWindow = 0;   // the cells past the filter (--grid-window: the tets that reach it)
         };
+        bool const flagsWanted = psFlagsWanted( userOptions );
         auto walkCell = [&](Cell_handle cell, uint32_t const cellOrd, PSWalkOut &o, std::vector<Cell_handle> &star,
                             bool const shared)
         {
@@ -200,7 +201,8 @@ static void psGpuExtractAndDeposit(PSGpuCtx const &ctx, MassAudit &audit, Lap &l
             if ( !psFilterCell(cell, userOptions, boxCoordinates, true, &o.nDegInv, geo, false,
                                [&](PosReal const (&ep)[NO_DIM+1][NO_DIM]) { return windowMode && !windowTouched(ep); }) ) return;
             ++o.nWindow;
-            psMarkFlipped( passCtx, geo, flippedFlag, 0, LONG_MAX, shared );   // '.hidden_streams' bit 1: geometric, so the host does it for the GPU path
+            if ( flagsWanted )
+                psMarkFlipped( passCtx, geo, flippedFlag, 0, LONG_MAX, shared );   // '.hidden_streams' bit 1: geometric, so the host does it for the GPU path
             PosReal (&ep)[NO_DIM+1][NO_DIM] = geo.eulerPos;
             double Lag[NO_DIM][NO_DIM];
             for (int v=0;v<NO_DIM;++v) for (int i=0;i<NO_DIM;++i) Lag[v][i]=double(cell->vertex(v+1)->point()[i])-double(cell->vertex(0)->point()[i]);

@@ -403,6 +403,10 @@ static inline void psFlipCell(PSPassCtx const &passCtx, PSFlipCells const &F, Te
 }
 #endif
 
+// whether this run writes anything made of flippedFlag: '.hidden_streams', or the caustics' parity bit (pass_close.cc
+// psExportStreams). Marking the cells costs as much as the deposit where the folded tetrahedra are many cells wide.
+static inline bool psFlagsWanted(User_options const &u) { return not u.psNoDiagnostics or u.psCaustics; }
+
 // '.hidden_streams' bit 1 (flippedFlag in interpolateGrid_phaseSpace): a folded tetrahedron's overlap with the cells.
 // xLo/xHi: only cells whose local x index lies in [xLo, xHi) -- the slab deposit's thread owns them;
 // shared: the copy mode's threads write the same flags (relaxed atomics, psSetFlag; a flag only goes 0 -> 1)

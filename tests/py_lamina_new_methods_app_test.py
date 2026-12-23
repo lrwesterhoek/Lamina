@@ -417,7 +417,7 @@ def t_twin():
     # the presets: the -3 run's count, even, per simulation
     for sim, n in (("TNG300", 624), ("TNG50", 540)):
         a = dump_twin({"sim": sim})["argv"]
-        assert a[a.index("--particles") + 1] == str(n) and a[2].endswith(f"twin-{sim}-{n}"), a
+        assert a[a.index("--particles") + 1] == str(n) and a[2].endswith(f"DTFE-output/{sim}-twin-{n}"), a
     # TNG300's initial conditions are found to check against, and go again with another box
     root300 = TMP / "data300"
     own = root300 / "TNG300" / "TNG300-3-Dark" / "TNG300-3-Dark_ics.hdf5"
@@ -425,6 +425,7 @@ def t_twin():
     own.write_bytes(b"")
     a = dump_twin({"sim": "TNG300", "data_root": str(root300)})["argv"]
     assert flag_value(a, "--check") == str(own), a
+    assert a[2] == str(root300 / "TNG300/TNG300-twin-624"), a      # beside the box it belongs to
     a = dump_twin({"sim": "Gpc", "code": "gadget4"})["argv"]
     assert flag_value(a, "--sim") == "Gpc" and flag_value(a, "--code") == "gadget4", a
     # the 1 Gpc box, with its 910^3 particles as a choice of its own; a seed of its own is lamina twin's to pick
@@ -432,7 +433,7 @@ def t_twin():
         g = dump_twin({"sim": sim, "data_root": str(root300)})
         a = g["argv"]
         assert a[a.index("--sim") + 1] == "Gpc" and a[a.index("--particles") + 1] == str(n), a
-        assert a[a.index("--code") + 1] == "pm" and "--check" not in a and a[2].endswith(f"-{n}"), a
+        assert a[a.index("--code") + 1] == "pm" and "--check" not in a and a[2] == str(root300 / f"Gpc/Gpc-{n}"), a
     # more than one box: a 'lamina box-set' job; one box: a twin again, the choice of what stays greyed
     s = dump_twin({"sim": "TNG300", "boxes": 8, "keep": "tables", "redshifts": "1,0", "folder": str(TMP / "a set"), "run": True})
     a = s["argv"]
@@ -449,26 +450,27 @@ def t_twin():
     a = dump_twin({"sim": "TNG300", "boxes": 9, "folder": str(TMP / "a set"), "keep_later": "tables"})["argv"]
     assert flag_value(a, "--keep") == "tables", a
     home = TMP / "home"            # another set's choice does not carry over to a new folder
-    (home / "DTFE-output/boxes-TNG300-624").mkdir(parents=True)
-    (home / "DTFE-output/boxes-TNG300-624/set.json").write_text('{"made_by": "lamina box-set", "keep": "tables"}')
+    (home / "DTFE-output/TNG300-box-set-624").mkdir(parents=True)
+    (home / "DTFE-output/TNG300-box-set-624/set.json").write_text('{"made_by": "lamina box-set", "keep": "tables"}')
     a = dump_twin({"sim": "TNG300", "boxes": 5, "folder": str(TMP / "a new set")}, env={"HOME": str(home)})["argv"]
     assert flag_value(a, "--keep") == "snapshots", a
     a = dump_twin({"sim": "TNG300", "boxes": 1})["argv"]
     assert a[1] == "twin", a
     a = dump_twin({"sim": "TNG300", "boxes": 5})["argv"]
-    assert a[2].endswith("boxes-TNG300-624"), a
+    assert a[2].endswith("TNG300-box-set-624"), a
     # the Use button on a finished twin: the Grids tab's own-file job, curved cells from the IDs, run for real
     folder = TMP / "twin-done"
     mock_twin(folder)
+    (folder / "twin.json").write_text(json.dumps({"sim": "TNG300", "redshifts": [1, 0], "cosmology": {"h": 0.6774}}))
     d = dump_twin({"folder": str(folder), "use": True})
     u = d["use"]
     c = u["custom"]
     assert c["input_file"] == str(folder / "output" / "snapshot_001.hdf5"), c["input_file"]
-    assert c["elements"] == "quadratic" and c["lattice_sites"] == "ids" and c["mpc_unit"] == 1, c
+    assert c["elements"] == "quadratic" and c["lattice_sites"] == "ids" and abs(c["mpc_unit"] - 0.6774) < 1e-9, c
     assert c["lagrangian"] == "separate" and c["lagrangian_file"] == str(folder / "ics" / "ics.hdf5"), c
     # (the page's fields that curved cells write are kept: the density, velocity, gradient family and dispersion)
     lattice_fields = {"density_a", "velocity_a", "gradient_a", "divergence_a", "shear_a", "vorticity_a", "dispersion_a"}
-    assert c["output_dir"] == str(folder / "lamina") and c["fields"][:2] == ["density_a", "velocity_a"], c
+    assert c["output_dir"] == str(folder / "snapdir_099") and c["output_name"] == "ps_output" and c["fields"][:2] == ["density_a", "velocity_a"], c
     assert set(c["fields"]) <= lattice_fields, c["fields"]
     cmd = u["command"]
     assert flag_value(cmd, "--ps-elements") == "quadratic" and "--ps-lattice-ids" in cmd, cmd
@@ -520,7 +522,7 @@ def t_zoom():
     assert "particles:" in d["result"] and "memory: about" in d["result"], d["result"]
     b = {x["text"]: x["enabled"] for x in d["buttons"]}
     assert b["Run in the run panel"] and not b["Use its last snapshot on the Grids tab"], b
-    folder = twin / "zoom_halo2_2x"
+    folder = twin.with_name("clump-twin-zoom-halo2-2x")      # (beside its twin)
     j = d["job"]
     a = j["steps"][1]["argv"]
     assert j["kind"] == "zoom" and [s["argv"][0] for s in j["steps"][:2]] == ["mkdir", str(LAMINA)], j
@@ -539,18 +541,25 @@ def t_zoom():
     with h5py.File(done / "output/snapshot_001.hdf5", "a") as h, h5py.File(done / "ics/ics.hdf5") as q:
         h["PartType1/InitialCoordinates"] = q["PartType1/Coordinates"][:]
     window = [30.0, 60.0, 45.0, 75.0, 10.0, 40.0]
-    (done / "zoom.json").write_text(json.dumps({"window": {"grid": 80, "mpc_h": window}}))
+    with h5py.File(done / "output/snapshot_001.hdf5") as h:
+        box = float(h["Header"].attrs["BoxSize"])
+    (done / "zoom.json").write_text(json.dumps({"window": {"grid": 80, "mpc_h": window}, "box_mpc_h": box, "redshifts": [1, 0]}))
     d = dump_twin({"zoom": {"twin": str(twin), "folder": str(done), "use": True}})
     c = d["use"]["custom"]
-    assert c["input_file"] == str(done / "output/snapshot_001.hdf5") and c["window"] == window and c["grid"] == 80, c
-    assert c.get("elements", "delaunay") == "delaunay" and c["lagrangian"] == "file" and c["output_dir"] == str(done / "lamina"), c
+    assert c["input_file"] == str(done / "output/snapshot_001.hdf5") and c["grid"] == 80, c
+    # (the window in Mpc, a cube of whole cells: here a cell's tenth inside each edge)
+    side = box / 0.6774 / 80
+    assert np.allclose(np.round(np.array(c["window"]) / side), np.round(np.array(window) / (box / 80)))
+    assert np.allclose(np.array(c["window"]) / side, np.round(np.array(window) / (box / 80)) + np.tile([0.1, -0.1], 3), atol=1e-6)
+    assert abs(c["mpc_unit"] - 0.6774) < 1e-9, c
+    assert c.get("elements", "delaunay") == "delaunay" and c["lagrangian"] == "file" and c["output_dir"] == str(done / "snapdir_099") and c["output_name"] == "ps_output", c
     assert "--grid-window" in d["use"]["command"] and "--ps-lattice-ids" not in d["use"]["command"], d["use"]["command"]
     rep = lamina_job([c])[0]
     assert not levels(rep, "error"), rep["problems"]
     out = run_command(rep, "zoom")
     den = np.fromfile(f"{out}.a_den", dtype=np.float32)
     assert den.size == 24**3 and 0.05 < den.mean() < 20, (den.size, den.mean())
-    fine, whole = (lamina_job([{**c, "grid": 20000, "window": w}])[0] for w in (window, []))
+    fine, whole = (lamina_job([{**c, "grid": 20000, "window": w}])[0] for w in (c["window"], []))
     assert not any("outside" in str(p) for p in fine["problems"]) and any("outside 8..4096" in str(p) for p in whole["problems"]), (fine, whole)
 
 

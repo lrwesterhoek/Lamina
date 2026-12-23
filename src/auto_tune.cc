@@ -130,6 +130,9 @@ void autoTuneServe(User_options &u, size_t const nParticles)
 #ifdef PHASE_SPACE
 namespace {
 
+// LAMINA_AUTO_TUNE_DEBUG, but not for a plan made only to look at (psInMemoryPlan, dtfe/setup.cc)
+inline bool tuneDebug(User_options const &u) { return not u.tunePlanOnly and Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ); }
+
 #include "auto_tune/ps_inputs.cc"
 #include "auto_tune/ps_planner.cc"
 
@@ -300,7 +303,15 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     // estimate is the box mean, while one plane varies around it.
     double ptsMeanStreams = 2.0;
     char ptsStreamsWhy[200] = "2 streams/point assumed";
-    autoTunePSPointStreams( u, N, nPts, particles, report, ptsMeanStreams, ptsStreamsWhy );
+    // (particles on disk, ps_particle_store.h: the estimate needs whole patches, not the sample; its runs are large boxes at
+    // a fine mass resolution, whose late snapshots reach 3 and more)
+    if ( u.psParticlesOnDisk )
+    {
+        ptsMeanStreams = u.psPlannedStreams > 0. ? u.psPlannedStreams : 4.0;
+        snprintf( ptsStreamsWhy, sizeof(ptsStreamsWhy), u.psPlannedStreams > 0. ? "%.2f streams/point budgeted, estimated before the particles went to disk"
+                                                                                : "%.0f streams/point assumed, the particles being on disk", ptsMeanStreams );
+    }
+    autoTunePSPointStreams( u, N, nPts, u.psParticlesOnDisk or u.tunePlanSample ? nullptr : particles, report, ptsMeanStreams, ptsStreamsWhy );
     double ptsRecordBytes = 0., ptsOutputBytes = 0.;
     double const ptsBytes = autoTunePSPointBytes( u, nPts, ptsVelGrad, ptsMeanStreams, &ptsRecordBytes, &ptsOutputBytes );
 
@@ -368,6 +379,13 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     // the words live (the passes run one after the other: one grid).
     bool const psDensity = u.uField.density or u.aField.density;
     double const fxCell  = ( ps.phaseSpace and sizeof(Real) == 4 and psDensity ) ? 4. : 0.;
+    // '--ps-map' (map_sweep.h): 32 B per sub-grid cell in place of the density's and the multiplicity's 8 B words, and their
+    // floats made beside them
+#ifdef PHASE_SPACE
+    double const mapCell = u.psMap ? 24. : 0.;
+#else
+    double const mapCell = 0.;
+#endif
     // ... and the moment grids the same way: fxMom = the extra bytes per sub-grid cell while one pass's
     // words live (as many again as its Real moment grids: the larger pass), which also leave the private copies
     double const fxMom   = ( ps.phaseSpace and sizeof(Real) == 4 )
@@ -427,16 +445,22 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     in.windowCrop = u.psWindowOn and Env::integer( "LAMINA_TEST_NO_WINDOW_CROP", 0 ) == 0
                     and ( not u.tessellationCacheDir.empty() or gridTotal >= double( 1 << 22 )
                           or Env::flag( "LAMINA_TEST_LATE_CROP_ALL" ) );
+    in.nFinest = psFinestSplit( u, N );
+    in.nLast = psLastSplit( u, N );
+    // the splits measured: those it may take, and the user's own
+    // (a finer cubic one of a run in memory is booked by G/n+40, as ever)
+    int const nMeasured = std::max( in.nLast, in.userNonCubic or not ( u.psParticlesOnDisk or u.tunePlanOnly )
+                                              ? 0 : std::min( in.userK[0], kPSSpanSplits ) );
     if ( particles != nullptr and ( not u.psWindowOn or in.windowCrop ) )
     {
         auto const t0 = std::chrono::steady_clock::now();
         psPartitionSpans( *particles, u, padFrac, in.userNonCubic ? in.userK : nullptr, in.spanCells, in.spanUser,
-                          in.spanMean, in.spanMeanUser, in.windowCrop );
-        if ( Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )
+                          in.spanMean, in.spanMeanUser, in.windowCrop, N, nMeasured );
+        if ( tuneDebug( u ) )
         {
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS sub-grid spans (%.3f s), largest partition's cells per n^3 split "
                           "(measured / G/n+40):", std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count() );
-            for (int n=1; n<=6; ++n)
+            for (int n=1; n<=nMeasured; ++n)
             {
                 double c = 1.;
                 for (int d=0; d<NO_DIM; ++d) c *= std::min( double(outGrid[d]), double(u.gridSize[d])/double(n) + 40. );
@@ -446,7 +470,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
             std::fprintf( stderr, "\n" );
             // the lane share's floor (laneSpread)
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS span spread (mean over largest) per n^3 split:" );
-            for (int n=2; n<=6; ++n)
+            for (int n=2; n<=nMeasured; ++n)
                 std::fprintf( stderr, " %d: %.3f", n, in.spanCells[n] > 0. ? in.spanMean[n] / in.spanCells[n] : 1. );
             if ( in.userNonCubic and in.spanUser > 0. )
                 std::fprintf( stderr, " user split: %.3f", in.spanMeanUser / in.spanUser );
@@ -475,6 +499,7 @@ AutoTuneReport autoTunePartitioning(User_options &u,
     in.gridB           = gridB;
     in.psDensity       = psDensity;
     in.fxCell          = fxCell;
+    in.mapCell         = mapCell;
     in.fxMom           = fxMom;
     in.faceR           = faceR;
     in.fxFace          = fxFace;

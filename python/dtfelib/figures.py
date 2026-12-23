@@ -78,14 +78,15 @@ def at_redshift(z: float | None) -> str:
     return "" if z is None else f"redshift {z:.2f}"
 
 
-def save_figure(fig, path: str | Path, dpi: float | None = None) -> None:
+def save_figure(fig, path: str | Path, dpi: float | None = None, alone: bool | None = None) -> None:
     """Save a figure to 'path' (its folder made first) at 'dpi' (None: config.DPI, read at call time) and close it: a PNG
-    with every other format of config.FIGURE_FORMATS beside it, but alone where a finer 'dpi' than config.DPI shows every
-    cell of a map (a PDF of those would only be a huge image). Every figure script saves through here."""
+    with every other format of config.FIGURE_FORMATS beside it, but 'alone' (default) where a finer 'dpi' than config.DPI
+    shows every cell of a map (a PDF of those would only be a huge image). Every figure script saves through here."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     dpi = config.DPI if dpi is None else dpi
-    for ext in config.FIGURE_FORMATS if path.suffix == ".png" and dpi <= config.DPI else (path.suffix[1:],):
+    alone = dpi > config.DPI if alone is None else alone
+    for ext in config.FIGURE_FORMATS if path.suffix == ".png" and not alone else (path.suffix[1:],):
         fig.savefig(path.with_suffix(f".{ext}"), dpi=dpi, bbox_inches="tight")
     plt.close(fig)
 
@@ -131,7 +132,9 @@ def line(ax, x, y, color=None, label: str | None = None, err=None, band=None, ma
     drawn, = ax.plot(x[ok], y[ok], color=color, label=label if ok.any() else None, marker=marker, ls=ls or "none", **{"lw": 1.8, "ms": 5, "zorder": 3, **kw})
     if err is not None:
         down, up = np.broadcast_to(np.nan_to_num(np.asarray(err, dtype=float)), (2, y.size))
-        ax.vlines(x[ok], (y - down)[ok], (y + up)[ok], color=drawn.get_color(), lw=1.2, alpha=0.6, zorder=2)
+        gap = np.full(ok.sum(), np.nan)              # one broken line, not vlines(): a legend keeps clear of lines only
+        ax.plot(np.repeat(x[ok], 3), np.column_stack([(y - down)[ok], (y + up)[ok], gap]).ravel(), color=drawn.get_color(),
+                lw=1.2, alpha=0.6, zorder=2, solid_capstyle="butt")
     if band is not None:
         ax.fill_between(x[ok], np.asarray(band[0], dtype=float)[ok], np.asarray(band[1], dtype=float)[ok],
                         color=drawn.get_color(), alpha=0.16, lw=0, zorder=1)
@@ -235,11 +238,13 @@ def redshift_axis(ax, z) -> None:
     ax.set_xlabel("redshift")
 
 
-def finish(fig, ax, path: str | Path, *heading) -> str:
-    """The last three steps of a figure: its legend, its title, its files. Returns the file's name without its ending."""
-    legend(ax)
+def finish(fig, ax, path: str | Path, *heading, dpi: float | None = None) -> str:
+    """The last three steps of a figure: its legend (one it has already stays: it may have a title), its title, its files.
+    Returns the file's name without its ending."""
+    if ax.get_legend() is None:
+        legend(ax)
     title(ax, *heading)
-    save_figure(fig, path)
+    save_figure(fig, path, dpi=dpi, alone=False)
     return Path(path).stem
 
 
@@ -586,20 +591,25 @@ def map_figure(aspect: float = 1.0):
     return plt.subplots(figsize=(MAP[0], min(max(5.64 * aspect + 0.36, 2.2), 12)))
 
 
+def map_dpi(ax, cells: int) -> float:
+    """The dpi that gives a map of 'cells' across two pixels a cell, from config.DPI to 1200: a fine grid stays sharp."""
+    return float(np.clip(2 * cells / (ax.get_position().width * ax.figure.get_size_inches()[0]), config.DPI, 1200))
+
+
 def slice_map(data, box_mpc: float, plane: int, field: str, path: str | Path, norm=None, redshift: float | None = None,
               name: str | None = None, run: str = '', over=None, **kw) -> str:
     """One slice of the box as a map, saved to 'path'. 'data' as imshow wants it (rows vertical: the scripts keep their .T);
     'name' heads it (default: the field's), then the 'run' it is of and the redshift; 'over(ax)' draws on top of it, the rest
-    goes to field_image."""
+    goes to field_image. Saved at map_dpi, cell by cell: nothing blurs them, and a PDF holds each once."""
     fig, ax = map_figure()
-    field_image(ax, data, (0, box_mpc, 0, box_mpc), field, norm, **kw)
+    field_image(ax, data, (0, box_mpc, 0, box_mpc), field, norm, **{"interpolation": "none", **kw})
     if over is not None:
         over(ax)
     slice_axes(ax, plane, box_mpc)
-    return finish(fig, ax, path, name or MAP_LABELS[field].split(" [")[0], run, at_redshift(redshift))
+    return finish(fig, ax, path, name or MAP_LABELS[field].split(" [")[0], run, at_redshift(redshift), dpi=map_dpi(ax, np.shape(data)[1]))
 
 
-def region_map(mask, width: float, path: str | Path, *heading, color: str = COLORS[0], over=None) -> str:
+def region_map(mask, width: float, path: str | Path, *heading, color: str = COLORS[0], over=None, plane: int = 2) -> str:
     """Where a yes/no map (mask[i, j]: i to the right, j up), 'width' Mpc wide, says yes: filled in one colour on white."""
     fig, ax = map_figure()
     z = np.asarray(mask, dtype=float).T
@@ -607,7 +617,7 @@ def region_map(mask, width: float, path: str | Path, *heading, color: str = COLO
     ax.contourf(x, x, z, levels=[0.5, 2], colors=[color])
     if over is not None:
         over(ax)
-    slice_axes(ax, 2, width)
+    slice_axes(ax, plane, width)
     return finish(fig, ax, path, *heading)
 
 

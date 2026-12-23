@@ -10,6 +10,7 @@ Usage:  python3 tests/py_lamina_explore_tab_test.py      (exit 0 = pass; needs .
 import json
 import os
 import shutil
+import site
 import subprocess
 import sys
 from pathlib import Path
@@ -90,8 +91,10 @@ def steps(*st, dirs=(CUSTOM,), env=None):
     args = [str(APP), "--root", str(ROOT)]
     for d in dirs:
         args += ["--dir", str(d)]
+    # (an empty home: the app lists what is in ~/DTFE-output too)
     p = subprocess.run(args + ["--explore-steps", str(f)], capture_output=True, text=True, timeout=600,
-                       env={**os.environ, "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen",
+                       env={**os.environ, "HOME": str(TMP / "home"), "PYTHONUSERBASE": site.getuserbase(),
+                            "LAMINA_REPO": str(REPO), "QT_QPA_PLATFORM": "offscreen",
                             "LAMINA_ANALYSIS_CACHE": str(TMP / "cache"), **(env or {})})
     assert p.returncode == 0, p.stderr[-2000:]
     return json.loads(p.stdout)

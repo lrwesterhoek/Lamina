@@ -99,6 +99,7 @@
 #include "zoom_dialog.h"
 #include "runs_tab.h"
 #include "explore_canvas.h"
+#include "explore_runs.h"
 #include "explore_tab.h"
 #include "explore_3d_ui.h"
 #include "view3d_ui.h"
@@ -533,7 +534,7 @@ private:
         std::vector<std::pair<QAction*, std::string>> x_items;
         for (const auto& [text, keys, what] : std::vector<std::tuple<const char*, const char*, const char*>>{
                  {"Open Output\u2026", "Ctrl+O", "open"}, {"Open Output Folder\u2026", "", "open_folder"},
-                 {"Look for Outputs Again", "", "find"},
+                 {"All Runs\u2026", "Ctrl+Shift+L", "runs"}, {"Look for Outputs Again", "", "find"},
                  {"Save Image\u2026", "Ctrl+S", "save"}, {"Save Options\u2026", "", "save_options"},
                  {"Magnify", "Ctrl+=", "magnify"}, {"Magnify Less", "Ctrl+-", "unmagnify"},
                  {"Zoom Out", "Ctrl+Shift+O", "zoom"}, {"Figure Grid", "Ctrl+G", "grid"},
@@ -551,6 +552,9 @@ private:
                 } else if (w == "open" || w == "open_folder") {
                     tabs_->set_current_tab(lamina::app::EXPLORE);
                     explore_->open_dialog(w == "open_folder");
+                } else if (w == "runs") {
+                    tabs_->set_current_tab(lamina::app::EXPLORE);
+                    explore_->open_runs();
                 } else if (w == "magnify") {
                     canvas->zoom_by(1.5);
                 } else if (w == "unmagnify") {
@@ -574,7 +578,7 @@ private:
             const bool zoomed = v[0] > 0 || v[1] > 0 || v[2] < 1 || v[3] < 1;
             const bool grid = explore_->grid_on();
             for (const auto& [a, w] : x_items) {
-                a->setEnabled(w == "find" || w == "open" || w == "open_folder" ||
+                a->setEnabled(w == "find" || w == "open" || w == "open_folder" || w == "runs" ||
                               (w == "save" && on && explore_->can_save()) ||
                               (w == "save_options" && on) ||
                               (w == "magnify" && on && explore_->has_outputs() && !grid) ||
@@ -1013,6 +1017,8 @@ private:
         const std::string& od = tabs_->custom.output_dir;
         const std::string cur = od.empty() ? "" : lamina::py_path(lamina::runlog::expand_user(od));
         if (!cur.empty() && std::find(mine.begin(), mine.end(), cur) == mine.end()) mine.push_back(cur);
+        if (const std::string all = lamina::jobs::custom_out_default(); std::find(mine.begin(), mine.end(), all) == mine.end())
+            mine.push_back(all);                    // (what was written there without a data root)
         for (const auto& c : mine) {
             std::error_code ec;
             if (std::filesystem::is_directory(c, ec) && std::find(d.begin(), d.end(), c) == d.end()) d.push_back(c);
@@ -1032,7 +1038,8 @@ private:
         const std::string root = spec.output_root();
         const std::string dir = fs::path(root).parent_path().generic_string();
         auto& cd = tabs_->custom_dirs;
-        if (std::find(cd.begin(), cd.end(), dir) == cd.end()) {
+        const std::string top = lamina::py_path(lamina::runlog::expand_user(this->root()));     // (searched as it is)
+        if (std::find(cd.begin(), cd.end(), dir) == cd.end() && (top.empty() || dir.rfind(top + "/", 0) != 0)) {
             cd.push_back(dir);
             save_jobs();
         }
@@ -2279,6 +2286,36 @@ int explore_steps(MainWindow& w, const std::string& path) {
             x->refresh_outputs(r && r->is_string() ? std::string(r->as_string()) : std::string());
             note["restored"] = x->restore_state(d);
             note["output"] = x->dump().at("output");
+        } else if (const json::value* v = st.if_contains("runs")) {
+            // All Runs…: {"filter": words, "sort": column, "descending": bool, "select": root, "show": bool, "grab": file}
+            const json::object& d = v->as_object();
+            auto* t = x->open_runs();
+            QTableWidget* tab = t->table();
+            if (const json::value* f = d.if_contains("filter")) t->filter()->setText(QString::fromStdString(std::string(f->as_string())));
+            if (const json::value* c = d.if_contains("sort"))
+                tab->sortByColumn(int(c->to_number<int64_t>()),
+                                  d.if_contains("descending") && d.at("descending").as_bool() ? Qt::DescendingOrder : Qt::AscendingOrder);
+            if (const json::value* s = d.if_contains("select"))
+                for (int r = 0; r < tab->rowCount(); r++)
+                    if (tab->item(r, 0)->data(Qt::UserRole + 2).toString().toStdString() == std::string(s->as_string())) tab->selectRow(r);
+            json::array rows;
+            for (int r = 0; r < tab->rowCount(); r++) {
+                if (tab->isRowHidden(r)) continue;
+                json::array cells;
+                for (int c = 0; c < tab->columnCount(); c++) cells.emplace_back(tab->item(r, c)->text().toStdString());
+                rows.push_back(cells);
+            }
+            note["rows"] = rows;
+            note["selected"] = t->selected();
+            note["summary"] = t->summary()->text().toStdString();
+            QApplication::processEvents();
+            if (const json::value* g = d.if_contains("grab")) t->grab().save(QString::fromStdString(std::string(g->as_string())), "PNG");
+            if (d.if_contains("show")) {
+                t->show_selected();
+                wait();
+                note["output"] = x->dump().at("output");
+            }
+            t->close();
         } else if (const json::value* v = st.if_contains("open")) {
             // Open Output…: a grid file, a sidecar or a folder (the dialog's choice)
             note["opened"] = x->open_path(std::string(v->as_string()));
@@ -2389,6 +2426,13 @@ int explore_steps(MainWindow& w, const std::string& path) {
                 note["right_widest"] = right;
             }
             note["overflow"] = areas;
+        } else if (const json::value* v = st.if_contains("popup")) {
+            // a menu's open list as an image: {"popup": the widget, "to": file}
+            auto* c = qobject_cast<QComboBox*>(x->widget(std::string(v->as_string())));
+            c->showPopup();
+            QApplication::processEvents();
+            c->view()->window()->grab().save(QString::fromStdString(std::string(st.at("to").as_string())), "PNG");
+            c->hidePopup();
         } else if (const json::value* v = st.if_contains("grab")) {
             wait();
             QApplication::processEvents();

@@ -53,11 +53,14 @@ static void psCloudNormalization(DTFE_State &state, User_options &userOptions)
 static void psLagrangianPeriodicSetup(DTFE_State &state, User_options &userOptions, Box &lagBoxGlobal,
                                       bool &hasLagrangianPeriodicCopies)
 {
-    if ( userOptions.periodic && !state.particles.empty() )
+    // (ps_particle_store.h: no list; its box is measured, and its partitions' particles are unwrapped as they are loaded)
+    PSParticleStore const *const store = state.options.psParticleStore.get();
+    if ( userOptions.periodic && ( !state.particles.empty() || store != nullptr ) )
     {
         MESSAGE::Message msg( userOptions.verboseLevel );
 
-        computeLagrangianBoundingBox( state.particles, lagBoxGlobal );
+        if ( store ) lagBoxGlobal = userOptions.psPresetLagBox;
+        else computeLagrangianBoundingBox( state.particles, lagBoxGlobal );
 
         // Eulerian box length per axis, used both for unwrapping and for shifting periodic copies
         Real eulerLen[NO_DIM];
@@ -96,7 +99,7 @@ static void psLagrangianPeriodicSetup(DTFE_State &state, User_options &userOptio
              and userOptions.randomSample < Real(0.) and state.options.gridSize.size() == size_t(NO_DIM) )
         {
             PSGlobals::Record rec;
-            rec.n = state.particles.size();
+            rec.n = store ? store->N : state.particles.size();
             rec.averageDensity = double( state.options.averageDensity );
             rec.averageDensityExact = state.options.averageDensityExact;
             for (int i = 0; i < 2*NO_DIM; ++i)
@@ -109,8 +112,9 @@ static void psLagrangianPeriodicSetup(DTFE_State &state, User_options &userOptio
             PSGlobals::write( state.options, rec );
         }
 
-        msg << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset()
-            << " Unwrapped Eulerian positions (displacements within [-L/2, L/2]).\n" << MESSAGE::Flush;
+        msg << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << ( store ? " Each partition's" : " Unwrapped" )
+            << " Eulerian positions " << ( store ? "are unwrapped as they are loaded " : "" )
+            << "(displacements within [-L/2, L/2]).\n" << MESSAGE::Flush;
 
         hasLagrangianPeriodicCopies = true;
 
@@ -345,7 +349,8 @@ static void psWindowSkips(DTFE_State &state, PSPartitionPlan &plan, PartitionOpt
     }
 }
 
-// A run started without its particles: reads them when a partition the window needs is not cached.
+// A run started without its particles: reads them when a partition the window needs is not cached (into the particle store
+// where the memory does not hold them, ps_particle_store.h).
 template <class PartitionOptions>
 static void psReadDeferredParticles(DTFE_State &state, User_options &userOptions, PSPartitionPlan &plan,
                                     PartitionOptions &partitionOptions, int &totalPartitions,
@@ -353,7 +358,7 @@ static void psReadDeferredParticles(DTFE_State &state, User_options &userOptions
 {
     // started without the particles: every partition the window needs must be cached, or they are
     // read now (the run is then the ordinary one) -- verified against the record before use
-    if ( state.options.psParticlesDeferred )
+    if ( state.options.psParticlesDeferred and not state.options.psParticleStore )
     {
         int nMissing = 0;
         for (int pi=0; pi<totalPartitions; ++pi)
@@ -371,17 +376,23 @@ static void psReadDeferredParticles(DTFE_State &state, User_options &userOptions
             message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " " << nMissing
                     << " partition(s) the window needs are not cached: reading the particles after all.\n" << MESSAGE::Flush;
             User_options readOpts = userOptions;
+            readOpts.boxCoordinates = userOptions.psBoxAsGiven;
             readOpts.psParticlesDeferred = false;
-            std::vector<Sample_point> noSamples;
-            readInputData( &state.particles, &noSamples, &readOpts );
-            bool same = state.particles.size() == userOptions.psPresetN;
+            bool const onDisk = psOpenParticleStore( &readOpts, state.options.psPlannedPeak );
+            if ( not onDisk ) readOpts = psReadLate( userOptions, state.particles );
+            bool same = ( onDisk ? readOpts.psPresetN : state.particles.size() ) == userOptions.psPresetN;
             for (int i = 0; i < 2*NO_DIM and same; ++i)
                 same = readOpts.boxCoordinates.coords[i] == state.options.boxCoordinates.coords[i];
             if ( not same )
                 throwError( "the globals record '", PSGlobals::path( userOptions ), "' does not match the snapshot "
                             "it names (another particle count or box); delete it -- the next run rewrites it." );
-            psUnwrapEulerian( state.particles, state.options );
-            state.options.psParticlesDeferred = false;
+            if ( onDisk )
+                state.options.psParticleStore = userOptions.psParticleStore = readOpts.psParticleStore;
+            else
+            {
+                psUnwrapEulerian( state.particles, state.options );
+                state.options.psParticlesDeferred = false;
+            }
         }
     }
 }

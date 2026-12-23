@@ -359,7 +359,11 @@ def t_script_rows():
         raise Skip("lamina is not built")
     frame()
     config.VOID_GATE = "none"                       # the script as it runs: the default gate
-    assert lam.catalogue_args() == ["--smooth-mpc", repr(SIGMA), "--footprint", str(footprint()), "--gate", "none"], lam.catalogue_args()
+    # the footprint that goes with the smoothing is lamina's to choose, in the cells of the grid at hand; another is said
+    assert lam.catalogue_args() == ["--smooth-mpc", repr(SIGMA), "--gate", "none"], lam.catalogue_args()
+    config.FOOTPRINT_SIZE = footprint() + 2
+    assert lam.catalogue_args() == ["--smooth-mpc", repr(SIGMA), "--footprint", str(footprint() + 2), "--gate", "none"], lam.catalogue_args()
+    config.FOOTPRINT_SIZE = footprint()
     args = Namespace(sim="SIM", method="ps", prefix=None, data_root=TMP, match_sigma=MATCH, rv_range=[2.5, 5.0],
                      points=POINTS, n_boot=NBOOT, velocity=True)
     work = TMP / "script"

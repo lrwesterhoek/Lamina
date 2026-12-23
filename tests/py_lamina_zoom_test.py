@@ -122,7 +122,7 @@ for k in (1, 2):
     short.append(json.loads(out)["clusters"] if rc == 0 else [])
 check("  a shorter list is the beginning of a longer one", short == [clusters[:1], clusters[:2]], str(short)[:300])
 rc, _, log = lamina("zoom", twin, "--halo", 1, "--refine", 2, "--write-only")
-check("--write-only: says the particles and the memory, writes nothing", rc == 0 and "memory: about" in log and not (twin / "zoom_halo1_2x").exists(), log[-400:])
+check("--write-only: says the particles and the memory, writes nothing", rc == 0 and "memory: about" in log and not twin.with_name(twin.name + "-zoom-halo1-2x").exists(), log[-400:])
 
 # ---- the initial conditions ----
 small = ("--trace", 2.5, "--grow", 1, "--redshifts", "1,0")                    # (a small region: the box is small)
@@ -275,7 +275,7 @@ for why, args in (("no target", ()), ("two targets", ("--halo", 1, "--mass", 1e1
                   ("the place of a finished zoom", ("--halo", 1, "--refine", 2, "-o", zoom)), ("a region of half the box", ("--at", "1,2,3", "--radius", 20)),
                   ("the folder of another zoom", ("--halo", 2, "--refine", 2, "-o", TMP / "ics4")), ("an output before the start", ("--halo", 1, "--redshifts", "60,0"))):
     rc, _, log = lamina("zoom", twin, *args)
-    check(f"refused: {why}", rc != 0 and not (twin / "zoom_halo1_4x").exists(), log[-300:])
+    check(f"refused: {why}", rc != 0 and not twin.with_name(twin.name + "-zoom-halo1-4x").exists(), log[-300:])
 rc, _, log = lamina("zoom", TMP, "--list")
 check("refused: a folder that is no twin", rc != 0 and "ics.hdf5" in log, log[-300:])
 

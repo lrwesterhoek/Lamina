@@ -74,14 +74,14 @@ make_snapshot()
 _T = {}
 
 
-def table(*extra):
+def table(*extra, cat=CAT_ARGS):
     if not LAMINA.is_file():
         raise Skip(f"{LAMINA} is not built (make lamina)")
-    key = tuple(map(str, extra))
+    key = (*map(str, extra), *cat)
     if key not in _T:
         from dtfelib import lamina
         out = TMP / f"skel_{len(_T)}.h5"
-        lamina.run("skeleton", SNAP, "--estimator", "ps", "-o", out, *CAT_ARGS, *key, say=None)
+        lamina.run("skeleton", SNAP, "--estimator", "ps", "-o", out, *cat, *extra, say=None)
         _T[key] = lamina.read_table(out)
     return _T[key]
 
@@ -229,12 +229,14 @@ def t_script():
     names = sorted(q.name for q in out.iterdir())
     stem = [n_ for n_ in names if n_.endswith(".json")][0][:-5]
     assert names == sorted([f"{stem}{e}" for e in (".json", ".txt", "_voids.npz")]
-                           + [f"{stem}_{f}.{e}" for f in ("map", "components") for e in ("pdf", "png")]), names
-    assert "no void has a wall within the cut-out" in buf.getvalue(), buf.getvalue()[-1500:]          # nothing to draw there
+                           + [f"{stem}_{f}.{e}" for f in ("map", "components", "voids") for e in ("pdf", "png")]), names
     j = json.loads((out / f"{stem}.json").read_text(), parse_constant=lambda c: (_ for _ in ()).throw(ValueError(c)))
     assert j["sim"] == "SIM" and j["snapshot"] == 50 and j["redshift"] == Z and j["connectivity"] == 26, j
     assert j["components"]["sheet"]["top_cells"] == [int(x) for x in t["sheet_top_cells"]]
     assert j["voids"]["n"] > 0 and abs(j["voids"]["sigma_mpc"] - 2.0) < 1e-9 and "null" in j, (j["voids"], buf.getvalue()[:1500])
+    # the voids are found in the cells of this grid (not with the window of a 512^3 one, which leaves almost none here)
+    n = table("--per-void", "--cutout", "5", "--null-draws", "0", cat=["--smooth-mpc", "2"])["@n_voids"]
+    assert j["voids"]["n"] == n, (j["voids"]["n"], n)
     assert j["null"]["draws"] == 12 and j["null"]["seed"] == 7, j["null"]
     with np.load(out / f"{stem}_voids.npz") as zv:
         assert len(zv["fold"]) == j["voids"]["n"] and float(np.median(zv["fold"])) == j["voids"]["fold_shell_median"], j["voids"]

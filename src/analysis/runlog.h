@@ -45,6 +45,9 @@ std::optional<int64_t> py_int_text(std::string_view s);
 std::optional<double> py_float_text(std::string_view s);       // float(s) of a str
 std::optional<std::vector<std::string>> shlex_split(std::string_view s);   // nullopt where shlex raises
 std::string expand_user(const std::string& p);                 // os.path.expanduser
+// a finished run's log '<prefix>.runlog.partial': without colour codes '<prefix>.runlog' (exit 0; a stale .failed goes),
+// else '<prefix>.runlog.failed'
+void finish_runlog(const std::string& part, int rc);
 // a short command's (exit status, stdout), stderr dropped; nullopt when it cannot start or outlasts 'timeout' s
 // (killed then)
 std::optional<std::pair<int, std::string>> capture(const std::vector<std::string>& argv, double timeout);

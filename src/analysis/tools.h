@@ -46,6 +46,9 @@ int run_slices(int argc, char** argv);      // the density, velocity, divergence
 int run_export(int argc, char** argv);      // the void catalogue as CSV + HDF5 with units and settings
 int run_run(int argc, char** argv);         // the batch drivers (run_ps_dtfe.sh, run_dtfe.sh): their dry run
 int run_runs(int argc, char** argv);        // earlier runs read back from their run logs (the Runs browser)
+int run_runs_list(int argc, char** argv);   // ... every set of grids on disk, as Explore lists them
+int run_runs_grids(int argc, char** argv);  // ... the grids of a twin's, zoom's or box's snapshots, in their place
+int run_runs_place(int argc, char** argv);  // ... that place, for one snapshot
 int run_job(int argc, char** argv);
 int run_streams(int argc, char** argv);     // the per-stream maps of a --ps-cell-streams output (src/cell_stream_maps.h)
 int run_anti_halos(int argc, char** argv);  // a twin against its mirror universe (lamina twin --invert): halos and their voids

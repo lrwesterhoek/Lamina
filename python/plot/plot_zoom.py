@@ -1,10 +1,10 @@
 """The density profile of a zoom simulation's cluster beside the same cluster in the twin it was taken from, as
 'lamina zoom FOLDER --report' measured them (its cluster.json; made here when it is missing). With --map also the
 cluster's density, the mean along the line of sight through the zoom's window (zoom.json): PS-DTFE makes it on --cells
-cells a side and a few long ones in depth, where the map averages; --twin-map the twin's own map of the same place, in
-the same colours. A PNG and a PDF each.
+cells a side and a few long ones in depth, where the map averages (--ps-map); --twin-map the twin's own map of the same
+place, in the same colours. A PNG and a PDF each.
 
-  plot_zoom.py /path/to/twin/zoom_halo1_4x [--map | --twin-map] [--cells 1024] [--out DIR]"""
+  plot_zoom.py /path/to/twin-zoom-halo1-4x [--map | --twin-map] [--cells 2048] [--out DIR]"""
 
 import _bootstrap  # noqa: F401  (puts python/ on sys.path)
 import json
@@ -21,7 +21,7 @@ from dtfelib import figures as style
 from dtfelib.cli import add_out_arg, new_parser
 
 MIN_PARTICLES = 20                                    # in a shell, for a point of the profile
-DEPTH_CELLS = 42                                      # along the line of sight; an exact cell average needs no more for a mean
+DEPTH_CELLS = 64                                      # at most, along the line of sight; an exact cell average needs one for a mean
 
 
 def profile(halo: dict, h: float):
@@ -48,27 +48,46 @@ def draw(zoom: dict, report: dict, out: Path) -> str:
                         style.at_redshift(max(0.0, report["redshift"])))
 
 
+def depth_cells(box: float, lo: float, hi: float):
+    """(the box's cells along z, those in the window, their two ends): as few as put both ends of the window [lo, hi] on cell
+    faces to a hundredth of its length. The ends given lie a tenth of a cell inside those faces: PS-DTFE holds a window in
+    single precision and takes every cell it touches."""
+    best = None
+    for inside in range(1, DEPTH_CELLS + 1):
+        for n in range(max(inside, int(0.98 * inside * box / (hi - lo))), int(1.02 * inside * box / (hi - lo)) + 2):
+            first = round(lo * n / box)
+            off = max(abs(first * box / n - lo), abs((first + inside) * box / n - hi)) / (hi - lo)
+            if best is None or off < best[0]:
+                best = off, n, inside, (first + 0.1) * box / n, (first + inside - 0.1) * box / n
+        if best[0] < 0.01:
+            break
+    return best[1:]
+
+
 def column_density(zoom: dict, snapshot: Path, options, cells: int, keep: Path):
     """(rho / mean density averaged along z [x, y], its extent in Mpc around the window's middle). Kept in 'keep', and
     read from there when it is of the same snapshot, window and cells."""
     box, h, window = zoom["box_mpc_h"], zoom["cosmology"]["h"], zoom["window"]["mpc_h"]
-    made_of = json.dumps([str(snapshot.resolve()), snapshot.stat().st_mtime_ns, window, cells, DEPTH_CELLS])
+    depth, inside, *along = depth_cells(box, *window[4:])
+    made_of = json.dumps([str(snapshot.resolve()), snapshot.stat().st_mtime_ns, window, cells, depth, *along])
     if keep.exists():
         with np.load(keep) as f:
             if str(f["made_of"]) == made_of:
                 return f["density"], tuple(f["extent"])
-    n, depth = (round(box / (window[1] - window[0]) * c) for c in (cells, DEPTH_CELLS))
+    n = round(box / (window[1] - window[0]) * cells)
     keep.parent.mkdir(parents=True, exist_ok=True)
     tmp = Path(tempfile.mkdtemp(prefix="map_", dir=keep.parent))
     try:
         print(f"  PS-DTFE on {snapshot}: {cells} cells of {1e3 * box / n / h:.2g} kpc a side", flush=True)
-        p = subprocess.run([str(lamina.program("PS-DTFE")), str(snapshot), str(tmp / "map"), *options, "--periodic", "--mpc-unit", "1", "--field", "density_a",
-                            "--grid", str(n), str(n), str(depth), "--grid-window", *map(str, window)], capture_output=True, text=True)
+        p = subprocess.run([str(lamina.program("PS-DTFE")), str(snapshot), str(tmp / "map"), *options, "--periodic", "--mpc-unit", "1", "--field", "density_a", "--ps-map",
+                            "--grid", str(n), str(n), str(depth), "--grid-window", *map(str, [*window[:4], *along])], capture_output=True, text=True)
         log = p.stdout + p.stderr
         found = re.search(r"the window of (\d+)x(\d+)x(\d+) cells at \((\d+), (\d+), (\d+)\)", log)
         if p.returncode or not found:
             raise SystemExit(f"plot_zoom: PS-DTFE failed on {snapshot}:\n{log[-1500:]}")
         size, first = (np.array(found.groups()[k:k + 3], int) for k in (0, 3))
+        if size[2] != inside:
+            raise SystemExit(f"plot_zoom: PS-DTFE took {size[2]} cells along z, not {inside}")
         rho = np.memmap(tmp / "map.a_den", np.float32, "r", shape=tuple(size)).mean(axis=2)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -95,7 +114,7 @@ def draw_maps(folder: Path, zoom: dict, report: dict, twin: bool, cells: int, ou
     for name, what, halo, snapshot, options in maps:
         rho, extent = column_density(zoom, snapshot, options, cells, folder / "maps" / f"density_{name}_{snapshot.stem[-3:]}.npz")
         if limits is None:
-            limits = np.percentile(rho[rho > 0], [0.5, 99.95])
+            limits = np.percentile(rho[rho > 0], [0.5, 99.99])
         fig, ax = style.map_figure()
         style.field_image(ax, rho.T, extent, "density", style.norm_log_range(rho, tuple(limits)))
         half = (zoom["window"]["mpc_h"][1] - zoom["window"]["mpc_h"][0]) / 2 / zoom["cosmology"]["h"]
@@ -115,7 +134,7 @@ def main(argv=None):
     p.add_argument("zoom", type=Path, help="the folder of a 'lamina zoom' run")
     p.add_argument("--map", action="store_true", help="also a map of the cluster's density (runs PS-DTFE: minutes)")
     p.add_argument("--twin-map", action="store_true", help="that and the twin's map of the same place (PS-DTFE on the whole twin)")
-    p.add_argument("--cells", type=int, default=1024, help="the maps' cells a side (default 1024)")
+    p.add_argument("--cells", type=int, default=2048, help="the maps' cells a side (default 2048)")
     add_out_arg(p, "the figure folder's zoom/<name>")
     a = p.parse_args(argv)
     if not (a.zoom / "zoom.json").exists():

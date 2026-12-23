@@ -6,6 +6,39 @@ simulation (`-s`, `--sim` or `LAMINA_SIM`). A simulation lives in `$LAMINA_DATA_
 `$LAMINA_DATA_ROOT/TNG100-3-Dark/`; each snapshot is a folder `snapdir_NNN` with the merged `combined_NNN.hdf5` and,
 after a run, the outputs `ps_output.*` (PS-DTFE) or `output.*` (standard DTFE) beside their `.runlog`.
 
+## Where runs go
+
+Every other run lies beside the TNG box it belongs to, in the same shape, so Explore finds it by itself:
+
+| Run | Folder under the data root |
+| --- | --- |
+| TNG | `TNG300/TNG300-3-Dark/snapdir_099/` |
+| A twin (`lamina twin`) | `TNG300/TNG300-twin-624/snapdir_099/` |
+| A 1 Gpc box | `Gpc/Gpc-910/snapdir_099/` |
+| A cluster zoom (`lamina zoom`) | `TNG300/TNG300-twin-624-zoom-halo1-4x/snapdir_099/` |
+| A box of a set (`lamina box-set`) | `TNG300/TNG300-box-set-624/box-1001/snapdir_099/` |
+| Quijote (`lamina quijote`) | `Quijote/Quijote-fiducial-0/snapdir_099/` |
+| Snapshots of your own (the Grids tab) | `Custom/` |
+
+The app offers these folders by default; `lamina twin` and `lamina box-set` take the folder you give them.
+
+- `snapdir_NNN` has the number of TNG's snapshot at that redshift, so 099 is today in every run and 050 is z = 1. Outputs
+  past today are 100, 101 and so on. A run whose output redshifts do not match TNG's one to one (within 3% in 1 + z) keeps
+  its own numbers. The particles stay in the run's `output/snapshot_NNN.hdf5` with the run's own numbers.
+- Each output has `<prefix>.gui.json` beside it, which names its snapshot, box, redshift and cells. Lengths, gradients and
+  the box are in Mpc, as in TNG's outputs.
+- `./lamina runs grids <run>` makes the grids of a twin's, zoom's or box's snapshots there, with the PS-DTFE options its
+  `twin.json` or `zoom.json` gives, and skips the snapshots that have them (`--snapshots N...`, `--name ps_output512`,
+  `--dry-run`; other options go to PS-DTFE). `./lamina runs place <snapshot>` prints the output name a script of your own
+  should give to PS-DTFE, and `--settings` writes the `.gui.json`.
+- `./lamina runs list` lists the grids of every run by kind of simulation, box, particles, redshift and grid (`--json` for
+  a script).
+
+```bash
+./lamina runs list --root /path/to/simulations
+./lamina runs grids /path/to/simulations/TNG300/TNG300-twin-624 -g 1024
+```
+
 ## Download and merge
 
 `scripts/download_snapshots.sh` fetches the raw chunks with a TNG API key (the file `~/.tng_api_key`, which the app's
@@ -68,8 +101,8 @@ Before a snapshot starts, a driver checks that its files fit. The program lists 
 its size (`--list-outputs`); `./lamina diskplan` adds what the steps after the run write: the mean-field grids, the
 space their step stages in the temporary folder, and the coarse copies. Each disk must have room for its share, or
 the snapshot is refused before it starts, with each step's share in the message. A program that lists nothing
-leaves the driver's estimate from `GRID_SIZE` and `FIELDS`. The void catalogue, a kept tessellation, a resume checkpoint and
-`--scratch-dir` files are not counted.
+leaves the driver's estimate from `GRID_SIZE` and `FIELDS`. The void catalogue, a kept tessellation, a resume checkpoint,
+`--scratch-dir` files and a particle store (which looks for room itself) are not counted.
 
 ## Knobs
 
@@ -93,6 +126,7 @@ The drivers read these environment variables; the command-line options win where
 | `PARTITION`, `MAX_CONCURRENT` | `--partition` and `--max-concurrent` | auto-tuned |
 | `THREADS` | the thread count, exported as `OMP_NUM_THREADS` | unset: the run mode's |
 | `SCRATCH_DIR` | `--scratch-dir`: the full grids as files on a local disk | off |
+| `PARTICLE_STORE` | PS-DTFE: `--particle-store`, passed when not `auto`: `off`, or the local folder that holds the particles of a run too large for the memory | `auto` |
 | `SAMPLE_POINTS`, `PTS_VEL_GRAD` | a `--sample-points` file for the same run; `1` adds `--pts-vel-grad` | off, 0 |
 | `TESSELLATION_CACHE` | a `--tessellation-cache` folder, made if missing | off |
 | `PS_VERTEX_MASS`, `PS_CAUSTICS` | PS-DTFE: `--ps-vertex-mass`; `--ps-caustics` | 1, 1 |
@@ -171,8 +205,9 @@ softer halo centres, [below](#fast-twins---code-pm); or tree and mesh, `--code t
   Gadget-4 writes each output at the nearest point of its largest-timestep grid, so a snapshot's redshift can be a
   little off the one asked for (a = 0.5 came out as 0.496): its Header/Time holds the real one. The
   `#OUTPUT_NON_SYNCHRONIZED_ALLOWED` line in `gadget4/Config.sh` gives the exact times (untested).
-- PS-DTFE then reads each snapshot with `--periodic --mpc-unit 1 --ps-elements quadratic --ps-lattice-ids` (written into
-  `twin.json`). monofonIC numbers the lattice in N-GenIC's order, so no `--ps-lattice-tiles` is needed.
+- `./lamina runs grids <folder> -g 1024` then runs PS-DTFE on each snapshot with the options in `twin.json` (curved
+  cells: `--periodic --ps-elements quadratic --ps-lattice-ids`), into the twin's `snapdir_NNN/`
+  ([where runs go](#where-runs-go)). monofonIC numbers the lattice in N-GenIC's order, so no `--ps-lattice-tiles` is needed.
 - The twin matches TNG's large-scale structure, not its haloes one by one at small scales: TNG's halo catalogues and
   merger trees do not carry over, and Gadget-4's own FoF/SUBFIND would have to make them.
 
@@ -427,7 +462,8 @@ errors from the scatter between the boxes:
 - Only one box's grids are on the disk at a time. `--keep` says what stays of each box: `snapshots` (default: the
   particles, 3 GB a redshift at 624^3, and the tables), `tables` (a few MB), `grids` or `all`. A box's seed makes the
   rest again. The set keeps to its last `--keep`; a smaller one, given later, also removes the files of the boxes that
-  are done. The set stops before a box that would leave less than `--min-free-gb` (20) free.
+  are done. The set stops before a box that would leave less than `--min-free-gb` (20) free. `--restart-minutes 0` leaves
+  the solver's restart files out: a 624^3 box at one redshift then needs 9.8 GB while it runs on a 512^3 grid, not 17.7.
 - Every step that is done is skipped: the same command goes on after a stop, and a larger `--boxes` adds boxes. A
   set's settings are fixed by its first run (`set.json`), and its mesh by the first box; others are refused, with the
   ones that differ, and so is a `box-<seed>` folder that holds another simulation.
@@ -513,7 +549,7 @@ initial conditions, and nothing else: the region, the initial conditions and the
 ./lamina zoom /path/to/twin1gpc --list
 ./lamina zoom /path/to/twin1gpc --halo 1 --write-only
 ./lamina zoom /path/to/twin1gpc --halo 1 --redshifts 1,0.5,0
-./lamina zoom /path/to/twin1gpc/zoom_halo1_4x --report
+./lamina zoom /path/to/twin1gpc-zoom-halo1-4x --report
 ```
 
 - `--list` finds the clusters of the twin's snapshot closest to z = 0 (`--snapshot N` for another): friends-of-friends
@@ -533,10 +569,13 @@ initial conditions, and nothing else: the region, the initial conditions and the
   larger particles come, in `cluster.json` too. Results hold inside the nearest larger particle. At another redshift
   (`--snapshot N`) it follows the cluster's matter back, and compares with the twin's snapshot of that time if it has one.
   `python3 python/plot/plot_zoom.py <zoom folder>` draws both profiles; `--map` adds a map of the cluster's density, the
-  mean along the line of sight through the window, which PS-DTFE makes on 1024 cells a side (`--cells`), and
-  `--twin-map` the twin's own map of the same place (PS-DTFE on the whole twin).
+  mean along the line of sight through the window, which PS-DTFE makes on 2048 cells a side (`--cells`; its option
+  `--ps-map`, see [running.md](running.md)), and `--twin-map` the twin's own map of the same place (PS-DTFE on the whole
+  twin).
 - `PS-DTFE` and `DTFE` read all the particle types of such a snapshot by themselves, and PS-DTFE takes the lattice sites
-  in it as its Lagrangian positions. `zoom.json` has the options for a window around the cluster (`ps_dtfe`). Curved
+  in it as its Lagrangian positions. `zoom.json` has the options for a window around the cluster (`ps_dtfe`), and
+  `./lamina runs grids <zoom folder>` runs PS-DTFE in that window. Without `--out` the zoom's folder is made beside its
+  twin: `<twin>-zoom-halo1-4x`. Curved
   cells (`--ps-elements quadratic`) and `--ps-lattice-ids` need one full lattice and refuse a zoom.
 - The tools that read a `snapdir_NNN` folder (`lamina run`, `plane`) take their unit of length and mean density from TNG's
   one-mass snapshots: give a zoom to `PS-DTFE`, `DTFE` or `lamina stack --combined FILE --mpc-unit 1` instead.

@@ -1,4 +1,5 @@
 #include "explore_grid_ui.h"
+#include "explore_runs.h"
 
 #include <QAbstractItemView>
 #include <QCheckBox>
@@ -55,11 +56,8 @@ const char* const kMergeTip =
 
 std::string group_of(const ex::OutputSet& o) { return ex::output_group(o); }
 bool by_run(const std::string& g) { return g == ex::kGroupCustom || g == ex::kGroupOpened; }
-// the Redshift menu's key: the snapshot number in a simulation, else the folder
-std::string snap_key(const ex::OutputSet& o) {
-    if (!o.sim.empty()) return o.snap ? fmt("%09lld", (long long)*o.snap) : "~" + o.dir;
-    return o.dir;
-}
+// the Redshift menu's key: the snapshot number in a simulation (the redshift without one), else the folder
+std::string snap_key(const ex::OutputSet& o) { return ex::output_moment(o); }
 std::string base(const std::string& p) { return std::filesystem::path(p).filename().generic_string(); }
 // grids.type_order
 std::tuple<std::string, bool, bool, std::string> type_order(const ex::OutputSet& o, const std::string& pref) {
@@ -718,22 +716,12 @@ void GridPanel::row_sims(int i, const std::string& keep_root) {
     QComboBox* sim = cell(i, C_SIM);
     std::string keep = ss(sim->currentData().toString());
     if (auto kept = by_root(keep_root)) keep = group_of(*kept);
-    std::vector<std::string> sims;
-    std::set<std::string> groups;
-    for (const auto& o : outputs_) {
-        if (o->sim.empty()) groups.insert(group_of(*o));
-        else if (std::find(sims.begin(), sims.end(), o->sim) == sims.end()) sims.push_back(o->sim);
-    }
-    std::sort(sims.begin(), sims.end(), ex::sim_less);
     {
         const QSignalBlocker bl(sim);
         sim->clear();
         sim->addItem(QString::fromUtf8("—"), "");
-        for (const auto& s : sims) sim->addItem(qs(s), qs(s));
-        for (const char* g : {ex::kGroupCustom, ex::kGroupOpened})
-            if (groups.count(g)) sim->addItem(g, g);
-        const int j = keep.empty() ? 0 : sim->findData(qs(keep));
-        sim->setCurrentIndex(j >= 0 ? j : 0);
+        fill_simulations(sim, outputs_, keep);
+        if (keep.empty() || ss(sim->currentData().toString()) != keep) sim->setCurrentIndex(0);
     }
     row_snaps(i, keep_root);
 }
@@ -925,7 +913,7 @@ void GridPanel::fill(const std::string& mode) {
                 same.push_back(x);
         if (same.size() > 1) sims = same;
         std::stable_sort(sims.begin(), sims.end(), [](const auto& a, const auto& b) {
-            const int64_t ka = a->sim.empty() ? 0 : a->snap.value_or(-1), kb = b->sim.empty() ? 0 : b->snap.value_or(-1);
+            const std::string ka = a->sim.empty() ? "" : snap_key(*a), kb = b->sim.empty() ? "" : snap_key(*b);
             return std::tie(ka, a->root) < std::tie(kb, b->root);
         });
         const size_t from = sims.size() > n ? sims.size() - n : 0;

@@ -284,6 +284,29 @@ std::pair<std::optional<Box>, std::optional<double>> tng_box(const std::string& 
     return {Box{{0.0, 0.0, 0.0}, {box, box, box}}, z ? *z : 0.0};
 }
 
+// the dark matter particles of a snapshot (all its files')
+std::optional<double> header_particles(const std::string& file) {
+    try {
+        h5::quiet();
+        h5::Id f = h5::open_file(file);
+        h5::Id g = h5::open_group(f, "Header");
+        for (const char* a : {"NumPart_Total", "NumPart_ThisFile"}) {
+            if (!h5::has_attr(g, a)) continue;
+            const auto v = h5::attr_doubles(g, a);
+            if (v.size() > 1 && v[1] > 0) return v[1];
+        }
+    } catch (...) {
+    }
+    return std::nullopt;
+}
+
+// a folder as the outputs' roots name it: absolute paths stay as given but for doubled and trailing slashes
+std::string clean_path(const std::string& p) {
+    std::string s = fs::path(p).lexically_normal().generic_string();
+    while (s.size() > 1 && s.back() == '/') s.pop_back();
+    return s;
+}
+
 std::optional<std::pair<int64_t, int>> grid_shape_size(int64_t size, int ncomp, int dim) {
     if (size < 0) return std::nullopt;
     for (int item : {4, 8}) {
@@ -584,7 +607,11 @@ std::vector<double> OutputSet::length() const {
     return out;
 }
 
-std::optional<json::object> OutputSet::sidecar() const { return explore::sidecar(root); }
+std::optional<json::object> OutputSet::sidecar() const {
+    if (auto s = explore::sidecar(root)) return s;
+    if (implied.empty()) return std::nullopt;
+    return implied;
+}
 
 std::string OutputSet::estimator_label() const {
     if (parent) return parent->estimator_label();
@@ -689,9 +716,8 @@ std::optional<std::string> OutputSet::snapshot_file() const {
             if (is_file(dir + nm)) return dir + nm;
         }
         const auto files = combined_files(dir);
-        if (files.empty()) return std::nullopt;
-        return files[0];
-    }
+        if (!files.empty()) return files[0];
+    }                                            // (a twin's or zoom's particles are in its output/ folder)
     if (auto s = sidecar())
         if (const json::value* f = s->if_contains("input_file"); f && truthy(f) && f->is_string())
             return std::string(f->as_string());
@@ -785,9 +811,11 @@ std::optional<double> OutputSet::hubble() const {
     if (box) {
         std::optional<std::string> src;
         bool need_mark = false;
-        if (!sim.empty()) {
-            const auto files = combined_files(dir);
-            if (!files.empty()) src = files[0];
+        const auto files = sim.empty() ? std::vector<std::string>{} : combined_files(dir);
+        if (!files.empty()) {
+            src = files[0];
+        } else if (run && run->marked && run->h > 0) {
+            h = run->h;
         } else if (auto s = sidecar()) {
             if (const json::value* f = s->if_contains("input_file"); f && f->is_string() && !f->as_string().empty())
                 src = std::string(f->as_string());
@@ -811,6 +839,7 @@ std::optional<double> OutputSet::header_hubble() const {
     std::optional<double> h;
     if (const auto src = snapshot_file())
         if (const auto v = header_attr(*src, "HubbleParam"); v && *v > 0) h = v;
+    if (!h && run && run->marked && run->h > 0) h = run->h;
     header_h_ = h;
     return h;
 }
@@ -882,6 +911,13 @@ std::optional<Box> custom_box(const json::object& s) {
                 }
         }
     }
+    // (--grid-window: the grid is that part of the box, Mpc, out to whole cells of the box's grid)
+    if (const auto window = nums(s.if_contains("window")); int(window.size()) == 2 * dim) {
+        const auto cells = number(s.if_contains("grid"));
+        bool known = int(box.size()) == 2 * dim && cells && *cells >= 1;
+        for (int i = 0; known && i < dim; i++) known = box[size_t(2 * i)] == 0 && box[size_t(2 * i + 1)] == box[1];
+        box = known ? runs::window_edges(window, box[1], int64_t(*cells)) : window;
+    }
     if (int(box.size()) != 2 * dim) return std::nullopt;
     Box out;
     for (int i = 0; i < dim; i++) {
@@ -904,8 +940,8 @@ std::optional<double> custom_redshift(const json::object& s) {
 }
 
 std::string output_group(const OutputSet& o) {
-    if (!o.sim.empty()) return o.sim;
-    return o.group.empty() ? std::string(kGroupCustom) : o.group;
+    if (!o.group.empty()) return o.group;
+    return o.sim.empty() ? std::string(kGroupCustom) : o.sim;
 }
 
 std::string output_root_of(const std::string& file) {
@@ -949,57 +985,264 @@ std::shared_ptr<OutputSet> opened_output(const std::string& root) {
     return o;
 }
 
-std::vector<std::pair<std::string, std::shared_ptr<OutputSet>>> find_outputs(const std::string& data_root,
-                                                                             const std::vector<std::string>& extra_dirs) {
-    std::vector<std::pair<std::string, std::shared_ptr<OutputSet>>> out;
-    const std::string root = runlog::expand_user(data_root);
+runs::Kind output_kind(const OutputSet& o) {
+    if (o.group == kGroupOpened) return runs::Kind::opened;
+    if (o.sim.empty()) return runs::Kind::custom;
+    return o.run ? o.run->kind : runs::Kind::other;
+}
+
+std::string method_label(const OutputSet& o) {
+    std::string s = o.estimator_label();
+    if (s != "PS-DTFE") return s;
+    const auto side = o.sidecar().value_or(json::object{});
+    const json::value* e = side.if_contains("elements");
+    const std::string el = e && e->is_string() ? std::string(e->as_string()) : "";
+    if (el == "quadratic") s += ", curved cells";
+    else if (el == "lattice-linear") s += ", lattice cells";
+    if (truthy(side.if_contains("window"))) s += ", a window";
+    return s;
+}
+
+int64_t output_bytes(const OutputSet& o) {
+    int64_t n = 0;
+    for (const auto& f : o.files) n += std::max<int64_t>(0, file_size(f.path));
+    return n;
+}
+
+double output_date(const OutputSet& o) {
+    if (o.files.empty()) return 0;
+    const FileStamp s = file_stamp(o.files.front().path);
+    return s.ok() ? double(s.mtime_ns) * 1e-9 : 0;
+}
+
+namespace {
+bool sim_before(const OutputSet& a, const OutputSet& b, bool& same) {
+    const runs::Kind ka = output_kind(a), kb = output_kind(b);
+    same = false;
+    if (ka != kb) return ka < kb;
+    const std::string ga = output_group(a), gb = output_group(b);
+    if (ga == gb) {
+        same = true;
+        return false;
+    }
+    if (a.run && b.run) return runs::run_less(*a.run, *b.run);
+    return sim_less(ga, gb);
+}
+}  // namespace
+
+std::string output_moment(const OutputSet& o) {
+    char b[48];
+    if (o.sim.empty()) return o.dir;
+    if (o.snap) {
+        std::snprintf(b, sizeof b, "%09lld", (long long)*o.snap);
+        return b;
+    }
+    if (o.redshift) {                            // (the earliest first, as the numbers)
+        std::snprintf(b, sizeof b, "a%.6f", 1.0 / (1.0 + *o.redshift));
+        return b;
+    }
+    return "~" + o.dir;
+}
+
+bool output_less(const OutputSet& a, const OutputSet& b) {
+    bool same = false;
+    const bool before = sim_before(a, b, same);
+    if (!same) return before;
+    const std::string ma = output_moment(a), mb = output_moment(b);
+    if (ma != mb) return ma < mb;
+    if (a.n != b.n) return a.n > b.n;
+    const bool pa = a.estimator_label() == "PS-DTFE", pb = b.estimator_label() == "PS-DTFE";
+    if (pa != pb) return pa;
+    return a.root < b.root;
+}
+
+std::vector<std::shared_ptr<const OutputSet>> output_sims(const std::vector<std::shared_ptr<const OutputSet>>& outputs) {
+    std::vector<std::shared_ptr<const OutputSet>> out;
     std::set<std::string> seen;
-    std::map<std::string, std::pair<std::optional<Box>, std::optional<double>>> boxes;
-    if (!runlog::py_strip(data_root).empty() && is_dir(root)) {
-        const std::vector<std::vector<std::string>> patterns = {{"*", "snapdir_*", "*.a_den"},
-                                                                {"*", "*", "snapdir_*", "*.a_den"},
-                                                                {"*", "snapdir_*", "*.den"},
-                                                                {"*", "*", "snapdir_*", "*.den"}};
-        for (const auto& pat : patterns) {
-            for (const auto& f : glob(root, pat)) {
-                const std::string pdir = parent_of(f), pre = stem(name_of(f)), key = pdir + "/" + pre;
-                if (!seen.insert(key).second) continue;
-                if (!boxes.count(pdir)) boxes[pdir] = tng_box(pdir);
-                const auto& [box, z] = boxes[pdir];
-                const std::string dname = name_of(pdir);
-                const std::string snap = dname.substr(dname.rfind('_') == std::string::npos ? 0 : dname.rfind('_') + 1);
-                const std::string sim = name_of(parent_of(pdir));
-                std::string title = sim + " · " + snap;
-                if (z) {
-                    char b[64];
-                    std::snprintf(b, sizeof b, " (z=%.2f)", *z);
-                    title += b;
+    for (const auto& o : outputs)
+        if (o && seen.insert(output_group(*o)).second) out.push_back(o);
+    std::stable_sort(out.begin(), out.end(), [](const auto& a, const auto& b) {
+        bool same = false;
+        return sim_before(*a, *b, same);
+    });
+    return out;
+}
+
+namespace {
+bool has_suffix(const std::string& s, const char* x) {
+    const size_t n = std::strlen(x);
+    return s.size() > n && s.compare(s.size() - n, n, x) == 0;
+}
+bool all_digits(const std::string& s) {
+    return !s.empty() && std::all_of(s.begin(), s.end(), [](unsigned char c) { return std::isdigit(c); });
+}
+int digits_at_end(const std::string& s) {        // 'snapshot_012', '012' -> 12; -1
+    size_t k = s.size();
+    while (k > 0 && std::isdigit((unsigned char)s[k - 1])) k--;
+    return k == s.size() || s.size() - k > 6 ? -1 : std::stoi(s.substr(k));
+}
+
+// a density grid the search found: '<dir>/<prefix>.a_den' or '.den'
+struct Hit : runs::Found {
+    std::string prefix;
+    bool averaged = true;
+};
+bool density_file(const std::string& name) { return has_suffix(name, ".a_den") || has_suffix(name, ".den"); }
+
+// the run's own snapshot these grids are of: the one the sidecar names, else what the folder or the file is called
+std::optional<int> own_snapshot(const Hit& h, const runs::Run& run, const json::object& side) {
+    if (const json::value* f = side.if_contains("input_file"); f && f->is_string()) {
+        const std::string name = name_of(std::string(f->as_string()));
+        if (name.rfind("snapshot_", 0) == 0) {
+            const int n = digits_at_end(stem(name));
+            if (n >= 0) return n;
+        }
+    }
+    const std::string folder = name_of(h.dir);
+    if (h.snapdir && all_digits(folder.substr(8))) return runs::own_number(run, digits_at_end(folder));
+    if (h.prefix.rfind("snapshot_", 0) == 0 || h.prefix.rfind("snap_", 0) == 0) return digits_at_end(h.prefix);
+    if (all_digits(folder) && h.dir != run.folder) return digits_at_end(folder);     // (a box set's grids/NNN)
+    if (run.redshifts.size() == 1) return 0;
+    return std::nullopt;
+}
+
+class Finder {
+public:
+    std::vector<std::pair<std::string, std::shared_ptr<OutputSet>>> out;
+
+    // every density grid under 'top': the TNG layout's in the order of tests/reference/gui/grids.py, then the others
+    void data_root(const std::string& top) {
+        std::vector<Hit> hits = density_grids(top, runs::kSearchDepth);
+        auto rank = [](const Hit& h) {
+            if (!h.snapdir || h.level < 2 || h.level > 3) return 4;
+            return (h.averaged ? 0 : 2) + (h.level == 2 ? 0 : 1);
+        };
+        std::stable_sort(hits.begin(), hits.end(), [&](const Hit& a, const Hit& b) { return rank(a) < rank(b); });
+        for (const auto& h : hits) simulation(h, top);
+    }
+
+    // a custom output folder: its own grids are custom snapshots', those of the runs below it belong to the runs
+    void custom_dir(const std::string& d) {
+        std::vector<Hit> hits = density_grids(d, 3);
+        std::stable_sort(hits.begin(), hits.end(), [](const Hit& a, const Hit& b) { return a.averaged > b.averaged; });
+        for (const auto& h : hits)
+            if (!h.marked && !h.snapdir && h.level == 0) custom(h);
+        for (const auto& h : hits)
+            if (h.marked || h.snapdir) simulation(h, d);
+        for (const auto& h : hits)
+            if (!h.marked && !h.snapdir && h.level > 0) custom(h);       // (~/DTFE-output/<name>/...)
+    }
+
+    // two simulations of one name in different places: told apart by the folder they are in
+    void tell_apart() {
+        std::map<std::string, std::set<std::string>> places;
+        for (const auto& [t, o] : out)
+            if (o->run && o->run->marked) places[o->sim].insert(o->run->folder);
+        for (const auto& [t, o] : out)
+            if (o->run && o->run->marked && places[o->sim].size() > 1)
+                o->group = o->sim + " (" + parent_of(o->run->folder) + ")";
+    }
+
+private:
+    std::set<std::string> seen_;
+    std::map<std::string, std::shared_ptr<runs::Run>> runs_;
+    std::map<std::string, std::pair<std::optional<Box>, std::optional<double>>> boxes_;
+
+    static std::vector<Hit> density_grids(const std::string& top, int depth) {
+        std::vector<Hit> hits;
+        for (const auto& f : runs::search(top, depth, density_file))
+            for (const bool averaged : {true, false})
+                for (const auto& name : f.files)
+                    if (has_suffix(name, ".a_den") == averaged) hits.push_back({f, stem(name), averaged});
+        return hits;
+    }
+
+    std::shared_ptr<runs::Run> run_at(const std::string& folder) {
+        auto& r = runs_[folder];
+        if (!r) r = runs::read_run(folder);
+        return r;
+    }
+
+    void custom(const Hit& h) {
+        const std::string key = h.dir + "/" + h.prefix;
+        if (!seen_.insert(key).second) return;
+        const json::object s = explore::sidecar(key).value_or(json::object{});
+        auto o = std::make_shared<OutputSet>(key, custom_box(s), custom_redshift(s),
+                                             "custom · " + h.prefix + " (" + name_of(h.dir) + ")", dim_of(s.if_contains("dim")));
+        if (*o) out.emplace_back(o->title, o);
+    }
+
+    void simulation(const Hit& h, const std::string& top) {
+        // grids of the user's own snapshots: in the data root itself or in its folder for them
+        const std::string mine = top + "/" + kCustomFolder;
+        if (!h.marked && !h.snapdir && (h.level == 0 || h.dir == mine || h.dir.rfind(mine + "/", 0) == 0)) return custom(h);
+        const std::string key = h.dir + "/" + h.prefix, folder = name_of(h.dir);
+        if (!seen_.insert(key).second) return;
+        const auto run = run_at(h.run);
+        const auto side = explore::sidecar(key);
+        if (!boxes_.count(h.dir)) boxes_[h.dir] = tng_box(h.dir);
+        auto [box, z] = boxes_[h.dir];
+        std::optional<int64_t> snap;
+        std::string number = h.snapdir ? folder.substr(folder.rfind('_') + 1) : "";
+        if (all_digits(number)) snap = std::stoll(number);
+        json::object implied;
+        if (run->marked && !run->redshifts.empty()) {
+            const auto own = own_snapshot(h, *run, side.value_or(json::object{}));
+            if (own) {
+                snap = runs::grid_number(*run, *own);
+                number.clear();
+                if (!side) {                     // (which cells they were made with, nothing tells: not said)
+                    implied = runs::grid_settings(*run, *own);
+                    for (const char* k : {"elements", "lattice_sites", "lattice_tiles", "subdivide"}) implied.erase(k);
                 }
-                title += " · " + pre;
-                const bool digits = !snap.empty() && std::all_of(snap.begin(), snap.end(), [](unsigned char c) {
-                    return std::isdigit(c);
-                });
-                auto o = std::make_shared<OutputSet>(key, box, z, title, std::nullopt, sim,
-                                                     digits ? std::optional<int64_t>(std::stoll(snap)) : std::nullopt);
-                if (*o) out.emplace_back(title, o);
             }
         }
-    }
-    for (const auto& d : extra_dirs) {
-        auto list = glob(d, {"*.a_den"});
-        const auto den = glob(d, {"*.den"});
-        list.insert(list.end(), den.begin(), den.end());
-        for (const auto& f : list) {
-            const std::string pre = stem(name_of(f)), key = parent_of(f) + "/" + pre;
-            if (!seen.insert(key).second) continue;
-            const json::object s = sidecar(key).value_or(json::object{});
-            auto o = std::make_shared<OutputSet>(key, custom_box(s), custom_redshift(s),
-                                                 "custom · " + pre + " (" + name_of(parent_of(key)) + ")",
-                                                 dim_of(s.if_contains("dim")));
-            if (*o) out.emplace_back(o->title, o);
+        const json::object s = side ? *side : implied;
+        std::optional<int> dim;
+        if (!s.empty()) {
+            if (const auto b = custom_box(s)) box = b;
+            if (const auto zs = custom_redshift(s)) z = zs;
+            dim = dim_of(s.if_contains("dim"));
         }
+        if (!box && run->marked && run->box > 0) box = Box{{0.0, 0.0, 0.0}, {run->box, run->box, run->box}};
+        if (run->box <= 0 && box && box->second.size() == 3) run->box = box->second[0] - box->first[0];
+        if (run->particles <= 0 && h.snapdir) {
+            const auto files = combined_files(h.dir);
+            if (!files.empty())
+                if (const auto n = remembered_value(files[0], "particles", [&] { return header_particles(files[0]); }))
+                    run->particles = std::llround(std::cbrt(*n));
+        }
+        if (snap && number.empty()) {
+            char b[32];
+            std::snprintf(b, sizeof b, "%03lld", (long long)*snap);
+            number = b;
+        }
+        std::string title = run->name;
+        if (!number.empty()) title += " · " + number;
+        if (z) {
+            char b[64];
+            std::snprintf(b, sizeof b, " (z=%.2f)", *z);
+            title += b;
+        }
+        title += " · " + h.prefix;
+        auto o = std::make_shared<OutputSet>(key, box, z, title, dim, run->name, snap);
+        o->run = run;
+        o->implied = implied;
+        if (*o) out.emplace_back(title, o);
     }
-    return out;
+};
+}  // namespace
+
+std::vector<std::pair<std::string, std::shared_ptr<OutputSet>>> find_outputs(const std::string& data_root,
+                                                                             const std::vector<std::string>& extra_dirs) {
+    Finder f;
+    std::error_code ec;
+    const std::string root = runlog::expand_user(data_root);
+    if (!runlog::py_strip(data_root).empty() && is_dir(root)) f.data_root(clean_path(root));
+    for (const auto& d : extra_dirs)
+        if (is_dir(d)) f.custom_dir(clean_path(d));
+    f.tell_apart();
+    return std::move(f.out);
 }
 
 bool sim_less(const std::string& a, const std::string& b) {

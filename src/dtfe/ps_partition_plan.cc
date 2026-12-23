@@ -19,13 +19,7 @@ static void computeLagrangianBoundingBox(vector<Particle_data> const &particles,
             if (particles[i].lagPos[d] < lagBox[2*d])   lagBox[2*d]   = particles[i].lagPos[d];
             if (particles[i].lagPos[d] > lagBox[2*d+1]) lagBox[2*d+1] = particles[i].lagPos[d];
         }
-    // tiny margin to include boundary particles
-    for (int d=0; d<NO_DIM; ++d)
-    {
-        Real eps = (lagBox[2*d+1] - lagBox[2*d]) * Real(1.e-6);
-        lagBox[2*d]   -= eps;
-        lagBox[2*d+1] += eps;
-    }
+    psLagrangianBoxMargin( lagBox );   // tiny margin to include boundary particles
 }
 
 // The log line of the periodic seam (subpartition.h psPeriodicSeam): the ownership period per axis
@@ -121,7 +115,12 @@ struct PSPartitionPlan
         // partition loop); a lagPos that is not a number passes the selection's box test in every pass, so
         // the extent is then left unknown and no pass is skipped
         lagExtentKnown = not state.particles.empty();
-        if ( lagExtentKnown )
+        if ( auto const &store = state.options.psParticleStore )   // (the store measured it: no list to scan)
+        {
+            for (int i=0; i<2*NO_DIM; ++i) lagExtent[i] = store->lagExtent[i];
+            lagExtentKnown = true;
+        }
+        else if ( lagExtentKnown )
         {
             for (int d=0; d<NO_DIM; ++d)
                 lagExtent[2*d] = lagExtent[2*d+1] = state.particles[0].lagPos[d];

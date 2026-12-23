@@ -64,6 +64,7 @@ class ServerPanel;
 struct ZoomShot;
 class View3D;
 class View3DPanel;
+class RunsDialog;
 
 // the on-screen colour bar's label: a log map's 'log₁₀ X' as 'X (log scale)' (choice 37)
 std::string screen_bar_label(const std::string& bar, bool log);
@@ -99,6 +100,7 @@ public:
     // where it is; another is listed under 'Opened files' and remembered with the state. false: nothing readable there
     bool open_path(const std::string& path);
     void open_dialog(bool folder);                // the file (or folder) dialog, then open_path
+    RunsDialog* open_runs();                      // All Runs…: the table of every run (explore_runs.h), kept open beside
     // the outputs opened by hand in a remembered state ('opened'): listed again by the next refresh_outputs
     void remember_opened(const boost::json::object& d);
     void step_slice(int delta);
@@ -194,6 +196,8 @@ private:
     void server_click(int x, int y);              // the streams at the clicked point (ServerMixin._click)
     void answered(std::vector<double> x, std::shared_ptr<PointFields> f);
     std::shared_ptr<explore::OutputSet> current_output() const;
+    std::vector<std::shared_ptr<const explore::OutputSet>> output_list() const;
+    void fill_runs();                             // the table of every run, when it is open
     double cell_mpc(const explore::OutputSet& o) const;     // the cell's side (Mpc; 1 without a box: cells)
     std::string gradient() const;
 
@@ -203,7 +207,7 @@ private:
     QSettings* settings_;
     std::vector<std::pair<std::string, std::shared_ptr<explore::OutputSet>>> outputs_;
     std::shared_ptr<explore::OutputSet> current_;
-    std::string pref_prefix_ = "ps_output";
+    std::string pref_prefix_ = "ps_output", pref_root_;
     int keep_axis_ = 0;
     int hover_x_ = -1, hover_y_ = -1;             // the image pixel under the mouse (-1: off the map)
     double keep_frac_ = -1;                       // the slice's place in the box, kept across outputs
@@ -211,6 +215,7 @@ private:
 
     // widgets
     QComboBox *sim_ = nullptr, *snap_ = nullptr, *prefix_ = nullptr;
+    RunsDialog* runs_ = nullptr;
     QLabel *info_ = nullptr, *position_ = nullptr, *slab_note_ = nullptr, *smooth_note_ = nullptr;
     QComboBox *field_ = nullptr, *component_ = nullptr, *axis_ = nullptr;
     QCheckBox* vectors_ = nullptr;

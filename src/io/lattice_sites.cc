@@ -12,77 +12,9 @@
 
 #if defined(PHASE_SPACE) && NO_DIM==3 && defined(HDF5)
 
-#include "../h5_rows.h"
 #include "../ps_lattice_sites.h"
 
 namespace {
-
-// the particles of one species in one file of a snapshot
-struct LatticeSegment
-{
-    std::string file, group;
-    hsize_t rows = 0;
-    double  mass = 0.;        // the header's (0: a 'Masses' dataset)
-    bool    swift = false;
-    double  time = 0.;
-};
-
-// an open file, group or dataset of the C API, closed when it goes
-struct LatticeH5
-{
-    hid_t id;
-    herr_t (*close)(hid_t);
-    LatticeH5(hid_t const i, herr_t (*c)(hid_t)) : id( i ), close( c ) {}
-    ~LatticeH5() { if ( id >= 0 ) close( id ); }
-    LatticeH5(LatticeH5 const &) = delete;
-    LatticeH5 &operator=(LatticeH5 const &) = delete;
-};
-
-// the segments of a snapshot (one file, or its '%i' files), with the first file's header; false: not HDF5
-bool latticeSegments(std::string const &name, User_options const &u, Gadget_header &first, std::vector<LatticeSegment> &out)
-{
-    Gadget_header h;
-    bool const single = bfs::exists( name );
-    std::string const file0 = single ? name : h.filename( name, 0 );
-    if ( H5Fis_hdf5( file0.c_str() ) <= 0 ) return false;
-    HDF5_readGadgetHeader( file0, &first );
-    int const nf = single ? 1 : first.num_files;
-    for (int i = 0; i < nf; ++i)
-    {
-        std::string const file = single ? name : h.filename( name, i );
-        Gadget_header fh;
-        HDF5_readGadgetHeader( file, &fh );
-        H5File *f = HDF5_openReadOnly( file, "snapshot file" );
-        bool const swift = HDF5_isSwift( f );
-        delete f;
-        for (int t = 0; t < 6; ++t)
-        {
-            if ( not u.readParticleSpecies[t] or fh.npart[t] <= 0 ) continue;
-            LatticeSegment s;
-            s.file = file;
-            s.group = "/PartType" + std::to_string( t );
-            s.rows = hsize_t( fh.npart[t] );
-            s.mass = fh.mass[t];
-            s.swift = swift;
-            s.time = fh.time;
-            out.push_back( s );
-        }
-    }
-    return true;
-}
-
-// rows of one dataset, any type HDF5 converts to T; the float32 and unsigned types on file as they are
-template <typename T>
-void latticeRows(hid_t const ds, hsize_t const lo, hsize_t const m, hid_t const mem, std::vector<T> &out, size_t const cols,
-                 LatticeSegment const &s, char const *name)
-{
-    out.resize( size_t( m ) * cols );
-    if ( not h5rows::read( ds, lo, m, mem, out.data() ) )
-    {
-        std::string const why = hdf5filters::missing( ds );   // a compression this build has no filter for
-        throwError( "HDF5 could not read '" + s.group + "/" + name + "' of '" + s.file + "' (" + ( why.empty() ? "cut short or damaged?" : why ) + ")." );
-    }
-}
 
 // the site (in spacings) of an ID offset with T^3 tiles of m^3 (readInputData, '--ps-lattice-tiles')
 inline void latticeSiteOf(uint64_t const s, uint64_t const T, uint64_t const m, uint64_t idx[3])
@@ -111,8 +43,8 @@ bool readLatticeSites(User_options *userOptions)
 
     bool wide = false;   // float64 positions in any file: the displacements in double
     Gadget_header header;
-    std::vector<LatticeSegment> segs;
-    if ( not latticeSegments( u.inputFilename, u, header, segs ) or segs.empty() ) return false;
+    std::vector<SnapshotSegment> segs;
+    if ( not snapshotSegments( u.inputFilename, u, header, segs ) or segs.empty() ) return false;
     // initial conditions in Gadget's binary format (Quijote, CAMELS) are the general reader's
     if ( not u.lagrangianInputFilename.empty() )
     {
@@ -122,7 +54,7 @@ bool readLatticeSites(User_options *userOptions)
     // a snapshot with initial positions of its own is the general reader's (it compares every one with its site)
     for (auto const &s : segs)
     {
-        LatticeH5 f( H5Fopen( s.file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT ), H5Fclose );
+        H5Handle f( H5Fopen( s.file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT ), H5Fclose );
         if ( f.id < 0 or H5Lexists( f.id, s.group.c_str(), H5P_DEFAULT ) <= 0
              or H5Lexists( f.id, ( s.group + "/InitialCoordinates" ).c_str(), H5P_DEFAULT ) > 0 ) return false;
         for (char const *d : { "Coordinates", "Velocities", "ParticleIDs" })
@@ -163,17 +95,17 @@ bool readLatticeSites(User_options *userOptions)
         {
             if ( not u.readParticleData[1] ) { total += double( s.rows ); continue; }
             if ( s.mass != 0. or u.autoTuneReport ) { total += double( Real( s.mass != 0. ? s.mass : 1. ) ) * double( s.rows ); continue; }
-            LatticeH5 f( H5Fopen( s.file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT ), H5Fclose );
+            H5Handle f( H5Fopen( s.file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT ), H5Fclose );
             std::string const name = H5Lexists( f.id, ( s.group + "/Mass" ).c_str(), H5P_DEFAULT ) > 0 ? "Mass" : "Masses";
             if ( H5Lexists( f.id, ( s.group + "/" + name ).c_str(), H5P_DEFAULT ) <= 0 )
                 throwError( "The header gives no common mass for '" + s.group + "' (MassTable = 0), but neither a 'Mass' nor a "
                             "'Masses' dataset exists there." );
-            LatticeH5 d( H5Dopen2( f.id, ( s.group + "/" + name ).c_str(), H5P_DEFAULT ), H5Dclose );
+            H5Handle d( H5Dopen2( f.id, ( s.group + "/" + name ).c_str(), H5P_DEFAULT ), H5Dclose );
             std::vector<float> w;
             for (hsize_t lo = 0; lo < s.rows; lo += kRows)
             {
                 hsize_t const m = std::min<hsize_t>( kRows, s.rows - lo );
-                latticeRows( d.id, lo, m, H5T_NATIVE_FLOAT, w, 1, s, name.c_str() );
+                snapshotRows( d.id, lo, m, H5T_NATIVE_FLOAT, w, 1, s, name.c_str() );
                 for (float const x : w) total += double( x );
             }
         }
@@ -198,12 +130,12 @@ bool readLatticeSites(User_options *userOptions)
         size_t at = 0;
         for (auto const &s : segs)
         {
-            LatticeH5 f( H5Fopen( s.file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT ), H5Fclose );
-            LatticeH5 d( H5Dopen2( f.id, ( s.group + "/ParticleIDs" ).c_str(), H5P_DEFAULT ), H5Dclose );
+            H5Handle f( H5Fopen( s.file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT ), H5Fclose );
+            H5Handle d( H5Dopen2( f.id, ( s.group + "/ParticleIDs" ).c_str(), H5P_DEFAULT ), H5Dclose );
             for (hsize_t lo = 0; lo < s.rows; lo += kRows)
             {
                 hsize_t const m = std::min<hsize_t>( kRows, s.rows - lo );
-                latticeRows( d.id, lo, m, H5T_NATIVE_UINT64, ids, 1, s, "ParticleIDs" );
+                snapshotRows( d.id, lo, m, H5T_NATIVE_UINT64, ids, 1, s, "ParticleIDs" );
                 if ( at == 0 ) firstID = ids[0];
                 uint64_t a = minID, b = maxID;
                 bool same = true;
@@ -236,8 +168,8 @@ bool readLatticeSites(User_options *userOptions)
     if ( not u.lagrangianInputFilename.empty() )
     {
         Gadget_header lagHeader;
-        std::vector<LatticeSegment> lag;
-        if ( not latticeSegments( u.lagrangianInputFilename, u, lagHeader, lag ) )
+        std::vector<SnapshotSegment> lag;
+        if ( not snapshotSegments( u.lagrangianInputFilename, u, lagHeader, lag ) )
             throwError( "The initial conditions '" + u.lagrangianInputFilename + "' (--ps-lagrangian-input) are no HDF5 file." );
         size_t nLag = 0;
         for (auto const &s : lag) nLag += size_t( s.rows );
@@ -252,15 +184,15 @@ bool readLatticeSites(User_options *userOptions)
         size_t at = 0;
         for (auto const &s : lag)
         {
-            LatticeH5 f( H5Fopen( s.file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT ), H5Fclose );
-            LatticeH5 dx( f.id < 0 ? -1 : H5Dopen2( f.id, ( s.group + "/Coordinates" ).c_str(), H5P_DEFAULT ), H5Dclose );
-            LatticeH5 di( f.id < 0 ? -1 : H5Dopen2( f.id, ( s.group + "/ParticleIDs" ).c_str(), H5P_DEFAULT ), H5Dclose );
+            H5Handle f( H5Fopen( s.file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT ), H5Fclose );
+            H5Handle dx( f.id < 0 ? -1 : H5Dopen2( f.id, ( s.group + "/Coordinates" ).c_str(), H5P_DEFAULT ), H5Dclose );
+            H5Handle di( f.id < 0 ? -1 : H5Dopen2( f.id, ( s.group + "/ParticleIDs" ).c_str(), H5P_DEFAULT ), H5Dclose );
             if ( dx.id < 0 or di.id < 0 )
                 throwError( "No 'Coordinates' or 'ParticleIDs' in '" + s.group + "' of the initial conditions '" + s.file + "'." );
             auto take = [&]( hsize_t const lo, hsize_t const m )
             {
-                latticeRows( dx.id, lo, m, H5T_NATIVE_FLOAT, xb, 3, s, "Coordinates" );
-                latticeRows( di.id, lo, m, H5T_NATIVE_UINT64, ib, 1, s, "ParticleIDs" );
+                snapshotRows( dx.id, lo, m, H5T_NATIVE_FLOAT, xb, 3, s, "Coordinates" );
+                snapshotRows( di.id, lo, m, H5T_NATIVE_UINT64, ib, 1, s, "ParticleIDs" );
                 x.insert( x.end(), xb.begin(), xb.end() );
                 id.insert( id.end(), ib.begin(), ib.end() );
             };
@@ -354,24 +286,24 @@ bool readLatticeSites(User_options *userOptions)
     long long bad = 0, dup = 0;
     for (auto const &s : segs)
     {
-        LatticeH5 f( H5Fopen( s.file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT ), H5Fclose );
-        LatticeH5 dx( H5Dopen2( f.id, ( s.group + "/Coordinates" ).c_str(), H5P_DEFAULT ), H5Dclose );
-        LatticeH5 dv( H5Dopen2( f.id, ( s.group + "/Velocities" ).c_str(), H5P_DEFAULT ), H5Dclose );
-        LatticeH5 di( H5Dopen2( f.id, ( s.group + "/ParticleIDs" ).c_str(), H5P_DEFAULT ), H5Dclose );
+        H5Handle f( H5Fopen( s.file.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT ), H5Fclose );
+        H5Handle dx( H5Dopen2( f.id, ( s.group + "/Coordinates" ).c_str(), H5P_DEFAULT ), H5Dclose );
+        H5Handle dv( H5Dopen2( f.id, ( s.group + "/Velocities" ).c_str(), H5P_DEFAULT ), H5Dclose );
+        H5Handle di( H5Dopen2( f.id, ( s.group + "/ParticleIDs" ).c_str(), H5P_DEFAULT ), H5Dclose );
         // SWIFT's velocities are peculiar: into Gadget's convention, as the general reader
         float const vf = s.swift and s.time > 0. ? float( 1. / std::sqrt( s.time ) ) : 1.f;
         for (hsize_t lo = 0; lo < s.rows; lo += kRows)
         {
             hsize_t const m = std::min<hsize_t>( kRows, s.rows - lo );
-            if ( not ordered ) latticeRows( di.id, lo, m, H5T_NATIVE_UINT64, ids, 1, s, "ParticleIDs" );
+            if ( not ordered ) snapshotRows( di.id, lo, m, H5T_NATIVE_UINT64, ids, 1, s, "ParticleIDs" );
             float *const px = plain and not wide ? sites->pos.data() + 3 * at : nullptr;
             float *const pv = plain ? sites->vel.data() + 3 * at : nullptr;
             bool ok = true;
-            if ( wide ) latticeRows( dx.id, lo, m, H5T_NATIVE_DOUBLE, xd, 3, s, "Coordinates" );
+            if ( wide ) snapshotRows( dx.id, lo, m, H5T_NATIVE_DOUBLE, xd, 3, s, "Coordinates" );
             else if ( px ) ok = h5rows::read( dx.id, lo, m, H5T_NATIVE_FLOAT, px );
-            else latticeRows( dx.id, lo, m, H5T_NATIVE_FLOAT, xb, 3, s, "Coordinates" );
+            else snapshotRows( dx.id, lo, m, H5T_NATIVE_FLOAT, xb, 3, s, "Coordinates" );
             if ( pv ) ok = h5rows::read( dv.id, lo, m, H5T_NATIVE_FLOAT, pv ) and ok;
-            else latticeRows( dv.id, lo, m, H5T_NATIVE_FLOAT, vb, 3, s, "Velocities" );
+            else snapshotRows( dv.id, lo, m, H5T_NATIVE_FLOAT, vb, 3, s, "Velocities" );
             if ( not ok )
                 throwError( "HDF5 could not read the positions or velocities in '" + s.group + "' of '" + s.file + "' (cut short or "
                             "damaged?)." );

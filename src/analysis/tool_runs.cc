@@ -3,6 +3,7 @@
 //   lamina runs log LOG [--sim NAME] [--snap N] [--json]       one run log
 //   lamina runs diagnose [LOG|-] [--exit-code N]... [--json]   the likely causes of a failure, from a log's tail
 //   lamina runs now [--root DIR] [--dir DIR]... [--json]       the runs going on this machine, and its memory
+//   lamina runs list, grids, place                             the grids on disk, and new ones (tool_runs_grids.cc)
 //   lamina runs parse                                          command lines on stdin as 'now' reads them (tests)
 #include <cstdlib>
 #include <iostream>
@@ -25,7 +26,10 @@ const char* kUsage =
     "usage: lamina runs [scan] [--root DIR] [--dir DIR]... [--json]\n"
     "       lamina runs log LOG [--sim NAME] [--snap N] [--json]\n"
     "       lamina runs diagnose [LOG|-] [--exit-code N]... [--json]\n"
-    "       lamina runs now [--root DIR] [--dir DIR]... [--json]\n\n"
+    "       lamina runs now [--root DIR] [--dir DIR]... [--json]\n"
+    "       lamina runs list [--root DIR] [--dir DIR]... [--json]\n"
+    "       lamina runs grids RUN [--snapshots N...] [--name PREFIX] [--force] [--dry-run] [PS-DTFE options]\n"
+    "       lamina runs place SNAPSHOT [--name PREFIX] [--settings] [--dry-run] [PS-DTFE options]\n\n"
     "What earlier runs left on disk, read back from their run logs, as the launcher's Runs browser shows them.\n\n"
     "  scan      every run under the data root (<family>/<sim>/snapdir_NNN or <sim>/snapdir_NNN; --root, else\n"
     "            $LAMINA_DATA_ROOT) and in each --dir (custom-snapshot outputs), one per output name, newest first\n"
@@ -33,6 +37,15 @@ const char* kUsage =
     "  diagnose  the likely causes of a failed run, from the end of its log (stdin for '-' or none) and its exit codes\n"
     "  now       the DTFE / PS-DTFE runs going on this machine (wherever they were started) with their progress, the\n"
     "            runs that died and left a progress file under the data root or a --dir, and the free memory\n\n"
+    "  list      every set of grids Explore shows, by kind of simulation, box, particles, redshift and grid size:\n"
+    "            every simulation under the data root, wherever in it its grids are, and the runs in each --dir\n"
+    "  grids     the density grids of a twin's, zoom's or box's snapshots, with the PS-DTFE options its marker file\n"
+    "            gives, into RUN/snapdir_NNN, where Explore and the tools look; snapshots that have them are skipped.\n"
+    "            NNN is TNG's snapshot number at that redshift. Other options go to PS-DTFE (default: --grid 512\n"
+    "            --field density_a velocity_a)\n"
+    "  place     where 'grids' would write those of one snapshot file, for a script that runs PS-DTFE itself:\n"
+    "            prints the output name and makes its folder (--dry-run: not); --settings writes the settings beside them that tell\n"
+    "            Explore the box, the redshift and the particles\n\n"
     "--json prints every field of each record (its settings, notes, outputs, the attempt after it) as JSON.";
 
 std::string pad(const std::string& s, size_t w) {
@@ -235,6 +248,9 @@ int run_runs(int argc, char** argv) {
         if (mode == "log") return cmd_log(argc - 1, argv + 1);
         if (mode == "diagnose") return cmd_diagnose(argc - 1, argv + 1);
         if (mode == "now") return cmd_now(argc - 1, argv + 1);
+        if (mode == "list") return run_runs_list(argc - 1, argv + 1);
+        if (mode == "grids") return run_runs_grids(argc - 1, argv + 1);
+        if (mode == "place") return run_runs_place(argc - 1, argv + 1);
         if (mode == "parse") return cmd_parse();
     }
     return cmd_scan(argc, argv);

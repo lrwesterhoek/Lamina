@@ -38,7 +38,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
             double const pre = autoTuneBytesPerCell(*f, ps, 0) - E - sumG - ( massFx ? R : 0. ) - faceRf
                              + 2.*sumG + ( massFx ? 8. : 0. ) + faceW + double(sizeof(int));
             alloc( pre );
-            peak = std::max( peak, live + loopBytes );   // the deposit's loop, then its copies and lists are freed
+            peak = std::max( peak, live + loopBytes + mapCell*cells );   // the deposit's loop, then its copies and lists are freed
             for (double const g : G) { alloc( g ); release( 2.*g ); }
             if ( faceRf > 0. )   // fx.faceS, faceN, faceP, faceR, faceM: each one's Real grid beside its words, the words then freed
                 for (double const c : { autoTuneFaceOn( *f, ps ) ? double(noVelComp) : 0., autoTuneFaceOn( *f, ps ) ? 1. : 0.,
@@ -133,7 +133,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
             if ( n == 1 and not userPartitionOn and not scratchOn )
                 m += std::max( 0., oneDomainPeak( subCells, helpers + threadScratch ) - bCell*subCells );
             else
-                m += copyOne + (fxCell + fxMom + fxFace)*subCells
+                m += copyOne + (fxCell + mapCell + fxMom + fxFace)*subCells
                    + std::max( helpers, (fxCell + fxMom + faceR)*subCells );
         }
         return m;
@@ -182,7 +182,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
     {
         double most = 0., mean = 0.;
         if ( isUserSplit( n ) ) { most = spanUser; mean = spanMeanUser; }
-        else if ( n >= 2 and n <= 6 ) { most = spanCells[n]; mean = spanMean[n]; }
+        else if ( n >= 2 and n <= kPSSpanSplits ) { most = spanCells[n]; mean = spanMean[n]; }
         return ( most > 0. and mean > 0. ) ? std::min( 1., mean / most ) : 1.;
     }
     // where the share holds: the runs it was fitted on (the GPU deposit of the 3-D single build with fixed-point
@@ -344,10 +344,10 @@ struct AutoTunePSPlanner : AutoTunePSInputs
         report.maxConcurrent = std::max( c, 1 );
         // partitions in flight: never more than there are (one domain x 10 threads is ONE domain, not ten)
         int const inFlight = int( std::min( double(report.maxConcurrent), partsOf( report.partition ) ) );
-        if ( Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )   // what the plan books per partition sub-grid
+        if ( tuneDebug( u ) )   // what the plan books per partition sub-grid
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS booked sub-grid: %.0f cells (split %d, %.0f partitions)\n",
                           subGridCells( report.partition ), report.partition, partsOf( report.partition ) );
-        if ( mixed and report.partition >= 2 and Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )   // a mixed lane's terms
+        if ( mixed and report.partition >= 2 and tuneDebug( u ) )   // a mixed lane's terms
         {
             double cpu = 0., gpuPre = 0.;
             mixedLane( report.partition, cpu, gpuPre );
@@ -356,10 +356,10 @@ struct AutoTunePSPlanner : AutoTunePSInputs
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS mixed lane: cpu %.3f GB, gpu pre-lock %.3f GB, once %.3f GB, "
                           "after the lock %.3f GB\n", cpu/1.e9, gpuPre/1.e9, once/1.e9, afterLock/1.e9 );
         }
-        if ( metalActive and faceR > 0. and Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )   // a face pass's GPU lane
+        if ( metalActive and faceR > 0. and tuneDebug( u ) )   // a face pass's GPU lane
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS GPU lane grids: hold %.0f B/cell, after the hold %.0f B/cell\n",
                           gpuCellBytes(), gpuAfterHoldCellBytes( report.partition ) );
-        if ( earlyFace > 0. and Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )   // the face walk beside the GPU deposit
+        if ( earlyFace > 0. and tuneDebug( u ) )   // the face walk beside the GPU deposit
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS face walk beside the GPU deposit: face sums %.0f B/cell held "
                           "through the device call\n", earlyFace );
         // ... and those words of one partition, on the report line where they are booked (beside every lane's hold)
@@ -377,7 +377,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
             report.inFlightCap = laneShareCap( report.partition );
             laneCover = std::min( laneShareCover(), double(inFlight - 1) * report.laneOnce );   // never above whole lanes
         }
-        if ( share and laneShareOn( report.partition ) and Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )   // memorySplit's plans
+        if ( share and laneShareOn( report.partition ) and tuneDebug( u ) )   // memorySplit's plans
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS lane share: first lane %.3f GB, each other %.3f GB, spread %.3f, "
                           "share %.3f, scratch grids %.3f GB, used for 2 to %d in flight (%d planned)\n",
                           partitionBytes( report.partition )/1.e9,
@@ -408,7 +408,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
         report.reserveRecords = ptsRecordBytes;
         // one partition in flight on the GPU: its own sub-grids beside the device's hold (loneLaneSubGrids)
         double const lone = inFlight == 1 ? loneLaneSubGrids( report.partition ) : 0.;
-        if ( lone > 0. and Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )
+        if ( lone > 0. and tuneDebug( u ) )
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS one partition in flight: its own sub-grids beside the device's "
                           "hold, %.0f B/cell x %.0f cells = %.3f GB\n", bCellDeposit,
                           subGridCells( report.partition ),
@@ -433,13 +433,17 @@ struct AutoTunePSPlanner : AutoTunePSInputs
         // the start-up peak of psReserveGrids under --scratch-dir (reserveZeroFillPeak): the loop term above still chooses the
         // split; this lifts the prediction, and so the over-budget check, where that transient is the run's peak
         report.reservePeak = reserveZeroFillPeak();
+        report.fullGrids = gridTotal * std::max( bCell, bCellDeposit + normR );
+        report.loopGrids = gridTotal * bCellDeposit;
+        double const lane = ( bCellDeposit + fxCell + mapCell + fxMom + fxFace ) * subGridCells( report.partition );   // (with the deposit's words)
+        report.scratchLanes = scratchOn and lane >= scratchMinBytes ? double(inFlight) * lane : 0.;
         // the normalization: the regular part's twins and a face pass's stream-average
         // divergence beside the deposit phase's full grids (normR), no partition in flight; the loop term still
         // chooses the split, this lifts the prediction where it is the peak ('fixed' books bCell's grids: only what
         // normR adds beyond that counts)
         double const normPeak = normR > 0.
             ? fixed + ( scratchOn ? 0. : gridTotal * std::max( 0., bCellDeposit + normR - bCell ) ) : 0.;
-        if ( normR > 0. and Env::flag( "LAMINA_AUTO_TUNE_DEBUG" ) )
+        if ( normR > 0. and tuneDebug( u ) )
             std::fprintf( stderr, "AUTO-TUNE-DEBUG PS normalization: the regular part's twins and the stream "
                           "average's divergence %.0f B/cell beside the deposit phase's %.0f (bCell %.0f), %.3f GB in "
                           "all\n", normR, bCellDeposit, bCell, normPeak/1.e9 );
@@ -469,7 +473,7 @@ struct AutoTunePSPlanner : AutoTunePSInputs
         // measured on the particles: a split's partitions crop; one domain never does (psUseSubgrid is the
         // partition path's), so n = 1 books the whole grid below whatever the particles span
         if ( isUserSplit( n ) and spanUser > 0. ) return spanUser;
-        if ( not isUserSplit( n ) and n >= 2 and n <= 6 and spanCells[n] > 0. ) return spanCells[n];
+        if ( not isUserSplit( n ) and n >= 2 and n <= kPSSpanSplits and spanCells[n] > 0. ) return spanCells[n];
         double c = 1.;
         for (int d=0; d<NO_DIM; ++d)
             c *= std::min( double(outGrid[d]), double(u.gridSize[d])/double( isUserSplit( n ) ? userK[d] : n ) + 40. );
@@ -497,13 +501,15 @@ struct AutoTunePSPlanner : AutoTunePSInputs
     // ps_interpolation.cc: every partition's sub-grid is the window, merged window-local, DTFE.cpp) -- the crop
     // above is per axis, so a window spanning x and y of a 4096^2 slice would book 723^2 cells at 6^3, not 4096^2
     // -- unless the partitions crop it (windowCrop): then the largest crop measured on the particles (psPartitionSpans'
-    // window mode, n = 2 .. 6 and the user's split), else still the whole window
+    // window mode, n = 2 .. nFinest and the user's split), else still the whole window
     double subGridCells(int n) const { return u.psWindowOn ? windowSubCells( n ) : gpuSubCells( n ); }
     double windowSubCells(int n) const
     {
         if ( not windowCrop or ( n < 2 and not isUserSplit( n ) ) ) return gridTotal;
-        if ( isUserSplit( n ) ) return spanUser > 0. ? std::min( spanUser, gridTotal ) : gridTotal;
-        return ( n <= 6 and spanCells[n] > 0. ) ? std::min( spanCells[n], gridTotal ) : gridTotal;
+        double const crop = isUserSplit( n ) ? spanUser : n <= kPSSpanSplits ? spanCells[n] : 0.;
+        if ( crop > 0. ) return std::min( crop, gridTotal );
+        // (from the headers alone, ps_particle_store.h: a partition's own share of the box, as for the full grid)
+        return u.tunePlanOnly or u.psParticlesOnDisk ? std::min( gpuSubCells( n ), gridTotal ) : gridTotal;
     }
 
     // one partition's padding factor in an n^3 split (k spacings, or the Eulerian rule's floor)
@@ -636,7 +642,8 @@ inline std::optional<AutoTuneReport> AutoTunePSPlanner::irreducibleCase(int cons
                     << "selected fields), plus ";
         else
             warning << "With the grids on scratch disk, ";
-        warning << (partBytes*N)/1.e9 << " GB of particles";
+        if ( u.psParticlesOnDisk ) warning << "nothing of the particles, which stay on disk";
+        else warning << (partBytes*N)/1.e9 << " GB of particles";
         if ( nPts > 0 )
             warning << " and " << ptsBytes/1.e9 << " GB for the " << double(nPts) << " --sample-points ("
                     << ptsStreamsWhy << ")";
@@ -788,7 +795,7 @@ inline std::optional<AutoTuneReport> AutoTunePSPlanner::overBudgetCase(int const
         // partition in flight is as small as the padding allows -- partitionBytes() stops falling
         // once the padding shells dominate, so take its minimum over the validated range
         int bestN = std::max( 2, nGpuMin );
-        for (int n = bestN + 1; n <= std::max( 6, nGpuMin ); ++n)
+        for (int n = bestN + 1; n <= std::max( nFinest, nGpuMin ); ++n)
             if ( partitionBytes(n) < partitionBytes(bestN) ) bestN = n;
         u.partition.assign( NO_DIM, size_t(bestN) );
         u.partitionOn = true;
@@ -819,7 +826,7 @@ inline AutoTuneReport AutoTunePSPlanner::memorySplit(int const userC, int const 
 
     int bestN = -1, bestC = 0;
     int const nLo = autoPart ? std::max( 2, nGpuMin ) : int(u.partition[0]);
-    int const nHi = autoPart ? std::max( 6, nGpuMin ) : int(u.partition[0]);   // <=6^3 keeps auto within validated territory (unless the GPU cap needs more)
+    int const nHi = autoPart ? std::max( nFinest, nGpuMin ) : int(u.partition[0]);   // within validated territory (psFinestSplit), unless the GPU cap needs more
     for (int n=nLo; n<=nHi; ++n)
     {
         int const c = countAt( n, targetC );
@@ -831,20 +838,37 @@ inline AutoTuneReport AutoTunePSPlanner::memorySplit(int const userC, int const 
         if ( c >= std::min(targetC, n*n*n) )
             break;      // memory is not the binding constraint; smallest such n wins (fewest seams)
     }
+    // the particles on disk, and memory for no partition of these splits (or not for the user's count, as far as the split
+    // has as many): the first finer split that has it
+    int const nTried = autoPart ? std::max( nHi, nLast ) : nHi;
+    if ( nTried > nHi )
+    {
+        int const wanted = autoConc ? 1 : userC > 0 ? userC : cores, most = std::max( targetC, wanted );
+        if ( not autoConc ) bestC = countAt( bestN, most );
+        for (int n=bestN+1; n<=nTried and double(bestC) < std::min( double(wanted), partsOf( bestN ) ); ++n)
+            if ( int const c = countAt( n, most ); c > std::max( bestC, 0 ) ) { bestN = n; bestC = c; }
+    }
     if ( bestC < 1 )
     {
         // 'fixed' fits (checked above), so this is the triangulation genuinely not fitting in
         // what is left -- here the split IS the right lever, and the finest one is the best try.
         bestC = 1;
-        bestN = nHi;
+        bestN = nTried;
+        if ( u.psParticlesOnDisk and autoPart )   // (measured sub-grids: the finest need not be the smallest)
+        {
+            auto const one = [&](int const n) { return snapshotBytes( n ) + partitionBytes( n ) + parInsertBytes( n, 1 ); };
+            for (int n=nTried-1; n>=nLo; --n)
+                if ( one( n ) < one( bestN ) ) bestN = n;
+        }
         MESSAGE::Warning warning( u.verboseLevel );
         warning << "AUTO-TUNE: even a single " << bestN << "^3-split partition's triangulation is predicted to "
                 << "exceed the " << (budget - fixed)/1.e9 << " GB left after the full-grid accumulators ("
                 << (gridTotal*bCell)/1.e9 << " GB)";
         if ( particleBytes > 0. ) warning << " and particles (" << particleBytes/1.e9 << " GB)";
         warning << "; running with "
-                << "--max-concurrent 1 at the finest split. Expect swapping; a finer --partition than "
-                << nHi << "^3 may still help";
+                << "--max-concurrent 1 at " << ( bestN == nTried ? "the finest split" : "the split with the smallest partitions" )
+                << ". Expect swapping; a finer --partition than "
+                << nTried << "^3 may still help";
         // ... and so may the per-tetrahedron gradient, which leaves out the face sums
         if ( std::string const face = faceGradientWayOut(); not face.empty() )
             warning << ", and so may the per-tetrahedron gradient: " << face;

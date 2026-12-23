@@ -155,6 +155,19 @@ add 27 cubes: 116 GB at 1024^3 float32.
 ./lamina meanfield --extra "potential helmholtz tidal" /path/to/data/TNG100/TNG100-3-Dark/snapdir_099/ps_output1024
 ```
 
+## Every run in Explore
+
+Explore looks through the whole data root, and through the folders runs on snapshots of your own wrote to. It lists every
+run with grids, whatever its folder is called, so nothing has to be opened by hand. The *Simulation* menu has a heading
+for each kind: TNG, twins, 1 Gpc boxes, cluster zooms, box sets, Quijote and other simulations, then your own snapshots
+and opened files. Within a kind the runs are ordered by box, then particles, finest first; the *Output* menu has the finest
+grid first.
+
+*All Runs…* below the menus (Ctrl+Shift+L, in the Explore menu) opens a table with a row for each set of grids: kind,
+simulation, box, particles, redshift, snapshot, grid, method, output, size, date and folder. A click on a heading sorts
+it, the line above it filters by words from any column (`twin 1024 curved`), and a double click shows that run in
+Explore. New runs go beside the box they belong to: [where runs go](tng.md#where-runs-go).
+
 ## Explore's zoom and the streams at a point
 
 A drag on the map (or on a figure-grid panel's square) offers one choice: *Magnify* (the picture, instant), *Point

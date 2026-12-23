@@ -605,12 +605,12 @@ void HDF5_countGadgetParticleNumber(std::string filenameRoot,
 
 
 
-// Reads the Gadget header for one snapshot and initializes the corresponding userOptions values.
-void HDF5_initializeGadget(std::string filename,
-                           Read_data<Real> *readData,
-                           User_options *userOptions,
-                           Gadget_header *gadgetHeader,
-                           size_t *noParticles)
+// Reads the Gadget header for one snapshot, initializes the corresponding userOptions values and counts the particles of
+// the requested species.
+void HDF5_gadgetCounts(std::string filename,
+                       User_options *userOptions,
+                       Gadget_header *gadgetHeader,
+                       size_t *noParticles)
 {
     MESSAGE::Message message( userOptions->verboseLevel );
     std::string fileName = filename;
@@ -653,9 +653,43 @@ void HDF5_initializeGadget(std::string filename,
             << " particle data from the input file. These particles are made from the particle species: "
             << MESSAGE::cMagenta() << numberTotalParticles[0] << " + "  << numberTotalParticles[1] << " + "  << numberTotalParticles[2] << " + "  << numberTotalParticles[3] << " + "  << numberTotalParticles[4] << " + "  << numberTotalParticles[5]
             << MESSAGE::cReset() << " .\n" << MESSAGE::Flush;
-    
-    
-    
+}
+
+
+// Checks that the 'readParticleData' and 'readParticleSpecies' options make sense for these 'noParticles' particles.
+void HDF5_checkGadgetSelection(User_options const *userOptions,
+                               size_t const noParticles)
+{
+    if ( not userOptions->readParticleData[0] )
+        throwError( "The program needs the particle position information to be able to interpolate the fields on a grid. Please add '1' to the integer number giving the data blocks to be read from the input Gadget snapshot." );
+    if ( not userOptions->readParticleData[1] )
+    {
+        MESSAGE::Warning warning( userOptions->verboseLevel );
+        warning << "You selected not to read the Gadget particle masses. This means that the program will treat all particles as having the same weight (mass)." << MESSAGE::EndWarning;
+    }
+    if ( noParticles<=0 )
+        throwError( "Please select again the particle species that you would like to read from the Gadget file. There are no particles in the current selection!" );
+#ifdef SCALAR
+    int noScalars = 0;
+    for (size_t i=3; i<userOptions->readParticleData.size(); ++i)
+        if ( userOptions->readParticleData[i] )
+            noScalars += 1;
+    if ( noScalars>NO_SCALARS )
+        throwError( "You asked for too many scalars to be read from the file using the input data option. Either ask for less scalar quantities or increase the number of scalar field components using the Makefile option '-DNO_SCALARS'. You asked for ", noScalars, " scalar components, but 'NO_SCALARS' is only ", NO_SCALARS, "." );
+#endif
+}
+
+
+
+// ... and allocates the general reader's arrays for them.
+void HDF5_initializeGadget(std::string filename,
+                           Read_data<Real> *readData,
+                           User_options *userOptions,
+                           Gadget_header *gadgetHeader,
+                           size_t *noParticles)
+{
+    HDF5_gadgetCounts( filename, userOptions, gadgetHeader, noParticles );
+
     // allocate memory for the particle data
     if ( userOptions->readParticleData[0] )
         readData->position( *noParticles );
@@ -678,22 +712,7 @@ void HDF5_initializeGadget(std::string filename,
     readData->_particleIDs.resize( *noParticles );  // for ID-based Lagrangian matching
 #endif
 
-
-
-    // check that the 'readParticleData' and 'readParticleSpecies' options make sense
-    if ( not userOptions->readParticleData[0] )
-        throwError( "The program needs the particle position information to be able to interpolate the fields on a grid. Please add '1' to the integer number giving the data blocks to be read from the input Gadget snapshot." );
-    if ( not userOptions->readParticleData[1] )
-    {
-        MESSAGE::Warning warning( userOptions->verboseLevel );
-        warning << "You selected not to read the Gadget particle masses. This means that the program will treat all particles as having the same weight (mass)." << MESSAGE::EndWarning;
-    }
-    if ( (*noParticles)<=0 )
-        throwError( "Please select again the particle species that you would like to read from the Gadget file. There are no particles in the current selection!" );
-#ifdef SCALAR
-    if ( noScalars>NO_SCALARS )
-        throwError( "You asked for too many scalars to be read from the file using the input data option. Either ask for less scalar quantities or increase the number of scalar field components using the Makefile option '-DNO_SCALARS'. You asked for ", noScalars, " scalar components, but 'NO_SCALARS' is only ", NO_SCALARS, "." );
-#endif
+    HDF5_checkGadgetSelection( userOptions, *noParticles );
 }
 
 

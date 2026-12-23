@@ -32,11 +32,13 @@ static void psCellStreamsBegin(DTFE_State &state, User_options &userOptions)
     {
         // the face labels come from the particle IDs: a reader without IDs leaves them 0, so number the particles
         bool anyId = false;
+        if ( auto const &store = state.options.psParticleStore ) store->numbered = not store->anyID and store->N > 1;
         for (Particle_data &p : state.particles) if ( p.particleID() != 0 ) { anyId = true; break; }
         if ( !anyId && state.particles.size() > 1 )
             for (size_t i = 0; i < state.particles.size(); ++i) state.particles[i].particleID() = uint64_t( i ) + 1;
     }
-    double const n = std::cbrt( double( std::max<size_t>( state.particles.size(), 1 ) ) );
+    size_t const N = state.options.psParticlesDeferred ? state.options.psPresetN : state.particles.size();
+    double const n = std::cbrt( double( std::max<size_t>( N, 1 ) ) );
     double const lag = std::max( Env::real( "LAMINA_CELL_STREAMS_LAG", 0.5 ), 1e-3 );
     S.nc = size_t( std::max( 1., std::floor( n / lag ) ) );
     for (int d = 0; d < 3; ++d)

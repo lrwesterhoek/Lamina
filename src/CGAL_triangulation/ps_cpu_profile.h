@@ -4,7 +4,7 @@
      filter   psFilterCell: ownership, hull, wrap, (early window cull), edge matrix, degeneracy, inverse
      mass     the tet mass, the caustic analysis (cusp ring included), the halo-release test, markFlipped
      span     the bbox, the grid/window span tests, the velocity gradient, the clip window and r3d's tet
-     clip     exactSweep (r3d clipping and the moments of every piece)
+     clip     exactSweep (r3d clipping and the moments of every piece), or --ps-map's deposit from the edges (map_sweep.h)
      flip     a folded tet's flipped-cell flags near its pieces (the full walk stays in 'mass')
      shares   the normalization and the fixed-point adds of the shares (and the face sums)
      sampled  the sampled path (a tet with no clipped piece outside --grid-window, --ps-halo-release)

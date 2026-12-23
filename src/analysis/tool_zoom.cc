@@ -29,6 +29,7 @@
 #include "halo_so.h"
 #include "h5util.h"
 #include "keep_awake.h"
+#include "run_layout.h"
 #include "spectral.h"
 #include "theory.h"
 #include "tools.h"
@@ -541,7 +542,7 @@ int run_zoom(int argc, char** argv) {
         ("trace", po::value(&o.trace), "the same in R200c of the cluster (default 5)")
         ("refine", po::value(&o.refine), "times the twin's particles per axis: 2, 4 (default) or 8")
         ("redshifts", po::value(&o.redshifts), "output redshifts, comma separated (default 0)")
-        ("out,o", po::value(&o.out), "the zoom's folder (default <twin folder>/zoom_halo<N>_<refine>x)")
+        ("out,o", po::value(&o.out), "the zoom's folder (default beside the twin: <twin folder>-zoom-halo<N>-<refine>x)")
         ("softening", po::value(&o.soft), "comoving softening in mean spacings of each kind of particle (default 1/60)")
         ("mesh", po::value(&o.mesh), "cells a side of the mesh for the smooth part of gravity (default: by size)")
         ("zoom-seed", po::value(&o.seed), "the seed of the added small-scale waves (default 1)")
@@ -716,7 +717,7 @@ int run_zoom(int argc, char** argv) {
 
         // ---- the folder
         const std::string name = rank ? "halo" + std::to_string(rank) : "x" + gn(centre[0]) + "_y" + gn(centre[1]) + "_z" + gn(centre[2]);
-        const fs::path dir = o.out.empty() ? root / ("zoom_" + name + "_" + std::to_string(o.refine) + "x")
+        const fs::path dir = o.out.empty() ? fs::path(root.string() + "-zoom-" + name + "-" + std::to_string(o.refine) + "x")
                                            : fs::absolute(o.out).lexically_normal();
         if (dir == root) throw std::runtime_error("the zoom needs a folder of its own");
         if (fs::exists(dir / "output") && !snapshots_in(dir / "output").empty())
@@ -789,11 +790,13 @@ int run_zoom(int argc, char** argv) {
         {
             const double half = cluster ? 2.5 * cluster->r200 : radius;
             const int64_t grid = std::min<int64_t>(65536, std::llround(p.box / (half / 128.)));
-            std::string w;
+            std::vector<double> edges;
             for (size_t d = 0; d < 3; ++d) {
                 const double lo = centre[d] - half < 0. ? centre[d] - half + p.box : centre[d] - half;
-                w += " " + gn(lo, 7) + " " + gn(lo + 2. * half, 7);
+                edges.push_back(lo), edges.push_back(lo + 2. * half);
             }
+            std::string w;
+            for (const double e : runs::cube_window(edges, p.box, grid)) w += " " + gn(e, 9);
             // (a zoom's own snapshots carry the lattice sites; Gadget-4's do not)
             json::array wj;
             std::istringstream ws(w);

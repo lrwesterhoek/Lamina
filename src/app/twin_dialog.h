@@ -34,7 +34,9 @@ struct TwinSettings {
 };
 int twin_particles_default(const std::string& choice);    // the -3 run's count, rounded to even (lamina twin's presets)
 std::string twin_sim_of(const std::string& choice);       // --sim of a choice in the list ("Gpc-910" is Gpc at 910^3)
-std::string twin_folder_default(const std::string& sim, int particles, int boxes = 1);   // ~/DTFE-output/twin-<sim>-<n>, or boxes-<sim>-<n>
+// beside the box it is a twin of: <data root>/TNG300/TNG300-twin-624, Gpc/Gpc-910, a set TNG300/TNG300-box-set-624
+// (run_layout.h; ~/DTFE-output/<name> without a data root)
+std::string twin_folder_default(const std::string& data_root, const std::string& sim, int particles, int boxes = 1);
 std::string twin_ics_guess(const std::string& data_root, const std::string& sim);   // the -3-Dark run's ICs, if found
 std::vector<std::string> twin_snapshots(const std::string& folder);   // <folder>/output/snapshot_*.hdf5, in order
 JobToRun twin_job(const TwinSettings& t, const std::string& lamina);

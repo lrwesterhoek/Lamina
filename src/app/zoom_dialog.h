@@ -24,7 +24,7 @@ struct ZoomSettings {
     int halo = 1, refine = 4;
     std::vector<std::string> argv(const std::string& lamina) const;    // lamina zoom <twin> --halo ...
 };
-std::string zoom_folder_default(const std::string& twin, int halo, int refine);   // lamina zoom's own: <twin>/zoom_halo1_4x
+std::string zoom_folder_default(const std::string& twin, int halo, int refine);   // lamina zoom's own, beside the twin: <twin>-zoom-halo1-4x
 JobToRun zoom_job(const ZoomSettings& z, const std::string& lamina);              // goes on with a run that stopped
 
 class ZoomDialog : public QDialog {

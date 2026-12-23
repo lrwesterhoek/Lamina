@@ -444,11 +444,10 @@ OutputInput find_output(const std::string& path_in, const InputOverrides& ov) {
             const double bm = *box / 1000.0;
             in.rho_bar = *np * m / (bm * bm * bm);
         }
-        const std::string dn = dir.filename().generic_string();
-        if (dn.rfind("snapdir_", 0) == 0) {
-            in.snap = dn.substr(8);
-            in.sim = dir.parent_path().filename().generic_string();
-        }
+    }
+    if (const std::string dn = dir.filename().generic_string(); dn.rfind("snapdir_", 0) == 0) {
+        in.snap = dn.substr(8);
+        in.sim = dir.parent_path().filename().generic_string();
     }
     if (ov.region) lohi = *ov.region;
     else if (ov.box_mpc) {

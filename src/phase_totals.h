@@ -16,7 +16,7 @@
 namespace PhaseTotals
 {
 struct Entry { double seconds = 0.; long count = 0; };
-inline std::map<std::string, Entry> &registry() { static std::map<std::string, Entry> r; return r; }
+inline std::map<std::string, Entry> &registry() { static auto &r = *new std::map<std::string, Entry>; return r; }   // (never freed: threads may add while exit() runs)
 inline std::mutex &mutex() { static std::mutex m; return m; }
 
 // adds one timed stage (called by printComputationTime for every stage it reports)

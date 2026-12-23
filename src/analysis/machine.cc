@@ -13,6 +13,7 @@
 #include <set>
 #include <sstream>
 
+#include "run_layout.h"
 #include "util.h"
 #include "../env_knobs.h"
 
@@ -100,23 +101,6 @@ std::string path_name(const std::string& p) {
     }
     // a path that is only '/' parts has the name ''
     return last;
-}
-
-bool is_dir(const std::string& p) {
-    struct stat st;
-    return ::stat(p.c_str(), &st) == 0 && S_ISDIR(st.st_mode);
-}
-
-std::vector<std::string> list_dir(const std::string& d) {
-    std::vector<std::string> out;
-    DIR* dir = ::opendir(d.c_str());
-    if (!dir) return out;
-    while (const dirent* e = ::readdir(dir)) {
-        const std::string n = e->d_name;
-        if (n != "." && n != "..") out.push_back(n);
-    }
-    ::closedir(dir);
-    return out;
 }
 
 std::string join(const std::string& a, const std::string& b) { return a == "." ? b : a + "/" + b; }
@@ -431,35 +415,13 @@ std::vector<RunningEntry> running_now(const std::vector<std::string>& files, con
 std::vector<std::string> progress_files(const std::string& data_root, const std::vector<std::string>& extra_dirs) {
     std::set<std::string> found;
     const std::string sfx = runlog::kProgressSuffix;
-    auto in_snapdirs = [&](const std::string& simdir) {      // <simdir>/snapdir_*/*.runlog.progress
-        for (const auto& sd : list_dir(simdir)) {
-            if (sd.compare(0, 8, "snapdir_") != 0) continue;
-            const std::string sdp = join(simdir, sd);
-            if (!is_dir(sdp)) continue;
-            for (const auto& f : list_dir(sdp))
-                if (ends_with_s(f, sfx)) found.insert(join(sdp, f));
-        }
+    auto progress = [&](const std::string& name) { return ends_with_s(name, sfx); };
+    auto look = [&](const std::string& top, int depth) {
+        for (const auto& f : runs::search(top, depth, progress))
+            for (const auto& name : f.files) found.insert(join(f.dir, name));
     };
-    if (!py_strip(data_root).empty()) {
-        const std::string root = py_path(runlog::expand_user(py_path(data_root)));
-        if (is_dir(root)) {
-            for (const auto& a : list_dir(root)) {
-                const std::string ap = join(root, a);
-                if (!is_dir(ap)) continue;
-                in_snapdirs(ap);
-                for (const auto& b : list_dir(ap)) {
-                    const std::string bp = join(ap, b);
-                    if (is_dir(bp)) in_snapdirs(bp);
-                }
-            }
-        }
-    }
-    for (const auto& d0 : extra_dirs) {
-        const std::string d = py_path(d0);
-        if (!is_dir(d)) continue;
-        for (const auto& f : list_dir(d))
-            if (ends_with_s(f, sfx)) found.insert(join(d, f));
-    }
+    if (!py_strip(data_root).empty()) look(data_root, runs::kSearchDepth);
+    for (const auto& d : extra_dirs) look(d, 3);
     std::vector<std::string> out(found.begin(), found.end());
     std::stable_sort(out.begin(), out.end(),
                      [](const std::string& a, const std::string& b) { return path_parts(a) < path_parts(b); });

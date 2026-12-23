@@ -279,7 +279,9 @@ void JobTabs::load_into_widgets() {
     ow.cusps->setChecked(c.caustic_cusps);
     o_points_->setText(qs(c.sample_points));
     o_pvg_->setChecked(c.pts_vel_grad);
-    o_window_->setText(qs(g_join(c.window)));
+    QStringList window;                          // (to a small part of a cell of a fine grid)
+    for (const double v : c.window) window << QString::number(v, 'g', 10);
+    o_window_->setText(window.join(' '));
     o_pstream_->setChecked(c.per_stream);
     o_pids_->setChecked(c.per_stream_ids);
     o_halo_->setValue(c.halo_release());

@@ -125,7 +125,8 @@ def redshift_table(sim: str, root=None) -> dict:
 def catalogue_args() -> list:
     """The void catalogue's settings for lamina, as this process has them: the smoothing (config, as --smooth /
     --smooth-mpc / LAMINA_SMOOTH_MPC set it; nothing when it is lamina's own default, 10 cells of a 512^3 grid of the
-    box with its footprint, else --smooth-mpc and --footprint) and the gate (LAMINA_VOID_GATE)."""
+    box with its footprint, else --smooth-mpc, and --footprint when it is not the one that goes with the smoothing) and
+    the gate (LAMINA_VOID_GATE)."""
     from . import config, settings
     gate = ["--gate", settings.void_gate()]
     sigma = float(settings.smoothing_length_mpc())
@@ -133,7 +134,10 @@ def catalogue_args() -> list:
     lam_fp = config.footprint_for(round(lam / float(config.CELL_SIZE), 9))
     if abs(sigma - lam) <= 1e-9 * lam and int(config.FOOTPRINT_SIZE) == int(lam_fp):
         return gate
-    return ["--smooth-mpc", repr(sigma), "--footprint", str(int(config.FOOTPRINT_SIZE))] + gate
+    # a footprint that follows the smoothing is left to lamina: it takes it in the cells of the grid at hand, while
+    # config's cells are those of a 512^3 grid (on 1024^3 cells that would be half the window, and more minima)
+    follows = config.footprint_for(round(sigma / float(config.CELL_SIZE), 9)) == int(config.FOOTPRINT_SIZE)
+    return ["--smooth-mpc", repr(sigma)] + ([] if follows else ["--footprint", str(int(config.FOOTPRINT_SIZE))]) + gate
 
 
 # the catalogue's yes/no columns, stored as 0/1 bytes: read back as booleans (a uint8 array would index by position)

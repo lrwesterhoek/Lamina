@@ -125,6 +125,32 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     // LAMINA_MASS_AUDIT=1: the input mass (the global array holds the originals only here; it is freed
     // before the merge is normalized) and fresh run totals (ps_mass_audit.h)
     double auditInputMass = 0.;
+    // the particles on disk (ps_particle_store.h): the partitions' predicted costs from its sample, then the split
+    std::vector<double> storeCost;
+    auto splitStore = [&]()
+    {
+        PSParticleStore *const store = state.options.psParticleStore.get();
+        if ( store == nullptr ) return;
+        auditInputMass = store->totalMass;
+        storeCost = psPartitionCosts( store->sample, plan, state.options );
+        std::vector<Real> lo[NO_DIM], hi[NO_DIM];   // each axis's slabs: a partition's padded box is their product
+        int stride = totalPartitions;
+        for (int d=0; d<NO_DIM; ++d)
+        {
+            stride /= int( plan.grid[d] );
+            for (int i=0; i<int( plan.grid[d] ); ++i)
+            {
+                Box lagRegion, lagPadded;
+                plan.regions( i*stride, lagRegion, lagPadded );
+                lo[d].push_back( lagPadded[2*d] );
+                hi[d].push_back( lagPadded[2*d+1] );
+            }
+        }
+        store->split( lo, hi, plan.eulerLen );
+        for (int i=0; i<2*NO_DIM; ++i) plan.lagExtent[i] = store->lagExtent[i];
+        plan.lagExtentKnown = true;
+    };
+    splitStore();
     if ( PSMassAudit::on() )
     {
         for (Particle_data &p : state.particles) auditInputMass += double( p.weight() );
@@ -239,13 +265,15 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     std::vector<char> skipPartition( size_t(totalPartitions), 0 );
     int nSkipped = 0;
     psWindowSkips( state, plan, partitionOptions, totalPartitions, message, skipPartition, nSkipped );
+    bool const storeBefore = state.options.psParticleStore != nullptr;
     psReadDeferredParticles( state, userOptions, plan, partitionOptions, totalPartitions, message, skipPartition );
+    if ( not storeBefore ) splitStore();   // (opened only now)
     // LAMINA_CACHED_PARTITION_GB=X: a --grid-window run whose every partition comes from the tessellation cache (the
     // snapshot not read) books at most X GB per partition in flight in the memory gate and the staged merge, instead of
     // the tuner's lane, which is a BUILD's. On TNG100-3-Dark 2048^3 32-slice windows the gate booked 24.3 GB a partition
     // and so ran one at a time, while three in flight took 30 GB of footprint in all (lamina stack sets it for its
     // exact stacks). A run that builds or reads anything keeps the tuner's booking, and so does one it books lower.
-    if ( state.options.psParticlesDeferred and state.options.psPartitionBytes > 0. )
+    if ( state.options.psParticlesDeferred and not state.options.psParticleStore and state.options.psPartitionBytes > 0. )
         if ( double const gb = Env::real( "LAMINA_CACHED_PARTITION_GB", 0. ); gb > 0. and gb * 1.e9 < state.options.psPartitionBytes )
         {
             message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " memory gate: " << gb
@@ -264,13 +292,53 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     if ( checkpoint.resumed )
         for (int pi=0; pi<totalPartitions; ++pi)
             if ( checkpoint.merged[size_t(pi)] and not skipPartition[size_t(pi)] ) { skipPartition[size_t(pi)] = 1; ++nSkipped; }
+    // the particle store: the partitions to compute whose tessellation is not cached, written in the order of the loop
+    if ( PSParticleStore *const store = state.options.psParticleStore.get() )
+    {
+        std::vector<int> load;
+        for (int pi=0; pi<totalPartitions; ++pi)
+        {
+            if ( skipPartition[size_t(pi)] ) continue;
+            Box lagRegion, lagPadded;
+            plan.regions( pi, lagRegion, lagPadded );
+            if ( state.options.tessellationCacheDir.empty() or not psTessellationCached( partitionOptions( lagRegion ) ) ) load.push_back( pi );
+        }
+        // what else goes to disk: under '--scratch-dir' the full grids not there yet (some are made by the first merge) or not
+        // written, and those of the partitions in flight; a checkpoint, with the sample points' records, and the outputs after
+        // it (partition_checkpoint.h ROOM)
+        std::vector<PSParticleStore::Claim> claims;
+        if ( double const live = double( ScratchAlloc::scratchLiveBytes() ); not state.options.scratchDir.empty() and live > 0. )
+        {
+            double const unwritten = double( ScratchAlloc::scratchUnwrittenBytes() );
+            claims.push_back( { state.options.scratchDir, std::max( unwritten, state.options.psFullGrids - live + unwritten ) + state.options.psScratchLanes, true } );
+        }
+        if ( checkpoint.on )
+        {
+            double const grids = std::max( state.options.psLoopGrids, PSMergeStaging::subgridBytes( *uQuantities ) + PSMergeStaging::subgridBytes( *aQuantities ) );
+            claims.push_back( { outputStageDirOf( checkpoint.dir ), 2. * ( grids + state.options.psReserveRecords ) + 2.e9, false } );
+        }
+        if ( not store->begin( load, claims, userOptions.verboseLevel ) )
+        {
+            MESSAGE::Warning warning( userOptions.verboseLevel );
+            warning << "No folder " << ( store->refusal.empty() ? "has room for" : "takes" ) << " the particle store beside the run's other files"
+                    << ( store->refusal.empty() ? "" : " (" + store->refusal + ")" ) << ". The particles are read into memory after all: "
+                    << "expect swapping. '--particle-store DIR' names another folder." << MESSAGE::EndWarning;
+            psReadLate( userOptions, state.particles );
+            if ( store->numbered )
+                for (size_t i=0; i<state.particles.size(); ++i) state.particles[i].particleID() = uint64_t( i ) + 1;
+            psUnwrapEulerian( state.particles, state.options );
+            state.options.psParticlesDeferred = userOptions.psParticlesDeferred = false;
+            state.options.psParticleStore.reset();
+            userOptions.psParticleStore.reset();
+        }
+    }
     // progress + ETA; updated only under mergeMutex (dtfe/ps_partition_loop.cc) so it is race-free. The ETA weights
     // each partition by a predicted cost instead of counting partitions: the deposit time per partition is heavy-tailed
     // and the costly cluster partitions sit together in index order, so elapsed x remaining/done can be far off.
     PSProgress progress;
     progress.toProcess = std::max( 1, totalPartitions - nSkipped );
     progress.loopStart = std::chrono::steady_clock::now();
-    progress.partCost = psPartitionCosts( state.particles, plan, state.options );
+    progress.partCost = storeCost.empty() ? psPartitionCosts( state.particles, plan, state.options ) : storeCost;
     for (int pi=0; pi<totalPartitions; ++pi)
         if ( not skipPartition[size_t(pi)] ) progress.costTotal += progress.partCost[size_t(pi)];
     runProgressPhase( "partitions", 0, progress.toProcess );
@@ -305,7 +373,9 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     // (in completion order orderedMerge is false -- no partition waits for its turn, so the gate
     // needs no ordered mode: it waits while any partition is in flight, which the dynamic schedule makes the same
     // set, every one in flight being lower-numbered)
-    PartitionMemoryGate memoryGate( psConcurrency > 1 ? state.options.psPartitionBytes : 0., merge.orderedMerge );
+    // (index order with the particle store too: a round of it waits for the partitions of the one before)
+    PartitionMemoryGate memoryGate( psConcurrency > 1 ? state.options.psPartitionBytes : 0.,
+                                    merge.orderedMerge or state.options.psParticleStore != nullptr );
     if ( dynamicConc )
     {
         memoryGate.dynamic = true;
@@ -413,9 +483,21 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
         if ( P.opt.psUseMetal and not gpuLive and depositsOnCpu( pi ) ) P.opt.psUseMetal = false;   // (--gpu-share, above; live: the deposit)
         P.cacheOnly = not P.skipped and not state.options.tessellationCacheDir.empty()
                       and psTessellationCached( P.opt );
-        if ( not P.skipped and not P.cacheOnly and state.options.psParticlesDeferred )
+        PSParticleStore *const store = state.options.psParticleStore.get();
+        if ( not P.skipped and not P.cacheOnly and state.options.psParticlesDeferred and store == nullptr )
             throwError( "internal: a partition needs its particles, but they were not read (the globals record path)." );
-        if ( not P.skipped and not P.cacheOnly )
+        if ( store != nullptr and not P.skipped )
+        {   // its own particles from the disk, then the same selection on them (cached since the store was written: not needed)
+            std::vector<Particle_data> mine;
+            store->load( pi, P.cacheOnly ? nullptr : &mine );
+            if ( not P.cacheOnly )
+            {
+                psUnwrapEulerian( mine, state.options );
+                findParticlesInBoxLagrangianPeriodic( mine, &P.part, lagPadded, plan.eulerLen, plan.periodicCopies, 0,
+                                                      plan.selectionExtent(), store->N );
+            }
+        }
+        else if ( not P.skipped and not P.cacheOnly )
             findParticlesInBoxLagrangianPeriodic( state.particles, &P.part, lagPadded,
                                                   plan.eulerLen, plan.periodicCopies, 0, plan.selectionExtent() );
         // an empty (or skipped) partition builds nothing but still takes its turn in the ordered merge
@@ -558,6 +640,7 @@ static void psPartitionedRun(DTFE_State &state, vector<Sample_point> &samples, U
     // every partition copied its own particles (tempPart); the global array is not needed by
     // the normalization, post-processing or write phases -- free its memory now
     std::vector<Particle_data>().swap( state.particles );
+    if ( state.options.psParticleStore ) state.options.psParticleStore->close();
 
     psNormalizeMoments( state, uQuantities, aQuantities, auditInputMass );
 

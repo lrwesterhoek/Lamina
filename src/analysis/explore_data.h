@@ -1,6 +1,6 @@
-// The data side of the Explore tab (tests/reference/gui/grids.py), no Qt: the field tables, which runs have grids (the TNG
-// layout under the data root and the custom-snapshot output folders), and what each run's grids are (dimension,
-// cells, precision, box, redshift, the fields a map can show and how their velocity derivatives are meant).
+// The data side of the Explore tab (tests/reference/gui/grids.py), no Qt: the field tables, which runs have grids (every
+// simulation under the data root, run_layout.h, and the custom-snapshot output folders), and what each run's grids are
+// (dimension, cells, precision, box, redshift, the fields a map can show and how their velocity derivatives are meant).
 #pragma once
 #include <cstdint>
 #include <map>
@@ -10,6 +10,8 @@
 #include <vector>
 
 #include <boost/json.hpp>
+
+#include "run_layout.h"
 
 namespace lamina::explore {
 
@@ -63,6 +65,8 @@ public:
     std::string root, dir, prefix, title, sim;
     std::string group;                                    // '' (by sim: a simulation or the custom snapshots), or
                                                           // kGroupOpened: opened by hand (Open Output…)
+    std::shared_ptr<const runs::Run> run;                 // the simulation: its kind, box and particles (null: custom)
+    json::object implied;                                 // a run's grids without a sidecar: what its marker file tells
     std::optional<int64_t> snap;
     int dim = 3;
     int64_t n = 0;
@@ -125,6 +129,7 @@ std::optional<double> custom_redshift(const json::object& settings);
 // the first menu's entries of outputs without a simulation (explore.py GROUP_CUSTOM, GROUP_OPENED)
 inline constexpr const char* kGroupCustom = "Custom snapshots";
 inline constexpr const char* kGroupOpened = "Opened files";
+inline constexpr const char* kCustomFolder = "Custom";      // in the data root: the grids of the user's own snapshots
 // the first menu's entry an output belongs to: its simulation, else its group (opened by hand), else the custom snapshots
 std::string output_group(const OutputSet& o);
 // Open Output (explore._open_other, extended: Luuk's choice of 16 Dec): the output a file belongs to -- any of its grid
@@ -135,7 +140,20 @@ std::vector<std::string> output_roots_in(const std::string& folder);
 // an output opened by hand: its sidecar's box, redshift and dimension (titled 'opened · <dir>/<prefix>'); falsy when no
 // grid next to it can be read
 std::shared_ptr<OutputSet> opened_output(const std::string& root);
-// (menu title, run) for every run with grids: the TNG layout under the data root, then the custom output folders
+// "PS-DTFE", "PS-DTFE, curved cells", "DTFE": how the grids were made, for the table of all runs
+std::string method_label(const OutputSet& o);
+int64_t output_bytes(const OutputSet& o);                 // of its grid files
+double output_date(const OutputSet& o);                   // when the first one was written, seconds since 1970 (0: gone)
+// the kind of simulation an output belongs to, and the menus' order: its kind, box, particles (finest first) and name;
+// then the snapshot, the grid (finest first) and PS-DTFE before standard DTFE
+runs::Kind output_kind(const OutputSet& o);
+bool output_less(const OutputSet& a, const OutputSet& b);
+// the simulations of these outputs in that order, one output of each (the first menu's entries)
+std::vector<std::shared_ptr<const OutputSet>> output_sims(const std::vector<std::shared_ptr<const OutputSet>>& outputs);
+// one number or place per snapshot of a run: the snapshot's number, else its redshift, else its folder
+std::string output_moment(const OutputSet& o);
+// (menu title, run) for every run with grids: every simulation under the data root, wherever in it its grids are, then
+// the custom output folders and the runs in them
 std::vector<std::pair<std::string, std::shared_ptr<OutputSet>>> find_outputs(const std::string& data_root,
                                                                              const std::vector<std::string>& extra_dirs);
 bool sim_less(const std::string& a, const std::string& b);                  // sim_sort_key order

@@ -73,13 +73,16 @@ void findParticlesInBoxLagrangianPeriodic(std::vector<Particle_data> &p,
                                           Real const eulerLen[],
                                           bool const periodic,
                                           int verboseLevel,
-                                          Real const *lagExtent = nullptr)
+                                          Real const *lagExtent = nullptr,
+                                          size_t const noAll = 0)
 {
     MESSAGE::Message message( verboseLevel );
     message << "Finding particles (with on-the-fly periodic images) with Lagrangian positions in box " << paddedBox.print() << " ... " << MESSAGE::Flush;
     // the reserve: the padded box's share of the particles (whose Lagrangian positions fill their extent nearly uniformly),
     // and a margin (a quarter of them without the extent): a full-size reserve under '--scratch-dir' would be a scratch file per partition.
-    size_t guess = p.size() / 4;
+    // 'noAll': the count of all particles when p holds only those that reach the box (ps_particle_store.h)
+    size_t const noParticles = noAll > 0 ? noAll : p.size();
+    size_t guess = noParticles / 4;
     if ( lagExtent )
     {
         double share = 1.;
@@ -89,7 +92,7 @@ void findParticlesInBoxLagrangianPeriodic(std::vector<Particle_data> &p,
             double const width = double( paddedBox.coords[2*d+1] ) - double( paddedBox.coords[2*d] );
             if ( span > 0. ) share *= std::min( periodic ? 3. : 1., std::max( 0., width / span ) );
         }
-        guess = std::min( size_t( 1.15 * share * double( p.size() ) ) + 1024, p.size() * ( periodic ? 27u : 1u ) );
+        guess = std::min( size_t( 1.15 * share * double( noParticles ) ) + 1024, p.size() * ( periodic ? 27u : 1u ) );
     }
     output->reserve( guess );
 

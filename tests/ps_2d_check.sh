@@ -34,6 +34,16 @@ RUN "$TMP/pan_vm"  ./PS-DTFE-2d "$TMP/pan.hdf5" "$TMP/pan_vm"  "${COMMON[@]}" --
 RUN "$TMP/pan_hr"  ./PS-DTFE-2d "$TMP/pan.hdf5" "$TMP/pan_hr"  "${COMMON[@]}" --field density_a --ps-halo-release 2 --sampled --subsamples 3
 RUN "$TMP/pan_c1"  ./PS-DTFE-2d "$TMP/pan.hdf5" "$TMP/pan_c1"  "${COMMON[@]}" --field density_a --tessellation-cache "$CACHE"
 RUN "$TMP/pan_c2"  ./PS-DTFE-2d "$TMP/pan.hdf5" "$TMP/pan_c2"  "${COMMON[@]}" --field density_a --tessellation-cache "$CACHE"
+# the reader straight from the snapshot against the general one, and the particles on disk by partition ('--particle-store')
+export LAMINA_PARTICLE_STORE_KEEP_GB=0
+LAMINA_SNAPSHOT_STREAM=0 RUN "$TMP/pan_g2" ./PS-DTFE-2d "$TMP/pan.hdf5" "$TMP/pan_g2" "${COMMON[@]}" --field density_a velocity_a --partition 3 2 --max-concurrent 1 --particle-store off
+RUN "$TMP/pan_m2"  ./PS-DTFE-2d "$TMP/pan.hdf5" "$TMP/pan_m2"  "${COMMON[@]}" --field density_a velocity_a --partition 3 2 --max-concurrent 1 --particle-store off
+RUN "$TMP/pan_d2"  ./PS-DTFE-2d "$TMP/pan.hdf5" "$TMP/pan_d2"  "${COMMON[@]}" --field density_a velocity_a --partition 3 2 --max-concurrent 1 --particle-store "$TMP"
+grep -q "particle store: the list of" "$TMP/pan_d2.log" || { echo "FAIL: the 2D particle store was not used"; exit 1; }
+for o in m2 d2; do
+    for f in "$TMP"/pan_g2.a_*; do cmp "$f" "$TMP/pan_$o.${f##*.}" || { echo "FAIL: 2D reader / particle store: ${f##*.} differs ($o)"; exit 1; }; done
+done
+echo "  PASS  2D: the straight reader and the particle store give the general reader's outputs"
 # --gpu where no GPU can run: the deposit falls back pass by pass, on any thread -- the run counts every
 # pass and says it once
 RUN "$TMP/pan_gfb" ./PS-DTFE-2d "$TMP/pan.hdf5" "$TMP/pan_gfb" --grid 32 --periodic --mpc-unit 1 --verbose 2 --field density --partition 2 2 --max-concurrent 2 --gpu

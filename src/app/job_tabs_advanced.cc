@@ -17,6 +17,7 @@
 
 #include "job_tabs.h"
 #include "../analysis/launcher_text.h"
+#include "../analysis/run_layout.h"
 #include "../analysis/util.h"
 #include "twin_dialog.h"
 #include "widgets.h"
@@ -357,6 +358,13 @@ void JobTabs::load_run_settings(const runlog::RunRecord& rec) {
         advanced_words(had, now));
 }
 
+// a twin's or zoom's length unit: 1 Mpc in its files' Mpc/h (its h), so its grids are in Mpc like every other simulation's
+static double twin_unit(const std::string& snapshot) {
+    const std::string folder = runs::marked_folder(snapshot);
+    const double h = folder.empty() ? 0 : runs::read_run(folder)->h;
+    return h > 0 ? h : 1.0;
+}
+
 // A lattice twin's snapshot (twin_dialog.cc's Use): the file page set for curved cells on it. The twin's snapshots
 // hold Gadget-4's positions in Mpc/h and IDs in N-GenIC's lattice order, so the sites come from the IDs; the
 // initial conditions monofonIC wrote are given too, so the run checks the IDs against them. The rest of the page
@@ -367,7 +375,7 @@ void JobTabs::use_twin_snapshot(const std::string& snapshot, const std::string& 
     c.input_file = snapshot;
     c.input_type = 105;
     c.dim_ = 3;
-    c.mpc_unit = 1.0;
+    c.mpc_unit = twin_unit(snapshot);
     c.periodic = true;
     c.box.clear();
     c.estimator_ = "ps";
@@ -390,8 +398,13 @@ void JobTabs::use_twin_snapshot(const std::string& snapshot, const std::string& 
     c.sample_points.clear();
     c.caustic_cusps = false;
     c.halo_release_ = 0.0;
-    if (!output_dir.empty()) c.output_dir = output_dir;
-    c.output_name.clear();
+    c.output_dir = output_dir;
+    if (output_dir.empty()) {                    // (a folder without its twin.json: the snapshot's own number)
+        const std::filesystem::path f(snapshot);
+        const std::string own = f.stem().generic_string();
+        c.output_dir = (f.parent_path().parent_path() / ("snapdir_" + own.substr(own.rfind('_') + 1))).generic_string();
+    }
+    c.output_name = "ps_output";
     c.normalise();
     load_into_widgets();
     set_current_tab(OWN);
@@ -410,7 +423,7 @@ bool JobTabs::use_zoom(const std::string& folder) {
     c.input_file = snaps.back();
     c.input_type = 105;
     c.dim_ = 3;
-    c.mpc_unit = 1.0;
+    c.mpc_unit = twin_unit(c.input_file);
     c.periodic = true;
     c.box.clear();
     c.estimator_ = "ps";
@@ -425,13 +438,14 @@ bool JobTabs::use_zoom(const std::string& folder) {
     c.window.clear();
     if (const json::value* w = j->as_object().if_contains("window"); w && w->is_object()) {
         c.grid = json_int(w->as_object().at("grid"));
-        for (const json::value& v : w->as_object().at("mpc_h").as_array()) c.window.push_back(json_num(v));
+        for (const json::value& v : w->as_object().at("mpc_h").as_array()) c.window.push_back(json_num(v) / c.mpc_unit);
+        c.window = runs::cube_window(c.window, runs::read_run(folder)->box, c.grid);
     }
     for (const char* f : {"density_a", "velocity_a"})
         if (std::find(c.fields.begin(), c.fields.end(), f) == c.fields.end()) c.fields.push_back(f);
     c.sample_points.clear();
-    c.output_dir = folder + "/lamina";
-    c.output_name.clear();
+    c.output_dir = runs::grids_folder_of(c.input_file);
+    c.output_name = "ps_output";
     c.normalise();
     load_into_widgets();
     set_current_tab(OWN);

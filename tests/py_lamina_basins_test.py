@@ -260,6 +260,13 @@ if rc == 0:
             for e in ("png", "pdf")}
     check("plot_void_basins.py draws the tables, each figure as a PNG and a PDF", p.returncode == 0 and want <= drawn,
           p.stderr[-600:] + str(sorted(drawn)))
+    sys.path[:0] = [str(REPO / "python"), str(REPO / "python/plot")]
+    import plot_void_basins as pb
+    axes, save = set(), pb.style.save_figure
+    pb.style.save_figure = lambda fig, path, **kw: axes.add((fig.axes[0].get_xlabel()[0], fig.axes[0].get_ylabel()[0]))
+    pb.maps(pb.Fates(pb.lamina.read_table(TMP / "a.h5")), TMP)
+    pb.style.save_figure = save
+    check("  the maps are cuts across x: y and z on their axes", axes == {("y", "z")}, str(axes))
 
     def same(a, b):
         x, y = table(a)[0], table(b)[0]

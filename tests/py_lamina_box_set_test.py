@@ -59,7 +59,11 @@ def h5(path):
 rc, log = box_set("--boxes", "3", "--plan")
 check("--plan: says the set, its memory and disk, and runs nothing", rc == 0 and "3 boxes of 70 Mpc/h" in log and "disk:" in log
       and "memory: the particles" in log and not list(SET.glob("box-*")), log[-600:])
-for args, why, word in ((("--boxes", "2", "--keep", "some"), "--keep some", "--keep takes"),
+room = [float(box_set("--boxes", "3", "--particles", "624", "--plan", *a, base=without("--particles"))[1].split("one box needs ")[1].split()[0])
+        for a in ((), ("--restart-minutes", "0"))]
+check("--restart-minutes 0: a box needs less room on the disk", room[1] < 0.8 * room[0], str(room))
+for args, why, word in ((("--boxes", "2", "--restart-minutes", "-1"), "--restart-minutes -1", "--restart-minutes takes"),
+                        (("--boxes", "2", "--keep", "some"), "--keep some", "--keep takes"),
                         (("--boxes", "2", "--grid", "16"), "a grid of 16", "--grid takes"),
                         (("--boxes", "2", "--smooth-mpc", "60"), "a smoothing as large as the box", "--smooth-mpc takes"),
                         (("--boxes", "2", "--redshifts", "x"), "a redshift that is no number", "not a number"),
@@ -79,11 +83,16 @@ if rc == 0:
     tw = [json.loads((SET / f"box-{s}/twin.json").read_text()) for s in seeds]
     check("each box a twin of its own seed, all of one size", js["seeds"] == seeds and [t["seed"] for t in tw] == seeds
           and all(t["code"] == "pm" and t["particles"] == 48 for t in tw), str(js) + str(tw[0]))
+    d050 = {s: json.loads((SET / f"box-{s}/snapdir_050/ps_output.gui.json").read_text()) for s in seeds}
+    check("the grids lie where Explore looks, numbered as TNG's snapshots, with their settings beside them",
+          sorted(p.name for p in (SET / "box-1001").glob("snapdir_*")) == ["snapdir_050", "snapdir_099"]
+          and all(abs(d["redshift"] - 1) < 1e-6 and d["elements"] == "quadratic" and abs(d["box_mpc"][1] - 70 / 0.6774) < 1e-9
+                  and d["input_file"].endswith(f"box-{s}/output/snapshot_000.hdf5") for s, d in d050.items()), str(d050))
     pos = [h5py.File(SET / f"box-{s}/output/snapshot_001.hdf5")["PartType1/Coordinates"][:] for s in seeds]
     check("the boxes are different ones", np.abs(pos[0] - pos[1]).max() > 1)
     check("--keep grids: snapshots, grids and tables stay, the initial conditions go",
           all((SET / f"box-{s}/output/snapshot_00{i}.hdf5").exists() for s in seeds for i in (0, 1))
-          and len(list(SET.glob("box-*/grids/*/ps_output.a_den"))) == 4 and not list(SET.glob("box-*/ics/ics.hdf5"))
+          and len(list(SET.glob("box-*/snapdir_*/ps_output.a_den"))) == 4 and not list(SET.glob("box-*/ics/ics.hdf5"))
           and len(list(SET.glob("box-*/tables/z*_s4_voids.h5"))) == 4)
     t, at = h5(SET / "combined/z0.00_s4.h5")
     v = (at["box_mpc"]) ** 3
@@ -126,7 +135,7 @@ if rc == 0:
     check("a third box joins the set", rc == 0 and at3["n_boxes"] == 3 and list(t3["seeds"]) == [1001, 1002, 1003]
           and np.allclose(t3["n_cum_boxes"][:2], t["n_cum_boxes"]), log[-400:])
     check("--keep tables: no particles and no grids stay, in the earlier boxes either", not list(SET.glob("box-*/output/*.hdf5"))
-          and not list(SET.glob("box-*/grids/*/*.a_den")) and len(list(SET.glob("box-*/tables/*_voids.h5"))) == 6)
+          and not list(SET.glob("box-*/snapdir_*")) and len(list(SET.glob("box-*/tables/*_voids.h5"))) == 6)
     check("... and it says what it removed", log.count("removed its") == 3 and "--keep tables)" in log, log[-600:])
     (SET / "combined/z0.00_s4.h5").unlink()
     rc, log = box_set("--combine", base=())
@@ -184,7 +193,7 @@ rc2, log2 = box_set("--boxes", "2", folder=S2, base=SMALL)
 mesh = json.loads((S2 / "box-1002/twin.json").read_text()).get("pm_mesh") if rc == rc2 == 0 else 0
 check("the next box runs on the first one's mesh, whatever would fit", rc == rc2 == 0 and mesh == 64, str(mesh) + log[-300:] + log2[-500:])
 check("--keep all is remembered: the initial conditions and grids of both boxes are there",
-      len(list(S2.glob("box-*/ics/ics.hdf5"))) == 2 and len(list(S2.glob("box-*/grids/*/ps_output.a_den"))) == 2)
+      len(list(S2.glob("box-*/ics/ics.hdf5"))) == 2 and len(list(S2.glob("box-*/snapdir_099/ps_output.a_den"))) == 2)
 state = {p: p.stat().st_mtime_ns for p in S2.glob("box-*/**/*") if p.is_file()}
 own = (S2 / "set.json").read_text()
 (S2 / "set.json").unlink()

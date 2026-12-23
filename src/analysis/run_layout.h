@@ -1,0 +1,86 @@
+// Where a run's grids are written and how a run is recognised, the same for every kind of simulation:
+//   <data root>/<box>/<run>/snapdir_NNN/<prefix>.*     e.g. TNG300/TNG300-3-Dark, TNG300/TNG300-twin-624, Gpc/Gpc-910
+// NNN is TNG's snapshot number at that redshift (z = 0: 099), so up to today the same number is the same moment in every
+// run; outputs past today are 100, 101, ...; a run with outputs that match no TNG snapshot, or more than one per TNG
+// snapshot, keeps its own numbers. The settings sidecar '<prefix>.gui.json' beside the grids names the particles they came from.
+#pragma once
+#include <cstdint>
+#include <functional>
+#include <memory>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <boost/json.hpp>
+
+namespace lamina::runs {
+
+namespace json = boost::json;
+
+// the kinds of simulation, in the order the menus list them
+enum class Kind { tng, twin, gpc, zoom, box_set, quijote, other, custom, opened };
+const char* kind_title(Kind k);                 // "TNG", "Twins", "1 Gpc boxes", ...
+const char* kind_key(Kind k);                   // "tng", "twin", "gpc", ... (lamina runs list --json)
+
+// One simulation: a folder with snapshots or grids in it.
+struct Run {
+    std::string folder;                         // '' when only the name is known
+    std::string name;                           // what the menus and the figures' file names call it
+    Kind kind = Kind::other;
+    double box = 0;                             // the periodic box in Mpc (0: not known)
+    double h = 0;                               // 0: not known
+    int64_t particles = 0;                      // per axis (0: not known); a zoom: those its window would need
+    std::string variant;                        // '' for the usual initial conditions and dark energy
+    std::vector<double> redshifts;              // of output/snapshot_000.hdf5, 001, ... as its marker file lists them
+    bool marked = false;                        // it has a twin.json, zoom.json or quijote.json
+    std::string flags;                          // the PS-DTFE options its marker file gives
+
+    std::string size_text() const;              // "302.6 Mpc, 624³ particles" ('' when neither is known)
+};
+
+// the run in 'folder', from its marker file (twin.json, zoom.json, quijote.json) or its name
+std::shared_ptr<Run> read_run(const std::string& folder);
+// the folder of the run a file or folder belongs to: the nearest one up that has a marker file ('' none), not above 'top'
+std::string marked_folder(const std::string& path, const std::string& top = "");
+bool run_less(const Run& a, const Run& b);      // kind, box, particles (finest first), the plain run before its variants, name
+
+// the numbers the grids of a run's own snapshots 000, 001, ... are filed under
+std::vector<int> grid_numbers(const Run& r);
+int grid_number(const Run& r, int own);         // 'own' itself where the run lists no such snapshot
+std::optional<int> own_number(const Run& r, int number);     // the run's own snapshot behind snapdir_<number>
+std::string snapshot_file(const Run& r, int own);            // <folder>/output/snapshot_NNN.hdf5
+std::vector<int> snapshots_there(const Run& r);              // the own numbers of the snapshot files on disk
+std::string snapdir(const Run& r, int own);                  // <folder>/snapdir_NNN
+
+// the settings sidecar of a run's grids made with 'flags' (its own when empty), as the app's Grids tab writes one:
+// lengths in Mpc, the snapshot, the initial conditions and the cells
+json::object grid_settings(const Run& r, int own, const std::string& flags = "");
+json::object grid_settings(const Run& r, int own, const std::vector<std::string>& flags);       // (paths may have spaces)
+
+// '--grid-window' (x0 x1 y0 y1 z0 z1 in a periodic box of side 'box' with 'grid' cells along it): the edges of the cells
+// it writes, which PS-DTFE takes outwards to whole ones; and a window as a cube, as many whole cells along every axis,
+// its edges a tenth of a cell inside so that no rounding adds one
+std::vector<double> window_edges(const std::vector<double>& window, double box, int64_t grid);
+std::vector<double> cube_window(const std::vector<double>& window, double box, int64_t grid);
+
+// where a new run goes by default: <data root>/<box>/<name>, ~/DTFE-output/<name> without a data root
+std::string new_run_folder(const std::string& data_root, const std::string& family, const std::string& name);
+// the output folder for the grids of 'snapshot': its run's snapdir when it is a run's own, else '' (no such run)
+std::string grids_folder_of(const std::string& snapshot);
+
+// A folder with files of runs in it.
+struct Found {
+    std::string dir;
+    int level = 0;                              // below the folder searched (0: that folder itself)
+    std::string run;                            // the run's folder: the one with a marker file it is in, else the
+                                                // parent of snapdir_NNN, else the folder itself
+    bool marked = false, snapdir = false;       // it has a marker file; 'dir' is a snapdir_NNN
+    std::vector<std::string> files;             // the names that were asked for, sorted
+};
+// Every folder with files of the 'wanted' names, 'top' and up to 'depth' levels below it, in path order. Hidden folders
+// and those of catalogues, trees, reduced copies, slice stacks and solver files are not looked into.
+std::vector<Found> search(const std::string& top, int depth, const std::function<bool(const std::string& name)>& wanted);
+inline constexpr int kSearchDepth = 6;          // <data root>/<box>/<set>/<run>/lamina/snapdir_NNN
+
+}  // namespace lamina::runs

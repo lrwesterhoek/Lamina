@@ -43,6 +43,63 @@ static void runUnitsSetup(User_options &u, vector<Particle_data> &particles)
 #endif
 
 
+#ifdef PHASE_SPACE
+// The particles read after the run has started, as main() would have: from the box as given, whose units the reader
+// changes. Returns the options the reader left (its box is checked against the run's).
+static User_options psReadLate(User_options const &userOptions, vector<Particle_data> &particles)
+{
+    User_options readOpts = userOptions;
+    readOpts.boxCoordinates = userOptions.psBoxAsGiven;
+    readOpts.psParticlesDeferred = false;
+    std::vector<Sample_point> noSamples;
+    readInputData( &particles, &noSamples, &readOpts );
+    return readOpts;
+}
+
+// (ps_particle_store.h) The plan of this run with its N particles in memory, from what the headers and a sample tell: the
+// tuner on a copy of the options, silent.
+bool psInMemoryPlan(User_options const &userOptions, size_t const N, PSMemoryPlan &plan, std::vector<Particle_data> const *const sample)
+{
+    User_options o = userOptions;
+    o.verboseLevel = 0;
+    o.tunePlanOnly = true;
+    o.psParticlesDeferred = o.psParticlesOnDisk = false;
+    o.tunePlanSample = sample != nullptr and sample->size() < N;
+    std::string why;
+    plan.budget = autoTuneBudget( autoTunePhysicalRAM(), why );
+    o.updateEntries( N, false );
+    if ( o.averageDensity < Real(0.) ) o.averageDensity = Real(1.);   // (not known yet, and not the plan's)
+    if ( o.psWindowOn ) o.computePsWindow();
+    bool gpuActive = false;
+#if defined(PS_GPU)
+    gpuActive = o.psUseMetal;
+#endif
+    if ( o.psResume and not o.partitionGiven and o.partNo < 0 )   // the split a resumed run takes (DTFE_setup, which says what is wrong)
+    {
+        PartitionCheckpoint::Manifest m;
+        if ( PartitionCheckpoint::readManifest( PartitionCheckpoint::directoryFor( userOptions ), m, why ) and m.partition.size() == size_t(NO_DIM) )
+        {
+            o.partition = m.partition;
+            o.partitionOn = o.partitionGiven = true;
+        }
+    }
+    if ( o.partitionGiven ) plan.given = o.partition;
+    o.psResume = false;   // (the GPU share is then the mode's, not the checkpoint's: near enough here)
+    psResolveGpuShare( o, N );
+    AutoTuneReport const report = autoTunePartitioning( o, N, false, gpuActive, sample );
+    if ( not report.valid ) return false;
+    plan.predicted = report.predicted;
+    plan.fullGrids = report.fullGrids;
+    plan.pts = report.pts;
+    plan.streams = report.streamsEstimate > 0. ? report.streamsBudgeted : 0.;
+    plan.partitions = 1;
+    if ( o.partitionOn )
+        for (size_t const k : o.partition) plan.partitions *= int( k );
+    return true;
+}
+#endif
+
+
 // Common DTFE setup: optional random/subsampled particles, consistency checks, velocity-derivative
 // selection, and region/partition extraction. Mutates userOptions (averageDensity, region).
 DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
@@ -198,9 +255,21 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
 #endif
         // the particles the run triangulates: a region run's padded crop (in the region's frame, periodic images
         // shifted in), whose counts the standard tuner replays its split on (auto_tune.h StdTuneDensity)
-        AutoTuneReport const report = autoTunePartitioning( regionCropped ? tuneOptions : userOptions, nTune,
-                                                            not samples.empty(), gpuActive,
-                                                            regionCropped ? &particlesRegion : particlePointer );
+        std::vector<Particle_data> const *tuneParticles = regionCropped ? &particlesRegion : particlePointer;
+#ifdef PHASE_SPACE
+        if ( userOptions.psParticleStore ) tuneParticles = &userOptions.psParticleStore->sample;   // (no list: a sample of it)
+#endif
+        AutoTuneReport report = autoTunePartitioning( regionCropped ? tuneOptions : userOptions, nTune,
+                                                      not samples.empty(), gpuActive, tuneParticles );
+#ifdef PHASE_SPACE
+        if ( userOptions.psParticleStore and report.valid and userOptions.psParticleStore->openPeak > report.predicted )
+        {
+            MESSAGE::Message message( userOptions.verboseLevel );
+            message << MESSAGE::cBold() << "AUTO-TUNE:" << MESSAGE::cReset() << " the predicted peak is that of the pass over the snapshot for the particle store, ~"
+                    << userOptions.psParticleStore->openPeak/1.e9 << " GB; the partitions take ~" << report.predicted/1.e9 << " GB.\n" << MESSAGE::Flush;
+            report.predicted = userOptions.psParticleStore->openPeak;
+        }
+#endif
         if ( regionCropped )
         {
             userOptions.partition      = tuneOptions.partition;
@@ -241,6 +310,10 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
             // compressor and swap keep 'free' above the spill threshold); a lane less for each partition the dynamic concurrency runs beyond
             // the plan's (parkWhere). LAMINA_TEST_PARK_ROOM_GB sets it (tests).
             userOptions.psParkRoom = report.budget - report.predictedWholeLanes;
+            userOptions.psPlannedPeak = report.predicted;
+            userOptions.psFullGrids = report.fullGrids;
+            userOptions.psLoopGrids = report.loopGrids;
+            userOptions.psScratchLanes = report.scratchLanes;
             // the partition loop's dynamic concurrency: only over a concurrency the tuner chose
             userOptions.psDynamicConcurrency = report.concChosen;
             userOptions.psInFlightCap = report.inFlightCap;   // ... and never past the lane share's cap (0: none)
@@ -273,6 +346,19 @@ DTFE_State DTFE_setup(vector<Particle_data> *allParticles,
             std::exit( 0 );
         }
     }
+
+#ifdef PHASE_SPACE
+    // one triangulation after all: it needs every particle at once, and no store
+    if ( userOptions.psParticleStore and not ( userOptions.partitionOn and userOptions.partNo < 0 ) )
+    {
+        MESSAGE::Message message( userOptions.verboseLevel );
+        message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " particle store: not used, the run is one "
+                << "triangulation of every particle, which are read into memory now.\n" << MESSAGE::Flush;
+        userOptions.psParticleStore.reset();
+        psReadLate( userOptions, *particlePointer );
+        userOptions.psParticlesDeferred = userOptions.psParticlesOnDisk = false;
+    }
+#endif
 
     // only the partition loop checkpoints, so only a partitioned run has anything to resume (both binaries)
     if ( userOptions.psResume and not ( userOptions.partitionOn and userOptions.partNo < 0 ) )

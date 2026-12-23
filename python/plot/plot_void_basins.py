@@ -97,7 +97,7 @@ def maps(f, out):
     t, box = f.t, float(f.t["@box_mpc"])
 
     def slab(i, name, heading, over=None):
-        return style.slice_map(np.asarray(t[f"snap{i}_map"]).T, box, 2, "density", out / f"{name}.png", norm=DENSITY, name=heading,
+        return style.slice_map(np.asarray(t[f"snap{i}_map"]).T, box, 0, "density", out / f"{name}.png", norm=DENSITY, name=heading,
                                run=" · ".join(w for w in (f.name, f.when(i).removeprefix("at ")) if w), over=over)
 
     done = []

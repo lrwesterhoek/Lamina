@@ -40,7 +40,8 @@ std::string text_of(const char* f, double v) {
 }  // namespace
 
 std::string zoom_folder_default(const std::string& twin, int halo, int refine) {
-    return twin + "/zoom_halo" + std::to_string(halo) + "_" + std::to_string(refine) + "x";
+    const std::string t = twin.substr(0, twin.find_last_not_of('/') + 1);
+    return t + "-zoom-halo" + std::to_string(halo) + "-" + std::to_string(refine) + "x";
 }
 
 std::vector<std::string> ZoomSettings::argv(const std::string& lamina) const {

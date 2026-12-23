@@ -7,7 +7,7 @@
 // twice); the merged partitions' 'points.<i>' files are written before the rename.
 
 // SETTINGS KEY: the build and binary, the command line less the options that cannot change a grid (--resume, --ps-merge,
-// --no-overlap, --verbose, --max-concurrent, --run-mode, --scratch-dir, --tessellation-cache; --gpu-share has its own
+// --no-overlap, --verbose, --max-concurrent, --run-mode, --scratch-dir, --particle-store, --tessellation-cache; --gpu-share has its own
 // line), the inputs' size and mtime, the resolved average, gradient route and device, the fixed-point units, the split,
 // the grid and the sample-point file. '--resume' refuses on any difference, naming the lines: it over-refuses.
 
@@ -129,7 +129,7 @@ inline std::string commandKeyLines(std::vector<std::string> const &tokens)
     // one mode must resume in another (a balanced run of the day overnight in performance). '--gpu-share': the key's
     // own 'gpu-share=' line carries the resolved share
     static char const *const dropFlag[]  = { "--resume", "--no-overlap" };  // ('--no-overlap': both binaries' look-ahead)
-    static char const *const dropValue[] = { "--verbose", "-v", "--max-concurrent", "--scratch-dir", "--tessellation-cache",
+    static char const *const dropValue[] = { "--verbose", "-v", "--max-concurrent", "--scratch-dir", "--particle-store", "--tessellation-cache",
                                              "--ps-merge", "--run-mode", "--gpu-share" };
     auto isOption = [](std::string const &t)
     {   // '--name' or '-x'; a negative number ('-0.1') is a value
@@ -374,7 +374,7 @@ struct Checkpointer
 
 inline Checkpointer &state()
 {
-    static Checkpointer c;
+    static Checkpointer &c = *new Checkpointer;   // (never freed: a partition may write one while another's error ends the run)
     return c;
 }
 

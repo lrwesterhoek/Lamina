@@ -166,7 +166,7 @@ box; `dtfelib.config` reads the box of a simulation it does not list and checks 
 | File | Holds |
 | --- | --- |
 | `set.json` | The set's settings, seeds and `--keep` |
-| `box-<seed>/` | A twin folder (`twin.json`, `output/`, and `ics/`, `grids/<nnn>/` with `--keep`), and `logs/` with every step's log |
+| `box-<seed>/` | A twin folder (`twin.json`, `output/`, and `ics/`, `snapdir_NNN/ps_output.*` with `--keep`), and `logs/` with every step's log |
 | `box-<seed>/tables/zZ_sS_population.h5`, `..._profiles.h5`, `..._voids.h5` | The box's void size functions, stacked profiles and catalogue at redshift Z, smoothed over S Mpc |
 | `combined/zZ_sS.h5` | The set together, such as `z0.00_s5.91.h5` |
 

@@ -282,6 +282,9 @@ struct AutoTuneReport
     // PS-DTFE with the face walk beside the GPU deposit (ps_interpolation.cc PSEarlyFaceWalk): the face sums' words
     // one partition holds through its device call, booked beside every lane's hold (in 'predicted'; 0: no such walk)
     double faceWalk = 0.;
+    // PS-DTFE: the bytes of the full-size grids, in memory or under '--scratch-dir': all of them at their most, the ones of
+    // the partition loop (a checkpoint's size), and what the partitions in flight add under '--scratch-dir'
+    double fullGrids = 0., loopGrids = 0., scratchLanes = 0.;
     std::string line() const
     {
         if ( not valid ) return "AUTO-TUNE-REPORT unsupported";

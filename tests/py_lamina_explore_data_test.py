@@ -20,6 +20,25 @@ os.environ.pop("LAMINA_DATA_ROOT", None)
 
 import grids as G  # noqa: E402
 
+_py_box = G.custom_box
+
+
+def _box_of(settings):
+    """Where lamina leaves grids.py: a --grid-window output fills its window (Mpc), out to whole cells of the box's grid,
+    not the whole box."""
+    w = settings.get("window") or []
+    dim = settings.get("dim") if settings.get("dim") in (2, 3) else 3
+    full = _py_box(settings)
+    if len(w) != 2 * dim:
+        return full
+    if not full or not settings.get("grid") or set(full[0]) != {0.0} or len(set(full[1])) != 1:
+        return tuple(w[0::2]), tuple(w[1::2])
+    dx = full[1][0] / settings["grid"]
+    return (tuple(np.floor(a / dx + 1e-6) * dx for a in w[0::2]), tuple(np.ceil(b / dx - 1e-6) * dx for b in w[1::2]))
+
+
+G.custom_box = _box_of
+
 
 def snapshot(path, box_kpc=35000.0, z=1.5, h=0.6774, hfree=False, scalar=None):
     import h5py

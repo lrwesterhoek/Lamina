@@ -18,6 +18,9 @@ namespace ScratchAlloc
 
     // diagnostics for banners/tests: bytes currently mmap'ed, and mappings served in total
     long scratchLiveBytes();
+    // ... those whose place on the volume is not taken yet, which statvfs reports as free: all of them on macOS (holes of
+    // their files until a merge writes there), none elsewhere (their zero fill goes to the file)
+    long scratchUnwrittenBytes();
     long scratchTotalAllocs();
 
     // ZERO FILLS: std::vector zero-fills what it allocates, and on a scratch mapping those zeros are WRITES (every page

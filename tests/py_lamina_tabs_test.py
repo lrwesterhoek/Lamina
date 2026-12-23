@@ -679,7 +679,7 @@ def t_load_settings(qa, A, tmp):
 def t_menus(qa, A, tmp):
     """The menu bar: File, Edit, View, Run, Queue, Figures, Runs and Help hold the launcher's items, in its order, with
     its shortcuts (the Runs menu adds 'Build Void Catalogue', 'Write Mean-Field Grids' and 'Make Fast-Read Copies', the
-    Explore menu 'Open Output Folder…', the Figures menu the two exports)."""
+    Explore menu 'Open Output Folder…' and 'All Runs…', the Figures menu the two exports)."""
     from PySide6.QtGui import QKeySequence
     jobs = tab_cases(*tab_root(tmp))[0][1]
     req = tmp / "menus.json"
@@ -705,7 +705,7 @@ def t_menus(qa, A, tmp):
     got["Runs"] = [it for it in got["Runs"] if it == "-" or it[0] not in ("Build Void Catalogue", "Write Mean-Field Grids",
                                                                           "Make Fast-Read Copies")]
     got["Figures"] = [it for it in got["Figures"] if it == "-" or it[0] not in ("Export Figure…", "Export All Figures…")]
-    got["Explore"] = [it for it in got["Explore"] if it == "-" or it[0] != "Open Output Folder…"]   # (the app's own)
+    got["Explore"] = [it for it in got["Explore"] if it == "-" or it[0] not in ("Open Output Folder…", "All Runs…")]   # (the app's own)
     bad = [(t, got[t], want[t]) for t in got if got[t] != want[t]]
     assert not bad, "menus differ (C++, Python): " + "\n".join(repr(b) for b in bad)
     del QKeySequence

@@ -20,6 +20,7 @@
 #include <exception>
 #include <functional>
 #include <iomanip>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <sstream>
@@ -202,6 +203,7 @@ static size_t const PS_NOT_IN_WINDOW = size_t(-1);
 #include "../../third_party/r3d/r3d.h"
 #include "exact_sweep.h"
 #include "exact_proj.h"
+#include "map_sweep.h"
 #endif
 #include "ps_cpu_profile.h"   // LAMINA_CPU_PROFILE: the deposit loop's counters, in every dimension
 
@@ -702,6 +704,21 @@ void interpolateGrid_phaseSpace(DT &dt,
                                  slabTets, slabFirst };
     psDepositThreadMode( passCtx, layoutCtx, metalDeposited, accBytes, massAudit, deferredOrd );
     psSlabBinning( passCtx, layoutCtx, metalDeposited, deferredOrd );
+#if NO_DIM==3
+    // --ps-map (map_sweep.h): sums of its own stand in for the mass and multiplicity words. (A pass without those, a mass with
+    // no unit, has the exact deposit)
+    bool const psMapOn = userOptions.psMap && psExact && massFxOn && !fxg[PS_FX_SV].w.empty() && !metalDeposited;
+    mapSweep::Sums mapSums;
+    std::atomic<size_t> mapDone{ 0 }, mapThin{ 0 };   // its tetrahedra, and those too thin for it
+    if ( psMapOn )
+    {
+        double const massBound = std::ldexp( 1. / double( massFxScale ), 62 );   // (psMassFixedScale's)
+        massFx.release();
+        massFxOn = false;
+        fxg[PS_FX_SV].release();
+        mapSums.start( subDims, massBound );
+    }
+#endif
     std::vector<DepositThread> depT( static_cast<size_t>(nDepThreads) );
     psDepositThreadsInit( passCtx, gridsCtx, depT, nDepThreads, slabMode );
 
@@ -789,6 +806,7 @@ void interpolateGrid_phaseSpace(DT &dt,
         // and --ps-halo-release (whose count of released tets stays the partition's).
         bool const earlyRejectL = windowModeL && !auditL && !( psHaloRelease > 0. );
         bool const flipNearL = NO_DIM == 3 && psExact;
+        bool const flagsL = !metalDeposited && psFlagsWanted( userOptions );   // (a GPU deposit's host loop marked them)
         std::vector<int> &flipPieces = TH.flipPieces;
         std::vector<int> &flipZ = TH.flipZ;
         // the fixed-point mass grid (null: the float density) and how this thread adds to it: atomically when
@@ -825,6 +843,23 @@ void interpolateGrid_phaseSpace(DT &dt,
         PSFxSink const faceML = faceHereL ? fx.faceM.sink( th ) : PSFxSink();   // (the density-weighted derivatives)
         int64_t *const faceSWL = faceSL.w ? faceSL.w : faceRL.w;   // (non-null: this loop makes face sums)
         double const avgDensityL = userOptions.rhoBar();   // rho_bar in double (User_options::rhoBar)
+#if NO_DIM==3
+        std::unique_ptr<mapSweep::Thread> const mapT( psMapOn ? new mapSweep::Thread( mapSums ) : nullptr );
+        auto const mapCell = [&](size_t const at, double const vol, double const mass) -> bool   // (false: not --ps-map)
+        {
+            if ( mapT ) mapT->cell( at, vol, mass );
+            return bool( mapT );
+        };
+        mapSweep::Grid mapGrid;
+        mapGrid.periodic = periodicL;
+        for (int d = 0; d < NO_DIM; ++d)
+        {
+            mapGrid.dx[d] = double(dxL[d]); mapGrid.n[d] = long(nGridL[d]);
+            mapGrid.origin[d] = long(subOriginL[d]); mapGrid.dims[d] = long(subDimsL[d]);
+        }
+#else
+        auto const mapCell = [](size_t, double, double) { return false; };
+#endif
         (void)faceSL; (void)faceNL; (void)facePL; (void)faceRL; (void)faceML; (void)faceSWL; (void)avgDensityL;
         // slab mode (slab >= 0): this slab's tetrahedra, in the loop's order, and the local x planes it
         // owns -- every write below skips the cells of other planes
@@ -926,10 +961,10 @@ void interpolateGrid_phaseSpace(DT &dt,
             // a folded tet's flipped cells (GPU-deferred tets: the host loop marked them). One the exact
             // deposit clips tests only the cells near its pieces, after the clip (psMarkFlippedNear); any tet that leaves
             // before (no piece, released, outside the window or grid) still walks its whole hull, at its end (flipPending)
-            bool const flipLater = !metalDeposited && flipNearL && geo.cellDet < 0.;
+            bool const flipLater = flagsL && flipNearL && geo.cellDet < 0.;
             auto flipFull = [&]() { markFlipped(geo, flippedFlag, slabLoL, slabHiL, countAtomicL); };
             PSScopeExit<decltype(flipFull)> flipPending{ flipFull, flipLater };
-            if ( !metalDeposited && !flipLater ) flipFull();
+            if ( flagsL && !flipLater ) flipFull();
             PosReal (&eulerPos)[NO_DIM+1][NO_DIM] = geo.eulerPos;
             Real (&posMatInv)[NO_DIM][NO_DIM] = geo.posMatInv;
 
@@ -1193,6 +1228,23 @@ void interpolateGrid_phaseSpace(DT &dt,
                     for (size_t i = 0; i < noScalarComp; ++i)
                         temp[v][i] = cell->vertex(v+1)->info().myScalar()[i] - cell->vertex(0)->info().myScalar()[i];
                 matrixMultiplication<noScalarComp>(posMatInv, temp, sGrad);
+            }
+    #endif
+
+    #if NO_DIM==3
+            if ( mapT )   // --ps-map: from the tetrahedron's edges (one too thin for it: its pieces below, mapCell)
+            {
+                profG.mark( PSCpuProfile::CLIP );
+                double pv[NO_DIM+1][NO_DIM];
+                for (int d = 0; d < NO_DIM; ++d)
+                {
+                    for (int v = 0; v <= NO_DIM; ++v) pv[v][d] = double(eulerPos[v][d]) - double(eulerPos[0][d]);
+                    mapGrid.o[d] = double(boxL[2*d]) - double(eulerPos[0][d]);
+                }
+                if ( !std::isfinite( tetMassD ) ) { fixedShareDropped( FX_DROP_MASS ); tetMassD = 0.; tetMass = Real(0.); }
+                bool const taken = mapSweep::deposit( pv, tetMassD, mapGrid, slabLoL, slabHiL, *mapT, mapSums );
+                if ( !slabList || int(slabFirst[curOrd]) == slab ) ++( taken ? mapT->done : mapT->thin );   // once per tet
+                if ( taken ) continue;
             }
     #endif
 
@@ -1469,7 +1521,8 @@ void interpolateGrid_phaseSpace(DT &dt,
                         Real const massShare = Real( massShareD );
                         // moment weight: the analytic intersection volume V_int (the exact continuum volume share)
                         Real const momShare = Real( m[0] );
-                        if (fDenL)
+                        bool const mapped = mapCell( flatIdx, m[0] / cellVolDL, massShareD );
+                        if ( fDenL && !mapped )
                         {
                             if ( massFxL )
                                 psFxAdd( massSinkL, flatIdx, massShareD, FX_DROP_MASS, massFxAtomicL );
@@ -1584,7 +1637,7 @@ void interpolateGrid_phaseSpace(DT &dt,
     #endif
                         psAddCount( streamCount[flatIdx], countAtomicL );   // raw tet-touch count -> '.tetTouch'
                         if ( fxWL[PS_FX_SV] ) fxAddL( PS_FX_SV, flatIdx, Real( m[0] / double(cellVolumeL) ) );
-                        else exactMult[flatIdx] += Real( m[0] / double(cellVolumeL) );   // exact multiplicity share
+                        else if ( !mapped ) exactMult[flatIdx] += Real( m[0] / double(cellVolumeL) );   // exact multiplicity share
                         if ( psCausticsL )
                             psOrMask( orientBits[flatIdx], (PSCausticClass::CausticMask)((geo.cellDet > 0. ? 1 : 2) | tetCausticClass), countAtomicL );
                     }
@@ -1782,7 +1835,8 @@ void interpolateGrid_phaseSpace(DT &dt,
 
                 // density accumulates MASS here; it is divided by the cell volume once at the end. Single build:
                 // into the fixed-point grid (massFx), exact; converted to the float density once after the loop.
-                if (fDenL)
+                bool const mapped = mapCell( flatIdx, geo.cellAbsDet / factorial(NO_DIM) / cellVolDL / double(nShare), double(massShare) );
+                if ( fDenL && !mapped )
                 {
                     if ( massFxL ) psFxAdd( massSinkL, flatIdx, double(massShare), FX_DROP_MASS, massFxAtomicL );
                     else quantities->density[flatIdx] += massShare;
@@ -1886,7 +1940,8 @@ void interpolateGrid_phaseSpace(DT &dt,
                 if ( psExactL )
                 {
                     if ( fxWL[PS_FX_SV] ) fxAddL( PS_FX_SV, flatIdx, Real( geo.cellAbsDet / factorial(NO_DIM) / double(cellVolumeL) ) / Real(nShare) );
-                    else exactMult[flatIdx] += Real( geo.cellAbsDet / factorial(NO_DIM) / double(cellVolumeL) )
+                    else if ( !mapped )
+                        exactMult[flatIdx] += Real( geo.cellAbsDet / factorial(NO_DIM) / double(cellVolumeL) )
                                                / Real(nShare);
                 }
                 if ( psCausticsL )
@@ -1895,6 +1950,14 @@ void interpolateGrid_phaseSpace(DT &dt,
             }
         } while (false);
         }   // end cell loop
+#if NO_DIM==3
+        if ( mapT )
+        {
+            mapT->writer.close();
+            mapDone += mapT->done;
+            mapThin += mapT->thin;
+        }
+#endif
         if ( profL ) profL->loopSec += PSCpuProfile::now() - profT0;
     };
 
@@ -2045,6 +2108,26 @@ void interpolateGrid_phaseSpace(DT &dt,
             for (std::thread &x : pool) x.join();
         }
     }
+#if NO_DIM==3
+    if ( psMapOn )
+    {
+        quantities->density.assign( totalGrid, Real(0.) );
+        exactMult.assign( totalGrid, Real(0.) );
+        mapSums.finish( [&](size_t const at, double const vol, double const mass)
+        {
+            quantities->density[at] = Real( mass );
+            exactMult[at] = Real( vol );
+            streamCount[at] = vol > 0.;   // (the cells a tetrahedron covers, for the statistics)
+        } );
+    }
+    if ( userOptions.psMap && ( not userOptions.psSuppressGridStats or userOptions.verboseLevel >= 3 ) )
+    {
+        message << MESSAGE::cBold() << "PS-DTFE:" << MESSAGE::cReset() << " --ps-map: ";
+        if ( psMapOn ) message << mapDone.load() << " tetrahedra deposited from their edges, " << mapThin.load() << " too thin for that cell by cell.\n";
+        else message << "this pass's masses have no fixed-point unit, so it was deposited cell by cell.\n";
+        message << MESSAGE::Flush;
+    }
+#endif
     if ( PSCpuProfile::on() )
     {
         PSCpuProfile::Acc pass;
@@ -2059,6 +2142,9 @@ void interpolateGrid_phaseSpace(DT &dt,
     }
     lap( metalDeposited ? PS_PH_DEFERRED : PS_PH_CPU );
     if ( massAudit && field.density ) audit.cpuGain = gridSum() - auditGridBefore;
+#if NO_DIM==3
+    if ( massAudit && psMapOn ) audit.cpuShares = audit.cpuGain;   // (no share is written cell by cell: only the grid's gain tells)
+#endif
     std::vector<DepositThread>().swap( depT );   // the private copies
     std::vector<Cell_handle>().swap( slabTets );
     std::vector< std::vector<uint32_t> >().swap( slabTetLists );

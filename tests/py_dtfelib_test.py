@@ -2798,6 +2798,15 @@ def t_slice_maps():
             dens = rng.lognormal(0.0, 1.0, size=(16, 16)).astype(np.float32)
             assert style.slice_map(dens, 100.0, 2, "density", root / "den.png", norm=style.norm_log_range(dens, config.DENSITY_MAP_RANGE),
                                    redshift=0.5, run="SYN") == "den" and (root / "den.png").is_file() and (root / "den.pdf").is_file()
+            fig, ax = style.map_figure()                                        # a fine map: two pixels a cell, a coarse one the usual dpi
+            assert style.map_dpi(ax, 16) == config.DPI and abs(style.map_dpi(ax, 2048) * ax.get_position().width * 7 - 4096) < 1e-6
+            plt.close(fig)
+            fig, ax = style.line_figure()                                   # a legend with a title is still there when the figure is finished
+            for k in (1, 2):
+                style.line(ax, [0, 1], [0, k], label=str(k))
+            style.legend(ax, title="size")
+            style.finish(fig, ax, root / "legend.png", "legend")
+            assert ax.get_legend().get_title().get_text() == "size" and len(ax.get_legend().get_texts()) == 2
             own = style.norm_log_range(dens)                                    # no fixed range: the slice's own
             assert own.vmin == max(float(dens.min()), 1e-6) and own.vmax == float(dens.max())
             assert style.norm_log_range(np.zeros((4, 4))) is None and style.norm_log_range(np.zeros((4, 4)), (0.1, 10.0)).vmin == 0.1

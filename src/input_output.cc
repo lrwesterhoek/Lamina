@@ -218,6 +218,13 @@ static int readLagrangianFile(std::string const &file, User_options const &userO
 
 // A position that is not finite (NaN or infinite: a damaged file, or a dataset of another kind) would leave the
 // triangulation spinning: such a run ends here with an error that names the file and counts them.
+static void nonFinitePositions(long long const bad, size_t const n, std::string const &what, std::string const &file)
+{
+    if ( bad > 0 )
+        throwError( std::to_string( bad ) + " " + what + " coordinate(s) of " + std::to_string( n ) + " particles are not "
+                    "finite (NaN or infinite) in '" + file + "': the file is damaged (an interrupted download? fetch it "
+                    "again) or the dataset is not positions." );
+}
 template <class T>
 static void checkFinitePositions(T const *x, size_t const n, std::string const &what, std::string const &file)
 {
@@ -226,14 +233,24 @@ static void checkFinitePositions(T const *x, size_t const n, std::string const &
     #pragma omp parallel for reduction(+:bad) schedule(static)
     for (std::ptrdiff_t i = 0; i < m; ++i)
         bad += std::isfinite( x[i] ) ? 0 : 1;
-    if ( bad > 0 )
-        throwError( std::to_string( bad ) + " " + what + " coordinate(s) of " + std::to_string( n ) + " particles are not "
-                    "finite (NaN or infinite) in '" + file + "': the file is damaged (an interrupted download? fetch it "
-                    "again) or the dataset is not positions." );
+    nonFinitePositions( bad, n, what, file );
 }
 
 
-#include "io/lattice_sites.cc"   // readLatticeSites: a lattice run's particles straight onto their sites
+#ifdef PHASE_SPACE
+// PS-DTFE without 'InitialCoordinates' in the snapshot: ends the run unless '--ps-lagrangian-input' names the IC file.
+static void noInitialPositions(User_options const &u)
+{
+    if ( u.lagrangianInputFilename.empty() )
+        throwError( "PS-DTFE requires Lagrangian (initial condition) positions. The main input file does not contain an 'InitialCoordinates' dataset. Specify an IC snapshot using '--ps-lagrangian-input'." );
+}
+#endif
+
+
+#include "io/snapshot_rows.cc"     // a snapshot's particles by blocks of rows, and an IC file's positions by ID
+#include "io/snapshot_stream.cc"   // readSnapshotStraight: an HDF5 snapshot straight into the particle list
+#include "io/lattice_sites.cc"     // readLatticeSites: a lattice run's particles straight onto their sites
+#include "io/particle_store.cc"    // psOpenParticleStore: a partitioned run's particles kept on disk by partition
 
 
 // Read the particle data used for the DTFE computation.
@@ -253,6 +270,9 @@ void readInputData(std::vector<Particle_data> *p,
     if ( inputFileType != 105 and inputFileType != 101 and not userOptions->lagrangianInputFilename.empty() )
         throwError( "'--ps-lagrangian-input' needs a Gadget snapshot, HDF5 or binary ('--input-format 105' or '101'): only ",
                     "those readers give the particle IDs the Lagrangian positions are matched by." );
+#endif
+#ifdef HDF5
+    if ( inputFileType == 105 and readSnapshotStraight( p, userOptions ) ) return;
 #endif
     FunctionReadInputData functionReadInputData = chooseInputDataReadFunction( inputFileType );
     (*functionReadInputData)( filename, &readData, userOptions );
@@ -306,8 +326,7 @@ void readInputData(std::vector<Particle_data> *p,
     // otherwise read from a separate IC file, matching by particle ID
     if ( not readData._lagrangianPositionPopulated and not ( userOptions->psLatticeIds and userOptions->lagrangianInputFilename.empty() ) )
     {
-        if ( userOptions->lagrangianInputFilename.empty() )
-            throwError( "PS-DTFE requires Lagrangian (initial condition) positions. The main input file does not contain an 'InitialCoordinates' dataset. Specify an IC snapshot using '--ps-lagrangian-input'." );
+        noInitialPositions( *userOptions );
 
         MESSAGE::Message message( userOptions->verboseLevel );
         size_t const noParticles = readData.noParticles();

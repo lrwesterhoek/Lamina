@@ -402,9 +402,10 @@ if h5py is not None:
         (fake_repo / "scripts/cluster/grids.sbatch").write_text((REPO / "scripts/cluster/grids.sbatch").read_text())
         gargs = ["bash", str(fake_repo / "scripts/cluster/grids.sbatch"), str(TMP / "sbpm"), "-g", "16"]
         p = subprocess.run(gargs, capture_output=True, text=True, env={**BASE, **sb_env}, cwd=TMP)
-        made = sorted(x.name for x in (TMP / "sbpm/grids").glob("snapshot_000*"))
+        made = sorted(x.name for x in (TMP / "sbpm/snapdir_099").glob("ps_output.*"))
         check("grids.sbatch: PS-DTFE on each snapshot with twin.json's curved-cell flags",
-              p.returncode == 0 and made and "--ps-elements quadratic" in p.stdout + p.stderr, (p.stdout + p.stderr)[-800:])
+              p.returncode == 0 and {"ps_output.a_den", "ps_output.gui.json"} <= set(made)
+              and "--ps-elements quadratic" in p.stdout + p.stderr, (p.stdout + p.stderr)[-800:])
         p = subprocess.run(gargs, capture_output=True, text=True, env={**BASE, **sb_env}, cwd=TMP)
         check("grids.sbatch again: snapshots with grids skipped", p.returncode == 0 and "grids there, skipped" in p.stdout,
               p.stdout[-300:])

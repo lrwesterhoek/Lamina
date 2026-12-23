@@ -77,6 +77,7 @@ run_program_suites() {
     step "halo release";                        tests/ps_halo_release_check.sh --no-build
     step "vertex mass";                         tests/ps_vertex_mass_check.sh --no-build
     step "flat tets";                           tests/ps_flat_tets_check.sh --no-build
+    step "the exact deposit from the tetrahedra's edges (--ps-map) == cell by cell"; "$PY" tests/ps_map_test.py --no-build
     step "lattice elements";                    tests/ps_lattice_check.sh --no-build
     step "cell streams (Delaunay)";             tests/ps_cell_streams_check.sh --no-build
     step "volume weighted";                     tests/ps_volume_weighted_check.sh --no-build
@@ -89,6 +90,7 @@ run_program_suites() {
     step "exact moment grids (fixed point; thread-count independent)"; tests/ps_fixed_moments_check.sh --no-build
     step "caustic stratification";              tests/ps_caustic_class_check.sh --no-build
     step "tessellation cache";                  tests/ps_tessellation_cache_check.sh --no-build
+    step "particles on disk (--particle-store) == in memory"; tests/ps_particle_store_check.sh --no-build
     step "PS point evaluation";                 tests/ps_point_eval_check.sh --no-build
     step "PS points in the grids' conventions"; tests/ps_point_conventions_check.sh --no-build
     step "standard point evaluation";           tests/dtfe_point_eval_check.sh --no-build
@@ -198,6 +200,7 @@ stage_core() {
     step "the void shapes from lamina (lamina shapes == the old Python statistics, histograms, KDEs and levels, BBKS's pdf; the three shape scripts draw its tables)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_shapes_test.py
     step "the slice maps from lamina (lamina slices == plot_DTFE's old whole-cube slices, smoothing, mean-flow derivatives, its arrows; plot_PS_DTFE's raw fields, magnitudes and statistics)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_slices_test.py
     step "the Runs browser from lamina (lamina runs == results.py: scan, every record field, one log, failure advice; the app's Runs tab and its Voids column)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_runs_test.py
+    step "where runs are saved and how Explore lists them (lamina runs list|grids|place: every kind of run beside its box, snapshot numbers, a run's grids == PS-DTFE by hand, a zoom's window; the app's grouped menu and its table of all runs)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_run_layout_test.py
     step "the Running now panel from lamina (lamina runs now == runspec.py: command lines, DTFE processes, progress sidecars, memory strip)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_machine_test.py
     step "the lattice twin from lamina (lamina twin: monofonIC and Gadget-4 settings, refusals, the seed check on mock fields)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_twin_test.py
     step "many boxes as one set (lamina box-set: two and three boxes from a stand-in for monofonIC, the combined tables, --keep, going on, plot_box_set.py)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_box_set_test.py

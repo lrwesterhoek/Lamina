@@ -1,7 +1,24 @@
 // Part of src/auto_tune.cc (inside its PHASE_SPACE block and anonymous namespace), included once by that file, never compiled
 // alone: the PS planner's inputs (partition spans, the sample points' streams and bytes, the scratch check, a thread's copy per cell).
 
-/* The cells of the largest partition sub-grid of each n^NO_DIM split, n = 1 .. 6 (cells[n]), and of the user's own split k[]
+/* The finest split the tuner takes by itself, per axis: 6, the validated range; for a run whose particles stay on disk
+   (ps_particle_store.h) as many more as keep its partitions no wider than those of the largest list in memory, 910^3 in
+   6^3: 152 mean spacings an axis (1250^3: 8). kPSSpanSplits: the most, and the size of the span tables. */
+constexpr int kPSSpanSplits = 12;
+inline int psFinestSplit(User_options const &u, double const N)
+{
+    if ( not u.psParticlesOnDisk ) return 6;
+    return std::max( 6, std::min( kPSSpanSplits, int( std::lround( std::pow( N, 1. / double(NO_DIM) ) / 152. ) ) ) );
+}
+/* ... and the finest it goes on to where not one partition of that fits, the particles on disk: partitions of at least 64
+   mean spacings an axis, which with their padding of 8 a side hold less than twice the particles (910^3 and more: 12). */
+inline int psLastSplit(User_options const &u, double const N)
+{
+    int const n = psFinestSplit( u, N );
+    return u.psParticlesOnDisk ? std::max( n, std::min( kPSSpanSplits, int( std::pow( N, 1. / double(NO_DIM) ) / 64. + 1.e-6 ) ) ) : n;
+}
+
+/* The cells of the largest partition sub-grid of each n^NO_DIM split, n = 1 .. nMost (cells[n]), and of the user's own split k[]
    when not cubic (cellsUser), from the particles (0: not known), and the mean over the split's partitions: the lane share's
    floor (laneSpread). Partitions crop their grids to the Eulerian span of their kept tets (psSubgridBox); a single domain never
    crops. Partitions are equal slices of the Lagrangian box (periodic: [seam - L, seam), psPeriodicSeam replayed below), owned by
@@ -10,9 +27,12 @@
    psOccupancyAfterBuild from the map its tessellation makes): the cells of each partition's crop of the window instead,
    its span widened as the crop is made from the 64-bucket map (a bucket below, two above, two cells each side), and 0
    for a partition that reaches no window cell (skipped, or cropped to one cell). */
+/* 'p' may be a SAMPLE of the 'noAll' particles (ps_particle_store.h): its bins are widened by the sample's own spacing, which
+   is what the extents it finds can miss. 'nMost': the finest split measured. */
 inline void psPartitionSpans(std::vector<Particle_data> const &p, User_options &u, double const padFrac[NO_DIM],
-                             int const *userK, double (&cells)[7], double &cellsUser, double (&mean)[7],
-                             double &meanUser, bool const window = false)
+                             int const *userK, double (&cells)[kPSSpanSplits + 1], double &cellsUser,
+                             double (&mean)[kPSSpanSplits + 1], double &meanUser, bool const window, double const noAll,
+                             int const nMost)
 {
     for (double &c : cells) c = 0.;
     cellsUser = 0.;
@@ -42,7 +62,7 @@ inline void psPartitionSpans(std::vector<Particle_data> const &p, User_options &
     }
     // the partition padding of a split with k partitions on axis d (DTFE.cpp): --ps-lagrangian-padding k spacings (capped at a
     // period), else the Eulerian --padding fraction floored at 0.3 of a partition; >= 4.2 alpha cuts
-    double const lagSpacing = u.psLagPadding > Real(0.) ? std::pow( vol / N, 1. / double(NO_DIM) ) : 0.;
+    double const lagSpacing = u.psLagPadding > Real(0.) ? std::pow( vol / noAll, 1. / double(NO_DIM) ) : 0.;
     auto padOf = [&](int d, int k) {
         double const len = bbHi[d] - bbLo[d];
         double pad = std::max( padFrac[d] * len, len / double(k) * 0.3 );
@@ -226,7 +246,7 @@ inline void psPartitionSpans(std::vector<Particle_data> const &p, User_options &
         avg = sum / double(nParts);
         return most;
     };
-    for (int n=1; n<=6; ++n)
+    for (int n=1; n<=nMost; ++n)
     {
         int k[NO_DIM];
         for (int d=0; d<NO_DIM; ++d) k[d] = n;
@@ -239,7 +259,7 @@ inline void psPartitionSpans(std::vector<Particle_data> const &p, User_options &
         cellsUser = spanOf( k, meanUser );
     }
 #else
-    (void)p; (void)u; (void)padFrac; (void)userK; (void)mean; (void)meanUser;
+    (void)p; (void)u; (void)padFrac; (void)userK; (void)mean; (void)meanUser; (void)window; (void)noAll; (void)nMost;
 #endif
 }
 
@@ -394,10 +414,12 @@ struct AutoTunePSInputs
     std::string budgetWhy;           // how the memory budget was set (the AUTO-TUNE line)
     double budget = 0.;              // the memory budget
     int cores = 1;                   // the threads
+    int nFinest = 6;                 // the finest split chosen for memory (psFinestSplit)
+    int nLast = 6;                   // ... and where none of those fits (psLastSplit)
     size_t outGrid[NO_DIM] = {};     // the cells allocated and written (--grid-window: the window's)
     double gridTotal = 0.;           // ... their product
-    double spanCells[7] = {};        // the largest partition sub-grid of an n^3 split, n <= 6 (psPartitionSpans; 0: unknown)
-    double spanMean[7] = {};         // ... and the mean of the split's partition sub-grids (psPartitionSpans; 0: unknown)
+    double spanCells[kPSSpanSplits + 1] = {};   // the largest partition sub-grid of an n^3 split (psPartitionSpans; 0: unknown)
+    double spanMean[kPSSpanSplits + 1] = {};    // ... and the mean of the split's partition sub-grids (psPartitionSpans; 0: unknown)
     int userK[NO_DIM] = {};          // the user's --partition per axis ...
     bool userNonCubic = false;       // ... when its counts differ (the planner's n is then u.partition[0]: partsOf)
     double spanUser = 0.;            // ... and its largest sub-grid (psPartitionSpans; 0: unknown)
@@ -423,6 +445,7 @@ struct AutoTunePSInputs
     double gridB = 0.;               // the GPU grids' bytes per cell and copy
     bool psDensity = false;          // a density grid is selected
     double fxCell = 0.;              // the fixed-point mass words' extra bytes per sub-grid cell
+    double mapCell = 0.;             // '--ps-map': what its sums take beyond the words, per sub-grid cell
     double fxMom = 0.;               // ... the moment words' (the larger pass; without the face sums)
     double faceR = 0.;               // '--face-gradient': the face sums' Real grids per sub-grid cell (the larger pass)
     double fxFace = 0.;              // ... and what their words, int64 in EVERY build, take beyond those

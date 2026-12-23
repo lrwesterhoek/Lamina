@@ -20,6 +20,7 @@
 
 #include "../analysis/jobs.h"
 #include "../analysis/proc.h"
+#include "../analysis/run_layout.h"
 #include "../analysis/runlog.h"
 #include "../analysis/twin_presets.h"
 #include "../analysis/util.h"
@@ -68,8 +69,9 @@ std::string twin_sim_of(const std::string& choice) {
     return choice;
 }
 
-std::string twin_folder_default(const std::string& sim, int particles, int boxes) {
-    return runlog::expand_user("~") + "/DTFE-output/" + (boxes > 1 ? "boxes-" : "twin-") + sim + "-" + std::to_string(particles);
+std::string twin_folder_default(const std::string& data_root, const std::string& sim, int particles, int boxes) {
+    const std::string what = boxes > 1 ? "-box-set-" : sim == "Gpc" ? "-" : "-twin-";
+    return runs::new_run_folder(data_root, sim, sim + what + std::to_string(particles));
 }
 
 std::string twin_ics_guess(const std::string& data_root, const std::string& sim) {
@@ -174,7 +176,7 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : QDialog(
                         "its memory holds. Gadget-4 takes days.");
     connect(particles_, &QSpinBox::valueChanged, this, [this](int v) {
         if (v % 2) particles_->setValue(v + 1);
-        if (!folder_edited_) folder_->setText(qs(twin_folder_default(settings().sim, particles_->value(), boxes_->value())));
+        if (!folder_edited_) folder_->setText(qs(twin_folder_default(data_root_, settings().sim, particles_->value(), boxes_->value())));
         refresh();
     });
     f->addRow("Lattice", particles_);
@@ -197,7 +199,7 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : QDialog(
     many->addWidget(boxes_);
     many->addWidget(keep_, 1);
     connect(boxes_, &QSpinBox::valueChanged, this, [this](int) {
-        if (!folder_edited_) folder_->setText(qs(twin_folder_default(settings().sim, particles_->value(), boxes_->value())));
+        if (!folder_edited_) folder_->setText(qs(twin_folder_default(data_root_, settings().sim, particles_->value(), boxes_->value())));
         refresh();
     });
     connect(keep_, &QComboBox::activated, this, [this](int) { keep_edited_ = true, refresh(); });
@@ -284,11 +286,11 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : QDialog(
     });
     use_ = new QPushButton("Use its last snapshot on the Grids tab");
     use_->setToolTip("The Grids tab on this snapshot with curved cells, the lattice sites from the IDs, its output "
-                     "beside the twin");
+                     "in the twin's snapdir_NNN, where Explore finds it");
     connect(use_, &QPushButton::clicked, this, [this](bool) {
         const auto snaps = twin_snapshots(trimmed(folder_));
         if (snaps.empty() || !use_snapshot) return;
-        use_snapshot(snaps.back(), runlog::expand_user(trimmed(folder_)) + "/lamina");
+        use_snapshot(snaps.back(), runs::grids_folder_of(snaps.back()));
         accept();
     });
     zoom_ = new QPushButton("Zoom in on a cluster…");
@@ -317,7 +319,7 @@ TwinDialog::TwinDialog(QWidget* parent, const std::string& data_root) : QDialog(
 void TwinDialog::sim_changed() {
     const std::string choice = ss(sim_->currentData().toString()), sim = twin_sim_of(choice);
     particles_->setValue(twin_particles_default(choice));
-    if (!folder_edited_) folder_->setText(qs(twin_folder_default(sim, particles_->value(), boxes_->value())));
+    if (!folder_edited_) folder_->setText(qs(twin_folder_default(data_root_, sim, particles_->value(), boxes_->value())));
     // (the last guess goes with its box: the initial conditions of another one never match)
     const std::string ics = twin_ics_guess(data_root_, sim);
     if (check_->text().isEmpty() || trimmed(check_) == check_guess_) check_->setText(qs(ics));

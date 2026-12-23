@@ -31,6 +31,7 @@
 #include "h5util.h"
 #include "npstats.h"
 #include "proc.h"
+#include "run_layout.h"
 #include "table_io.h"
 #include "theory.h"
 #include "tools.h"
@@ -159,6 +160,7 @@ int count_snapshots(const fs::path& output) {
 struct Programs {
     std::string lamina, ps, monofonic;
     int threads = 0, pm_factor = 0;
+    double restart_minutes = -1.;      // (below 0: lamina twin's own)
 };
 
 // PS-DTFE and a combined table of many boxes need more open files than macOS allows a program by default (256)
@@ -276,15 +278,23 @@ public:
         const size_t level = size_t(std::find(kKeep.begin(), kKeep.end(), keep) - kKeep.begin());
         const double before = on_disk_gb();
         std::string what;
+        auto drop_name = [&](const char* name) {
+            if (what.find(name) == std::string::npos) what += (what.empty() ? "" : ", ") + std::string(name);
+        };
         auto drop = [&](const fs::path& p, const char* name) {
             std::error_code ec;
             if (!fs::exists(fs::symlink_status(p, ec))) return;
-            if (what.find(name) == std::string::npos) what += (what.empty() ? "" : ", ") + std::string(name);
+            drop_name(name);
             fs::remove_all(p);
         };
         if (level < 3) drop(dir_ / "ics" / "ics.hdf5", "initial conditions"), fs::remove(ics_mark());
         for (size_t i = 0; i < s_.redshifts.size(); i++) {
-            if (level < 2) drop(grids(i), "grids");
+            if (level < 2) {
+                std::error_code ec;
+                if (fs::exists(grids(i) / "ps_output.a_den", ec) || fs::exists(grids(i) / "complete", ec)) drop_name("grids");
+                remove_grids(i);
+                drop(dir_ / "grids" / snapshot(i).stem().string().substr(9), "grids");   // (where sets of Dec 2026 had them)
+            }
             if (level < 1) drop(snapshot(i), "snapshots");
         }
         std::error_code ec;
@@ -296,7 +306,27 @@ public:
 
 private:
     fs::path ics_mark() const { return dir_ / "ics" / "complete"; }
-    fs::path grids(size_t i) const { return dir_ / "grids" / snapshot(i).stem().string().substr(9); }
+    // the grids of one output, in the layout of every run (run_layout.h), and what is written about them there
+    fs::path grids(size_t i) const { return runs::snapdir(layout(), int(i)); }
+    runs::Run layout() const {
+        runs::Run r;
+        r.folder = dir_.generic_string();
+        r.box = s_.box_mpc(), r.h = kH, r.particles = s_.particles;
+        r.redshifts = s_.redshifts;
+        return r;
+    }
+    // the set's own files there ('ps_output.*'); grids of another name are not its
+    void remove_grids(size_t i) const {
+        const fs::path g = grids(i);
+        std::error_code ec;
+        std::vector<fs::path> mine;
+        for (fs::directory_iterator it(g, ec), end; !ec && it != end; it.increment(ec)) {
+            const std::string n = it->path().filename().string();
+            if (n.rfind("ps_output.", 0) == 0 || n == "complete") mine.push_back(it->path());
+        }
+        for (const auto& f : mine) fs::remove_all(f);
+        if (fs::is_directory(g, ec) && fs::is_empty(g, ec)) fs::remove(g, ec);
+    }
     fs::path snapshot(size_t i) const {
         char name[64];
         std::snprintf(name, sizeof name, "snapshot_%03d.hdf5", int(i));
@@ -314,6 +344,7 @@ private:
                                       "--pm-steps", std::to_string(s_.pm_steps), "--redshifts=" + z};
         if (p.pm_factor) a.insert(a.end(), {"--pm-factor", std::to_string(p.pm_factor)});
         if (!p.monofonic.empty()) a.insert(a.end(), {"--monofonic", p.monofonic});
+        if (p.restart_minutes >= 0.) a.insert(a.end(), {"--restart-minutes", fmt_g(p.restart_minutes, 9)});
         if (p.threads > 0) a.insert(a.end(), {"--threads", std::to_string(p.threads)});
         const fs::path log = dir_ / "logs" / "twin.log";
         auto twin = [&](const char* how) {
@@ -343,12 +374,9 @@ private:
             if (s_.velocity) a.push_back("velocity_a");
             if (fs::exists(ics)) a.insert(a.end(), {"--ps-lagrangian-input", ics.string()});
             run(a, dir_ / "logs" / "ps-dtfe.log", "PS-DTFE");
-            // the output's settings, as the app writes them: the box in Mpc, the snapshot it came from
-            const double box = s_.box_mpc();
+            // the output's settings, as the app writes them: the box in Mpc, the snapshot it came from, its cells
             write_text(root.string() + ".gui.json",
-                       py_json_dumps(json::object{{"input_file", snapshot(i).string()}, {"mpc_unit", kH}, {"dim", 3},
-                                                  {"periodic", true}, {"estimator", "ps"}, {"redshift", s_.redshifts[i]},
-                                                  {"box_mpc", json::array{0.0, box, 0.0, box, 0.0, box}}}, 1) + "\n");
+                       py_json_dumps(runs::grid_settings(layout(), int(i), "--ps-elements quadratic --ps-lattice-ids"), 1) + "\n");
             write_text(mark, "");
         }
         for (double sg : s_.smooth_mpc) {
@@ -365,7 +393,7 @@ private:
             fs::copy_file(cat, tmp, fs::copy_options::overwrite_existing);
             fs::rename(tmp, voids);
         }
-        if (keep == "tables" || keep == "snapshots") fs::remove_all(g);      // the largest files, one output at a time
+        if (keep == "tables" || keep == "snapshots") remove_grids(i);      // the largest files, one output at a time
     }
 
     long seed_;
@@ -567,7 +595,7 @@ void combine(const fs::path& set, const Setup& s, const std::vector<long>& seeds
 
 int run_box_set(int argc, char** argv) {
     std::string folder, sim = "TNG300", redshifts = "0", smooth, seeds_arg, keep = "snapshots", monofonic, ps;
-    double box = 0, min_free = 20;
+    double box = 0, min_free = 20, restart_minutes = -1;
     long first_seed = 1001;
     int boxes = 0, particles = 0, grid = 0, pm_steps = 80, pm_factor = 0, threads = 0;
     bool plan = false, only_combine = false, no_velocity = false;
@@ -598,6 +626,8 @@ int run_box_set(int argc, char** argv) {
         ("pm-steps", po::value(&pm_steps), "lamina twin's --pm-steps (default 80)")
         ("pm-factor", po::value(&pm_factor), "lamina twin's --pm-factor: 1, 2, 3 or 4 mesh cells per particle spacing (default: "
                                              "its own choice for this machine's memory)")
+        ("restart-minutes", po::value(&restart_minutes), "lamina twin's --restart-minutes; 0: no restart files (a box needs less room "
+                                                         "on the disk, and one that was stopped starts again at its first step)")
         ("monofonic", po::value(&monofonic), "the monofonIC program (default 'monofonIC' in PATH)")
         ("ps-dtfe", po::value(&ps), "the PS-DTFE program (default: the one beside lamina)")
         ("threads", po::value(&threads), "threads (default: all cores)")
@@ -621,6 +651,7 @@ int run_box_set(int argc, char** argv) {
         const fs::path root = fs::absolute(folder), file = root / "set.json";
         if (std::find(kKeep.begin(), kKeep.end(), keep) == kKeep.end())
             throw std::runtime_error("--keep takes tables, snapshots, grids or all");
+        if (vm.count("restart-minutes") && !(restart_minutes >= 0.)) throw std::runtime_error("--restart-minutes takes 0 or more");
         // the set's settings: kept from its first call (a set is one experiment), or worked out from the options
         Setup s;
         std::vector<long> seeds;
@@ -727,7 +758,7 @@ int run_box_set(int argc, char** argv) {
         const double n3 = std::pow(double(s.particles), 3), cells = std::pow(double(s.grid), 3), nz = double(s.redshifts.size());
         const double snap = pm_snapshot_bytes(true) * n3 / 1e9, grids = 4e-9 * cells * (s.velocity ? 5 : 2);
         const double left = keep == "tables" ? 0. : nz * snap + (keep == "snapshots" ? 0. : nz * grids) + (keep == "all" ? snap : 0.);
-        const double most = std::max({28e-9 * n3 + snap, snap + nz * snap + 48e-9 * n3,
+        const double most = std::max({28e-9 * n3 + snap, snap + nz * snap + (restart_minutes == 0. ? 0. : 48e-9 * n3),
                                       snap + nz * snap + (keep == "grids" || keep == "all" ? nz : 1.) * grids * 1.1});
         const size_t todo = seeds.size() - finished().size();
         auto g3 = [](double v) { return fmt_g(v, 3); };
@@ -756,7 +787,7 @@ int run_box_set(int argc, char** argv) {
         Programs p;
         p.lamina = self_exe_path();
         p.ps = ps.empty() ? (fs::path(p.lamina).parent_path() / "PS-DTFE").string() : ps;
-        p.monofonic = monofonic, p.threads = threads;
+        p.monofonic = monofonic, p.threads = threads, p.restart_minutes = restart_minutes;
         if (todo && !fs::exists(p.ps)) throw std::runtime_error("no PS-DTFE program at " + p.ps + " (make PS-DTFE, or --ps-dtfe PATH)");
         json::object js = s.to_json();
         js["seeds"] = json::array(seeds.begin(), seeds.end());

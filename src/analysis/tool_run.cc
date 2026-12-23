@@ -59,6 +59,7 @@ extern char** environ;   // (Windows: the C runtime's, a macro)
 #include "tools.h"
 #include "disk_plan.h"
 #include "manifest.h"
+#include "runlog.h"
 #include "fieldset.h"
 #include "util.h"
 #include "../env_knobs.h"
@@ -455,27 +456,6 @@ struct timespec mtime_of(const struct stat& st) {
 #endif
 }
 
-// finish_runlog: the log without colour codes becomes '<prefix>.runlog' (exit 0, a stale .failed removed)
-// or '<prefix>.runlog.failed'
-void finish_runlog(const std::string& part, int rc) {
-    if (!is_file(part)) return;
-    const std::string final_ = part.substr(0, part.size() - std::string(".partial").size());
-    static const std::regex ansi("\x1b\\[[0-9;]*m");
-    {
-        const std::string text = std::regex_replace(read_file(part), ansi, "");
-        std::ofstream o(part + ".tmp", std::ios::binary | std::ios::trunc);
-        o << text;
-        o.close();
-        if (o) lamina_rename((part + ".tmp").c_str(), part.c_str());
-        else std::remove((part + ".tmp").c_str());
-    }
-    if (rc == 0) {
-        if (lamina_rename(part.c_str(), final_.c_str()) == 0) std::remove((final_ + ".failed").c_str());
-    } else {
-        lamina_rename(part.c_str(), (final_ + ".failed").c_str());
-    }
-}
-
 // expected_output_bytes
 int64_t expected_output_bytes(int64_t g, int64_t b, const std::vector<std::string>& fields) {
     int64_t n = 2;
@@ -558,7 +538,7 @@ struct Driver {
     std::vector<std::string> SNAPSHOTS{"99"};
     // the drivers'
     std::string PARTITION, MAX_CONCURRENT, SUBSAMPLES, THREADS, SCRATCH_DIR, SAMPLE_POINTS, PTS_VEL_GRAD, GPU_SHARE,
-        PS_MERGE, LAMINA_RESUME, AUTO_TUNE_REPORT, PS_VERTEX_MASS, PS_CAUSTICS, PS_CAUSTIC_CUSPS, PS_MASS_FLUX,
+        PARTICLE_STORE, PS_MERGE, LAMINA_RESUME, AUTO_TUNE_REPORT, PS_VERTEX_MASS, PS_CAUSTICS, PS_CAUSTIC_CUSPS, PS_MASS_FLUX,
         PS_STREAM_AVERAGE, PS_STREAM_TWINS, PS_DENSITY_WEIGHTED, MEAN_FIELD_GRIDS, MEAN_FIELD_EXTRA, COARSE_GRIDS, BRICK_GRIDS, VOIDS, KEEP_TESSELLATION, TESSELLATION_CACHE, caller_exact, LAMINA_EXACT_AVERAGE, FACE_GRADIENT,
         DATA_DIR, PARALLEL_TRIANGULATION, PS_LAGRANGIAN_PADDING, OUTPUT_PREFIX, DRY_RUN, FIELDS, SCALAR_DATASET,
         LAMINA_PRECISION, PS_LAGRANGIAN_INPUT, BIN, DTFE_GPU, OMP, FORCE;
@@ -997,7 +977,7 @@ struct Driver {
     [[noreturn]] void on_stop(int sg) {
         const std::string rc = live_rc.empty() ? "1" : live_rc;
         if (!live_log.empty() && is_file(live_log)) {
-            finish_runlog(live_log, std::atoi(rc.c_str()));
+            runlog::finish_runlog(live_log, std::atoi(rc.c_str()));
             if (rc != "0")
                 out("  Stopped: snapshot " + cur_n + " did not finish; its log is " +
                     live_log.substr(0, live_log.size() - 8) + ".failed");
@@ -1246,7 +1226,7 @@ struct Driver {
     }
     // run_finish: the log's final name, the earlier run's leftovers moved aside on exit 0, the lock released
     void run_finish(int rc, const std::string& root) {
-        finish_runlog(live_log, rc);
+        runlog::finish_runlog(live_log, rc);
         live_log.clear();
         if (rc == 0) supersede_extras(root, sup_list, sup_marker, sup_oldlog);
         sup_clean();
@@ -1538,6 +1518,7 @@ struct Driver {
         SUBSAMPLES = env("SUBSAMPLES");
         THREADS = env("THREADS");
         SCRATCH_DIR = env("SCRATCH_DIR");
+        PARTICLE_STORE = envd("PARTICLE_STORE", "auto");
         SAMPLE_POINTS = env("SAMPLE_POINTS");
         PTS_VEL_GRAD = envd("PTS_VEL_GRAD", "0");
         GPU_SHARE = envd("GPU_SHARE", "auto");
@@ -1695,6 +1676,7 @@ struct Driver {
             }
             if (!MAX_CONCURRENT.empty()) add(part, {"--max-concurrent", MAX_CONCURRENT});
             if (!SCRATCH_DIR.empty()) add(part, {"--scratch-dir", SCRATCH_DIR});
+            if (PARTICLE_STORE != "auto") add(part, {"--particle-store", PARTICLE_STORE});
             add(part, {"--ps-merge", PS_MERGE});
             add(part, run_mode_args);
             if (GPU_SHARE != "auto") add(part, {"--gpu-share", GPU_SHARE});
