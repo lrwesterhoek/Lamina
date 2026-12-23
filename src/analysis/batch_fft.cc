@@ -8,17 +8,30 @@ namespace lamina {
 
 namespace {
 
-constexpr int W = BatchFft::W;
-typedef float V __attribute__((vector_size(4 * W)));
-struct C {
-    V re, im;
+template <class Real>
+struct VecOf;                          // the lanes of a transform
+template <>
+struct VecOf<float> {
+    typedef float type __attribute__((vector_size(4 * kLanes)));
+};
+template <>
+struct VecOf<double> {
+    typedef double type __attribute__((vector_size(4 * kLanes)));
+};
+template <class Real>
+struct Cx {
+    typename VecOf<Real>::type re, im;
 };
 #define FFT_INLINE inline __attribute__((always_inline))
 
-FFT_INLINE C operator+(const C& a, const C& b) { return {a.re + b.re, a.im + b.im}; }
-FFT_INLINE C operator-(const C& a, const C& b) { return {a.re - b.re, a.im - b.im}; }
-FFT_INLINE C mul(const C& a, float c, float s) { return {a.re * c - a.im * s, a.re * s + a.im * c}; }   // a (c + i s)
-FFT_INLINE C mul_mi(const C& a) { return {a.im, -a.re}; }                                                // -i a
+template <class T>
+FFT_INLINE Cx<T> operator+(const Cx<T>& a, const Cx<T>& b) { return {a.re + b.re, a.im + b.im}; }
+template <class T>
+FFT_INLINE Cx<T> operator-(const Cx<T>& a, const Cx<T>& b) { return {a.re - b.re, a.im - b.im}; }
+template <class T>
+FFT_INLINE Cx<T> mul(const Cx<T>& a, T c, T s) { return {a.re * c - a.im * s, a.re * s + a.im * c}; }   // a (c + i s)
+template <class T>
+FFT_INLINE Cx<T> mul_mi(const Cx<T>& a) { return {a.im, -a.re}; }                                       // -i a
 
 // cos and sin of 2 pi j / r at compile time
 constexpr double kTau = 6.283185307179586476925286766559;
@@ -31,48 +44,71 @@ constexpr double series(double x, double term, int k) {   // the Taylor series f
     }
     return sum;
 }
-constexpr double angle(int j, int r) {   // in [-pi, pi]
-    j %= r;
-    return kTau * (2 * j > r ? j - r : j) / r;
+constexpr double sin_eighth(int j, int r) {   // of 2 pi j / r in [0, pi / 2]
+    if (8 * j > r) return series(kTau * (r - 4 * j) / (4 * r), 1., 0);
+    return series(kTau * j / r, kTau * j / r, 1);
 }
-constexpr float cos_of(int j, int r) { return float(series(angle(j, r), 1., 0)); }
-constexpr float sin_of(int j, int r) { return float(series(angle(j, r), angle(j, r), 1)); }
+constexpr double cos_eighth(int j, int r) {
+    if (8 * j > r) return series(kTau * (r - 4 * j) / (4 * r), kTau * (r - 4 * j) / (4 * r), 1);
+    return series(kTau * j / r, 1., 0);
+}
+// (from the angle's distance to the nearest multiple of pi / 2, at most pi / 4: right to double's last bit or so)
+constexpr double sin_double(int j, int r) {
+    j %= r;
+    if (2 * j > r) return -sin_double(r - j, r);
+    if (4 * j > r) return sin_eighth(r - 2 * j, 2 * r);
+    return sin_eighth(2 * j, 2 * r);
+}
+constexpr double cos_double(int j, int r) {
+    j %= r;
+    if (2 * j > r) j = r - j;
+    if (4 * j > r) return -cos_eighth(r - 2 * j, 2 * r);
+    return cos_eighth(2 * j, 2 * r);
+}
+
+template <class T, int J, int R>
+inline constexpr T kCos = T(cos_double(J, R));
+template <class T, int J, int R>
+inline constexpr T kSin = T(sin_double(J, R));
 
 // A_k = sum_j a_j exp(-2 pi i j k / R), in place
 template <int R>
 struct Dft {   // odd R: the terms j and R - j together
     static constexpr int H = (R - 1) / 2;
-    template <int K, int... J>
-    static FFT_INLINE void pair(C* a, const C& a0, const C* t, const C* u, std::integer_sequence<int, J...>) {
-        C m = a0;
-        ((m.re += cos_of((J + 1) * K, R) * t[J].re, m.im += cos_of((J + 1) * K, R) * t[J].im), ...);
-        C s = {sin_of(K, R) * u[0].re, sin_of(K, R) * u[0].im};
-        ((J > 0 ? (s.re += sin_of((J + 1) * K, R) * u[J].re, s.im += sin_of((J + 1) * K, R) * u[J].im, 0) : 0), ...);
+    template <int K, class T, int... J>
+    static FFT_INLINE void pair(Cx<T>* a, const Cx<T>& a0, const Cx<T>* t, const Cx<T>* u, std::integer_sequence<int, J...>) {
+        Cx<T> m = a0;
+        ((m.re += kCos<T, (J + 1) * K, R> * t[J].re, m.im += kCos<T, (J + 1) * K, R> * t[J].im), ...);
+        Cx<T> s = {kSin<T, K, R> * u[0].re, kSin<T, K, R> * u[0].im};
+        ((J > 0 ? (s.re += kSin<T, (J + 1) * K, R> * u[J].re, s.im += kSin<T, (J + 1) * K, R> * u[J].im, 0) : 0), ...);
         a[K] = {m.re + s.im, m.im - s.re};
         a[R - K] = {m.re - s.im, m.im + s.re};
     }
-    template <int... K>
-    static FFT_INLINE void all(C* a, std::integer_sequence<int, K...> ks) {
-        const C a0 = a[0];
-        C t[H], u[H];
+    template <class T, int... K>
+    static FFT_INLINE void all(Cx<T>* a, std::integer_sequence<int, K...> ks) {
+        const Cx<T> a0 = a[0];
+        Cx<T> t[H], u[H];
         ((t[K] = a[K + 1] + a[R - 1 - K], u[K] = a[K + 1] - a[R - 1 - K]), ...);
         ((a[0] = a[0] + t[K]), ...);
         (pair<K + 1>(a, a0, t, u, ks), ...);
     }
-    static FFT_INLINE void run(C* a) { all(a, std::make_integer_sequence<int, H>()); }
+    template <class T>
+    static FFT_INLINE void run(Cx<T>* a) { all(a, std::make_integer_sequence<int, H>()); }
 };
 template <>
 struct Dft<2> {
-    static FFT_INLINE void run(C* a) {
-        const C d = a[0] - a[1];
+    template <class T>
+    static FFT_INLINE void run(Cx<T>* a) {
+        const Cx<T> d = a[0] - a[1];
         a[0] = a[0] + a[1];
         a[1] = d;
     }
 };
 template <>
 struct Dft<4> {
-    static FFT_INLINE void run(C* a) {
-        const C p = a[0] + a[2], q = a[0] - a[2], r = a[1] + a[3], s = mul_mi(a[1] - a[3]);
+    template <class T>
+    static FFT_INLINE void run(Cx<T>* a) {
+        const Cx<T> p = a[0] + a[2], q = a[0] - a[2], r = a[1] + a[3], s = mul_mi(a[1] - a[3]);
         a[0] = p + r;
         a[1] = q + s;
         a[2] = p - r;
@@ -82,27 +118,28 @@ struct Dft<4> {
 // R = A B: transforms of length A, the products exp(-2 pi i j k / R), transforms of length B
 template <int A, int B>
 struct Product {
-    template <int J, int... K>
-    static FFT_INLINE void first(const C* a, C* t, std::integer_sequence<int, K...>) {
-        C c[A] = {a[B * K + J]...};
+    template <int J, class T, int... K>
+    static FFT_INLINE void first(const Cx<T>* a, Cx<T>* t, std::integer_sequence<int, K...>) {
+        Cx<T> c[A] = {a[B * K + J]...};
         Dft<A>::run(c);
-        ((t[J + B * K] = J * K == 0 ? c[K] : mul(c[K], cos_of(J * K, A * B), -sin_of(J * K, A * B))), ...);
+        ((t[J + B * K] = J * K == 0 ? c[K] : mul(c[K], kCos<T, J * K, A * B>, -kSin<T, J * K, A * B>)), ...);
     }
-    template <int... J>
-    static FFT_INLINE void firsts(const C* a, C* t, std::integer_sequence<int, J...>) {
+    template <class T, int... J>
+    static FFT_INLINE void firsts(const Cx<T>* a, Cx<T>* t, std::integer_sequence<int, J...>) {
         (first<J>(a, t, std::make_integer_sequence<int, A>()), ...);
     }
-    template <int K, int... I>
-    static FFT_INLINE void second(C* a, C* t, std::integer_sequence<int, I...>) {
+    template <int K, class T, int... I>
+    static FFT_INLINE void second(Cx<T>* a, Cx<T>* t, std::integer_sequence<int, I...>) {
         Dft<B>::run(t + B * K);
         ((a[K + A * I] = t[B * K + I]), ...);
     }
-    template <int... K>
-    static FFT_INLINE void seconds(C* a, C* t, std::integer_sequence<int, K...>) {
+    template <class T, int... K>
+    static FFT_INLINE void seconds(Cx<T>* a, Cx<T>* t, std::integer_sequence<int, K...>) {
         (second<K>(a, t, std::make_integer_sequence<int, B>()), ...);
     }
-    static FFT_INLINE void run(C* a) {
-        C t[A * B];
+    template <class T>
+    static FFT_INLINE void run(Cx<T>* a) {
+        Cx<T> t[A * B];
         firsts(a, t, std::make_integer_sequence<int, B>());
         seconds(a, t, std::make_integer_sequence<int, A>());
     }
@@ -114,17 +151,17 @@ template <> struct Dft<12> : Product<4, 3> {};
 template <> struct Dft<16> : Product<4, 4> {};
 
 // One pass of Stockham's autosort transform: sub-transforms of length n = r m, s of them side by side
-template <int R, bool Back>
-void pass(int n, int s, const float* tw, const V* __restrict x, V* __restrict y) {
+template <int R, bool Back, class T, class V>
+void pass(int n, int s, const T* tw, const V* __restrict x, V* __restrict y) {
     constexpr int kRe = Back ? 1 : 0, kIm = 1 - kRe;   // (the backward transform: real and imaginary parts trade places)
     const int m = n / R;
     for (int p = 0; p < m; ++p) {
         const V* xp = x + 2l * s * p;
         V* yp = y + 2l * s * R * p;
-        const float* w = tw + 2l * (R - 1) * p;
+        const T* w = tw + 2l * (R - 1) * p;
         const long step = 2l * s * m;
         for (int q = 0; q < s; ++q) {
-            C a[R];
+            Cx<T> a[R];
             for (int j = 0; j < R; ++j) a[j] = {xp[step * j + 2 * q + kRe], xp[step * j + 2 * q + kIm]};
             Dft<R>::run(a);
             yp[2 * q + kRe] = a[0].re;
@@ -136,7 +173,7 @@ void pass(int n, int s, const float* tw, const V* __restrict x, V* __restrict y)
                 }
             } else {
                 for (int k = 1; k < R; ++k) {
-                    const C b = mul(a[k], w[2 * k - 2], w[2 * k - 1]);
+                    const Cx<T> b = mul(a[k], w[2 * k - 2], w[2 * k - 1]);
                     yp[2l * s * k + 2 * q + kRe] = b.re;
                     yp[2l * s * k + 2 * q + kIm] = b.im;
                 }
@@ -146,8 +183,9 @@ void pass(int n, int s, const float* tw, const V* __restrict x, V* __restrict y)
 }
 
 // the same for an odd radix without a kernel
-template <bool Back>
-void pass_any(int r, const float* cs, int n, int s, const float* tw, const V* __restrict x, V* __restrict y) {
+template <bool Back, class T, class V>
+void pass_any(int r, const T* cs, int n, int s, const T* tw, const V* __restrict x, V* __restrict y) {
+    using C = Cx<T>;
     constexpr int kRe = Back ? 1 : 0, kIm = 1 - kRe;
     const int m = n / r, h = (r - 1) / 2;
     std::vector<C> t(h), u(h);
@@ -155,7 +193,7 @@ void pass_any(int r, const float* cs, int n, int s, const float* tw, const V* __
         for (int q = 0; q < s; ++q) {
             auto in = [&](int j) -> C { return {x[2l * (q + long(s) * (p + long(m) * j)) + kRe], x[2l * (q + long(s) * (p + long(m) * j)) + kIm]}; };
             auto out = [&](int k, const C& a) {
-                const float* w = tw + 2l * (r - 1) * p + 2 * (k - 1);
+                const T* w = tw + 2l * (r - 1) * p + 2 * (k - 1);
                 const C b = k == 0 ? a : mul(a, w[0], w[1]);
                 y[2l * (q + long(s) * (long(r) * p + k)) + kRe] = b.re;
                 y[2l * (q + long(s) * (long(r) * p + k)) + kIm] = b.im;
@@ -183,7 +221,8 @@ void pass_any(int r, const float* cs, int n, int s, const float* tw, const V* __
 
 }  // namespace
 
-BatchFft::BatchFft(int n) : n_(n) {
+template <class Real>
+BatchFftOf<Real>::BatchFftOf(int n) : n_(n) {
     int left = n, twos = 0, threes = 0;
     while (left % 2 == 0) ++twos, left /= 2;
     while (left % 3 == 0) ++threes, left /= 3;
@@ -203,46 +242,48 @@ BatchFft::BatchFft(int n) : n_(n) {
     if (twos) radix_.push_back(1 << twos);
     int len = n;
     for (int r : radix_) {
-        std::vector<float> w;
+        std::vector<Real> w;
         for (int p = 0; p < len / r; ++p)
             for (int k = 1; k < r; ++k) {
                 const double t = -kTau * double((long(p) * k) % len) / len;
-                w.push_back(float(std::cos(t)));
-                w.push_back(float(std::sin(t)));
+                w.push_back(Real(std::cos(t)));
+                w.push_back(Real(std::sin(t)));
             }
         tw_.push_back(std::move(w));
-        std::vector<float> cs;
+        std::vector<Real> cs;
         if (r > 16)
             for (int j = 0; j < r; ++j) {
-                cs.push_back(float(std::cos(kTau * j / r)));
-                cs.push_back(float(std::sin(kTau * j / r)));
+                cs.push_back(Real(std::cos(kTau * j / r)));
+                cs.push_back(Real(std::sin(kTau * j / r)));
             }
         dft_.push_back(std::move(cs));
         len /= r;
     }
 }
 
+template <class Real>
 template <bool Back>
-float* BatchFft::run(float* x, float* work) const {
+Real* BatchFftOf<Real>::run(Real* x, Real* work) const {
+    using V = typename VecOf<Real>::type;
     int len = n_, s = 1;
     for (size_t i = 0; i < radix_.size(); ++i) {
         const V* a = reinterpret_cast<const V*>(x);
         V* b = reinterpret_cast<V*>(work);
-        const float* w = tw_[i].data();
+        const Real* w = tw_[i].data();
         switch (radix_[i]) {
-            case 2: pass<2, Back>(len, s, w, a, b); break;
-            case 3: pass<3, Back>(len, s, w, a, b); break;
-            case 4: pass<4, Back>(len, s, w, a, b); break;
-            case 5: pass<5, Back>(len, s, w, a, b); break;
-            case 6: pass<6, Back>(len, s, w, a, b); break;
-            case 7: pass<7, Back>(len, s, w, a, b); break;
-            case 8: pass<8, Back>(len, s, w, a, b); break;
-            case 9: pass<9, Back>(len, s, w, a, b); break;
-            case 11: pass<11, Back>(len, s, w, a, b); break;
-            case 12: pass<12, Back>(len, s, w, a, b); break;
-            case 13: pass<13, Back>(len, s, w, a, b); break;
-            case 16: pass<16, Back>(len, s, w, a, b); break;
-            default: pass_any<Back>(radix_[i], dft_[i].data(), len, s, w, a, b);
+            case 2: pass<2, Back, Real, V>(len, s, w, a, b); break;
+            case 3: pass<3, Back, Real, V>(len, s, w, a, b); break;
+            case 4: pass<4, Back, Real, V>(len, s, w, a, b); break;
+            case 5: pass<5, Back, Real, V>(len, s, w, a, b); break;
+            case 6: pass<6, Back, Real, V>(len, s, w, a, b); break;
+            case 7: pass<7, Back, Real, V>(len, s, w, a, b); break;
+            case 8: pass<8, Back, Real, V>(len, s, w, a, b); break;
+            case 9: pass<9, Back, Real, V>(len, s, w, a, b); break;
+            case 11: pass<11, Back, Real, V>(len, s, w, a, b); break;
+            case 12: pass<12, Back, Real, V>(len, s, w, a, b); break;
+            case 13: pass<13, Back, Real, V>(len, s, w, a, b); break;
+            case 16: pass<16, Back, Real, V>(len, s, w, a, b); break;
+            default: pass_any<Back, Real, V>(radix_[i], dft_[i].data(), len, s, w, a, b);
         }
         len /= radix_[i];
         s *= radix_[i];
@@ -251,7 +292,11 @@ float* BatchFft::run(float* x, float* work) const {
     return x;
 }
 
-template float* BatchFft::run<false>(float*, float*) const;
-template float* BatchFft::run<true>(float*, float*) const;
+template class BatchFftOf<float>;
+template class BatchFftOf<double>;
+template float* BatchFftOf<float>::run<false>(float*, float*) const;
+template float* BatchFftOf<float>::run<true>(float*, float*) const;
+template double* BatchFftOf<double>::run<false>(double*, double*) const;
+template double* BatchFftOf<double>::run<true>(double*, double*) const;
 
 }  // namespace lamina

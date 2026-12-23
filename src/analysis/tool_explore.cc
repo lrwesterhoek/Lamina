@@ -415,6 +415,7 @@ json::value flow_one(const std::vector<std::pair<std::string, std::shared_ptr<ex
     st.cache_dir = text("cache_dir", "");
     st.mass_weighted = text("weighting", "mass") != "volume";
     st.particle_chunk = int64_t(num("particle_chunk", 4e6));
+    st.row_cost = int64_t(num("row_cost", 4096));
     st.hold_bytes = int64_t(num("hold_bytes", 0));
     st.cache_cap_bytes = int64_t(num("cache_cap_bytes", -1));
     const std::string op = text("op", "compute");

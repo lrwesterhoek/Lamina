@@ -31,6 +31,7 @@
 #include "explore_tab.h"
 #include "explore_voids_ui.h"
 #include "volume_rhi.h"
+#include "wrap_row.h"
 
 namespace lamina::app {
 
@@ -220,7 +221,7 @@ void View3DPanel::build(QVBoxLayout* v) {
     auto* note = new QLabel(kViewTip);
     note->setWordWrap(true);
     v->addWidget(note);
-    auto* row = new QHBoxLayout;
+    auto* row = new WrapRow;
     toggle_ = new QPushButton("Show in 3D");
     toggle_->setCheckable(true);
     toggle_->setToolTip(kViewTip);
@@ -238,14 +239,12 @@ void View3DPanel::build(QVBoxLayout* v) {
     persp_->setToolTip(kPerspTip);
     connect(persp_, &QCheckBox::toggled, this, [this](bool on) { v3_->set_perspective(on); });
     for (auto* w : std::initializer_list<QWidget*>{toggle_, reset_, style_}) row->addWidget(w);
-    row->addStretch(1);
     v->addLayout(row);
-    row = new QHBoxLayout;                // (the perspective tick below: one row held the column wide)
+    row = new WrapRow;                    // (the perspective tick below: one row held the column wide)
     row->addWidget(persp_);
-    row->addStretch(1);
     v->addLayout(row);
 
-    row = new QHBoxLayout;
+    row = new WrapRow;
     planes_box_ = new QWidget;
     auto* pr = new QHBoxLayout(planes_box_);
     pr->setContentsMargins(0, 0, 0, 0);
@@ -274,14 +273,14 @@ void View3DPanel::build(QVBoxLayout* v) {
     detail_->setToolTip(kDetailTip);
     connect(detail_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] { request(); });
     row->addWidget(detail_);
-    row->addStretch(1);
     v->addLayout(row);
 
     volume_box_ = new QWidget;
     auto* vb = new QVBoxLayout(volume_box_);
     vb->setContentsMargins(0, 0, 0, 0);
-    row = new QHBoxLayout;
+    row = new WrapRow;
     row->addWidget(new QLabel("Shown from"));
+    row->join();
     lo_ = new QSlider(Qt::Horizontal);
     hi_ = new QSlider(Qt::Horizontal);
     for (auto* s : {lo_, hi_}) {
@@ -294,13 +293,17 @@ void View3DPanel::build(QVBoxLayout* v) {
     lo_text_ = new QLabel, hi_text_ = new QLabel;
     for (auto* l : {lo_text_, hi_text_}) l->setMinimumWidth(QFontMetrics(l->font()).horizontalAdvance("0.000e+00") + 4);
     row->addWidget(lo_, 1);
+    row->join();
     row->addWidget(lo_text_);
     row->addWidget(new QLabel("to"));
+    row->join();
     row->addWidget(hi_, 1);
+    row->join();
     row->addWidget(hi_text_);
     vb->addLayout(row);
-    row = new QHBoxLayout;
+    row = new WrapRow;
     row->addWidget(new QLabel("Opacity"));
+    row->join();
     opacity_ = new QSlider(Qt::Horizontal);
     opacity_->setRange(0, 100);
     opacity_->setValue(opacity_position(vol::kDefaultOpacity));
@@ -311,6 +314,7 @@ void View3DPanel::build(QVBoxLayout* v) {
     opacity_text_ = new QLabel;
     opacity_text_->setMinimumWidth(QFontMetrics(opacity_text_->font()).horizontalAdvance("100 %") + 4);
     row->addWidget(opacity_, 1);
+    row->join();
     row->addWidget(opacity_text_);
     shade_ = new QCheckBox("Shade");
     shade_->setToolTip(kShadeTip);
@@ -324,8 +328,9 @@ void View3DPanel::build(QVBoxLayout* v) {
     vb->addLayout(row);
     v->addWidget(volume_box_);
 
-    row = new QHBoxLayout;
+    row = new WrapRow;
     row->addWidget(new QLabel("Void"));
+    row->join();
     void_ = new QComboBox;
     void_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     void_->setMinimumContentsLength(18);

@@ -24,6 +24,7 @@
 #include "explore_slice.h"
 #include "h5util.h"
 #include "numpy_ops.h"
+#include "particle_rows.h"
 #include "pointstack.h"
 #include "util.h"
 
@@ -148,6 +149,56 @@ void save_npy_f4(std::ostream& f, const std::vector<int64_t>& shape, const std::
 struct Blocks {
     std::vector<float> v, rho;
 };
+// Row of blocks 'bj' of output x-layer 'bi': v[q] (and the density r[q], or none) are the rows of n cells it takes of
+// its f input x-layers, those of the first after another, then the second's. Every input cell (i, j[, l]) adds to its
+// block (i/f, j/f[, l/f]) in the same order as one thread would add them (i, then j, l)
+template <class T, int D>
+void average_row(const std::vector<const T*>& vs, const std::vector<const T*>& rs, int64_t n, int64_t f, bool mass,
+                 double per, Blocks& out, int64_t bi, int64_t bj) {
+    const int64_t m = n / f, lines = D == 3 ? m : 1;         // block rows an output layer
+    const int64_t across = D == 3 ? f : 1;                   // input rows an input layer
+    struct Sum {                         // a block's sums: the velocity, the density, density x velocity
+        double v[D] = {}, r = 0, w[D] = {};
+    };
+    thread_local std::vector<Sum> sums;
+    sums.assign(size_t(m), Sum{});
+    for (int64_t i = 0; i < f; i++)
+        for (int64_t j = 0; j < across; j++) {
+            const T* a = vs[size_t(i)] + j * n * D;
+            const T* b = rs.empty() ? nullptr : rs[size_t(i)] + j * n;
+            Sum* to = sums.data();
+            if (!b) {
+                for (int64_t c = 0; c < m; c++, a += f * D) {
+                    Sum s = to[c];
+                    for (int64_t l = 0; l < f; l++)
+                        for (int q = 0; q < D; q++) s.v[q] += double(a[l * D + q]);
+                    to[c] = s;
+                }
+                continue;
+            }
+            for (int64_t c = 0; c < m; c++, a += f * D, b += f) {
+                Sum s = to[c];
+                for (int64_t l = 0; l < f; l++) {
+                    const double rho = double(b[l]);
+                    for (int q = 0; q < D; q++) {
+                        const double x = double(a[l * D + q]);
+                        s.v[q] += x;
+                        s.w[q] += rho * x;
+                    }
+                    s.r += rho;
+                }
+                to[c] = s;
+            }
+        }
+    const size_t base = size_t((bi * lines + bj) * m);
+    for (int64_t c = 0; c < m; c++) {
+        const Sum& s = sums[size_t(c)];
+        const bool weighted = mass && s.r > 0;
+        for (int q = 0; q < D; q++)
+            out.v[(base + size_t(c)) * D + size_t(q)] = float(weighted ? s.w[q] / s.r : s.v[q] / per);
+        if (!rs.empty()) out.rho[base + size_t(c)] = float(s.r / per);
+    }
+}
 Blocks read_blocks(const OutputSet& src, int64_t f, Progress* prog, const FieldFile* den, bool mass) {
     const FieldFile* ff = src.file("velocity");
     const int64_t n = src.n;
@@ -181,12 +232,10 @@ Blocks read_blocks(const OutputSet& src, int64_t f, Progress* prog, const FieldF
     if (den) out.rho.resize(static_cast<size_t>(cells));
     double per = 1;
     for (int q = 0; q < d; q++) per *= double(f);
-    const int64_t mm = d == 3 ? m * m : m;      // output cells per output x-layer
-    const int64_t inner = d == 3 ? n * n : n;   // input cells per input x-layer
-    // the grids the cube cache holds are read there (Explore loads the shown grids whole), else off the files: a slab
-    // of x-layers at a time, in 4 parts side by side
-    const auto vcube = kept_cube(ff->path);
-    const auto dcube = den ? kept_cube(den->path) : nullptr;
+    // the grids in memory (the cube cache's: Explore loads the shown grids whole; the file cache's) are read there, a
+    // few rows at a time; else off the files: a slab of x-layers at a time, in 4 parts side by side
+    const auto vmem = f > 1 ? CachedGrid::of(ff->path, size) : nullptr;
+    const auto dmem = f > 1 && den ? CachedGrid::of(den->path, size / d) : nullptr;
     std::vector<char> vbuf, dbuf;
     auto read_part = [](const std::string& path, const std::string& label, char* dst, int64_t count, int64_t offset) {
         const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
@@ -265,45 +314,60 @@ Blocks read_blocks(const OutputSet& src, int64_t f, Progress* prog, const FieldF
     for (int64_t b0 = 0; b0 < m; b0 += k) {
         check(prog);
         const int64_t b1 = std::min(m, b0 + k);
-        const char* vb = bytes_of(ff->path, name, vcube, vbuf, b0 * f * layer * item, (b1 - b0) * f * layer * item);
-        const char* rb = den ? bytes_of(den->path, base_name(den->path), dcube, dbuf, b0 * f * dlayer * item,
-                                        (b1 - b0) * f * dlayer * item)
-                             : nullptr;
-        // every input cell (i, j[, l]) of the slab adds to its block (i/f, j/f[, l/f]); a thread per output x-layer
-        // of blocks, each block's sums in the same order as one thread would add them (i, then j, l)
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int64_t bi = 0; bi < b1 - b0; bi++) {
-            std::vector<double> acc(static_cast<size_t>(mm * d), 0.0), wacc(mass ? static_cast<size_t>(mm * d) : 0, 0.0),
-                racc(den ? static_cast<size_t>(mm) : 0, 0.0);
-            for (int64_t i = bi * f; i < (bi + 1) * f; i++) {
-                for (int64_t jl = 0; jl < inner; jl++) {
-                    const int64_t j = d == 3 ? jl / n : jl, l = d == 3 ? jl % n : 0;
-                    const int64_t cell = i * inner + jl;
-                    const int64_t blk = d == 3 ? (j / f) * m + l / f : j / f;
-                    double* a = acc.data() + blk * d;
-                    double sv[3];
-                    for (int q = 0; q < d; q++) sv[q] = value(vb, cell * d + q), a[q] += sv[q];
-                    if (den) {
-                        const double r = value(rb, cell);
-                        racc[size_t(blk)] += r;
-                        if (mass) {
-                            double* w = wacc.data() + blk * d;
-                            for (int q = 0; q < d; q++) w[q] += r * sv[q];
+        const int64_t i0 = b0 * f, layers = (b1 - b0) * f;
+        const char* vb = vmem ? nullptr
+                              : bytes_of(ff->path, name, nullptr, vbuf, i0 * layer * item, layers * layer * item);
+        const char* rb = !den || dmem ? nullptr
+                                      : bytes_of(den->path, base_name(den->path), nullptr, dbuf, i0 * dlayer * item,
+                                                 layers * dlayer * item);
+        auto slab = [&](auto t, auto dims) {
+            using T = decltype(t);
+            constexpr int D = decltype(dims)::value;
+            // some rows of blocks of an output layer at a time: what they take of its f input layers, 32 rows each
+            const int64_t lines = D == 3 ? m : 1, across = D == 3 ? f : 1, few = std::max<int64_t>(1, 32 / across);
+            const int64_t parts = (lines + few - 1) / few, bytes = item, first = i0;   // (clang: not through two lambdas)
+            std::exception_ptr err;
+#pragma omp parallel for collapse(2) schedule(dynamic, 1)
+            for (int64_t bi = b0; bi < b1; bi++)
+                for (int64_t p = 0; p < parts; p++) {
+                    try {
+                        const int64_t bj0 = p * few, bj1 = std::min(lines, bj0 + few), rows = (bj1 - bj0) * across;
+                        thread_local std::vector<std::vector<char>> held;
+                        std::vector<std::vector<char>> own;          // (large blocks': given back at once)
+                        auto& bufs = 2 * f * rows * n * D * bytes > (int64_t(16) << 20) ? own : held;
+                        bufs.resize(std::max(bufs.size(), size_t(2 * f)));
+                        auto rows_at = [&](const std::shared_ptr<const CachedGrid>& mem, const char* read, int64_t i,
+                                           int64_t comps, std::vector<char>& buf) {
+                            const int64_t row = n * comps * bytes, in = D == 3 ? n * row : row;
+                            const int64_t at = i * in + bj0 * across * row;
+                            return reinterpret_cast<const T*>(mem ? mem->at(at, rows * row, buf) : read + (at - first * in));
+                        };
+                        std::vector<const T*> v(static_cast<size_t>(f)), r(den ? size_t(f) : 0);
+                        for (int64_t q = 0; q < f; q++) {
+                            v[size_t(q)] = rows_at(vmem, vb, bi * f + q, D, bufs[size_t(q)]);
+                            if (den) r[size_t(q)] = rows_at(dmem, rb, bi * f + q, 1, bufs[size_t(f + q)]);
                         }
+                        for (int64_t bj = bj0; bj < bj1; bj++) {
+                            average_row<T, D>(v, r, n, f, mass, per, out, bi, bj);
+                            for (auto& x : v) x += across * n * D;
+                            for (auto& x : r) x += across * n;
+                        }
+                    } catch (...) {
+#pragma omp critical(lamina_flow_blocks)
+                        if (!err) err = std::current_exception();
                     }
                 }
-            }
-            const size_t base = size_t((b0 + bi) * mm);
-            for (int64_t c = 0; c < mm; c++) {
-                const double rs = den ? racc[size_t(c)] : 0.0;
-                const bool weighted = mass && rs > 0;
-                for (int q = 0; q < d; q++)
-                    out.v[(base + size_t(c)) * size_t(d) + size_t(q)] =
-                        float(weighted ? wacc[size_t(c * d + q)] / rs : acc[size_t(c * d + q)] / per);
-                if (den) out.rho[base + size_t(c)] = float(rs / per);
-            }
-        }
+            if (err) std::rethrow_exception(err);
+        };
+        auto of_type = [&](auto t) {
+            if (d == 3) slab(t, std::integral_constant<int, 3>{});
+            else slab(t, std::integral_constant<int, 2>{});
+        };
+        if (item == 4) of_type(float{});
+        else of_type(double{});
     }
+    if (vmem) vmem->check();
+    if (dmem) dmem->check();
     return out;
 }
 
@@ -434,51 +498,58 @@ std::vector<float> FlowGrid::values() const {
 }
 
 namespace {
-// trilinear between cell centres of an (m,)*d grid of 'nc' values per cell; a periodic box wraps, else edge cells
-std::vector<double> trilinear(const FlowGrid& g, const float* vals, int nc, const std::vector<double>& x,
-                              float scale = 1.0f) {
+// trilinear between cell centres of an (m,)*d grid of 'nc' values per cell, at one point; a periodic box wraps, else
+// edge cells
+inline void trilinear_at(const FlowGrid& g, const float* vals, int nc, const double* x, float scale, double* out) {
     const int d = g.d;
     const int64_t m = g.m;
-    const int64_t k = int64_t(x.size()) / d;
-    std::vector<double> out(static_cast<size_t>(k * nc), 0.0);
-    int64_t strides[3];
-    for (int q = 0; q < d; q++) {
-        strides[q] = 1;
-        for (int r = 0; r < d - 1 - q; r++) strides[q] *= m;
-    }
-    for (int64_t p = 0; p < k; p++) {
-        int64_t i0[3];
-        double f[3];
-        for (int q = 0; q < d; q++) {
-            const double u = (x[p * d + q] - g.lo[q]) / g.h[q] - 0.5;
-            const double fl = std::floor(u);
-            i0[q] = int64_t(fl);
-            f[q] = u - double(i0[q]);
-        }
-        for (int corner = 0; corner < (1 << d); corner++) {
-            double w = 1.0;
-            int64_t flat = 0;
-            for (int q = 0; q < d; q++) {
-                const int c = (corner >> (d - 1 - q)) & 1;          // itertools.product order: last axis fastest
-                int64_t idx = i0[q] + c;
-                if (g.periodic) {
+    int64_t flat[3][2];                                     // (each axis' two cells, times its stride)
+    double f[3];
+    int64_t stride = 1;
+    for (int q = d - 1; q >= 0; q--, stride *= m) {
+        const double u = (x[q] - g.lo[size_t(q)]) / g.h[size_t(q)] - 0.5;
+        const double fl = std::floor(u);
+        const int64_t i0 = int64_t(fl);
+        f[q] = u - double(i0);
+        for (int c = 0; c < 2; c++) {
+            int64_t idx = i0 + c;
+            if (g.periodic) {
+                if (idx < 0 || idx >= m) {
                     idx %= m;
                     if (idx < 0) idx += m;
-                } else {
-                    idx = std::clamp<int64_t>(idx, 0, m - 1);
                 }
-                flat += idx * strides[q];
-                w *= c ? f[q] : 1.0 - f[q];
+            } else {
+                idx = std::clamp<int64_t>(idx, 0, m - 1);
             }
-            const float* vv = vals + flat * nc;
-            for (int q = 0; q < nc; q++) out[p * nc + q] += w * double(vv[q] * scale);
+            flat[q][c] = idx * stride;
         }
     }
+    for (int q = 0; q < nc; q++) out[q] = 0.0;
+    for (int corner = 0; corner < (1 << d); corner++) {
+        double w = 1.0;
+        int64_t cell = 0;
+        for (int q = 0; q < d; q++) {
+            const int c = (corner >> (d - 1 - q)) & 1;      // itertools.product order: last axis fastest
+            cell += flat[q][c];
+            w *= c ? f[q] : 1.0 - f[q];
+        }
+        const float* vv = vals + cell * nc;
+        for (int q = 0; q < nc; q++) out[q] += w * double(vv[q] * scale);
+    }
+}
+std::vector<double> trilinear(const FlowGrid& g, const float* vals, int nc, const std::vector<double>& x,
+                              float scale = 1.0f) {
+    const int64_t k = int64_t(x.size()) / g.d;
+    std::vector<double> out(static_cast<size_t>(k * nc));
+#pragma omp parallel for schedule(static) if (k >= 512)
+    for (int64_t p = 0; p < k; p++) trilinear_at(g, vals, nc, x.data() + p * g.d, scale, out.data() + p * nc);
     return out;
 }
 }  // namespace
 
 std::vector<double> FlowGrid::sample(const std::vector<double>& x) const { return trilinear(*this, vp_, d, x, scale_); }
+
+void FlowGrid::sample_one(const double* x, double* v) const { trilinear_at(*this, vp_, d, x, scale_, v); }
 
 std::vector<double> FlowGrid::sample_rho(const std::vector<double>& x) const {
     return rp_ ? trilinear(*this, rp_, 1, x) : std::vector<double>{};
@@ -585,7 +656,7 @@ int64_t drop_flow_grids() {
     int64_t b = 0;
     for (const auto& [k, g] : memo) b += g->owned_bytes();   // (what the app held: a mapped grid's pages are the file's)
     memo.clear();
-    return b;
+    return b + drop_particle_rows();
 }
 
 std::string flow_why(const OutputSet* o, bool across) {
@@ -987,14 +1058,50 @@ std::vector<double> Flow::steps(double a0, double a1) const {
 std::vector<double> Flow::advance(const std::vector<double>& x, double from, double to,
                                   std::vector<char>* alive) const {
     ensure(from, to);
-    const double da = to - from;
-    const auto k1 = rate(x, from);
-    std::vector<double> mid(x.size());
-    const double h = 0.5 * da;
-    for (size_t i = 0; i < x.size(); i++) mid[i] = x[i] + h * k1[i];
-    const auto k2 = rate(mid, from + 0.5 * da);
+    const double da = to - from, h = 0.5 * da;
+    // rate() at one point: the grids either side of the time and their weights
+    struct At {
+        const FlowGrid *g0 = nullptr, *g1 = nullptr;
+        double c0 = 0, c1 = 0;
+        void operator()(const double* p, int d, double* out) const {
+            double v[3];
+            if (g0) {
+                g0->sample_one(p, v);
+                for (int q = 0; q < d; q++) out[q] = c0 * v[q];
+            } else {
+                for (int q = 0; q < d; q++) out[q] = 0.0;
+            }
+            if (g1) {
+                g1->sample_one(p, v);
+                for (int q = 0; q < d; q++) out[q] = out[q] + c1 * v[q];
+            }
+        }
+    };
+    auto rate_at = [&](double t) {
+        At r;
+        const int64_t n = int64_t(grids.size());
+        if (n == 1) {
+            r.g0 = grids[0].get(), r.c0 = k[0];
+            return r;
+        }
+        const int64_t j = std::clamp<int64_t>(search_right(a, t) - 1, 0, n - 2);
+        const double w = std::clamp((t - a[size_t(j)]) / (a[size_t(j + 1)] - a[size_t(j)]), 0.0, 1.0);
+        if (w < 1.0) r.g0 = grids[size_t(j)].get(), r.c0 = (1.0 - w) * k[size_t(j)];
+        if (w > 0.0) r.g1 = grids[size_t(j + 1)].get(), r.c1 = w * k[size_t(j + 1)];
+        return r;
+    };
+    const At first = rate_at(from), middle = rate_at(from + 0.5 * da);
     std::vector<double> nx(x.size());
-    for (size_t i = 0; i < x.size(); i++) nx[i] = x[i] + da * k2[i];
+    const int64_t points = int64_t(x.size()) / d;
+#pragma omp parallel for schedule(static) if (points >= 128)
+    for (int64_t p = 0; p < points; p++) {
+        const double* xp = x.data() + p * d;
+        double mid[3], k1[3], k2[3];
+        first(xp, d, k1);
+        for (int q = 0; q < d; q++) mid[q] = xp[q] + h * k1[q];
+        middle(mid, d, k2);
+        for (int q = 0; q < d; q++) nx[size_t(p * d + q)] = xp[q] + da * k2[q];
+    }
     if (!periodic) {
         const int64_t kk = int64_t(x.size()) / d;
         for (int64_t p = 0; p < kk; p++) {
@@ -1107,7 +1214,11 @@ struct SliceFlow {
     double position;
     std::array<int, 2> rest;
     std::array<double, 4> at(Pt p) const {
-        const auto v = g.sample(lift({p}, g.d, axis, rest, position));
+        double x[3] = {0, 0, 0}, v[3] = {0, 0, 0};          // (lift() of one point)
+        x[rest[0]] = p[0];
+        x[rest[1]] = p[1];
+        if (g.d == 3) x[axis] = position;
+        g.sample_one(x, v);
         double s2 = 0;
         for (int q = 0; q < g.d; q++) s2 += v[q] * v[q];
         return {v[rest[0]], v[rest[1]], g.d == 3 ? v[axis] : 0.0, std::sqrt(s2)};
@@ -1127,8 +1238,13 @@ public:
         int64_t line, t;
     };
     void add(const Entry& e) { b_[bucket(e.p)].push_back(e); }
-    void remove_line(int64_t line) {
-        for (auto& v : b_) v.erase(std::remove_if(v.begin(), v.end(), [&](const Entry& e) { return e.line == line; }), v.end());
+    // the line's points, all of them: gone from their buckets
+    void remove_line(int64_t line, const std::vector<const Line*>& points) {
+        for (const Line* part : points)
+            for (const Pt& p : *part) {
+                auto& v = b_[bucket(p)];
+                v.erase(std::remove_if(v.begin(), v.end(), [&](const Entry& e) { return e.line == line; }), v.end());
+            }
     }
     // true when a point lies within r of p, other than the same line's points within 'lag' steps of t
     bool near(Pt p, double r, int64_t line, int64_t t, int64_t lag) const {
@@ -1216,7 +1332,7 @@ Streamlines even_streamlines(const FlowGrid& g, int axis, double position, std::
             }
         }
         if (length < dsep) {
-            hash.remove_line(id);
+            hash.remove_line(id, {&fwd, &bwd});
             return false;
         }
         Line ln(bwd.rbegin(), bwd.rend());
@@ -1399,6 +1515,7 @@ double wrap_mod(double x, double L) {          // x into [0, L)
 }
 struct PFile {
     h5::Id file, pos, ids, vel;
+    std::optional<RawColumn> raw_pos, raw_ids, raw_vel;    // the same, in one piece in the file: read side by side
     int64_t n = 0;
     double box = 0;                            // the file's own BoxSize (its coordinates' unit)
     explicit PFile(const std::string& path) {
@@ -1414,8 +1531,28 @@ struct PFile {
             if (sh.dims.size() != 2 || sh.dims[1] != 3 || int64_t(sh.dims[0]) != n)
                 throw std::runtime_error(path + ": PartType1 coordinates and velocities are not one row of 3 per particle");
         }
+        raw_pos = RawColumn::of(pos, path, false);
+        raw_ids = RawColumn::of(ids, path, true);
+        if (vel.ok()) raw_vel = RawColumn::of(vel, path, false);
     }
     bool has_vel() const { return vel.ok(); }
+    void read_ids(int64_t r0, int64_t m, uint64_t* out) const {
+        if (raw_ids) raw_ids->read(r0, m, out);
+        else h5::read_rows(ids, hsize_t(r0), hsize_t(m), H5T_NATIVE_UINT64, out);
+    }
+    void read_pos(int64_t r0, int64_t m, double* out) const {
+        if (raw_pos) raw_pos->read(r0, m, out);
+        else h5::read_rows(pos, hsize_t(r0), hsize_t(m), H5T_NATIVE_DOUBLE, out);
+    }
+    // the listed rows (rising)
+    static void rows_of(const std::optional<RawColumn>& raw, hid_t dset, const std::vector<int64_t>& rows, double* out) {
+        if (raw) {
+            raw->read(rows, out);
+            return;
+        }
+        std::vector<hsize_t> list(rows.begin(), rows.end());
+        h5::read_row_list(dset, list, H5T_NATIVE_DOUBLE, out);
+    }
 };
 struct Picked {
     uint64_t key, id;
@@ -1468,8 +1605,72 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
             std::push_heap(h.begin(), h.end(), cmp);
         }
     };
-    {
-        const PFile pf(snaps[at].file);
+    // a particle's place in the window from its position in the file, if it is on the slice there
+    const double L = blen[size_t(axis)];
+    auto on_slice = [&](const double* p, double box, std::array<double, 3>& x) {
+        const size_t A = size_t(axis);
+        x[A] = blo[A] + wrap_mod(p[A] / box, 1.0) * blen[A];
+        const double off = wrap_mod(x[A] - position + 0.5 * L, L) - 0.5 * L;
+        if (std::fabs(off) > half_width) return false;
+        for (int j = 0; j < 2; j++) {
+            const size_t q = size_t(rest[size_t(j)]);
+            const double v = lo[size_t(j)] + wrap_mod(blo[q] + wrap_mod(p[q] / box, 1.0) * blen[q] - lo[size_t(j)], blen[q]);
+            if (v > hi[size_t(j)]) return false;
+            x[q] = v;
+        }
+        x[A] = position + off;
+        return true;
+    };
+    begin_rows_request();
+    const std::string read_as = rows_identity(snaps[at].file);
+    const PFile pf(snaps[at].file);
+    const auto slabs = pf.raw_pos && pf.raw_ids ? kept_slab_rows(snaps[at].file, axis, [&] { check(prog); }) : nullptr;
+    const double edges = double(SlabRows::kSlabs) / L;          // slabs per Mpc
+    const int64_t s0 = int64_t(std::floor((position - half_width - blo[size_t(axis)]) * edges - 1e-9 * SlabRows::kSlabs)),
+                  s1 = int64_t(std::floor((position + half_width - blo[size_t(axis)]) * edges + 1e-9 * SlabRows::kSlabs));
+    double share = 1;                          // the window's part of a slab
+    for (int j = 0; j < 2; j++) share *= std::clamp((hi[size_t(j)] - lo[size_t(j)]) / blen[size_t(rest[size_t(j)])], 0.0, 1.0);
+    const double cost = double(settings().row_cost), whole = double(pf.n) * 32;    // (its place and ID: 32 bytes at most)
+    bool picked = false;
+    if (slabs && slabs->rows_to_read(s0, s1, int64_t(want), share) * cost < whole) {
+        // the rows of the thin slabs the slice lies in, known since an earlier slice: each slab's particles in the
+        // order of their keys until 'want' of them are in the window
+        const int S = SlabRows::kSlabs;
+        int64_t read = 0;
+        picked = true;
+        for (int64_t s = s0; s <= std::min(s1, s0 + S - 1) && picked; s++) {
+            const int slab = int(((s % S) + S) % S);
+            int64_t done = slabs->begin(slab), batch = std::max<int64_t>(4096, int64_t(want));
+            const int64_t end = slabs->end(slab);
+            for (size_t got = 0; done < end && got < want; batch *= 2) {
+                check(prog);
+                const int64_t m = std::min(batch, end - done);
+                if (double(read += m) * cost > 2 * whole) {     // (far fewer in the window than it looked like: every
+                    picked = false;                             // particle in order is sooner done)
+                    heap.clear();
+                    break;
+                }
+                std::vector<int64_t> rows(static_cast<size_t>(m));
+                for (int64_t i = 0; i < m; i++) rows[size_t(i)] = slabs->row(done + i);
+                done += m;
+                std::vector<double> xyz(static_cast<size_t>(m) * 3);
+                pf.raw_pos->read(rows, xyz.data());
+                std::vector<int64_t> in;
+                std::vector<std::array<double, 3>> at_x;
+                for (int64_t i = 0; i < m; i++) {
+                    std::array<double, 3> x;
+                    if (!on_slice(&xyz[size_t(i) * 3], pf.box, x)) continue;
+                    in.push_back(rows[size_t(i)]);
+                    at_x.push_back(x);
+                }
+                std::vector<uint64_t> id(in.size());
+                pf.raw_ids->read(in, id.data());
+                for (size_t i = 0; i < in.size(); i++) keep(heap, Picked{mix64(id[i]), id[i], in[i], at_x[i]});
+                got += in.size();
+            }
+        }
+    }
+    if (!picked) {
         struct Chunk {
             std::vector<uint64_t> id;
             std::vector<double> xyz;
@@ -1480,9 +1681,11 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
             c.m = m;
             c.id.resize(size_t(m));
             c.xyz.resize(size_t(m) * 3);
-            h5::read_rows(pf.ids, hsize_t(r0), hsize_t(m), H5T_NATIVE_UINT64, c.id.data());
-            h5::read_rows(pf.pos, hsize_t(r0), hsize_t(m), H5T_NATIVE_DOUBLE, c.xyz.data());
+            pf.read_ids(r0, m, c.id.data());
+            pf.read_pos(r0, m, c.xyz.data());
         };
+        std::shared_ptr<SlabParts> parts;             // every particle's slab and key, for the slices after this one
+        if (pf.raw_pos && pf.raw_ids && !slabs) parts = SlabParts::make(pf.n);
         const int nt = std::max(1, omp_get_max_threads());
         std::vector<std::vector<Picked>> heaps(static_cast<size_t>(nt));
         Chunk cur, next;
@@ -1506,22 +1709,13 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
                 std::vector<Picked>& h = heaps[size_t(omp_get_thread_num())];
 #pragma omp for schedule(static)
                 for (int64_t i = 0; i < c.m; i++) {
-                    std::array<double, 3> x;
-                    for (int q = 0; q < 3; q++)
-                        x[size_t(q)] = blo[size_t(q)] + wrap_mod(c.xyz[size_t(i) * 3 + size_t(q)] / pf.box, 1.0) * blen[size_t(q)];
-                    const double L = blen[size_t(axis)];
-                    const double off = wrap_mod(x[size_t(axis)] - position + 0.5 * L, L) - 0.5 * L;
-                    if (std::fabs(off) > half_width) continue;
-                    bool inside = true;
-                    for (int j = 0; j < 2 && inside; j++) {
-                        const size_t q = size_t(rest[size_t(j)]);
-                        const double v = lo[size_t(j)] + wrap_mod(x[q] - lo[size_t(j)], blen[q]);
-                        if (v > hi[size_t(j)]) inside = false;
-                        x[q] = v;
+                    if (parts) {
+                        parts->slab[c.r0 + i] = uint16_t(SlabRows::slab_of(wrap_mod(c.xyz[size_t(i) * 3 + size_t(axis)] / pf.box, 1.0)));
+                        parts->key[c.r0 + i] = mix64(c.id[size_t(i)]);
                     }
-                    if (!inside) continue;
-                    x[size_t(axis)] = position + off;
-                    keep(h, Picked{mix64(c.id[size_t(i)]), c.id[size_t(i)], c.r0 + i, x});
+                    std::array<double, 3> x;
+                    if (on_slice(&c.xyz[size_t(i) * 3], pf.box, x))
+                        keep(h, Picked{mix64(c.id[size_t(i)]), c.id[size_t(i)], c.r0 + i, x});
                 }
             }
             if (ahead.joinable()) ahead.join();
@@ -1531,6 +1725,7 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
         }
         for (const auto& h : heaps)
             for (const Picked& p : h) keep(heap, p);
+        if (parts) keep_slab_rows(snaps[at].file, read_as, axis, std::move(parts));
     }
     if (heap.empty()) throw std::invalid_argument("no particle of " + file_name(snaps[at].file) + " on this slice");
     std::sort(heap.begin(), heap.end(), [](const Picked& a, const Picked& b) { return a.id < b.id; });
@@ -1545,16 +1740,32 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
     for (size_t s = 0; s < S; s++) {
         say(prog, "following " + std::to_string(k) + " particles: " + file_name(snaps[s].file) + " (" +
                       std::to_string(s + 1) + " of " + std::to_string(S) + ")");
+        const std::string read_as = rows_identity(snaps[s].file);
         const PFile pf(snaps[s].file);
         std::vector<int64_t> rows(k, -1);
+        // the rows known since an earlier slice, with the IDs there looked at once more
+        auto from_table = [&](const IdRows& t) {
+            std::vector<int64_t> r;
+            std::vector<uint64_t> want_id;
+            for (size_t i = 0; i < k; i++) {
+                rows[i] = t.row(ids[i]);
+                if (rows[i] >= 0) r.push_back(rows[i]), want_id.push_back(ids[i]);
+            }
+            std::vector<uint64_t> is(r.size());
+            if (pf.raw_ids) pf.raw_ids->read(r, is.data());
+            return !pf.raw_ids || is == want_id;
+        };
+        const auto table_kept = s == at ? nullptr : kept_id_rows(snaps[s].file);
         if (s == at) {
             for (size_t i = 0; i < k; i++) rows[i] = heap[i].row;
-        } else {
-            // the next chunk of IDs read while this one is looked up
+        } else if (!table_kept || !from_table(*table_kept)) {
+            std::fill(rows.begin(), rows.end(), int64_t(-1));
+            // the next chunk of IDs read while this one is looked up; every ID's row noted for the slices after this one
+            std::shared_ptr<IdRows> table = IdRows::make(snaps[s].file, pf.n);
             std::vector<uint64_t> id, id_next;
             if (pf.n > 0) {
                 id.resize(size_t(std::min(chunk, pf.n)));
-                h5::read_rows(pf.ids, 0, hsize_t(id.size()), H5T_NATIVE_UINT64, id.data());
+                pf.read_ids(0, int64_t(id.size()), id.data());
             }
             for (int64_t r0 = 0; r0 < pf.n; r0 += chunk) {
                 check(prog);
@@ -1565,11 +1776,15 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
                     ahead = std::thread([&] {
                         try {
                             id_next.resize(size_t(std::min(chunk, pf.n - r1)));
-                            h5::read_rows(pf.ids, hsize_t(r1), hsize_t(id_next.size()), H5T_NATIVE_UINT64, id_next.data());
+                            pf.read_ids(r1, int64_t(id_next.size()), id_next.data());
                         } catch (...) {
                             failed = std::current_exception();
                         }
                     });
+                if (table && !table->put(id.data(), r0, m)) {
+                    table.reset();                          // (IDs far above the particle count: looked up one by one)
+                    note_ids_too_large(snaps[s].file);
+                }
                 // (the IDs are unique: each slot of rows is written by one row at most)
 #pragma omp parallel for schedule(static)
                 for (int64_t i = 0; i < m; i++) {
@@ -1580,6 +1795,7 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
                 if (failed) std::rethrow_exception(failed);
                 std::swap(id, id_next);
             }
+            if (table) keep_id_rows(snaps[s].file, read_as, std::move(table));
         }
         has_v[s] = pf.has_vel();
         const double sa = std::sqrt(snaps[s].a);
@@ -1589,11 +1805,11 @@ Paths particle_paths(const OutputSet& shown, const std::vector<ParticleSnap>& sn
         for (size_t i = 0; i < k; i++)
             if (rows[i] >= 0) byrow.push_back(i);
         std::sort(byrow.begin(), byrow.end(), [&](size_t x, size_t y) { return rows[x] < rows[y]; });
-        std::vector<hsize_t> rlist(byrow.size());
-        for (size_t j = 0; j < byrow.size(); j++) rlist[j] = hsize_t(rows[byrow[j]]);
+        std::vector<int64_t> rlist(byrow.size());
+        for (size_t j = 0; j < byrow.size(); j++) rlist[j] = rows[byrow[j]];
         std::vector<double> xs(rlist.size() * 3), vs(rlist.size() * 3, 0.0);
-        h5::read_row_list(pf.pos, rlist, H5T_NATIVE_DOUBLE, xs.data());
-        if (has_v[s]) h5::read_row_list(pf.vel, rlist, H5T_NATIVE_DOUBLE, vs.data());
+        PFile::rows_of(pf.raw_pos, pf.pos, rlist, xs.data());
+        if (has_v[s]) PFile::rows_of(pf.raw_vel, pf.vel, rlist, vs.data());
         for (size_t j = 0; j < byrow.size(); j++) {
             const size_t i = byrow[j];
             const double* x = &xs[j * 3];

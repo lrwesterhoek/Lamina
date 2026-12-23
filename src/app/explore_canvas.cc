@@ -21,6 +21,7 @@
 #include <thread>
 
 #include "../analysis/explore_view.h"
+#include "stroke_fill.h"
 
 namespace lamina::app {
 
@@ -81,6 +82,7 @@ void MapCanvas::clear(const QString& message) {
     contours_.clear();
     labels_.clear();
     arrows_.reset();
+    arrow_pic_ = QImage();
     voids_.reset();
     crit_.reset();
     flow_.reset();
@@ -103,6 +105,7 @@ void MapCanvas::set_contours(std::vector<ContourLayer> layers, std::vector<Conto
 
 void MapCanvas::set_arrows(std::optional<ArrowLayer> arrows) {
     arrows_ = std::move(arrows);
+    arrow_pic_ = QImage();
     update();
 }
 
@@ -676,13 +679,44 @@ void MapCanvas::draw_arrows(QPainter& p, const QRectF& t) {
         arrow(f.left() + a.x[k] * s - ex / 2, f.top() + a.y[k] * s - ey / 2, ex, ey);     // centred on the block
     }
     p.setRenderHint(QPainter::Antialiasing, true);
-    auto stroke = [&](const std::vector<QLineF>& ls) {
-        p.setPen(QPen(QColor(0, 0, 0, 170), 2.6, Qt::SolidLine, Qt::RoundCap));
-        p.drawLines(ls.data(), int(ls.size()));
-        p.setPen(QPen(QColor("white"), 1.2, Qt::SolidLine, Qt::RoundCap));
-        p.drawLines(ls.data(), int(ls.size()));
+    auto stroke = [](QPainter& q, const std::vector<QLineF>& ls) {
+        q.setPen(QPen(QColor(0, 0, 0, 170), 2.6, Qt::SolidLine, Qt::RoundCap));
+        q.drawLines(ls.data(), int(ls.size()));
+        q.setPen(QPen(QColor("white"), 1.2, Qt::SolidLine, Qt::RoundCap));
+        q.drawLines(ls.data(), int(ls.size()));
     };
-    stroke(lines);
+    // on a layer of their own, kept until the map or its place changes: a repaint does not stroke them again
+    const qreal dpr = devicePixelRatioF();
+    const QSize px(int(std::ceil(width() * dpr)), int(std::ceil(height() * dpr)));
+    if (arrow_pic_.isNull() || arrow_pic_t_ != t || arrow_pic_f_ != f || arrow_pic_.size() != px ||
+        arrow_pic_.devicePixelRatio() != dpr) {
+        arrow_pic_ = QImage(px, QImage::Format_ARGB32_Premultiplied);
+        arrow_pic_.fill(Qt::transparent);
+        QTransform to_device;
+        to_device.scale(dpr, dpr);
+        // (as QPainter::drawLines strokes them: 16 lines to an outline, the dark edges first)
+        std::vector<StrokeSet> sets;
+        for (const QPen& pen : {QPen(QColor(0, 0, 0, 170), 2.6, Qt::SolidLine, Qt::RoundCap),
+                                QPen(QColor("white"), 1.2, Qt::SolidLine, Qt::RoundCap)})
+            for (size_t k = 0; k < lines.size(); k++) {
+                if (k % 16 == 0) sets.emplace_back().pen = pen;
+                sets.back().pts.push_back(lines[k].p1());
+                sets.back().pts.push_back(lines[k].p2());
+                sets.back().end_line();
+            }
+        if (std::all_of(sets.begin(), sets.end(), [&](const StrokeSet& q) { return fills_strokes(arrow_pic_, to_device, q.pen); })) {
+            fill_strokes(arrow_pic_, to_device, painter_clip(to_device, t), sets);
+            arrow_pic_.setDevicePixelRatio(dpr);
+        } else {
+            arrow_pic_.setDevicePixelRatio(dpr);
+            QPainter q(&arrow_pic_);
+            q.setClipRect(t);
+            q.setRenderHint(QPainter::Antialiasing, true);
+            stroke(q, lines);
+        }
+        arrow_pic_t_ = t, arrow_pic_f_ = f;
+    }
+    p.drawImage(QPointF(0, 0), arrow_pic_);
     if (!(a.key_speed > 0 && a.key_length > 0)) return;
     // the key: a round speed's arrow and its value, in the lower-right corner
     const double len = a.key_length * unit;
@@ -695,7 +729,7 @@ void MapCanvas::draw_arrows(QPainter& p, const QRectF& t) {
     p.drawRoundedRect(box, 4, 4);
     lines.clear();
     arrow(box.center().x() - len / 2, box.top() + 8, len, 0);
-    stroke(lines);
+    stroke(p, lines);
     p.setPen(Qt::white);
     p.drawText(QRectF(box.left(), box.top() + 12, box.width(), fm.height() + 4), Qt::AlignCenter, text);
 }
@@ -739,7 +773,7 @@ void MapCanvas::draw_axes(QPainter& p, const QRectF& t) {
     p.drawText(QRectF(t.left(), t.bottom() + 4 + fm.height(), t.width(), fm.height() + 2), Qt::AlignHCenter,
                axes_.x_name + unit);
     p.save();
-    p.translate(12, t.center().y());
+    p.translate(t.left() - kMarginLeft + 12, t.center().y());   // (beside its numbers, also where the picture is centred)
     p.rotate(-90);
     p.drawText(QRectF(-t.height() / 2, -fm.height(), t.height(), fm.height() + 2), Qt::AlignHCenter,
                axes_.y_name + unit);
@@ -1016,6 +1050,38 @@ ContourKey contour_key(const CanvasGeom& g, int w, int h, double aspect) {
 }
 
 QImage stroke_contours(const std::vector<ContourLayer>& layers, const ContourKey& key, int threads) {
+    // the same pixels from the outlines' cells (stroke_fill.h): no walk of a tile's lines per pool of cells
+    static const bool qt_only = std::getenv("LAMINA_QT_STROKES") != nullptr;      // (checks: the tiles below)
+    if (!qt_only && !layers.empty() && !key.dev.isEmpty()) {
+        QImage layer(key.dev, QImage::Format_ARGB32_Premultiplied);
+        layer.fill(Qt::transparent);
+        QTransform to_canvas, to_device;
+        to_canvas.translate(key.f.left(), key.f.top());
+        to_canvas.scale(key.f.width() / std::max(1, key.w), key.f.height() / std::max(1, key.h));
+        to_device.scale(key.dpr, key.dpr);
+        std::vector<StrokeSet> sets(layers.size());
+        bool all = true;
+#pragma omp parallel for schedule(dynamic, 1) reduction(&& : all)
+        for (size_t k = 0; k < layers.size(); k++) {
+            const ContourLayer& c = layers[k];
+            StrokeSet& s = sets[k];
+            s.pen = QPen(c.colour, std::max(0.6, c.width_pt * key.pt), c.dashed ? Qt::DashLine : Qt::SolidLine,
+                         Qt::RoundCap, Qt::RoundJoin);
+            all = all && fills_strokes(layer, to_device, s.pen);
+            s.pts.reserve(size_t(c.path.elementCount()));
+            for (int i = 0; i < c.path.elementCount(); i++) {
+                const QPainterPath::Element e = c.path.elementAt(i);
+                if (e.isMoveTo()) s.end_line();
+                s.pts.push_back(to_canvas.map(QPointF(e.x, e.y)));
+            }
+            s.end_line();
+        }
+        if (all) {
+            fill_strokes(layer, to_device, painter_clip(to_device, key.t), sets, threads);
+            layer.setDevicePixelRatio(key.dpr);
+            return layer;
+        }
+    }
     const QSize size = key.dev;
     const double dpr = key.dpr, pt = key.pt;
     const QRectF clip = key.t;

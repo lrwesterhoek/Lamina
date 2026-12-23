@@ -26,6 +26,7 @@
 #include "explore_server_ui.h"
 #include "explore_voids_ui.h"
 #include "widgets.h"
+#include "wrap_row.h"
 
 namespace lamina::app {
 
@@ -144,14 +145,13 @@ ZoomPanel::ZoomPanel(QVBoxLayout* v, QWidget* owner, std::string repo, std::func
     point_->setToolTip(kPointTip);
     exact_->setToolTip(kExactTip);
     view_->setChecked(true);
-    auto* krow = new QHBoxLayout;
+    auto* krow = new WrapRow;
     for (auto* b : {view_, point_, exact_}) {
         kinds_->addButton(b);
         krow->addWidget(b);
     }
-    krow->addStretch(1);
     v->addLayout(krow);
-    auto* zrow = new QHBoxLayout;
+    auto* zrow = new WrapRow;
     res_ = new QSpinBox;
     res_->setRange(64, 4096);
     res_->setSingleStep(64);
@@ -170,9 +170,8 @@ ZoomPanel::ZoomPanel(QVBoxLayout* v, QWidget* owner, std::string repo, std::func
     out_->setToolTip("Back to the whole slice");
     out_->setEnabled(false);
     for (auto* b : {cancel_, back_, out_}) zrow->addWidget(b);
-    zrow->addStretch(1);
     v->addLayout(zrow);
-    stretch_ = new QCheckBox("Stretch the colours to the zoom");
+    stretch_ = new WrapCheck("Stretch the colours to the zoom");
     stretch_->setToolTip("Off: the zoom keeps the map's colour range, so a colour means the same value as on the "
                          "map. On: the range is the zoomed region's own (as the colour range setting picks it)");
     v->addWidget(stretch_);

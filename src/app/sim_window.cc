@@ -19,6 +19,7 @@
 
 #include "../analysis/jobs.h"
 #include "widgets.h"
+#include "wrap_row.h"
 
 namespace lamina::app {
 
@@ -130,7 +131,7 @@ QLabel* SimWindow::add_text() {
 
 QFormLayout* SimWindow::add_form(const QString& title) {
     if (title.isEmpty()) {
-        auto* f = new QFormLayout;
+        auto* f = new FormLayout;
         column_->addLayout(f);
         return f;
     }

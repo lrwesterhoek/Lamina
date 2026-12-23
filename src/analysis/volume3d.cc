@@ -7,6 +7,7 @@
 #include "../posix_compat.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstring>
 #include <exception>
@@ -71,7 +72,22 @@ struct RowReader {
     RowReader& operator=(const RowReader&) = delete;
     void read(int64_t row, std::vector<double>& out, std::vector<char>& buf) const {
         out.resize(static_cast<size_t>(per));
-        const int64_t nb = per * bytes, off = row * nb;
+        const char* src = stored(row, buf);
+        if (bytes == 4) {
+            for (int64_t i = 0; i < per; i++) {
+                float f;
+                std::memcpy(&f, src + i * 4, 4);
+                out[size_t(i)] = f;
+            }
+        } else {
+            std::memcpy(out.data(), src, size_t(per * bytes));
+        }
+        check();
+    }
+    // the row's bytes, or 'count' of its values from 'first' on: the cube cache's own, or read into buf
+    const char* stored(int64_t row, std::vector<char>& buf) const { return stored(row, 0, per, buf); }
+    const char* stored(int64_t row, int64_t first, int64_t count, std::vector<char>& buf) const {
+        const int64_t nb = count * bytes, off = (row * per + first) * bytes;
         const char* src;
         if (kept) {
             if (int64_t(kept->size()) < off + nb)
@@ -91,15 +107,9 @@ struct RowReader {
                                          " is shorter than its grid (an interrupted write?)");
             src = buf.data();
         }
-        if (bytes == 4) {
-            for (int64_t i = 0; i < per; i++) {
-                float f;
-                std::memcpy(&f, src + i * 4, 4);
-                out[size_t(i)] = f;
-            }
-        } else {
-            std::memcpy(out.data(), src, size_t(nb));
-        }
+        return src;
+    }
+    void check() const {
         if (kept && kept->lost())                   // (a mapped grid whose disk stopped answering: zeros were read)
             throw std::runtime_error(std::filesystem::path(path).filename().generic_string() +
                                      ": its disk stopped answering while it was read (unplugged?)");
@@ -129,6 +139,106 @@ void block_sums2(const double* v, int64_t m1, int64_t m2, const std::vector<int6
         for (int64_t j = 0; j < b2; j++)
             out[i * b2 + j] = seg_sum(&tmp[size_t(e1[size_t(i)] * b2 + j)], e1[size_t(i + 1)] - e1[size_t(i)], b2);
     (void)m2;
+}
+
+// Block sums taken line by line, as block_sums2 takes them off a whole plane (the same additions in the same order)
+// without holding the plane: a line's cells go into its blocks along axis 2 at once, those into the blocks along axis 1.
+class LineBlocks {
+public:
+    // every block's sums are plain left-to-right ones (no more than 8 cells a side: pairwise_sum splits longer runs)
+    static bool fits(const std::vector<int64_t>& e1, const std::vector<int64_t>& e2) {
+        auto small = [](const std::vector<int64_t>& e) {
+            for (size_t i = 0; i + 1 < e.size(); i++)
+                if (e[i + 1] - e[i] > 8) return false;
+            return true;
+        };
+        return small(e1) && small(e2);
+    }
+    LineBlocks(const std::vector<int64_t>& e1, const std::vector<int64_t>& e2) : e1_(e1), e2_(e2) {
+        b2_ = int64_t(e2.size()) - 1;
+        side_ = b2_ > 0 ? e2[1] - e2[0] : 0;
+        for (int64_t j = 0; j < b2_; j++)
+            if (e2[size_t(j + 1)] - e2[size_t(j)] != side_) side_ = 0;
+        first_.resize(size_t(b2_)), rest_.resize(size_t(b2_));
+    }
+    // line(i): the cells of line i along axis 2, valid until the next call; out: (b1, b2)
+    template <class Line>
+    void sum(Line&& line, double* out) {
+        const int64_t b1 = int64_t(e1_.size()) - 1;
+        for (int64_t i = 0; i < b1; i++) {
+            const int64_t from = e1_[size_t(i)], to = e1_[size_t(i + 1)];
+            columns(line(from), first_.data());
+            double* o = out + i * b2_;
+            if (to - from <= 1) {
+                std::copy(first_.begin(), first_.end(), o);
+                continue;
+            }
+            std::fill(rest_.begin(), rest_.end(), 0.0);
+            for (int64_t r = from + 1; r < to; r++) columns(line(r), o), add(rest_.data(), o);
+            for (int64_t j = 0; j < b2_; j++) o[j] = first_[size_t(j)] + rest_[size_t(j)];
+        }
+    }
+
+private:
+    void add(double* to, const double* x) const {
+        for (int64_t j = 0; j < b2_; j++) to[j] += x[j];
+    }
+    template <int K>
+    void even(const double* v, double* out) const {
+        for (int64_t j = 0; j < b2_; j++) {
+            double r = 0.0;
+            for (int k = 1; k < K; k++) r += v[j * K + k];
+            out[j] = v[j * K] + r;
+        }
+    }
+    void columns(const double* v, double* out) const {
+        if (e2_[0] == 0 && side_ == 1) {
+            std::copy(v, v + b2_, out);
+            return;
+        }
+        if (e2_[0] == 0 && side_ == 2) return even<2>(v, out);
+        if (e2_[0] == 0 && side_ == 4) return even<4>(v, out);
+        if (e2_[0] == 0 && side_ == 8) return even<8>(v, out);
+        for (int64_t j = 0; j < b2_; j++) out[j] = seg_sum(v + e2_[size_t(j)], e2_[size_t(j + 1)] - e2_[size_t(j)]);
+    }
+    const std::vector<int64_t>&e1_, &e2_;
+    int64_t b2_ = 0, side_ = 0;                  // the cells of every block along axis 2 (0: not all the same)
+    std::vector<double> first_, rest_;
+};
+
+constexpr int64_t kLinesAtOnce = 32;       // lines of a grid's row read at a time
+
+// one map value a cell of a float32 grid: a scalar, a vector's or tensor's component, or the length of all of them
+// (component_values' arithmetic; nullopt: a field it makes another way)
+struct ShownValue {
+    int ncomp = 1, at = 0;
+    bool norm = false;
+    double factor = 1.0;
+    void line(const float* p, int64_t cells, double* out) const {
+        if (norm) {
+            for (int64_t c = 0; c < cells; c++, p += ncomp) {
+                double acc = 0.0;
+                for (int q = 0; q < ncomp; q++) acc += double(p[q]) * double(p[q]);
+                out[c] = std::sqrt(acc) * factor;
+            }
+        } else {
+            for (int64_t c = 0; c < cells; c++) out[c] = double(p[c * ncomp + at]) * factor;
+        }
+    }
+};
+std::optional<ShownValue> shown_value(const OutputSet& o, const std::string& name, int ncomp, const std::string& component) {
+    if (o.bytes != 4 || o.dim != 3 || is_curl_field(name)) return std::nullopt;
+    ShownValue s;
+    s.ncomp = ncomp, s.factor = o.velocity_factor(name);
+    if (ncomp > 1) {
+        const auto comps = components(name, ncomp, 3);
+        const std::string shown = std::find(comps.begin(), comps.end(), component) == comps.end() ? comps[0] : component;
+        if (shown.rfind("trace", 0) == 0) return std::nullopt;
+        s.norm = shown == "norm";
+        const int shift = comps[0] == "norm" || comps[0].rfind("trace", 0) == 0 ? 1 : 0;
+        if (!s.norm) s.at = int(std::find(comps.begin(), comps.end(), shown) - comps.begin()) - shift;
+    }
+    return s;
 }
 
 // the cache of averaged windows and of prepared cubes (least recently used first)
@@ -529,6 +639,12 @@ Average average_window(const std::shared_ptr<const OutputSet>& op, const std::st
         for (const auto& s : srcs) readers.push_back(std::make_unique<RowReader>(o.file(s)->path, o.bytes, n * n * o.file(s)->ncomp));
     if (progress && computed) progress->set_stage("averaging"), progress->done = 0;
 
+    // (the window's cells along axis 2 in one run: a window across the box's edge is taken cell by cell)
+    const std::optional<ShownValue> shown = computed || mass || fold || srcs.size() != 1 || srcs[0] != name || (plain && unit)
+                                                ? std::nullopt
+                                                : shown_value(o, name, nc_own, component);
+    const bool by_line = shown && w.idx[2].back() - w.idx[2].front() == m2 - 1 && LineBlocks::fits(edges[1], edges[2]);
+
     auto one = [&](int64_t j) {
         const int64_t r0 = edges[0][size_t(j)], r1 = edges[0][size_t(j + 1)];
         const int64_t rows = r1 - r0;
@@ -621,8 +737,30 @@ Average average_window(const std::shared_ptr<const OutputSet>& op, const std::st
                 }
             return;
         }
+        if (by_line) {                         // the shown value's blocks summed as its lines are read
+            LineBlocks blocks(edges[1], edges[2]);
+            std::vector<double> line(static_cast<size_t>(m2));
+            const int64_t per_line = n * shown->ncomp;
+            for (int64_t r = r0; r < r1; r++) {
+                // (a grid not held: some lines at a time, so that the copies stay in the processor's own memory)
+                const float* p = nullptr;
+                int64_t held = 0, end = 0;     // the grid's lines [held, end) at p
+                blocks.sum([&](int64_t i) {
+                    const int64_t at = w.idx[1][size_t(i)];
+                    if (!p || at < held || at >= end) {
+                        held = at, end = std::min(n, at + kLinesAtOnce);
+                        p = reinterpret_cast<const float*>(
+                            readers[0]->stored(w.idx[0][size_t(r)], held * per_line, (end - held) * per_line, buf));
+                    }
+                    shown->line(p + (at - held) * per_line + w.idx[2][0] * shown->ncomp, m2, line.data());
+                    return line.data();
+                }, sums.data());
+                readers[0]->check();
+                for (size_t i = 0; i < sums.size(); i++) acc[i] = r == r0 ? sums[i] : acc[i] + sums[i];
+            }
+        }
         std::vector<double> rs, rh;            // the fold flag's other grids
-        for (int64_t r = r0; r < r1; r++) {
+        for (int64_t r = r0; r < r1 && !by_line; r++) {
             if (fold) {
                 std::vector<double> cl, st, hd;
                 for (size_t s = 0; s < srcs.size(); s++) {
@@ -682,10 +820,19 @@ std::optional<std::vector<float>> shrink(const float* v, const std::array<int64_
     parallel_for(os[0], [&](int64_t j) {
         std::vector<double> row(static_cast<size_t>(n1 * n2)), tmp, sums(static_cast<size_t>(os[1] * os[2])), acc(static_cast<size_t>(os[1] * os[2]));
         const int64_t r0 = e[0][size_t(j)], r1 = e[0][size_t(j + 1)];
+        const bool by_line = LineBlocks::fits(e[1], e[2]);
+        LineBlocks blocks(e[1], e[2]);
         for (int64_t r = r0; r < r1; r++) {
             const float* src = v + r * n1 * n2;
-            for (int64_t i = 0; i < n1 * n2; i++) row[size_t(i)] = src[i];
-            block_sums2(row.data(), n1, n2, e[1], e[2], tmp, sums.data());
+            if (by_line) {
+                blocks.sum([&](int64_t i) {
+                    for (int64_t k = 0; k < n2; k++) row[size_t(k)] = src[i * n2 + k];
+                    return row.data();
+                }, sums.data());
+            } else {
+                for (int64_t i = 0; i < n1 * n2; i++) row[size_t(i)] = src[i];
+                block_sums2(row.data(), n1, n2, e[1], e[2], tmp, sums.data());
+            }
             for (size_t i = 0; i < sums.size(); i++) acc[i] = r == r0 ? sums[i] : acc[i] + sums[i];
         }
         for (int64_t a = 0; a < os[1]; a++)
@@ -716,14 +863,19 @@ std::pair<std::pair<double, double>, double> value_range(const float* v, const s
     std::vector<std::array<double, 3>> parts(static_cast<size_t>(chunks));
     parallel_for(chunks, [&](int64_t k) {
         const int64_t i0 = k * 8 * per, i1 = std::min(shape[0], (k + 1) * 8) * per;
-        double lo = kInf, hi = -kInf, pos = kInf;
-        for (int64_t i = i0; i < i1; i++) {
-            const double x = v[i];
-            if (!std::isfinite(x)) continue;
-            lo = std::min(lo, x), hi = std::max(hi, x);
-            if (x > 0) pos = std::min(pos, x);
+        // (as whole numbers in the floats' order, many at a time: a float's bits, a negative one's turned over)
+        constexpr int32_t kMost = std::numeric_limits<int32_t>::max(), kInfBits = 0x7f800000;
+        int32_t lo = kMost, hi = -kMost, pos = kMost;
+        const auto* b = v + i0;
+        for (int64_t i = 0; i < i1 - i0; i++) {
+            const int32_t x = std::bit_cast<int32_t>(b[i]), size = x & 0x7fffffff;
+            const int32_t at = x < 0 ? -size : size;
+            const bool finite = size < kInfBits;
+            lo = std::min(lo, finite ? at : kMost), hi = std::max(hi, finite ? at : -kMost);
+            pos = std::min(pos, finite && at > 0 ? at : kMost);
         }
-        parts[size_t(k)] = {lo, hi, pos};
+        auto value = [](int32_t at) { return double(std::bit_cast<float>(at < 0 ? int32_t(uint32_t(-at) | 0x80000000u) : at)); };
+        parts[size_t(k)] = {lo == kMost ? kInf : value(lo), hi == -kMost ? -kInf : value(hi), pos == kMost ? kInf : value(pos)};
     }, progress);
     double vmin = kInf, vmax = -kInf, pmin = kInf;
     for (const auto& p : parts) vmin = std::min(vmin, p[0]), vmax = std::max(vmax, p[1]), pmin = std::min(pmin, p[2]);
@@ -773,6 +925,61 @@ void quantize_into(float* s, int64_t n, std::pair<double, double> qrange, uint8_
     std::vector<double> d(s, s + n);
     quantize_t<double>(d.data(), n, qrange, out);
 }
+
+namespace {
+// Logarithm and quantising in one look-up: a level begins at one value (the scale only rises), found once per level by
+// halving with the same arithmetic a cell would get, so a cell needs no logarithm. ok(): the scale was checked to rise
+// around every such value. T: float (a cube's cells) or double (its block means); below: every value under `floor`.
+template <class T>
+class LogLevels {
+    using Bits = std::conditional_t<sizeof(T) == 4, uint32_t, uint64_t>;
+
+public:
+    template <class Level>
+    LogLevels(T floor, Level&& level) : ok_(floor > 0) {
+        if (!ok_) return;
+        const Bits lowest = std::bit_cast<Bits>(floor), most = std::bit_cast<Bits>(std::numeric_limits<T>::max());
+        auto at = [&](Bits b) { return int(level(std::bit_cast<T>(b))); };
+        base_ = at(lowest);
+        begins_.fill(kPast);
+        for (int l = 0; l <= base_; l++) begins_[size_t(l)] = 0;
+        Bits from = lowest;
+        for (int l = base_ + 1; l <= at(most); l++) {
+            Bits lo = from, hi = most;           // at(lo) < l <= at(hi)
+            if (at(lo) >= l) hi = lo;
+            while (hi - lo > 1) {
+                const Bits mid = lo + (hi - lo) / 2;
+                (at(mid) >= l ? hi : lo) = mid;
+            }
+            begins_[size_t(l)] = hi;
+            for (Bits x = hi > lowest + 8 ? hi - 8 : lowest; x < hi + 8 && x <= most; x++) ok_ = ok_ && (at(x) >= l) == (x >= hi);
+            from = lo;
+        }
+        table_.resize(size_t(kPast >> kShift));
+        int l = base_;
+        for (size_t k = 0; k < table_.size(); k++) {
+            while (l < kLevels - 1 && begins_[size_t(l + 1)] <= Bits(k) << kShift) l++;
+            table_[k] = uint8_t(l);
+        }
+    }
+    bool ok() const { return ok_; }
+    uint8_t level(T x) const {
+        const Bits b = std::bit_cast<Bits>(x);
+        if (b >= kPast) return x <= 0 ? uint8_t(base_) : uint8_t(0);      // under the floor; an infinity or no value: 0
+        int l = table_[size_t(b >> kShift)];
+        while (b >= begins_[size_t(l + 1)]) l++;
+        return uint8_t(l);
+    }
+
+private:
+    static constexpr Bits kPast = std::bit_cast<Bits>(std::numeric_limits<T>::infinity());
+    static constexpr int kShift = sizeof(T) == 4 ? 14 : 45;
+    bool ok_;
+    int base_ = 1;
+    std::array<Bits, kLevels + 1> begins_{};     // the first value (its bits) of each level
+    std::vector<uint8_t> table_;                 // the level at the start of each run of 2^kShift values
+};
+}  // namespace
 
 std::vector<double> level_values(std::pair<double, double> q) {
     std::vector<double> v(kLevels);
@@ -831,13 +1038,33 @@ std::shared_ptr<const Prepared> prepare(const Average& avg, bool log, Progress* 
     const int64_t rows = std::max<int64_t>(1, kChunkCells / std::max<int64_t>(1, per));
     const int64_t chunks = (avg.shape[0] + rows - 1) / rows;
     std::vector<std::vector<int64_t>> counts(static_cast<size_t>(chunks), std::vector<int64_t>(kLevels, 0));
+    std::optional<LogLevels<float>> look;
+    if (log)
+        look.emplace(float(floor), [&](float x) {
+            uint8_t l;
+            float y;
+            scaled_into(&x, 1, true, float(floor), &y);
+            quantize_into(&y, 1, qrange, &l);
+            return l;
+        });
+    if (look && !look->ok()) look.reset();
     parallel_for(chunks, [&](int64_t k) {
         const int64_t i0 = k * rows * per, i1 = std::min(avg.shape[0], (k + 1) * rows) * per;
-        std::vector<float> s(static_cast<size_t>(i1 - i0));
-        scaled_into(avg.values + i0, i1 - i0, log, float(floor), s.data());
-        quantize_into(s.data(), i1 - i0, qrange, q->data() + i0);
-        auto& c = counts[size_t(k)];
-        for (int64_t i = i0; i < i1; i++) c[(*q)[size_t(i)]]++;
+        if (look) {
+            for (int64_t i = i0; i < i1; i++) (*q)[size_t(i)] = look->level(avg.values[i]);
+        } else {
+            std::vector<float> s(static_cast<size_t>(i1 - i0));
+            scaled_into(avg.values + i0, i1 - i0, log, float(floor), s.data());
+            quantize_into(s.data(), i1 - i0, qrange, q->data() + i0);
+        }
+        // (four counters side by side: neighbours mostly share a level, and one counter would wait for itself)
+        std::array<std::array<uint32_t, kLevels>, 4> c{};
+        const uint8_t* l = q->data() + i0;
+        const int64_t n = i1 - i0;
+        int64_t i = 0;
+        for (; i + 4 <= n; i += 4) c[0][l[i]]++, c[1][l[i + 1]]++, c[2][l[i + 2]]++, c[3][l[i + 3]]++;
+        for (; i < n; i++) c[0][l[i]]++;
+        for (size_t b = 0; b < kLevels; b++) counts[size_t(k)][b] = int64_t(c[0][b]) + c[1][b] + c[2][b] + c[3][b];
     }, progress);
     p->counts.assign(kLevels, 0);
     for (const auto& c : counts)
@@ -917,17 +1144,21 @@ BlockLevels block_levels(const Prepared& p, bool above) {
     r.v.assign(static_cast<size_t>(nb[0] * nb[1] * nb[2]), above ? 255 : 0);
     // block rows i / f in parallel: each owns its blocks
     parallel_for(nb[0], [&](int64_t bi0) {
-        for (int64_t i = bi0 * f; i < std::min(m[0], (bi0 + 1) * f); i++)
-            for (int64_t j = 0; j < m[1]; j++) {
-                const uint8_t* row = q.data() + (i * m[1] + j) * m[2];
-                uint8_t* h = r.v.data() + (bi0 * nb[1] + j / f) * nb[2];
-                for (int64_t k = 0; k < m[2]; k++) {
-                    const uint8_t v = row[k];
-                    uint8_t& hk = h[k / f];
-                    if (above) hk = std::min(hk, v);
-                    else hk = std::max(hk, v == 0 ? uint8_t(255) : v);
+        std::vector<uint8_t> line(static_cast<size_t>(m[2]));      // the blocks' extremes over axes 0 and 1, then along 2
+        for (int64_t bj = 0; bj < nb[1]; bj++) {
+            std::fill(line.begin(), line.end(), above ? uint8_t(255) : uint8_t(0));
+            for (int64_t i = bi0 * f; i < std::min(m[0], (bi0 + 1) * f); i++)
+                for (int64_t j = bj * f; j < std::min(m[1], (bj + 1) * f); j++) {
+                    const uint8_t* row = q.data() + (i * m[1] + j) * m[2];
+                    uint8_t* l = line.data();
+                    if (above)
+                        for (int64_t k = 0; k < m[2]; k++) l[k] = std::min(l[k], row[k]);
+                    else
+                        for (int64_t k = 0; k < m[2]; k++) l[k] = std::max(l[k], row[k] == 0 ? uint8_t(255) : row[k]);
                 }
-            }
+            uint8_t* h = r.v.data() + (bi0 * nb[1] + bj) * nb[2];
+            for (int64_t k = 0; k < m[2]; k++) h[k / f] = above ? std::min(h[k / f], line[size_t(k)]) : std::max(h[k / f], line[size_t(k)]);
+        }
     });
     return r;
 }
@@ -1250,47 +1481,41 @@ std::pair<int, int> clear_levels(const std::vector<std::array<uint16_t, 4>>& lut
 // ------------------------------------------------------------------------------------------------- the GPU's side
 std::vector<uint8_t> occupancy(const uint8_t* q, const std::array<int64_t, 3>& m, std::array<int64_t, 3>& nb, int B) {
     for (int a = 0; a < 3; a++) nb[size_t(a)] = (m[size_t(a)] + B - 1) / B;
-    // separable: along axis 2, then 1, then 0, each block widened by a cell at either end; min over (level - 1) mod 256
+    // separable: along axis 1 (whole lines at a time), then 2, then 0, each block widened by a cell at either end; min
+    // over (level - 1) mod 256
     auto lo_hi = [&](int64_t b, int64_t len) { return std::pair<int64_t, int64_t>{std::max<int64_t>(0, b * B - 1), std::min(len, b * B + B + 1)}; };
-    std::vector<uint8_t> mx2(static_cast<size_t>(m[0] * m[1] * nb[2])), mn2(mx2.size());
-    parallel_for(m[0], [&](int64_t i) {
-        for (int64_t j = 0; j < m[1]; j++) {
-            const uint8_t* row = q + (i * m[1] + j) * m[2];
-            for (int64_t b = 0; b < nb[2]; b++) {
-                const auto [k0, k1] = lo_hi(b, m[2]);
-                uint8_t a = 0, c = 255;
-                for (int64_t k = k0; k < k1; k++) a = std::max(a, row[k]), c = std::min(c, uint8_t(row[k] - 1));
-                mx2[size_t((i * m[1] + j) * nb[2] + b)] = a, mn2[size_t((i * m[1] + j) * nb[2] + b)] = c;
-            }
-        }
-    });
     std::vector<uint8_t> mx1(static_cast<size_t>(m[0] * nb[1] * nb[2])), mn1(mx1.size());
     parallel_for(m[0], [&](int64_t i) {
+        std::vector<uint8_t> most(static_cast<size_t>(m[2])), least(most.size());
         for (int64_t b1 = 0; b1 < nb[1]; b1++) {
             const auto [j0, j1] = lo_hi(b1, m[1]);
+            std::fill(most.begin(), most.end(), uint8_t(0)), std::fill(least.begin(), least.end(), uint8_t(255));
+            for (int64_t j = j0; j < j1; j++) {
+                const uint8_t* row = q + (i * m[1] + j) * m[2];
+                uint8_t *a = most.data(), *c = least.data();
+                for (int64_t k = 0; k < m[2]; k++) a[k] = std::max(a[k], row[k]), c[k] = std::min(c[k], uint8_t(row[k] - 1));
+            }
             for (int64_t b2 = 0; b2 < nb[2]; b2++) {
+                const auto [k0, k1] = lo_hi(b2, m[2]);
                 uint8_t a = 0, c = 255;
-                for (int64_t j = j0; j < j1; j++) {
-                    const size_t at = size_t((i * m[1] + j) * nb[2] + b2);
-                    a = std::max(a, mx2[at]), c = std::min(c, mn2[at]);
-                }
+                for (int64_t k = k0; k < k1; k++) a = std::max(a, most[size_t(k)]), c = std::min(c, least[size_t(k)]);
                 mx1[size_t((i * nb[1] + b1) * nb[2] + b2)] = a, mn1[size_t((i * nb[1] + b1) * nb[2] + b2)] = c;
             }
         }
     });
     std::vector<uint8_t> out(static_cast<size_t>(nb[0] * nb[1] * nb[2] * 2));
-    for (int64_t b0 = 0; b0 < nb[0]; b0++) {
+    const int64_t per = nb[1] * nb[2];
+    parallel_for(nb[0], [&](int64_t b0) {
         const auto [i0, i1] = lo_hi(b0, m[0]);
-        for (int64_t b = 0; b < nb[1] * nb[2]; b++) {
-            uint8_t a = 0, c = 255;
-            for (int64_t i = i0; i < i1; i++) {
-                const size_t at = size_t(i * nb[1] * nb[2] + b);
-                a = std::max(a, mx1[at]), c = std::min(c, mn1[at]);
-            }
-            out[size_t((b0 * nb[1] * nb[2] + b) * 2)] = a;
-            out[size_t((b0 * nb[1] * nb[2] + b) * 2 + 1)] = uint8_t(c + 1);
+        std::vector<uint8_t> most(static_cast<size_t>(per), 0), least(most.size(), 255);
+        for (int64_t i = i0; i < i1; i++) {
+            const uint8_t *x = mx1.data() + i * per, *y = mn1.data() + i * per;
+            uint8_t *a = most.data(), *c = least.data();
+            for (int64_t b = 0; b < per; b++) a[b] = std::max(a[b], x[b]), c[b] = std::min(c[b], y[b]);
         }
-    }
+        uint8_t* o = out.data() + b0 * per * 2;
+        for (int64_t b = 0; b < per; b++) o[2 * b] = most[size_t(b)], o[2 * b + 1] = uint8_t(least[size_t(b)] + 1);
+    });
     return out;
 }
 
@@ -1308,12 +1533,25 @@ std::vector<uint8_t> mip_levels(const Prepared& p, Progress* progress) {
     vt[0] = NAN;
     std::vector<uint8_t> out(static_cast<size_t>(hs[0] * hs[1] * hs[2]));
     const auto& q = *p.q;
+    std::optional<LogLevels<double>> look;
+    if (p.log)
+        look.emplace(std::numeric_limits<double>::min(), [&](double mean) {
+            uint8_t l;
+            double y = std::log10(mean);
+            quantize_t<double>(&y, 1, p.qrange, &l);
+            return l;
+        });
+    if (look && !look->ok()) look.reset();
     parallel_for(hs[0], [&](int64_t j) {
-        std::vector<double> row(static_cast<size_t>(m[1] * m[2])), tmp, sums(static_cast<size_t>(hs[1] * hs[2])), acc(sums.size());
+        std::vector<double> row(static_cast<size_t>(m[2])), sums(static_cast<size_t>(hs[1] * hs[2])), acc(sums.size());
+        LineBlocks blocks(e[1], e[2]);
         const int64_t r0 = e[0][size_t(j)], r1 = e[0][size_t(j + 1)];
         for (int64_t r = r0; r < r1; r++) {
-            for (int64_t i = 0; i < m[1] * m[2]; i++) row[size_t(i)] = vt[q[size_t(r * m[1] * m[2] + i)]];
-            block_sums2(row.data(), m[1], m[2], e[1], e[2], tmp, sums.data());
+            blocks.sum([&](int64_t i) {
+                const uint8_t* l = q.data() + (r * m[1] + i) * m[2];
+                for (int64_t k = 0; k < m[2]; k++) row[size_t(k)] = vt[l[k]];
+                return row.data();
+            }, sums.data());
             for (size_t i = 0; i < sums.size(); i++) acc[i] = r == r0 ? sums[i] : acc[i] + sums[i];
         }
         std::vector<double> s(sums.size());
@@ -1321,9 +1559,14 @@ std::vector<uint8_t> mip_levels(const Prepared& p, Progress* progress) {
             for (int64_t b = 0; b < hs[2]; b++) {
                 const double cnt = double(r1 - r0) * double(e[1][size_t(a + 1)] - e[1][size_t(a)]) * double(e[2][size_t(b + 1)] - e[2][size_t(b)]);
                 const double mean = acc[size_t(a * hs[2] + b)] / cnt;
+                if (look && mean >= std::numeric_limits<double>::min()) {
+                    out[size_t((j * hs[1] + a) * hs[2] + b)] = look->level(mean);
+                    continue;
+                }
                 s[size_t(a * hs[2] + b)] = p.log ? std::log10(mean) : mean;
+                if (look) quantize_t<double>(&s[size_t(a * hs[2] + b)], 1, p.qrange, &out[size_t((j * hs[1] + a) * hs[2] + b)]);
             }
-        quantize_t<double>(s.data(), int64_t(s.size()), p.qrange, out.data() + j * hs[1] * hs[2]);
+        if (!look) quantize_t<double>(s.data(), int64_t(s.size()), p.qrange, out.data() + j * hs[1] * hs[2]);
     }, progress);
     return out;
 }

@@ -41,6 +41,7 @@
 #include <zlib.h>
 
 #include "explore_save.h"
+#include "stroke_fill.h"
 #include "../analysis/explore_view.h"
 #include "../analysis/jobs.h"
 #include "../analysis/proc.h"
@@ -294,6 +295,7 @@ void write_png(const QImage& in, const std::string& path, double dpi) {
     png_chunk(png, "IEND", "");
     std::ofstream f(path, std::ios::binary);
     f.write(png.data(), std::streamsize(png.size()));
+    f.close();
     if (!f) throw std::runtime_error("cannot write " + path);
 }
 bool tiff_ok() {
@@ -872,7 +874,18 @@ std::array<double, 3> scale_ellipse(double rx, double ry, double angle, double k
 // ------------------------------------------------------------------------------------------------ the overlays
 // what the panel draws over its map, laid out once in points and drawn by parts: in bands side by side (raster), or
 // whole (vector). Each layer draws what crosses 'clip'.
-using Layer = std::function<void(QPainter&, const QRectF&)>;
+// a part of the drawing: painted by a painter; a layer of nothing but strokes also gives them whole ('ppt': device pixels
+// a point), for a picture (fill_strokes: the same pixels, all of the lines at once)
+struct Layer {
+    std::function<void(QPainter&, const QRectF&)> draw;
+    std::function<std::vector<StrokeSet>(double ppt)> strokes;
+    Layer() = default;
+    template <class Draw>
+    Layer(Draw d) : draw(std::move(d)) {}
+    template <class Draw, class Strokes>
+    Layer(Draw d, Strokes s) : draw(std::move(d)), strokes(std::move(s)) {}
+    void operator()(QPainter& g, const QRectF& clip) const { draw(g, clip); }
+};
 struct Scene {
     std::vector<Layer> layers;
     std::vector<Layer> flow_lines;            // (the flow lines' edges and colours: a picture in a PDF)
@@ -884,6 +897,16 @@ struct Scene {
                 for (const auto& l : flow_lines) l(g, clip);
             if (i < layers.size()) layers[i](g, clip);
         }
+    }
+    // the layers in the order 'draw' paints them
+    std::vector<const Layer*> order(bool with_flow) const {
+        std::vector<const Layer*> o;
+        for (size_t i = 0; i <= layers.size(); i++) {
+            if (i == flow_at && with_flow)
+                for (const auto& l : flow_lines) o.push_back(&l);
+            if (i < layers.size()) o.push_back(&layers[i]);
+        }
+        return o;
     }
 };
 struct Poly {
@@ -914,6 +937,14 @@ bool thin_pen(const QPainter& g) {
     return pen.style() != Qt::NoPen && !pen.isCosmetic() && raster_dev(g) && pen.widthF() * dev_scale(g) <= 1.0;
 }
 void fill_stroke(QPainter& g, const QPainterPath& p) { g.fillPath(QPainterPathStroker(g.pen()).createStroke(p), g.pen().brush()); }
+// a path of a painter's own: Qt makes a path's drawing data on its first use and keeps it in the path with no lock, so
+// two bands that draw one path at the same moment can read it half made (a save that never ended)
+QPainterPath own(const QPainterPath& p) {
+    QPainterPath q;
+    q.addPath(p);
+    q.setFillRule(p.fillRule());
+    return q;
+}
 void s_path(QPainter& g, const QPainterPath& p) {
     if (!thin_pen(g)) return g.drawPath(p);
     if (g.brush().style() != Qt::NoBrush) g.fillPath(p, g.brush());
@@ -984,8 +1015,24 @@ QPolygonF simplified(const QPolygonF& in, double tol) {
     out << last;
     return out;
 }
+double line_tol(double scale) { return 1.0 / 9 / std::max(scale, 1e-12); }
+// the lines of one pen as s_polyline draws them one after the other (a pair of points: as s_line does)
+StrokeSet strokes_of(const QPen& pen, const std::vector<Poly>& lines, double ppt) {
+    std::vector<QPolygonF> l(lines.size());
+    parallel(int(lines.size()), [&](int a, int b) {
+        for (int i = a; i < b; i++) l[size_t(i)] = simplified(lines[size_t(i)].pts, line_tol(ppt));
+    });
+    StrokeSet s;
+    s.pen = pen, s.each = true, s.open = pen.widthF() * ppt > 1.0 && pen.style() == Qt::SolidLine;
+    // (a thin pen's outline: see fill_stroke; a dash that goes all round a small closed line is joined where it closes)
+    size_t n = 0;
+    for (const auto& x : l) n += size_t(x.size());
+    s.pts.reserve(n), s.ends.reserve(l.size());
+    for (const auto& x : l) s.pts.insert(s.pts.end(), x.begin(), x.end()), s.end_line();
+    return s;
+}
 void s_polyline(QPainter& g, const QPolygonF& line) {
-    const QPolygonF l = simplified(line, 1.0 / 9 / std::max(dev_scale(g), 1e-12));
+    const QPolygonF l = simplified(line, line_tol(dev_scale(g)));
     if (!thin_pen(g)) return g.drawPolyline(l);
     QPainterPath p;
     p.addPolygon(l);
@@ -1183,7 +1230,7 @@ private:
             if (!k.lines.empty()) all->push_back(std::move(k));
         }
         if (all->empty()) return;
-        s.layers.push_back([all](QPainter& g, const QRectF& clip) {
+        s.layers.emplace_back([all](QPainter& g, const QRectF& clip) {
             g.setBrush(Qt::NoBrush);
             for (const auto& c : *all) {
                 g.setPen(c.pen);
@@ -1191,6 +1238,10 @@ private:
                 for (const auto& l : c.lines)
                     if (near(l.bb, clip, m)) s_polyline(g, l.pts);
             }
+        }, [all](double ppt) {
+            std::vector<StrokeSet> sets;
+            for (const auto& c : *all) sets.push_back(strokes_of(c.pen, c.lines, ppt));
+            return sets;
         });
     }
 
@@ -1241,11 +1292,12 @@ private:
                 if (!near(l.bb, clip, 2)) continue;
                 g.setBrush(Qt::NoBrush);
                 g.setPen(QPen(l.halo, 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-                s_path(g, l.path);
+                const QPainterPath path = own(l.path);
+                s_path(g, path);
                 // the text as its outline too, as matplotlib draws text with a path effect (so in a PDF or an SVG the
                 // labels are no text to copy or find, as in the script's)
                 g.setRenderHint(QPainter::Antialiasing);
-                g.fillPath(l.path, l.fill);
+                g.fillPath(path, l.fill);
             }
         });
     }
@@ -1312,11 +1364,21 @@ private:
         }
     }
 
+    static std::vector<StrokeSet> run_strokes(const std::vector<FlowGroup>& gs, bool edge, double ppt) {
+        std::vector<StrokeSet> sets;
+        for (const auto& G : gs) sets.push_back(strokes_of(edge ? G.edge : G.line, G.runs, ppt));
+        return sets;
+    }
+
     void arrows(Scene& s, const json::object* /*flow*/) {
         // the velocity arrows (draw_arrows) sit between the flow lines' edges and their colours (z-order 5)
         auto gs = groups_;
         s.see_through = !gs->empty();
-        if (!gs->empty()) s.flow_lines.push_back([gs](QPainter& g, const QRectF& clip) { stroke_runs(g, clip, *gs, true); });
+        auto layer = [gs](bool edge) {
+            return Layer([gs, edge](QPainter& g, const QRectF& clip) { stroke_runs(g, clip, *gs, edge); },
+                         [gs, edge](double ppt) { return run_strokes(*gs, edge, ppt); });
+        };
+        if (!gs->empty()) s.flow_lines.push_back(layer(true));
         const json::object* a = obj(*ov_, "arrows");
         std::shared_ptr<std::vector<Poly>> quiv;
         if (a && any(a, "x")) {
@@ -1330,7 +1392,6 @@ private:
             }
         }
         // (z 5: the arrows, then the flow lines' colours)
-        auto line_layer = [gs](QPainter& g, const QRectF& clip) { stroke_runs(g, clip, *gs, false); };
         if (quiv) {
             auto q = quiv;
             s.flow_lines.push_back([q](QPainter& g, const QRectF& clip) {
@@ -1341,7 +1402,7 @@ private:
                 g.setBrush(Qt::NoBrush);
             });
         }
-        if (!gs->empty()) s.flow_lines.push_back(line_layer);
+        if (!gs->empty()) s.flow_lines.push_back(layer(false));
         // the arrows' key (quiverkey at 0.86, 0.05 of the axes, its label above)
         if (a && any(a, "x"))
             if (const json::object* key = obj(*a, "key")) {
@@ -1509,7 +1570,7 @@ private:
                     if (r.style == 1) pen.setDashPattern({4, 3});
                     if (r.style == 2) pen.setDashPattern({1, 2});
                     g.setPen(pen);
-                    s_path(g, r.path);
+                    s_path(g, own(r.path));
                 }
             }
             const QPainterPath o = marker_path('o', kMarkPt);
@@ -1588,7 +1649,12 @@ QImage overlay_picture(const Scene& sc, const QRectF& axes, double ppt, const QP
     layer.fill(Qt::transparent);
     if (where.isEmpty()) return layer;
     const int bands = std::max(1, std::min(n_threads() * 2, where.height() / 16 + 1)), bh = (where.height() + bands - 1) / bands;
-    parallel(bands, [&](int b0, int b1) {
+    std::vector<const Layer*> order, some;        // 'some': the layers the bands paint next
+    if (flow_only)
+        for (const auto& l : sc.flow_lines) order.push_back(&l);
+    else order = sc.order(with_flow);
+    auto paint = [&] {
+        if (!some.empty()) parallel(bands, [&](int b0, int b1) {
         for (int bi = b0; bi < b1; bi++) {
             const int y0 = bi * bh, h = std::min(bh, where.height() - y0);
             if (h <= 0) continue;
@@ -1604,14 +1670,29 @@ QImage overlay_picture(const Scene& sc, const QRectF& axes, double ppt, const QP
             const double top_pt = (where.top() + y0 - origin.y()) / ppt, bot_pt = (where.top() + y0 + h - origin.y()) / ppt;
             const QRectF clip = QRectF(axes.left(), top_pt, axes.width(), bot_pt - top_pt).intersected(axes);
             g.setClipRect(clip);
-            if (flow_only) {
-                for (const auto& l : sc.flow_lines) l(g, clip);
-            } else {
-                sc.draw(g, clip, with_flow);
-            }
+            for (const Layer* l : some) (*l)(g, clip);
             g.end();
         }
-    });
+        });
+        some.clear();
+    };
+    QTransform to_device;
+    to_device.translate(-where.left() + origin.x(), -where.top() + origin.y());
+    to_device.scale(ppt, ppt);
+    const QRect clip = painter_clip(to_device, axes);
+    static const bool qt_strokes = std::getenv("LAMINA_QT_STROKES") != nullptr;        // (to compare the two)
+    for (const Layer* l : order) {
+        if (l->strokes && !qt_strokes) {
+            const std::vector<StrokeSet> sets = l->strokes(ppt);
+            if (std::all_of(sets.begin(), sets.end(), [&](const StrokeSet& s) { return fills_strokes(layer, to_device, s.pen, true); })) {
+                paint();
+                fill_strokes(layer, to_device, clip, sets, n_threads());
+                continue;
+            }
+        }
+        some.push_back(l);
+    }
+    paint();
     return layer;
 }
 
@@ -3497,6 +3578,15 @@ bool native_figures_on() {
 }
 
 void prepare_native_fonts() { find_fonts(); }
+
+bool save_png(const QImage& img, const std::string& path) {
+    try {
+        write_png(img, path, img.dotsPerMeterX() * 0.0254);
+        return true;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
 
 NativeResult draw_native(const std::string& folder, const std::string& out, const json::object* figure) {
     NativeResult r;

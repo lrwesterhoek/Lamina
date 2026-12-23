@@ -188,6 +188,7 @@ private:
     void fill_compare();
     void render();
     void schedule_render(int ms = 0);
+    void lines_again();
     void drawn(std::shared_ptr<MapResult> r, uint64_t serial);
     void lines_drawn(std::shared_ptr<MapResult> r, uint64_t serial);  // its contour lines, traced after it
     void show_lines(const MapResult& r);
@@ -275,6 +276,7 @@ private:
     // ---- Hi-res slices and slice stacks (explore_hires.h)
     QComboBox* hires_ = nullptr;                  // off, the output's point-evaluated planes, its snapshot's stacks
     QCheckBox* hires_central_ = nullptr;          // a slab file's middle plane only (else the planes' mean: choice 41)
+    QLabel* hires_label_ = nullptr;
     QPushButton* columns_btn_ = nullptr;          // queue the stack's column copy (choice 43)
     std::string stack_shown_;                     // the stack the slice controls step through ('': the grid's cells)
     int stack_axis_ = -1;
@@ -330,6 +332,9 @@ private:
     int pic_w_ = 0, pic_h_ = 0;
     uint64_t serial_ = 0, drawn_serial_ = 0;
     int64_t drawn_count_ = 0, lines_count_ = 0;
+    static constexpr int kLinesWait = 250;       // ms
+    QTimer* lines_timer_ = nullptr;              // the contour lines asked for again (lines_again)
+    bool lines_stale_ = false;
     bool render_pending_ = false;
     bool building_ = false;                       // several controls set at once: one map for the end result
     std::vector<double> view_last_;               // the canvas view the contours were traced for

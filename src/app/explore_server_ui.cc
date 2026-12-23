@@ -29,6 +29,7 @@
 #include "../analysis/util.h"
 #include "explore_voids_ui.h"
 #include "widgets.h"
+#include "wrap_row.h"
 
 namespace lamina::app {
 
@@ -85,7 +86,7 @@ ServerPanel::ServerPanel(QVBoxLayout* page, QWidget* owner, std::string repo, st
                   "point, with its density, velocity and the Lagrangian position its matter came from. A big "
                   "snapshot's tessellation is kept on disk as partitions, each with a compact copy that loads in "
                   "moments; it is built once, about as long as a grid run of that snapshot.");
-    auto* f = new QFormLayout(g);
+    auto* f = new FormLayout(g);
     auto* srow = new QHBoxLayout;
     snapshot_ = new ElidedLabel("—");
     srow->addWidget(snapshot_, 1);

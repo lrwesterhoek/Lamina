@@ -8,6 +8,7 @@
 #include <limits>
 #include <atomic>
 #include <bit>
+#include <functional>
 
 #include "explore_view.h"
 #include "numpy_ops.h"
@@ -445,6 +446,15 @@ void chaikin(Polyline& ln, int iters) {
     }
 }
 
+// false: the line is surely shorter than 'least' (its steps along the two axes add up to less)
+bool longer_than(const Polyline& ln, double least) {
+    double s = 0;
+    const size_t n = ln.pts.size();
+    for (size_t i = 0; i + 1 < n; i++) s += std::fabs(ln.pts[i + 1][0] - ln.pts[i][0]) + std::fabs(ln.pts[i + 1][1] - ln.pts[i][1]);
+    if (ln.closed && n > 1) s += std::fabs(ln.pts[0][0] - ln.pts[n - 1][0]) + std::fabs(ln.pts[0][1] - ln.pts[n - 1][1]);
+    return s * (1.0 + 1e-9) >= least;
+}
+
 double length_of(const Polyline& ln) {
     double s = 0;
     for (size_t i = 0; i + 1 < ln.pts.size(); i++) s += std::hypot(ln.pts[i + 1][0] - ln.pts[i][0], ln.pts[i + 1][1] - ln.pts[i][1]);
@@ -453,6 +463,452 @@ double length_of(const Polyline& ln) {
     return s;
 }
 
+// the kept runs of a line's segments; a closed line starts after a dropped segment so no run is cut at its start
+void kept_runs(const Polyline& ln, const std::vector<char>& keep, std::vector<Polyline>& out) {
+    const size_t n = ln.pts.size(), segs = keep.size();
+    size_t start = 0;
+    if (ln.closed && n > 2)
+        while (keep[start]) start++;
+    Polyline cur;
+    for (size_t s = 0; s < segs; s++) {
+        const size_t i = (start + s) % segs;
+        if (!keep[i]) {
+            if (cur.pts.size() >= 2) out.push_back(std::move(cur));
+            cur = Polyline{};
+            continue;
+        }
+        if (cur.pts.empty()) cur.pts.push_back(ln.pts[i]);
+        cur.pts.push_back(ln.pts[(i + 1) % n]);
+    }
+    if (cur.pts.size() >= 2) out.push_back(std::move(cur));
+}
+
+// ---- all the levels of a map traced at once, the crowded ones thinned on the way (choice 25): what chain, fold and
+// thin give for every level (the same lines in the same order), without a list of pieces: a node keeps only the number
+// of levels at or below it, a line is followed from cell to cell, and points are made for the pieces that stay.
+struct Thinning {
+    size_t ref = 0;                        // the level kept whole
+    double side = 0, min_px = 0;           // a square's side on screen, the least distance (0: keep all)
+};
+
+class LevelWalk {
+public:
+    LevelWalk(const std::vector<double>& v, int64_t nr, int64_t nc, int64_t pr, int64_t pc, const std::vector<double>& levels,
+              const std::atomic<bool>* cancel)
+        : v_(v.data()), nr_(nr), nc_(nc), pr_(pr), pc_(pc), levels_(levels), cancel_(cancel) {
+        for (size_t k = 0; k < levels.size(); k++)
+            if (std::isfinite(levels[k])) order_.push_back(k);
+        std::stable_sort(order_.begin(), order_.end(), [&](size_t x, size_t y) { return levels[x] < levels[y]; });
+        for (size_t k : order_) sorted_.push_back(levels[k]);
+        words_ = (sorted_.size() + 63) / 64;
+        rank_nodes();
+    }
+
+    // every level's lines, points as the plane's coordinates: off + f * (the grid's)
+    std::vector<std::vector<Polyline>> lines(const Thinning& th, double off_r, double off_c, double f) {
+        std::vector<std::vector<Polyline>> out(levels_.size());
+        if (nr_ < 2 || nc_ < 2 || sorted_.empty()) return out;
+        const bool thin = th.min_px > 0 && th.side > 0;
+        scan(thin);
+        std::vector<uint32_t> mask;        // per node: a level stays where its distance from the reference & mask is 0
+        if (thin) mask = strides(th);
+#pragma omp parallel
+        {
+            std::vector<uint8_t> used(size_t(nr_ * nc_));
+#pragma omp for schedule(dynamic, 1)
+            for (size_t q = 0; q < sorted_.size(); q++) {
+                if (cancel_ && cancel_->load(std::memory_order_relaxed)) continue;
+                const size_t k = order_[q];
+                std::fill(used.begin(), used.end(), 0);
+                const size_t d = k > th.ref ? k - th.ref : th.ref - k;
+                Follow w{*this, uint16_t(q), sorted_[q], used.data(), mask.empty() || k == th.ref ? nullptr : mask.data(),
+                         uint32_t(d), off_r, off_c, f, out[k], {}, {}};
+                w.all();
+            }
+        }
+        return out;
+    }
+
+private:
+    static constexpr uint16_t kNone = 0xffff;      // a node without a finite value
+    // the two ends (edges) of a cell's piece; for a saddle its first piece's when 'cut' says b and d are cut off
+    struct Ends {
+        int8_t a, b;
+    };
+
+    void rank_nodes() {
+        rank_.resize(size_t(nr_ * nc_));
+        bool holes = false;
+#pragma omp parallel for schedule(static) reduction(|| : holes)
+        for (int64_t i = 0; i < nr_; i++) {
+            size_t r = 0;
+            for (int64_t j = 0; j < nc_; j++) {
+                const double x = v_[i * nc_ + j];
+                if (!std::isfinite(x)) {
+                    rank_[size_t(i * nc_ + j)] = kNone;
+                    holes = true;
+                    continue;
+                }
+                while (r < sorted_.size() && sorted_[r] <= x) r++;
+                while (r > 0 && sorted_[r - 1] > x) r--;
+                rank_[size_t(i * nc_ + j)] = uint16_t(r);
+            }
+        }
+        holes_ = holes;
+    }
+
+    int kind(int64_t c, uint16_t q) const {
+        return int(rank_[size_t(c)] > q) + 2 * int(rank_[size_t(c + nc_)] > q) + 4 * int(rank_[size_t(c + nc_ + 1)] > q) +
+               8 * int(rank_[size_t(c + 1)] > q);
+    }
+    bool whole(int64_t c) const {                  // a cell with four finite corners
+        return !holes_ || (rank_[size_t(c)] != kNone && rank_[size_t(c + nc_)] != kNone &&
+                           rank_[size_t(c + nc_ + 1)] != kNone && rank_[size_t(c + 1)] != kNone);
+    }
+    // a saddle (kind 5 or 10): b and d cut off (cell_pieces' asymptotic decider)
+    bool cut(int64_t c, int cs, double L) const {
+        const double a = v_[c], b = v_[c + nc_], e = v_[c + nc_ + 1], d = v_[c + 1];
+        const double den = a + e - b - d;
+        const double saddle = den != 0 ? (a * e - b * d) / den : 0.25 * (a + b + e + d);
+        return (cs == 5) == (saddle >= L);
+    }
+    // where level L crosses an edge of cell c: the fraction of the way from the edge's lower end
+    double fraction(int64_t c, int edge, double L) const {
+        const int64_t p = c + (edge == 1 ? nc_ : edge == 2 ? 1 : 0), q = p + (edge == 0 || edge == 2 ? nc_ : 1);
+        const double t = (L - v_[p]) / (v_[q] - v_[p]);
+        return std::isfinite(t) ? std::min(std::max(t, 0.0), 1.0) : 0.5;
+    }
+    // the node nearest a piece's middle (thin()'s square: the one its middle lies in), as a step from the cell's first
+    // corner: its ends (edges) say it but for a piece from side to side, and an end that is a corner
+    struct Step {
+        int i, j;
+    };
+    Step middle(int64_t c, int a, int b, double L) const {
+        auto far = [&](int64_t p, int64_t q) { return L - v_[p] == v_[q] - v_[p]; };     // (the crossing is node q)
+        switch (a * 4 + b) {
+            case 3 * 4 + 0: case 0 * 4 + 3: return {far(c, c + nc_), far(c, c + 1)};
+            case 0 * 4 + 1: case 1 * 4 + 0: return {1, far(c + nc_, c + nc_ + 1)};
+            case 1 * 4 + 2: case 2 * 4 + 1: return {1, 1};
+            case 2 * 4 + 3: case 3 * 4 + 2: return {far(c + 1, c + nc_ + 1), 1};
+            case 3 * 4 + 1: case 1 * 4 + 3: return {1, fraction(c, 1, L) + fraction(c, 3, L) >= 1.0};
+            default: return {fraction(c, 0, L) + fraction(c, 2, L) >= 1.0, 1};
+        }
+    }
+    // ... on the grid without its repeated row and column
+    int64_t node(int64_t I, int64_t J, const Step& s) const {
+        int64_t i = I + s.i, j = J + s.j;
+        if (i == pr_) i = 0;
+        if (j == pc_) j = 0;
+        return i * nc_ + j;
+    }
+
+    // each level's cells, row by row, and (count) the levels that cross each node's square
+    void scan(bool count) {
+        const int64_t rows = nr_ - 1;
+        chunks_ = std::min<int64_t>(rows, 64);
+        cells_.assign(size_t(chunks_), std::vector<std::vector<uint32_t>>(sorted_.size()));
+        if (count) seen_.assign(size_t(nr_ * nc_) * words_, 0);
+        std::vector<std::vector<uint64_t>> spill(count ? size_t(chunks_) : 0);     // (a chunk's last row of nodes: the
+#pragma omp parallel for schedule(dynamic, 1)                                      //  next one writes it too)
+        for (int64_t ch = 0; ch < chunks_; ch++) {
+            if (cancel_ && cancel_->load(std::memory_order_relaxed)) continue;
+            auto& mine = cells_[size_t(ch)];
+            const int64_t begin = ch * rows / chunks_, end = (ch + 1) * rows / chunks_;
+            std::vector<uint16_t> lo(static_cast<size_t>(nc_)), hi(static_cast<size_t>(nc_));
+            std::vector<uint64_t> over(count ? size_t(nc_) * words_ : 0);
+            for (int64_t I = begin; I < end; I++) {
+                const uint16_t* r0 = rank_.data() + I * nc_;
+                const uint16_t* r1 = r0 + nc_;
+                for (int64_t j = 0; j < nc_; j++) lo[size_t(j)] = std::min(r0[j], r1[j]), hi[size_t(j)] = std::max(r0[j], r1[j]);
+                for (int64_t J = 0; J + 1 < nc_; J++) {
+                    const uint16_t a = std::min(lo[size_t(J)], lo[size_t(J + 1)]), b = std::max(hi[size_t(J)], hi[size_t(J + 1)]);
+                    if (a == b || b == kNone) continue;
+                    const int64_t c = I * nc_ + J;
+                    for (uint16_t q = a; q < b; q++) {
+                        mine[q].push_back(uint32_t(c));
+                        if (!count) continue;
+                        const int cs = kind(c, q);
+                        auto mark = [&](int e0, int e1) {
+                            const Step m = middle(c, e0, e1, sorted_[q]);
+                            const int64_t row = I + m.i, col = J + m.j == pc_ ? 0 : J + m.j;
+                            uint64_t* to = row < end ? seen_.data() + size_t(row * nc_ + col) * words_
+                                                     : over.data() + size_t(col) * words_;
+                            to[q >> 6] |= uint64_t(1) << (q & 63);
+                        };
+                        if (cs == 5 || cs == 10) {
+                            const bool x = cut(c, cs, sorted_[q]);
+                            mark(x ? 0 : 3, x ? 1 : 0);
+                            mark(x ? 2 : 1, x ? 3 : 2);
+                        } else {
+                            mark(kFirst[cs][0], kFirst[cs][1]);
+                        }
+                    }
+                }
+            }
+            if (count) spill[size_t(ch)] = std::move(over);
+        }
+        for (int64_t ch = 0; count && ch < chunks_; ch++) {
+            if (spill[size_t(ch)].empty()) continue;
+            int64_t row = (ch + 1) * rows / chunks_;
+            if (row == pr_) row = 0;
+            for (size_t w = 0; w < size_t(nc_) * words_; w++) seen_[size_t(row * nc_) * words_ + w] |= spill[size_t(ch)][w];
+        }
+    }
+
+    std::vector<uint32_t> strides(const Thinning& th) const {
+        std::vector<uint32_t> mask(size_t(nr_ * nc_), 0);
+        bool any = false;
+#pragma omp parallel for schedule(static) reduction(|| : any)
+        for (int64_t n = 0; n < nr_ * nc_; n++) {
+            uint32_t levels = 0, stride = 1;
+            for (size_t w = 0; w < words_; w++) levels += uint32_t(std::popcount(seen_[size_t(n) * words_ + w]));
+            while (levels && th.side * stride / levels < th.min_px && stride < (1u << 30)) stride *= 2;
+            mask[size_t(n)] = stride - 1;
+            any = any || stride > 1;
+        }
+        if (!any) mask.clear();
+        return mask;
+    }
+
+    // one level's lines followed
+    struct Follow {
+        const LevelWalk& g;
+        const uint16_t q;
+        const double L;
+        uint8_t* used;                             // per cell: a bit for each of its pieces already in a line
+        const uint32_t* mask;                      // null: every piece stays
+        const uint32_t dist;
+        const double off_r, off_c, f;
+        std::vector<Polyline>& out;
+        struct At {
+            uint32_t cell;
+            uint8_t edge, keep;                    // the point's edge of the cell; the piece before it stays
+        };
+        std::vector<At> at;                        // the line's points
+        struct Shift {
+            size_t from;                           // the points from this one on lie so far from where they are drawn
+            double i, j;
+        };
+        std::vector<Shift> shifts;
+
+        void ends(int64_t c, int cs, int piece, int& a, int& b) const {
+            if (cs == 5 || cs == 10) {
+                const bool x = g.cut(c, cs, L);
+                if (piece == 0) a = x ? 0 : 3, b = x ? 1 : 0;
+                else a = x ? 2 : 1, b = x ? 3 : 2;
+            } else {
+                a = kFirst[cs][0], b = kFirst[cs][1];
+            }
+        }
+        // the cell across an edge: I and J moved there, si and sj by how far a line's points move on when it crosses a
+        // periodic edge; false: none (a border, or a hole)
+        bool across(int64_t& I, int64_t& J, int edge, double& si, double& sj) const {
+            switch (edge) {
+                case 0:
+                    if (J > 0) J--;
+                    else if (g.pc_) J = g.pc_ - 1, sj -= double(g.pc_);
+                    else return false;
+                    break;
+                case 1:
+                    if (I + 2 < g.nr_) I++;
+                    else if (g.pr_) I = 0, si += double(g.pr_);
+                    else return false;
+                    break;
+                case 2:
+                    if (J + 2 < g.nc_) J++;
+                    else if (g.pc_) J = 0, sj += double(g.pc_);
+                    else return false;
+                    break;
+                default:
+                    if (I > 0) I--;
+                    else if (g.pr_) I = g.pr_ - 1, si -= double(g.pr_);
+                    else return false;
+            }
+            return g.whole(I * g.nc_ + J);
+        }
+
+        void all() {
+            // open lines first: from the ends that no other piece meets (at a border, or beside a cell with a hole)
+            if (g.holes_ || !g.pr_ || !g.pc_)
+                each([&](int64_t c, int cs, int piece) {
+                    if (!g.holes_) {
+                        const int64_t I = c / g.nc_, J = c % g.nc_;
+                        if (I > 0 && J > 0 && I + 2 < g.nr_ && J + 2 < g.nc_) return;
+                    }
+                    int e[2];
+                    ends(c, cs, piece, e[0], e[1]);
+                    for (int k = 0; k < 2 && !(used[c] >> piece & 1); k++) {
+                        double si = 0, sj = 0;
+                        int64_t I = c / g.nc_, J = c % g.nc_;
+                        if (!across(I, J, e[k], si, sj)) line(c, e[k]);
+                    }
+                });
+            each([&](int64_t c, int cs, int piece) {
+                int a, b;
+                ends(c, cs, piece, a, b);
+                line(c, a);
+            });
+        }
+        template <class Fn>
+        void each(Fn&& fn) {
+            for (const auto& part : g.cells_)
+                for (const uint32_t c : part[q]) {
+                    if (used[c] == 3) continue;
+                    const int cs = g.kind(c, q);
+                    if (!(used[c] & 1)) fn(int64_t(c), cs, 0);
+                    if ((cs == 5 || cs == 10) && !(used[c] & 2)) fn(int64_t(c), cs, 1);
+                }
+        }
+
+        // the piece from edge a to edge b of cell c = (I, J) stays where its square keeps this level
+        bool stays(int64_t c, int64_t I, int64_t J, int a, int b) const {
+            if (I + 1 == g.pr_ || J + 1 == g.pc_) return (dist & mask[g.node(I, J, g.middle(c, a, b, L))]) == 0;
+            // (the four squares it could lie in mostly keep the same levels)
+            const uint32_t m = mask[c], r = mask[c + g.nc_], s = mask[c + 1], t = mask[c + g.nc_ + 1];
+            if (((m ^ r) | (m ^ s) | (m ^ t)) == 0) return (dist & m) == 0;
+            const Step k = g.middle(c, a, b, L);
+            return (dist & mask[c + k.i * g.nc_ + k.j]) == 0;
+        }
+
+        void line(int64_t c0, int from) {
+            at.clear(), shifts.clear();
+            at.push_back({uint32_t(c0), uint8_t(from), 0});
+            double si = 0, sj = 0;
+            bool any = false, dropped = false, edge_zone = false, closed = false;
+            int64_t c = c0, I = c0 / g.nc_, J = c0 % g.nc_;
+            int entry = from;
+            for (;;) {
+                const int cs = g.kind(c, q);
+                int a = kFirst[cs][0], b = kFirst[cs][1], piece = 0;
+                if (a < 0) {                                  // a saddle
+                    ends(c, cs, 0, a, b);
+                    if (a != entry && b != entry) piece = 1, ends(c, cs, 1, a, b);
+                }
+                used[c] |= uint8_t(1 << piece);
+                const int exit = a ^ b ^ entry;
+                const bool keep = !mask || stays(c, I, J, a, b);
+                any |= keep, dropped |= !keep;
+                edge_zone |= (I == g.pr_ - 1) | (J == g.pc_ - 1);
+                at.push_back({uint32_t(c), uint8_t(exit), uint8_t(keep)});
+                double ti = si, tj = sj;
+                if (!across(I, J, exit, ti, tj)) break;
+                const int64_t next = I * g.nc_ + J;
+                const int in = (exit + 2) % 4;                // (0 <-> 2, 1 <-> 3)
+                if (next == c0 && in == from) {               // back at the start
+                    closed = ti == 0 && tj == 0;
+                    break;
+                }
+                if (ti != si || tj != sj) {
+                    si = ti, sj = tj;
+                    shifts.push_back({at.size(), si, sj});
+                    edge_zone = true;
+                }
+                c = next, entry = in;
+            }
+            if (!any) return;
+            if (closed) {
+                at[0].keep = at.back().keep;                  // (the closing piece: the one before the first point)
+                at.pop_back();
+            }
+            if (edge_zone || (closed && at.size() < 3)) {
+                folded(closed);
+                return;
+            }
+            const size_t n = at.size();
+            if (!dropped) {
+                Polyline ln;
+                ln.closed = closed;
+                ln.pts.reserve(n);
+                for (const At& p : at) ln.pts.push_back(place(p));
+                out.push_back(std::move(ln));
+                return;
+            }
+            // the kept runs of pieces (thin()): piece i from point i to i + 1; a closed line starts after a dropped one
+            const size_t segs = closed ? n : n - 1;
+            auto kept = [&](size_t i) { return at[i + 1 == n ? (closed ? 0 : n - 1) : i + 1].keep != 0; };
+            size_t start = 0;
+            if (closed)
+                while (kept(start)) start++;
+            for (size_t s = 0; s < segs;) {
+                if (!kept((start + s) % segs)) {
+                    s++;
+                    continue;
+                }
+                size_t e = s + 1;
+                while (e < segs && kept((start + e) % segs)) e++;
+                Polyline ln;
+                ln.pts.reserve(e - s + 1);
+                for (size_t i = s; i <= e; i++) ln.pts.push_back(place(at[(start + i) % n]));
+                out.push_back(std::move(ln));
+                s = e;
+            }
+        }
+        Point grid_point(const At& p) const {
+            const double i = double(p.cell / uint32_t(g.nc_)), j = double(p.cell % uint32_t(g.nc_));
+            const double t = g.fraction(p.cell, p.edge, L);
+            switch (p.edge) {
+                case 0: return {i + t, j};
+                case 1: return {i + 1.0, j + t};
+                case 2: return {i + t, j + 1.0};
+                default: return {i, j + t};
+            }
+        }
+        Point place(const At& p) const {
+            const Point x = grid_point(p);
+            return {off_r + x[0] * f, off_c + x[1] * f};
+        }
+        // a line that reaches a periodic edge: unwrapped, cut where it crosses (fold), its parts thinned
+        void folded(bool closed) {
+            Polyline ln;
+            ln.closed = closed;
+            ln.pts.reserve(at.size());
+            size_t s = 0;
+            double si = 0, sj = 0;
+            for (size_t i = 0; i < at.size(); i++) {
+                for (; s < shifts.size() && shifts[s].from <= i; s++) si = shifts[s].i, sj = shifts[s].j;
+                const Point x = grid_point(at[i]);
+                ln.pts.push_back({x[0] + si, x[1] + sj});
+            }
+            for (auto& part : fold(std::move(ln), g.pr_, g.pc_)) {
+                std::vector<char> keep;
+                const size_t n = part.pts.size(), segs = part.closed && n > 2 ? n : (n ? n - 1 : 0);
+                bool dropped = false;
+                if (mask) {
+                    keep.resize(segs);
+                    for (size_t i = 0; i < segs; i++) {
+                        const Point& a = part.pts[i];
+                        const Point& b = part.pts[(i + 1) % n];
+                        auto wrap = [](double x, int64_t m) {
+                            int64_t k = int64_t(std::floor(x + 0.5)) % m;
+                            return k < 0 ? k + m : k;
+                        };
+                        const int64_t I = wrap(0.5 * (a[0] + b[0]), g.pr_ ? g.pr_ : g.nr_),
+                                      J = wrap(0.5 * (a[1] + b[1]), g.pc_ ? g.pc_ : g.nc_);
+                        keep[i] = (dist & mask[I * g.nc_ + J]) == 0;
+                        dropped = dropped || !keep[i];
+                    }
+                }
+                for (auto& p : part.pts) p = {off_r + p[0] * f, off_c + p[1] * f};
+                if (!dropped) out.push_back(std::move(part));
+                else kept_runs(part, keep, out);
+            }
+        }
+    };
+
+    const double* v_;
+    const int64_t nr_, nc_, pr_, pc_;
+    const std::vector<double>& levels_;
+    const std::atomic<bool>* cancel_;
+    std::vector<size_t> order_;                    // the finite levels, ascending
+    std::vector<double> sorted_;
+    std::vector<uint16_t> rank_;                   // per node: how many of them lie at or below its value
+    bool holes_ = false;
+    size_t words_ = 0;
+    int64_t chunks_ = 0;
+    std::vector<std::vector<std::vector<uint32_t>>> cells_;     // per chunk of rows and level: the cells it crosses
+    std::vector<uint64_t> seen_;                   // per node: a bit for every level that crosses its square
+};
+
 }  // namespace
 
 std::vector<Polyline> trace_level(const std::vector<double>& values, int64_t rows, int64_t cols, double level) {
@@ -460,8 +916,10 @@ std::vector<Polyline> trace_level(const std::vector<double>& values, int64_t row
     return chain(Tracer{values, rows, cols, level});
 }
 
-Traced trace(const std::vector<double>& plane, int64_t rows, int64_t cols, const std::vector<double>& levels,
-             const TraceOptions& o) {
+namespace {
+
+Traced trace_thinned(const std::vector<double>& plane, int64_t rows, int64_t cols, const std::vector<double>& levels,
+                     const TraceOptions& o, const std::function<Thinning(int64_t)>& thinning) {
     Traced t;
     int64_t r0 = std::max<int64_t>(0, o.window.r0), r1 = o.window.r1 < 0 ? rows : std::min(rows, o.window.r1);
     int64_t c0 = std::max<int64_t>(0, o.window.c0), c1 = o.window.c1 < 0 ? cols : std::min(cols, o.window.c1);
@@ -481,7 +939,14 @@ Traced trace(const std::vector<double>& plane, int64_t rows, int64_t cols, const
     const int64_t nr = br + (wrap_r ? 1 : 0), nc = bc + (wrap_c ? 1 : 0);
     std::vector<double> a(size_t(nr * nc));
 #pragma omp parallel for schedule(static)
-    for (int64_t I = 0; I < nr; I++)
+    for (int64_t I = 0; I < nr; I++) {
+        if (f == 1) {                      // the plane's own cells
+            const double* row = plane.data() + size_t((r0 + I % br) * cols + c0);
+            double* to = a.data() + size_t(I * nc);
+            for (int64_t J = 0; J < bc; J++) to[J] = 0.0 + row[J];
+            if (nc > bc) to[bc] = to[0];
+            continue;
+        }
         for (int64_t J = 0; J < nc; J++) {
             const int64_t bi = I % br, bj = J % bc;
             double sum = 0;
@@ -493,7 +958,13 @@ Traced trace(const std::vector<double>& plane, int64_t rows, int64_t cols, const
                 }
             a[size_t(I * nc + J)] = cnt ? sum / double(cnt) : std::numeric_limits<double>::quiet_NaN();
         }
+    }
     const double off_r = double(r0) + 0.5 * double(f - 1), off_c = double(c0) + 0.5 * double(f - 1);
+    if (o.smooth <= 0) {
+        LevelWalk w(a, nr, nc, wrap_r ? br : 0, wrap_c ? bc : 0, levels, o.cancel);
+        t.lines = w.lines(thinning(f), off_r, off_c, double(f));
+        return t;
+    }
     t.lines.resize(levels.size());          // the levels chained side by side (each its own lines: the same result)
     const std::vector<Pieces> pcs = all_pieces(a, nr, nc, levels, o.cancel);
 #pragma omp parallel for schedule(dynamic, 1)
@@ -511,6 +982,13 @@ Traced trace(const std::vector<double>& plane, int64_t rows, int64_t cols, const
         t.lines[k] = std::move(lines);
     }
     return t;
+}
+
+}  // namespace
+
+Traced trace(const std::vector<double>& plane, int64_t rows, int64_t cols, const std::vector<double>& levels,
+             const TraceOptions& o) {
+    return trace_thinned(plane, rows, cols, levels, o, [](int64_t) { return Thinning{}; });
 }
 
 std::vector<Style> styles(const LevelPlan& plan, const std::vector<double>& levels, bool diverging, bool log) {
@@ -598,22 +1076,7 @@ void thin(std::vector<std::vector<Polyline>>& lines, size_t ref, int64_t rows, i
                 out.push_back(ln);
                 continue;
             }
-            // the kept runs of segments; a closed line starts after a dropped segment so no run is cut at its start
-            size_t start = 0;
-            if (ln.closed && n > 2)
-                while (keep[start]) start++;
-            Polyline cur;
-            for (size_t s = 0; s < segs; s++) {
-                const size_t i = (start + s) % segs;
-                if (!keep[i]) {
-                    if (cur.pts.size() >= 2) out.push_back(std::move(cur));
-                    cur = Polyline{};
-                    continue;
-                }
-                if (cur.pts.empty()) cur.pts.push_back(ln.pts[i]);
-                cur.pts.push_back(ln.pts[(i + 1) % n]);
-            }
-            if (cur.pts.size() >= 2) out.push_back(std::move(cur));
+            kept_runs(ln, keep, out);
         }
         lines[k] = std::move(out);
     }
@@ -621,14 +1084,20 @@ void thin(std::vector<std::vector<Polyline>>& lines, size_t ref, int64_t rows, i
 
 std::vector<Label> labels(const std::vector<std::vector<Polyline>>& lines, const std::vector<double>& values,
                           double min_length, int per_level) {
-    std::vector<Label> out;
-    for (size_t k = 0; k < lines.size() && k < values.size(); k++) {
+    const size_t nl = std::min(lines.size(), values.size());
+    std::vector<std::vector<Label>> per(nl);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t k = 0; k < nl; k++) {
         std::vector<std::pair<double, size_t>> by;
-        for (size_t i = 0; i < lines[k].size(); i++) by.push_back({length_of(lines[k][i]), i});
+        for (size_t i = 0; i < lines[k].size(); i++) {
+            // (no line is longer than the sum of its steps along the axes: a short one needs no roots)
+            const double length = longer_than(lines[k][i], min_length) ? length_of(lines[k][i]) : 0.0;
+            if (length >= min_length) by.push_back({length, i});
+        }
         std::stable_sort(by.begin(), by.end(), [](const auto& x, const auto& y) { return x.first > y.first; });
         char txt[64];
         std::snprintf(txt, sizeof txt, "%.3g", values[k]);
-        for (int n = 0; n < per_level && n < int(by.size()) && by[size_t(n)].first >= min_length; n++) {
+        for (int n = 0; n < per_level && n < int(by.size()); n++) {
             const Polyline& ln = lines[k][by[size_t(n)].second];
             const double half = 0.5 * by[size_t(n)].first;
             double acc = 0;
@@ -640,13 +1109,15 @@ std::vector<Label> labels(const std::vector<std::vector<Polyline>>& lines, const
                     double ang = std::atan2(-dj, di) * 180.0 / M_PI;      // in the image: x = i, y = -j
                     if (ang > 90) ang -= 180;
                     if (ang <= -90) ang += 180;
-                    out.push_back({ln.pts[i][0] + t * di, ln.pts[i][1] + t * dj, ang, txt, k});
+                    per[k].push_back({ln.pts[i][0] + t * di, ln.pts[i][1] + t * dj, ang, txt, k});
                     break;
                 }
                 acc += sl;
             }
         }
     }
+    std::vector<Label> out;
+    for (auto& p : per) out.insert(out.end(), std::make_move_iterator(p.begin()), std::make_move_iterator(p.end()));
     return out;
 }
 
@@ -661,18 +1132,21 @@ std::optional<MapLines> map_lines(const std::vector<double>& plane, int64_t rows
     for (double l : m.levels) m.values.push_back(log ? pow10(l) : l);
     m.colours = colours(m.levels, lo, hi, cmap);
     m.styles = styles(m.plan, m.levels, o.diverging, log);
-    Traced t = trace(scaled(plane, log), rows, cols, m.levels, o);
+    const int64_t wr = (o.window.r1 < 0 ? rows : o.window.r1) - o.window.r0;
+    const int64_t wc = (o.window.c1 < 0 ? cols : o.window.c1) - o.window.c0;
+    const bool crowded = o.min_px > 0 && wr > 0 && wc > 0;
+    size_t ref = 0;                 // the reference line: the thick one, else the first level
+    for (size_t k = 0; k < m.styles.size(); k++)
+        if (m.styles[k].width > m.styles[ref].width) ref = k;
+    const double px_per_cell = wr > 0 && wc > 0 ? double(o.target) / double(std::max(wr, wc)) : 0;
+    // (the crowded levels thinned while the lines are followed; smoothed lines afterwards)
+    Traced t = trace_thinned(scaled(plane, log), rows, cols, m.levels, o, [&](int64_t block) {
+        return crowded ? Thinning{ref, double(block) * px_per_cell, o.min_px} : Thinning{};
+    });
     if (o.cancel && o.cancel->load()) return std::nullopt;       // (cut short: thrown away)
     m.lines = std::move(t.lines);
     m.factor = t.factor;
-    const int64_t wr = (o.window.r1 < 0 ? rows : o.window.r1) - o.window.r0;
-    const int64_t wc = (o.window.c1 < 0 ? cols : o.window.c1) - o.window.c0;
-    if (o.min_px > 0 && wr > 0 && wc > 0) {
-        size_t ref = 0;             // the reference line: the thick one, else the first level
-        for (size_t k = 0; k < m.styles.size(); k++)
-            if (m.styles[k].width > m.styles[ref].width) ref = k;
-        thin(m.lines, ref, rows, cols, t.factor, double(o.target) / double(std::max(wr, wc)), o.min_px);
-    }
+    if (crowded && o.smooth > 0) thin(m.lines, ref, rows, cols, t.factor, px_per_cell, o.min_px);
     if (o.labels) {
         m.labels = labels(m.lines, m.values, 0.15 * double(std::min(wr, wc)), 2);
     }
@@ -683,15 +1157,16 @@ std::optional<MapLines> map_lines(const std::vector<double>& plane, int64_t rows
 
 std::vector<std::vector<Polyline>> image_lines(const MapLines& lines, double scale0, double scale1) {
     const double n1 = double(lines.cols);
-    std::vector<std::vector<Polyline>> out;
-    for (const auto& per : lines.lines) {
-        std::vector<Polyline> o;
-        for (const Polyline& ln : per) {
+    std::vector<std::vector<Polyline>> out(lines.lines.size());
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t k = 0; k < out.size(); k++) {
+        out[k].reserve(lines.lines[k].size());
+        for (const Polyline& ln : lines.lines[k]) {
             Polyline q{{}, ln.closed};
+            q.pts.reserve(ln.pts.size());
             for (const Point& p : ln.pts) q.pts.push_back({(p[0] + 0.5) * scale0, (n1 - p[1] - 0.5) * scale1});
-            o.push_back(std::move(q));
+            out[k].push_back(std::move(q));
         }
-        out.push_back(std::move(o));
     }
     return out;
 }

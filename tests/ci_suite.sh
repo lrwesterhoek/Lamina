@@ -69,8 +69,8 @@ stage_build() {
     make lamina-app ARCH_FLAGS="$ARCH" -j"$JOBS"
 }
 
-# the suites that run the programs (also the double pass, but for face_sweep_check, interlacing_check and pm_force_check, which
-# read no precision)
+# the suites that run the programs (also the double pass, but for face_sweep_check, interlacing_check, pm_force_check and
+# view_kernels_check, which read no precision)
 run_program_suites() {
     step "standard DTFE regression (stored reference)"; env -u LAMINA_TEST_REFERENCE_DIR "$PY" tests/run_tests.py
     step "standard DTFE Monte-Carlo average (unbiased, split-invariant)"; tests/dtfe_mc_average_check.sh --no-build
@@ -132,6 +132,7 @@ run_program_suites() {
     if [ "${LAMINA_TEST_PRECISION:-single}" != double ]; then   # its unit in both precisions; end to end ./DTFE, ./PS-DTFE
         step "interlacing (unit, 2D + 3D)";         tests/interlacing_check.sh
         step "the twin's particle-mesh force and its transforms (lamina twin --code pm) against double-precision FFTW"; tests/pm_force_check.sh
+        step "Explore's line filters, line sums and derived fields against the plain formulas"; tests/view_kernels_check.sh
     fi
     step "composite server split";              tests/serve_split_check.sh --no-build
     step "flat meshes (--flat-mesh): point values bit-identical without reloads"; tests/ps_flat_mesh_check.sh --no-build
@@ -251,6 +252,7 @@ stage_core() {
     step "the Explore hi-res slices and slice stacks (lamina explore hires: explore.pts_plane and explore_stack.plane on every axis and field, the plane list, places and titles; the slab mean (41), partial blocks (44), the run's named plane (39), true cut shape (38), sampled range (40), column copy)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_hires_test.py
     step "the Explore figure grid's nested zoom from lamina (lamina explore nested == explore_grid.py: snake order, squares on whole cells, regions, the sample, gaps, connecting lines, labels)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_nested_test.py
     step "the Explore 3D view's camera and pictures from lamina (lamina explore view3d == view3d.py: camera, edges, faces, paint order, textures, void outlines and cuts, close-ups)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_view3d_test.py
+    step "the app's own filler of crowded lines: the pixels of Qt's painter"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_strokes_test.py
     step "the Explore 3D volume from lamina (lamina explore volume == volume3d.py: window averages, transfer, quantising; the ray-march (46) by path length, cells without a value, the GPU = the CPU's march; computed fields (48))"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_volume3d_test.py
     step "the Qt app's 3D view (Show in 3D: the volume on the GPU and the CPU alike, Shade (47), a computed field, planes following the slice, voids' periodic images (36), close-up, a 2D output, remembered settings)"; LAMINA_TEST_REQUIRED=1 "$PY" tests/py_lamina_explore_3d_test.py
     step "the mean-field passes on the GPU (lamina-app --gpu-check: each axis's planes, the grid kept, sent slab by slab, small slabs, many planes a pass == the CPU's to 1e-5)"; "$PY" tests/py_lamina_gpu_sums_test.py

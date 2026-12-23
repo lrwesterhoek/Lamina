@@ -1,4 +1,5 @@
 #include "explore_voids_ui.h"
+#include "wrap_row.h"
 
 #include "../posix_compat.h"
 
@@ -100,17 +101,17 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
     : QObject(owner), owner_(owner), lamina_(std::move(lamina)), cache_dir_(std::move(cache_dir)), form_(form) {
     tick_ = new QCheckBox("Voids");
     tick_->setToolTip(kVoidTip);
-    auto* row = new QHBoxLayout;
+    auto* row = new WrapRow;
     shape_ = new QComboBox;
     shape_->addItem("as ellipsoids", "ellipsoid");
     shape_->addItem("as spheres of R_v", "sphere");
     row->addWidget(shape_);
     dashed_ = new QCheckBox("R_v too (dashed)");
     row->addWidget(dashed_);
-    row->addStretch(1);
     form->addRow(tick_, row);
-    row = new QHBoxLayout;                // (σ and the button on a row of their own: one row held the column wide)
+    row = new WrapRow;                    // (σ and the button on a row of their own: one row held the column wide)
     row->addWidget(new QLabel(QString::fromUtf8("σ")));
+    row->join();
     sigma_ = new VoidSigmaBox;
     sigma_->setRange(0.0, 50.0);
     sigma_->setDecimals(3);
@@ -123,14 +124,14 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
     go_->setToolTip("Show the slice through the centre of the void last clicked");
     go_->setEnabled(false);
     row->addWidget(go_);
-    row->addStretch(1);
     form->addRow("", row);
     note_ = new QLabel;
     note_->setWordWrap(true);
     note_->setStyleSheet("color: gray");
     form->addRow("", note_);
-    auto* srow = new QHBoxLayout;
+    auto* srow = new WrapRow;
     srow->addWidget(new QLabel("R from"));
+    srow->join();
     rmin_ = new QDoubleSpinBox;
     rmax_ = new QDoubleSpinBox;
     for (auto* w : {rmin_, rmax_}) {
@@ -144,11 +145,12 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
     }
     srow->addWidget(rmin_);
     srow->addWidget(new QLabel("to"));
+    srow->join();
     srow->addWidget(rmax_);
-    srow->addStretch(1);
     form->addRow("Sizes", srow);
-    srow = new QHBoxLayout;               // (the depth and the count on a row of their own)
+    srow = new WrapRow;                   // (the depth and the count on a row of their own)
     srow->addWidget(new QLabel(QString::fromUtf8("δ_min ≤")));
+    srow->join();
     depth_ = new QDoubleSpinBox;
     depth_->setRange(-1.0, 0.0);
     depth_->setDecimals(2);
@@ -163,7 +165,6 @@ VoidsPanel::VoidsPanel(QFormLayout* form, QWidget* owner, std::string lamina, st
     count_->setToolTip("Drawn as ellipsoids: the deep minima, none inside a deeper one's ellipsoid. As spheres: the "
                        "catalogue's distinct voids. The other minima are not drawn");
     srow->addWidget(count_);
-    srow->addStretch(1);
     form->addRow("Depth", srow);
     info_ = new QLabel;
     info_->setWordWrap(true);

@@ -172,13 +172,19 @@ std::optional<BrickedGrid> bricked_grid(const std::string& root_in, const std::s
 }
 
 void BrickedGrid::read_box(const int64_t lo[3], const int64_t hi[3], std::vector<unsigned char>& out, int threads) const {
+    int64_t cells = 1;
+    for (int a = 0; a < 3; a++) cells *= std::max<int64_t>(0, std::min(hi[a], n) - std::max<int64_t>(lo[a], 0));
+    out.resize(size_t(cells * cell_bytes()));
+    read_box(lo, hi, out.data(), threads);
+}
+
+void BrickedGrid::read_box(const int64_t lo[3], const int64_t hi[3], unsigned char* out, int threads) const {
     for (int a = 0; a < 3; a++)
         if (lo[a] < 0 || hi[a] > n || lo[a] >= hi[a])
             throw std::runtime_error("bricks: the box [" + std::to_string(lo[a]) + ", " + std::to_string(hi[a]) +
                                      ") along axis " + std::to_string(a) + " is not within 0.." + std::to_string(n));
     const int64_t B = brick, cb = cell_bytes(), B3 = B * B * B;
-    const int64_t h0 = hi[0] - lo[0], h1 = hi[1] - lo[1], h2 = hi[2] - lo[2];
-    out.resize(size_t(h0 * h1 * h2 * cb));
+    const int64_t h1 = hi[1] - lo[1], h2 = hi[2] - lo[2];
     // per brick the one byte range holding its cells of the box (file order: bricks in C order, ranges rising)
     struct Seg {
         int64_t off, len, start;   // file offset, bytes, offset within its brick
@@ -246,7 +252,7 @@ void BrickedGrid::read_box(const int64_t lo[3], const int64_t hi[3], std::vector
                     for (int64_t ly = s.l0[1]; ly < s.l1[1]; ly++) {
                         const int64_t gx = s.b[0] * B + lx, gy = s.b[1] * B + ly, gz = s.b[2] * B + s.l0[2];
                         const unsigned char* src = base + ((lx * B + ly) * B + s.l0[2]) * cb;
-                        unsigned char* dst = out.data() + (((gx - lo[0]) * h1 + (gy - lo[1])) * h2 + (gz - lo[2])) * cb;
+                        unsigned char* dst = out + (((gx - lo[0]) * h1 + (gy - lo[1])) * h2 + (gz - lo[2])) * cb;
                         std::memcpy(dst, src, size_t(run));
                     }
             }

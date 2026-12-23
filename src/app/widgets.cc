@@ -34,6 +34,7 @@
 #include <QVBoxLayout>
 
 #include "../analysis/launcher_text.h"
+#include "wrap_row.h"
 
 namespace lamina::app {
 
@@ -52,7 +53,7 @@ QLayout* flush(QLayout* layout) {
 
 QGroupBox* group(const QString& title) {
     auto* g = new QGroupBox(title);
-    new QFormLayout(g);
+    new FormLayout(g);
     return g;
 }
 
@@ -81,7 +82,7 @@ FieldGrid field_grid(const std::vector<std::pair<std::string, std::string>>& nam
                      const std::function<void()>& changed) {
     FieldGrid fg{new QGridLayout, {}};
     for (size_t i = 0; i < names_labels.size(); i++) {
-        auto* cb = new QCheckBox(qs(names_labels[i].second));
+        auto* cb = new WrapCheck(qs(names_labels[i].second));
         if (changed) QObject::connect(cb, &QCheckBox::toggled, cb, [changed](bool) { changed(); });
         fg.checks[names_labels[i].first] = cb;
         fg.grid->addWidget(cb, int(i) / columns, int(i) % columns);
@@ -99,7 +100,7 @@ QComboBox* grid_combo(QWidget* parent) {
 }
 
 GridRow grid_row(QWidget* parent, const std::function<void()>& changed, const QString& cells) {
-    GridRow r{new QHBoxLayout, grid_combo(parent), nullptr, {}};
+    GridRow r{new WrapRow, grid_combo(parent), nullptr, {}};
     QComboBox* combo = r.combo;
     auto buttons = std::make_shared<std::vector<QToolButton*>>();
     auto b_sync = [buttons](const QString& text) {
@@ -125,8 +126,8 @@ GridRow grid_row(QWidget* parent, const std::function<void()>& changed, const QS
     r.label = new QLabel(cells);
     r.row->addSpacing(8);
     r.row->addWidget(combo);
+    r.row->join();
     r.row->addWidget(r.label);
-    r.row->addStretch(1);
     return r;
 }
 
@@ -135,6 +136,13 @@ QHBoxLayout* button_row(const std::vector<QWidget*>& buttons, bool stretch, QWid
     for (QWidget* b : buttons) row->addWidget(b);
     if (field) row->addWidget(field, 1);
     else if (stretch) row->addStretch(1);
+    return row;
+}
+
+WrapRow* wrap_row(const std::vector<QWidget*>& controls, QWidget* field) {
+    auto* row = new WrapRow;
+    for (QWidget* c : controls) row->addWidget(c);
+    if (field) row->addWidget(field, 1);
     return row;
 }
 
@@ -230,9 +238,15 @@ void fit_rows(QListWidget* list, int least, int most) {
     list->setFixedHeight(std::clamp(list->count(), least, most) * row + 2 * list->frameWidth() + 4);
 }
 
-void grow_fields(QWidget* root) {
-    for (QFormLayout* f : root->findChildren<QFormLayout*>())
+void fit_forms(QWidget* root) {
+    for (QFormLayout* f : root->findChildren<QFormLayout*>()) {
         f->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+        f->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    }
+}
+
+void grow_fields(QWidget* root) {
+    for (QFormLayout* f : root->findChildren<QFormLayout*>()) f->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
     for (QAbstractSpinBox* sb : root->findChildren<QAbstractSpinBox*>())
         sb->setSizePolicy(QSizePolicy::Fixed, sb->sizePolicy().verticalPolicy());
     for (QComboBox* cb : root->findChildren<QComboBox*>())
@@ -242,6 +256,12 @@ void grow_fields(QWidget* root) {
             QEvent style(QEvent::StyleChange);   // (the size it worked out already forgotten: only this resets it)
             QApplication::sendEvent(cb, &style);
         }
+    forget_sizes(root);
+}
+
+void forget_sizes(QWidget* root) {
+    for (QWidget* w : root->findChildren<QWidget*>()) w->updateGeometry();
+    for (QLayout* l : root->findChildren<QLayout*>()) l->invalidate();
 }
 
 QListWidget* checkable(QListWidget* view) {
@@ -283,18 +303,17 @@ int64_t to_int(const QString& text) {
 
 // ---------------------------------------------------------------- ChoiceRadios
 ChoiceRadios::ChoiceRadios(const std::vector<Choice>& choices, bool vertical) {
-    QBoxLayout* lay = vertical ? static_cast<QBoxLayout*>(new QVBoxLayout(this)) : new QHBoxLayout(this);
+    QLayout* lay = vertical ? static_cast<QLayout*>(new QVBoxLayout(this)) : new WrapRow(this);
     flush(lay);
     group_ = new QButtonGroup(this);
     for (const auto& c : choices) {
-        auto* b = new QRadioButton(c.text);
+        auto* b = new WrapRadio(c.text);
         if (!c.tip.isEmpty()) b->setToolTip(c.tip);
         group_->addButton(b);
         lay->addWidget(b);
         radios_.push_back(b);
         keys_.push_back(c.key);
     }
-    if (!vertical) lay->addStretch(1);
     radios_[0]->setChecked(true);
     QObject::connect(group_, &QButtonGroup::buttonToggled, this, [this](QAbstractButton*, bool on) {
         if (on) emit_all(on_changed);
@@ -363,7 +382,7 @@ Collapsible::Collapsible(const QString& title, const std::string& key, QSettings
     head->addWidget(arrow_);
     head->addWidget(summary_label_, 1);
     body_ = new QWidget;
-    form_ = new QFormLayout(body_);
+    form_ = new FormLayout(body_);
     flush(form_);
     auto* v = new QVBoxLayout(this);
     v->addLayout(head);

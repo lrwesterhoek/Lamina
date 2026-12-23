@@ -34,6 +34,7 @@ class QToolButton;
 
 namespace lamina::app {
 
+class WrapRow;                                          // (wrap_row.h)
 using Callbacks = std::vector<std::function<void()>>;
 void emit_all(const Callbacks& cbs);
 
@@ -60,7 +61,7 @@ FieldGrid field_grid(const std::vector<std::pair<std::string, std::string>>& nam
 
 QComboBox* grid_combo(QWidget* parent);
 struct GridRow {
-    QHBoxLayout* row;
+    WrapRow* row;
     QComboBox* combo;
     QLabel* label;
     std::vector<QToolButton*> presets;
@@ -68,6 +69,7 @@ struct GridRow {
 GridRow grid_row(QWidget* parent, const std::function<void()>& changed, const QString& cells = QString::fromUtf8("³ cells"));
 
 QHBoxLayout* button_row(const std::vector<QWidget*>& buttons, bool stretch = true, QWidget* field = nullptr);
+WrapRow* wrap_row(const std::vector<QWidget*>& controls, QWidget* field = nullptr);    // as button_row, on more lines if need be
 QHBoxLayout* dir_row(QLineEdit* edit, const std::function<void()>& on_browse);
 QFont mono();
 QLabel* note(const QString& text = QString());
@@ -76,7 +78,13 @@ QScrollArea* scroll(QWidget* inner);
 void size_by_current_page(QTabWidget* tabs);
 // a list as tall as its rows, from 'least' to 'most' rows (more scroll)
 void fit_rows(QListWidget* list, int least, int most);
+// the left panel's forms: the fields fill their row on every platform, and one too wide to stand beside its label goes
+// under it (a window of its own is wide enough: its forms only grow, with grow_fields)
+void fit_forms(QWidget* root);
 void grow_fields(QWidget* root);
+// the sizes worked out so far forgotten, down to the last control: a page not shown yet keeps the ones it was built with
+// (Qt lays out only what is shown), and the tabs share the widest page's minimum
+void forget_sizes(QWidget* root);
 QListWidget* checkable(QListWidget* view);
 void checkable_view(QWidget* view);                     // a list or table: CheckDelegate
 std::string state_text(int64_t chunks, bool merged);

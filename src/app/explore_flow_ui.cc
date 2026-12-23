@@ -1,4 +1,5 @@
 #include "explore_flow_ui.h"
+#include "wrap_row.h"
 
 #include <QComboBox>
 #include <QFormLayout>
@@ -97,7 +98,7 @@ struct FlowPanel::Job {
 };
 
 FlowPanel::FlowPanel(QFormLayout* form, QWidget* owner) : QObject(owner), form_(form) {
-    auto* row = new QHBoxLayout;
+    auto* row = new WrapRow;
     mode_ = new QComboBox;
     for (const auto& m : kModes) mode_->addItem(m[0], m[1]);
     mode_->setToolTip(kFlowTip);
@@ -115,7 +116,7 @@ FlowPanel::FlowPanel(QFormLayout* form, QWidget* owner) : QObject(owner), form_(
     count_->setToolTip(kCountTip);
     row->addWidget(count_);
     form->addRow("Flow lines", row);
-    auto* row2 = new QHBoxLayout;
+    auto* row2 = new WrapRow;
     colour_ = new QComboBox;
     colour_->addItem("across the slice", "across");
     colour_->addItem("speed", "speed");
@@ -127,7 +128,6 @@ FlowPanel::FlowPanel(QFormLayout* form, QWidget* owner) : QObject(owner), form_(
     seeds_->addItem("seeds even", "area");
     seeds_->setToolTip(kSeedsTip);
     row2->addWidget(seeds_);
-    row2->addStretch(1);
     form->addRow("Coloured", row2);
     auto* row3 = new QHBoxLayout;
     reso_ = new QComboBox;

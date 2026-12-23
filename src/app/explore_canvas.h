@@ -229,6 +229,8 @@ private:
     QImage contour_layer_;                              // contours_ stroked for contour_key_
     ContourKey contour_key_;
     std::optional<ArrowLayer> arrows_;
+    QImage arrow_pic_;                       // the arrows drawn at arrow_pic_t_, arrow_pic_f_ (null: not yet)
+    QRectF arrow_pic_t_, arrow_pic_f_;
     std::optional<VoidLayer> voids_;
     std::optional<CritLayer> crit_;
     std::optional<FlowLayer> flow_;

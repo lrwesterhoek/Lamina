@@ -76,6 +76,7 @@
 #include "../analysis/util.h"
 #include "../analysis/explore_view.h"
 #include "widgets.h"
+#include "wrap_row.h"
 
 namespace lamina::app {
 
@@ -520,9 +521,25 @@ bool same_picture(const MapRequest& a, const MapRequest& b) {
            a.preview_thickness == b.preview_thickness;
 }
 
-// a map made before for the same picture (same_picture), its contour lines left out: the request's own lines are
-// traced afresh (contours switched on) or none drawn (off) without making the map again. Reads only what the
-// screen's thread never changes in a shown map (ContourPart::apply writes the lines, the stroked layer)
+// ... the part of it shown and the canvas's size aside (the view zoomed or moved)
+bool same_map(const MapRequest& a, const MapRequest& b) {
+    MapRequest c = b;
+    c.view = a.view, c.geom = a.geom, c.target = a.target;
+    return same_picture(a, c);
+}
+
+// the picture's shown part shrunk by area to its pixels on the canvas
+void shrink_for(MapResult& r, const CanvasGeom& geom) {
+    if (geom.size.isEmpty()) return;
+    const double aspect = r.hires && r.cell1 > 0 && r.cell > 0 ? r.cell1 / r.cell : 1.0;
+    const CanvasLayout L = canvas_layout(geom, r.w, r.h, aspect);
+    r.prep.src = L.src, r.prep.size = L.px;
+    r.prep.scaled = shrink_shown(r.rgb.data(), r.w, r.h, L.src, L.px);
+}
+
+// a map made before for the same map (same_map), its contour lines left out: the request's own lines are traced
+// afresh (contours switched on, another part shown) or none drawn (off) without making the map again. Reads only what
+// the screen's thread never changes in a shown map (ContourPart::apply writes the lines, the stroked layer)
 std::shared_ptr<MapResult> map_again(const MapResult& o, const MapRequest& q) {
     auto r = std::make_shared<MapResult>();
     r->req = q;
@@ -532,12 +549,14 @@ std::shared_ptr<MapResult> map_again(const MapResult& o, const MapRequest& q) {
     r->compared = o.compared, r->cube_range = o.cube_range, r->cell = o.cell, r->shown_field = o.shown_field;
     r->hires = o.hires, r->cell1 = o.cell1, r->range_note = o.range_note, r->arrows = o.arrows, r->note = o.note;
     r->log_scale = o.log_scale, r->sym = o.sym;
-    r->prep.scaled = o.prep.scaled, r->prep.src = o.prep.src, r->prep.size = o.prep.size;
+    if (same_picture(o.req, q)) r->prep.scaled = o.prep.scaled, r->prep.src = o.prep.src, r->prep.size = o.prep.size;
+    else shrink_for(*r, q.geom);
     r->contours_pending = q.contours;
     return r;
 }
 
-void picture_of(const std::shared_ptr<MapResult>& r, const MapRequest& q, bool with_contours);
+bool picture_of(const std::shared_ptr<MapResult>& r, const MapRequest& q, bool with_contours,
+                const std::atomic<bool>* halt = nullptr);
 
 // the final picture of a map first drawn in provisional colours (provisional_first): its plane as made then (read
 // and smoothed once), coloured in the range now found
@@ -551,8 +570,13 @@ std::shared_ptr<MapResult> map_recoloured(const MapResult& o, const MapRequest& 
     return r;
 }
 
-// the map of a request; with_contours false: its contour lines left out (add_contours makes them afterwards)
-std::shared_ptr<MapResult> make_map(const MapRequest& q, bool with_contours = true) {
+// the map of a request; with_contours false: its contour lines left out (add_contours makes them afterwards);
+// null: 'halt' was raised meanwhile (a plane made ahead that nobody will ask for any more)
+std::shared_ptr<MapResult> make_map(const MapRequest& q, bool with_contours = true,
+                                    const std::atomic<bool>* halt = nullptr) {
+    static const bool times = std::getenv("LAMINA_MAP_TIMES") != nullptr;     // (timing checks)
+    QElapsedTimer clk;
+    clk.start();
     auto r = std::make_shared<MapResult>();
     r->req = q;
     r->shown_field = q.field;
@@ -618,14 +642,16 @@ std::shared_ptr<MapResult> make_map(const MapRequest& q, bool with_contours = tr
             ex::smooth(p, sm, o.wraps());
             return p;
         };
-        const ex::Plane a = plane_of(o), bb = plane_of(b);
-        r->plane = a;
-        for (size_t k = 0; k < a.v.size(); k++) {
-            const double x = a.v[k], y = bb.v[k];
-            r->plane.v[k] = q.compare_mode == "ratio"
-                                ? (x > 0 && y > 0 ? std::log10(x / y) : std::numeric_limits<double>::quiet_NaN())
-                                : x - y;
-        }
+        r->plane = plane_of(o);
+        const ex::Plane bb = plane_of(b);
+        const bool ratio = q.compare_mode == "ratio";
+        double* const a = r->plane.v.data();
+        const double* const y = bb.v.data();
+        const int64_t cells = int64_t(r->plane.v.size());
+#pragma omp parallel for schedule(static) if (cells > (1 << 16))
+        for (int64_t k = 0; k < cells; k++)
+            a[k] = ratio ? (a[k] > 0 && y[k] > 0 ? std::log10(a[k] / y[k]) : std::numeric_limits<double>::quiet_NaN())
+                         : a[k] - y[k];
         r->compared = true;
         r->cell = cell_of(o, m);
         if (o.n != b.n)
@@ -644,13 +670,20 @@ std::shared_ptr<MapResult> make_map(const MapRequest& q, bool with_contours = tr
         r->plane = ex::map_plane(o, q.field, q.axis, q.index, q.component, q.gradient, sigma, q.smooth3d);
         r->cell = cell_of(o, o.n);
     }
-    picture_of(r, q, with_contours);
+    const qint64 t_plane = clk.elapsed();
+    if (halt && halt->load()) return nullptr;
+    if (!picture_of(r, q, with_contours, halt)) return nullptr;
+    if (times)
+        std::fprintf(stderr, "map %s %c %lld%s: plane %lld ms, picture %lld ms\n", q.field.c_str(), "xyz"[q.axis],
+                     (long long)q.index, q.preview_of ? " (coarse)" : "", (long long)t_plane,
+                     (long long)(clk.elapsed() - t_plane));
     return r;
 }
 
 // a map's picture from its plane (made by make_map): colours, the shown part shrunk to the canvas, arrows, contour
-// lines (with_contours)
-void picture_of(const std::shared_ptr<MapResult>& r, const MapRequest& q, bool with_contours) {
+// lines (with_contours; false: 'halt' was raised before they were done)
+bool picture_of(const std::shared_ptr<MapResult>& r, const MapRequest& q, bool with_contours,
+                const std::atomic<bool>* halt) {
     const ex::OutputSet& o = *q.out;
     const double sigma = q.smooth_mpc > 0 ? q.smooth_mpc / cell_of(o, o.n) : 0.0;
     const bool slab = q.thickness > 1 && o.dim == 3 && q.hires.empty();
@@ -727,16 +760,16 @@ void picture_of(const std::shared_ptr<MapResult>& r, const MapRequest& q, bool w
     r->log_scale = log, r->sym = sym;
     // what the canvas would do when it draws the map, done here (off the screen's thread): the shown part shrunk by
     // area to its pixels (and add_contours strokes the contour layer)
-    if (!q.geom.size.isEmpty()) {
-        const double aspect = r->hires && r->cell1 > 0 && r->cell > 0 ? r->cell1 / r->cell : 1.0;
-        const CanvasLayout L = canvas_layout(q.geom, r->w, r->h, aspect);
-        r->prep.src = L.src, r->prep.size = L.px;
-        r->prep.scaled = shrink_shown(r->rgb.data(), r->w, r->h, L.src, L.px);
-    }
+    shrink_for(*r, q.geom);
     if (q.contours) {
         r->contours_pending = true;
-        if (with_contours) trace_contours(*r, q)->apply(*r);
+        if (with_contours) {
+            auto part = trace_contours(*r, q, halt);
+            if (!part) return false;
+            part->apply(*r);
+        }
     }
+    return true;
 }
 
 // The contour lines of a map made by make_map: traced, as image-pixel paths, their labels and colour-bar marks, and
@@ -774,21 +807,25 @@ std::optional<ContourPart> trace_contours(const MapResult& rr, const MapRequest&
     if (lines) {
         const auto& m = *lines;
         const auto image_lines = ct::image_lines(m);
+        layers.resize(image_lines.size());
+#pragma omp parallel for schedule(dynamic, 1)
         for (size_t k = 0; k < image_lines.size(); k++) {
             const auto& c = m.colours[k];
-            ContourLayer L;
+            ContourLayer& L = layers[k];
             L.colour = QColor::fromRgbF(float(c[0]), float(c[1]), float(c[2]));
             L.width_pt = m.styles[k].width;
             L.dashed = m.styles[k].dashed;
+            size_t n = 0;
+            for (const auto& ln : image_lines[k]) n += ln.pts.size() + 1;
+            L.path.reserve(int(n));
             for (const auto& ln : image_lines[k]) {
                 if (ln.pts.empty()) continue;
                 L.path.moveTo(ln.pts[0][0], ln.pts[0][1]);
                 for (size_t i = 1; i < ln.pts.size(); i++) L.path.lineTo(ln.pts[i][0], ln.pts[i][1]);
                 if (ln.closed) L.path.closeSubpath();
             }
-            marks.emplace_back(m.levels[k], L.colour);
-            layers.push_back(std::move(L));
         }
+        for (size_t k = 0; k < layers.size(); k++) marks.emplace_back(m.levels[k], layers[k].colour);
         for (const auto& l : m.labels) {
             const auto& c = m.colours[l.level];
             labels.push_back({l.i + 0.5, double(m.cols) - l.j - 0.5, l.angle, qs(l.text),
@@ -871,6 +908,7 @@ public:
         std::snprintf(b, sizeof b, "%d|%.9g|%.9g|%d|%d|%d|%d", q.axis, q.smooth_mpc, q.clip, int(q.log),
                       int(q.symmetric), int(q.hires_central), int(q.smooth3d));
         add(b);
+        add("t" + std::to_string(q.thickness) + (q.arrows ? "a" : ""));      // a slab's cells, the arrows over it
         if (q.fixed) {
             std::snprintf(b, sizeof b, "%.12g,%.12g", q.fixed->first, q.fixed->second);
             add(b);
@@ -975,13 +1013,27 @@ public:
         StackAhead& a_;
     };
 
+    // the map of 'q' is asked for: the planes being made ahead for another field, colours or view (with contours) are
+    // of no use any more, and their threads are the map's (a zoom's steps, one after the other)
+    void turn_to(const MapRequest& q) {
+        const std::string fam = family(q);
+        std::lock_guard<std::mutex> l(m_);
+        if (fam != last_fam_) *halt_ = true;
+        if (has_target_ && !same_values(q, target_)) away_ = true;
+    }
+
     // the plane of 'q' is shown: make its neighbours (the direction from the last plane asked for first)
     void want(const MapRequest& q) {
         const std::string fam = family(q);
         std::lock_guard<std::mutex> l(m_);
         const int64_t k = place(q);
         const int dir = last_fam_ != fam ? 0 : k > last_k_ ? 1 : k < last_k_ ? -1 : dir_;
+        if (last_fam_ != fam || *halt_) {
+            *halt_ = true;                        // (those of the family before)
+            halt_ = std::make_shared<std::atomic<bool>>(false);
+        }
         dir_ = dir, last_fam_ = fam, last_k_ = k;
+        away_ = false;
         grid_ = q.hires.empty();
         mf_ = grid_ && q.out && q.out->computes_mean_field(q.field, q.gradient);
         window_fetched_ = false;
@@ -992,9 +1044,13 @@ public:
             } else {
                 ++it;
             }
+        largest_ = 0;
+        for (const auto& e : kept_) largest_ = std::max(largest_, e.second.second);
         for (auto it = failed_.begin(); it != failed_.end();) it = it->first != fam ? failed_.erase(it) : std::next(it);
         target_ = q;
         has_target_ = true;
+        // a held key along z: the window of planes it reaches next is read before it gets there
+        ahead_z_ = grid_ && !mf_ && q.axis == 2 && dir ? k + dir * kZAhead : -1;
         try {
             n_ = grid_ ? q.out->n : ex::stack_cells(q.hires, q.axis);
         } catch (const std::exception&) {
@@ -1007,7 +1063,7 @@ public:
     void clear() {
         std::lock_guard<std::mutex> l(m_);
         kept_.clear(), failed_.clear();
-        total_ = 0, plane_bytes_ = 0;
+        total_ = 0, plane_bytes_ = 0, largest_ = 0;
         has_target_ = false;
         last_fam_.clear();
         cv_.notify_all();
@@ -1038,7 +1094,11 @@ private:
     int64_t reach() const {               // planes kept a side: as many as fit with the one shown, at most 256
         const int64_t most = mf_ ? kMfChunk : grid_ ? kGridReach : 256;     // (a grid's: kGridReach)
         if (plane_bytes_ <= 0) return std::min<int64_t>(16, most);
-        return std::max<int64_t>(1, std::min<int64_t>(most, (int64_t(room() / double(plane_bytes_)) - 1) / 2));
+        // (with every thread making one: a reach counted while none does asks for planes that keep() then drops as
+        // too many, made and dropped again and again while the memory is short; all as large as the largest: with
+        // contour lines the planes differ in size)
+        const double one = double(std::max(plane_bytes_, largest_)), free = budget_ - double(workers_ + 3) * one;
+        return std::max<int64_t>(1, std::min<int64_t>(most, (int64_t(free / one) - 1) / 2));
     }
     static int64_t bytes_of(const MapResult& r) {
         int64_t n = int64_t(r.plane.v.size() * 8 + r.rgb.size());
@@ -1052,6 +1112,7 @@ private:
         kept_[key] = {r, nb};
         total_ += nb;
         plane_bytes_ = nb;
+        if (key.first == last_fam_) largest_ = std::max(largest_, nb);
         // short of memory (less than a tenth free): the window halves; plenty again (a quarter free): back to full
         const double avail = lamina::available_memory_bytes(), phys = lamina::physical_memory_bytes();
         if (avail > 0 && avail < 0.1 * phys) {
@@ -1083,6 +1144,11 @@ private:
         (void)dropped;
 #endif
     }
+    // the two maps show the same values of the same field (whatever their plane and colours)
+    static bool same_values(const MapRequest& a, const MapRequest& b) {
+        return a.out == b.out && a.field == b.field && a.component == b.component && a.gradient == b.gradient &&
+               a.hires == b.hires;
+    }
     bool in_window(const std::pair<std::string, int64_t>& key) const {
         return has_target_ && key.first == last_fam_ && std::llabs(key.second - last_k_) <= reach();
     }
@@ -1092,11 +1158,31 @@ private:
         for (;;) {
             MapRequest q;
             std::pair<std::string, int64_t> key;
+            std::shared_ptr<std::atomic<bool>> halt;
             {
                 std::unique_lock<std::mutex> l(m_);
                 for (;;) {
                     if (stop_) return;
                     bool found = false;
+                    if (ahead_z_ >= 0) {
+                        const int64_t k = std::exchange(ahead_z_, -1);
+                        const auto asked = std::make_pair(last_fam_, k / kZAhead);
+                        if (asked != asked_z_) {
+                            asked_z_ = asked;
+                            const MapRequest t = target_;
+                            l.unlock();
+                            try {
+                                ex::prefetch_z_planes(*t.out, t.field, t.component, t.gradient, k);
+                            } catch (const std::exception&) {
+                            }
+                            l.lock();
+                            continue;
+                        }
+                    }
+                    if (mf_ && fetching_) {              // (the values its planes come from are being found)
+                        cv_.wait(l);
+                        continue;
+                    }
                     if (grid_ && !mf_ && fg_ > 0) {      // (a held key: its planes only; ahead once it stops)
                         cv_.wait(l);
                         continue;
@@ -1105,7 +1191,7 @@ private:
                         cv_.wait_until(l, fg_end_ + kQuiet);
                         continue;
                     }
-                    if (has_target_ && n_ > 0) {
+                    if (has_target_ && n_ > 0 && !*halt_) {
                         const int64_t R = reach();
                         for (int64_t j = 1; j <= R && !found; j++)
                             for (int s : {dir_ >= 0 ? 1 : -1, dir_ >= 0 ? -1 : 1}) {
@@ -1125,6 +1211,7 @@ private:
                 }
                 making_.insert(key);
                 q = target_;
+                halt = halt_;
                 if (mf_ && !window_fetched_) {       // a mean-field derivative's window: its gradients in one pass
                     window_fetched_ = true;          // the next kMfChunk the way scrolled once the window nears them
                     const int fwd = dir_ >= 0 ? 1 : -1;
@@ -1140,15 +1227,24 @@ private:
                                                        return k < 0 || k >= n_ || kept_.count(kk) || failed_.count(kk);
                                                    }),
                                     fetch.end());
+                        fetching_ = !fetch.empty();
                     }
                 }
             }
-            if (!fetch.empty()) {
+            const bool first = !fetch.empty();
+            if (first) {
                 try {
-                    if (q.out->computes_mean_field(q.field, q.gradient)) ex::prefetch_mean_field(*q.out, q.axis, fetch);
+                    if (q.out->computes_mean_field(q.field, q.gradient) &&
+                        !ex::derived_kept(*q.out, q.field, q.component, q.gradient))
+                        ex::prefetch_mean_field(*q.out, q.axis, fetch);
                 } catch (const std::exception&) {
                 }
                 fetch.clear();
+                {
+                    std::lock_guard<std::mutex> l(m_);
+                    fetching_ = false;                   // (the other threads waited for the pass)
+                }
+                cv_.notify_all();
             }
             if (grid_) {
                 q.index = key.second;
@@ -1161,28 +1257,51 @@ private:
             }
             std::shared_ptr<MapResult> r;
             try {
-                r = make_map(q);
+                r = make_map(q, true, halt.get());
             } catch (const std::exception&) {
             }
-            std::lock_guard<std::mutex> l(m_);
-            if (!r) failed_.insert(key);
-            else if (in_window(key)) {
-                keep(key, r);
-                made_++;
+            {
+                std::lock_guard<std::mutex> l(m_);
+                const bool current = same_values(q, target_);      // (not of an output read again since: Refresh)
+                if (!r && *halt) {
+                } else if (!r) {
+                    if (current) failed_.insert(key);
+                } else if (current && in_window(key)) {
+                    keep(key, r);
+                    made_++;
+                }
+                making_.erase(key);
+                cv_.notify_all();
             }
-            making_.erase(key);
-            cv_.notify_all();
+            // a mean-field derivative's nearest planes are there: its values for every cell now, when they fit in
+            // memory (the planes, averages and ranges after that are read off them), while its field is the one shown
+            if (first) {
+                try {
+                    if (q.out->computes_mean_field(q.field, q.gradient))
+                        ex::prefetch_derived(*q.out, q.field, q.component, q.gradient, [&] {
+                            std::lock_guard<std::mutex> l(m_);
+                            return !stop_ && has_target_ && !away_ && same_values(q, target_);
+                        });
+                } catch (const std::exception&) {
+                }
+            }
         }
     }
 
+    static constexpr int64_t kZAhead = 16;           // the planes of the smallest window (explore_slice quick_window)
     int workers_;
     std::mutex m_;
     std::condition_variable cv_;
+    std::shared_ptr<std::atomic<bool>> halt_ = std::make_shared<std::atomic<bool>>(false);   // raised: the planes being
+                                                     // made ahead are of another family than the map asked for (turn_to)
+    bool away_ = false;                              // a map of another field asked for (its values ahead: no more)
+    int64_t ahead_z_ = -1;                           // a z-plane whose window is to be read ahead (-1: none)
+    std::pair<std::string, int64_t> asked_z_{"", -1};                    // ... the last one asked for
     std::map<std::pair<std::string, int64_t>, std::pair<std::shared_ptr<MapResult>, int64_t>> kept_;
     std::set<std::pair<std::string, int64_t>> making_, failed_;
     MapRequest target_;
     bool has_target_ = false, stop_ = false;
-    bool grid_ = false, mf_ = false, window_fetched_ = false;
+    bool grid_ = false, mf_ = false, window_fetched_ = false, fetching_ = false;
     std::string fetch_fam_;                          // the mean-field gradients asked for ahead: up to this plane
     int fetch_dir_ = 0;
     int64_t fetched_to_ = 0;
@@ -1192,7 +1311,8 @@ private:
     std::string last_fam_;
     int64_t last_k_ = 0, n_ = 0;
     int dir_ = 0;
-    int64_t total_ = 0, plane_bytes_ = 0, made_ = 0, hits_ = 0, pressure_events_ = 0;
+    int64_t total_ = 0, made_ = 0, hits_ = 0, pressure_events_ = 0;
+    int64_t plane_bytes_ = 0, largest_ = 0;          // the last plane kept; the largest since the window last moved
     double budget_ = 0, full_budget_ = 0;
     std::vector<std::thread> threads_;
 #ifdef __APPLE__
@@ -1348,9 +1468,10 @@ private:
             try {
                 const ex::ForegroundRead first;     // (the background grid load waits meanwhile)
                 const ex::ForegroundCompute computing;      // (the passes ahead on the CPU wait too)
-                if (last_ && !last_->provisional && q.contours != last_->req.contours &&
-                    !std::getenv("LAMINA_NO_MAP_AGAIN") && same_picture(q, last_->req)) {
-                    r = map_again(*last_, q);       // (contour lines switched: the picture as it was)
+                if (ahead_ && StackAhead::grid(q)) ahead_->turn_to(q);
+                if (last_ && !last_->provisional && !std::getenv("LAMINA_NO_MAP_AGAIN") && same_map(q, last_->req) &&
+                    (q.contours != last_->req.contours || q.detail != last_->req.detail || !same_picture(q, last_->req))) {
+                    r = map_again(*last_, q);       // (only its lines or the part shown change: the map as it was)
                     again = true;
                     if (q.contours && !later) trace_contours(*r, q)->apply(*r);
                 }
@@ -1522,8 +1643,7 @@ ExploreControls::ExploreControls(ExploreView* view, std::function<std::string()>
     build();
     // fields fill their row on every platform (macOS's style keeps them at their size hint, so a long snapshot name or
     // a wide combo pushed the row's buttons past the column's edge)
-    for (QFormLayout* f : findChildren<QFormLayout*>())
-        f->setFieldGrowthPolicy(QFormLayout::AllNonFixedFieldsGrow);
+    fit_forms(this);
     // a combo's width is its column's, never its longest entry's (an output's long name or the PS derivatives' choice
     // made the column 700 px wide and the map small); the list it opens still shows every entry whole
     for (QComboBox* cb : findChildren<QComboBox*>()) {
@@ -1684,9 +1804,14 @@ ExploreControls::ExploreControls(ExploreView* view, std::function<std::string()>
         if (i < 0) i += current_->n;
         index_->setValue(int(i));
     };
+    lines_timer_ = new QTimer(this);
+    lines_timer_->setSingleShot(true);
+    connect(lines_timer_, &QTimer::timeout, this, [this] {
+        if (lines_stale_) render();
+    });
     view_->canvas->on_view_changed = [this] {
         view_note();
-        if (contours_->isChecked()) schedule_render(250);     // the lines traced again for the part shown
+        if (contours_->isChecked()) lines_again();
     };
 }
 
@@ -1880,7 +2005,7 @@ void ExploreControls::ranges_ahead(const MapRequest& q, bool provisional) {
 // comes back here for the next): only while the view has settled, no map is coming and no grid loads. The searches
 // themselves wait for no DTFE run and enough free memory (VoidsPanel::ahead, CritPanel::ahead)
 void ExploreControls::overlays_ahead() {
-    if (!shown_ || drawn_serial_ != serial_ || provisional_ || render_pending_ || previewing_ || grid_->shown() ||
+    if (!shown_ || drawn_serial_ != serial_ || provisional_ || render_pending_ || lines_stale_ || previewing_ || grid_->shown() ||
         v3d_->shown() || (loader_ && !loader_->idle()))
         return;
     if (voids_->running() || crit_->running()) return;
@@ -1896,7 +2021,7 @@ void ExploreControls::provisional_found(bool ok) {
         return;
     }
     if (!kept_cube_range(shown_->req)) return;     // (another map's range: this one's is still coming)
-    if (drawn_serial_ == serial_ && !render_pending_) render();
+    if (drawn_serial_ == serial_ && !render_pending_ && !lines_stale_) render();
 }
 
 // the output's other grids loaded ahead, one at a time while nothing else loads, in its fields' order: each only while
@@ -2034,7 +2159,7 @@ void ExploreControls::build() {
     col->setContentsMargins(0, 0, 0, 0);
     // ---- Output
     auto* og = new QGroupBox("Output");
-    auto* of = new QFormLayout(og);
+    auto* of = new FormLayout(og);
     sim_ = new QComboBox;
     sim_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     sim_->setMinimumContentsLength(16);
@@ -2100,7 +2225,7 @@ void ExploreControls::build() {
     });
     // ---- Map
     auto* mg = new QGroupBox("Map");
-    auto* mf = new QFormLayout(mg);
+    auto* mf = new FormLayout(mg);
     field_ = new QComboBox;
     mf->addRow("Field", field_);
     component_ = new QComboBox;
@@ -2124,7 +2249,9 @@ void ExploreControls::build() {
     auto* hrow = new QHBoxLayout;
     hrow->addWidget(hires_, 1);
     hrow->addWidget(hires_central_);
-    mf->addRow("Hi-res slice", hrow);
+    hires_label_ = new QLabel("Hi-res slice");
+    mf->addRow(hires_label_, hrow);
+    hires_label_->setVisible(false);
     hires_->setVisible(false);
     hires_central_->setVisible(false);
     columns_btn_ = new QPushButton("Make column copy");
@@ -2161,7 +2288,7 @@ void ExploreControls::build() {
     load_note_ = new QLabel;
     load_note_->setStyleSheet("color: gray; font-size: 10px");
     load_note_->setVisible(false);
-    auto* prow = new QHBoxLayout;
+    auto* prow = new WrapRow;
     prow->addWidget(position_, 1);
     prow->addWidget(load_note_);
     mf->addRow("", prow);
@@ -2190,7 +2317,7 @@ void ExploreControls::build() {
                            "is averaged by mass; class and flag maps show one plane");
     slab_note_ = new QLabel;
     slab_note_->setStyleSheet("color: gray");
-    auto* trow = new QHBoxLayout;
+    auto* trow = new WrapRow;
     trow->addWidget(thickness_);
     trow->addWidget(slab_note_, 1);
     mf->addRow("Thickness", trow);
@@ -2204,10 +2331,9 @@ void ExploreControls::build() {
                                "margins, dpi, width, full resolution, PNG, PDF, SVG or TIFF");
     connect(save_btn_, &QPushButton::clicked, this, [this] { save_image(); });
     connect(save_opts_btn_, &QPushButton::clicked, this, [this] { open_save_options(); });
-    auto* save_row = new QHBoxLayout;
+    auto* save_row = new WrapRow;
     save_row->addWidget(save_btn_);
     save_row->addWidget(save_opts_btn_);
-    save_row->addStretch(1);
     mf->addRow("", save_row);
     col->addWidget(mg);
     connect(field_, qOverload<int>(&QComboBox::currentIndexChanged), this, [this] {
@@ -2249,7 +2375,7 @@ void ExploreControls::build() {
     // ---- the tabs: Display, Overlays, Compare
     pages_ = new QTabWidget;
     auto* disp = new QWidget;
-    auto* df = new QFormLayout(disp);
+    auto* df = new FormLayout(disp);
     cmap_ = new QComboBox;
     for (const auto& c : ex::cmap_names()) cmap_->addItem(qs(c));
     log_ = new QCheckBox(QString::fromUtf8("log₁₀"));
@@ -2259,8 +2385,8 @@ void ExploreControls::build() {
     cm->addWidget(log_);
     df->addRow("Colours", cm);
     range_mode_ = new QComboBox;
-    range_mode_->addItem("of the whole cube", "cube");
-    range_mode_->addItem("of this slice", "slice");
+    range_mode_->addItem("whole cube", "cube");
+    range_mode_->addItem("this slice", "slice");
     range_mode_->setToolTip("The colour range: the field's over the whole cube (16 planes through it, smoothed as the "
                             "map is), so stepping through the slices keeps the colours; or each slice's own");
     clip_ = new QDoubleSpinBox;
@@ -2269,8 +2395,8 @@ void ExploreControls::build() {
     clip_->setSingleStep(0.5);
     clip_->setValue(0.0);
     clip_->setSuffix(" % clipped at each end");
-    auto* rg = new QHBoxLayout;
-    rg->addWidget(range_mode_);
+    auto* rg = new WrapRow;
+    rg->addWidget(range_mode_, 1);
     rg->addWidget(clip_);
     df->addRow("Range", rg);
     fixed_ = new QCheckBox("fixed");
@@ -2284,12 +2410,12 @@ void ExploreControls::build() {
     auto* take = new QToolButton;
     take->setText("this map's");
     take->setToolTip("Fill in the range of the map on screen and fix it");
-    auto* fx = new QHBoxLayout;
+    auto* fx = new WrapRow;
     fx->addWidget(fixed_);
     fx->addWidget(vmin_);
+    fx->join();
     fx->addWidget(vmax_);
     fx->addWidget(take);
-    fx->addStretch(1);
     df->addRow("", fx);
     smooth_ = new QDoubleSpinBox;
     smooth_->setRange(0.0, 100.0);
@@ -2302,7 +2428,7 @@ void ExploreControls::build() {
     smooth3d_->setToolTip("Smooth the whole cube in 3D (the voids' own field) instead of the plane in 2D");
     smooth_note_ = new QLabel;
     smooth_note_->setStyleSheet("color: gray");
-    auto* sm = new QHBoxLayout;
+    auto* sm = new WrapRow;
     sm->addWidget(smooth_);
     sm->addWidget(smooth3d_);
     sm->addWidget(smooth_note_, 1);
@@ -2317,7 +2443,7 @@ void ExploreControls::build() {
     connect(ps_gradient_, qOverload<int>(&QComboBox::currentIndexChanged), this, ps_tip);
     pages_->addTab(disp, "Display");
     auto* ov = new QWidget;
-    auto* ovf = new QFormLayout(ov);
+    auto* ovf = new FormLayout(ov);
     contours_ = new QCheckBox("Contours");
     contours_->setToolTip("Contour lines at the colour bar's round values, traced at the screen's resolution (zoomed "
                           "in: every cell), labelled; the mean density's line (0 on a signed map) thicker, the levels "
@@ -2337,7 +2463,7 @@ void ExploreControls::build() {
     crit_ = new CritPanel(ovf, this, jobs::places().repo + "/lamina", jobs::lamina_cache_dir());
     pages_->addTab(ov, "Overlays");
     auto* cp = new QWidget;
-    auto* cpf = new QFormLayout(cp);
+    auto* cpf = new FormLayout(cp);
     compare_ = new QComboBox;
     compare_->setToolTip("This map minus another output's: one of the same box, also of another resolution (the finer "
                          "grid averaged onto the coarser one's cells, the velocity by mass)");
@@ -2377,7 +2503,10 @@ void ExploreControls::build() {
         sync_controls();
         render();
     });
-    connect(detail_, &QSlider::valueChanged, this, [this] { schedule_render(60); });
+    connect(detail_, &QSlider::valueChanged, this, [this] {
+        if (contours_->isChecked()) lines_again();
+        else schedule_render(60);
+    });
     for (auto* e : {vmin_, vmax_})
         connect(e, &QLineEdit::editingFinished, this, [this] {
             if (fixed_->isChecked()) render();
@@ -2833,6 +2962,7 @@ void ExploreControls::hires_fill() {
     const int j = keep.isEmpty() ? 0 : hires_->findData(keep);
     hires_->setCurrentIndex(std::max(j, 0));
     hires_->setVisible(hires_->count() > 1);
+    hires_label_->setVisible(hires_->count() > 1);
     building_ = was;
     hires_sync();
 }
@@ -2985,7 +3115,17 @@ void ExploreControls::schedule_render(int ms) {
     });
 }
 
+// the contour lines traced again (another part of the map shown, more or fewer levels): at once, or when those asked
+// for before are drawn (a wheel's steps follow each other faster than some maps' lines are traced); those are given up
+// when they take longer than kLinesWait
+void ExploreControls::lines_again() {
+    lines_stale_ = true;
+    if (!lines_timer_->isActive()) lines_timer_->start(drawn_serial_ < serial_ || lines_pending() ? kLinesWait : 10);
+}
+
 void ExploreControls::render() {
+    lines_stale_ = false;
+    lines_timer_->stop();
     if (building_ || !current_ || field_->count() == 0) return;
     if (v3d_->shown()) {                  // the 3D view in the map's place: its planes / volume follow the controls
         position_->setText(qs(grid_context().position));
@@ -3089,7 +3229,7 @@ void ExploreControls::render() {
         }
     }
     // whether the plane is a long read: asked BEFORE the background load starts (which makes it count as quick)
-    const bool coarse_first = q.hires.empty() && wants_grid_preview(q);
+    const bool coarse_first = q.hires.empty() && wants_grid_preview(q) && !(StackAhead::grid(q) && ahead_->ready(q));
     maybe_load_full(q);                   // BEFORE the map's own read: a z-plane of it then waits for this load
     worker_->submit(q);
     stack_want_.reset();
@@ -3242,8 +3382,9 @@ bool ExploreControls::wants_grid_preview(const MapRequest& q) const {
         return e && *e ? std::max<int64_t>(0, std::atoll(e)) : ex::kPreviewMinBytes;
     }();
     try {
-        return !ex::plane_ready(*q.out, q.field, q.axis, q.index, q.gradient, min_bytes, q.component) &&
-               ex::preview_output(q.out, q.field, q.gradient, preview_levels()) != nullptr;
+        if (ex::plane_ready(*q.out, q.field, q.axis, q.index, q.gradient, min_bytes, q.component)) return false;
+        const auto c = ex::preview_output(q.out, q.field, q.gradient, preview_levels());
+        return c && (min_bytes < ex::kPreviewMinBytes || ex::preview_sooner(*q.out, *c, q.field, q.gradient));
     } catch (const std::exception&) {
         return false;
     }
@@ -3283,6 +3424,7 @@ void ExploreControls::grid_preview_drawn(std::shared_ptr<MapResult> r) {
     const std::string pk = pic_key(full);
     const bool keep = pk == pic_key_ && (shown_ || previewing_);
     previewing_ = true;
+    if (!first_look_) first_look_ = std::chrono::steady_clock::now();
     coarse_n_ = c.n;
     stack_drawn_.reset();
     shown_.reset();
@@ -3385,6 +3527,7 @@ void ExploreControls::lines_drawn(std::shared_ptr<MapResult> r, uint64_t serial)
     show_lines(*r);
     lines_count_++;
     if (r->contours_pending && !first_look_) first_look_ = std::chrono::steady_clock::now();     // (the quick lines)
+    if (lines_stale_) lines_timer_->start(0);      // (the view has moved on since: the lines of what it shows now)
     auto [label, bar] = map_labels(*r);
     const bool log = r->req.log && !r->compared;
     view_->colorbar->set(ex::lut(r->compared ? "RdBu_r" : r->req.cmap), r->lo, r->hi, qs(screen_bar_label(bar, log)), log,
@@ -3449,6 +3592,11 @@ void ExploreControls::drawn(std::shared_ptr<MapResult> r, uint64_t serial) {
     const std::string pk = pic_key(*r);
     const bool keep_view = (shown_ || was_preview) && pk == pic_key_ && ((pic_w_ == r->w && pic_h_ == r->h) || was_preview);
     pic_key_ = pk, pic_w_ = r->w, pic_h_ = r->h;
+    // the same map, its view moved: the lines on it stay until those for the part shown now are traced
+    const std::shared_ptr<MapResult> before =
+        shown_ && keep_view && r->contours_pending && shown_->req.contours && !shown_->provisional && !r->provisional &&
+                same_map(r->req, shown_->req) ? shown_ : nullptr;
+    if (before) r->marks = before->marks;
     shown_ = r;
     const ex::OutputSet& o = *r->req.out;
     int rest[2] = {0, 1};
@@ -3478,7 +3626,7 @@ void ExploreControls::drawn(std::shared_ptr<MapResult> r, uint64_t serial) {
         axes.x0 = g->e0[0], axes.x1 = g->e0[1], axes.y0 = g->e1[0], axes.y1 = g->e1[1];
         axes.aspect = r->cell1 > 0 && r->cell > 0 ? r->cell1 / r->cell : 1.0;
     }
-    view_->canvas->set_image(r->rgb, r->w, r->h, axes, keep_view, true);
+    if (!before) view_->canvas->set_image(r->rgb, r->w, r->h, axes, keep_view, true);
     drawn_count_++;
     if (carry_view_ && r->req.out == current_ && !r->req.zoom && !r->hires) {    // a carried zoom window: magnified
         const auto f = *carry_view_;
@@ -3493,7 +3641,8 @@ void ExploreControls::drawn(std::shared_ptr<MapResult> r, uint64_t serial) {
     }
     // the contour lines (made by the worker; or still to come: lines_drawn) and, where they fit the canvas still, the
     // picture shrunk and the lines stroked there
-    show_lines(*r);
+    if (before) view_->canvas->set_prepared(r->prep);
+    else show_lines(*r);
     const auto& marks = r->marks;
     if (r->arrows) {
         ArrowLayer a;
@@ -3887,7 +4036,7 @@ bool ExploreControls::wait_drawn(int ms) {
     t.start();
     QTimer tick;                        // (woken by the next event, a worker's result, or this at the latest: a state
     tick.start(5);                      // that changes without one)
-    while (drawn_serial_ < serial_ || provisional_ || render_pending_ || voids_->searching() || crit_->searching() ||
+    while (drawn_serial_ < serial_ || provisional_ || render_pending_ || lines_stale_ || voids_->searching() || crit_->searching() ||
            flow_->busy() || grid_->busy() || grid_->zoom_busy() || drawer_->busy()) {
         if (t.elapsed() > ms) return false;
         QApplication::processEvents(ms > 0 ? QEventLoop::WaitForMoreEvents : QEventLoop::AllEvents);
@@ -4124,14 +4273,15 @@ json::object ExploreControls::dump() const {
     m["rgb"] = rgb;
     if (r.lines) {
         json::array lv, widths, dashed;
-        int64_t lines = 0;
+        int64_t lines = 0, points = 0;
         for (size_t k = 0; k < r.lines->levels.size(); k++) {
             lv.emplace_back(r.lines->levels[k]);
             widths.emplace_back(r.lines->styles[k].width);
             dashed.emplace_back(r.lines->styles[k].dashed);
             lines += int64_t(r.lines->lines[k].size());
+            points += k < r.layers.size() ? int64_t(r.layers[k].path.elementCount()) : 0;
         }
-        m["contours"] = json::object{{"levels", lv},     {"widths", widths}, {"dashed", dashed}, {"lines", lines},
+        m["contours"] = json::object{{"levels", lv},     {"widths", widths}, {"dashed", dashed}, {"lines", lines}, {"points", points},
                                      {"labels", int64_t(r.lines->labels.size())}, {"factor", r.lines->factor}};
     }
     if (r.arrows)
@@ -4667,7 +4817,7 @@ void ExploreControls::save_to(const std::string& path, const std::string& how,
     auto screen = [this](const std::string& p) {
         const bool busy = view_->busy->isVisible();          // the busy line is not part of the picture
         view_->busy->hide();
-        const bool ok = view_->canvas->grab().save(qs(p), "PNG");
+        const bool ok = save::save_png(view_->canvas->grab().toImage(), p);
         view_->busy->setVisible(busy);
         return ok;
     };

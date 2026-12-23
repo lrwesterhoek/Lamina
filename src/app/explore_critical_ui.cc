@@ -1,4 +1,5 @@
 #include "explore_critical_ui.h"
+#include "wrap_row.h"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -293,7 +294,7 @@ CritPanel::CritPanel(QFormLayout* form, QWidget* owner, std::string lamina, std:
     : QObject(owner), owner_(owner), lamina_(std::move(lamina)), cache_dir_(std::move(cache_dir)), form_(form) {
     tick_ = new QCheckBox("Critical points");
     tick_->setToolTip(kTip);
-    auto* row = new QHBoxLayout;
+    auto* row = new WrapRow;
     for (int k = 0; k < 4; k++) {
         auto* b = new QToolButton;
         b->setText(QString::fromUtf8(kKindGlyph[k]) + " " + kKindLabel[k]);
@@ -308,10 +309,10 @@ CritPanel::CritPanel(QFormLayout* form, QWidget* owner, std::string lamina, std:
         row->addWidget(b);
         kind_[size_t(k)] = b;
     }
-    row->addStretch(1);
     form->addRow(tick_, row);
-    auto* krow = new QHBoxLayout;
+    auto* krow = new WrapRow;
     krow->addWidget(new QLabel(QString::fromUtf8("persistence ≥")));
+    krow->join();
     persist_ = new QDoubleSpinBox;
     persist_->setRange(0.0, 20.0);
     persist_->setDecimals(2);
@@ -327,13 +328,13 @@ CritPanel::CritPanel(QFormLayout* form, QWidget* owner, std::string lamina, std:
     split_ = new QCheckBox("grid's split points");
     split_->setToolTip(kSplitTip);
     krow->addWidget(split_);
-    krow->addStretch(1);
     form->addRow("Keep", krow);
-    krow = new QHBoxLayout;               // (the distributions' button below: one row held the column wide)
+    krow = new WrapRow;                   // (the distributions' button below: one row held the column wide)
     dist_btn_ = new QPushButton(QString::fromUtf8("PDF / CDF…"));
     dist_btn_->setToolTip(QString::fromUtf8("The distributions of ν = (value − mean) / σ of the points drawn, per kind"));
     krow->addWidget(dist_btn_);
     krow->addWidget(new QLabel("smoothed as"));
+    krow->join();
     smooth_ = new QComboBox;
     smooth_->addItem("the map");
     smooth_->addItem(QString::fromUtf8("the voids' σ"));
@@ -343,7 +344,6 @@ CritPanel::CritPanel(QFormLayout* form, QWidget* owner, std::string lamina, std:
         "grid read and smoothed, about a minute at 1024³; the note below shows how far it is); a smoothing searched "
         "before is kept on disk and draws at once"));
     krow->addWidget(smooth_);
-    krow->addStretch(1);
     form->addRow("", krow);
     note_ = new QLabel;
     note_->setWordWrap(true);

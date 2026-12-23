@@ -33,6 +33,7 @@ struct Settings {
     // (false: flow.py's rule; its cached grids are then shared)
     bool mass_weighted = true;
     int64_t particle_chunk = 4'000'000;   // particle paths: the particles read at a time
+    int64_t row_cost = 4096;              // ... one read by itself takes as long as this many bytes read in order
     int64_t hold_bytes = 0;               // path lines hold every snapshot up to this much, else two at a time (0: RAM/3)
     int64_t cache_cap_bytes = -1;         // the cache's size cap (-1: LAMINA_FLOW_CACHE_GB, else kFlowCacheCap; 0: none)
 };
@@ -102,6 +103,7 @@ public:
     int64_t nbytes() const { return cells_ * (d + (rp_ ? 1 : 0)) * 4; }
     int64_t owned_bytes() const { return int64_t(v.size() + rho.size()) * 4; }   // (a mapped grid's pages are the file's)
     // the velocity at k positions (k*d Mpc): trilinear between cell centres; a periodic box wraps, else edge cells
+    void sample_one(const double* x, double* v) const;                      // the velocity at one point (d values each)
     std::vector<double> sample(const std::vector<double>& x) const;
     std::vector<double> sample_rho(const std::vector<double>& x) const;     // the density there (empty: none)
 
@@ -129,7 +131,8 @@ int64_t flow_grid_bytes(const std::shared_ptr<const OutputSet>& o, int64_t at_mo
 // the grid's fastest speed (FlowGrid::vmax), kept in the user cache once known (a large grid's path lines read their
 // snapshots one pair at a time, and their steps need every snapshot's speed first)
 double flow_vmax(const std::shared_ptr<const OutputSet>& o, Progress* prog = nullptr, int64_t at_most = 0);
-int64_t drop_flow_grids();                       // the flow grids held: let go; the bytes they held (not mapped files')
+int64_t drop_flow_grids();                       // the flow grids and particle rows held: let go; the bytes they held (not
+                                                 // mapped files')
 int64_t flow_memo_bytes();
 std::string cache_dir();
 

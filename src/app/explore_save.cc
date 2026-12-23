@@ -575,6 +575,7 @@ std::string save_values(const std::string& path, const std::vector<double>& plan
                         const std::array<double, 2>& lo, const std::array<double, 2>& hi,
                         const std::array<std::string, 2>& names, const std::string& unit) {
     std::vector<double> values(size_t(n0 * n1));                 // [iy, ix], the origin at the bottom
+#pragma omp parallel for schedule(static) if (n0 * n1 >= 65536)
     for (int64_t iy = 0; iy < n1; iy++)
         for (int64_t ix = 0; ix < n0; ix++) values[size_t(iy * n0 + ix)] = plane[size_t(ix * n1 + iy)];
     if (suffix_of(path) == "npy") {
@@ -583,18 +584,32 @@ std::string save_values(const std::string& path, const std::vector<double>& plan
     }
     std::ofstream f(path);
     if (!f) throw std::runtime_error("cannot write " + path);
-    auto g = [](double v) {
-        if (std::isnan(v)) return std::string("nan");
-        if (std::isinf(v)) return std::string(v > 0 ? "inf" : "-inf");
-        return fmt("%.8g", v);
+    auto g = [](char* b, size_t n, double v) -> size_t {
+        if (std::isnan(v)) return size_t(std::snprintf(b, n, "nan"));
+        if (std::isinf(v)) return size_t(std::snprintf(b, n, v > 0 ? "inf" : "-inf"));
+        return size_t(std::snprintf(b, n, "%.8g", v));
     };
     f << names[0] << "_" << unit << "," << names[1] << "_" << unit << ",value\n";
-    for (int64_t iy = 0; iy < n1; iy++) {
-        const double y = lo[1] + (double(iy) + 0.5) / double(n1) * (hi[1] - lo[1]);
-        for (int64_t ix = 0; ix < n0; ix++) {
-            const double x = lo[0] + (double(ix) + 0.5) / double(n0) * (hi[0] - lo[0]);
-            f << g(x) << "," << g(y) << "," << g(values[size_t(iy * n0 + ix)]) << "\n";
+    char one[64];
+    std::vector<std::string> xs;                                 // the columns' x, each row's beginning
+    for (int64_t ix = 0; ix < n0; ix++)
+        xs.emplace_back(one, g(one, sizeof one, lo[0] + (double(ix) + 0.5) / double(n0) * (hi[0] - lo[0])));
+    std::vector<std::string> rows(64);                           // the rows made side by side, a block at a time
+    for (int64_t i0 = 0; i0 < n1; i0 += int64_t(rows.size())) {
+        const int64_t m = std::min<int64_t>(int64_t(rows.size()), n1 - i0);
+#pragma omp parallel for schedule(dynamic, 1) if (n0 * n1 >= 65536)
+        for (int64_t k = 0; k < m; k++) {
+            const int64_t iy = i0 + k;
+            char b[64];
+            const std::string y(b, g(b, sizeof b, lo[1] + (double(iy) + 0.5) / double(n1) * (hi[1] - lo[1])));
+            std::string& t = rows[size_t(k)];
+            t.clear();
+            for (int64_t ix = 0; ix < n0; ix++) {
+                t.append(xs[size_t(ix)]).append(1, ',').append(y).append(1, ',');
+                t.append(b, g(b, sizeof b, values[size_t(iy * n0 + ix)])).append(1, '\n');
+            }
         }
+        for (int64_t k = 0; k < m; k++) f.write(rows[size_t(k)].data(), std::streamsize(rows[size_t(k)].size()));
     }
     if (!f) throw std::runtime_error("cannot write " + path);
     return path;

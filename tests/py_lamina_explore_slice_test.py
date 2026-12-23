@@ -236,6 +236,11 @@ def t_smooth3d(tmp):
         big = np.concatenate([big, big[:, :, ::-1]], 2)
         return np.ascontiguousarray(real_gauss3d(big, sigma, *a, **k)[:n0, :n1, :n2])
 
+    def preview_of(o, nm, grad):
+        """grids.preview_output; a field computed from the velocity is previewed from the coarse velocity"""
+        derived = nm in G.GRADIENT_FIELDS and o.dim == 3 and o._from_velocity(nm, grad)
+        return G.preview_output(o, "velocity") if derived else G.preview_output(o, nm, grad)
+
     def python_one3(r):
         o = outs[r["output"]]
         nm, grad, comp = r["name"], r["gradient"], r["component"]
@@ -243,7 +248,7 @@ def t_smooth3d(tmp):
         mirror["on"] = not side.get("periodic", True) or bool(side.get("window"))
         try:
             if "why" in r:
-                pv = G.preview_output(o, nm, grad)
+                pv = preview_of(o, nm, grad)
                 return {"kind": G._smooth3d_kind(o, nm, grad), "why": G.smooth3d_why(o, nm, grad),
                         "need": G.smooth3d_need(o, nm) if nm in o.files else None,
                         "kept": G.smoothed3d_kept(o, nm, comp, r["smooth"]) if nm in o.files else False,
@@ -251,7 +256,7 @@ def t_smooth3d(tmp):
                         "preview": None if pv is None else str(pv.root),
                         "preview_level": None if pv is None else pv.level}
             if "levels" in r:
-                pv = G.preview_output(o, nm, grad)
+                pv = preview_of(o, nm, grad)
                 if pv is None:
                     return {"preview": None}
                 p = G.map_plane(pv, nm, r["axis"], r["index"], comp, grad, 0.0)
@@ -669,6 +674,98 @@ def t_load_rules(tmp):
     return f"derived load {first['plan']['bytes']} B, {len(div)} derived planes equal, bricked grids skipped"
 
 
+def t_z_windows(tmp):
+    """The z-planes of a grid not held whole come several at a time, from the cached file (16) or its fast-read copy (32),
+    and are kept for the next ones: every plane in turn, back again and in far jumps is the grid's own, float32 and
+    float64, one and three values a cell, in a box that is no multiple of either; a slab and a smoothed plane too."""
+    rng = np.random.default_rng(12)
+    c = tmp / "zw"
+    n = 40
+    cubes = {}
+    for nm, dt in (("f4", np.float32), ("f8", np.float64)):
+        grid(c / f"{nm}.a_den", n, dtype=dt, rng=rng)
+        grid(c / f"{nm}.a_vel", n, 3, dtype=dt, rng=rng)
+        (c / f"{nm}.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 20, 0, 20, 0, 20]}))
+        cubes[nm] = {"density": np.fromfile(c / f"{nm}.a_den", dt).reshape(n, n, n).astype(float),
+                     "velocity": np.fromfile(c / f"{nm}.a_vel", dt).reshape(n, n, n, 3).astype(float)}
+    pr = subprocess.run([str(LAMINA), "bricks", str(c / "f4"), "--suffixes", "a_den,a_vel"], capture_output=True, text=True,
+                        timeout=120)
+    assert pr.returncode == 0, pr.stderr[-800:]
+    root = tmp / "nodata"
+    root.mkdir(parents=True, exist_ok=True)
+    order = list(range(n)) + list(range(n - 1, -1, -1)) + [3, 31, 5, 39, 0, 33, 17]
+    count = 0
+    for nm in ("f4", "f8"):
+        reqs = [{"output": str(c / nm), "name": f, "component": comp, "axis": 2, "index": i, "gradient": "stored",
+                 "smooth": 0.0, "edges": "wrap"} for i in order for f, comp in (("density", "value"), ("velocity", "y"))]
+        more = [{**reqs[0], "index": i, "thickness": t, "smooth": sm} for i, t, sm in ((20, 5, 0.0), (1, 17, 0.0), (38, 1, 1.5))]
+        # (nothing read whole; a tight cache: 2 MB, of which the kept planes get an eighth)
+        got = {}
+        for how, extra in (("windows", {}), ("tight", {"LAMINA_GUI_CUBE_GB": "0.002"}), ("no copy", {"LAMINA_NO_BRICKS": "1"}),
+                           ("copy only", {"LAMINA_NO_PLANE_GATHER": "1"}),
+                           ("neither", {"LAMINA_NO_BRICKS": "1", "LAMINA_NO_PLANE_GATHER": "1"})):
+            pr = subprocess.run([str(LAMINA), "explore", "slice", "--root", str(root), "--dir", str(c)], capture_output=True,
+                                input=json.dumps(reqs + more), text=True, timeout=600,
+                                env={**os.environ, "LAMINA_CUBE_EAGER_BYTES": "1000", **extra})
+            assert pr.returncode == 0, pr.stderr[-800:]
+            got[how] = json.loads(pr.stdout)
+            for r, g in zip(reqs, got[how]):
+                a = cubes[nm][r["name"]][:, :, r["index"]]
+                a = a[..., 1] if r["name"] == "velocity" else a
+                assert np.array_equal(as_floats(g["values"]).reshape(n, n), a), (how, nm, r)
+                count += 1
+            for r, g, w in zip(more, got[how][len(reqs):], got["windows"][len(reqs):]):
+                assert "error" not in g and g["values"] == w["values"], (how, nm, r)
+    return f"{count} planes, n {n}"
+
+
+def t_smooth3d_sums(tmp):
+    """A Gaussian of some cells in 3D by the sums of its neighbours (single precision) and by the transforms (double): both
+    the plain transform's cells in double precision, the emptiest beside a cluster too, on a periodic and an open box."""
+    rng = np.random.default_rng(5)
+    c = tmp / "s3s"
+    c.mkdir(parents=True, exist_ok=True)
+    (tmp / "nodata").mkdir(parents=True, exist_ok=True)
+    n = 72
+    d = np.exp(rng.normal(0, 2.0, (n,) * 3)).astype(np.float32)
+    d[30:33, 40:43, 20:23] = 3e6
+    d.tofile(c / "g.a_den")
+    worst = {}
+    for periodic in (True, False):
+        (c / "g.gui.json").write_text(json.dumps({"estimator": "ps", "box_mpc": [0, 36, 0, 36, 0, 36], "periodic": periodic}))
+        x = d.astype(float)
+        if not periodic:
+            for a in range(3):
+                x = np.concatenate([x, np.flip(x, a)], a)
+        m = x.shape[0]
+        for cells in (2.5, 3.3, 4.0):
+            g = np.exp(-0.5 * (2 * np.pi * np.fft.fftfreq(m) * cells) ** 2)
+            want = np.fft.ifftn(np.fft.fftn(x) * g[:, None, None] * g[None, :, None] * g[None, None, :]).real[:n, :n, :n]
+            reqs = [{"output": str(c / "g"), "name": "density", "component": "value", "axis": a, "index": i,
+                     "gradient": "stored", "smooth": cells, "smooth3d": True}
+                    for a, i in ((0, 0), (0, 31), (1, 71), (2, 40))]
+            for how in ("0", "100"):
+                pr = subprocess.run([str(LAMINA), "explore", "slice", "--root", str(tmp / "nodata"), "--dir", str(c)],
+                                    capture_output=True, input=json.dumps(reqs), text=True, timeout=600,
+                                    env={**os.environ, "LAMINA_DIRECT_SMOOTH": how})
+                assert pr.returncode == 0, pr.stderr[-800:]
+                for r, got in zip(reqs, json.loads(pr.stdout)):
+                    assert "error" not in got, got
+                    w = np.take(want, r["index"], r["axis"])
+                    off = np.abs(as_floats(got["values"]).reshape(n, n) / w - 1).max()
+                    worst[how] = max(worst.get(how, 0), off)
+                    assert off < 1e-6, (periodic, cells, how, r, off)
+    d[7, 8, 9] = np.nan                  # (a cell that is no number: the map's every cell, at every width)
+    d.tofile(c / "g.a_den")
+    for how in ("0", "100"):
+        pr = subprocess.run([str(LAMINA), "explore", "slice", "--root", str(tmp / "nodata"), "--dir", str(c)],
+                            capture_output=True, input=json.dumps(reqs[:1]), text=True, timeout=600,
+                            env={**os.environ, "LAMINA_DIRECT_SMOOTH": how})
+        got = json.loads(pr.stdout)[0]
+        assert np.isnan(as_floats(got["values"])).all(), (how, got.get("error"))
+    return "at most %.1g (sums) and %.1g (transforms) of a cell off" % (worst["100"], worst["0"])
+
+
 def main():
     if not LAMINA.is_file():
         raise Skip("./lamina is not built (make lamina)")
@@ -684,12 +781,16 @@ def main():
           "range", lambda: t_averaged(TMP / "av"), required=True)
     check("z-planes off the pipeline's fast-read copies (lamina bricks): the grid's values; the copy is what is read; "
           "not when LAMINA_NO_BRICKS is set or the grid changed since", lambda: t_bricks(TMP / "br"), required=True)
+    check("smoothing in 3D by sums over the neighbours and by transforms: every cell to 1e-6 of itself",
+          lambda: t_smooth3d_sums(TMP), required=True)
     check("whole grids loaded in the background: mapped (no copy) or the map's component; the planes from them, a "
           "stopped load, a file cut short under its mapping (grids.full_load_plan / load_full)",
           lambda: t_full_load(TMP / "full"), required=True)
     check("which whole-grid loads start: the velocity for a field computed from it, none for a grid with fast-read "
           "copies unless the derived fields need it, slow-disk marks (round 8)", lambda: t_load_rules(TMP / "lr"),
           required=True)
+    check("z-planes read several at a time and kept: every plane the grid's own, forwards, backwards and in jumps",
+          lambda: t_z_windows(TMP / "zw"), required=True)
     return summary()
 
 

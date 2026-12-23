@@ -74,6 +74,7 @@
 #include <QPlainTextEdit>
 #include <QProgressBar>
 #include <QPushButton>
+#include <QScreen>
 #include <QSettings>
 #include <QStatusBar>
 #include <QTabWidget>
@@ -97,6 +98,7 @@
 #include "widget_dump.h"
 #include "running_tab.h"
 #include "setup_dialog.h"
+#include "stroke_fill.h"
 #include "quijote_dialog.h"
 #include "twin_dialog.h"
 #include "zoom_dialog.h"
@@ -136,6 +138,7 @@ struct Options {
     bool dump_running = false;
     std::string screenshot;
     std::string run_steps, run_queue, dump_tabs, dump_setup, dump_twin, dump_quijote, explore_steps, volume_check, gpu_check;
+    std::string stroke_check;
     std::string make_icon, iconset;
     std::string draw_figure, draw_figure_out;
     bool setup = false;
@@ -160,7 +163,8 @@ const char* kUsage =
     "for each map, and prints the dumps as JSON. --volume-check draws the level cubes a JSON file lists on the GPU and\n"
     "with the CPU's reference ray-march and prints how far apart they are (tests). --gpu-check FILE.json makes the\n"
     "mean-field gradient planes it lists ({output, planes: [[axis, index]], kept_gb}) on the CPU and the GPU and prints\n"
-    "how far apart they are and their times (tests). --dump-twin FILE.json fills the New simulation window ({data_root,\n"
+    "how far apart they are and their times (tests). --stroke-check N draws N pictures of random lines with Qt and with\n"
+    "Lamina's own filler and prints how far apart they are (tests).\n--dump-twin FILE.json fills the New simulation window ({data_root,\n"
     "make: twin | gpc | set, sim, boxes, keep, code, particles, redshifts, folder, check, monofonic, gadget, ics_only,\n"
     "later: [{...}, ...] (more of these in turn, and look, ended, data_root, files, click, wait),\n"
     "type: {field: keys}, write, busy, going, queue, run, use, grab: FILE.png}) and prints its widgets, the jobs its Run\n"
@@ -216,6 +220,8 @@ bool parse(int argc, char** argv, Options& o) {
             if (!value(o.volume_check)) return false;
         } else if (a == "--gpu-check") {
             if (!value(o.gpu_check)) return false;
+        } else if (a == "--stroke-check") {
+            if (!value(o.stroke_check)) return false;
         } else if (a == "--make-icon") {
             if (!value(o.make_icon)) return false;
         } else if (a == "--iconset") {
@@ -232,47 +238,49 @@ bool parse(int argc, char** argv, Options& o) {
     return true;
 }
 
-// A splitter that keeps each side at least at its minimum: Qt's moves no handle when a side's minimum grows after it is
-// shown (the Explore column, filled in, needs more than it had), and the side's rightmost widgets were then cut off
-class FitSplitter : public QSplitter {
+// The left panel (the tabs' controls) and the view beside it. The panel has one width, whichever tab is shown: narrow at
+// first (the maps get the rest of the window), then where a drag of its edge leaves it. Only a page that needs more than
+// that, or a window too narrow for it, moves the edge, and it comes back after.
+class PanelSplitter : public QSplitter {
 public:
-    int want_left = -1;          // the left side's width to start at, set at the first size with room for it (-1: none)
-    void fit() {
-        QList<int> s = sizes();
-        if (s.size() < 2) return;
-        for (int i = 0; i < s.size(); i++) {
-            QWidget* c = widget(i);
-            const int need = std::max(c->minimumWidth(), c->minimumSizeHint().width()) - s[i];
-            if (need <= 0) continue;
-            for (int j = 0; j < s.size(); j++) {           // from the other side(s), never below their minimum
-                if (j == i) continue;
-                QWidget* o = widget(j);
-                const int spare = s[j] - std::max(o->minimumWidth(), o->minimumSizeHint().width());
-                const int take = std::min(need, std::max(0, spare));
-                s[j] -= take, s[i] += take;
-                if (take >= need) break;
-            }
-        }
-        if (s != sizes()) setSizes(s);
+    static constexpr int kLeft = 460;                // the panel at first: every tab's rows whole, the longest on two lines
+    std::function<void(int)> on_dragged;             // the width a drag gave it
+    PanelSplitter() {
+        setChildrenCollapsible(false);               // (a drag stops at the narrowest width that cuts nothing off)
+        connect(this, &QSplitter::splitterMoved, this, [this](int, int) {
+            left_ = sizes().value(0);
+            if (on_dragged) on_dragged(left_);
+        });
     }
+    void set_left(int width) {
+        left_ = width;
+        place();
+    }
+    void drag_to(int x) { moveSplitter(x, 1); }      // (tests: as the mouse does)
 
 protected:
+    // Qt's splitter moves no handle when a side's minimum grows after it is shown (the Explore controls, filled in, need
+    // more than they had), and a resize shares the room out anew: the panel is put back each time
     bool event(QEvent* e) override {
         const bool r = QSplitter::event(e);
-        if (e->type() == QEvent::LayoutRequest) fit();
+        if (e->type() == QEvent::LayoutRequest) place();
         return r;
     }
     void resizeEvent(QResizeEvent* e) override {
         QSplitter::resizeEvent(e);
-        if (want_left > 0 && count() == 2 && width() > 0) {
-            const QList<int> s = sizes();
-            const int total = s[0] + s[1];
-            const int left = std::max(want_left, widget(0)->minimumSizeHint().width());
-            if (total - left >= widget(1)->minimumSizeHint().width()) setSizes({left, total - left});
-            want_left = -1;
-        }
-        fit();
+        place();
     }
+
+private:
+    void place() {
+        const QList<int> now = sizes();
+        const int total = now.value(0) + now.value(1);
+        if (count() != 2 || total <= 0) return;
+        auto least = [this](int i) { return std::max(widget(i)->minimumWidth(), widget(i)->minimumSizeHint().width()); };
+        const int left = std::max(least(0), std::min(left_, total - least(1)));
+        if (left != now[0]) setSizes({left, total - left});
+    }
+    int left_ = kLeft;
 };
 
 class MainWindow : public QMainWindow {
@@ -310,12 +318,15 @@ public:
         right_ = new QStackedWidget;
         right_->addWidget(panel_);
         right_->addWidget(explore_view_);
-        auto* splitter = new FitSplitter;
+        auto* splitter = new PanelSplitter;
         splitter->addWidget(tabs_);
         splitter->addWidget(right_);
         splitter->setStretchFactor(0, 0);
         splitter->setStretchFactor(1, 1);
-        splitter->want_left = kJobsLeft;
+        if (settings_) {
+            if (const int w = settings_->value("left_panel_width").toInt(); w > 0) splitter->set_left(w);
+            splitter->on_dragged = [this](int w) { settings_->setValue("left_panel_width", w); };
+        }
         setCentralWidget(splitter);
         tabs_->status_message = runs_->on_message;
         runs_->on_load_settings = [this](const lamina::runlog::RunRecord& r) { tabs_->load_run_settings(r); };
@@ -379,7 +390,7 @@ public:
                 settings_->setValue("queue_options", QString::fromStdString(lamina::py_json_dumps(opts)));
             };
         }
-        resize(1400, 900);
+        resize(test ? QSize(1400, 900) : first_size());
 #ifdef __APPLE__
         pressure_ = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0,
                                            DISPATCH_MEMORYPRESSURE_WARN | DISPATCH_MEMORYPRESSURE_CRITICAL,
@@ -395,10 +406,14 @@ public:
         }
 #endif
     }
-    static constexpr int kExploreLeft = 480;
-    static constexpr int kJobsLeft = 690;         // the job tabs' forms at first, where the window has room
-    bool split_explore_ = false;
-    QList<int> split_sizes_[2];
+    // the window at first: nearly as tall as the screen, and as wide as the left panel and a square map of that height
+    // take (the map's title, axes and colour bar: 224 px of the height, its axis and margins 87 px of the width)
+    static QSize first_size() {
+        const QScreen* s = QGuiApplication::primaryScreen();
+        const QSize room = s ? s->availableSize() - QSize(0, 32) : QSize(1400, 900);       // (32: the title bar)
+        const int h = std::clamp(room.height() * 95 / 100, std::min(900, room.height()), 1200);
+        return QSize(std::min(std::max(1400, PanelSplitter::kLeft + h - 224 + 87), room.width()), h);
+    }
     // (the focus moves while the children go: the Explore keys must not follow it then)
     ~MainWindow() override {
         disconnect(focus_conn_);
@@ -1055,42 +1070,6 @@ private:
     void explore_tab_view(int tab) {
         if (!right_) return;
         right_->setCurrentWidget(tab == lamina::app::EXPLORE ? static_cast<QWidget*>(explore_view_) : panel_);
-        // only the page shown counts for the right side's minimum (a QStackedWidget's is the widest page's, so the hidden
-        // run panel kept the Explore column narrower than its own minimum and its buttons were cut off)
-        for (int i = 0; i < right_->count(); i++) {
-            QWidget* pg = right_->widget(i);
-            pg->setSizePolicy(pg == right_->currentWidget() ? QSizePolicy::Preferred : QSizePolicy::Ignored,
-                              pg->sizePolicy().verticalPolicy());
-        }
-        right_->updateGeometry();
-        // the same on the left: the job tabs' widest page (the Grids page) no longer holds the Explore column wide
-        if (QTabWidget* jt = tabs_->tabs()) {
-            for (int i = 0; i < jt->count(); i++) {
-                QWidget* pg = jt->widget(i);
-                pg->setSizePolicy(i == jt->currentIndex() ? QSizePolicy::Preferred : QSizePolicy::Ignored,
-                                  pg->sizePolicy().verticalPolicy());
-            }
-            jt->updateGeometry();
-        }
-        // the splitter's place kept apart for Explore and for the job tabs: Explore's controls start at their
-        // narrowest comfortable width (kExploreLeft), the map takes the rest; a drag is remembered for each
-        if (auto* sp = qobject_cast<QSplitter*>(centralWidget())) {
-            const bool ex = tab == lamina::app::EXPLORE;
-            if (ex != split_explore_) {
-                split_sizes_[split_explore_ ? 1 : 0] = sp->sizes();
-                split_explore_ = ex;
-                QList<int> sz = split_sizes_[ex ? 1 : 0];
-                const QList<int> now = sp->sizes();
-                if (auto* fs = dynamic_cast<FitSplitter*>(sp)) fs->want_left = -1;
-                if (sz.isEmpty() && ex && now.size() == 2) {
-                    const int total = now[0] + now[1];
-                    const int left = std::max(kExploreLeft, tabs_->minimumSizeHint().width());
-                    if (left < now[0]) sz = {left, total - left};
-                }
-                // (after the pages' new minimums have reached the splitter: set now, its next layout undid it)
-                if (sz.size() == 2) QTimer::singleShot(0, sp, [sp, sz] { sp->setSizes(sz); });
-            }
-        }
         explore_keys(tab);
         if (tab == lamina::app::EXPLORE && !explore_->has_outputs()) {
             // the first time: the output, field, slice and range of last time (app.py _explore_saved)
@@ -2227,16 +2206,19 @@ int explore_steps(MainWindow& w, const std::string& path) {
             QApplication::processEvents();
         } else if (const json::value* v = st.if_contains("hold")) {
             // {"keys": "Right", "count": n, "every_ms": t}: a held key, its shortcut fired every t ms without waiting for
-            // the maps; then how many maps were drawn on the way and how many had their contour lines
+            // the maps; then how many maps were drawn on the way and how many had their contour lines ({"zoom": f} in
+            // place of the keys: a turned mouse wheel, the view zoomed by f each time)
             const json::object& sc = v->as_object();
-            const QKeySequence seq(QString::fromStdString(std::string(sc.at("keys").as_string())));
+            const double wheel = sc.contains("zoom") ? sc.at("zoom").to_number<double>() : 0.0;
+            const QKeySequence seq(wheel > 0 ? QString() : QString::fromStdString(std::string(sc.at("keys").as_string())));
             const int count = int(sc.at("count").to_number<int64_t>()), every = int(sc.at("every_ms").to_number<int64_t>());
             wait();
             const int64_t d0 = x->drawn_count(), l0 = x->lines_count();
             QElapsedTimer t;
             t.start();
             for (int k = 0; k < count; k++) {
-                for (QShortcut* s : w.findChildren<QShortcut*>())
+                if (wheel > 0) w.explore_view()->canvas->zoom_by(wheel);
+                for (QShortcut* s : wheel > 0 ? QList<QShortcut*>() : w.findChildren<QShortcut*>())
                     if (s->key() == seq && s->isEnabled()) emit s->activated();
                 QElapsedTimer step;
                 step.start();
@@ -2561,6 +2543,19 @@ int explore_steps(MainWindow& w, const std::string& path) {
                                              {"viewport", vp}, {"page_width", in->width()},
                                              {"page_min_hint", in->minimumSizeHint().width()}, {"past", past}});
             }
+            json::array cut;                         // the left panel's controls and texts given less height than they need
+            for (QWidget* c : w.job_tabs()->findChildren<QWidget*>()) {
+                if (!c->isVisible() || qobject_cast<QComboBox*>(c->parentWidget()) || qobject_cast<QAbstractSpinBox*>(c->parentWidget())) continue;
+                QString text;
+                if (auto* b = qobject_cast<QAbstractButton*>(c)) text = b->text();
+                else if (auto* l = qobject_cast<QLabel*>(c)) text = l->text().left(40);
+                else if (auto* cb = qobject_cast<QComboBox*>(c)) text = cb->currentText().left(40);
+                else if (!qobject_cast<QLineEdit*>(c) && !qobject_cast<QAbstractSpinBox*>(c)) continue;
+                const int need = c->hasHeightForWidth() ? c->heightForWidth(c->width()) : c->minimumSizeHint().height();
+                if (c->height() < need)
+                    cut.push_back(json::array{c->metaObject()->className(), text.toStdString(), c->height(), need});
+            }
+            note["cut"] = cut;
             note["window"] = json::array{w.width(), w.minimumSizeHint().width()};
             if (auto* sp = qobject_cast<QSplitter*>(w.centralWidget())) {
                 json::array sz;
@@ -2589,6 +2584,21 @@ int explore_steps(MainWindow& w, const std::string& path) {
                 note["right_widest"] = right;
             }
             note["overflow"] = areas;
+        } else if (const json::value* v = st.if_contains("drag_left")) {
+            // the left panel's edge dragged to that place, as the mouse does
+            if (auto* sp = dynamic_cast<PanelSplitter*>(w.centralWidget())) sp->drag_to(int(v->to_number<int64_t>()));
+        } else if (const json::value* v = st.if_contains("open_groups")) {
+            // every folding group of the tabs opened or folded
+            for (auto* g : w.findChildren<QGroupBox*>())
+                if (auto* c = dynamic_cast<lamina::app::Collapsible*>(g)) c->set_open(v->as_bool());
+            QApplication::processEvents();
+        } else if (const json::value* v = st.if_contains("advanced")) {
+            w.set_advanced(v->as_bool());
+        } else if (const json::value* v = st.if_contains("figure_set")) {
+            // the Plots tab's figure set of that row picked: its options shown
+            QWidget* page = w.job_tabs()->tabs()->widget(lamina::app::PLOTS);
+            page->findChild<QListWidget*>()->setCurrentRow(int(v->to_number<int64_t>()));
+            QApplication::processEvents();
         } else if (const json::value* v = st.if_contains("popup")) {
             // a menu's open list as an image: {"popup": the widget, "to": file}
             auto* c = qobject_cast<QComboBox*>(x->widget(std::string(v->as_string())));
@@ -2720,6 +2730,7 @@ int main(int argc, char** argv) {
     if (!o.make_icon.empty()) return lamina::app::make_icon(o.make_icon, o.iconset);
     if (!o.volume_check.empty()) return lamina::app::volume_check(o.volume_check);
     if (!o.gpu_check.empty()) return lamina::app::gpu_sums_check(o.gpu_check);
+    if (!o.stroke_check.empty()) return lamina::app::stroke_check(std::atoi(o.stroke_check.c_str()));
     lamina::app::start_gpu_sums();          // Explore's mean-field passes on the GPU where there is one
     // (its thread ended after the main window and before the application, whichever way main returns)
     struct StopGpuSums {

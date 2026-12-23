@@ -510,18 +510,19 @@ def mix64(z):
     return z ^ (z >> np.uint64(31))
 
 
-def p_build(tmp):
+def p_build(tmp, counted=False):
     """Dark-matter particles on X(a) = X0 + S a^2 (Mpc, periodic), stored as TNG's merged files store them: h-free
     ckpc float32 positions, sqrt(a) times the peculiar velocity, uint64 IDs, in a different order in every snapshot.
-    The particle file at z = 2 has no PartType1 (an end without particles)."""
+    The particle file at z = 2 has no PartType1 (an end without particles). 'counted': the IDs are 1 to n, as TNG's."""
     import h5py
-    rng = np.random.default_rng(41)
+    rng = np.random.default_rng(41 + counted)
     n, L = 6000, P_BOX / 1000.0
     ids = np.unique(rng.integers(0, 2 ** 63, n + 50, dtype=np.uint64))[:n] * np.uint64(2) + np.uint64(1)   # high bit too
+    ids = np.arange(1, n + 1, dtype=np.uint64) if counted else ids
     ids = ids[rng.permutation(n)]
     x0 = rng.uniform(0, L, (n, 3))
     sv = rng.normal(0, 4.0, (n, 3))                 # up to ~15 Mpc between z = 1 and 0: many cross the box's faces
-    root = tmp / "pdata"
+    root = tmp / ("pdata1" if counted else "pdata")
     sim = root / "TNG50-3-Dark"
     for snap, z in ((33, 2.0), (50, 1.0), (67, 0.5), (99, 0.0)):
         d = sim / f"snapdir_{snap:03d}"
@@ -601,25 +602,44 @@ def p_expect(files, a_shown, axis, rest, pos, hw, lo, hi, count, truth):
 
 
 def t_particles():
-    proot, by_z, truth = p_build(TMP)
+    n, slices = 0, 0
+    for counted in (False, True):
+        k, m = particles_of(counted)
+        n, slices = n + k, slices + m
+    return f"{n} particle paths over {slices} slices: the picked particles, their IDs followed through shuffled " \
+           f"files, the Hermite curves (= X0 + S a^2 within 2e-3 Mpc), chunked reads equal, slices moved after the " \
+           f"first (off the rows kept), IDs from 1 to n and of any size, an end without particles"
+
+
+def particles_of(counted):
+    proot, by_z, truth = p_build(TMP, counted)
     pargs = ["flow", "--root", str(proot)]
     files = {z: str(next(Path(r).parent.glob("combined_*.hdf5"))) for z, r in by_z.items() if z < 2}
     cases = [(0.5, 0.0, 2, 3.0, 0.8, [-4.0, 5.0], [20.0, 30.0], 7),     # z 0.5 -> 0, a window over the box's face
              (0.5, 1.0, 0, 30.0, 1.5, [0.0, 0.0], [35.0, 35.0], 12),     # z 0.5 -> 1 (the shown end is the late one)
              (0.0, 1.0, 1, 17.5, 0.0, [10.0, 10.0], [25.0, 25.0], 30),   # three snapshots; half_width: half a cell
+             # the same snapshots again, the slice moved: across the box's faces, few and all of its particles, a window
+             (0.0, 1.0, 1, 0.0, 1.1, [0.0, 0.0], [35.0, 35.0], 6),
+             (0.0, 1.0, 1, 34.9, 0.4, [0.0, 0.0], [35.0, 35.0], 60),
+             (0.0, 1.0, 1, 35.0, 0.4, [20.0, 30.0], [40.0, 41.0], 9),
+             (0.0, 1.0, 1, 12.0, 17.4, [0.0, 0.0], [35.0, 35.0], 40),    # nearly the whole box
+             (0.5, 0.0, 2, 30.2, 0.3, [0.0, 0.0], [35.0, 35.0], 11),
              ]
     reqs = []
     for z, z2, axis, pos, hw, lo, hi, count in cases:
         rest = [a for a in range(3) if a != axis]
         reqs.append(dict(SETTINGS, op="compute", mode="particles", output=by_z[z], other=by_z[z2], axis=axis,
                          rest=rest, position=pos, half_width=hw, lo=lo, hi=hi, count=count))
+    by_row = [dict(r, row_cost=0) for r in reqs]        # (the rows kept are used however small the file)
     chunked = [dict(r, particle_chunk=7) for r in reqs]
     bad = dict(reqs[0], other=by_z[2.0])
-    got = lamina(pargs, reqs + chunked + [bad])
+    got = lamina(pargs, by_row + reqs + chunked + [bad])
+    kept, got = got[:len(reqs)], got[len(reqs):]
     n = 0
-    for r, g, gc in zip(reqs, got, got[len(reqs):]):
+    for r, g, gc, gr in zip(reqs, got, got[len(reqs):], kept):
         assert "error" not in g, (r, g["error"])
         assert g == gc, "particle_chunk changes the result"
+        assert g == gr, "the rows kept change the result"
         z, z2 = [k for k, v in by_z.items() if v == r["output"]][0], [k for k, v in by_z.items() if v == r["other"]][0]
         use = [files[k] for k in sorted(files) if min(z, z2) <= k <= max(z, z2)]
         hw = r["half_width"] or 0.5 * P_BOX / 1000.0 / 16
@@ -635,8 +655,16 @@ def t_particles():
         n += len(want)
     e = got[-1].get("error", "")
     assert "no particle paths: at z = 2.00" in e and "PartType1" in e, e
-    return f"{n} particle paths over {len(reqs)} slices: the picked particles, their IDs followed through shuffled " \
-           f"files, the Hermite curves (= X0 + S a^2 within 2e-3 Mpc), chunked reads equal, an end without particles"
+    # the IDs in a file of their own (an HDF5 external link)
+    import h5py
+    f = Path(files[0.5])
+    with h5py.File(f, "a") as h, h5py.File(f.parent / "ids.hdf5", "w") as h2:
+        h2["pad"], h2["ids"] = np.arange(1000.0), h["PartType1/ParticleIDs"][:]
+        del h["PartType1/ParticleIDs"]
+        h["PartType1/ParticleIDs"] = h5py.ExternalLink("ids.hdf5", "/ids")
+    linked = lamina(pargs, by_row)
+    assert [g.get("lines") for g in linked] == [g["lines"] for g in kept], "IDs in a linked file"
+    return n, len(reqs)
 
 
 def main():

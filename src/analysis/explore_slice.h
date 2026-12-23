@@ -92,6 +92,7 @@ int64_t cube_eager_bytes();               // a z-plane of a file up to this size
 // the mapped grid files the last drop_cubes closed (bytes): their pages are the file cache's, which the system takes
 // back as it needs (not counted in what a drop frees)
 int64_t last_closed_mapped();
+bool cubes_capped();                      // ... now
 int64_t cap_cubes(bool on);               // a job runs: at most 1 GB kept (on: the cubes dropped, their bytes)
 int64_t drop_cubes();                     // empties the cache; the app's own bytes freed (not mapped files' pages)
 int64_t trim_cubes();                     // memory pressure: down to the run-time cap (1 GB), oldest first; own bytes freed
@@ -105,6 +106,25 @@ std::shared_ptr<const CubeBytes> read_cube(const std::string& path, int64_t nbyt
 // mapped): the caller reads it into memory. 'progress' cancels (LoadCancelled); the read never pauses for maps.
 struct LoadProgress;
 std::shared_ptr<const CubeBytes> mapped_grid(const std::string& path, int64_t nbytes, LoadProgress* progress = nullptr);
+// a grid file whose bytes are all in memory: the cube cache's grid, or the file's pages in the system's file cache.
+// Those are copied out in pieces where a pass over a new mapping costs more (macOS takes the page faults of a mapping
+// one at a time for all threads together, some microseconds each; LAMINA_CACHED_READ=0 or 1: never or always)
+class CachedGrid {
+public:
+    static std::shared_ptr<const CachedGrid> of(const std::string& path, int64_t nbytes);     // null: not all in memory
+    ~CachedGrid();
+    CachedGrid(const CachedGrid&) = delete;
+    CachedGrid& operator=(const CachedGrid&) = delete;
+    // 'count' bytes from 'offset': where they lie, or in 'buf' (a buffer of the calling thread's own)
+    const char* at(int64_t offset, int64_t count, std::vector<char>& buf) const;
+    void check() const;                   // throws when the file's disk stopped answering meanwhile
+
+private:
+    CachedGrid() = default;
+    std::string path_;
+    std::shared_ptr<const CubeBytes> map_;
+    int fd_ = -1;
+};
 
 // ---- a faster maker of the mean-field passes' sums (the app's GPU, src/app/gpu_sums.cc), set once at start. A pass
 // over a float32 velocity grid (n^3 x 3) for the planes 'axis'/'index' with the line kernels 'w' (n values each) asks
@@ -239,11 +259,16 @@ constexpr int64_t kPreviewMinBytes = int64_t(512e6);  // a z-plane read of fewer
 // The level-L copies of the 3D output 'o' as an output of their own (parent = o), null when none is vouched for
 std::shared_ptr<const OutputSet> coarse_output(const std::shared_ptr<const OutputSet>& o, int level);
 // the coarse output a map of 'name' is previewed from: the finest level holding all its files within kPreviewBytes
+// (a mean-field derivative's: the velocity)
 // ('levels': io.COARSE_LEVELS unless a test names others)
 std::shared_ptr<const OutputSet> preview_output(const std::shared_ptr<const OutputSet>& o, const std::string& name,
                                                 const std::string& gradient = "stored",
                                                 const std::vector<int>& levels = kCoarseLevels);
-// is the full plane quick to read (not a z-plane pass over a large file that no cache holds)?
+// is a z-map's preview from 'coarse' sooner there than the map itself: fewer bytes to read than the full grid's (its
+// fast-read copy's bricks, else the whole file), counting nothing for what is in memory
+bool preview_sooner(const OutputSet& o, const OutputSet& coarse, const std::string& name, const std::string& gradient);
+// is the full plane quick to read (not a z-plane pass over a large file that no cache holds, nor a mean-field
+// derivative whose values are still to be found from the velocity grid)?
 bool plane_ready(const OutputSet& o, const std::string& name, int axis, int64_t index,
                  const std::string& gradient = "stored", int64_t min_bytes = kPreviewMinBytes,
                  const std::string& component = "");
@@ -283,6 +308,17 @@ std::vector<Plane> slices(const OutputSet& o, const std::string& name, int axis,
 // as the cube budget allows) and kept for the slice() / map_plane() of a mean-field derivative that follows; no-op
 // without a velocity grid in a 3D box
 void prefetch_mean_field(const OutputSet& o, int axis, const std::vector<int64_t>& indices);
+// The z-planes of a stored field around 'index' read ahead of the arrow key (the window a z-map reads its plane from),
+// when that takes no pass over a grid file; nothing when they are at hand.
+void prefetch_z_planes(const OutputSet& o, const std::string& name, const std::string& component,
+                       const std::string& gradient, int64_t index);
+// A mean-field derivative's values for every cell, made ahead from the velocity grid in memory (derived_cube.h) and
+// kept in the cube cache's budget: every plane, range and average of its map is then read off them. False: they do not
+// fit, or 'go_on' (asked now and then) stopped it; the planes are then found one by one
+bool prefetch_derived(const OutputSet& o, const std::string& name, const std::string& component,
+                      const std::string& gradient = "stored", const std::function<bool()>& go_on = {});
+bool derived_kept(const OutputSet& o, const std::string& name, const std::string& component,
+                  const std::string& gradient = "stored");      // they are kept
 // several planes along one axis in one pass (kept as mean_field_gradient_plane keeps them)
 std::vector<std::vector<double>> mean_field_gradient_planes(const OutputSet& o, int axis, const std::vector<int64_t>& indices);
 // ... smoothed in 2D, or with 'smooth3d' the plane of the cube smoothed in 3D (grids.map_plane); the smoothing wraps

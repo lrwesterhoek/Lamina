@@ -393,9 +393,9 @@ double nanmedian_abs_diff(const std::vector<double>& x, size_t step, bool& any_f
         if (!std::isnan(v)) d.push_back(v);
     }
     if (!any_finite || d.empty()) return 0.0;
-    std::sort(d.begin(), d.end());
-    const size_t m = d.size() / 2;
-    return d.size() % 2 ? d[m] : (d[m - 1] + d[m]) / 2.0;
+    const auto mid = d.begin() + std::ptrdiff_t(d.size() / 2);
+    std::nth_element(d.begin(), mid, d.end());
+    return d.size() % 2 ? *mid : (*std::max_element(d.begin(), mid) + *mid) / 2.0;
 }
 
 int ambiguous_dim(const std::string& root, std::pair<int64_t, int> plane, std::pair<int64_t, int> cube) {
@@ -420,12 +420,21 @@ int ambiguous_dim(const std::string& root, std::pair<int64_t, int> plane, std::p
         }
     const int64_t n = plane.first, m = cube.first;
     if (path.empty() || n <= m) return 3;
-    const auto x = read_values(path, plane.second, size_t(std::min(n * n, 64 * n)));
-    if (int64_t(x.size()) <= n) return 3;
-    bool fc = false, fp = false;
-    const double d_cube = nanmedian_abs_diff(x, size_t(m), fc);
-    const double d_plane = nanmedian_abs_diff(x, size_t(n), fp);
-    return d_plane < 0.8 * d_cube ? 2 : 3;
+    // (a 1024^3 density alone is one: 8 MB read and two medians, remembered between scans and launches)
+    struct Unread {};                    // (a file that cannot be read now: nothing is remembered)
+    try {
+        const auto dim = remembered_value(path, "plane-or-cube2:" + std::to_string(plane.second), [&]() -> std::optional<double> {
+            const auto x = read_values(path, plane.second, size_t(std::min(n * n, 64 * n)));
+            if (int64_t(x.size()) <= n) throw Unread{};
+            bool fc = false, fp = false;
+            const double d_cube = nanmedian_abs_diff(x, size_t(m), fc);
+            const double d_plane = nanmedian_abs_diff(x, size_t(n), fp);
+            return d_plane < 0.8 * d_cube ? 2.0 : 3.0;
+        });
+        return dim && *dim == 2.0 ? 2 : 3;
+    } catch (const Unread&) {
+        return 3;
+    }
 }
 
 }  // namespace

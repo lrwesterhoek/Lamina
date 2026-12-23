@@ -48,6 +48,8 @@ public:
     // together: 'out' gets (hi0-lo0)(hi1-lo1)(hi2-lo2) cell_bytes() bytes. Reads, per brick, the one byte range that
     // holds its cells of the box (ranges close together read as one), on up to 'threads' threads (0: 8).
     void read_box(const int64_t lo[3], const int64_t hi[3], std::vector<unsigned char>& out, int threads = 0) const;
+    // ... into the caller's own memory, large enough for them
+    void read_box(const int64_t lo[3], const int64_t hi[3], unsigned char* out, int threads = 0) const;
     // Plane 'index' across 'axis' (0 = x, 1 = y, 2 = z): n^2 cells in the plane's C order (the other two axes in order).
     void read_plane(int axis, int64_t index, std::vector<unsigned char>& out, int threads = 0) const;
     // Planes [first, last) across 'axis' (a slab), as read_box gives them.

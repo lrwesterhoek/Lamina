@@ -14,6 +14,10 @@ the app inside its own bundle, `~/Library/Application Support/Lamina/Lamina.app`
 after each rebuild only (a stamp beside the bundle, `Lamina.app.from`, names the build it holds, so a launch with
 nothing rebuilt copies and signs nothing; `--standalone` copies Qt and every library it loads into it instead, through macdeployqt and `scripts/bundle_fixup.py`, so it runs without Homebrew).
 
+The panel on the left has one width for every tab: drag its edge and all of them follow, and the next start keeps it
+(it stops where a control would be cut off; long rows go on on a next line). It starts narrow, and the window as tall
+as the screen allows, so Explore's map gets the most room.
+
 It downloads and merges TNG data, runs either program on a TNG snapshot or on any snapshot file, runs the pipeline
 and the plot scripts, and shows the grids as maps and in 3D with the voids of the analysis catalogue. Its first
 start asks for the data folder, builds the programs if needed and offers a demo run. Each run tab asks for the
@@ -217,7 +221,9 @@ preview, and the 3D view averages a coarse copy wherever that gives the same cel
 Explore also works ahead while a map is shown, in memory only and never in the way of the map asked for: the output's
 other grids load one at a time while nothing else loads, each only while it fits the room left in the cache (never
 pushing a kept grid out; 'velocity loading ahead… n%'); the planes either side of the one shown are made, those the
-way the slices are moving first (a velocity derivative's in one pass over the velocity grid, eight at a time); and,
+way the slices are moving first (a velocity derivative's in one pass over the velocity grid, eight at a time, and
+then its value in every cell of the box, at once, so that every other slice comes from memory; the same numbers to the
+rounding, `LAMINA_NO_DERIVED_CUBE=1`: never); and,
 once the view has settled for a second, the whole-cube colour ranges a map may want next are found: every velocity
 derivative's, the first in the same pass as the plane shown, and the field's at the smoothing a step either side. This
 work pauses while a map is being made or waits for its grid to load, so the disk serves that map first. The maps of
@@ -239,7 +245,8 @@ FFT each when the smoothing is wider than 2.5 cells on a periodic box (the cost 
 range differs from the direct sums' at rounding level; `LAMINA_NO_RANGE_FFT=1` sums directly), and the range's
 percentiles take one pass over the values. A z-plane of a large grid (over 2 GB) not held in memory whose file
 is all in the file cache (a grid read a moment ago) is gathered from a mapping of the file, without waiting for the grid's load
-(`LAMINA_NO_PLANE_GATHER=1` waits); a file not cached is still read in one pass, which a disk serves faster. A grid
+(`LAMINA_NO_PLANE_GATHER=1` waits), with the 15 planes beside it in the same pass, so that a held arrow key finds the
+next ones ready; a file not cached is still read in one pass, which a disk serves faster. A grid
 with a fast-read copy (the Grids and Pipeline tabs' *Keep fast-read copies* tick, `BRICK_GRIDS`; `./lamina bricks`
 for an older run) has its z-planes read off the copy instead, a few MB each (`LAMINA_NO_BRICKS=1`: never); such a
 grid is then never loaded whole for its planes, except the velocity grid while fields are computed from it. A field

@@ -92,8 +92,7 @@ JobTabs::JobTabs(RunPanel* panel, QSettings* settings, QWidget* parent)
     const int align = style()->styleHint(QStyle::SH_TabBar_Alignment, nullptr, tab_bar_);
     lv->addWidget(tab_bar_, 0, Qt::Alignment(align) | Qt::AlignTop);
     data_box_ = build_data_panel();
-    data_box_->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);   // (its rows' height, never more)
-    lv->addWidget(data_box_);
+    lv->addWidget(data_box_);             // (its rows' height at this width: the tabs under it take the rest)
     tabs_ = new QTabWidget;
     tabs_->addTab(app::scroll(build_data_tab()), "Data");
     tabs_->addTab(app::scroll(build_grids_tab()), "Grids");
@@ -127,8 +126,8 @@ JobTabs::JobTabs(RunPanel* panel, QSettings* settings, QWidget* parent)
     });
     source_->on_changed.push_back([this] { tabs_->setCurrentIndex(source_->value() == "file" ? OWN : GRIDS); });
     lv->addWidget(tabs_, 1);
-    // (the reference app held this column at 690 px for its three columns of field ticks; here every page's own
-    // minimum keeps them whole, and the narrower pages leave the window that much narrower)
+    // (the reference app held this column at 690 px for its three columns of field ticks; here the widest page's own
+    // minimum keeps them whole, and long rows and ticks wrap (wrap_row.h), so all pages share one narrow column)
 }
 
 
@@ -166,6 +165,7 @@ void JobTabs::start() {
     checkable_view(d_table_);
     checkable(p_sims_);
     checkable(fig_list_);
+    fit_forms(this);
     grow_fields(this);
     fill_snaps();
     refresh();

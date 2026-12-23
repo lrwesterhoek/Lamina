@@ -144,6 +144,52 @@ def t_open():
     assert (m["w"], m["h"]) == (N, N)
 
 
+def t_left_panel():
+    """the left panel: one width on every tab (as it starts, after a drag, at its narrowest, in a small window, with every
+    group open and every figure set picked), nothing past a page's edge or without its height"""
+    tabs = (1, 0, 2, 3, 4, 5)
+    st, said = [], []
+
+    def look(what, where=tabs):
+        for t in where:
+            st.extend([{"tab": t}, {"overflow": True}])
+            said.append(f"{what}, tab {t}")
+
+    look("at first")
+    st += [{"advanced": True}, {"open_groups": True}]
+    look("all open")
+    st.append({"drag_left": 620})
+    look("dragged to 620")
+    st.append({"drag_left": 100})
+    look("dragged as far as it goes")
+    st.append({"tab": 4})
+    for k in range(26):
+        st += [{"figure_set": k}, {"overflow": True}]
+        said.append(f"figure set {k}")
+    st.append({"tab": 5})
+    for page in ("Display", "Overlays", "Compare", "Zoom", "3D"):
+        st += [{"subtab": page}, {"overflow": True}]
+        said.append(f"Explore's {page}")
+    st.append({"window": [900, 700]})
+    look("a small window")
+    st += [{"window": [1400, 900]}, {"drag_left": 500}, {"window": [900, 700]}, {"window": [1400, 900]}]
+    look("back from a small window", (1, 5))
+    got = [n for n in steps(*st) if "split" in n]
+    assert len(got) == len(said), (len(got), len(said))
+    least = got[0]["split_min"][0]               # (by the platform's fonts: 413 px on Linux, 608 with the rows on one line)
+    assert least <= 540, f"the narrowest page takes {least} px: a long row again"
+    for what, n in zip(said, got):
+        asked = (460 if what.startswith(("at first", "all open")) else 620 if "620" in what
+                 else 500 if what.startswith("back") else 0)
+        assert n["split_min"][0] == least and n["split"][0] == max(asked, least), (what, n["split"], n["split_min"], least)
+    past = [(what, a["past"]) for what, n in zip(said, got) for a in n["overflow"] if a["past"]]
+    assert not past, past[:3]
+    # (Qt 6.4 gave a row no height once others of its form were hidden: FormLayout, wrap_row.h)
+    cut = [(what, n["cut"]) for what, n in zip(said, got) if n["cut"]]
+    assert not cut, cut[:3]
+    return f"{len(got)} pages, narrowest {least} px"
+
+
 def t_keys():
     d = steps({"tab": 5}, {"focus": ""}, {"key": "Right", "dump": True}, {"key": "Shift+Right", "dump": True},
               {"key": "Shift+Left", "dump": True}, {"key": "Left", "dump": True}, {"key": "Down", "dump": True},
@@ -1031,10 +1077,21 @@ def t_ahead():
         assert (a["map"]["field"], a["map"]["index"]) == (b["map"]["field"], b["map"]["index"]), (a["map"], b["map"])
         np.testing.assert_array_equal(plane_of(a["map"]), plane_of(b["map"]))
         assert (a["map"]["lo"], a["map"]["hi"]) == (b["map"]["lo"], b["map"]["hi"]), (a["map"]["field"], a["map"], b["map"])
+    # a slab and the arrows switched on over a plane made ahead: not the thin map kept without them
+    st = [{"tab": 5}, {"set": {"field": "velocity", "axis": 2, "index": 3}}, {"sleep": 1500}, {"set": {"index": 4}}]
+    for change in ({"thickness": 5}, {"index": 5}, {"thickness": 1}, {"vectors": True}, {"index": 6}):
+        st += [{"set": change, "dump": True}, {"sleep": 600}]
+    slabs = [[x["map"] for x in steps(*st, env={**env, **e}) if "map" in x] for e in ({}, {"LAMINA_NO_GRID_AHEAD": "1"})]
+    assert [m["thickness"] for m in slabs[1]] == [5, 5, 1, 1, 1], [m["thickness"] for m in slabs[1]]
+    for a, b in zip(*slabs):
+        np.testing.assert_array_equal(plane_of(a), plane_of(b))
+        for k in ("index", "thickness", "lo", "hi", "arrows"):
+            assert a.get(k) == b.get(k), (k, a.get(k), b.get(k))
+    assert slabs[0][3].get("arrows") and not slabs[0][2].get("arrows")
     hits = on[2]["hires"]["ahead"]["hits"]
     assert hits >= 1, on[2]["hires"]["ahead"]
     assert on[0]["preload"] or on[0]["full_load"] is None, on[0]["preload"]
-    return f"5 maps equal with and without; {hits} plane(s) shown from the ones made ahead"
+    return f"5 maps, then slabs and arrows equal with and without; {hits} plane(s) shown from the ones made ahead"
 
 
 def t_contour_switch():
@@ -1054,13 +1111,34 @@ def t_contour_switch():
     return f"{len(got)} maps equal"
 
 
+def t_lines_follow():
+    """contours on: the view zoomed by a turned wheel, moved on before its lines are traced, and more levels asked for:
+    in the end the lines of the part shown, as traced afresh for it (no map made again on the way), the picture too"""
+    on = ({"tab": 5}, {"set": {"field": "density", "contours": True}})
+    turn = {"hold": {"zoom": 1.25, "count": 9, "every_ms": 7}}
+    back = {"hold": {"zoom": 0.8, "count": 4, "every_ms": 25}}
+    st = (*on, {**turn, "dump": True}, {"set": {"detail": 6}, "dump": True}, {"set": {"index": 3}}, {**back, "dump": True})
+    got = steps(*st)
+    want = steps(*st, env={"LAMINA_NO_MAP_AGAIN": "1", "LAMINA_NO_QUICK_LINES": "1", "LAMINA_NO_GRID_AHEAD": "1"})
+    assert len(got) == len(want) == 3, (len(got), len(want))
+    for g, w in zip(got, want):
+        assert g["map"] == w["map"], [k for k in w["map"] if g["map"].get(k) != w["map"][k]]
+        assert g["map"]["contours"]["lines"] > 0, g["map"]["contours"]
+    v = [g["view"] for g in got]
+    assert v[0] == v[1] and v[0][2] - v[0][0] < 0.6 < v[2][2] - v[2][0], v
+    assert got[0]["map"]["contours"] != got[1]["map"]["contours"], got[1]["map"]["contours"]
+    return f"{len(got)} maps and their lines equal"
+
+
 check("the tab opens on the latest run's density, its plane and its whole-cube colours", t_open)
 check("Explore's state remembered across sessions (explore.py state / restore_state)", t_state)
+check("the left panel: one width on every tab, dragged once for all, nothing cut off at its narrowest", t_left_panel)
 check("arrow keys step slices and fields (not in a number field, not on another tab)", t_keys)
 check("smoothing in Mpc and a slab of 3 slices", t_smooth_slab)
 check("a comparison with a coarser run on its cells (difference, log ratio)", t_compare)
 check("readout under the mouse, mass-weighted arrows, contour lines", t_readout_arrows_contours)
 check("contour lines switched on and off without making the map again: the same maps and lines", t_contour_switch)
+check("contour lines follow a turned wheel and the number of levels: those of the part shown in the end", t_lines_follow)
 check("a 2D run and the Runs tab's Explore button", t_2d_and_runs)
 check("voids: lamina's catalogue drawn as grids.py draws it (ellipsoids, spheres, dashed), the depth filter "
       "(choice 28), a click names a void, Go to its centre", t_voids)

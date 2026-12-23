@@ -11,6 +11,8 @@
 #pragma once
 #include <string>
 
+#include <QImage>
+
 #include <boost/json.hpp>
 
 namespace lamina::app::save {
@@ -30,5 +32,8 @@ void prepare_native_fonts();
 // description in memory (else the folder's figure.json is read)
 NativeResult draw_native(const std::string& folder, const std::string& out,
                          const boost::json::object* figure = nullptr);
+
+// a picture as a PNG file, its rows packed on all of the cores (QImage::save's pixels, several times sooner)
+bool save_png(const QImage& img, const std::string& path);
 
 }  // namespace lamina::app::save

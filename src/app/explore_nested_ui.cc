@@ -34,6 +34,7 @@
 #include "explore_voids_ui.h"
 #include "explore_zoom_ui.h"
 #include "widgets.h"
+#include "wrap_row.h"
 
 namespace lamina::app {
 
@@ -84,21 +85,20 @@ constexpr const char* kGridZoomKindTip =
 
 // ------------------------------------------------------------------------------------------------ the controls
 void GridPanel::build_zoom(QVBoxLayout* v) {
-    auto* zrow = new QHBoxLayout;
-    zoom_tick_ = new QCheckBox("nested zoom: a square dragged on a panel");
+    auto* zrow = new WrapRow;
+    zoom_tick_ = new WrapCheck("nested zoom: a square dragged on a panel");
     zoom_tick_->setToolTip(kGridZoomTip);
     zrow->addWidget(zoom_tick_);
-    zrow->addStretch(1);
     v->addLayout(zrow);
-    zrow = new QHBoxLayout;               // (the button below the tick: side by side they held the column wide)
+    zrow = new WrapRow;                   // (the button below the tick: side by side they held the column wide)
     zoom_reset_ = new QPushButton("Reset the squares");
     zoom_reset_->setToolTip("Every square back to the middle third of the panel before it");
     zoom_reset_->setEnabled(false);
     zrow->addWidget(zoom_reset_);
-    zrow->addStretch(1);
     v->addLayout(zrow);
-    auto* erow = new QHBoxLayout;
+    auto* erow = new WrapRow;
     erow->addWidget(new QLabel("squares"));
+    erow->join();
     zoom_kind_ = new QComboBox;
     zoom_kind_->addItem(kZoomViewText, "view");
     zoom_kind_->addItem(kZoomPointText, "point");
@@ -113,7 +113,6 @@ void GridPanel::build_zoom(QVBoxLayout* v) {
     zoom_res_->setToolTip("Points along each side of an evaluated square (exact cell averages: cells); Magnify shows "
                           "the panels' own cells");
     erow->addWidget(zoom_res_);
-    erow->addStretch(1);
     v->addLayout(erow);
     auto* rrow = new QHBoxLayout;                // (a row of their own: the pane's width)
     zoom_run_ = new QPushButton("Evaluate");
@@ -135,6 +134,7 @@ void GridPanel::build_zoom(QVBoxLayout* v) {
     for (QWidget* w : std::initializer_list<QWidget*>{zoom_kind_, zoom_res_, zoom_run_, zoom_cancel_})
         w->setEnabled(false);
     zoom_time_ = new QLabel;
+    zoom_time_->setWordWrap(true);
     zoom_time_->setStyleSheet("color: gray");
     zoom_time_->setVisible(false);
     v->addWidget(zoom_time_);

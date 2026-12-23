@@ -29,6 +29,7 @@
 #include "quijote_dialog.h"
 #include "twin_dialog.h"
 #include "widgets.h"
+#include "wrap_row.h"
 
 namespace lamina::app {
 
@@ -41,7 +42,7 @@ QString L(const char* key) { return qs(tx::ui(key)); }
 // ================================================================ shared data panel
 QWidget* JobTabs::build_data_panel() {
     auto* g = new QGroupBox;
-    auto* f = new QFormLayout(g);
+    auto* f = new FormLayout(g);
     data_form_ = f;
     // the Grids tab's input: a TNG simulation of the data root (the GRIDS page) or a file of one's own (OWN)
     source_ = new ChoiceRadios(
@@ -75,7 +76,7 @@ QWidget* JobTabs::build_data_panel() {
     connect(all_btn_, &QPushButton::clicked, this, [this] { select_snaps("all"); });
     connect(none_btn_, &QPushButton::clicked, this, [this] { select_snaps("none"); });
     connect(mark_btn_, &QPushButton::clicked, this, [this] { select_snaps("mark"); });
-    QHBoxLayout* row = button_row({all_btn_, none_btn_, mark_btn_});
+    WrapRow* row = wrap_row({all_btn_, none_btn_, mark_btn_});
     f->addRow("", row);
     snap_buttons_ = row;
     o_file_ = new QLineEdit;
@@ -106,7 +107,7 @@ QWidget* JobTabs::build_data_panel() {
 QWidget* JobTabs::build_data_tab() {
     auto* col = new QVBoxLayout;
     auto* g = new QGroupBox("Simulation");
-    auto* f = new QFormLayout(g);
+    auto* f = new FormLayout(g);
     d_sim_ = new QComboBox;
     d_sim_->setEditable(true);
     d_sim_->setInsertPolicy(QComboBox::NoInsert);
@@ -125,7 +126,7 @@ QWidget* JobTabs::build_data_tab() {
     connect(fresh, &QPushButton::clicked, this, [this](bool) {
         if (run_twin) run_twin();
     });
-    f->addRow("Not from TNG", button_row({fresh, quijote}));
+    f->addRow("Not from TNG", wrap_row({fresh, quijote}));
     col->addWidget(g);
 
     g = new QGroupBox("Snapshots");
@@ -153,17 +154,17 @@ QWidget* JobTabs::build_data_tab() {
     d_other_ = new QLineEdit;
     d_other_->setPlaceholderText("add snapshots, e.g. 59 72");
     connect(d_other_, &QLineEdit::editingFinished, this, [this] { add_data_snapshots(); });
-    v->addLayout(button_row(buttons, true, d_other_));
+    v->addLayout(wrap_row(buttons, d_other_));
     d_whole_ = note();
     v->addWidget(d_whole_);
     col->addWidget(g, 1);
 
     g = new QGroupBox("Download from the TNG API");
     v = new QVBoxLayout(g);
-    d_dl_snap_ = new QCheckBox("Particle snapshots");
-    d_dl_gc_ = new QCheckBox("Group catalogues");
-    d_dl_tree_ = new QCheckBox("Merger trees (whole simulation)");
-    d_dl_ics_ = new QCheckBox("Initial conditions (whole simulation)");
+    d_dl_snap_ = new WrapCheck("Particle snapshots");
+    d_dl_gc_ = new WrapCheck("Group catalogues");
+    d_dl_tree_ = new WrapCheck("Merger trees (whole simulation)");
+    d_dl_ics_ = new WrapCheck("Initial conditions (whole simulation)");
     for (const auto& [cb, text] : std::vector<std::pair<QCheckBox*, const char*>>{
              {d_dl_snap_, "For the ticked snapshots"},
              {d_dl_gc_, "For the ticked snapshots"},
@@ -177,11 +178,11 @@ QWidget* JobTabs::build_data_tab() {
 
     g = new QGroupBox("Merge into combined files");
     v = new QVBoxLayout(g);
-    d_mg_snap_ = new QCheckBox("Snapshots");
-    d_mg_gc_ = new QCheckBox("Group catalogues");
-    d_mg_tree_ = new QCheckBox("Merger trees");
-    d_mg_ics_ = new QCheckBox("Initial conditions");
-    d_delete_ = new QCheckBox("Delete the raw chunks after a verified merge");
+    d_mg_snap_ = new WrapCheck("Snapshots");
+    d_mg_gc_ = new WrapCheck("Group catalogues");
+    d_mg_tree_ = new WrapCheck("Merger trees");
+    d_mg_ics_ = new WrapCheck("Initial conditions");
+    d_delete_ = new WrapCheck("Delete the raw chunks after a verified merge");
     for (const auto& [cb, text] : std::vector<std::pair<QCheckBox*, const char*>>{
              {d_mg_snap_, "Writes combined_NNN.hdf5 (h-free units)"},
              {d_mg_gc_, "Writes combined_fof_subhalo_tab_NNN.hdf5"},
@@ -272,10 +273,10 @@ QGroupBox* JobTabs::quality_group(const std::string& tab, const QString& title, 
 
 QGroupBox* JobTabs::ps_options_group(const std::string& tab, const QString& label, QLayout* row) {
     auto* g = new QGroupBox(L("ps_options"));
-    auto* f = new QFormLayout(g);
+    auto* f = new FormLayout(g);
     RunTabWidgets& sh = shared_[tab];
     for (const char* key : {"caustics", "caustic_cusps"}) {
-        auto* cb = new QCheckBox(qs(tx::label(key)));
+        auto* cb = new WrapCheck(qs(tx::label(key)));
         option_tip(cb, key);
         connect(cb, &QCheckBox::toggled, this, [this](bool) { changed(); });
         f->addRow(cb);
@@ -309,7 +310,7 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
         connect(prefix, &QLineEdit::editingFinished, this, [this] { changed(); });
         f->addRow("Output prefix", prefix);
         sh.prefix = prefix;
-        auto* start_over = new QCheckBox("Start over: run again from the beginning, even if up to date");
+        auto* start_over = new WrapCheck("Start over: run again from the beginning, even if up to date");
         set_tip(start_over,
                 "Ticked, every snapshot is run from the beginning: a killed run's checkpoint is replaced\n"
                 "(LAMINA_RESUME=0) and a snapshot already made with these settings is run again (FORCE=1), both run "
@@ -337,7 +338,7 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
     connect(tess, &QLineEdit::editingFinished, this, [this] { changed(); });
     f->addRow("Tessellation cache", dir_row(tess, [this, tess] { browse_dir(tess, "Tessellation cache folder"); }));
     if (tab != "custom") {
-        auto* keep = new QCheckBox("Keep each snapshot's tessellation for Explore's zoom");
+        auto* keep = new WrapCheck("Keep each snapshot's tessellation for Explore's zoom");
         keep->setChecked(true);
         set_tip(keep,
                 "Ticked, after each snapshot the run builds the tessellation that Explore's zoom and point values\n"
@@ -349,7 +350,7 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
         f->addRow("", keep);
         sh.keep_tess = keep;
         // the density's and velocity's fast-read copies for Explore (BRICK_GRIDS; Luuk's OK of 17 Dec, ~16 GB at 1024³)
-        auto* bricks = new QCheckBox("Keep fast-read copies of the density and velocity for Explore");
+        auto* bricks = new WrapCheck("Keep fast-read copies of the density and velocity for Explore");
         bricks->setChecked(true);
         set_tip(bricks,
                 "Ticked, after each snapshot of 512³ or more the run writes the density and velocity again as 32³\n"
@@ -361,7 +362,7 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
         f->addRow("", bricks);
         sh.brick_grids = bricks;
         // the default mean-field grids (MEAN_FIELD_GRIDS: on, the drivers' default since 16 Dec; ~77 GB at 1024³)
-        auto* mf = new QCheckBox("Write the mean-field grids (divergence, shear, vorticity, gradient)");
+        auto* mf = new WrapCheck("Write the mean-field grids (divergence, shear, vorticity, gradient)");
         mf->setChecked(true);
         set_tip(mf,
                 "Ticked, after each PS-DTFE snapshot the run writes the mean-field divergence, shear, vorticity and\ngradient as grids of their own (MEAN_FIELD_GRIDS, both run scripts), which Explore and the analysis read.",
@@ -376,7 +377,7 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
         grid->setContentsMargins(0, 0, 0, 0);
         int i = 0;
         for (const auto& x : kMeanFieldExtras) {
-            auto* cb = new QCheckBox(QString::fromUtf8(x.label));
+            auto* cb = new WrapCheck(QString::fromUtf8(x.label));
             set_tip(cb, x.tip,
                     "Written after each snapshot beside the mean-field grids, none by default (MEAN_FIELD_EXTRA, both "
                     "run scripts; ./lamina meanfield --extra), in the run's precision: a cube is 4.3 GB at 1024³ "
@@ -390,10 +391,9 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
         // the face gradient's stream-average twins, per field (PS_STREAM_TWINS; Luuk's choice of 16 Dec: none by
         // default, a tick each)
         auto* tbox = new QWidget;
-        auto* trow = new QHBoxLayout(tbox);
-        trow->setContentsMargins(0, 0, 0, 0);
+        auto* trow = new WrapRow(tbox);
         for (const auto& x : kStreamTwins) {
-            auto* cb = new QCheckBox(QString::fromUtf8(x.label));
+            auto* cb = new WrapCheck(QString::fromUtf8(x.label));
             set_tip(cb, x.tip,
                     "PS-DTFE with the exact deposit (the face gradient) writes the mean flow's derivatives; a tick also "
                     "writes the average of each stream's own beside it, none by default (PS_STREAM_TWINS, "
@@ -403,15 +403,13 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
             trow->addWidget(cb);
             sh.twins.emplace_back(x.option, cb);
         }
-        trow->addStretch(1);
         f->addRow("Stream-average twins", tbox);
         // PS-DTFE's density-weighted velocity and its derivatives (PS_DENSITY_WEIGHTED; Luuk's choice of 17 Dec: optional
         // ticks, none by default)
         auto* rbox = new QWidget;
-        auto* rrow = new QHBoxLayout(rbox);
-        rrow->setContentsMargins(0, 0, 0, 0);
+        auto* rrow = new WrapRow(rbox);
         for (const auto& x : kDensityWeighted) {
-            auto* cb = new QCheckBox(QString::fromUtf8(x.label));
+            auto* cb = new WrapCheck(QString::fromUtf8(x.label));
             set_tip(cb, x.tip,
                     "PS-DTFE weighs the streams at a point equally in its velocity; a tick also writes the velocity with "
                     "each stream weighted by its density (Hahn, Angulo & Abel 2015), or its derivative, none by default "
@@ -421,7 +419,6 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
             rrow->addWidget(cb);
             sh.rho.emplace_back(x.option, cb);
         }
-        rrow->addStretch(1);
         f->addRow("Density-weighted", rbox);
     }
     if (extra) f->addRow("Extra options", extra);
@@ -435,15 +432,14 @@ Collapsible* JobTabs::more_group(const std::string& tab, QLineEdit* extra) {
 QWidget* JobTabs::build_grids_tab() {
     auto* col = new QVBoxLayout;
     col->addWidget(preset_group("grids"));
-    auto* est = new QHBoxLayout;
-    ps_radio_ = new QRadioButton("PS-DTFE (phase space)");
-    dtfe_radio_ = new QRadioButton("Standard DTFE");
+    auto* est = new WrapRow;
+    ps_radio_ = new WrapRadio("PS-DTFE (phase space)");
+    dtfe_radio_ = new WrapRadio("Standard DTFE");
     auto* grp = new QButtonGroup(this);
     grp->addButton(ps_radio_);
     grp->addButton(dtfe_radio_);
     est->addWidget(ps_radio_);
     est->addWidget(dtfe_radio_);
-    est->addStretch(1);
     QGroupBox* qg = quality_group("grids", L("estimator_quality"), "Estimator", est);
     std::vector<ChoiceRadios::Choice> oc;
     for (const char* o : jobs::kOutputs) oc.push_back({o, qs(tx::output_name(o)), qs(tx::output_tip(o))});
@@ -476,11 +472,11 @@ QWidget* JobTabs::build_grids_tab() {
     col->addWidget(stack_group());
 
     slice_group_ = new QGroupBox(L("slice"));
-    auto* f = new QFormLayout(slice_group_);
+    auto* f = new FormLayout(slice_group_);
     plane_combo_ = new QComboBox;
     connect(plane_combo_, &QComboBox::currentIndexChanged, this, [this](int) { changed(); });
     f->addRow("Sample points", plane_combo_);
-    vg_check_ = new QCheckBox(qs(tx::label("slice_vel_grad")));
+    vg_check_ = new WrapCheck(qs(tx::label("slice_vel_grad")));
     option_tip(vg_check_, "slice_vel_grad");
     connect(vg_check_, &QCheckBox::toggled, this, [this](bool) { changed(); });
     f->addRow("", vg_check_);
@@ -512,7 +508,7 @@ QGroupBox* JobTabs::stack_group() {
                                                .arg(b != 1 ? "s" : "")
                                                .arg(qs(jobs::g_text(b * 64))));
     }
-    stack_cols_ = new QCheckBox("Column copy for fast x- and y-planes (as big as the stack again)");
+    stack_cols_ = new WrapCheck("Column copy for fast x- and y-planes (as big as the stack again)");
     set_tip(stack_cols_, "After each stack, 'lamina columns' writes every field again in column order",
             "A plane across the slices reads one value of every row of every slice, the whole field file; the column "
             "copy makes it one contiguous read. Explore uses it for the x- and y-planes of a z-stack.");
@@ -529,7 +525,7 @@ QGroupBox* JobTabs::stack_group() {
 QWidget* JobTabs::build_own_tab() {
     auto* col = new QVBoxLayout;
     auto* g = new QGroupBox("Snapshot");
-    auto* f = new QFormLayout(g);
+    auto* f = new FormLayout(g);
     o_type_ = new QComboBox;
     for (const auto& [t, text] : tx::input_types()) o_type_->addItem(qs(text), qlonglong(t));
     connect(o_type_, &QComboBox::currentIndexChanged, this, [this](int) { changed(); });
@@ -553,7 +549,7 @@ QWidget* JobTabs::build_own_tab() {
             "onward and writes float64 grids.");
     connect(o_prec_, &QComboBox::currentIndexChanged, this, [this](int) { changed(); });
     f->addRow("Precision", o_prec_);
-    auto* un = new QHBoxLayout;
+    auto* un = new WrapRow;
     o_unit_ = new QDoubleSpinBox;
     o_unit_->setDecimals(4);
     o_unit_->setMinimum(1e-6);
@@ -563,17 +559,19 @@ QWidget* JobTabs::build_own_tab() {
                         "kpc (e.g. Gadget's usual kpc/h: 1000, and h then stays in the lengths)");
     connect(o_unit_, &QDoubleSpinBox::valueChanged, this, [this](double) { changed(); });
     un->addWidget(new QLabel("1 Mpc ="));
+    un->join();
     un->addWidget(o_unit_);
+    un->join();
     un->addWidget(new QLabel("file units"));
     for (const auto& [text, value] : std::vector<std::pair<const char*, double>>{{"Mpc", 1.0}, {"kpc", 1000.0}}) {
         auto* b = new QToolButton;
         b->setText(text);
         connect(b, &QToolButton::clicked, this, [this, v = value](bool) { o_unit_->setValue(v); });
         un->addWidget(b);
+        if (value == 1.0) un->join();
     }
-    un->addStretch(1);
     f->addRow("Length unit", un);
-    o_periodic_ = new QCheckBox(qs(tx::label("periodic")));
+    o_periodic_ = new WrapCheck(qs(tx::label("periodic")));
     option_tip(o_periodic_, "periodic", "DTFE");
     connect(o_periodic_, &QCheckBox::toggled, this, [this](bool) { changed(); });
     f->addRow("", o_periodic_);
@@ -602,19 +600,18 @@ QWidget* JobTabs::build_own_tab() {
     o_init_pos_->setWhatsThis(qs(tx::tooltip("vertex_mass")));
     o_init_pos_->on_changed.push_back([this] { changed(); });
     f->addRow("Initial positions", o_init_pos_);
-    auto* est = new QHBoxLayout;
-    o_ps_ = new QRadioButton("PS-DTFE (phase space: streams, caustics)");
-    o_dtfe_ = new QRadioButton("Standard DTFE");
+    auto* est = new WrapRow;
+    o_ps_ = new WrapRadio("PS-DTFE (phase space: streams, caustics)");
+    o_dtfe_ = new WrapRadio("Standard DTFE");
     auto* grp = new QButtonGroup(this);
     grp->addButton(o_ps_);
     grp->addButton(o_dtfe_);
     connect(o_ps_, &QRadioButton::toggled, this, [this](bool) { changed(); });
     est->addWidget(o_ps_);
     est->addWidget(o_dtfe_);
-    est->addStretch(1);
     auto* lg = new QVBoxLayout;
-    o_lag_file_ = new QRadioButton("Initial positions stored in the snapshot ('InitialCoordinates')");
-    o_lag_sep_ = new QRadioButton("Initial positions in a separate snapshot (matched by particle ID):");
+    o_lag_file_ = new WrapRadio("Initial positions stored in the snapshot ('InitialCoordinates')");
+    o_lag_sep_ = new WrapRadio("Initial positions in a separate snapshot (matched by particle ID):");
     auto* grp2 = new QButtonGroup(this);
     grp2->addButton(o_lag_file_);
     grp2->addButton(o_lag_sep_);
@@ -640,7 +637,7 @@ QWidget* JobTabs::build_own_tab() {
     FieldsBox fb = fields_group();
     shared_["custom"].fields = fb;
     col->addWidget(fb.box);
-    auto* hr = new QHBoxLayout;
+    auto* hr = new WrapRow;
     o_halo_ = new QDoubleSpinBox;
     o_halo_->setDecimals(0);
     o_halo_->setMinimum(0.0);
@@ -650,12 +647,11 @@ QWidget* JobTabs::build_own_tab() {
     option_tip(o_halo_, "halo_release");
     connect(o_halo_, &QDoubleSpinBox::valueChanged, this, [this](double) { changed(); });
     hr->addWidget(o_halo_);
-    hr->addStretch(1);
     QGroupBox* psg = ps_options_group("custom", QString::fromUtf8("Halo release (ρ/ρ̄)"), hr);
     new_method_rows(qobject_cast<QFormLayout*>(psg->layout()));
     col->addWidget(psg);
     g = new QGroupBox("Points and window");
-    f = new QFormLayout(g);
+    f = new FormLayout(g);
     o_points_ = new QLineEdit;
     o_points_->setPlaceholderText("none: the grid only");
     option_tip(o_points_, "sample_points");
@@ -664,13 +660,13 @@ QWidget* JobTabs::build_own_tab() {
                   browse_file(o_points_, "Sample points file");
                   changed();
               }));
-    o_pvg_ = new QCheckBox(qs(tx::label("slice_vel_grad")));
+    o_pvg_ = new WrapCheck(qs(tx::label("slice_vel_grad")));
     option_tip(o_pvg_, "slice_vel_grad");
     connect(o_pvg_, &QCheckBox::toggled, this, [this](bool) { changed(); });
     f->addRow("", o_pvg_);
-    o_pstream_ = new QCheckBox(qs(tx::label("per_stream")));
+    o_pstream_ = new WrapCheck(qs(tx::label("per_stream")));
     option_tip(o_pstream_, "per_stream");
-    o_pids_ = new QCheckBox(qs(tx::label("per_stream_ids")));
+    o_pids_ = new WrapCheck(qs(tx::label("per_stream_ids")));
     option_tip(o_pids_, "per_stream_ids");
     for (QCheckBox* cb : {o_pstream_, o_pids_}) {
         connect(cb, &QCheckBox::toggled, this, [this](bool) { changed(); });
@@ -685,7 +681,7 @@ QWidget* JobTabs::build_own_tab() {
     col->addWidget(g);
 
     g = new QGroupBox("Output");
-    f = new QFormLayout(g);
+    f = new FormLayout(g);
     o_outdir_ = new QLineEdit;
     connect(o_outdir_, &QLineEdit::editingFinished, this, [this] { changed(); });
     f->addRow("Folder", dir_row(o_outdir_, [this] { browse_dir(o_outdir_, "Output folder"); }));
@@ -740,24 +736,22 @@ void JobTabs::new_method_rows(QFormLayout* f) {
     connect(o_twin_, &QPushButton::clicked, this, [this](bool) {
         if (run_twin) run_twin();
     });
-    auto* cr = new QHBoxLayout;
+    auto* cr = new WrapRow;
     cr->addWidget(o_cells_);
     cr->addWidget(o_subdiv_);
     cr->addWidget(o_twin_);
-    cr->addStretch(1);
     f->addRow("Cells", cr);
     o_sites_ = combo(nm::kSites, nm::kSitesTip, nullptr);
     f->addRow("Lattice sites", o_sites_);
-    o_cstreams_ = new QCheckBox(qs(nm::kStreamsText));
+    o_cstreams_ = new WrapCheck(qs(nm::kStreamsText));
     set_tip(o_cstreams_, nm::kStreamsTip, nm::kStreamsMore);
     connect(o_cstreams_, &QCheckBox::toggled, this, [this](bool) { changed(); });
     o_cstreams_cap_ = spin(2, 1000, int(jobs::kCellStreamsDefault), nm::kCapSuffix, nm::kCapTip);
-    auto* sr = new QHBoxLayout;
+    auto* sr = new WrapRow;
     sr->addWidget(o_cstreams_);
     sr->addWidget(o_cstreams_cap_);
-    sr->addStretch(1);
     f->addRow("Per-stream values", sr);
-    o_flat_ = new QCheckBox(qs(nm::kFlatText));
+    o_flat_ = new WrapCheck(qs(nm::kFlatText));
     set_tip(o_flat_, nm::kFlatTip);
     connect(o_flat_, &QCheckBox::toggled, this, [this](bool) { changed(); });
     f->addRow("", o_flat_);
@@ -781,14 +775,14 @@ QWidget* JobTabs::build_pipeline_tab() {
 
     g = new QGroupBox("Image plane");
     g->setToolTip("A full-box slice, evaluated at every pixel (point evaluation)");
-    auto* f = new QFormLayout(g);
+    auto* f = new FormLayout(g);
     p_nu_ = new QComboBox;
     p_nu_->setEditable(true);
     p_nu_->addItems({"2048", "4096", "8192", "16384"});
     p_nu_->setValidator(new QIntValidator(16, 65536, this));
     connect(p_nu_, &QComboBox::currentTextChanged, this, [this](const QString&) { changed(); });
     f->addRow("Pixels across the box", p_nu_);
-    auto* sub = new QHBoxLayout;
+    auto* sub = new WrapRow;
     p_super_ = new QSpinBox;
     p_super_->setMinimum(1);
     p_super_->setMaximum(8);
@@ -801,9 +795,8 @@ QWidget* JobTabs::build_pipeline_tab() {
     p_super_note_ = new QLabel;
     sub->addWidget(p_super_);
     sub->addWidget(p_super_note_);
-    sub->addStretch(1);
     f->addRow("Sub-samples per pixel axis", sub);
-    p_adaptive_ = new QCheckBox("Adaptive: the largest size that fits, per snapshot");
+    p_adaptive_ = new WrapCheck("Adaptive: the largest size that fits, per snapshot");
     p_adaptive_->setToolTip("Needs 'Check memory': it asks the binary what each snapshot needs at each size (halving "
                             "down to 1024²) and plans the pipeline accordingly.");
     connect(p_adaptive_, &QCheckBox::toggled, this, [this](bool) { changed(); });
@@ -816,12 +809,12 @@ QWidget* JobTabs::build_pipeline_tab() {
     p_center_->setPlaceholderText("box centre");
     connect(p_center_, &QLineEdit::editingFinished, this, [this] { changed(); });
     f->addRow("Position (Mpc)", p_center_);
-    p_vg_ = new QCheckBox("Velocity gradient at each point");
+    p_vg_ = new WrapCheck("Velocity gradient at each point");
     p_vg_->setToolTip("Also evaluate the velocity gradient at every sample point: the divergence, shear and vorticity "
                       "maps (PTS_VEL_GRAD)");
     connect(p_vg_, &QCheckBox::toggled, this, [this](bool) { changed(); });
     f->addRow("", p_vg_);
-    auto* slab = new QHBoxLayout;
+    auto* slab = new WrapRow;
     p_planes_ = new QSpinBox;
     p_planes_->setMinimum(1);
     p_planes_->setMaximum(256);
@@ -843,8 +836,8 @@ QWidget* JobTabs::build_pipeline_tab() {
     connect(p_thick_, &QDoubleSpinBox::valueChanged, this, [this](double) { changed(); });
     slab->addWidget(p_planes_);
     slab->addWidget(new QLabel("planes across"));
+    slab->join();
     slab->addWidget(p_thick_);
-    slab->addStretch(1);
     f->addRow("Slab", slab);
     p_window_ = new QLineEdit;
     p_window_->setPlaceholderText("whole box: u0 u1 v0 v1");
@@ -869,9 +862,9 @@ QWidget* JobTabs::build_pipeline_tab() {
 
     g = new QGroupBox("Run");
     v = new QVBoxLayout(g);
-    p_force_ = new QCheckBox("Recompute every snapshot, up to date or not");
-    p_plan_ = new QCheckBox("Plan only: show what would run");
-    p_render_ = new QCheckBox("Then render the point-evaluated figures");
+    p_force_ = new WrapCheck("Recompute every snapshot, up to date or not");
+    p_plan_ = new WrapCheck("Plan only: show what would run");
+    p_render_ = new WrapCheck("Then render the point-evaluated figures");
     p_force_->setToolTip("Ignore every freshness check: recompute even snapshots whose grids are newer than their inputs");
     p_plan_->setToolTip("Print what would run for each snapshot, and compute nothing");
     p_render_->setToolTip("plot_pointeval.py, on this pipeline's own image plane, with the options below");
@@ -880,7 +873,7 @@ QWidget* JobTabs::build_pipeline_tab() {
         v->addWidget(cb);
     }
     p_render_box_ = new QWidget;
-    auto* rf = new QFormLayout(p_render_box_);
+    auto* rf = new FormLayout(p_render_box_);
     rf->setContentsMargins(kIndent, 0, 0, 0);
     std::string all;
     for (const char* pf : jobs::kPointevalFields) all += (all.empty() ? "" : ", ") + std::string(pf);
@@ -928,10 +921,10 @@ QWidget* JobTabs::build_pipeline_tab() {
             "and look faceted. The smooth-derivatives option of plot_pointeval.py.");
     connect(p_rsmoothd_, &QDoubleSpinBox::valueChanged, this, [this](double) { changed(); });
     rf->addRow("Gradient maps also smoothed at", p_rsmoothd_);
-    p_rfixed_ = new QCheckBox("Fixed density range of the grid maps (0.1 .. 1e4)");
+    p_rfixed_ = new WrapCheck("Fixed density range of the grid maps (0.1 .. 1e4)");
     p_rfixed_->setToolTip("The fixed-range option of plot_pointeval.py: comparable side by side with the grid maps; the "
                           "faintest regions of a map clip to its darkest colour");
-    p_rforce_ = new QCheckBox("Re-render figures newer than their data");
+    p_rforce_ = new WrapCheck("Re-render figures newer than their data");
     p_rforce_->setToolTip("The force option of plot_pointeval.py");
     for (QCheckBox* cb : {p_rfixed_, p_rforce_}) {
         connect(cb, &QCheckBox::toggled, this, [this](bool) { changed(); });
@@ -970,7 +963,7 @@ QWidget* JobTabs::build_plots_tab() {
     col->addWidget(g);
 
     g = new QGroupBox("Grids to plot");
-    auto* f = new QFormLayout(g);
+    auto* f = new FormLayout(g);
     pl_method_ = new QComboBox;
     for (const auto& [key, label] : std::vector<std::pair<const char*, const char*>>{
              {"auto", "Auto: PS-DTFE where present, else DTFE"}, {"ps", "PS-DTFE"}, {"dtfe", "Standard DTFE"}})
@@ -1007,18 +1000,18 @@ QWidget* JobTabs::build_plots_tab() {
 
 QWidget* JobTabs::figure_page(const jobs::FigureSet& fs) {
     auto* page = new QWidget;
-    auto* f = new QFormLayout(page);
+    auto* f = new FormLayout(page);
     f->setContentsMargins(kGroupMargin, kGroupMargin, kGroupMargin, kGroupMargin);
     auto* about = new QLabel(qs(fs.about));
     about->setWordWrap(true);
     about->setToolTip(qs((jobs::is_lamina(fs) ? "" : "python/") + fs.script + ", " + tx::per_text(fs.per) + "\n→  " +
                          jobs::detail::join(jobs::figures_root(), fs.output)));
     f->addRow(about);
-    std::vector<std::pair<std::string, QHBoxLayout*>> rows;
+    std::vector<std::pair<std::string, WrapRow*>> rows;
     for (const auto& o : fs.opts) {
         QWidget* w;
         if (o.kind == "bool") {
-            auto* cb = new QCheckBox(qs(o.label));
+            auto* cb = new WrapCheck(qs(o.label));
             connect(cb, &QCheckBox::toggled, this, [this](bool) { changed(); });
             w = cb;
         } else if (o.kind == "int") {
@@ -1070,12 +1063,11 @@ QWidget* JobTabs::figure_page(const jobs::FigureSet& fs) {
             else f->addRow(qs(o.label), w);
             continue;
         }
-        QHBoxLayout* line = nullptr;
+        WrapRow* line = nullptr;
         for (auto& [title, l] : rows)
             if (title == o.row) line = l;
         if (!line) {
-            line = new QHBoxLayout;
-            flush(line);
+            line = new WrapRow;
             rows.emplace_back(o.row, line);
             f->addRow(new QLabel(qs(o.row)), line);
         }
@@ -1083,6 +1075,7 @@ QWidget* JobTabs::figure_page(const jobs::FigureSet& fs) {
             auto* lab = new QLabel(qs(o.label));
             tip_auto(lab, o.help);
             line->addWidget(lab);
+            line->join();
         }
         if (o.kind == "text") {
             auto* e = qobject_cast<QLineEdit*>(w);
@@ -1091,7 +1084,6 @@ QWidget* JobTabs::figure_page(const jobs::FigureSet& fs) {
         }
         line->addWidget(w, o.kind == "text" ? 1 : 0);
     }
-    for (auto& [title, l] : rows) l->addStretch(1);
     return page;
 }
 

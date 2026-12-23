@@ -59,7 +59,7 @@ RUN set -eux; ARCH_FLAGS="$ARCH_FLAGS" tests/ci_suite.sh build
 
 # ---- the test battery must pass for the image to exist ----
 # Every CPU suite against the single pair, again against the double pair (all but face_sweep_check,
-# interlacing_check and pm_force_check, which read no precision), and the 2D suite. The
+# interlacing_check, pm_force_check and view_kernels_check, which read no precision), and the 2D suite. The
 # standard-DTFE regression compares with the reference stored in the repo
 # (tests/reference/regression_periodic.txt): a periodic set without Delaunay ties, so every CGAL
 # builds the same tessellation, compared to 3e-4 relative (tests/run_tests.py says why). A

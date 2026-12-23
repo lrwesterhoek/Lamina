@@ -6,11 +6,9 @@
 #include <stdexcept>
 #include <cstdio>
 #include <limits>
-#include <map>
-#include <mutex>
+#include <memory>
 
-#include <fftw3.h>
-
+#include "line_filter.h"
 #include "ndfilter.h"
 #include "spectral.h"
 #include "npstats.h"
@@ -202,58 +200,67 @@ int64_t fft_size(int64_t n) {                  // the smallest 2^a 3^b 5^c 7^d >
     }
 }
 
+// the spectrum of the Gaussian's weights wrapped on a circle of n cells: sum_j w_j cos(2 pi f j / n) (real: they are
+// symmetric), f = 0 .. n / 2
+std::vector<double> wrapped_kernel(const std::vector<double>& w, int64_t n) {
+    constexpr int W = BatchFftD::W;
+    const int64_t lw = int64_t(w.size()) / 2;
+    const BatchFftD fft{int(n)};
+    AlignedArray<double> x(size_t(2 * W * n)), work(size_t(2 * W * n));
+    std::fill_n(x.data(), 2 * W * n, 0.0);
+    for (int64_t j = -lw; j <= lw; j++) x.data()[2 * W * (((j % n) + n) % n)] += w[size_t(j + lw)];
+    const double* r = fft.forward(x.data(), work.data());
+    std::vector<double> K(static_cast<size_t>(n / 2 + 1));
+    for (int64_t f = 0; f <= n / 2; f++) K[size_t(f)] = r[2 * W * f];
+    return K;
+}
+
 void gauss_axis_fft(Plane& p, int axis, double sigma, Edge edge) {
+    using Filter = LineFilter<double>;
+    constexpr int64_t P = Filter::P;
     const std::vector<double> w = gaussian_weights(sigma);
     const int64_t lw = int64_t(w.size()) / 2;
     const int64_t n = axis == 0 ? p.n0 : p.n1, lines = axis == 0 ? p.n1 : p.n0;
     const int64_t stride = axis == 0 ? p.n1 : 1, step = axis == 0 ? 1 : p.n1;   // along a line; between lines
-    const int64_t L = n + 2 * lw, M = fft_size(L), H = M / 2 + 1;
-    static std::once_flag safe;
-    std::call_once(safe, [] { fftw_make_planner_thread_safe(); });
-    double* probe = fftw_alloc_real(size_t(M));
-    fftw_complex* kspec = fftw_alloc_complex(size_t(H));
-    fftw_plan fwd = fftw_plan_dft_r2c_1d(int(M), probe, kspec, FFTW_ESTIMATE);
-    fftw_plan inv = fftw_plan_dft_c2r_1d(int(M), kspec, probe, FFTW_ESTIMATE);
-    // the kernel, centred on index 0 of the circle: its spectrum (real: it is symmetric), with the inverse's 1/M
-    std::fill(probe, probe + M, 0.0);
-    for (int64_t j = -lw; j <= lw; j++) probe[(j + M) % M] = w[size_t(j + lw)];
-    fftw_execute_dft_r2c(fwd, probe, kspec);
-    std::vector<double> K(static_cast<size_t>(H));
-    for (int64_t f = 0; f < H; f++) K[size_t(f)] = kspec[f][0] / double(M);
-    fftw_free(kspec);
-    fftw_free(probe);
+    const int64_t L = n + 2 * lw, M = fft_size(L);
+    const Filter filter(M, wrapped_kernel(w, M));
     const bool fma = scipy_fma();
+    std::vector<int64_t> from(static_cast<size_t>(L));      // the line with its edge extension
+    for (int64_t t = 0; t < L; t++) from[size_t(t)] = extend_index(t - lw, n, edge);
 #pragma omp parallel
     {
-        double* x = fftw_alloc_real(size_t(M));
-        fftw_complex* spec = fftw_alloc_complex(size_t(H));
-        std::vector<double> y(static_cast<size_t>(n));
+        AlignedArray<double> x(filter.buffer()), work(filter.buffer());
+        std::vector<double> line, y;
 #pragma omp for schedule(static)
-        for (int64_t line = 0; line < lines; line++) {
-            double* v = p.v.data() + line * step;
-            bool finite = true;
-            for (int64_t t = 0; t < L; t++) {               // the line with its edge extension, then zeros
-                const double a = v[extend_index(t - lw, n, edge) * stride];
-                finite = finite && std::isfinite(a);
-                x[t] = a;
+        for (int64_t l0 = 0; l0 < lines; l0 += P) {
+            const int64_t m = std::min(P, lines - l0);
+            double* const v = p.v.data() + l0 * step;
+            double* const in = x.data();
+            for (int64_t t = 0; t < L; t++) {
+                const double* a = v + from[size_t(t)] * stride;
+                for (int64_t l = 0; l < P; l++) in[P * t + l] = l < m ? a[l * step] : 0.0;
             }
-            if (!finite) {                                   // scipy's sums (a NaN stays within 4 sigma)
-                if (fma) detail::corr_sym_rows<true>(x + lw, 1, n, w.data(), lw, y.data());
-                else detail::corr_sym_rows<false>(x + lw, 1, n, w.data(), lw, y.data());
-                for (int64_t i = 0; i < n; i++) v[i * stride] = y[size_t(i)];
-                continue;
+            bool finite[P];
+            std::fill_n(finite, P, true);
+            for (int64_t t = lw; t < lw + n; t++)
+                for (int64_t l = 0; l < m; l++) finite[l] = finite[l] && std::isfinite(in[P * t + l]);
+            if (std::any_of(finite, finite + m, [](bool f) { return !f; })) {   // scipy's sums (a NaN stays within
+                line.resize(size_t(L)), y.resize(size_t(n));                    // 4 sigma): the line left out
+                for (int64_t l = 0; l < m; l++) {
+                    if (finite[l]) continue;
+                    for (int64_t t = 0; t < L; t++) line[size_t(t)] = in[P * t + l], in[P * t + l] = 0.0;
+                    if (fma) detail::corr_sym_rows<true>(line.data() + lw, 1, n, w.data(), lw, y.data());
+                    else detail::corr_sym_rows<false>(line.data() + lw, 1, n, w.data(), lw, y.data());
+                    for (int64_t i = 0; i < n; i++) v[l * step + i * stride] = y[size_t(i)];
+                }
             }
-            std::fill(x + L, x + M, 0.0);
-            fftw_execute_dft_r2c(fwd, x, spec);
-            for (int64_t f = 0; f < H; f++) spec[f][0] *= K[size_t(f)], spec[f][1] *= K[size_t(f)];
-            fftw_execute_dft_c2r(inv, spec, x);
-            for (int64_t i = 0; i < n; i++) v[i * stride] = x[i + lw];
+            std::fill(in + P * L, in + P * M, 0.0);
+            const double* r = filter.apply(in, work.data()) + P * lw;
+            for (int64_t i = 0; i < n; i++)
+                for (int64_t l = 0; l < m; l++)
+                    if (finite[l]) v[l * step + i * stride] = r[P * i + l];
         }
-        fftw_free(spec);
-        fftw_free(x);
     }
-    fftw_destroy_plan(fwd);
-    fftw_destroy_plan(inv);
 }
 }  // namespace
 
@@ -274,48 +281,6 @@ void smooth2_fft(Plane& p, double sigma_rows, double sigma_cols, bool wrap, doub
     }
 }
 
-namespace {
-// one 2D r2c / c2r plan pair per plane shape, made once (single-threaded plans: the planes run side by side)
-struct Plans2D {
-    fftw_plan fwd = nullptr, inv = nullptr;
-};
-Plans2D plans_2d(int64_t n0, int64_t n1) {
-    static std::mutex m;
-    static auto& kept = *new std::map<std::pair<int64_t, int64_t>, Plans2D>;
-    std::lock_guard<std::mutex> l(m);
-    auto it = kept.find({n0, n1});
-    if (it != kept.end()) return it->second;
-    static std::once_flag safe;
-    std::call_once(safe, [] { fftw_make_planner_thread_safe(); });
-    const int64_t H = n1 / 2 + 1;
-    double* r = fftw_alloc_real(size_t(n0 * n1));
-    fftw_complex* c = fftw_alloc_complex(size_t(n0 * H));
-    Plans2D p;
-    plan_one_threaded([&] {
-        p.fwd = fftw_plan_dft_r2c_2d(int(n0), int(n1), r, c, FFTW_ESTIMATE);
-        p.inv = fftw_plan_dft_c2r_2d(int(n0), int(n1), c, r, FFTW_ESTIMATE);
-    });
-    fftw_free(c);
-    fftw_free(r);
-    if (!p.fwd || !p.inv) throw std::runtime_error("FFTW could not plan a plane's transform");
-    return kept[{n0, n1}] = p;
-}
-
-// the spectrum of the Gaussian's weights wrapped on a circle of n cells: sum_j w_j cos(2 pi f j / n) (real: they are
-// symmetric), for f < nf
-std::vector<double> wrapped_kernel(const std::vector<double>& w, int64_t n, int64_t nf) {
-    const int64_t lw = int64_t(w.size()) / 2;
-    std::vector<double> K(static_cast<size_t>(nf));
-    for (int64_t f = 0; f < nf; f++) {
-        double s = w[size_t(lw)];
-        for (int64_t j = 1; j <= lw; j++)
-            s += 2.0 * w[size_t(lw + j)] * std::cos(2.0 * M_PI * double((f * j) % n) / double(n));
-        K[size_t(f)] = s;
-    }
-    return K;
-}
-}  // namespace
-
 bool smooth_periodic_fft(const double* in, int64_t n0, int64_t n1, double sigma, double* out) {
     if (!(sigma > 0)) {
         if (out != in) std::copy(in, in + n0 * n1, out);
@@ -323,64 +288,41 @@ bool smooth_periodic_fft(const double* in, int64_t n0, int64_t n1, double sigma,
     }
     for (int64_t i = 0; i < n0 * n1; i++)
         if (!std::isfinite(in[i])) return false;
-    const Plans2D plans = plans_2d(n0, n1);
-    const int64_t H = n1 / 2 + 1;
-    struct Kernel {                             // the last sigma's spectra (a range's planes share one)
+    using Filter = LineFilter<double>;
+    constexpr int64_t P = Filter::P, kPad = 16;
+    struct Work {                               // the last sigma's filters (a range's planes share them), the arrays
         double sigma = 0;
         int64_t n0 = 0, n1 = 0;
-        std::vector<double> K0, K1;
+        std::unique_ptr<Filter> f0, f1;
+        AlignedArray<double> x, work;
+        std::vector<double> part;
     };
-    thread_local Kernel kern;
-    if (kern.sigma != sigma || kern.n0 != n0 || kern.n1 != n1) {
+    thread_local Work t;
+    if (t.sigma != sigma || t.n0 != n0 || t.n1 != n1) {
         const std::vector<double> w = gaussian_weights(sigma);
-        kern.K0 = wrapped_kernel(w, n0, n0);
-        kern.K1 = wrapped_kernel(w, n1, H);
-        kern.sigma = sigma, kern.n0 = n0, kern.n1 = n1;
+        t.f0 = std::make_unique<Filter>(n0, wrapped_kernel(w, n0));
+        t.f1 = std::make_unique<Filter>(n1, wrapped_kernel(w, n1));
+        t.x = AlignedArray<double>(std::max(t.f0->buffer(), t.f1->buffer()));
+        t.work = AlignedArray<double>(std::max(t.f0->buffer(), t.f1->buffer()));
+        t.part.resize(size_t(n0 * (n1 + kPad)));
+        t.sigma = sigma, t.n0 = n0, t.n1 = n1;
     }
-    const std::vector<double>& K0 = kern.K0;
-    const std::vector<double>& K1 = kern.K1;
-    struct Buf {
-        int64_t n0 = 0, n1 = 0;
-        double* r = nullptr;
-        fftw_complex* c = nullptr;
-        ~Buf() {
-            fftw_free(r);
-            fftw_free(c);
-        }
-    };
-    thread_local Buf b;
-    if (b.n0 != n0 || b.n1 != n1) {
-        fftw_free(b.r);
-        fftw_free(b.c);
-        b.r = fftw_alloc_real(size_t(n0 * n1));
-        b.c = fftw_alloc_complex(size_t(n0 * H));
-        if (!b.r || !b.c) throw std::bad_alloc();
-        b.n0 = n0, b.n1 = n1;
+    // its rows, into a copy whose rows are a little longer (a column's values would fall on the same few places of the
+    // cache), then its columns
+    const int64_t s = n1 + kPad;
+    double* const part = t.part.data();
+    double* const x = t.x.data();
+    for (int64_t i = 0; i < n0; i += P) {
+        lines_in<P>(in + i * n1, n1, n1, n0 - i, x);
+        lines_out<P>(t.f1->apply(x, t.work.data()), n1, n0 - i, part + i * s, s);
     }
-    // straight from 'in' and into 'out' when their SIMD alignment is the plans' (an r2c keeps its input), else
-    // through the thread's own buffer
-    double* const vin = const_cast<double*>(in);
-    if (fftw_alignment_of(vin) == fftw_alignment_of(b.r)) {
-        fftw_execute_dft_r2c(plans.fwd, vin, b.c);
-    } else {
-        std::copy(in, in + n0 * n1, b.r);
-        fftw_execute_dft_r2c(plans.fwd, b.r, b.c);
-    }
-    const double norm = 1.0 / double(n0 * n1);
-    for (int64_t i = 0; i < n0; i++) {
-        const double k0 = K0[size_t(i)] * norm;
-        fftw_complex* row = b.c + i * H;
-        for (int64_t k = 0; k < H; k++) {
-            const double g = k0 * K1[size_t(k)];
-            row[k][0] *= g;
-            row[k][1] *= g;
-        }
-    }
-    if (fftw_alignment_of(out) == fftw_alignment_of(b.r)) {
-        fftw_execute_dft_c2r(plans.inv, b.c, out);
-    } else {
-        fftw_execute_dft_c2r(plans.inv, b.c, b.r);
-        std::copy(b.r, b.r + n0 * n1, out);
+    for (int64_t k = 0; k < n1; k += P) {
+        const int64_t m = std::min(P, n1 - k);
+        for (int64_t i = 0; i < n0; i++)
+            for (int64_t l = 0; l < P; l++) x[P * i + l] = l < m ? part[i * s + k + l] : 0.0;
+        const double* r = t.f0->apply(x, t.work.data());
+        for (int64_t i = 0; i < n0; i++)
+            for (int64_t l = 0; l < m; l++) out[i * n1 + k + l] = r[P * i + l];
     }
     return true;
 }

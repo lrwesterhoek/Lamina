@@ -191,6 +191,7 @@ void JobTabs::build_advanced_tab(const std::string& tab) {
     form->getWidgetPosition(runs_on, &r, &role);
     form->insertRow(r + 1, "", line);
     form->setRowVisible(line, false);
+    fit_forms(g);
     grow_fields(g);
     g->update_summary();
     adv_boxes_[tab] = g;
